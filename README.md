@@ -6,6 +6,49 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
 
 ---
 
+## Live Demos & Visual Showcase
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/demo_turntable_modes.gif" alt="360° Sprite-Stack Turntable, PBR Maps and Exploded Z-Slices (Ironclad MBT Tank)" width="100%" /><br />
+      <sub><strong>360° Turntable · Shaded / Normal / Emissive · Exploded Z-Slices</strong> (<em>Ironclad MBT Tank</em>)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/demo_rts_runtime.gif" alt="Standalone RTS Runtime Sandbox — Hybrid Sorting, Recoil and Re-stack" width="100%" /><br />
+      <sub><strong>Standalone RTS Runtime · Hybrid Depth Sorting · Recoil · Re-stack</strong></sub>
+    </td>
+  </tr>
+</table>
+
+### Desktop Workspace — 4-View Orthographic Strip, `Z-Stack Rail`, Cross-View `Z-Line` & `1:1` In-Game PiP
+<p align="center">
+  <img src="docs/media/studio_desktop_overview.png" alt="VoxelStack Studio Desktop Overview — Titan Mech Foundry with 4-View Inspector, Z-Stack Rail and 1:1 PiP" width="100%" /><br />
+  <sub><strong>Titan Mech Foundry</strong> — 44-slice <code>1.0×</code> bake with open steel gantry arch, <code>Cross-View Z-Line</code> &amp; <code>1:1</code> Desert PiP</sub>
+</p>
+
+### Direct Z-Slice Touch-Up & Live Atlas Inspector (`C·N·E·T`)
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/studio_slice_touchup.png" alt="Z-Slice Touch-Up Studio with Onion Skin, TOP Ghost and Live 3D Preview" width="100%" /><br />
+      <sub><strong>Z-Slice Touch-Up Studio</strong> — Slice <code>Z 24/40</code> with Onion Skin, <code>TOP 20%</code> ghost &amp; live 3D preview</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/studio_atlas_inspector.png" alt="Live C·N·E·T Atlas Sheet Inspector with Grid, Padding and VRAM Telemetry" width="100%" /><br />
+      <sub><strong>Live Atlas Sheet Inspector</strong> — <code>9×5 (40/45)</code> <code>C·N·E·T</code> grid, <code>1px</code> padding &amp; VRAM telemetry</sub>
+    </td>
+  </tr>
+</table>
+
+### Bilingual Arabic (RTL) / English (LTR) Mobile PWA
+<p align="center">
+  <img src="docs/media/studio_mobile_rtl.png" alt="VoxelStack Studio Mobile PWA in Arabic RTL — Nova Plasma Reactor with Z-Stack Rail and 1-Tap Map Pill" width="280" /><br />
+  <sub><strong>Mobile-First Viewport (Arabic RTL)</strong> — <em>Nova Plasma Reactor</em> with vertical <code>Z-Stack Rail</code> &amp; 1-tap map pill</sub>
+</p>
+
+---
+
 ## Versioning Policy
 
 - **`v0.01`, `v0.02`, …** — Incremental releases, new tools, UX improvements, and bug fixes.
@@ -112,6 +155,7 @@ sprite_stack_studio/
 │   ├── sprite_stack_runtime.js  # Shared transform/socket/recoil math, outline, angle cache & depth sorter
 │   └── runtime_demo.html        # Standalone interactive RTS terrain & multi-unit runtime sandbox
 ├── adapters/godot/              # Godot 4.2+ SpriteStack2D node, PBR Oklab shader & setup guide
+├── docs/media/                  # README showcase screenshots & animated GIF demos
 └── tests/                       # Automated verification tests (e.g. test_slice_patch_v31a.py)
 ```
 
