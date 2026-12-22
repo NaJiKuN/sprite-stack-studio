@@ -1,0 +1,1960 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="VoxelStack Studio Pro — WYSIWYG 4-View to Voxel Sprite-Stacking Studio for 2D RTS Games" />
+  <meta name="theme-color" content="#0e1116" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="VoxelStack" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
+  <title>VoxelStack Studio Pro</title>
+  <link rel="stylesheet" href="styles.css?v=267" />
+</head>
+<body>
+  <div class="app-shell" data-mobile-sheet="none" data-sculta-no-4view="false">
+    <!-- ==================== TOP COMMAND BAR ==================== -->
+    <header class="topbar">
+      <div class="topbar-group topbar-brand-group">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+              <polygon points="12 2 21 7 12 12 3 7 12 2"></polygon>
+              <polyline points="3 12 12 17 21 12"></polyline>
+              <polyline points="3 17 12 22 21 17"></polyline>
+            </svg>
+          </div>
+          <h1 class="brand-title" data-i18n="app_title">VoxelStack Studio Pro</h1>
+        </div>
+        <div class="topbar-sep"></div>
+        <div class="active-asset-pill" id="active-asset-pill">
+          <span class="dirty-dot" id="dirty-dot" title="Unsaved changes"></span>
+          <span class="glb-badge glb-badge-inline" id="active-asset-glb" data-i18n="badge_3d_glb" hidden>3D GLB</span>
+          <span class="asset-name" id="active-asset-name">اختر أصلاً للبدء</span>
+          <span class="asset-dims" id="active-asset-dims"></span>
+        </div>
+      </div>
+
+      <div class="seg-group topbar-order-stage" id="workspace-mode-tabs" role="tablist" aria-label="Workspace Layout">
+        <button class="seg-btn active" data-stage-mode="split" type="button" data-shortcut="1" data-i18n="view_split_short" data-i18n-title="view_split" title="عرض مزدوج">مزدوج</button>
+        <button class="seg-btn" data-stage-mode="3d" type="button" data-shortcut="2" data-i18n="view_3d_short" data-i18n-title="view_3d" title="منظور 360°">3D</button>
+        <button class="seg-btn" data-stage-mode="4view" type="button" data-shortcut="3" data-i18n="view_4view_short" data-i18n-title="view_4view" title="الواجهات الأربع">4×</button>
+      </div>
+
+      <div class="topbar-actions-tray" id="topbar-actions-tray">
+        <div class="inline-field topbar-order-preset">
+          <label for="preset-select" data-i18n="preset_label">قالب الفئة</label>
+          <div class="preset-control-group">
+            <select id="preset-select" class="cad-select">
+              <option value="building" data-i18n="preset_building">مباني ومنشآت</option>
+              <option value="defense" data-i18n="preset_defense">دفاعات وأبراج</option>
+              <option value="infantry" data-i18n="preset_infantry">مشاة ووحدات</option>
+              <option value="armor" data-i18n="preset_armor">دبابات ومدرعات</option>
+              <option value="aircraft" data-i18n="preset_aircraft">طائرات نفاثة</option>
+              <option value="aircraft_heli" data-i18n="preset_aircraft_heli">مروحيات قتالية</option>
+              <option value="naval" data-i18n="preset_naval">سفن حربية</option>
+              <option value="naval_sub" data-i18n="preset_naval_sub">غواصات</option>
+              <option value="prop" data-i18n="preset_prop">عناصر بيئة</option>
+            </select>
+            <button id="btn-preset-save" class="btn btn-xs btn-icon" type="button" data-i18n-title="tip_preset_save" title="حفظ كقالب مخصص">＋</button>
+            <button id="btn-preset-default" class="btn btn-xs btn-icon" type="button" data-i18n-title="tip_preset_default" title="تعيين كقالب افتراضي للعبة">★</button>
+            <button id="btn-preset-delete" class="btn btn-xs btn-icon btn-danger" type="button" data-i18n-title="tip_preset_delete" title="حذف القالب المخصص" hidden>✕</button>
+          </div>
+        </div>
+
+        <button id="btn-draft" class="btn btn-sm topbar-order-draft" type="button" data-i18n="btn_draft">مسودة 0.5× ⚡</button>
+
+        <div class="timing-badge topbar-order-timing" id="timing-badge" data-i18n-title="timing_badge_tip" title="زمن خبز المعاينة الحالية (للمقارنة: مسودة 0.5× تقلص مصدر المعاينة للنصف)">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="timing-text">-- ms</span>
+        </div>
+
+        <div class="split-btn-wrap topbar-order-save-split" id="save-export-split">
+          <button id="btn-topbar-save-main" class="btn btn-teal btn-sm split-btn-main" type="button" data-shortcut="Ctrl+S" data-i18n-title="save_proj_tip">
+            <span data-i18n="btn_save_short">حفظ</span>
+            <span class="save-dirty-dot" id="save-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button id="btn-export-menu-toggle" class="btn btn-teal btn-sm split-btn-caret" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="export-menu" data-i18n-title="export_menu_tip">▾</button>
+          <div class="topbar-dropdown-menu" id="export-menu" role="menu" hidden>
+            <button class="dropdown-item" type="button" role="menuitem" data-export-action="zip" data-i18n="btn_export_zip">تصدير ZIP</button>
+            <button class="dropdown-item" type="button" role="menuitem" data-export-action="batch" data-i18n="btn_batch">تصدير دفعي</button>
+          </div>
+        </div>
+
+        <button id="btn-save-proj" class="btn btn-teal btn-sm topbar-order-save" type="button" data-i18n="btn_save_proj">حفظ .ssproj</button>
+        <button id="btn-batch-modal" class="btn btn-sm topbar-order-batch" type="button" data-i18n="btn_batch" data-i18n-title="btn_batch_title" title="التصدير الدفعي للأصول">تصدير دفعي</button>
+        <button id="btn-export-zip" class="btn btn-sm topbar-order-export" type="button" data-i18n="btn_export_zip">تصدير ZIP</button>
+        <button id="btn-tray-inspect-atlas" class="btn btn-sm mobile-only" type="button" data-i18n="btn_inspect_atlas_short" data-i18n-title="btn_inspect_atlas_tip" title="معاينة ورقة الأطلس الحية مع الشبكة والهامش والهدر">الأطلس ⊞</button>
+        <button id="btn-pwa-install" class="btn btn-sm btn-pwa-install topbar-order-install" type="button" data-i18n-title="btn_pwa_install_tip" title="تثبيت الأداة كتطبيق على جهازك">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span data-i18n="btn_pwa_install">تثبيت التطبيق</span>
+        </button>
+        <div class="seg-group topbar-order-lang" role="group" aria-label="Language">
+          <button id="lang-ar" class="seg-btn active" type="button">AR</button>
+          <button id="lang-en" class="seg-btn" type="button">EN</button>
+        </div>
+      </div>
+
+      <div class="topbar-group topbar-primary-group">
+        <div class="history-btn-group topbar-order-history" role="group" aria-label="History">
+          <button id="btn-undo" class="btn btn-sm btn-icon btn-history" type="button" disabled aria-label="Undo" data-shortcut="Ctrl+Z" data-i18n-title="undo_title" title="تراجع">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="9 14 4 9 9 4"></polyline>
+              <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
+            </svg>
+          </button>
+          <button id="btn-redo" class="btn btn-sm btn-icon btn-history" type="button" disabled aria-label="Redo" data-shortcut="Ctrl+Y" data-i18n-title="redo_title" title="إعادة">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 14 20 9 15 4"></polyline>
+              <path d="M4 20v-7a4 4 0 0 1 4-4h12"></path>
+            </svg>
+          </button>
+        </div>
+        <button id="btn-bake" class="btn btn-primary btn-sm topbar-order-bake" type="button" data-shortcut="Ctrl+Enter" data-i18n="btn_bake" data-i18n-title="btn_bake_title" title="خبز نهائي بدقة 1.0×">خبز 1.0×</button>
+        <div class="topbar-sep topbar-order-sep"></div>
+        <div class="topbar-menu-wrap topbar-order-desktop-more" id="desktop-more-wrap">
+          <button id="desktop-more-btn" class="btn btn-sm btn-icon" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="desktop-more-menu" data-i18n-title="mob_more_actions">⋯</button>
+          <div class="topbar-dropdown-menu" id="desktop-more-menu" role="menu" hidden>
+            <button class="dropdown-item" id="btn-desktop-install" type="button" role="menuitem" data-i18n="btn_pwa_install">تثبيت التطبيق</button>
+            <button class="dropdown-item" id="btn-desktop-shortcuts" type="button" role="menuitem" data-shortcut="?" data-i18n="btn_shortcuts_menu">اختصارات لوحة المفاتيح</button>
+          </div>
+        </div>
+        <button id="mobile-topbar-more-btn" class="btn btn-sm mobile-only" type="button" aria-expanded="false" aria-label="More actions" data-i18n-title="mob_more_actions" title="إجراءات إضافية">⋯</button>
+      </div>
+    </header>
+
+    <!-- ==================== 3-COLUMN STUDIO WORKSPACE ==================== -->
+    <main class="workspace">
+      <!-- START SIDEBAR (RIGHT in RTL): Asset Library + Multi-Region 3D Parts -->
+      <aside class="sidebar sidebar-start">
+        <div class="mobile-sheet-header mobile-only">
+          <span class="mobile-sheet-handle" aria-hidden="true"></span>
+          <div class="mobile-sheet-title-row">
+            <span class="mobile-sheet-title sheet-title-library" data-i18n="sidebar_library">مكتبة الأصول</span>
+            <span class="mobile-sheet-title sheet-title-parts" data-i18n="parts_title">الطبقات والأجزاء</span>
+            <button id="btn-close-sheet-start" class="btn btn-ghost btn-icon mobile-sheet-close" type="button" aria-label="Close" data-i18n-title="mob_close_sheet" title="إغلاق">✕</button>
+          </div>
+        </div>
+
+        <!-- Asset Library -->
+        <section class="library-pane">
+          <div class="panel-header">
+            <span class="panel-title">
+              <span data-i18n="sidebar_library">مكتبة الأصول</span>
+              <span class="count-tag" id="library-count">0</span>
+            </span>
+          </div>
+
+          <div class="upload-actions-row">
+            <div id="upload-zone" class="upload-zone" tabindex="0" role="button">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <span data-i18n="upload_prompt">اسحب صورة أو ملف .vox هنا للرفع (PNG/JPG/.vox)</span>
+              <input id="upload-input" type="file" accept="image/png,image/jpeg,image/webp,.vox" hidden />
+            </div>
+
+            <button id="btn-open-sculta-import" class="btn btn-teal btn-sculta-import" type="button" data-i18n-title="btn_import_sculta_tip" title="استيراد نموذج ثلاثي الأبعاد (.glb) مع ورقة الخامات المغلقة (PBR)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"></path>
+                <polyline points="3 7 12 12 21 7"></polyline>
+                <line x1="12" y1="12" x2="12" y2="22"></line>
+              </svg>
+              <span data-i18n="btn_import_sculta">استيراد Sculta 3D</span>
+            </button>
+          </div>
+
+          <div class="category-filter-pills" id="category-tabs" role="tablist" aria-label="Asset Categories">
+            <button class="cat-pill active" data-category-group="all" type="button" role="tab" aria-selected="true" data-i18n="cat_all">الكل</button>
+            <button class="cat-pill" data-category-group="buildings" type="button" role="tab" aria-selected="false" data-i18n="cat_buildings">المباني</button>
+            <button class="cat-pill" data-category-group="vehicles" type="button" role="tab" aria-selected="false" data-i18n="cat_vehicles">الآليات</button>
+            <button class="cat-pill cat-pill-sculta" data-category-group="sculta3d" type="button" role="tab" aria-selected="false" data-i18n="cat_sculta3d">Sculta 3D</button>
+            <button class="cat-pill cat-pill-vox" data-category-group="vox" type="button" role="tab" aria-selected="false" data-i18n="cat_vox">VOX</button>
+          </div>
+
+          <div class="library-search-row">
+            <input id="library-search" class="cad-input" type="text" data-i18n-placeholder="search_placeholder" placeholder="بحث بالاسم أو المعرّف..." />
+            <select id="lib-faction-select" class="cad-select lib-faction-select" aria-label="Faction filter">
+              <option value="ALL" data-i18n="faction_all_dropdown">كل الفصائل</option>
+              <option value="ATC">ATC</option>
+              <option value="VID">VID</option>
+              <option value="HFS">HFS</option>
+              <option value="UPLOADS" data-i18n="faction_uploads">المرفوعات</option>
+            </select>
+          </div>
+
+          <div class="library-list" id="library-list"></div>
+        </section>
+
+        <div class="pane-splitter pane-splitter-h" id="splitter-lib-parts" role="separator" aria-orientation="horizontal" aria-valuenow="57" aria-valuemin="20" aria-valuemax="80" tabindex="0" data-i18n-title="splitter_lib_parts_tip" title="اسحب لتغيير ارتفاع المكتبة والأجزاء (نقر مزدوج للإعادة)"></div>
+
+        <!-- Unified Layers & Multi-Region 3D Parts -->
+        <section class="parts-pane" id="parts-pane" data-parts-view="scene">
+          <div class="panel-header">
+            <div class="parts-pane-tabs" id="parts-pane-tabs" role="tablist" aria-label="Parts and Kitbash">
+              <button class="parts-pane-tab active" data-parts-view="scene" type="button" role="tab" aria-selected="true">
+                <span data-i18n="parts_tab_scene">المشهد</span>
+                <span class="count-tag" id="parts-count">1</span>
+              </button>
+              <button class="parts-pane-tab" data-parts-view="kitbash" type="button" role="tab" aria-selected="false">
+                <span data-i18n="parts_tab_kitbash">Kitbash</span>
+                <span class="count-tag" id="kitbash-quick-count">0</span>
+              </button>
+            </div>
+            <button id="btn-mobile-part-props" class="btn btn-xs btn-teal mobile-only" type="button" data-i18n="mob_edit_part_props">تعديل خصائص الجزء</button>
+          </div>
+
+          <div class="mobile-part-drill-header mobile-only" id="mobile-part-drill-header" hidden>
+            <button id="btn-mobile-parts-back" class="btn btn-xs mobile-drill-back-btn" type="button">
+              <span class="drill-back-arrow" aria-hidden="true">←</span>
+              <span data-i18n="mob_parts_back">الأجزاء</span>
+            </button>
+            <span class="mobile-drill-title" id="mobile-part-drill-title">--</span>
+          </div>
+          <div class="mobile-part-drill-host mobile-only" id="mobile-part-drill-host" hidden></div>
+
+          <div class="layers-add-bar">
+            <button id="btn-add-layer-modal" class="btn btn-teal btn-sm btn-add-layer" type="button">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="12 2 21 7 12 12 3 7 12 2"></polygon>
+                <polyline points="3 12 12 17 21 12"></polyline>
+                <polyline points="3 17 12 22 21 17"></polyline>
+              </svg>
+              <span data-i18n="btn_add_layer_modal">+ إضافة مجسم كطبقة</span>
+            </button>
+          </div>
+
+          <div class="sculta-parts-banner" id="sculta-parts-banner" hidden>
+            <span class="glb-badge" data-i18n="badge_3d_glb">3D GLB</span>
+            <span data-i18n="sculta_parts_native_hint">أجزاء شبكة GLB ثلاثية الأبعاد (جاهزة للدوران 360°)</span>
+          </div>
+
+          <div class="quick-tpl-bar">
+            <span class="quick-tpl-label" data-i18n="quick_templates">قوالب تقسيم سريعة</span>
+            <div class="quick-tpl-btns">
+              <button id="tpl-defense-turret" class="btn btn-xs" type="button" data-template="defense_turret" data-i18n="tpl_defense_turret">برج دفاع/دبابة</button>
+              <button id="tpl-heli-rotors" class="btn btn-xs" type="button" data-template="heli_rotors" data-i18n="tpl_heli_rotors">مراوح مروحية</button>
+              <button id="tpl-warship-guns" class="btn btn-xs" type="button" data-template="warship_guns" data-i18n="tpl_warship_guns">أبراج سفينة + رادار</button>
+            </div>
+          </div>
+
+          <div class="parts-actions">
+            <button id="btn-part-add-cyl" class="btn btn-xs" type="button" data-i18n="btn_add_cyl">+ أسطوانة</button>
+            <button id="btn-part-add-box" class="btn btn-xs" type="button" data-i18n="btn_add_box">+ صندوق</button>
+          </div>
+
+          <div class="parts-list" id="parts-list"></div>
+          <div class="parts-kitbash-panel" id="parts-kitbash-panel" hidden>
+            <div class="parts-kitbash-hint" data-i18n="kitbash_quick_hint">انقر على أي قطعة لتركيبها مباشرةً مع فوهاتها وارتدادها</div>
+            <div class="parts-kitbash-list" id="parts-kitbash-list"></div>
+          </div>
+        </section>
+      </aside>
+
+      <div class="pane-splitter pane-splitter-v workspace-splitter" id="splitter-sidebar-start" role="separator" aria-orientation="vertical" aria-valuenow="280" aria-valuemin="210" aria-valuemax="440" tabindex="0" data-i18n-title="splitter_sidebar_start_tip" title="اسحب لتغيير عرض المكتبة والأجزاء (نقر مزدوج للإعادة)"></div>
+
+      <!-- CENTER STAGE: Split/Tabbed Dual Workspace + GPU HUD -->
+      <section class="center-stage">
+        <div class="stage-body" id="stage-body" data-mode="split">
+          <!-- PANE A: WYSIWYG 360° Sprite-Stacking Viewport -->
+          <div class="viewport-pane" data-vp-mob-tab="view">
+            <div class="vp-quickbar" id="vp-quickbar">
+              <div class="vp-quickbar-main">
+                <div class="seg-group" id="vp-map-modes">
+                  <button class="seg-btn active" data-map-mode="final" type="button" data-i18n="map_final_short" data-i18n-title="map_final">نهائي</button>
+                  <button class="seg-btn" data-map-mode="diffuse" type="button" data-i18n="map_diffuse_short" data-i18n-title="map_diffuse">لون</button>
+                  <button class="seg-btn" data-map-mode="normal" type="button" data-i18n="map_normal_short" data-i18n-title="map_normal">نورمال</button>
+                  <button class="seg-btn" data-map-mode="emissive" type="button" data-i18n="map_emissive_short" data-i18n-title="map_emissive">توهج</button>
+                  <button class="seg-btn" data-map-mode="team" type="button" data-i18n="map_team_short" data-i18n-title="map_team">فريق</button>
+                </div>
+
+                <div class="mini-slider">
+                  <span data-i18n="pitch_label">الميل</span>
+                  <input id="vp-pitch" type="range" min="20" max="75" step="1" value="45" />
+                  <span class="val" id="vp-pitch-val">45°</span>
+                </div>
+
+                <div class="mini-slider">
+                  <span class="vp-zoom-lbl" data-i18n="zoom_label">تكبير</span>
+                  <button id="vp-zoom-out" class="btn btn-xs" type="button">−</button>
+                  <span class="val" id="vp-zoom-val" style="min-width:28px;text-align:center;">2×</span>
+                  <button id="vp-zoom-in" class="btn btn-xs" type="button">+</button>
+                </div>
+
+                <div class="seg-group seg-group-xs vp-yaw-snap" id="vp-yaw-snap" role="group" aria-label="Angle Snap" data-i18n-title="yaw_snap_tip" title="قفل زوايا الدوران (حر / 8 اتجاهات / 16 اتجاهاً)">
+                  <button class="seg-btn active" data-yaw-snap="0" type="button" data-i18n="yaw_snap_free">حر</button>
+                  <button class="seg-btn" data-yaw-snap="8" type="button">8×</button>
+                  <button class="seg-btn" data-yaw-snap="16" type="button">16×</button>
+                </div>
+              </div>
+
+              <div class="vp-quickbar-end">
+                <button id="btn-vp-compare-ab" class="btn btn-xs vp-compare-ab-btn" type="button" disabled data-shortcut="B" data-i18n="btn_compare_ab" data-i18n-title="btn_compare_ab_tip" title="اضغط مطوّلاً (أو مفتاح B) للمقارنة الفورية مع آخر نسخة مخبوزة">A/B</button>
+                <button id="btn-reset-cam" class="btn btn-xs btn-icon" type="button" data-i18n-title="reset_camera" data-shortcut="Home" aria-label="Reset camera" title="إعادة ضبط الكاميرا">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 10.5L12 3l9 7.5"></path>
+                    <path d="M5 9.5V20a1 1 0 0 0 1 1h4v-5h4v5h4a1 1 0 0 0 1-1V9.5"></path>
+                  </svg>
+                </button>
+                <button id="btn-vp-panel-shading" class="btn btn-xs vp-panel-toggle" type="button" data-vp-panel="shading" aria-expanded="false" aria-controls="vp-panel-shading">
+                  <span data-i18n="vp_panel_shading">التظليل</span>
+                  <span class="vp-dot" id="vp-dot-shading" aria-hidden="true"></span>
+                </button>
+                <button id="btn-vp-panel-overlays" class="btn btn-xs vp-panel-toggle" type="button" data-vp-panel="overlays" aria-expanded="false" aria-controls="vp-panel-overlays">
+                  <span data-i18n="vp_panel_overlays">التراكبات</span>
+                  <span class="vp-dot" id="vp-dot-overlays" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+
+            <div class="vp-canvas-wrap" id="vp-canvas-wrap">
+              <canvas id="viewport-canvas"></canvas>
+              <div class="vp-compare-badge" id="vp-compare-badge" hidden data-i18n="compare_ab_active">A · السابق</div>
+              <button class="vp-pip-lens" id="vp-pip-lens" type="button" hidden data-i18n-title="pip_cycle_ground_tip" title="انقر لتبديل أرضية الاختبار (صحراء / خرسانة / ليل / استوديو)">
+                <canvas id="vp-pip-canvas" width="108" height="108"></canvas>
+                <span class="vp-pip-badge" id="vp-pip-badge">1:1 · صحراء</span>
+              </button>
+              <div class="vp-zrail" id="vp-zrail" role="slider" tabindex="0" aria-orientation="vertical" aria-valuemin="1" aria-valuemax="36" aria-valuenow="36" data-i18n-title="zrail_tip" title="اسحب عمودياً لفحص الشرائح Z · نقر مزدوج للإعادة">
+                <div class="vp-zrail-readout" id="vp-zrail-readout">36/36</div>
+                <button id="btn-zrail-edit-slice" class="vp-zrail-action-btn" type="button" aria-label="Edit current Z slice" data-i18n-title="zrail_edit_slice_tip" title="تعديل البكسل المباشر على هذه الشريحة">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 20h9"></path>
+                    <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+                  </svg>
+                </button>
+                <button id="vp-zrail-patch-warn" class="vp-zrail-warn-btn" type="button" hidden aria-label="Slice patch mismatch" data-i18n-title="slice_warn_badge_tip" title="عدم تطابق بصمة التهيئة مع الرقع المحفوظة — انقر للمعالجة">!</button>
+                <div class="vp-zrail-track" id="vp-zrail-track">
+                  <div class="vp-zrail-fill" id="vp-zrail-fill"></div>
+                  <div class="vp-zrail-part-band" id="vp-zrail-part-band" hidden></div>
+                  <div class="vp-zrail-ticks" id="vp-zrail-ticks"></div>
+                  <div class="vp-zrail-thumb" id="vp-zrail-thumb"></div>
+                </div>
+                <span class="vp-zrail-lbl">Z</span>
+              </div>
+              <div class="vp-mob-map-wrap mobile-only" id="vp-mob-map-wrap">
+                <button id="btn-mobile-map-mode" class="btn btn-sm vp-mob-fab vp-mob-map-btn" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="vp-mobile-map-menu" data-map-active="final" data-i18n-title="mob_map_mode_tip" title="تبديل خريطة العرض">
+                  <span class="vp-mob-map-dot" id="vp-mob-map-dot" aria-hidden="true"></span>
+                  <span id="vp-mob-map-label" data-i18n="map_final_short">نهائي</span>
+                  <span class="vp-mob-map-caret" aria-hidden="true">▾</span>
+                </button>
+                <div class="vp-mob-map-menu" id="vp-mobile-map-menu" role="menu" hidden>
+                  <button class="vp-mob-map-opt active" type="button" role="menuitemradio" aria-checked="true" data-mob-map-mode="final" data-i18n="map_final_short">نهائي</button>
+                  <button class="vp-mob-map-opt" type="button" role="menuitemradio" aria-checked="false" data-mob-map-mode="diffuse" data-i18n="map_diffuse_short">لون</button>
+                  <button class="vp-mob-map-opt" type="button" role="menuitemradio" aria-checked="false" data-mob-map-mode="normal" data-i18n="map_normal_short">نورمال</button>
+                  <button class="vp-mob-map-opt" type="button" role="menuitemradio" aria-checked="false" data-mob-map-mode="emissive" data-i18n="map_emissive_short">توهج</button>
+                  <button class="vp-mob-map-opt" type="button" role="menuitemradio" aria-checked="false" data-mob-map-mode="team" data-i18n="map_team_short">فريق</button>
+                </div>
+              </div>
+              <div class="vp-overlay-info">
+                <div class="vp-telemetry" id="vp-telemetry">YAW 35° · PITCH 45° · INT 2×</div>
+                <div class="sculta-status-pill" id="sculta-status-pill" hidden>
+                  <span class="sculta-pill-dot" aria-hidden="true"></span>
+                  <span id="sculta-status-text"></span>
+                </div>
+              </div>
+              <div class="vp-drag-mode-wrap" id="vp-drag-mode-wrap" hidden>
+                <div class="vp-drag-mode-bar" id="vp-drag-mode-bar" role="group" aria-label="Drag Mode">
+                  <button id="vp-drag-camera" data-drag-mode="camera" class="btn btn-xs active" type="button" data-i18n="drag_mode_camera">كاميرا</button>
+                  <button id="vp-drag-layer" data-drag-mode="layer" class="btn btn-xs" type="button" data-i18n="drag_mode_layer" hidden>طبقة</button>
+                  <button id="vp-drag-pivot" data-drag-mode="pivot" class="btn btn-xs" type="button" data-i18n="drag_mode_pivot" hidden>محور</button>
+                  <button id="vp-drag-socket" data-drag-mode="socket" class="btn btn-xs" type="button" data-i18n="drag_mode_socket" hidden>نقطة</button>
+                </div>
+                <div class="vp-socket-z-pill" id="vp-socket-z-pill" hidden>
+                  <span data-i18n="lbl_socket_z_short">ارتفاع Z</span>
+                  <input id="vp-socket-z-slider" type="range" min="-60" max="260" step="1" value="0" />
+                  <span class="val" id="vp-socket-z-val">0px</span>
+                </div>
+              </div>
+              <div class="vp-mobile-fab-cluster">
+                <button id="btn-mobile-vp-controls" class="btn btn-sm vp-mob-fab mobile-only" type="button">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line>
+                    <line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line>
+                    <line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line>
+                    <line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line>
+                    <line x1="17" y1="16" x2="23" y2="16"></line>
+                  </svg>
+                  <span data-i18n="mob_vp_display">العرض</span>
+                  <span class="vp-dot" id="mob-vp-dot" aria-hidden="true"></span>
+                </button>
+                <button id="btn-mobile-reset-cam" class="btn btn-sm btn-icon vp-mob-fab mobile-only" type="button" aria-label="Reset camera" data-i18n-title="reset_camera" title="إعادة ضبط الكاميرا">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="1 4 1 10 7 10"></polyline>
+                    <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+                  </svg>
+                </button>
+                <button id="btn-mobile-auto-anim" class="btn btn-sm btn-icon vp-mob-fab mobile-only" type="button" hidden aria-label="Auto-sweep" data-i18n-title="auto_motion" title="تحريك الأجزاء">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+                    <path d="M21 3v5h-5"></path>
+                  </svg>
+                </button>
+                <button id="btn-fullscreen" class="btn btn-sm btn-icon vp-mob-fab vp-fullscreen-btn" type="button" aria-label="Fullscreen" aria-pressed="false" data-i18n-title="btn_fullscreen_enter" title="ملء الشاشة">
+                  <svg class="fs-icon-enter" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="15 3 21 3 21 9"></polyline>
+                    <polyline points="9 21 3 21 3 15"></polyline>
+                    <line x1="21" y1="3" x2="14" y2="10"></line>
+                    <line x1="3" y1="21" x2="10" y2="14"></line>
+                  </svg>
+                  <svg class="fs-icon-exit" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                    <polyline points="4 14 10 14 10 20"></polyline>
+                    <polyline points="20 10 14 10 14 4"></polyline>
+                    <line x1="14" y1="10" x2="21" y2="3"></line>
+                    <line x1="3" y1="21" x2="10" y2="14"></line>
+                  </svg>
+                </button>
+              </div>
+              <div class="vp-empty-msg" id="vp-empty-msg">
+                <span data-i18n="no_asset">اختر أصلاً للبدء</span>
+                <span class="vp-telemetry" id="stage-hint" data-i18n="viewport_hint">اسحب للتدوير 360° · عجلة الفأرة للتكبير · انقر مرتين لإعادة الضبط</span>
+              </div>
+            </div>
+
+            <div class="vp-mobile-drawer-tabs mobile-only" id="vp-mobile-drawer-tabs" role="tablist">
+              <button class="vp-mob-tab-btn active" type="button" data-vp-mob-tab="view" role="tab" aria-selected="true" data-i18n="vp_mob_tab_view">عرض</button>
+              <button class="vp-mob-tab-btn" type="button" data-vp-mob-tab="motion" role="tab" aria-selected="false" data-i18n="vp_mob_tab_motion">حركة</button>
+              <button class="vp-mob-tab-btn" type="button" data-vp-mob-tab="shading" role="tab" aria-selected="false">
+                <span data-i18n="vp_mob_tab_shading">تظليل</span>
+                <span class="vp-dot" id="vp-mob-dot-shading" aria-hidden="true"></span>
+              </button>
+              <button class="vp-mob-tab-btn" type="button" data-vp-mob-tab="overlays" role="tab" aria-selected="false">
+                <span data-i18n="vp_mob_tab_overlays">تراكبات</span>
+                <span class="vp-dot" id="vp-mob-dot-overlays" aria-hidden="true"></span>
+              </button>
+            </div>
+
+            <div class="vp-panels" id="vp-panels">
+              <aside class="vp-panel" id="vp-panel-shading" data-vp-panel-id="shading" hidden>
+                <header class="vp-panel-head">
+                  <span class="vp-panel-title" data-i18n="vp_panel_shading">التظليل</span>
+                  <button id="btn-vp-reset-shading" class="btn btn-xs vp-panel-reset" type="button" data-vp-panel-reset="shading" disabled data-i18n="vp_panel_reset" data-i18n-title="vp_panel_reset_tip">↺ افتراضي</button>
+                  <button class="btn btn-xs btn-icon vp-panel-pin" type="button" data-vp-panel-pin="shading" aria-pressed="false" data-i18n-title="vp_panel_pin" aria-label="Pin panel"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"></line><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path></svg></button>
+                  <button class="btn btn-xs btn-icon vp-panel-close" type="button" data-vp-panel-close="shading" aria-label="Close">✕</button>
+                </header>
+                <div class="vp-panel-body">
+                  <div class="vp-panel-group">
+                    <span class="vp-field-lbl" data-i18n="vp_lbl_team_preview">لون الفريق للمعاينة</span>
+                    <div class="swatch-row" id="team-swatches">
+                      <button class="swatch-btn swatch-original active" data-team="original" type="button" data-i18n-title="team_original" title="Original"></button>
+                      <button class="swatch-btn" data-team="cyan" style="background:#2ec4d6" type="button" data-i18n-title="team_cyan" title="Cyan"></button>
+                      <button class="swatch-btn" data-team="red" style="background:#dc4437" type="button" data-i18n-title="team_red" title="Red"></button>
+                      <button class="swatch-btn" data-team="blue" style="background:#3b82f6" type="button" data-i18n-title="team_blue" title="Blue"></button>
+                      <button class="swatch-btn" data-team="gold" style="background:#e5a823" type="button" data-i18n-title="team_gold" title="Gold"></button>
+                      <button class="swatch-btn" data-team="green" style="background:#2ea865" type="button" data-i18n-title="team_green" title="Green"></button>
+                      <button class="swatch-btn" data-team="olive" style="background:#7a8f46" type="button" data-i18n-title="team_olive" title="Olive"></button>
+                    </div>
+                  </div>
+
+                  <div class="vp-panel-toggles">
+                    <button id="vp-crisp-toggle" class="btn btn-xs active" type="button" data-i18n="pixel_sharp" data-i18n-title="pixel_sharp_tip" title="مخزن بكسل 1:1 مع تكبير عددي صحيح (1×..6×) بدون تشويش">بكسل حاد</button>
+                    <button id="vp-sun-toggle" class="btn btn-xs active" type="button" data-i18n="dynamic_sun">شمس حية</button>
+                  </div>
+
+                  <div class="mini-slider">
+                    <span data-i18n="sun_angle">زاوية الشمس</span>
+                    <input id="vp-sun-az" type="range" min="0" max="360" step="1" value="45" />
+                    <span class="val" id="vp-sun-az-val">45°</span>
+                  </div>
+
+                  <div class="seg-group seg-group-xs vp-shadow-mode" id="vp-shadow-mode" role="group" aria-label="Shadow Mode">
+                    <button class="seg-btn active" type="button" data-shadow-mode="projected" data-i18n="shadow_projected" data-i18n-title="tip_shadow_projected" title="ظل أرضي مُسقَط حقيقي باتجاه الشمس">ظل مُسقَط</button>
+                    <button class="seg-btn" type="button" data-shadow-mode="oval" data-i18n="shadow_oval">بيضاوي</button>
+                    <button class="seg-btn" type="button" data-shadow-mode="off" data-i18n="shadow_off">بلا ظل</button>
+                  </div>
+
+                  <div class="seg-group seg-group-xs vp-ground-chips" id="vp-ground-themes" role="group" aria-label="Ground Backdrop">
+                    <button class="seg-btn ground-chip active" data-ground-theme="studio" type="button" data-i18n-title="ground_studio_tip" title="خلفية استوديو داكنة"><span class="ground-dot" style="background:#121214"></span><span data-i18n="ground_studio">استوديو</span></button>
+                    <button class="seg-btn ground-chip" data-ground-theme="desert" type="button" data-i18n-title="ground_desert_tip" title="أرضية صحراوية رملية RTS"><span class="ground-dot" style="background:#b89c72"></span><span data-i18n="ground_desert">صحراء</span></button>
+                    <button class="seg-btn ground-chip" data-ground-theme="concrete" type="button" data-i18n-title="ground_concrete_tip" title="بلاط خرساني لقاعدة RTS"><span class="ground-dot" style="background:#5d646b"></span><span data-i18n="ground_concrete">خرسانة</span></button>
+                    <button class="seg-btn ground-chip" data-ground-theme="night" type="button" data-i18n-title="ground_night_tip" title="أرضية فولاذية ليلية لإبراز التوهج"><span class="ground-dot" style="background:#1a2330"></span><span data-i18n="ground_night">ليل</span></button>
+                  </div>
+                </div>
+              </aside>
+
+              <aside class="vp-panel" id="vp-panel-overlays" data-vp-panel-id="overlays" hidden>
+                <header class="vp-panel-head">
+                  <span class="vp-panel-title" data-i18n="vp_panel_overlays">التراكبات</span>
+                  <button id="btn-vp-reset-overlays" class="btn btn-xs vp-panel-reset" type="button" data-vp-panel-reset="overlays" disabled data-i18n="vp_panel_reset" data-i18n-title="vp_panel_reset_tip">↺ افتراضي</button>
+                  <button class="btn btn-xs btn-icon vp-panel-pin" type="button" data-vp-panel-pin="overlays" aria-pressed="false" data-i18n-title="vp_panel_pin" aria-label="Pin panel"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"></line><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path></svg></button>
+                  <button class="btn btn-xs btn-icon vp-panel-close" type="button" data-vp-panel-close="overlays" aria-label="Close">✕</button>
+                </header>
+                <div class="vp-panel-body">
+                  <div class="vp-chip-cluster" id="vp-outline-cluster">
+                    <span class="vp-mini-lbl" data-i18n="outline_label">حدود</span>
+                    <div class="swatch-row swatch-row-inline" id="vp-outline-swatches">
+                      <button class="swatch-btn swatch-off" data-outline="off" type="button" data-i18n-title="outline_off" title="بدون حدود"></button>
+                      <button class="swatch-btn swatch-dark active" data-outline="dark" style="background:#0b0e14" type="button" data-i18n-title="outline_dark" title="حدود داكنة (#0b0e14)"></button>
+                      <button class="swatch-btn" data-outline="select" style="background:#2ee86c" type="button" data-i18n-title="outline_select" title="تحديد صديق (أخضر RTS)"></button>
+                      <button class="swatch-btn" data-outline="enemy" style="background:#ff4242" type="button" data-i18n-title="outline_enemy" title="هدف معادٍ (أحمر)"></button>
+                      <button class="swatch-btn" data-outline="amber" style="background:#f5a623" type="button" data-i18n-title="outline_amber" title="تمييز كهرماني"></button>
+                    </div>
+                    <div class="seg-group seg-group-xs" id="vp-outline-modes">
+                      <button class="seg-btn active" data-outline-mode="4n" type="button" data-i18n-title="outline_4n_tip" title="حدود 4-جيران حادة (1 بكسل)">4n</button>
+                      <button class="seg-btn" data-outline-mode="8n" type="button" data-i18n-title="outline_8n_tip" title="حدود 8-جيران مع الأقطار">8n</button>
+                    </div>
+                  </div>
+
+                  <div class="vp-panel-toggles">
+                    <button id="vp-hide-upper" class="btn btn-xs" type="button" data-i18n="hide_upper_parts">إخفاء الأجزاء العلوية</button>
+                    <button id="vp-sockets-toggle" class="btn btn-xs" type="button" data-i18n="btn_show_sockets" data-i18n-title="tip_show_sockets" title="إظهار دبابيس نقاط الربط">نقاط الربط</button>
+                    <button id="vp-vfx-toggle" class="btn btn-xs" type="button" data-i18n="btn_vfx_preview" data-i18n-title="tip_vfx_preview" title="معاينة دخان العادم وهالة الأضواء">معاينة VFX</button>
+                    <button id="vp-scale-cube-toggle" class="btn btn-xs" type="button" data-i18n="btn_scale_cube" data-i18n-title="tip_scale_cube" title="إظهار مكعب مرجع مقياس RTS بجانب المجسم">مرجع مقياس</button>
+                    <button id="vp-pip-toggle" class="btn btn-xs" type="button" aria-pressed="false" data-i18n="btn_pip_preview" data-i18n-title="tip_pip_preview" title="معاينة 1:1 بحجم اللعبة الفعلي فوق أرضية اختبار مستقلة">عدسة 1:1</button>
+                  </div>
+
+                  <div class="vp-toolbar-group vp-scale-cube-bar" id="vp-scale-cube-bar" hidden>
+                    <div class="seg-group seg-group-xs vp-scale-cube-presets" id="vp-scale-cube-presets" role="group" aria-label="Scale Cube Presets">
+                      <button class="seg-btn" data-cube-preset="64" type="button">64px</button>
+                      <button class="seg-btn active" data-cube-preset="128" type="button">128px</button>
+                      <button class="seg-btn" data-cube-preset="256" type="button">256px</button>
+                      <button class="seg-btn" data-cube-preset="custom" type="button" data-i18n="scale_cube_custom">مخصص</button>
+                    </div>
+
+                    <div class="vp-scale-cube-custom" id="vp-scale-cube-custom" hidden>
+                      <label class="vp-cube-dim-field"><span>W</span><input id="vp-cube-w" class="cad-input" type="number" min="16" max="512" step="8" value="128" /></label>
+                      <label class="vp-cube-dim-field"><span>D</span><input id="vp-cube-d" class="cad-input" type="number" min="16" max="512" step="8" value="128" /></label>
+                      <label class="vp-cube-dim-field"><span>H</span><input id="vp-cube-h" class="cad-input" type="number" min="16" max="512" step="8" value="96" /></label>
+                    </div>
+
+                    <div class="mini-slider">
+                      <span data-i18n="scale_cube_gap">مسافة</span>
+                      <input id="vp-cube-offset" type="range" min="0" max="240" step="4" value="16" />
+                      <span class="val" id="vp-cube-offset-val">+16px</span>
+                    </div>
+
+                    <div class="mini-slider">
+                      <span data-i18n="scale_cube_opacity">شفافية</span>
+                      <input id="vp-cube-opacity" type="range" min="0.1" max="0.85" step="0.05" value="0.35" />
+                      <span class="val" id="vp-cube-opacity-val">35%</span>
+                    </div>
+                  </div>
+                </div>
+              </aside>
+            </div>
+
+            <div class="vp-playback-bar" id="vp-playback-bar" data-timeline-mode="restack">
+              <div class="vp-toolbar-group vp-timeline-group">
+                <div class="seg-group seg-group-xs" id="vp-timeline-mode" role="group" aria-label="Timeline Mode">
+                  <button class="seg-btn active" data-timeline-mode="restack" type="button" data-i18n="timeline_restack">بناء-هدم</button>
+                  <button class="seg-btn" data-timeline-mode="spread" type="button" data-i18n="timeline_spread">تباعد</button>
+                </div>
+                <button id="vp-timeline-play" class="btn btn-xs btn-icon" type="button" data-shortcut="Space" data-i18n-title="timeline_play_tip" aria-label="Play or pause"><span id="vp-timeline-glyph" aria-hidden="true">▶</span></button>
+                <div class="mini-slider vp-timeline-slider-wrap">
+                  <input id="vp-timeline-scrubber" type="range" min="0" max="1" step="0.01" value="1" data-i18n-title="timeline_scrubber_tip" />
+                  <span class="val" id="vp-timeline-val">100%</span>
+                </div>
+                <button id="vp-restack-reveal" class="btn btn-xs" type="button" data-i18n="restack_reveal" data-i18n-title="restack_reveal_tip" title="إظهار الطبقات تدريجياً مع الارتفاع أثناء التكديس">كشف تدريجي</button>
+              </div>
+
+              <button id="vp-auto-anim" class="btn btn-xs" type="button" data-i18n="auto_motion">تحريك الأجزاء</button>
+
+              <div class="vp-toolbar-group vp-articulation-group" id="vp-articulation-group">
+                <div class="mini-slider">
+                  <span data-i18n="turret_angle">زاوية البرج</span>
+                  <input id="vp-turret-angle" type="range" min="-180" max="180" step="1" value="0" />
+                  <span class="val" id="vp-turret-val">0°</span>
+                </div>
+              </div>
+
+              <div class="vp-toolbar-group vp-weapon-test-group">
+                <button id="vp-test-fire" class="btn btn-xs" type="button" data-i18n-title="tip_test_fire" title="تجربة إطلاق وارتداد السلاح"><span aria-hidden="true">⚡</span> <span data-i18n="btn_test_fire">إطلاق</span></button>
+                <button id="vp-test-fire-burst" class="btn btn-xs" type="button" data-i18n="btn_test_fire_burst" data-i18n-title="tip_test_fire_burst" title="إطلاق رشّ مستمر">رشّ</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="stage-splitter" id="stage-splitter" role="separator" aria-orientation="horizontal" aria-valuenow="65" aria-valuemin="20" aria-valuemax="85" tabindex="0" data-i18n-title="splitter_tip"></div>
+
+          <!-- PANE B: Interactive 4-View Inspector & Mask Studio -->
+          <div class="inspector-pane">
+            <div class="insp-toolbar">
+              <div class="seg-group" id="insp-tool-modes">
+                <button class="seg-btn active" data-tool-mode="preflight" type="button" data-i18n="tool_preflight">فحص وتهيئة</button>
+                <button class="seg-btn" data-tool-mode="cavity" type="button" data-i18n="tool_cavity">قناع التفريغ</button>
+                <button class="seg-btn" data-tool-mode="emissive_team" type="button" data-i18n="tool_emissive_team">التوهج والفريق</button>
+                <button class="seg-btn" data-tool-mode="parts" type="button" data-i18n="tool_parts">الأجزاء 3D</button>
+              </div>
+
+              <div class="insp-zoom-controls" id="insp-zoom-controls">
+                <button id="btn-insp-pan" class="brush-pill insp-pan-btn" type="button" data-i18n-title="insp_pan_mode_tip" title="وضع سحب وتحريك الصورة المكبّرة (أو بإصبعين / زر المسافة Space)">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 11V6a2 2 0 0 0-4 0v4" />
+                    <path d="M14 10V4a2 2 0 0 0-4 0v6" />
+                    <path d="M10 10.5V6a2 2 0 0 0-4 0v8" />
+                    <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-5.9-2.4L3.3 16a2 2 0 0 1 2.9-2.7L8 15" />
+                  </svg>
+                  <span data-i18n="insp_pan_mode">تحريك</span>
+                </button>
+                <div class="seg-group insp-zoom-stepper" id="insp-zoom-btns">
+                  <button class="seg-btn insp-zoom-step-btn" id="btn-insp-zoom-out" type="button" data-i18n-title="insp_zoom_out_tip" title="تصغير الصورة" aria-label="Zoom out">−</button>
+                  <button class="seg-btn insp-zoom-readout-btn" id="btn-insp-zoom-readout" type="button" data-i18n-title="insp_zoom_cycle_tip" title="انقر للتبديل السريع (2× · 4× · 8× · ملء)">Fit</button>
+                  <button class="seg-btn insp-zoom-step-btn" id="btn-insp-zoom-in" type="button" data-i18n-title="insp_zoom_in_tip" title="تكبير الصورة (حتى 12×)" aria-label="Zoom in">+</button>
+                  <button class="seg-btn active" id="btn-insp-zoom-fit" data-zoom="fit" type="button" data-i18n="insp_zoom_fit" data-i18n-title="insp_zoom_fit_tip" title="إعادة احتواء الصورة بالكامل">ملء</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Contextual Sub-Toolbar -->
+            <div class="insp-subbar">
+              <!-- Mode 1: Pre-Flight -->
+              <div class="subbar-group active" data-subbar="preflight">
+                <label class="param-inline-check" style="gap:6px;">
+                  <input id="pf-clean-bg" class="cad-check" type="checkbox" />
+                  <span data-i18n="pf_clean_bg">إزالة الخلفية</span>
+                </label>
+                <label class="param-inline-check" style="gap:6px;">
+                  <input id="pf-clean-holes" class="cad-check" type="checkbox" checked />
+                  <span data-i18n="pf_clean_holes">تنظيف فتحات السماء (الجانبية)</span>
+                </label>
+                <div class="inline-field">
+                  <label for="pf-side-nose" data-i18n="pf_side_nose">اتجاه مقدمة SIDE</label>
+                  <select id="pf-side-nose" class="cad-select" style="padding:2px 6px;font-size:11px;">
+                    <option value="left" data-i18n="pf_nose_left">يسار</option>
+                    <option value="right" data-i18n="pf_nose_right">يمين</option>
+                  </select>
+                </div>
+                <button id="btn-auto-align-fb" class="btn btn-teal btn-xs" type="button" data-i18n="btn_auto_align_fb" data-i18n-title="btn_auto_align_fb_tip" title="محاذاة تلقائية للواجهة الخلفية BACK مع الواجهة الأمامية FRONT لتصحيح إزاحة الأبراج العلوية">محاذاة تلقائية F/B</button>
+                <button id="pf-reset-offsets" class="btn btn-xs" type="button" data-i18n="pf_reset_offsets">تصفير الإزاحات</button>
+                <span class="count-tag" id="pf-status-badge">--</span>
+              </div>
+
+              <!-- Mode 2: Cavity Mask -->
+              <div class="subbar-group" data-subbar="cavity">
+                <div class="subbar-zone subbar-zone-what">
+                  <div class="seg-group seg-group-xs cav-brush-group" role="group" aria-label="Cavity Brush">
+                    <button class="seg-btn active" data-cav-brush="relief" type="button" data-i18n-title="brush_relief" title="تجويف غائر (أزرق)">
+                      <span class="dot-swatch" style="background:#288cff"></span>
+                      <span data-i18n="brush_relief_short">غائر</span>
+                    </button>
+                    <button class="seg-btn" data-cav-brush="through" type="button" data-i18n-title="brush_through" title="ثقب نافذ (أحمر)">
+                      <span class="dot-swatch" style="background:#ff3737"></span>
+                      <span data-i18n="brush_through_short">نافذ</span>
+                    </button>
+                    <button class="seg-btn" data-cav-brush="lock" type="button" data-i18n-title="brush_lock" title="تثبيت مصمت (أخضر)">
+                      <span class="dot-swatch" style="background:#28dc50"></span>
+                      <span data-i18n="brush_lock_short">تثبيت</span>
+                    </button>
+                    <button class="seg-btn" data-cav-brush="eraser" type="button" data-i18n="brush_eraser" data-i18n-title="brush_eraser" title="ممحاة">ممحاة</button>
+                  </div>
+                  <div class="subbar-menu-wrap">
+                    <button id="btn-cav-actions-menu" class="btn btn-xs subbar-menu-btn" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="cav-actions-menu" data-i18n="cav_actions_menu">تلقائي / مسح ▾</button>
+                    <div id="cav-actions-menu" class="subbar-dropdown-menu" role="menu" hidden>
+                      <button id="btn-suggest-cavity" class="dropdown-item" type="button" role="menuitem" data-i18n="btn_suggest_cavity">كشف التجاويف المقترحة</button>
+                      <button id="btn-clear-cavity" class="dropdown-item dropdown-item-danger" type="button" role="menuitem" data-i18n="btn_clear_mask">مسح القناع</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="cav-suggest-confirm" id="cav-suggest-confirm" hidden>
+                  <span class="count-tag" id="suggest-stats" style="display:none;"></span>
+                  <button id="btn-accept-suggestion" class="btn btn-primary btn-xs" type="button" disabled data-i18n="btn_accept_suggestion">اعتماد المقترح</button>
+                  <button id="btn-clear-suggestion" class="btn btn-xs" type="button" disabled data-i18n="btn_clear_suggestion">مسح المقترح</button>
+                </div>
+                <div class="subbar-zone subbar-zone-how">
+                  <div class="seg-group seg-group-xs mask-shape-group" role="group" aria-label="Mask Drawing Tool">
+                    <button class="seg-btn active" data-mask-shape="brush" type="button" data-i18n="shape_brush" data-i18n-title="shape_brush_tip">فرشاة</button>
+                    <button class="seg-btn" data-mask-shape="wand" type="button" data-i18n="shape_wand" data-i18n-title="shape_wand_tip">عصا سحرية</button>
+                    <button class="seg-btn" data-mask-shape="rect" type="button" data-i18n="shape_rect" data-i18n-title="shape_rect_tip">مستطيل</button>
+                    <button class="seg-btn" data-mask-shape="polygon" type="button" data-i18n="shape_polygon" data-i18n-title="shape_polygon_tip">مضلع</button>
+                  </div>
+                  <button class="brush-pill mask-mirror-btn" data-mask-mirror="1" type="button" aria-pressed="false" data-i18n="mask_mirror_lr" data-i18n-title="mask_mirror_lr_tip">تماثل L/R</button>
+                  <div class="mini-slider mask-brush-size-wrap">
+                    <span data-i18n="brush_size">الفرشاة</span>
+                    <input id="cav-brush-size" type="range" min="1" max="20" step="1" value="5" style="width:62px;" />
+                    <span class="val" id="cav-brush-val" style="min-width:24px;">5px</span>
+                  </div>
+                  <div class="mini-slider mask-wand-tol-wrap" hidden>
+                    <span data-i18n="wand_tolerance">التسامح</span>
+                    <input id="cav-wand-tol" data-wand-tol="1" type="range" min="4" max="60" step="1" value="18" style="width:62px;" />
+                    <span class="val" id="cav-wand-tol-val" data-wand-tol-val="1" style="min-width:24px;">18</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Mode 3: Emissive / Team -->
+              <div class="subbar-group" data-subbar="emissive_team">
+                <div class="subbar-zone subbar-zone-what">
+                  <div class="seg-group seg-group-xs et-channel-group" id="et-channel-group" role="group" aria-label="Mask Channel">
+                    <button class="seg-btn active" data-et-channel="emissive" type="button">
+                      <span class="dot-swatch" style="background:#ffdc28"></span>
+                      <span data-i18n="et_ch_emissive">توهج</span>
+                    </button>
+                    <button class="seg-btn" data-et-channel="team" type="button">
+                      <span class="dot-swatch" style="background:#eb3cdc"></span>
+                      <span data-i18n="et_ch_team">فريق</span>
+                    </button>
+                  </div>
+                  <div class="seg-group seg-group-xs et-action-group" id="et-action-group" role="group" aria-label="Channel Action">
+                    <button class="seg-btn" data-et-action="add" type="button" data-i18n="et_act_add">رسم</button>
+                    <button class="seg-btn" data-et-action="erase" type="button" data-i18n="et_act_erase">حذف</button>
+                    <button class="seg-btn active" data-et-action="eyedrop" type="button" data-i18n="et_act_eyedrop">قطارة</button>
+                    <button class="seg-btn" data-et-action="eraser" type="button" data-i18n="brush_eraser">ممحاة</button>
+                  </div>
+                  <span class="eyedrop-readout" id="eyedrop-readout">
+                    <span class="dot-swatch" id="eyedrop-swatch" style="background:#38b2ac"></span>
+                    <span id="eyedrop-hsv">HSV --</span>
+                  </span>
+                  <div class="subbar-menu-wrap">
+                    <button id="btn-et-actions-menu" class="btn btn-xs subbar-menu-btn" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="et-actions-menu" data-i18n="et_actions_menu">مسح ▾</button>
+                    <div id="et-actions-menu" class="subbar-dropdown-menu" role="menu" hidden>
+                      <button id="btn-clear-et" class="dropdown-item dropdown-item-danger" type="button" role="menuitem" data-i18n="btn_clear_mask">مسح القناع</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="subbar-zone subbar-zone-how">
+                  <div class="seg-group seg-group-xs mask-shape-group" role="group" aria-label="Mask Drawing Tool">
+                    <button class="seg-btn active" data-mask-shape="brush" type="button" data-i18n="shape_brush" data-i18n-title="shape_brush_tip">فرشاة</button>
+                    <button class="seg-btn" data-mask-shape="wand" type="button" data-i18n="shape_wand" data-i18n-title="shape_wand_tip">عصا سحرية</button>
+                    <button class="seg-btn" data-mask-shape="rect" type="button" data-i18n="shape_rect" data-i18n-title="shape_rect_tip">مستطيل</button>
+                    <button class="seg-btn" data-mask-shape="polygon" type="button" data-i18n="shape_polygon" data-i18n-title="shape_polygon_tip">مضلع</button>
+                  </div>
+                  <button class="brush-pill mask-mirror-btn" data-mask-mirror="1" type="button" aria-pressed="false" data-i18n="mask_mirror_lr" data-i18n-title="mask_mirror_lr_tip">تماثل L/R</button>
+                  <div class="mini-slider mask-brush-size-wrap">
+                    <span data-i18n="brush_size">الفرشاة</span>
+                    <input id="et-brush-size" type="range" min="1" max="20" step="1" value="5" style="width:58px;" />
+                    <span class="val" id="et-brush-val" style="min-width:24px;">5px</span>
+                  </div>
+                  <div class="mini-slider mask-wand-tol-wrap" hidden>
+                    <span data-i18n="wand_tolerance">التسامح</span>
+                    <input id="et-wand-tol" data-wand-tol="1" type="range" min="4" max="60" step="1" value="18" style="width:58px;" />
+                    <span class="val" id="et-wand-tol-val" data-wand-tol-val="1" style="min-width:24px;">18</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Mode 4: 3D Parts (Cylinder + Box) -->
+              <div class="subbar-group" data-subbar="parts">
+                <button class="brush-pill active" data-part-tool="select" type="button" data-i18n="parts_mode_select">تحديد وتحريك</button>
+                <button class="brush-pill" data-part-tool="draw_cyl" type="button" data-i18n="parts_mode_cyl">+ رسم أسطوانة</button>
+                <button class="brush-pill" data-part-tool="draw_box" type="button" data-i18n="parts_mode_box">+ رسم صندوق</button>
+                <button class="brush-pill" data-part-tool="move_pivot" type="button" data-i18n="parts_mode_pivot">تحريك المحور +</button>
+                <span class="count-tag" id="insp-active-part">base_hull</span>
+                <span style="font-size:10.5px;color:var(--ink-muted);" data-i18n="parts_draw_hint">ارسم على TOP · عدّل نطاق Z على SIDE / FRONT / BACK</span>
+              </div>
+            </div>
+
+            <!-- Mobile Single-View Focus Switcher (<=768px) -->
+            <div class="mobile-view-switcher mobile-only" id="mobile-view-switcher" role="tablist" aria-label="4-View Focus">
+              <button class="seg-btn active" data-mobile-view="top" type="button" data-i18n="view_top_short">أعلى</button>
+              <button class="seg-btn" data-mobile-view="side" type="button" data-i18n="view_side_short">جانبي</button>
+              <button class="seg-btn" data-mobile-view="front" type="button" data-i18n="view_front_short">أمامي</button>
+              <button class="seg-btn" data-mobile-view="back" type="button" data-i18n="view_back_short">خلفي</button>
+              <button class="seg-btn" data-mobile-view="all" type="button" data-i18n="mob_view_all">2×2</button>
+            </div>
+
+            <!-- Desktop Focused View Switcher -->
+            <div class="desktop-view-focus-bar" id="desktop-view-focus-bar" hidden>
+              <div class="seg-group seg-group-xs" id="desktop-focus-switcher" role="tablist" aria-label="Focused View">
+                <button class="seg-btn" data-focus-view="top" type="button" data-i18n="view_top">أعلى (TOP)</button>
+                <button class="seg-btn" data-focus-view="side" type="button" data-i18n="view_side">جانبي (SIDE)</button>
+                <button class="seg-btn" data-focus-view="front" type="button" data-i18n="view_front">أمامي (FRONT)</button>
+                <button class="seg-btn" data-focus-view="back" type="button" data-i18n="view_back">خلفي (BACK)</button>
+                <button class="seg-btn active" data-focus-view="all" type="button" data-i18n="view_focus_all">الكل 4×</button>
+              </div>
+              <button id="btn-focus-fullstage" class="btn btn-xs btn-teal" type="button" aria-pressed="false" data-i18n="view_expand_fullstage">ملء المسرح</button>
+            </div>
+
+            <!-- Polygon Action Bar -->
+            <div class="poly-action-bar" id="poly-action-bar" hidden>
+              <span class="poly-count-badge" id="poly-pt-count">0</span>
+              <button id="btn-poly-close" class="btn btn-primary btn-xs" type="button" disabled data-i18n="poly_close_fill" data-i18n-title="poly_close_tip" data-shortcut="Enter">إغلاق وتعبئة</button>
+              <button id="btn-poly-undo" class="btn btn-xs" type="button" data-i18n="poly_undo_pt" data-i18n-title="poly_undo_tip" data-shortcut="Backspace">تراجع نقطة</button>
+              <button id="btn-poly-cancel" class="btn btn-danger btn-xs" type="button" data-i18n="poly_cancel" data-i18n-title="poly_cancel_tip" data-shortcut="Esc">إلغاء</button>
+            </div>
+
+            <!-- 4-View Canvas Grid -->
+            <div class="fourview-grid show-nudge" id="fourview-grid" data-mobile-view="top" data-focus-view="all">
+              <div class="view-card" data-view-name="top">
+                <div class="view-card-head">
+                  <span data-i18n="view_top">أعلى (TOP)</span>
+                  <div class="view-card-head-end">
+                    <span class="view-card-dims" id="view-dims-top">--</span>
+                    <button class="view-expand-btn" type="button" data-expand-view="top" aria-pressed="false" aria-label="Expand TOP view" data-i18n-title="view_expand_tip" title="توسيع هذه الواجهة">
+                      <svg class="exp-icon-in" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                      <svg class="exp-icon-out" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 14 10 14 10 20"></polyline>
+                        <polyline points="20 10 14 10 14 4"></polyline>
+                        <line x1="14" y1="10" x2="21" y2="3"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="view-canvas-host" id="view-host-top">
+                  <canvas id="view-canvas-top"></canvas>
+                </div>
+                <div class="nudge-bar">
+                  <div class="nudge-btns">
+                    <button class="nudge-btn" data-nudge-view="0" data-dx="-1" data-dy="0" type="button">←</button>
+                    <button class="nudge-btn" data-nudge-view="0" data-dx="0" data-dy="-1" type="button">↑</button>
+                    <button class="nudge-btn" data-nudge-view="0" data-dx="0" data-dy="1" type="button">↓</button>
+                    <button class="nudge-btn" data-nudge-view="0" data-dx="1" data-dy="0" type="button">→</button>
+                  </div>
+                  <span class="nudge-readout" id="nudge-val-0">0, 0</span>
+                </div>
+              </div>
+
+              <div class="view-card" data-view-name="side">
+                <div class="view-card-head">
+                  <span data-i18n="view_side">جانبي (SIDE)</span>
+                  <div class="view-card-head-end">
+                    <span class="view-card-dims" id="view-dims-side">--</span>
+                    <button class="view-expand-btn" type="button" data-expand-view="side" aria-pressed="false" aria-label="Expand SIDE view" data-i18n-title="view_expand_tip" title="توسيع هذه الواجهة">
+                      <svg class="exp-icon-in" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                      <svg class="exp-icon-out" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 14 10 14 10 20"></polyline>
+                        <polyline points="20 10 14 10 14 4"></polyline>
+                        <line x1="14" y1="10" x2="21" y2="3"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="view-canvas-host" id="view-host-side">
+                  <canvas id="view-canvas-side"></canvas>
+                </div>
+                <div class="nudge-bar">
+                  <div class="nudge-btns">
+                    <button class="nudge-btn" data-nudge-view="1" data-dx="-1" data-dy="0" type="button">←</button>
+                    <button class="nudge-btn" data-nudge-view="1" data-dx="0" data-dy="-1" type="button">↑</button>
+                    <button class="nudge-btn" data-nudge-view="1" data-dx="0" data-dy="1" type="button">↓</button>
+                    <button class="nudge-btn" data-nudge-view="1" data-dx="1" data-dy="0" type="button">→</button>
+                  </div>
+                  <span class="nudge-readout" id="nudge-val-1">0, 0</span>
+                </div>
+              </div>
+
+              <div class="view-card" data-view-name="front">
+                <div class="view-card-head">
+                  <span data-i18n="view_front">أمامي (FRONT)</span>
+                  <div class="view-card-head-end">
+                    <span class="view-card-dims" id="view-dims-front">--</span>
+                    <button class="view-expand-btn" type="button" data-expand-view="front" aria-pressed="false" aria-label="Expand FRONT view" data-i18n-title="view_expand_tip" title="توسيع هذه الواجهة">
+                      <svg class="exp-icon-in" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                      <svg class="exp-icon-out" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 14 10 14 10 20"></polyline>
+                        <polyline points="20 10 14 10 14 4"></polyline>
+                        <line x1="14" y1="10" x2="21" y2="3"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="view-canvas-host" id="view-host-front">
+                  <canvas id="view-canvas-front"></canvas>
+                </div>
+                <div class="nudge-bar">
+                  <div class="nudge-btns">
+                    <button class="nudge-btn" data-nudge-view="2" data-dx="-1" data-dy="0" type="button">←</button>
+                    <button class="nudge-btn" data-nudge-view="2" data-dx="0" data-dy="-1" type="button">↑</button>
+                    <button class="nudge-btn" data-nudge-view="2" data-dx="0" data-dy="1" type="button">↓</button>
+                    <button class="nudge-btn" data-nudge-view="2" data-dx="1" data-dy="0" type="button">→</button>
+                  </div>
+                  <span class="nudge-readout" id="nudge-val-2">0, 0</span>
+                </div>
+              </div>
+
+              <div class="view-card" data-view-name="back">
+                <div class="view-card-head">
+                  <span data-i18n="view_back">خلفي (BACK)</span>
+                  <div class="view-card-head-end">
+                    <span class="view-card-dims" id="view-dims-back">--</span>
+                    <button class="view-expand-btn" type="button" data-expand-view="back" aria-pressed="false" aria-label="Expand BACK view" data-i18n-title="view_expand_tip" title="توسيع هذه الواجهة">
+                      <svg class="exp-icon-in" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                      <svg class="exp-icon-out" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 14 10 14 10 20"></polyline>
+                        <polyline points="20 10 14 10 14 4"></polyline>
+                        <line x1="14" y1="10" x2="21" y2="3"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="view-canvas-host" id="view-host-back">
+                  <canvas id="view-canvas-back"></canvas>
+                </div>
+                <div class="nudge-bar">
+                  <div class="nudge-btns">
+                    <button class="nudge-btn" data-nudge-view="3" data-dx="-1" data-dy="0" type="button">←</button>
+                    <button class="nudge-btn" data-nudge-view="3" data-dx="0" data-dy="-1" type="button">↑</button>
+                    <button class="nudge-btn" data-nudge-view="3" data-dx="0" data-dy="1" type="button">↓</button>
+                    <button class="nudge-btn" data-nudge-view="3" data-dx="1" data-dy="0" type="button">→</button>
+                  </div>
+                  <span class="nudge-readout" id="nudge-val-3">0, 0</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom GPU / VRAM HUD Strip -->
+        <footer class="gpu-hud" id="gpu-hud">
+          <div class="hud-items">
+            <span class="hud-item"><span data-i18n="hud_atlas">الأطلس</span>: <strong id="hud-atlas">--</strong></span>
+            <span class="hud-item"><span data-i18n="hud_grid">الشبكة</span>: <strong id="hud-grid">--</strong></span>
+            <span class="hud-item"><span data-i18n="hud_pad">هامش</span>: <strong id="hud-pad">1px</strong></span>
+            <span class="hud-item"><span data-i18n="hud_maps">الخرائط</span>: <strong id="hud-maps">C·N·E·T</strong></span>
+            <span class="hud-item"><span data-i18n="hud_vram">VRAM</span>: <strong id="hud-vram">-- MB</strong></span>
+          </div>
+          <div class="hud-items">
+            <span class="gpu-warning-pill" id="hud-gpu-warn">
+              <span data-i18n="hud_gpu_warn">تحذير حد GPU</span>: <span id="hud-gpu-warn-msg"></span>
+            </span>
+            <span id="hud-quality-tag">--</span>
+            <button id="btn-open-atlas-hud" class="btn btn-xs hud-atlas-btn" type="button" data-i18n="btn_open_atlas_hud" data-i18n-title="btn_inspect_atlas_tip" title="معاينة ورقة الأطلس الحية مع الشبكة والهامش والهدر">معاينة الأطلس ⊞</button>
+          </div>
+        </footer>
+      </section>
+
+      <div class="pane-splitter pane-splitter-v workspace-splitter" id="splitter-sidebar-end" role="separator" aria-orientation="vertical" aria-valuenow="316" aria-valuemin="250" aria-valuemax="460" tabindex="0" data-i18n-title="splitter_sidebar_end_tip" title="اسحب لتغيير عرض لوحة الخصائص (نقر مزدوج للإعادة)"></div>
+
+      <!-- END SIDEBAR (LEFT in RTL): Focused 4-Tab Parameter Inspector -->
+      <aside class="sidebar sidebar-end">
+        <div class="mobile-sheet-header mobile-only">
+          <span class="mobile-sheet-handle" aria-hidden="true"></span>
+          <div class="mobile-sheet-title-row">
+            <span class="mobile-sheet-title" data-i18n="mob_tab_params">الخصائص</span>
+            <button id="btn-close-sheet-end" class="btn btn-ghost btn-icon mobile-sheet-close" type="button" aria-label="Close" data-i18n-title="mob_close_sheet" title="إغلاق">✕</button>
+          </div>
+        </div>
+
+        <div class="param-search-wrap">
+          <input id="param-search" class="cad-input" type="search" data-i18n-placeholder="param_search_ph" placeholder="بحث في الخصائص..." />
+          <button id="btn-param-search-clear" class="btn btn-xs btn-icon" type="button" hidden aria-label="Clear">✕</button>
+        </div>
+
+        <div class="param-tabs" id="param-tabs">
+          <button class="param-tab active" data-param-tab="geometry" type="button" data-i18n="tab_geometry">الهندسة</button>
+          <button class="param-tab" data-param-tab="shading" type="button" data-i18n="tab_shading">الإضاءة</button>
+          <button class="param-tab" data-param-tab="parts" type="button" data-i18n="tab_parts">الأجزاء</button>
+          <button class="param-tab" data-param-tab="export" type="button" data-i18n="tab_export">التصدير</button>
+        </div>
+
+        <div class="param-scroll">
+          <div class="param-search-empty" id="param-search-empty" data-i18n="param_search_empty" hidden>لا توجد خصائص مطابقة</div>
+          <!-- TAB 1: GEOMETRY & CAVITY -->
+          <div class="tab-panel active" id="tab-geometry">
+            <div class="param-section footprint-section" data-section-key="footprint">
+              <div class="footprint-head-row">
+                <div class="param-section-title" data-i18n="sec_target_footprint">البصمة المستهدفة (Target Footprint)</div>
+                <span class="sec-badge" data-sec-badge="footprint" hidden><span class="vp-dot" aria-hidden="true"></span><span class="sec-badge-text"></span></span>
+                <span class="val footprint-info-badge" id="footprint-info-badge">—</span>
+              </div>
+              <div class="footprint-preset-row" id="footprint-presets" role="group" aria-label="Target Footprint">
+                <button class="btn btn-xs active" type="button" data-footprint="0" data-i18n="fp_native">أصلي</button>
+                <button class="btn btn-xs" type="button" data-footprint="32">32px</button>
+                <button class="btn btn-xs" type="button" data-footprint="48">48px</button>
+                <button class="btn btn-xs" type="button" data-footprint="64">64px</button>
+                <button class="btn btn-xs" type="button" data-footprint="96">96px</button>
+                <button class="btn btn-xs" type="button" data-footprint="128">128px</button>
+                <button class="btn btn-xs" type="button" data-footprint="custom" data-i18n="fp_custom">مخصص</button>
+              </div>
+              <div class="footprint-custom-row" id="footprint-custom-row" hidden>
+                <label for="footprint-custom-px" data-i18n="lbl_footprint_custom_px">الحد الأقصى (px)</label>
+                <input id="footprint-custom-px" class="cad-input" type="number" min="16" max="512" step="2" value="64" />
+              </div>
+              <label class="param-inline-check footprint-auto-row">
+                <input id="footprint-auto-slices" class="cad-check" type="checkbox" checked />
+                <span data-i18n="lbl_footprint_auto_slices">ضبط عدد الشرائح تلقائياً مع البصمة</span>
+              </label>
+            </div>
+
+            <div class="param-section" data-section-key="structure">
+              <h3 class="param-section-title" data-i18n="sec_structure">البنية والأبعاد</h3>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-slice_count" data-i18n="lbl_slice_count">عدد الشرائح (Z)</label>
+                  <span class="param-val" id="v-slice_count">36</span>
+                </div>
+                <input id="p-slice_count" type="range" min="12" max="64" step="1" value="36" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-z_scale" data-i18n="lbl_z_scale">مقياس الارتفاع Z</label>
+                  <span class="param-val" id="v-z_scale">1.00</span>
+                </div>
+                <input id="p-z_scale" type="range" min="0.50" max="2.00" step="0.05" value="1.00" />
+              </div>
+
+              <label class="param-inline-check">
+                <span data-i18n="lbl_symmetry">تماثل يمين/يسار (L/R)</span>
+                <input id="p-symmetry" class="cad-check" type="checkbox" />
+              </label>
+            </div>
+
+            <div class="param-section" data-section-key="sculpt" data-mobile-collapsible="true">
+              <h3 class="param-section-title" data-i18n="sec_sculpt">النحت والحماية</h3>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-rounding" data-i18n="lbl_rounding">تدوير الحواف</label>
+                  <span class="param-val" id="v-rounding">15%</span>
+                </div>
+                <input id="p-rounding" type="range" min="0" max="100" step="1" value="15" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-bevel" data-i18n="lbl_bevel">شطف علوي (Bevel)</label>
+                  <span class="param-val" id="v-bevel">15%</span>
+                </div>
+                <input id="p-bevel" type="range" min="0" max="100" step="1" value="15" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-thin_protect_px" data-i18n="lbl_thin_protect">حماية الأجزاء النحيفة</label>
+                  <span class="param-val" id="v-thin_protect_px">3 px</span>
+                </div>
+                <input id="p-thin_protect_px" type="range" min="2" max="5" step="1" value="3" />
+              </div>
+
+              <label class="param-inline-check">
+                <span data-i18n="lbl_shell_hollow">تفريغ داخلي (Hollow)</span>
+                <input id="p-shell_hollow" class="cad-check" type="checkbox" />
+              </label>
+
+              <div class="param-row" style="margin-top:6px;">
+                <div class="param-label-row">
+                  <label for="p-shell_thickness" data-i18n="lbl_shell_thickness">سُمك الجدار</label>
+                  <span class="param-val" id="v-shell_thickness">2 px</span>
+                </div>
+                <input id="p-shell_thickness" type="range" min="1" max="3" step="1" value="2" />
+              </div>
+
+              <label class="param-inline-check" style="margin-top:6px;" data-i18n-title="tip_photo_hull" title="يقص الجدران الشبحية الممتدة في الطبقات العلوية فوق القواعد العريضة (مثل أطباق الرادار في مواقع SAM) مع الحفاظ التام على جميع الواجهات الأربع.">
+                <span class="param-label-with-tip">
+                  <span data-i18n="lbl_photo_hull_enabled">نحت الاتساق اللوني (Photo-Hull)</span>
+                  <span class="hint-badge" aria-hidden="true">?</span>
+                </span>
+                <input id="param-photo-hull-enabled" class="cad-check" type="checkbox" checked />
+              </label>
+
+              <div class="param-row" id="photo-hull-strength-row" style="margin-top:6px;" data-i18n-title="tip_photo_hull" title="يقص الجدران الشبحية الممتدة في الطبقات العلوية فوق القواعد العريضة (مثل أطباق الرادار في مواقع SAM) مع الحفاظ التام على جميع الواجهات الأربع.">
+                <div class="param-label-row">
+                  <label for="param-photo-hull-strength" data-i18n="lbl_photo_hull_strength">قوة نحت الطبقات العلوية</label>
+                  <span class="param-val" id="v-photo_hull_strength">45%</span>
+                </div>
+                <input id="param-photo-hull-strength" type="range" min="0.00" max="1.00" step="0.01" value="0.45" />
+              </div>
+            </div>
+
+            <div class="param-section" data-section-key="cavity" data-mobile-collapsible="true">
+              <h3 class="param-section-title">
+                <span data-i18n="sec_cavity">تفريغ التجاويف والفتحات</span>
+                <span class="sec-badge" data-sec-badge="cavity" hidden><span class="vp-dot" aria-hidden="true"></span><span class="sec-badge-text"></span></span>
+              </h3>
+
+              <label class="param-inline-check">
+                <span data-i18n="lbl_cavity_enable">تفعيل التفريغ</span>
+                <input id="p-cavity_enabled" class="cad-check" type="checkbox" />
+              </label>
+
+              <div class="param-row" style="margin-top:6px;">
+                <div class="param-label-row">
+                  <label for="p-cavity_mode" data-i18n="lbl_cavity_mode">وضع التفريغ الافتراضي</label>
+                </div>
+                <select id="p-cavity_mode" class="cad-select" style="width:100%;">
+                  <option value="relief" data-i18n="mode_relief">تجويف غائر (Relief)</option>
+                  <option value="through" data-i18n="mode_through">ثقب نافذ (Through)</option>
+                </select>
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-relief_depth_px" data-i18n="lbl_relief_depth">عمق التجويف الغائر</label>
+                  <span class="param-val" id="v-relief_depth_px">4 px</span>
+                </div>
+                <input id="p-relief_depth_px" type="range" min="2" max="6" step="1" value="4" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-cavity_contrast" data-i18n="lbl_cavity_contrast">حساسية التباين</label>
+                  <span class="param-val" id="v-cavity_contrast">0.22</span>
+                </div>
+                <input id="p-cavity_contrast" type="range" min="0.10" max="0.50" step="0.01" value="0.22" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-cavity_enclosure" data-i18n="lbl_cavity_enclosure">نسبة الإحاطة</label>
+                  <span class="param-val" id="v-cavity_enclosure">0.65</span>
+                </div>
+                <input id="p-cavity_enclosure" type="range" min="0.40" max="0.90" step="0.01" value="0.65" />
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: SHADING & MAPS -->
+          <div class="tab-panel" id="tab-shading">
+            <div class="param-section" data-section-key="normals" data-mobile-collapsible="true">
+              <h3 class="param-section-title" data-i18n="sec_normals">خريطة النورمال والظلال (AO)</h3>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-normal_smooth_sigma" data-i18n="lbl_normal_sigma">تنعيم SDF للنورمال (σ)</label>
+                  <span class="param-val" id="v-normal_smooth_sigma">1.40</span>
+                </div>
+                <input id="p-normal_smooth_sigma" type="range" min="0.0" max="3.0" step="0.1" value="1.4" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-normal_convention" data-i18n="lbl_normal_conv">نظام النورمال</label>
+                </div>
+                <select id="p-normal_convention" class="cad-select" style="width:100%;">
+                  <option value="opengl" data-i18n="conv_opengl">OpenGL (+Y)</option>
+                  <option value="directx" data-i18n="conv_directx">DirectX (-Y)</option>
+                </select>
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-ao_strength" data-i18n="lbl_ao_strength">قوة الظل المحيطي (AO)</label>
+                  <span class="param-val" id="v-ao_strength">35%</span>
+                </div>
+                <input id="p-ao_strength" type="range" min="0" max="100" step="1" value="35" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-ao_radius" data-i18n="lbl_ao_radius">نصف قطر AO</label>
+                  <span class="param-val" id="v-ao_radius">2 px</span>
+                </div>
+                <input id="p-ao_radius" type="range" min="1" max="4" step="1" value="2" />
+              </div>
+            </div>
+
+            <div class="param-section" data-section-key="lighting">
+              <h3 class="param-section-title" data-i18n="sec_lighting">الإضاءة واللوحة اللونية</h3>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-light_strength" data-i18n="lbl_light_strength">شدة الضوء الرئيسي</label>
+                  <span class="param-val" id="v-light_strength">35%</span>
+                </div>
+                <input id="p-light_strength" type="range" min="0" max="100" step="1" value="35" />
+              </div>
+
+              <div class="grid-2">
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-light_azimuth" data-i18n="lbl_light_azimuth">اتجاه الضوء</label>
+                    <span class="param-val" id="v-light_azimuth">45°</span>
+                  </div>
+                  <input id="p-light_azimuth" type="range" min="0" max="360" step="1" value="45" />
+                </div>
+
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-light_elevation" data-i18n="lbl_light_elevation">ارتفاع الضوء</label>
+                    <span class="param-val" id="v-light_elevation">55°</span>
+                  </div>
+                  <input id="p-light_elevation" type="range" min="10" max="85" step="1" value="55" />
+                </div>
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-rim_strength" data-i18n="lbl_rim_strength">إضاءة الحواف (Rim)</label>
+                  <span class="param-val" id="v-rim_strength">18%</span>
+                </div>
+                <input id="p-rim_strength" type="range" min="0" max="100" step="1" value="18" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-quantize_colors" data-i18n="lbl_quantize">تكميم الألوان</label>
+                </div>
+                <select id="p-quantize_colors" class="cad-select" style="width:100%;">
+                  <option value="0" data-i18n="quant_true">0 (ألوان حقيقية)</option>
+                  <option value="16">16</option>
+                  <option value="24">24</option>
+                  <option value="32">32</option>
+                  <option value="64">64</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="param-section" data-section-key="emissive" data-mobile-collapsible="true">
+              <h3 class="param-section-title" data-i18n="sec_emissive">خريطة التوهج (Emissive)</h3>
+
+              <label class="param-inline-check">
+                <span data-i18n="lbl_emissive_enable">تفعيل التوهج التلقائي</span>
+                <input id="p-emissive_enabled" class="cad-check" type="checkbox" checked />
+              </label>
+
+              <div class="param-row" style="margin-top:6px;">
+                <div class="param-label-row">
+                  <label for="p-emissive_luma_min" data-i18n="lbl_emissive_luma">حد السطوع الأدنى</label>
+                  <span class="param-val" id="v-emissive_luma_min">72%</span>
+                </div>
+                <input id="p-emissive_luma_min" type="range" min="0.30" max="0.98" step="0.01" value="0.72" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-emissive_sat_min" data-i18n="lbl_emissive_sat">حد التشبع الأدنى</label>
+                  <span class="param-val" id="v-emissive_sat_min">45%</span>
+                </div>
+                <input id="p-emissive_sat_min" type="range" min="0.00" max="0.95" step="0.01" value="0.45" />
+              </div>
+            </div>
+
+            <div class="param-section" data-section-key="team">
+              <h3 class="param-section-title">
+                <span data-i18n="sec_team">قناع لون الفريق (Team Mask)</span>
+                <span class="dot-swatch" id="team-hue-swatch" style="background:hsl(200,80%,52%);width:12px;height:12px;border:1px solid rgba(255,255,255,0.25);"></span>
+                <span class="sec-badge" data-sec-badge="team" hidden><span class="vp-dot" aria-hidden="true"></span><span class="sec-badge-text"></span></span>
+              </h3>
+
+              <label class="param-inline-check">
+                <span data-i18n="lbl_team_enable">تفعيل لون الفريق</span>
+                <input id="p-team_enabled" class="cad-check" type="checkbox" checked />
+              </label>
+
+              <div class="faction-team-chips" id="faction-team-chips" role="group" aria-label="Faction Team Hue Presets">
+                <button class="faction-chip" type="button" data-faction-team="atc" style="--chip-color:#38c9f0" data-i18n-title="chip_faction_atc_tip" title="لون فريق ATC السماوي (Hue 200° · ±24°)">
+                  <span class="faction-chip-dot" style="background:#38c9f0"></span>
+                  <span class="faction-chip-label" data-i18n="chip_faction_atc">ATC سماوي</span>
+                </button>
+                <button class="faction-chip" type="button" data-faction-team="vid" style="--chip-color:#f08c28" data-i18n-title="chip_faction_vid_tip" title="لون فريق VID الكهرماني (Hue 28° · ±22°)">
+                  <span class="faction-chip-dot" style="background:#f08c28"></span>
+                  <span class="faction-chip-label" data-i18n="chip_faction_vid">VID كهرماني</span>
+                </button>
+                <button class="faction-chip" type="button" data-faction-team="hfs" style="--chip-color:#e5b832" data-i18n-title="chip_faction_hfs_tip" title="لون فريق HFS الذهبي (Hue 44° · ±22°)">
+                  <span class="faction-chip-dot" style="background:#e5b832"></span>
+                  <span class="faction-chip-label" data-i18n="chip_faction_hfs">HFS ذهبي</span>
+                </button>
+              </div>
+
+              <div class="param-row" style="margin-top:6px;">
+                <div class="param-label-row">
+                  <label for="p-team_hue" data-i18n="lbl_team_hue">درجة اللون (Hue)</label>
+                  <span class="param-val" id="v-team_hue">200°</span>
+                </div>
+                <input id="p-team_hue" class="hue-slider" type="range" min="0" max="360" step="1" value="200" />
+              </div>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-team_hue_tol" data-i18n="lbl_team_tol">نطاق التسامح (±°)</label>
+                  <span class="param-val" id="v-team_hue_tol">24°</span>
+                </div>
+                <input id="p-team_hue_tol" type="range" min="5" max="90" step="1" value="24" />
+              </div>
+
+              <div class="grid-2">
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-team_sat_min" data-i18n="lbl_team_sat">أدنى تشبع</label>
+                    <span class="param-val" id="v-team_sat_min">35%</span>
+                  </div>
+                  <input id="p-team_sat_min" type="range" min="0.05" max="0.90" step="0.01" value="0.35" />
+                </div>
+
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-team_val_min" data-i18n="lbl_team_val">أدنى قيمة إضاءة</label>
+                    <span class="param-val" id="v-team_val_min">25%</span>
+                  </div>
+                  <input id="p-team_val_min" type="range" min="0.05" max="0.85" step="0.01" value="0.25" />
+                </div>
+              </div>
+            </div>
+
+            <div class="param-section palette-lock-section" data-section-key="palette_lock">
+              <div class="palette-head-row">
+                <div class="param-section-title" data-i18n="sec_palette_lock">قفل الباليت (Oklab Palette Lock)</div>
+                <span class="sec-badge" data-sec-badge="palette_lock" hidden><span class="vp-dot" aria-hidden="true"></span><span class="sec-badge-text"></span></span>
+                <label class="param-inline-check">
+                  <input id="palette-lock-enabled" class="cad-check" type="checkbox" />
+                  <span data-i18n="lbl_palette_enable">تفعيل</span>
+                </label>
+              </div>
+              <div id="palette-lock-body" class="palette-lock-body">
+                <div class="palette-select-row">
+                  <select id="palette-select" class="cad-select"></select>
+                  <button id="btn-palette-delete" class="btn btn-xs btn-icon btn-danger" type="button" data-i18n-title="tip_palette_delete" title="حذف الباليت المخصص" hidden>✕</button>
+                </div>
+                <div id="palette-swatches" class="palette-swatches" aria-label="Palette Swatches"></div>
+                <div class="palette-extract-row">
+                  <span class="palette-extract-lbl" data-i18n="lbl_palette_extract">استخراج من المجسم:</span>
+                  <button id="btn-palette-extract-16" class="btn btn-xs" type="button" data-extract-k="16">16</button>
+                  <button id="btn-palette-extract-24" class="btn btn-xs" type="button" data-extract-k="24">24</button>
+                  <button id="btn-palette-extract-32" class="btn btn-xs" type="button" data-extract-k="32">32</button>
+                </div>
+                <textarea id="palette-custom-hex" class="cad-input palette-hex-input" rows="2" dir="ltr" data-i18n-placeholder="ph_palette_hex" placeholder="#1b222c, #495a6e, ..."></textarea>
+                <div class="palette-save-row">
+                  <input id="palette-custom-name" class="cad-input" type="text" maxlength="36" data-i18n-placeholder="ph_palette_name" placeholder="اسم الباليت..." />
+                  <button id="btn-palette-apply-hex" class="btn btn-xs" type="button" data-i18n="btn_palette_apply">تطبيق</button>
+                  <button id="btn-palette-save" class="btn btn-xs btn-teal" type="button" data-i18n="btn_palette_save">حفظ</button>
+                </div>
+                <p class="param-note palette-hint" data-i18n="palette_lock_hint">مطابقة Oklab بدون Dither دوّار، مع استثناء التوهج ولون الفريق تلقائياً.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: PARTS & INPAINT -->
+          <div class="tab-panel" id="tab-parts">
+            <div class="param-section" data-section-key="inpaint" data-mobile-collapsible="true">
+              <h3 class="param-section-title" data-i18n="sec_inpaint">ترميم السطح السفلي (Under-Cut)</h3>
+              <label class="param-inline-check">
+                <span data-i18n="lbl_undercut_inpaint">تغطية وترميم سطح التماس</span>
+                <input id="p-under_cut_inpaint" class="cad-check" type="checkbox" checked />
+              </label>
+              <p class="param-note" data-i18n="inpaint_desc">يسد الفتحات أسفل الأبراج الدوارة فقط عند منطقة التماس دون إنشاء أقراص طائرة تحت المراوح أو السبطانات.</p>
+            </div>
+
+            <div class="param-section" id="part-editor-section" data-section-key="selected_part">
+              <h3 class="param-section-title" data-i18n="sec_selected_part">خصائص الجزء المحدد</h3>
+              <div id="part-editor-container"></div>
+            </div>
+          </div>
+
+          <!-- TAB 4: EXPORT & GPU -->
+          <div class="tab-panel" id="tab-export">
+            <div class="param-section" data-section-key="atlas" data-mobile-collapsible="true">
+              <h3 class="param-section-title" data-i18n="sec_atlas">تخطيط الأطلس وذاكرة GPU</h3>
+
+              <div class="param-row">
+                <div class="param-label-row">
+                  <label for="p-atlas_layout" data-i18n="lbl_atlas_layout">تخطيط الأطلس</label>
+                </div>
+                <select id="p-atlas_layout" class="cad-select" style="width:100%;">
+                  <option value="auto_grid" data-i18n="layout_auto_grid">شبكة تلقائية (≤4096)</option>
+                  <option value="grid" data-i18n="layout_grid">شبكة (Grid)</option>
+                  <option value="horizontal" data-i18n="layout_horizontal">شريط أفقي</option>
+                  <option value="vertical" data-i18n="layout_vertical">شريط عمودي</option>
+                </select>
+              </div>
+
+              <div class="grid-2">
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-max_tex_size" data-i18n="lbl_max_tex">الحد الأقصى لمقاس GPU</label>
+                  </div>
+                  <select id="p-max_tex_size" class="cad-select" style="width:100%;">
+                    <option value="2048">2048 px</option>
+                    <option value="4096" selected>4096 px</option>
+                    <option value="8192">8192 px</option>
+                  </select>
+                </div>
+
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-cell_padding" data-i18n="lbl_cell_padding">هوامش الخلية</label>
+                  </div>
+                  <select id="p-cell_padding" class="cad-select" style="width:100%;">
+                    <option value="0">0 px</option>
+                    <option value="1" selected>1 px</option>
+                    <option value="2">2 px</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-export_scale" data-i18n="lbl_export_scale">مقياس التصدير</label>
+                  </div>
+                  <select id="p-export_scale" class="cad-select" style="width:100%;">
+                    <option value="1.0">1.0×</option>
+                    <option value="0.75">0.75×</option>
+                    <option value="0.5">0.5×</option>
+                  </select>
+                </div>
+
+                <div class="param-row">
+                  <div class="param-label-row">
+                    <label for="p-pivot_origin" data-i18n="lbl_pivot_origin">نقطة الارتكاز</label>
+                  </div>
+                  <select id="p-pivot_origin" class="cad-select" style="width:100%;">
+                    <option value="bottom-center" data-i18n="pivot_bottom_center">أسفل-وسط</option>
+                    <option value="center" data-i18n="pivot_center">المركز</option>
+                    <option value="top-left" data-i18n="pivot_top_left">أعلى-يسار</option>
+                  </select>
+                </div>
+              </div>
+
+              <label class="param-inline-check" style="margin-top:4px;">
+                <span data-i18n="lbl_trim_slices">قص الشرائح الفارغة</span>
+                <input id="p-trim_empty_slices" class="cad-check" type="checkbox" checked />
+              </label>
+              <label class="param-inline-check">
+                <span data-i18n="lbl_include_godot">تضمين محوّل Godot 4 (.gd + .gdshader)</span>
+                <input id="p-include_godot_adapter" class="cad-check" type="checkbox" checked />
+              </label>
+            </div>
+
+            <div class="param-section" data-section-key="maps_export" data-mobile-collapsible="true">
+              <h3 class="param-section-title" data-i18n="sec_maps_export">الخرائط المُصدَّرة</h3>
+              <label class="param-inline-check">
+                <span data-i18n="map_chk_color">اللون (Color)</span>
+                <input id="map-color" class="cad-check" type="checkbox" checked />
+              </label>
+              <label class="param-inline-check">
+                <span data-i18n="map_chk_normal">النورمال (Normal)</span>
+                <input id="map-normal" class="cad-check" type="checkbox" checked />
+              </label>
+              <label class="param-inline-check">
+                <span data-i18n="map_chk_emissive">التوهج (Emissive)</span>
+                <input id="map-emissive" class="cad-check" type="checkbox" checked />
+              </label>
+              <label class="param-inline-check">
+                <span data-i18n="map_chk_team">لون الفريق (Team)</span>
+                <input id="map-team" class="cad-check" type="checkbox" checked />
+              </label>
+            </div>
+
+            <div class="param-section">
+              <div class="gpu-summary-box" id="export-gpu-summary">
+                <div class="gpu-summary-row"><span data-i18n="hud_atlas">الأطلس</span><strong id="exp-sum-atlas">--</strong></div>
+                <div class="gpu-summary-row"><span data-i18n="hud_grid">الشبكة</span><strong id="exp-sum-grid">--</strong></div>
+                <div class="gpu-summary-row"><span data-i18n="hud_vram">VRAM</span><strong id="exp-sum-vram">-- MB</strong></div>
+              </div>
+
+              <div class="export-actions-stack">
+                <button id="btn-tab-inspect-atlas" class="btn btn-sm" type="button" data-i18n="btn_inspect_atlas" data-i18n-title="btn_inspect_atlas_tip" title="معاينة ورقة الأطلس الحية مع الشبكة والهامش والهدر">معاينة ورقة الأطلس (C·N·E·T)</button>
+                <button id="btn-tab-export-zip" class="btn btn-primary" type="button" data-i18n="btn_export_zip">تصدير ZIP</button>
+                <button id="btn-tab-save-proj" class="btn btn-teal" type="button" data-i18n="btn_save_proj">حفظ .ssproj</button>
+                <a id="btn-download-studio" class="btn btn-sm" href="/api/download-studio-zip" download="sprite_stack_studio.zip" style="text-decoration:none;" data-i18n="btn_download_studio">تنزيل الاستوديو المحمول (ZIP)</a>
+                <a id="btn-runtime-demo" class="btn btn-sm btn-runtime-link" href="/runtime/runtime_demo.html" target="_blank" rel="noopener noreferrer" style="text-decoration:none;" data-i18n="btn_runtime_demo" data-i18n-title="btn_runtime_demo_tip" title="فتح عرض المحرك التفاعلي متعدد المباني في تبويب جديد">تجربة كود المحرك ↗</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Mobile Bottom Sheet Backdrop & Bottom Navigation Dock -->
+    <div class="mobile-sheet-backdrop mobile-only" id="mobile-sheet-backdrop"></div>
+
+    <nav class="mobile-dock mobile-only" id="mobile-dock" aria-label="Studio Navigation">
+      <button class="mobile-dock-btn" data-mobile-tab="library" type="button">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect>
+          <rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect>
+        </svg>
+        <span data-i18n="mob_tab_library">المكتبة</span>
+      </button>
+      <button class="mobile-dock-btn active" data-mobile-tab="3d" type="button">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"></path>
+          <polyline points="3 7 12 12 21 7"></polyline>
+          <line x1="12" y1="12" x2="12" y2="22"></line>
+        </svg>
+        <span data-i18n="mob_tab_3d">منظور 3D</span>
+      </button>
+      <button class="mobile-dock-btn" data-mobile-tab="4view" type="button">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+          <line x1="12" y1="3" x2="12" y2="21"></line>
+          <line x1="3" y1="12" x2="21" y2="12"></line>
+        </svg>
+        <span data-i18n="mob_tab_4view">الواجهات</span>
+      </button>
+      <button class="mobile-dock-btn" data-mobile-tab="parts" type="button">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="12 2 21 7 12 12 3 7 12 2"></polygon>
+          <polyline points="3 12 12 17 21 12"></polyline>
+          <polyline points="3 17 12 22 21 17"></polyline>
+        </svg>
+        <span class="mobile-dock-label-wrap">
+          <span data-i18n="mob_tab_parts">الأجزاء</span>
+          <span class="mob-dock-badge" id="mob-parts-badge">1</span>
+        </span>
+      </button>
+      <button class="mobile-dock-btn" data-mobile-tab="params" type="button">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line>
+          <line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line>
+          <line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line>
+          <line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line>
+          <line x1="17" y1="16" x2="23" y2="16"></line>
+        </svg>
+        <span data-i18n="mob_tab_params">الخصائص</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- ==================== BATCH EXPORT MODAL ==================== -->
+  <div class="modal-backdrop" id="batch-modal" role="dialog" aria-modal="true" aria-labelledby="batch-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="batch-modal-title" data-i18n="batch_title">التصدير الدفعي (Batch Export)</h2>
+        <button id="btn-batch-x" class="btn btn-ghost btn-icon" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div>
+          <div class="param-label-row" style="margin-bottom:6px;">
+            <label data-i18n="batch_scope">نطاق الأصول</label>
+          </div>
+          <div class="seg-group" id="batch-scope-tabs" style="width:100%;">
+            <button class="seg-btn active" style="flex:1;" data-batch-scope="ALL" type="button" data-i18n="faction_all">الكل</button>
+            <button class="seg-btn" style="flex:1;" data-batch-scope="ATC" type="button">ATC</button>
+            <button class="seg-btn" style="flex:1;" data-batch-scope="VID" type="button">VID</button>
+            <button class="seg-btn" style="flex:1;" data-batch-scope="HFS" type="button">HFS</button>
+            <button class="seg-btn" style="flex:1;" data-batch-scope="CUSTOM" type="button" data-i18n="batch_custom">تحديد يدوي</button>
+          </div>
+        </div>
+
+        <div id="batch-custom-wrap" style="display:none;">
+          <div style="display:flex;justify-content:flex-end;gap:6px;margin-bottom:4px;">
+            <button id="batch-sel-all" class="btn btn-xs" type="button" data-i18n="batch_select_all">تحديد الكل</button>
+            <button id="batch-sel-none" class="btn btn-xs" type="button" data-i18n="batch_select_none">إلغاء الكل</button>
+          </div>
+          <div class="batch-checklist" id="batch-checklist"></div>
+        </div>
+
+        <div style="padding:8px 10px;background:var(--bg-base);border:1px solid var(--border-default);border-radius:var(--radius-sm);">
+          <label class="param-inline-check">
+            <span style="font-weight:600;color:var(--ink-primary);" data-i18n="batch_respect_overrides">احترام تعديلات كل أصل (.ssproj)</span>
+            <input id="batch-respect-overrides" class="cad-check" type="checkbox" checked />
+          </label>
+          <p class="param-note" data-i18n="batch_respect_desc">يطبق أجزاء وأقنعة وتهيئة كل أصل محفوظة دون تسريبها لأصول أخرى.</p>
+        </div>
+
+        <div class="grid-2">
+          <label class="param-inline-check">
+            <span data-i18n="map_chk_color">اللون (Color)</span>
+            <input id="batch-map-color" class="cad-check" type="checkbox" checked />
+          </label>
+          <label class="param-inline-check">
+            <span data-i18n="map_chk_normal">النورمال (Normal)</span>
+            <input id="batch-map-normal" class="cad-check" type="checkbox" checked />
+          </label>
+          <label class="param-inline-check">
+            <span data-i18n="map_chk_emissive">التوهج (Emissive)</span>
+            <input id="batch-map-emissive" class="cad-check" type="checkbox" checked />
+          </label>
+          <label class="param-inline-check">
+            <span data-i18n="map_chk_team">لون الفريق (Team)</span>
+            <input id="batch-map-team" class="cad-check" type="checkbox" checked />
+          </label>
+        </div>
+
+        <div class="progress-wrap" id="batch-progress-wrap">
+          <div class="progress-track">
+            <div class="progress-fill" id="batch-progress-fill"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="batch-progress-text">0 / 0</span>
+            <span id="batch-current-asset"></span>
+          </div>
+          <a id="batch-download-link" class="btn btn-teal" style="display:none;text-decoration:none;margin-top:4px;" download data-i18n="batch_download">تنزيل حزمة الدفعة (ZIP)</a>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-batch-close" class="btn btn-sm" type="button" data-i18n="batch_cancel">إغلاق</button>
+        <button id="btn-batch-start" class="btn btn-primary btn-sm" type="button" data-i18n="batch_start">بدء التصدير الدفعي</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SCULTA 3D BUNDLE IMPORT MODAL ==================== -->
+  <div class="modal-backdrop" id="sculta-import-modal" role="dialog" aria-modal="true" aria-labelledby="sculta-modal-title">
+    <form id="sculta-import-form" class="modal-dialog sculta-modal-dialog" novalidate>
+      <div class="modal-header">
+        <div class="sculta-modal-title-wrap">
+          <span class="glb-badge" data-i18n="badge_3d_glb">3D GLB</span>
+          <h2 id="sculta-modal-title" data-i18n="sculta_modal_title">استيراد حزمة Sculta 3D</h2>
+        </div>
+        <button id="btn-sculta-x" class="btn btn-ghost btn-icon" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="modal-body" id="sculta-modal-dropzone">
+        <p class="param-note sculta-modal-desc" data-i18n="sculta_modal_desc">ارفع نموذج 3D (.glb) مع ورقة الخامات المغلقة (4 واجهات أو صفّين PBR) لتحويله مباشرة إلى طبقات فوكسل مع أجزاء متحركة.</p>
+
+        <!-- File 1: model.glb (Required) -->
+        <div class="sculta-file-slot" data-slot="glb" id="sculta-slot-glb">
+          <div class="sculta-slot-head">
+            <label for="sculta-glb-input" class="sculta-slot-label" data-i18n="sculta_glb_label">نموذج ثلاثي الأبعاد (model.glb)</label>
+            <span class="sculta-req-pill required" data-i18n="sculta_badge_required">مطلوب</span>
+          </div>
+          <div class="sculta-slot-body">
+            <button type="button" class="btn btn-xs sculta-pick-btn" data-trigger-input="sculta-glb-input" data-i18n="sculta_pick_file">اختر ملفاً...</button>
+            <span class="sculta-file-name is-empty" id="sculta-glb-name" data-i18n="sculta_no_file">لم يتم اختيار ملف</span>
+            <button type="button" class="icon-toggle sculta-clear-btn" id="sculta-glb-clear" hidden data-i18n-title="sculta_clear_file" title="إزالة الملف">✕</button>
+            <input id="sculta-glb-input" name="glb_file" type="file" accept=".glb,.gltf,.obj" hidden />
+          </div>
+        </div>
+
+        <!-- File 2: Locked PBR Sheet .png (Required) -->
+        <div class="sculta-file-slot" data-slot="tex" id="sculta-slot-tex">
+          <div class="sculta-slot-head">
+            <label for="sculta-tex-input" class="sculta-slot-label" data-i18n="sculta_tex_label">ورقة الخامات المغلقة PBR (.png)</label>
+            <span class="sculta-req-pill required" data-i18n="sculta_badge_required">مطلوب</span>
+          </div>
+          <div class="sculta-slot-body">
+            <button type="button" class="btn btn-xs sculta-pick-btn" data-trigger-input="sculta-tex-input" data-i18n="sculta_pick_file">اختر ملفاً...</button>
+            <span class="sculta-file-name is-empty" id="sculta-tex-name" data-i18n="sculta_no_file">لم يتم اختيار ملف</span>
+            <button type="button" class="icon-toggle sculta-clear-btn" id="sculta-tex-clear" hidden data-i18n-title="sculta_clear_file" title="إزالة الملف">✕</button>
+            <input id="sculta-tex-input" name="texture_sheet" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+          </div>
+        </div>
+
+        <!-- File 3: part_metadata.json (Optional) -->
+        <div class="sculta-file-slot" data-slot="meta" id="sculta-slot-meta">
+          <div class="sculta-slot-head">
+            <label for="sculta-meta-input" class="sculta-slot-label" data-i18n="sculta_meta_label">بيانات الأجزاء والمحاور (part_metadata.json)</label>
+            <span class="sculta-req-pill optional" data-i18n="sculta_badge_optional">اختياري</span>
+          </div>
+          <div class="sculta-slot-body">
+            <button type="button" class="btn btn-xs sculta-pick-btn" data-trigger-input="sculta-meta-input" data-i18n="sculta_pick_file">اختر ملفاً...</button>
+            <span class="sculta-file-name is-empty" id="sculta-meta-name" data-i18n="sculta_no_file">لم يتم اختيار ملف</span>
+            <button type="button" class="icon-toggle sculta-clear-btn" id="sculta-meta-clear" hidden data-i18n-title="sculta_clear_file" title="إزالة الملف">✕</button>
+            <input id="sculta-meta-input" name="metadata_json" type="file" accept=".json,application/json" hidden />
+          </div>
+        </div>
+
+        <div class="sculta-modal-opts">
+          <div class="inline-field">
+            <label for="sculta-import-quality" data-i18n="sculta_quality_label">دقة التحويل الأولي</label>
+            <select id="sculta-import-quality" class="cad-select">
+              <option value="bake" selected data-i18n="btn_bake">خبز 1.0×</option>
+              <option value="draft" data-i18n="btn_draft">مسودة 0.5× ⚡</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="sculta-drop-hint" data-i18n="sculta_drop_hint">تلميح: اسحب ملفات .glb / .png / .json وأفلتها هنا للتعيين التلقائي</div>
+        <div class="sculta-form-error" id="sculta-form-error" role="alert" hidden></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-sculta-cancel" class="btn btn-sm" type="button" data-i18n="batch_cancel">إغلاق</button>
+        <button id="btn-sculta-submit" class="btn btn-primary btn-sm" type="submit">
+          <span class="btn-spinner" id="sculta-submit-spinner" hidden aria-hidden="true"></span>
+          <span id="sculta-submit-label" data-i18n="sculta_submit">استيراد وبناء 3D</span>
+        </button>
+      </div>
+    </form>
+  </div>
+
+  <!-- ==================== ADD MODEL LAYER MODAL (v2.5) ==================== -->
+  <div class="modal-backdrop" id="add-layer-modal" role="dialog" aria-modal="true" aria-labelledby="add-layer-modal-title">
+    <div class="modal-dialog add-layer-modal-dialog">
+      <div class="modal-header">
+        <h2 id="add-layer-modal-title" data-i18n="add_layer_modal_title">إضافة مجسم كطبقة</h2>
+        <button id="btn-close-add-layer" class="btn btn-ghost btn-icon" type="button" aria-label="Close" data-i18n-title="mob_close_sheet" title="إغلاق">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="seg-group add-layer-source-tabs" id="add-layer-source-tabs" role="tablist" aria-label="Layer Source">
+          <button class="seg-btn active" data-layer-src="library" type="button" role="tab" aria-selected="true" data-i18n="layer_src_library">من المكتبة</button>
+          <button class="seg-btn" data-layer-src="upload" type="button" role="tab" aria-selected="false" data-i18n="layer_src_upload">رفع صورة 4-View</button>
+          <button class="seg-btn" data-layer-src="kitbash" type="button" role="tab" aria-selected="false" data-i18n="layer_src_kitbash">مكتبة Kitbash</button>
+        </div>
+
+        <div class="add-layer-src-pane" id="add-layer-library-pane">
+          <input id="add-layer-search" class="cad-input" type="text" data-i18n-placeholder="add_layer_search_placeholder" placeholder="ابحث عن مجسم أو برج أو مروحة..." />
+          <div class="add-layer-library-list" id="add-layer-library-list"></div>
+        </div>
+
+        <div class="add-layer-src-pane" id="add-layer-upload-pane" hidden>
+          <div class="sculta-file-slot" id="add-layer-upload-slot">
+            <div class="sculta-slot-head">
+              <label for="add-layer-file-input" class="sculta-slot-label" data-i18n="layer_src_upload">رفع صورة 4-View أو .vox</label>
+              <span class="sculta-req-pill required" data-i18n="sculta_badge_required">مطلوب</span>
+            </div>
+            <div class="sculta-slot-body">
+              <button type="button" class="btn btn-xs sculta-pick-btn" data-trigger-input="add-layer-file-input" data-i18n="sculta_pick_file">اختر ملفاً...</button>
+              <span class="sculta-file-name is-empty" id="add-layer-file-name" data-i18n="sculta_no_file">لم يتم اختيار ملف</span>
+              <input id="add-layer-file-input" type="file" accept="image/png,image/jpeg,image/webp,.vox" hidden />
+            </div>
+          </div>
+          <div class="sculta-drop-hint" data-i18n="add_layer_drop_hint">تلميح: اختر صفيحة 4-View (TOP / SIDE / FRONT / BACK) أو ملف .vox لدمجها كطبقة قابلة للتحريك والدوران.</div>
+        </div>
+
+        <div class="add-layer-src-pane" id="add-layer-kitbash-pane" hidden>
+          <div class="add-layer-library-list" id="add-layer-kitbash-list"></div>
+        </div>
+
+        <div class="grid-2 add-layer-options">
+          <div class="param-row">
+            <div class="param-label-row">
+              <label for="add-layer-parent" data-i18n="add_layer_parent_lbl">الطبقة الأب (Parent)</label>
+            </div>
+            <select id="add-layer-parent" class="cad-select" style="width:100%;">
+              <option value="base_hull" data-i18n="part_base_hull">الهيكل الأساسي (base_hull)</option>
+            </select>
+          </div>
+
+          <div class="param-row">
+            <div class="param-label-row">
+              <label for="add-layer-motion-preset" data-i18n="add_layer_motion_preset_lbl">نمط الحركة الأولي</label>
+            </div>
+            <select id="add-layer-motion-preset" class="cad-select" style="width:100%;">
+              <option value="static" data-i18n="motion_preset_static">ثابت (Static)</option>
+              <option value="turret_z" selected data-i18n="motion_preset_turret_z">برج دوار (Z ↔)</option>
+              <option value="rotor_z" data-i18n="motion_preset_rotor_z">مروحة علوية (Z ↻)</option>
+              <option value="tail_rotor_x" data-i18n="motion_preset_tail_rotor_x">مروحة ذيل عمودية (X ⇅)</option>
+              <option value="radar_z" data-i18n="motion_preset_radar_z">رادار دوار (Z ↻)</option>
+            </select>
+          </div>
+        </div>
+
+        <label class="param-inline-check add-layer-snap-check">
+          <span data-i18n="add_layer_auto_snap">تثبيت تلقائي فوق سطح الأب (Auto Snap-to-Top)</span>
+          <input id="add-layer-auto-snap" class="cad-check" type="checkbox" checked />
+        </label>
+
+        <div class="sculta-form-error" id="add-layer-form-error" role="alert" hidden></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-cancel-add-layer" class="btn btn-sm" type="button" data-i18n="batch_cancel">إغلاق</button>
+        <button id="btn-confirm-add-layer" class="btn btn-primary btn-sm" type="button" data-i18n="btn_confirm_add_layer">إضافة الطبقة</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SAVE CUSTOM PRESET MODAL (v2.6) ==================== -->
+  <div class="modal-backdrop" id="custom-preset-modal" role="dialog" aria-modal="true" aria-labelledby="custom-preset-modal-title">
+    <div class="modal-dialog custom-preset-dialog">
+      <div class="modal-header">
+        <h2 id="custom-preset-modal-title" data-i18n="preset_modal_title">حفظ قالب مخصص</h2>
+        <button id="btn-close-custom-preset" class="btn btn-ghost btn-icon" type="button" aria-label="Close" data-i18n-title="mob_close_sheet" title="إغلاق">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="param-row">
+          <div class="param-label-row">
+            <label for="custom-preset-name" data-i18n="preset_name_lbl">اسم القالب</label>
+          </div>
+          <input id="custom-preset-name" type="text" class="cad-input" maxlength="48" data-i18n-placeholder="preset_name_placeholder" placeholder="مثال: مركبات RTS القياسية" />
+        </div>
+
+        <label class="param-inline-check" id="custom-preset-update-row" hidden>
+          <span data-i18n="preset_update_current_lbl">تحديث القالب المخصص الحالي</span>
+          <input id="custom-preset-update-current" class="cad-check" type="checkbox" checked />
+        </label>
+
+        <div class="sculta-form-error" id="custom-preset-error" role="alert" hidden></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-cancel-custom-preset" class="btn btn-sm" type="button" data-i18n="batch_cancel">إغلاق</button>
+        <button id="btn-confirm-custom-preset" class="btn btn-primary btn-sm" type="button" data-i18n="preset_btn_save">حفظ القالب</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== KEYBOARD SHORTCUTS DIALOG (v2.9) ==================== -->
+  <div class="modal-backdrop" id="shortcuts-dialog" hidden role="dialog" aria-modal="true" aria-labelledby="shortcuts-dialog-title">
+    <div class="modal-dialog shortcuts-dialog-box">
+      <div class="modal-header">
+        <h2 id="shortcuts-dialog-title" data-i18n="shortcuts_title">اختصارات لوحة المفاتيح</h2>
+        <button id="btn-close-shortcuts" class="btn btn-ghost btn-icon" type="button" aria-label="Close" data-i18n-title="mob_close_sheet" title="إغلاق">✕</button>
+      </div>
+      <div class="modal-body shortcuts-dialog-body">
+        <section class="shortcuts-group">
+          <h3 class="shortcuts-group-title" data-i18n="sc_group_contextual">سياقية (حسب موضع المؤشر)</h3>
+          <div class="shortcuts-grid">
+            <div class="shortcut-row"><kbd class="shortcut-kbd" data-i18n="sc_f_label">F</kbd><span class="shortcut-desc" data-i18n="sc_f_desc">ملاءمة المنظور 3D / إعادة ضبط تكبير 4-View</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd" data-i18n="sc_space_label">Space</kbd><span class="shortcut-desc" data-i18n="sc_space_desc">تشغيل/إيقاف الجدول الزمني (3D) / تحريك اللوحة (4-View)</span></div>
+          </div>
+        </section>
+        <section class="shortcuts-group">
+          <h3 class="shortcuts-group-title" data-i18n="sc_group_global">عامة</h3>
+          <div class="shortcuts-grid">
+            <div class="shortcut-row"><span class="shortcut-keys"><kbd class="shortcut-kbd">1</kbd><kbd class="shortcut-kbd">2</kbd><kbd class="shortcut-kbd">3</kbd></span><span class="shortcut-desc" data-i18n="sc_views_desc">تبديل وضع العرض (مزدوج / 360° / 4-View)</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd">Home</kbd><span class="shortcut-desc" data-i18n="sc_home_desc">إعادة ضبط الكاميرا</span></div>
+            <div class="shortcut-row"><span class="shortcut-keys"><kbd class="shortcut-kbd">[</kbd><kbd class="shortcut-kbd">]</kbd></span><span class="shortcut-desc" data-i18n="sc_brush_desc">تصغير / تكبير حجم الفرشاة</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd">Ctrl+S</kbd><span class="shortcut-desc" data-i18n="sc_save_desc">حفظ المشروع (.ssproj)</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd">Ctrl+Enter</kbd><span class="shortcut-desc" data-i18n="sc_bake_desc">خبز نهائي بدقة 1.0×</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd">Ctrl+Z</kbd><span class="shortcut-desc" data-i18n="sc_undo_desc">تراجع</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd">Ctrl+Y</kbd><span class="shortcut-desc" data-i18n="sc_redo_desc">إعادة</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd">?</kbd><span class="shortcut-desc" data-i18n="sc_help_desc">فتح / إغلاق اختصارات لوحة المفاتيح</span></div>
+            <div class="shortcut-row"><kbd class="shortcut-kbd">Esc</kbd><span class="shortcut-desc" data-i18n="sc_esc_desc">إغلاق النافذة أو القائمة أو اللوحة النشطة</span></div>
+          </div>
+        </section>
+        <section class="shortcuts-group">
+          <h3 class="shortcuts-group-title" data-i18n="sc_group_pointer">الفأرة واللمس</h3>
+          <p class="param-note" data-i18n="viewport_hint">اسحب للتدوير 360° · عجلة الفأرة للتكبير · انقر مرتين لإعادة الضبط</p>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== LIVE ATLAS INSPECTOR MODAL (v3.1) ==================== -->
+  <div class="modal-backdrop" id="atlas-inspector-modal" role="dialog" aria-modal="true" aria-labelledby="atlas-modal-title">
+    <div class="modal-dialog atlas-modal-dialog">
+      <div class="modal-header">
+        <h2 id="atlas-modal-title" data-i18n="atlas_modal_title">مفتّش ورقة الأطلس (C·N·E·T)</h2>
+        <button id="btn-atlas-modal-x" class="btn btn-ghost btn-icon" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body atlas-modal-body">
+        <div class="atlas-controls-bar">
+          <select id="atlas-part-select" class="cad-select atlas-part-select" aria-label="Part"></select>
+          <div class="seg-group seg-group-xs" id="atlas-map-tabs" role="tablist">
+            <button class="seg-btn active" data-atlas-map="color" type="button" data-i18n="atlas_map_color">اللون C</button>
+            <button class="seg-btn" data-atlas-map="normal" type="button" data-i18n="atlas_map_normal">نورمال N</button>
+            <button class="seg-btn" data-atlas-map="emissive" type="button" data-i18n="atlas_map_emissive">توهج E</button>
+            <button class="seg-btn" data-atlas-map="team" type="button" data-i18n="atlas_map_team">فريق T</button>
+          </div>
+          <div class="atlas-overlay-toggles">
+            <label class="param-inline-check"><input id="atlas-show-grid" class="cad-check" type="checkbox" checked /><span data-i18n="atlas_opt_grid">الشبكة</span></label>
+            <label class="param-inline-check"><input id="atlas-show-pad" class="cad-check" type="checkbox" checked /><span data-i18n="atlas_opt_pad">الهامش</span></label>
+            <label class="param-inline-check"><input id="atlas-show-nums" class="cad-check" type="checkbox" checked /><span data-i18n="atlas_opt_nums">الأرقام</span></label>
+          </div>
+          <div class="seg-group seg-group-xs" id="atlas-zoom-group" role="group">
+            <button class="seg-btn active" data-atlas-zoom="fit" type="button" data-i18n="insp_zoom_fit">ملء</button>
+            <button class="seg-btn" data-atlas-zoom="1" type="button">1×</button>
+            <button class="seg-btn" data-atlas-zoom="2" type="button">2×</button>
+            <button class="seg-btn" data-atlas-zoom="4" type="button">4×</button>
+          </div>
+        </div>
+        <div class="atlas-stats-bar" id="atlas-stats-bar">
+          <span class="atlas-stat"><span data-i18n="hud_atlas">الأطلس</span>: <strong id="atlas-stat-dims">--</strong></span>
+          <span class="atlas-stat"><span data-i18n="hud_grid">الشبكة</span>: <strong id="atlas-stat-grid">--</strong></span>
+          <span class="atlas-stat"><span data-i18n="hud_pad">هامش</span>: <strong id="atlas-stat-pad">--</strong></span>
+          <span class="atlas-stat" id="atlas-stat-waste-wrap"><span data-i18n="atlas_stat_waste">هدر الشبكة</span>: <strong id="atlas-stat-waste">--</strong></span>
+          <span class="atlas-stat"><span data-i18n="hud_vram">VRAM</span>: <strong id="atlas-stat-vram">--</strong></span>
+        </div>
+        <div class="atlas-canvas-stage" id="atlas-canvas-stage">
+          <canvas id="atlas-inspector-canvas"></canvas>
+        </div>
+        <div class="atlas-modal-hint" data-i18n="atlas_click_cell_hint">انقر على أي خلية للقفز مباشرةً إلى شريحتها في Z-Stack Rail</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Z-SLICE TOUCH-UP STUDIO MODAL (v3.1) ==================== -->
+  <div class="modal-backdrop" id="slice-editor-modal" role="dialog" aria-modal="true" aria-labelledby="slice-ed-title">
+    <div class="modal-dialog slice-ed-dialog">
+      <div class="modal-header slice-ed-header">
+        <div class="slice-ed-title-wrap">
+          <h2 id="slice-ed-title" data-i18n="slice_ed_title">محرر الشريحة المباشر</h2>
+          <div class="slice-ed-znav">
+            <button id="btn-slice-ed-prev" class="btn btn-xs btn-icon" type="button" data-shortcut="Q" data-i18n-title="slice_ed_prev_tip" title="الشريحة السفلى (Q / [)">▾</button>
+            <span class="slice-ed-z-label" id="slice-ed-z-label">Z 1 / 36</span>
+            <span class="slice-ed-patched-dot" id="slice-ed-patched-dot" hidden data-i18n-title="slice_ed_patched_tip" title="تحتوي هذه الشريحة على رقعة محفوظة"></span>
+            <button id="btn-slice-ed-next" class="btn btn-xs btn-icon" type="button" data-shortcut="E" data-i18n-title="slice_ed_next_tip" title="الشريحة العليا (E / ])">▴</button>
+          </div>
+        </div>
+        <div class="slice-ed-head-actions">
+          <button id="btn-slice-ed-peek" class="btn btn-xs slice-ed-peek-btn" type="button" data-i18n-title="slice_ed_peek_tip" title="اضغط مطوّلاً لإلقاء نظرة خاطفة على المجسم 3D">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+            <span data-i18n="slice_ed_peek">نظرة 3D</span>
+          </button>
+          <button id="btn-slice-ed-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close">✕</button>
+        </div>
+      </div>
+
+      <div class="slice-ed-banner" id="slice-ed-notice-bar" hidden>
+        <span id="slice-ed-notice-text"></span>
+      </div>
+
+      <div class="slice-ed-banner slice-ed-mismatch-bar" id="slice-ed-mismatch-bar" hidden>
+        <span id="slice-ed-mismatch-text"></span>
+        <div class="slice-ed-mismatch-btns">
+          <button id="btn-slice-ed-shift" class="btn btn-xs btn-primary" type="button" hidden data-i18n="slice_btn_shift">نقل بمقدار الإزاحة</button>
+          <button id="btn-slice-ed-rescale" class="btn btn-xs btn-primary" type="button" hidden data-i18n="slice_btn_rescale">إعادة القياس النسبي</button>
+          <button id="btn-slice-ed-mismatch-clear" class="btn btn-xs btn-danger" type="button" data-i18n="slice_btn_clear_all">مسح كل الرقع</button>
+        </div>
+      </div>
+
+      <div class="slice-ed-toolbar">
+        <div class="slice-ed-tool-zone">
+          <div class="seg-group seg-group-xs" id="slice-ed-tool-group" role="group" aria-label="Slice Edit Tool">
+            <button class="seg-btn active" data-slice-tool="auto" type="button" data-i18n="slice_tool_auto" data-i18n-title="slice_tool_auto_tip">تلقائي</button>
+            <button class="seg-btn" data-slice-tool="color" type="button" data-i18n="slice_tool_color" data-i18n-title="slice_tool_color_tip">بلون</button>
+            <button class="seg-btn" data-slice-tool="erase" type="button" data-i18n="slice_tool_erase" data-i18n-title="slice_tool_erase_tip">ممحاة</button>
+            <button class="seg-btn" data-slice-tool="eyedrop" type="button" data-i18n="slice_tool_eyedrop" data-i18n-title="slice_tool_eyedrop_tip">قطارة</button>
+          </div>
+          <span class="slice-ed-color-chip" data-i18n-title="slice_color_unlit_tip" title="لون خام من color_unlit بدون تظليل مزدوج">
+            <span class="dot-swatch" id="slice-ed-color-swatch" style="background:#7be9ff"></span>
+            <span id="slice-ed-color-hex">#7BE9FF</span>
+          </span>
+          <button id="btn-slice-ed-mirror" class="brush-pill mask-mirror-btn" type="button" aria-pressed="false" data-i18n="mask_mirror_lr" data-i18n-title="mask_mirror_lr_tip">تماثل L/R</button>
+          <div class="mini-slider slice-ed-size-wrap">
+            <span data-i18n="brush_size">الفرشاة</span>
+            <input id="slice-ed-brush-size" type="range" min="1" max="6" step="1" value="1" />
+            <span class="val" id="slice-ed-brush-val">1px</span>
+          </div>
+        </div>
+
+        <div class="slice-ed-view-zone">
+          <label class="param-inline-check slice-ed-chk"><input id="slice-ed-onion" class="cad-check" type="checkbox" checked /><span data-i18n="slice_opt_onion">Onion</span></label>
+          <label class="param-inline-check slice-ed-chk" id="slice-ed-top-ghost-wrap"><input id="slice-ed-top-ghost" class="cad-check" type="checkbox" /><span data-i18n="slice_opt_top_ghost">TOP 20%</span></label>
+          <button id="btn-slice-ed-unlit" class="btn btn-xs" type="button" aria-pressed="false" data-i18n="slice_opt_unlit">خام</button>
+          <button id="btn-slice-ed-pan" class="btn btn-xs" type="button" aria-pressed="false" data-i18n="insp_pan_mode">تحريك</button>
+          <div class="seg-group seg-group-xs slice-ed-zoom-grp">
+            <button id="btn-slice-ed-zoom-out" class="seg-btn" type="button" aria-label="Zoom out">−</button>
+            <button id="btn-slice-ed-zoom-val" class="seg-btn" type="button">Fit</button>
+            <button id="btn-slice-ed-zoom-in" class="seg-btn" type="button" aria-label="Zoom in">+</button>
+            <button id="btn-slice-ed-zoom-fit" class="seg-btn" type="button" data-i18n="insp_zoom_fit">ملء</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="slice-ed-thin-warn" id="slice-ed-thin-warn" hidden data-i18n="slice_warn_thin_wall">تنبيه لطيف: مسحت جداراً بسماكة 1px ملاصقاً لتجويف داخلي</div>
+
+      <div class="slice-ed-body">
+        <div class="slice-ed-stage" id="slice-ed-stage">
+          <canvas id="slice-ed-canvas"></canvas>
+          <div class="slice-ed-loading" id="slice-ed-loading" hidden data-i18n="slice_loading">جارٍ تحميل الشريحة…</div>
+        </div>
+        <aside class="slice-ed-3d-wrap" id="slice-ed-3d-wrap">
+          <span class="slice-ed-3d-label" data-i18n="slice_live_3d">معاينة 3D</span>
+          <canvas id="slice-ed-3d-preview" width="160" height="160"></canvas>
+        </aside>
+      </div>
+
+      <div class="slice-ed-footer">
+        <span class="slice-ed-coords" id="slice-ed-coords">—</span>
+        <div class="slice-ed-footer-actions">
+          <button id="btn-slice-ed-undo" class="btn btn-xs" type="button" disabled data-i18n="undo_label">تراجع</button>
+          <button id="btn-slice-ed-redo" class="btn btn-xs" type="button" disabled data-i18n="redo_label">إعادة</button>
+          <button id="btn-slice-ed-clear-slice" class="btn btn-xs" type="button" disabled data-i18n="slice_btn_clear_curr">مسح الشريحة</button>
+          <button id="btn-slice-ed-clear-all" class="btn btn-xs btn-danger" type="button" disabled data-i18n="slice_btn_clear_all">مسح كل الرقع</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="app.js?v=267"></script>
+</body>
+</html>

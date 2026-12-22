@@ -1,0 +1,2431 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoxelStack Studio Pro v2.6 — RTS Engine Runtime Demo</title>
+  <style>
+    :root {
+      --bg-void: #0d1014;
+      --bg-base: #111418;
+      --bg-panel: #181c22;
+      --bg-elevated: #20262e;
+      --bg-hover: #272f3a;
+      --bg-active: #2e3744;
+      --border-subtle: #242b35;
+      --border-default: #2b333e;
+      --border-strong: #3b4656;
+      --accent-amber: #e59b32;
+      --accent-amber-soft: rgba(229, 155, 50, 0.16);
+      --accent-teal: #38b2ac;
+      --accent-teal-soft: rgba(56, 178, 172, 0.16);
+      --status-green: #2ee86c;
+      --status-red: #ff4242;
+      --ink-primary: #edf2f7;
+      --ink-secondary: #bcc6d4;
+      --ink-muted: #8b97a8;
+      --font-ui: 'Segoe UI', 'Cairo', 'Noto Sans Arabic', system-ui, -apple-system, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --radius-sm: 4px;
+      --radius-md: 6px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-base);
+      color: var(--ink-primary);
+      font-family: var(--font-ui);
+      font-size: 12.5px;
+      line-height: 1.4;
+      user-select: none;
+    }
+
+    button, input, select {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      direction: ltr;
+      unicode-bidi: isolate;
+    }
+
+    .shell {
+      display: flex;
+      flex-direction: column;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Top Header */
+    .topbar {
+      height: 46px;
+      min-height: 46px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-default);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-inline: 12px;
+      gap: 10px;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: var(--radius-sm);
+      background: linear-gradient(135deg, var(--accent-amber), #b87418);
+      color: #0d1014;
+      font-weight: 800;
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      letter-spacing: -0.5px;
+    }
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 13.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .badge.amber {
+      border-color: rgba(229, 155, 50, 0.5);
+      background: var(--accent-amber-soft);
+      color: var(--accent-amber);
+    }
+
+    .badge.teal {
+      border-color: rgba(56, 178, 172, 0.5);
+      background: var(--accent-teal-soft);
+      color: var(--accent-teal);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--ink-primary);
+      padding: 5px 10px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-weight: 500;
+      font-size: 11.5px;
+      text-decoration: none;
+      transition: background 0.12s, border-color 0.12s;
+      white-space: nowrap;
+    }
+
+    .btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn.active {
+      background: var(--accent-amber-soft);
+      border-color: var(--accent-amber);
+      color: var(--accent-amber);
+    }
+
+    .btn.teal-active {
+      background: var(--accent-teal-soft);
+      border-color: var(--accent-teal);
+      color: var(--accent-teal);
+    }
+
+    .btn.primary {
+      background: var(--accent-amber);
+      border-color: var(--accent-amber);
+      color: #0d1014;
+      font-weight: 700;
+    }
+
+    .btn.primary:hover {
+      background: #f0ab48;
+    }
+
+    .btn-sm {
+      padding: 3px 7px;
+      font-size: 11px;
+    }
+
+    /* Main Workspace */
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Stage / RTS Map Canvas */
+    .stage-wrap {
+      flex: 1;
+      position: relative;
+      background: var(--bg-void);
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    #rtsCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+
+    #rtsCanvas.dragging-entity {
+      cursor: move;
+    }
+
+    #rtsCanvas.dragging-cam {
+      cursor: grabbing;
+    }
+
+    .hud-top-left {
+      position: absolute;
+      top: 10px;
+      inset-inline-start: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      pointer-events: none;
+      max-width: calc(100% - 20px);
+    }
+
+    .hud-pill {
+      background: rgba(17, 20, 24, 0.84);
+      border: 1px solid var(--border-default);
+      backdrop-filter: blur(4px);
+      padding: 4px 9px;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      color: var(--ink-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .hud-bottom {
+      position: absolute;
+      bottom: 10px;
+      inset-inline-start: 10px;
+      inset-inline-end: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+      flex-wrap: wrap;
+    }
+
+    .hint-bar {
+      background: rgba(17, 20, 24, 0.82);
+      border: 1px solid var(--border-subtle);
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .drop-overlay {
+      position: absolute;
+      inset: 12px;
+      border: 2px dashed var(--accent-amber);
+      border-radius: var(--radius-md);
+      background: rgba(13, 16, 20, 0.86);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 30;
+      pointer-events: none;
+    }
+
+    .drop-overlay.visible {
+      display: flex;
+    }
+
+    .drop-overlay strong {
+      font-size: 15px;
+      color: var(--accent-amber);
+    }
+
+    /* Sidebar Controls */
+    .sidebar {
+      width: 316px;
+      min-width: 316px;
+      background: var(--bg-panel);
+      border-inline-start: 1px solid var(--border-default);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 10px;
+      gap: 10px;
+    }
+
+    .card {
+      background: var(--bg-base);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.45px;
+      color: var(--ink-muted);
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 5px;
+    }
+
+    .seg-row {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .seg-row .btn {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .field-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent-amber);
+      cursor: pointer;
+      height: 16px;
+      margin: 0;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+      cursor: pointer;
+    }
+
+    .check-row input[type="checkbox"] {
+      accent-color: var(--accent-amber);
+      width: 14px;
+      height: 14px;
+      cursor: pointer;
+    }
+
+    .swatch-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      flex-shrink: 0;
+    }
+
+    /* Entity Queue List */
+    .entity-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .entity-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 7px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: border-color 0.12s, background 0.12s;
+    }
+
+    .entity-item:hover {
+      background: var(--bg-hover);
+    }
+
+    .entity-item.selected {
+      border-color: var(--accent-amber);
+      background: var(--accent-amber-soft);
+    }
+
+    .entity-main {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .order-num {
+      width: 20px;
+      height: 20px;
+      border-radius: 3px;
+      background: var(--bg-void);
+      border: 1px solid var(--border-strong);
+      color: var(--ink-primary);
+      font-size: 10.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .entity-name {
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .entity-meta {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .sort-tag {
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 3px;
+      font-family: var(--font-mono);
+    }
+
+    .sort-tag.iso {
+      background: var(--accent-amber-soft);
+      color: var(--accent-amber);
+      border: 1px solid rgba(229, 155, 50, 0.4);
+    }
+
+    .sort-tag.posy {
+      background: var(--accent-teal-soft);
+      color: var(--accent-teal);
+      border: 1px solid rgba(56, 178, 172, 0.4);
+    }
+
+    .status-toast {
+      font-size: 11px;
+      color: var(--ink-muted);
+      padding: 5px 8px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+
+    @media (max-width: 960px) {
+      .workspace { flex-direction: column; }
+      .sidebar {
+        width: 100%;
+        min-width: 0;
+        height: 44vh;
+        border-inline-start: none;
+        border-top: 1px solid var(--border-default);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">VS</div>
+        <span class="brand-title" data-i18n="title">VoxelStack Pro v2.6 — RTS Runtime Demo</span>
+        <span class="badge amber mono" id="sortModeBadge">HYBRID iso_footprint</span>
+        <span class="badge teal mono" id="sourceStatusBadge">BOOTING...</span>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn" id="btnImportZip" data-i18n="importZip">Import .zip</button>
+        <input type="file" id="zipInput" accept=".zip,application/zip" hidden />
+        <button class="btn" id="btnImportFolder" data-i18n="importFolder">Import metadata.json Folder</button>
+        <input type="file" id="folderInput" webkitdirectory directory multiple hidden />
+        <button class="btn" id="btnResetLayout" data-i18n="resetPos">Reset Map</button>
+        <button class="btn" id="btnLangToggle">العربية / EN</button>
+        <a class="btn" href="/" data-i18n="backStudio">Studio</a>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Interactive RTS Map Canvas -->
+      <main class="stage-wrap" id="stageWrap">
+        <canvas id="rtsCanvas"></canvas>
+
+        <div class="hud-top-left">
+          <div class="hud-pill mono" id="hudCamera">YAW 35° · PITCH 45° · INT 2×</div>
+          <div class="hud-pill mono" id="hudFps">60 FPS · 4 ENTITIES</div>
+          <div class="hud-pill mono" id="hudCache">CACHE 32 · 0H / 0M · 0/256</div>
+        </div>
+
+        <div class="hud-bottom">
+          <div class="hint-bar" data-i18n="mapHint">
+            Drag buildings across terrain to test live hybrid depth sorting · Drag empty ground to orbit 360° · Wheel to zoom · Drop exported .zip or metadata.json folder anywhere
+          </div>
+        </div>
+
+        <div class="drop-overlay" id="dropOverlay">
+          <strong data-i18n="dropTitle">Drop Exported Bundle (.zip or metadata.json Folder)</strong>
+          <span data-i18n="dropSub">Single-part, multi-layer, or multi-frame (X/Y/Z) VoxelStack bundles spawn straight onto the RTS map</span>
+        </div>
+      </main>
+
+      <!-- Tactical Control Sidebar -->
+      <aside class="sidebar">
+        <!-- 1. Scale & Camera -->
+        <section class="card">
+          <div class="card-head">
+            <span data-i18n="secCamera">Camera &amp; Integer Buffer</span>
+            <span class="mono" id="scaleBadge">INT 2×</span>
+          </div>
+
+          <div class="seg-row" id="scaleGroup">
+            <button class="btn btn-sm" data-scale="1">1×</button>
+            <button class="btn btn-sm active" data-scale="2">2×</button>
+            <button class="btn btn-sm" data-scale="3">3×</button>
+            <button class="btn btn-sm" data-scale="4">4×</button>
+            <button class="btn btn-sm teal-active" id="btnIntMode" data-i18n="modeInt">Integer</button>
+          </div>
+
+          <div class="field">
+            <div class="field-label">
+              <span data-i18n="yawLabel">Camera Yaw (360°)</span>
+              <span class="mono" id="valYaw">35°</span>
+            </div>
+            <input type="range" id="rngYaw" min="0" max="359" step="1" value="35" />
+            <div class="seg-row">
+              <button class="btn btn-sm mono" data-yaw="0">0°</button>
+              <button class="btn btn-sm mono" data-yaw="35">35°</button>
+              <button class="btn btn-sm mono" data-yaw="135">135°</button>
+              <button class="btn btn-sm mono" data-yaw="225">225°</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-label">
+              <span data-i18n="pitchLabel">Camera Pitch</span>
+              <span class="mono" id="valPitch">45°</span>
+            </div>
+            <input type="range" id="rngPitch" min="22" max="72" step="1" value="45" />
+          </div>
+        </section>
+
+        <!-- 2. RTS Ground Terrain -->
+        <section class="card">
+          <div class="card-head">
+            <span data-i18n="secTerrain">RTS Map Terrain</span>
+          </div>
+          <div class="seg-row" id="terrainGroup">
+            <button class="btn btn-sm active" data-terrain="desert" data-i18n="terDesert">Desert</button>
+            <button class="btn btn-sm" data-terrain="concrete" data-i18n="terConcrete">Concrete</button>
+            <button class="btn btn-sm" data-terrain="night" data-i18n="terNight">Night</button>
+          </div>
+        </section>
+
+        <!-- 3. Post-Stack Silhouette Outline -->
+        <section class="card">
+          <div class="card-head">
+            <span data-i18n="secOutline">Post-Stack Silhouette Outline</span>
+            <span class="mono">LOW-RES</span>
+          </div>
+          <div class="seg-row" id="outlineGroup">
+            <button class="btn btn-sm" data-outline="off" data-i18n="outOff">Off</button>
+            <button class="btn btn-sm active" data-outline="4n-dark">
+              <span class="swatch-dot" style="background:#0b0e14"></span>
+              <span data-i18n="outDark">4n Dark</span>
+            </button>
+            <button class="btn btn-sm" data-outline="4n-select">
+              <span class="swatch-dot" style="background:#2ee86c"></span>
+              <span data-i18n="outSelect">4n Select</span>
+            </button>
+            <button class="btn btn-sm" data-outline="8n-enemy">
+              <span class="swatch-dot" style="background:#ff4242"></span>
+              <span data-i18n="outEnemy">8n Enemy</span>
+            </button>
+          </div>
+          <label class="check-row">
+            <span data-i18n="selGreenHint">Highlight selected unit with 4n Select Green</span>
+            <input type="checkbox" id="chkSelectGreen" checked />
+          </label>
+        </section>
+
+        <!-- 4. Re-stack Build / Demolish -->
+        <section class="card">
+          <div class="card-head">
+            <span data-i18n="secRestack">Re-stack Construction (0 ↔ 1)</span>
+            <span class="mono" id="valSpacing">1.00</span>
+          </div>
+          <div class="seg-row">
+            <button class="btn btn-sm primary" id="btnBuild" data-i18n="actBuild">Build 0→1</button>
+            <button class="btn btn-sm" id="btnDemolish" data-i18n="actDemolish">Demolish 1→0</button>
+            <button class="btn btn-sm" id="btnLoop" data-i18n="actLoop">Loop</button>
+          </div>
+          <div class="field">
+            <input type="range" id="rngSpacing" min="0" max="1" step="0.01" value="1" />
+          </div>
+          <label class="check-row">
+            <span data-i18n="progReveal">Progressive Slice Reveal</span>
+            <input type="checkbox" id="chkProgressive" checked />
+          </label>
+          <label class="check-row">
+            <span data-i18n="restackAll">Apply Re-stack to ALL buildings</span>
+            <input type="checkbox" id="chkRestackAll" checked />
+          </label>
+        </section>
+
+        <!-- 5. Articulation, Lighting & Debug Overlay -->
+        <section class="card">
+          <div class="card-head">
+            <span data-i18n="secRig">Articulation &amp; Lighting</span>
+          </div>
+          <label class="check-row">
+            <span data-i18n="autoSweep">Auto-Sweep Turrets &amp; Rotors</span>
+            <input type="checkbox" id="chkAutoSweep" checked />
+          </label>
+          <label class="check-row">
+            <span data-i18n="dynSun">Dynamic Normal-Map Sun</span>
+            <input type="checkbox" id="chkDynamicSun" checked />
+          </label>
+          <label class="check-row">
+            <span data-i18n="showDebug">Footprint &amp; Sort Order Overlay</span>
+            <input type="checkbox" id="chkDebugOverlay" checked />
+          </label>
+          <div class="field">
+            <div class="field-label">
+              <span data-i18n="shadowModeLabel">Ground Shadow</span>
+            </div>
+            <div class="seg-row" id="shadowModeGroup">
+              <button class="btn btn-sm active" data-shadow="projected" data-i18n="shadowProj">Projected</button>
+              <button class="btn btn-sm" data-shadow="oval" data-i18n="shadowOval">Oval</button>
+              <button class="btn btn-sm" data-shadow="off" data-i18n="shadowOff">Off</button>
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-label">
+              <span data-i18n="angleCacheLabel">Angle Cache</span>
+              <span class="mono" id="valCacheStats">0H / 0M · 0/256</span>
+            </div>
+            <div class="seg-row" id="angleCacheGroup">
+              <button class="btn btn-sm" data-cache="off" data-i18n="cacheOff">Off</button>
+              <button class="btn btn-sm active" data-cache="32">32</button>
+              <button class="btn btn-sm" data-cache="64">64</button>
+            </div>
+          </div>
+          <div class="seg-row" id="teamGroup">
+            <button class="btn btn-sm active" data-team="original" data-i18n="teamOrig">Orig</button>
+            <button class="btn btn-sm" data-team="cyan"><span class="swatch-dot" style="background:#2ec4d6"></span></button>
+            <button class="btn btn-sm" data-team="red"><span class="swatch-dot" style="background:#dc4437"></span></button>
+            <button class="btn btn-sm" data-team="blue"><span class="swatch-dot" style="background:#3b82f6"></span></button>
+            <button class="btn btn-sm" data-team="gold"><span class="swatch-dot" style="background:#e5a823"></span></button>
+            <button class="btn btn-sm" data-team="green"><span class="swatch-dot" style="background:#2ea865"></span></button>
+          </div>
+        </section>
+
+        <!-- 5b. v2.6 Stateless Recoil & Directional Muzzle VFX -->
+        <section class="card">
+          <div class="card-head">
+            <span data-i18n="secWeapons">Weapons &amp; Stateless Recoil</span>
+            <span class="mono">v2.6</span>
+          </div>
+          <div class="seg-row">
+            <button class="btn btn-sm primary" id="btnFireTankA" data-i18n="fireTankA">Fire Tank A</button>
+            <button class="btn btn-sm" id="btnFireTankB" data-i18n="fireTankB">Fire Tank B</button>
+            <button class="btn btn-sm" id="btnFireSelected" data-i18n="fireSel">Fire Sel</button>
+          </div>
+          <label class="check-row">
+            <span data-i18n="autoFire">Auto-Fire Demo Tanks</span>
+            <input type="checkbox" id="chkAutoFire" />
+          </label>
+          <div class="status-toast mono" id="recoilIsolationStatus" style="font-size:10.5px;line-height:1.45;white-space:pre-wrap;">A: idle · B: idle</div>
+        </section>
+
+        <!-- 6. Live Back-to-Front Render Order -->
+        <section class="card">
+          <div class="card-head">
+            <span data-i18n="secQueue">Back-to-Front Draw Order</span>
+            <span class="mono" id="queueCount">0</span>
+          </div>
+          <div class="entity-list" id="entityList"></div>
+          <div class="status-toast mono" id="selectedAssetDetails" style="font-size:10.5px;line-height:1.45;white-space:pre-wrap;"></div>
+          <div class="status-toast" id="statusNote" data-i18n="statusInit">
+            Loading live buildings from Studio API...
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module">
+    import {
+      SpriteStackRenderer,
+      sortRenderables,
+      computeRestackState,
+      createUnitState,
+      stepUnitState,
+      evaluatePartRecoil,
+      loadStackedAssetFromPreview,
+      loadStackedAssetFromFiles,
+      createProceduralStackedAsset,
+      OUTLINE_PRESETS,
+    } from "./sprite_stack_runtime.js";
+
+    // -----------------------------------------------------------------------
+    // Bilingual AR / EN Strings
+    // -----------------------------------------------------------------------
+    const I18N = {
+      en: {
+        title: "VoxelStack Pro v2.6 — RTS Runtime Demo",
+        importZip: "Import .zip",
+        importFolder: "Import metadata.json Folder",
+        resetPos: "Reset Map",
+        backStudio: "Studio",
+        mapHint: "Drag buildings across terrain to test live hybrid depth sorting · Drag empty ground to orbit 360° · Wheel to zoom · Drop exported .zip or metadata.json folder anywhere",
+        dropTitle: "Drop Exported Bundle (.zip or metadata.json Folder)",
+        dropSub: "Single-part, multi-layer, or multi-frame (X/Y/Z) VoxelStack bundles spawn straight onto the RTS map",
+        secCamera: "Camera & Integer Buffer",
+        modeInt: "Integer",
+        modeSmooth: "Smooth",
+        yawLabel: "Camera Yaw (360°)",
+        pitchLabel: "Camera Pitch",
+        secTerrain: "RTS Map Terrain",
+        terDesert: "Desert",
+        terConcrete: "Concrete",
+        terNight: "Night",
+        secOutline: "Post-Stack Silhouette Outline",
+        outOff: "Off",
+        outDark: "4n Dark",
+        outSelect: "4n Select",
+        outEnemy: "8n Enemy",
+        selGreenHint: "Highlight selected unit with 4n Select Green",
+        secRestack: "Re-stack Construction (0 ↔ 1)",
+        actBuild: "Build 0→1",
+        actDemolish: "Demolish 1→0",
+        actLoop: "Loop",
+        progReveal: "Progressive Slice Reveal",
+        restackAll: "Apply Re-stack to ALL buildings",
+        secRig: "Articulation & Lighting",
+        autoSweep: "Auto-Motion (Z / X / Y)",
+        dynSun: "Dynamic Normal-Map Sun",
+        showDebug: "Footprint & Sort Order Overlay",
+        shadowModeLabel: "Ground Shadow",
+        shadowProj: "Projected",
+        shadowOval: "Oval",
+        shadowOff: "Off",
+        angleCacheLabel: "Angle Cache",
+        cacheOff: "Off",
+        teamOrig: "Orig",
+        secQueue: "Back-to-Front Draw Order",
+        secWeapons: "Weapons & Stateless Recoil",
+        fireTankA: "Fire Tank A",
+        fireTankB: "Fire Tank B",
+        fireSel: "Fire Sel",
+        autoFire: "Auto-Fire Demo Tanks",
+        statusInit: "Loading live buildings from Studio API...",
+        statusLive: "Live Studio API assets active + 192×80 Rectangular Naval/Wall footprint test entity.",
+        statusFallback: "Offline procedural demo active — start Studio server or drop any exported .zip / metadata.json folder.",
+        statusImported: "Imported exported bundle onto RTS map: ",
+      },
+      ar: {
+        title: "VoxelStack Pro v2.5 — عرض محرك RTS الحي",
+        importZip: "استيراد .zip",
+        importFolder: "استيراد مجلد metadata.json",
+        resetPos: "إعادة توزيع الخريطة",
+        backStudio: "الاستوديو",
+        mapHint: "اسحب المباني فوق الأرض لاختبار الفرز الهجين فورياً · اسحب الأرض الفارغة لتدوير الكاميرا 360° · عجلة الماوس للتكبير · أسقط ملف .zip أو مجلد metadata.json هنا",
+        dropTitle: "أسقط الحزمة المصدَّرة (.zip أو مجلد metadata.json)",
+        dropSub: "يدعم الحزم متعددة الطبقات والإطارات (X/Y/Z) مباشرةً داخل ساحة RTS",
+        secCamera: "الكاميرا ومخزن البكسل الصحيح",
+        modeInt: "صحيح INT",
+        modeSmooth: "ناعم",
+        yawLabel: "زاوية دوران الكاميرا (360°)",
+        pitchLabel: "ميل الكاميرا",
+        secTerrain: "تضاريس خريطة RTS",
+        terDesert: "صحراء",
+        terConcrete: "خرسانة",
+        terNight: "ليلي",
+        secOutline: "تحديد السيليويت بعد التكديس",
+        outOff: "إيقاف",
+        outDark: "4n داكن",
+        outSelect: "4n أخضر",
+        outEnemy: "8n عدو",
+        selGreenHint: "تمييز المبنى المحدد بحد أخضر 4n",
+        secRestack: "حركة البناء والهدم Re-stack",
+        actBuild: "بناء 0→1",
+        actDemolish: "هدم 1→0",
+        actLoop: "تكرار",
+        progReveal: "كشف تدريجي للشرائح",
+        restackAll: "تطبيق الحركة على جميع المباني",
+        secRig: "الأجزاء المتحركة والإضاءة",
+        autoSweep: "الحركة التلقائية (Z / X / Y)",
+        dynSun: "إضاءة شمس ديناميكية (Normal Map)",
+        showDebug: "إظهار البصمات وترتيب الرسم",
+        shadowModeLabel: "الظل الأرضي",
+        shadowProj: "مُسقَط",
+        shadowOval: "بيضاوي",
+        shadowOff: "إيقاف",
+        angleCacheLabel: "كاش الزوايا (Angle Cache)",
+        cacheOff: "إيقاف",
+        teamOrig: "أصلي",
+        secQueue: "ترتيب الرسم (من الخلف للأمام)",
+        secWeapons: "الأسلحة والارتداد المستقل",
+        fireTankA: "إطلاق دبابة A",
+        fireTankB: "إطلاق دبابة B",
+        fireSel: "إطلاق المحدد",
+        autoFire: "إطلاق تلقائي للدبابات",
+        statusInit: "جاري تحميل المباني الحية من خادم الاستوديو...",
+        statusLive: "تم تحميل المباني الحية من الاستوديو + كيان اختبار مستطيل 192×80 للفرز الهجين.",
+        statusFallback: "وضع العرض الإجرائي المستقل — شغّل الاستوديو أو أسقط ملف .zip أو مجلد metadata.json مُصدَّر.",
+        statusImported: "تم إسقاط الحزمة المصدَّرة على الخريطة: ",
+      },
+    };
+
+    let currentLang = "en";
+
+    function applyLanguage(lang) {
+      currentLang = lang === "ar" ? "ar" : "en";
+      document.documentElement.lang = currentLang;
+      document.documentElement.dir = currentLang === "ar" ? "rtl" : "ltr";
+      const dict = I18N[currentLang];
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        const key = el.getAttribute("data-i18n");
+        if (key && dict[key]) el.textContent = dict[key];
+      });
+      const intBtn = document.getElementById("btnIntMode");
+      if (intBtn) {
+        intBtn.textContent = state.integerScale ? dict.modeInt : dict.modeSmooth;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Demo Scene State
+    // -----------------------------------------------------------------------
+    const renderer = new SpriteStackRenderer();
+    const canvas = document.getElementById("rtsCanvas");
+    const ctx = canvas.getContext("2d");
+    const stageWrap = document.getElementById("stageWrap");
+
+    const state = {
+      yawDeg: 35,
+      pitchDeg: 45,
+      scale: 2,
+      integerScale: true,
+      panX: 0,
+      panY: 0,
+      terrain: "desert",
+      outlinePreset: "4n-dark",
+      selectGreen: true,
+      teamColor: "original",
+      dynamicSun: true,
+      sunAzDeg: 45,
+      sunElevDeg: 55,
+      shadowMode: "projected",
+      angleCacheMode: "32",
+      autoSweep: true,
+      autoFire: false,
+      showDebug: true,
+      progressiveReveal: true,
+      restackAll: true,
+      restackSpacing: 1.0,
+      restackAnim: null, // { mode: "build"|"demolish"|"loop", startTs, durationMs, targetIds }
+      selectedId: "rect_naval_wall_192x80",
+      entities: [],
+      sortedEntities: [],
+      hitBoxes: new Map(),
+      muzzleFlashes: [],
+      animTime: 0,
+      autoFireTimerA: 0,
+      autoFireTimerB: 0,
+      cssW: 900,
+      cssH: 600,
+      dpr: 1,
+    };
+
+    // Two strictly isolated per-unit states proving stateless runtime isolation
+    const unitStateA = createUnitState();
+    const unitStateB = createUnitState();
+
+    // Cached procedural terrain tiles (allocated once per terrain type)
+    const terrainTiles = {};
+
+    function getTerrainTile(kind) {
+      if (terrainTiles[kind]) return terrainTiles[kind];
+      const tile = document.createElement("canvas");
+      tile.width = 160;
+      tile.height = 160;
+      const tctx = tile.getContext("2d");
+
+      if (kind === "desert") {
+        tctx.fillStyle = "#b5986e";
+        tctx.fillRect(0, 0, 160, 160);
+        // Subtle wind-swept sand waves
+        tctx.fillStyle = "rgba(154, 124, 82, 0.28)";
+        for (let y = 0; y < 160; y += 20) {
+          tctx.beginPath();
+          tctx.moveTo(0, y);
+          tctx.quadraticCurveTo(40, y - 6, 80, y);
+          tctx.quadraticCurveTo(120, y + 6, 160, y);
+          tctx.lineTo(160, y + 9);
+          tctx.lineTo(0, y + 9);
+          tctx.closePath();
+          tctx.fill();
+        }
+        // Fine deterministic sand grain
+        for (let i = 0; i < 420; i++) {
+          const x = (i * 73) % 160;
+          const y = (i * 137) % 160;
+          tctx.fillStyle = i % 2 === 0 ? "rgba(255,244,220,0.14)" : "rgba(88,65,38,0.14)";
+          tctx.fillRect(x, y, 2, 2);
+        }
+      } else if (kind === "concrete") {
+        tctx.fillStyle = "#5a626b";
+        tctx.fillRect(0, 0, 160, 160);
+        // Subtle concrete speckle
+        for (let i = 0; i < 360; i++) {
+          const x = (i * 61) % 160;
+          const y = (i * 109) % 160;
+          tctx.fillStyle = i % 3 === 0 ? "rgba(255,255,255,0.06)" : "rgba(18,22,28,0.09)";
+          tctx.fillRect(x, y, 2, 2);
+        }
+        // Expansion seams
+        tctx.strokeStyle = "rgba(28, 33, 40, 0.42)";
+        tctx.lineWidth = 1;
+        tctx.strokeRect(0.5, 0.5, 79, 79);
+        tctx.strokeRect(80.5, 0.5, 79, 79);
+        tctx.strokeRect(0.5, 80.5, 79, 79);
+        tctx.strokeRect(80.5, 80.5, 79, 79);
+      } else {
+        // Tactical night steel deck
+        tctx.fillStyle = "#161f2b";
+        tctx.fillRect(0, 0, 160, 160);
+        tctx.strokeStyle = "rgba(56, 178, 172, 0.08)";
+        tctx.lineWidth = 1;
+        for (let i = 0; i <= 160; i += 40) {
+          tctx.beginPath();
+          tctx.moveTo(i + 0.5, 0);
+          tctx.lineTo(i + 0.5, 160);
+          tctx.stroke();
+          tctx.beginPath();
+          tctx.moveTo(0, i + 0.5);
+          tctx.lineTo(160, i + 0.5);
+          tctx.stroke();
+        }
+        for (let i = 0; i < 220; i++) {
+          const x = (i * 83) % 160;
+          const y = (i * 149) % 160;
+          tctx.fillStyle = "rgba(160, 210, 240, 0.04)";
+          tctx.fillRect(x, y, 2, 2);
+        }
+      }
+
+      terrainTiles[kind] = tile;
+      return tile;
+    }
+
+    // -----------------------------------------------------------------------
+    // World <-> Screen Projection Helpers
+    // -----------------------------------------------------------------------
+    function getEffectiveScale() {
+      return state.integerScale ? Math.max(1, Math.min(6, Math.round(state.scale))) : state.scale;
+    }
+
+    function worldToScreen(wx, wy) {
+      const yaw = (state.yawDeg * Math.PI) / 180;
+      const pitch = (state.pitchDeg * Math.PI) / 180;
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const squashY = Math.sin(pitch);
+      const s = getEffectiveScale();
+
+      const camX = wx * cosY - wy * sinY;
+      const camY = wx * sinY + wy * cosY;
+
+      return {
+        x: state.cssW * 0.5 + state.panX + camX * s,
+        y: state.cssH * 0.54 + state.panY + camY * squashY * s,
+        camX,
+        camY,
+      };
+    }
+
+    function screenDeltaToWorldDelta(dx, dy) {
+      const yaw = (state.yawDeg * Math.PI) / 180;
+      const pitch = (state.pitchDeg * Math.PI) / 180;
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const squashY = Math.max(0.2, Math.sin(pitch));
+      const s = Math.max(0.25, getEffectiveScale());
+
+      const dCamX = dx / s;
+      const dCamY = dy / (s * squashY);
+
+      return {
+        dx: dCamX * cosY + dCamY * sinY,
+        dy: -dCamX * sinY + dCamY * cosY,
+      };
+    }
+
+    // -----------------------------------------------------------------------
+    // Entity Spawning & Live Studio API Loader
+    // -----------------------------------------------------------------------
+    const INITIAL_LAYOUT = {
+      rect_naval_wall_192x80: { x: 0, y: 0 },
+      tank_alpha: { x: -125, y: -74 },
+      tank_beta: { x: 125, y: 74 },
+      "12_atc_rail_pillbox": { x: 82, y: -74 },
+      "01_hfs_command_hq": { x: -95, y: 84 },
+      "15_atc_shroud_dome": { x: 112, y: 78 },
+    };
+
+    const DEFENSE_TURRET_SPLIT = [
+      {
+        id: "turret",
+        name: "Main Rail Turret",
+        motion_type: "turret",
+        pivot: [0.5, 0.5],
+        shapes: [
+          {
+            type: "cylinder",
+            cx: 0.5,
+            cy: 0.5,
+            radius: 0.28,
+            x0: 0,
+            x1: 1,
+            y0: 0,
+            y1: 1,
+            z0: 0.42,
+            z1: 1.0,
+          },
+          {
+            type: "box",
+            cx: 0.5,
+            cy: 0.75,
+            radius: 0.1,
+            x0: 0.42,
+            x1: 0.58,
+            y0: 0.5,
+            y1: 1.0,
+            z0: 0.48,
+            z1: 0.85,
+          },
+        ],
+        visible: true,
+      },
+    ];
+
+    function makeEntity(asset, x, y, label, unitState = createUnitState()) {
+      const fp = asset.sorting?.footprint_xy || [asset.workingSize[0], asset.workingSize[1]];
+      return {
+        id: asset.id,
+        label: label || asset.name || asset.id,
+        x,
+        y,
+        footprint: [fp[0], fp[1]],
+        sorting: asset.sorting,
+        asset,
+        unitState,
+        spacing: 1.0,
+        visibleSlices: asset.sliceCount,
+        turretPhase: Math.random() * Math.PI * 2,
+      };
+    }
+
+    function createDemoTankAsset(id, name, accentRgb, emissiveRgb) {
+      const asset = createProceduralStackedAsset({
+        id,
+        name,
+        width: 84,
+        depth: 52,
+        height: 40,
+        slices: 28,
+        archetype: "naval_wall",
+        accentRgb,
+        emissiveRgb,
+        hullRgb: [88, 100, 114],
+      });
+      const turret = asset.parts.find((p) => p.id === "fore_turret");
+      if (turret) {
+        turret.recoil = {
+          enabled: true,
+          distancePx: 6.5,
+          durationMs: 200,
+          fireMode: "alternate",
+          rpm: 180,
+        };
+      }
+      const dz = 40 / 28;
+      asset.sockets = [
+        {
+          id: "muzzle_l",
+          name: "Left Rail",
+          kind: "muzzle",
+          parent_id: "fore_turret",
+          offset_1x_px: [23, -4],
+          z_1x_px: 5 * dz,
+          yaw_deg: -90,
+          color: "#38e8ff",
+          fire_group: "main",
+          fire_order: 0,
+          draw_layer: "auto",
+        },
+        {
+          id: "muzzle_r",
+          name: "Right Rail",
+          kind: "muzzle",
+          parent_id: "fore_turret",
+          offset_1x_px: [23, 4],
+          z_1x_px: 5 * dz,
+          yaw_deg: -90,
+          color: "#ffaa38",
+          fire_group: "main",
+          fire_order: 1,
+          draw_layer: "auto",
+        },
+      ];
+      return asset;
+    }
+
+    function upsertEntity(ent) {
+      const idx = state.entities.findIndex((e) => e.id === ent.id);
+      if (idx >= 0) {
+        ent.x = state.entities[idx].x;
+        ent.y = state.entities[idx].y;
+        state.entities[idx] = ent;
+      } else {
+        state.entities.push(ent);
+      }
+      refreshEntityQueueUI();
+    }
+
+    function spawnBaseScene() {
+      state.entities = [];
+
+      // Always include the crisp 192x80 Rectangular Naval/Wall Footprint test entity!
+      const navalAsset = createProceduralStackedAsset({
+        id: "rect_naval_wall_192x80",
+        name: "Naval Bastion 192×80",
+        width: 192,
+        depth: 80,
+        height: 46,
+        slices: 32,
+        archetype: "naval_wall",
+        accentRgb: [46, 196, 214],
+        emissiveRgb: [64, 224, 255],
+        hullRgb: [98, 110, 126],
+      });
+      upsertEntity(
+        makeEntity(
+          navalAsset,
+          INITIAL_LAYOUT.rect_naval_wall_192x80.x,
+          INITIAL_LAYOUT.rect_naval_wall_192x80.y,
+          "Naval Bastion 192×80"
+        )
+      );
+
+      // Two independent twin-rail tanks sharing no unit state (unitStateA vs unitStateB)
+      const tankA = createDemoTankAsset("tank_alpha", "Tank A (unitStateA)", [46, 196, 214], [64, 224, 255]);
+      const entA = makeEntity(tankA, INITIAL_LAYOUT.tank_alpha.x, INITIAL_LAYOUT.tank_alpha.y, "Tank A (unitStateA)", unitStateA);
+      entA.turretPhase = 0.2;
+      upsertEntity(entA);
+
+      const tankB = createDemoTankAsset("tank_beta", "Tank B (unitStateB)", [229, 168, 35], [255, 196, 68]);
+      const entB = makeEntity(tankB, INITIAL_LAYOUT.tank_beta.x, INITIAL_LAYOUT.tank_beta.y, "Tank B (unitStateB)", unitStateB);
+      entB.turretPhase = 2.4;
+      upsertEntity(entB);
+
+      state.selectedId = navalAsset.id;
+    }
+
+    function spawnProceduralFallbacks() {
+      const specs = [
+        {
+          id: "12_atc_rail_pillbox",
+          name: "Rail Pillbox (Fallback)",
+          w: 76,
+          d: 76,
+          h: 44,
+          accent: [46, 196, 214],
+          emis: [56, 232, 255],
+          hull: [90, 102, 118],
+        },
+        {
+          id: "01_hfs_command_hq",
+          name: "Command HQ (Fallback)",
+          w: 96,
+          d: 96,
+          h: 52,
+          accent: [229, 168, 35],
+          emis: [255, 196, 68],
+          hull: [112, 104, 94],
+        },
+        {
+          id: "15_atc_shroud_dome",
+          name: "Shroud Dome (Fallback)",
+          w: 72,
+          d: 72,
+          h: 46,
+          accent: [56, 178, 172],
+          emis: [70, 240, 220],
+          hull: [84, 98, 112],
+        },
+      ];
+      for (const sp of specs) {
+        if (state.entities.some((e) => e.id === sp.id)) continue;
+        const pos = INITIAL_LAYOUT[sp.id] || { x: 80, y: 80 };
+        const asset = createProceduralStackedAsset({
+          id: sp.id,
+          name: sp.name,
+          width: sp.w,
+          depth: sp.d,
+          height: sp.h,
+          slices: 28,
+          archetype: "building",
+          accentRgb: sp.accent,
+          emissiveRgb: sp.emis,
+          hullRgb: sp.hull,
+        });
+        upsertEntity(makeEntity(asset, pos.x, pos.y, sp.name));
+      }
+    }
+
+    async function loadLiveStudioAssets() {
+      const badge = document.getElementById("sourceStatusBadge");
+      const statusEl = document.getElementById("statusNote");
+      try {
+        const libRes = await fetch("/api/library");
+        if (!libRes.ok) throw new Error(`HTTP ${libRes.status}`);
+        const libJson = await libRes.json();
+        const items = Array.isArray(libJson.items) ? libJson.items : [];
+        if (items.length === 0) throw new Error("Empty library");
+
+        const wanted = [
+          {
+            id: "12_atc_rail_pillbox",
+            category: "defense",
+            overrides: { parts: DEFENSE_TURRET_SPLIT },
+          },
+          { id: "01_hfs_command_hq", category: "building", overrides: null },
+          { id: "15_atc_shroud_dome", category: "defense", overrides: null },
+        ];
+
+        const targets = [];
+        for (const w of wanted) {
+          const found = items.find((it) => it.asset_id === w.id);
+          if (found) targets.push({ item: found, spec: w });
+        }
+        // Fallback to first 3 library items if named buildings aren't present
+        if (targets.length === 0) {
+          for (const it of items.slice(0, 3)) {
+            targets.push({ item: it, spec: { id: it.asset_id, category: it.category || "building", overrides: null } });
+          }
+        }
+
+        badge.textContent = `STUDIO API · 0/${targets.length}`;
+        let loadedCount = 0;
+
+        await Promise.all(
+          targets.map(async ({ item, spec }, idx) => {
+            const body = {
+              asset_id: item.asset_id,
+              quality: "draft",
+              pipeline_preset: {
+                category: spec.category,
+                slice_count: 32,
+                photo_hull_enabled: true,
+              },
+            };
+            if (spec.overrides) {
+              body.asset_overrides = spec.overrides;
+            }
+            const res = await fetch("/api/build-preview", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            });
+            if (!res.ok) return;
+            const preview = await res.json();
+            const asset = await loadStackedAssetFromPreview(preview, {
+              id: item.asset_id,
+              name: item.name || item.asset_id,
+            });
+            const pos = INITIAL_LAYOUT[item.asset_id] || {
+              x: (idx - 1) * 115,
+              y: idx % 2 === 0 ? -85 : 85,
+            };
+            upsertEntity(makeEntity(asset, pos.x, pos.y, item.name || item.asset_id));
+            loadedCount++;
+            badge.textContent = `LIVE API · ${loadedCount}/${targets.length}`;
+          })
+        );
+
+        if (loadedCount > 0) {
+          badge.textContent = `LIVE API · ${loadedCount} + RECT`;
+          statusEl.textContent = I18N[currentLang].statusLive;
+        } else {
+          throw new Error("No preview built");
+        }
+      } catch (_) {
+        spawnProceduralFallbacks();
+        badge.textContent = "STANDALONE DEMO";
+        statusEl.textContent = I18N[currentLang].statusFallback;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Drag-and-Drop & Folder Import for Exported metadata.json Bundles
+    // -----------------------------------------------------------------------
+    async function collectFilesFromDataTransfer(dt) {
+      const filesMap = new Map();
+
+      async function walkEntry(entry, prefix = "") {
+        if (entry.isFile) {
+          await new Promise((resolve) => {
+            entry.file(
+              (f) => {
+                filesMap.set(prefix + f.name, f);
+                resolve();
+              },
+              () => resolve()
+            );
+          });
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader();
+          const readAll = () =>
+            new Promise((resolve) => {
+              const all = [];
+              const next = () => {
+                reader.readEntries(
+                  (entries) => {
+                    if (!entries.length) resolve(all);
+                    else {
+                      all.push(...entries);
+                      next();
+                    }
+                  },
+                  () => resolve(all)
+                );
+              };
+              next();
+            });
+          const children = await readAll();
+          for (const ch of children) {
+            await walkEntry(ch, prefix + entry.name + "/");
+          }
+        }
+      }
+
+      const items = dt.items ? Array.from(dt.items) : [];
+      const entries = items
+        .map((it) => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null))
+        .filter(Boolean);
+
+      if (entries.length > 0) {
+        for (const entry of entries) {
+          await walkEntry(entry, "");
+        }
+        return filesMap;
+      }
+
+      return dt.files;
+    }
+
+    async function extractZipToFileMap(zipFile) {
+      const buf = await zipFile.arrayBuffer();
+      const view = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      const decoder = new TextDecoder("utf-8");
+
+      let eocdOffset = -1;
+      const minOffset = Math.max(0, bytes.length - 65557);
+      for (let i = bytes.length - 22; i >= minOffset; i--) {
+        if (view.getUint32(i, true) === 0x06054b50) {
+          eocdOffset = i;
+          break;
+        }
+      }
+      if (eocdOffset < 0) {
+        throw new Error("Invalid ZIP archive (EOCD not found)");
+      }
+
+      const cdCount = view.getUint16(eocdOffset + 10, true);
+      let cdOffset = view.getUint32(eocdOffset + 16, true);
+      const filesMap = new Map();
+
+      for (let idx = 0; idx < cdCount; idx++) {
+        if (cdOffset + 46 > bytes.length || view.getUint32(cdOffset, true) !== 0x02014b50) break;
+        const compMethod = view.getUint16(cdOffset + 10, true);
+        const compSize = view.getUint32(cdOffset + 20, true);
+        const nameLen = view.getUint16(cdOffset + 28, true);
+        const extraLen = view.getUint16(cdOffset + 30, true);
+        const commentLen = view.getUint16(cdOffset + 32, true);
+        const localHeaderOffset = view.getUint32(cdOffset + 42, true);
+        const entryName = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+        cdOffset += 46 + nameLen + extraLen + commentLen;
+
+        if (!entryName || entryName.endsWith("/")) continue;
+        if (localHeaderOffset + 30 > bytes.length || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+          continue;
+        }
+        const lhNameLen = view.getUint16(localHeaderOffset + 26, true);
+        const lhExtraLen = view.getUint16(localHeaderOffset + 28, true);
+        const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+        const compressed = bytes.subarray(dataStart, dataStart + compSize);
+
+        let rawData;
+        if (compMethod === 0) {
+          rawData = compressed;
+        } else if (compMethod === 8) {
+          if (typeof DecompressionStream === "undefined") {
+            throw new Error("Browser lacks DecompressionStream for compressed ZIPs");
+          }
+          const ds = new DecompressionStream("deflate-raw");
+          const stream = new Blob([compressed]).stream().pipeThrough(ds);
+          rawData = new Uint8Array(await new Response(stream).arrayBuffer());
+        } else {
+          throw new Error(`Unsupported ZIP compression method ${compMethod} for ${entryName}`);
+        }
+
+        const cleanName = entryName.replace(/\\/g, "/").replace(/^\/+/, "");
+        const mime = cleanName.endsWith(".json")
+          ? "application/json"
+          : cleanName.endsWith(".png")
+            ? "image/png"
+            : "application/octet-stream";
+        filesMap.set(cleanName, new File([rawData], cleanName.split("/").pop() || cleanName, { type: mime }));
+      }
+      return filesMap;
+    }
+
+    async function handleImportedFiles(filesInput) {
+      const statusEl = document.getElementById("statusNote");
+      try {
+        let resolvedInput = filesInput;
+        if (filesInput instanceof Map && filesInput.size === 1) {
+          const onlyFile = filesInput.values().next().value;
+          if (onlyFile && onlyFile.name.toLowerCase().endsWith(".zip")) {
+            resolvedInput = await extractZipToFileMap(onlyFile);
+          }
+        } else if (filesInput && filesInput.length === 1 && filesInput[0]?.name?.toLowerCase().endsWith(".zip")) {
+          resolvedInput = await extractZipToFileMap(filesInput[0]);
+        }
+
+        const asset = await loadStackedAssetFromFiles(resolvedInput);
+        const angle = Math.random() * Math.PI * 2;
+        const wx = Math.round(Math.cos(angle) * 90);
+        const wy = Math.round(Math.sin(angle) * 75);
+        const uid = state.entities.some((e) => e.id === asset.id)
+          ? `${asset.id}_${Date.now().toString(36).slice(-3)}`
+          : asset.id;
+        asset.id = uid;
+        const ent = makeEntity(asset, wx, wy, asset.name || uid);
+        upsertEntity(ent);
+        state.selectedId = ent.id;
+        const maxFrames = Math.max(1, ...asset.parts.map((p) => p.frameCount || 1));
+        const dzNote = asset.canonicalDz > 0 ? ` · ΔZ=${asset.canonicalDz}` : "";
+        statusEl.textContent = `${I18N[currentLang].statusImported}${ent.label} (${asset.parts.length}L · ${maxFrames}F${dzNote})`;
+        refreshEntityQueueUI(true);
+      } catch (err) {
+        statusEl.textContent = `Import error: ${err.message}`;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Outline Config Resolver
+    // -----------------------------------------------------------------------
+    function getOutlineConfig(entity) {
+      if (state.selectGreen && entity.id === state.selectedId) {
+        return { mode: "4n", color: OUTLINE_PRESETS.select };
+      }
+      switch (state.outlinePreset) {
+        case "4n-dark":
+          return { mode: "4n", color: OUTLINE_PRESETS.dark };
+        case "4n-select":
+          return { mode: "4n", color: OUTLINE_PRESETS.select };
+        case "8n-enemy":
+          return { mode: "8n", color: OUTLINE_PRESETS.enemy };
+        default:
+          return { mode: "off", color: null };
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering Pipeline
+    // -----------------------------------------------------------------------
+    function resizeCanvas() {
+      const rect = stageWrap.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+      state.cssW = w;
+      state.cssH = h;
+      state.dpr = dpr;
+    }
+
+    function drawTerrainAndGrid() {
+      const tile = getTerrainTile(state.terrain);
+      const pat = ctx.createPattern(tile, "repeat");
+      ctx.save();
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, state.cssW, state.cssH);
+
+      // Draw rotated world tactical grid so camera orbit & ground plane are unmistakable
+      const gridStep = 64;
+      const halfSpan = 448;
+      ctx.strokeStyle =
+        state.terrain === "desert"
+          ? "rgba(62, 46, 26, 0.22)"
+          : state.terrain === "concrete"
+            ? "rgba(220, 232, 245, 0.14)"
+            : "rgba(56, 178, 172, 0.16)";
+      ctx.lineWidth = 1;
+
+      for (let g = -halfSpan; g <= halfSpan; g += gridStep) {
+        const p1 = worldToScreen(g, -halfSpan);
+        const p2 = worldToScreen(g, halfSpan);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+
+        const p3 = worldToScreen(-halfSpan, g);
+        const p4 = worldToScreen(halfSpan, g);
+        ctx.beginPath();
+        ctx.moveTo(p3.x, p3.y);
+        ctx.lineTo(p4.x, p4.y);
+        ctx.stroke();
+      }
+
+      // World origin cross & North pointer
+      const o = worldToScreen(0, 0);
+      const north = worldToScreen(0, -140);
+      ctx.strokeStyle = "rgba(229, 155, 50, 0.5)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y);
+      ctx.lineTo(north.x, north.y);
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(229, 155, 50, 0.9)";
+      ctx.font = "bold 11px monospace";
+      ctx.fillText("N (-Y)", north.x + 5, north.y + 4);
+      ctx.restore();
+    }
+
+    function drawEntityFootprint(entity, orderIndex) {
+      const [fw, fd] = entity.footprint;
+      const hw = fw * 0.5;
+      const hd = fd * 0.5;
+      const pts = [
+        worldToScreen(entity.x - hw, entity.y - hd),
+        worldToScreen(entity.x + hw, entity.y - hd),
+        worldToScreen(entity.x + hw, entity.y + hd),
+        worldToScreen(entity.x - hw, entity.y + hd),
+      ];
+      const isRect = Boolean(
+        entity.sorting?.is_rectangular ||
+          entity.sorting?.recommended_sort === "iso_footprint" ||
+          Math.max(fw, fd) / Math.max(1, Math.min(fw, fd)) >= 1.25
+      );
+      const isSelected = entity.id === state.selectedId;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[1].x, pts[1].y);
+      ctx.lineTo(pts[2].x, pts[2].y);
+      ctx.lineTo(pts[3].x, pts[3].y);
+      ctx.closePath();
+
+      ctx.fillStyle = isSelected
+        ? "rgba(46, 232, 108, 0.14)"
+        : isRect
+          ? "rgba(229, 155, 50, 0.14)"
+          : "rgba(56, 178, 172, 0.12)";
+      ctx.fill();
+
+      ctx.strokeStyle = isSelected
+        ? "#2ee86c"
+        : isRect
+          ? "rgba(229, 155, 50, 0.85)"
+          : "rgba(56, 178, 172, 0.78)";
+      ctx.lineWidth = isSelected ? 2 : 1.25;
+      ctx.setLineDash(isSelected ? [] : [4, 3]);
+      ctx.stroke();
+
+      // Order badge at front corner
+      const center = worldToScreen(entity.x, entity.y);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(13, 16, 20, 0.85)";
+      ctx.strokeStyle = isRect ? "#e59b32" : "#38b2ac";
+      ctx.lineWidth = 1;
+      const tag = `#${orderIndex + 1} ${isRect ? "ISO" : "Y"}`;
+      ctx.font = "bold 10.5px monospace";
+      const tw = ctx.measureText(tag).width + 10;
+      const bx = center.x - tw * 0.5;
+      const by = center.y + 8;
+      ctx.fillRect(bx, by, tw, 16);
+      ctx.strokeRect(bx, by, tw, 16);
+      ctx.fillStyle = "#edf2f7";
+      ctx.fillText(tag, bx + 5, by + 11.5);
+      ctx.restore();
+    }
+
+    function updateRestackAnimation(now) {
+      const anim = state.restackAnim;
+      if (!anim) return;
+
+      const targets = anim.all
+        ? state.entities
+        : state.entities.filter((e) => e.id === state.selectedId);
+
+      if (anim.mode === "loop") {
+        // 750ms build -> 550ms hold -> 650ms demolish -> 300ms hold
+        const cycle = 2250;
+        const t = (now - anim.startTs) % cycle;
+        let mode = "build";
+        let p = 1;
+        if (t < 750) {
+          mode = "build";
+          p = t / 750;
+        } else if (t < 1300) {
+          mode = "build";
+          p = 1;
+        } else if (t < 1950) {
+          mode = "demolish";
+          p = (t - 1300) / 650;
+        } else {
+          mode = "demolish";
+          p = 1;
+        }
+        for (const e of targets) {
+          const rs = computeRestackState(p, {
+            mode,
+            progressiveReveal: state.progressiveReveal,
+            totalSlices: e.asset.sliceCount,
+          });
+          e.spacing = rs.spacing;
+          e.visibleSlices = rs.visibleSlices;
+          state.restackSpacing = rs.spacing;
+        }
+        document.getElementById("rngSpacing").value = state.restackSpacing.toFixed(2);
+        document.getElementById("valSpacing").textContent = state.restackSpacing.toFixed(2);
+        return;
+      }
+
+      const elapsed = now - anim.startTs;
+      const p = Math.min(1, elapsed / anim.durationMs);
+      for (const e of targets) {
+        const rs = computeRestackState(p, {
+          mode: anim.mode,
+          progressiveReveal: state.progressiveReveal,
+          totalSlices: e.asset.sliceCount,
+        });
+        e.spacing = rs.spacing;
+        e.visibleSlices = rs.visibleSlices;
+        state.restackSpacing = rs.spacing;
+      }
+      document.getElementById("rngSpacing").value = state.restackSpacing.toFixed(2);
+      document.getElementById("valSpacing").textContent = state.restackSpacing.toFixed(2);
+      if (p >= 1) {
+        state.restackAnim = null;
+      }
+    }
+
+    function renderSelectedAssetDetails() {
+      const box = document.getElementById("selectedAssetDetails");
+      if (!box) return;
+      const ent = state.entities.find((e) => e.id === state.selectedId) || state.entities[0];
+      if (!ent || !ent.asset) {
+        box.textContent = "";
+        return;
+      }
+      const asset = ent.asset;
+      const parts = Array.isArray(asset.parts) ? asset.parts : [];
+      const maxFrames = Math.max(1, ...parts.map((p) => p.frameCount || 1));
+      const dzInfo = asset.canonicalDz > 0 ? ` · ΔZ=${asset.canonicalDz}` : "";
+      const header = `${ent.label}: ${parts.length} parts · Z=${asset.sliceCount} · maxF=${maxFrames}${dzInfo}`;
+      const lines = parts.map((p) => {
+        const m = p.motion || {};
+        const parentTag = p.parentId ? `→${p.parentId}` : "root";
+        const frameTag = (p.frameCount || 1) > 1 ? ` ${p.frameCount}F(${p.slicesPerFrame}z)` : ` ${p.slicesPerFrame || p.sliceCount}z`;
+        const motionTag = m.mode && m.mode !== "static" ? ` [${m.axis || "z"}:${m.mode}]` : "";
+        return `• ${p.id} (${parentTag}, z=${p.zOffset},${frameTag}${motionTag})`;
+      });
+      box.textContent = [header, ...lines].join("\n");
+    }
+
+    let lastQueueSig = "";
+    function refreshEntityQueueUI(force = false) {
+      const list = state.sortedEntities.length ? state.sortedEntities : state.entities;
+      const sig =
+        list.map((e) => e.id).join("|") + "::" + state.selectedId + "::" + list.length;
+      if (!force && sig === lastQueueSig) return;
+      lastQueueSig = sig;
+
+      const hasRect = list.some(
+        (e) =>
+          e.sorting?.is_rectangular ||
+          e.sorting?.recommended_sort === "iso_footprint" ||
+          Math.max(e.footprint[0], e.footprint[1]) /
+            Math.max(1, Math.min(e.footprint[0], e.footprint[1])) >=
+            1.25
+      );
+      const modeBadge = document.getElementById("sortModeBadge");
+      modeBadge.textContent = hasRect ? "HYBRID iso_footprint" : "FAST pos.y";
+      modeBadge.className = hasRect ? "badge amber mono" : "badge teal mono";
+      document.getElementById("queueCount").textContent = String(list.length);
+
+      const container = document.getElementById("entityList");
+      container.innerHTML = "";
+      list.forEach((ent, i) => {
+        const isRect =
+          ent.sorting?.is_rectangular ||
+          ent.sorting?.recommended_sort === "iso_footprint" ||
+          Math.max(ent.footprint[0], ent.footprint[1]) /
+            Math.max(1, Math.min(ent.footprint[0], ent.footprint[1])) >=
+            1.25;
+        const parts = Array.isArray(ent.asset?.parts) ? ent.asset.parts : [];
+        const maxFrames = Math.max(1, ...parts.map((p) => p.frameCount || 1));
+        const lfTag = (parts.length > 1 || maxFrames > 1)
+          ? `<span class="sort-tag" style="background:var(--bg-void);border:1px solid var(--border-strong);color:var(--ink-secondary)">${parts.length}L·${maxFrames}F</span>`
+          : "";
+        const row = document.createElement("div");
+        row.className = "entity-item" + (ent.id === state.selectedId ? " selected" : "");
+        row.innerHTML = `
+          <div class="entity-main">
+            <span class="order-num mono">${i + 1}</span>
+            <span class="entity-name" title="${ent.label}">${ent.label}</span>
+          </div>
+          <div class="entity-meta">
+            ${lfTag}
+            <span class="mono" style="font-size:10px;color:var(--ink-muted)">${ent.footprint[0]}×${ent.footprint[1]}</span>
+            <span class="sort-tag ${isRect ? "iso" : "posy"}">${isRect ? "ISO" : "POS.Y"}</span>
+          </div>
+        `;
+        row.addEventListener("click", () => {
+          state.selectedId = ent.id;
+          refreshEntityQueueUI(true);
+        });
+        container.appendChild(row);
+      });
+      renderSelectedAssetDetails();
+    }
+
+    let fpsFrames = 0;
+    let fpsAccum = 0;
+    let fpsDisplay = 60;
+    let lastTs = performance.now();
+
+    function getEntityMotionOpts(ent) {
+      const yawRad = (state.yawDeg * Math.PI) / 180;
+      const pitchRad = (state.pitchDeg * Math.PI) / 180;
+      const effScale = getEffectiveScale();
+      const turretAngle = state.autoSweep
+        ? Math.sin(state.animTime * 1.45 + ent.turretPhase) * 1.15
+        : 0;
+      const rotorAngle = state.autoSweep ? state.animTime * 8.0 : 0;
+      const radarAngle = state.autoSweep ? state.animTime * 1.9 : 0;
+      return {
+        yawRad,
+        pitchRad,
+        scale: effScale,
+        integerScale: state.integerScale,
+        crispPixels: state.integerScale,
+        spacing: ent.spacing,
+        visibleSlices: ent.visibleSlices,
+        timeSec: state.animTime,
+        autoAnim: state.autoSweep,
+        turretAngle,
+        rotorAngle,
+        radarAngle,
+        unitState: ent.unitState,
+      };
+    }
+
+    function triggerEntityFire(ent) {
+      if (!ent || !ent.asset || !ent.unitState) return null;
+      const pos = worldToScreen(ent.x, ent.y);
+      const motionOpts = getEntityMotionOpts(ent);
+      const res = renderer.triggerFire(ent.asset, ent.unitState, {
+        ...motionOpts,
+        screenX: pos.x,
+        screenY: pos.y,
+      });
+      for (const fs of res.firedSockets) {
+        state.muzzleFlashes.push({
+          entityId: ent.id,
+          x: fs.x,
+          y: fs.y,
+          screenAngle: fs.screenAngle || 0,
+          occluded: Boolean(fs.occluded),
+          color: fs.socket?.color || "#38e8ff",
+          ageMs: 0,
+          durationMs: 165,
+        });
+      }
+      return res;
+    }
+
+    function drawMuzzleFlash(flash, effScale) {
+      const p = Math.max(0, Math.min(1, flash.ageMs / flash.durationMs));
+      const alpha = 1 - p;
+      const len = (14 + 8 * (1 - p)) * Math.max(1, effScale * 0.65);
+      const halfW = (4.5 + 2.5 * (1 - p)) * Math.max(1, effScale * 0.65);
+      const fx = state.integerScale ? Math.round(flash.x) : flash.x;
+      const fy = state.integerScale ? Math.round(flash.y) : flash.y;
+
+      ctx.save();
+      ctx.translate(fx, fy);
+      ctx.rotate(flash.screenAngle);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = alpha * 0.92;
+
+      const grad = ctx.createLinearGradient(0, 0, len, 0);
+      grad.addColorStop(0, "#ffffff");
+      grad.addColorStop(0.38, flash.color || "#38e8ff");
+      grad.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(-2, 0);
+      ctx.lineTo(len * 0.28, -halfW);
+      ctx.lineTo(len, 0);
+      ctx.lineTo(len * 0.28, halfW);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = `rgba(255,255,255,${(alpha * 0.95).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(1, 0, Math.max(2, halfW * 0.55), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function renderFrame(now) {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      if (state.autoSweep) state.animTime += dt;
+
+      for (const ent of state.entities) {
+        if (ent.unitState) stepUnitState(ent.unitState, dt);
+      }
+      if (state.autoFire) {
+        state.autoFireTimerA += dt;
+        state.autoFireTimerB += dt;
+        if (state.autoFireTimerA >= 0.42) {
+          state.autoFireTimerA = 0;
+          const tA = state.entities.find((e) => e.id === "tank_alpha");
+          if (tA) triggerEntityFire(tA);
+        }
+        if (state.autoFireTimerB >= 0.67) {
+          state.autoFireTimerB = 0;
+          const tB = state.entities.find((e) => e.id === "tank_beta");
+          if (tB) triggerEntityFire(tB);
+        }
+      }
+      for (let fi = state.muzzleFlashes.length - 1; fi >= 0; fi--) {
+        state.muzzleFlashes[fi].ageMs += dt * 1000;
+        if (state.muzzleFlashes[fi].ageMs >= state.muzzleFlashes[fi].durationMs) {
+          state.muzzleFlashes.splice(fi, 1);
+        }
+      }
+
+      fpsFrames++;
+      fpsAccum += dt;
+      if (fpsAccum >= 0.45) {
+        fpsDisplay = Math.round(fpsFrames / fpsAccum);
+        fpsFrames = 0;
+        fpsAccum = 0;
+      }
+
+      updateRestackAnimation(now);
+
+      ctx.save();
+      ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+      drawTerrainAndGrid();
+
+      const yawRad = (state.yawDeg * Math.PI) / 180;
+      const pitchRad = (state.pitchDeg * Math.PI) / 180;
+      const effScale = getEffectiveScale();
+
+      // Hybrid RTS Depth Sort (Fast pos.y OR Isometric Footprint Topological Sort!)
+      const sorted = sortRenderables(state.entities, yawRad);
+      state.sortedEntities = sorted;
+      state.hitBoxes.clear();
+
+      // Optional ground footprint wireframes underneath sprites
+      if (state.showDebug) {
+        for (let i = 0; i < sorted.length; i++) {
+          drawEntityFootprint(sorted[i], i);
+        }
+      }
+
+      // Draw every entity in guaranteed back-to-front order (with occluded vs front VFX)!
+      for (let i = 0; i < sorted.length; i++) {
+        const ent = sorted[i];
+        const pos = worldToScreen(ent.x, ent.y);
+        const outline = getOutlineConfig(ent);
+        const motionOpts = getEntityMotionOpts(ent);
+
+        for (const fl of state.muzzleFlashes) {
+          if (fl.entityId === ent.id && fl.occluded) drawMuzzleFlash(fl, effScale);
+        }
+
+        const bounds = renderer.drawEntity(ctx, ent.asset, pos.x, pos.y, {
+          ...motionOpts,
+          outlineMode: outline.mode,
+          outlineColor: outline.color,
+          teamColor: state.teamColor,
+          dynamicSun: state.dynamicSun,
+          sunAzDeg: state.sunAzDeg,
+          sunElevDeg: state.sunElevDeg,
+          emissiveGlow: true,
+          drawShadow: state.shadowMode !== "off",
+          shadowMode: state.shadowMode,
+          shadowColor:
+            state.terrain === "desert"
+              ? "#30220e"
+              : state.terrain === "concrete"
+                ? "#0c1014"
+                : "#000000",
+          shadowAlpha:
+            state.terrain === "desert"
+              ? 0.38
+              : state.terrain === "concrete"
+                ? 0.42
+                : 0.44,
+          angleCache: state.angleCacheMode !== "off",
+          angleSteps: state.angleCacheMode === "64" ? 64 : 32,
+        });
+
+        for (const fl of state.muzzleFlashes) {
+          if (fl.entityId === ent.id && !fl.occluded) drawMuzzleFlash(fl, effScale);
+        }
+
+        state.hitBoxes.set(ent.id, { bounds, center: pos });
+      }
+
+      const recA = evaluatePartRecoil("fore_turret", unitStateA);
+      const recB = evaluatePartRecoil("fore_turret", unitStateB);
+      const curA = unitStateA.fireCursorByKey["fore_turret:all"] ?? 0;
+      const curB = unitStateB.fireCursorByKey["fore_turret:all"] ?? 0;
+      const isoEl = document.getElementById("recoilIsolationStatus");
+      if (isoEl) {
+        isoEl.textContent =
+          `Tank A recoil=${recA.offsetPx.toFixed(2)}px next=${curA}\n` +
+          `Tank B recoil=${recB.offsetPx.toFixed(2)}px next=${curB}`;
+      }
+
+      ctx.restore();
+
+      const scaleLabel = state.integerScale
+        ? `INT ${effScale}×`
+        : `SMOOTH ${effScale.toFixed(2)}×`;
+      document.getElementById("hudCamera").textContent =
+        `YAW ${Math.round(state.yawDeg)}° · PITCH ${Math.round(state.pitchDeg)}° · ${scaleLabel}`;
+      document.getElementById("scaleBadge").textContent = scaleLabel;
+      document.getElementById("hudFps").textContent =
+        `${fpsDisplay} FPS · ${sorted.length} ENTITIES`;
+      const cacheStats = renderer.getAngleCacheStats();
+      const cachePct = Math.round(cacheStats.hitRate * 100);
+      const hudCacheEl = document.getElementById("hudCache");
+      if (hudCacheEl) {
+        hudCacheEl.textContent =
+          state.angleCacheMode === "off"
+            ? `CACHE OFF · ${cacheStats.size}/${cacheStats.maxEntries}`
+            : `CACHE ${state.angleCacheMode} · ${cacheStats.hits}H / ${cacheStats.misses}M (${cachePct}%) · ${cacheStats.size}/${cacheStats.maxEntries}`;
+      }
+      const valCacheEl = document.getElementById("valCacheStats");
+      if (valCacheEl) {
+        valCacheEl.textContent =
+          state.angleCacheMode === "off"
+            ? `OFF · ${cacheStats.size}/${cacheStats.maxEntries}`
+            : `${cacheStats.hits}H / ${cacheStats.misses}M · ${cacheStats.size}/${cacheStats.maxEntries}`;
+      }
+
+      refreshEntityQueueUI();
+      requestAnimationFrame(renderFrame);
+    }
+
+    // -----------------------------------------------------------------------
+    // Pointer Interaction (Entity Drag, Orbit 360°, Pan, Wheel Zoom)
+    // -----------------------------------------------------------------------
+    let dragMode = null; // "entity" | "orbit" | "pan"
+    let draggedEntity = null;
+    let lastPtrX = 0;
+    let lastPtrY = 0;
+
+    function pickEntityAt(cssX, cssY) {
+      // Hit-test front-to-back so topmost drawn entity wins clicks!
+      for (let i = state.sortedEntities.length - 1; i >= 0; i--) {
+        const ent = state.sortedEntities[i];
+        const info = state.hitBoxes.get(ent.id);
+        if (!info) continue;
+        const { bounds, center } = info;
+        if (
+          cssX >= bounds.x &&
+          cssX <= bounds.x + bounds.width &&
+          cssY >= bounds.y &&
+          cssY <= bounds.y + bounds.height
+        ) {
+          return ent;
+        }
+        // Fallback proximity to ground center when squashed flat (spacing = 0)
+        if (Math.hypot(cssX - center.x, cssY - center.y) < 36 * getEffectiveScale() * 0.5) {
+          return ent;
+        }
+      }
+      return null;
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+
+      if (e.button === 1 || e.shiftKey) {
+        dragMode = "pan";
+        canvas.classList.add("dragging-cam");
+      } else if (e.button === 2) {
+        dragMode = "orbit";
+        canvas.classList.add("dragging-cam");
+      } else if (e.button === 0) {
+        const hit = pickEntityAt(px, py);
+        if (hit) {
+          dragMode = "entity";
+          draggedEntity = hit;
+          state.selectedId = hit.id;
+          canvas.classList.add("dragging-entity");
+          refreshEntityQueueUI(true);
+        } else {
+          dragMode = "orbit";
+          canvas.classList.add("dragging-cam");
+        }
+      }
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (!dragMode) return;
+      const dx = e.clientX - lastPtrX;
+      const dy = e.clientY - lastPtrY;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+
+      if (dragMode === "entity" && draggedEntity) {
+        const wd = screenDeltaToWorldDelta(dx, dy);
+        draggedEntity.x = Math.max(-360, Math.min(360, draggedEntity.x + wd.dx));
+        draggedEntity.y = Math.max(-360, Math.min(360, draggedEntity.y + wd.dy));
+      } else if (dragMode === "pan") {
+        state.panX += dx;
+        state.panY += dy;
+      } else if (dragMode === "orbit") {
+        state.yawDeg = (state.yawDeg + dx * 0.6 + 360) % 360;
+        state.pitchDeg = Math.max(22, Math.min(72, state.pitchDeg + dy * 0.35));
+        document.getElementById("rngYaw").value = String(Math.round(state.yawDeg));
+        document.getElementById("valYaw").textContent = `${Math.round(state.yawDeg)}°`;
+        document.getElementById("rngPitch").value = String(Math.round(state.pitchDeg));
+        document.getElementById("valPitch").textContent = `${Math.round(state.pitchDeg)}°`;
+      }
+    });
+
+    window.addEventListener("pointerup", (e) => {
+      if (!dragMode) return;
+      dragMode = null;
+      draggedEntity = null;
+      canvas.classList.remove("dragging-entity", "dragging-cam");
+      try {
+        canvas.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+    });
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    canvas.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        if (state.integerScale) {
+          const step = e.deltaY < 0 ? 1 : -1;
+          state.scale = Math.max(1, Math.min(4, Math.round(state.scale) + step));
+          syncScaleButtons();
+        } else {
+          const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+          state.scale = Math.max(0.5, Math.min(6.0, state.scale * factor));
+        }
+      },
+      { passive: false }
+    );
+
+    // -----------------------------------------------------------------------
+    // UI Wiring
+    // -----------------------------------------------------------------------
+    function syncScaleButtons() {
+      document.querySelectorAll("#scaleGroup [data-scale]").forEach((btn) => {
+        const s = Number(btn.getAttribute("data-scale"));
+        btn.classList.toggle("active", Math.round(state.scale) === s);
+      });
+    }
+
+    document.querySelectorAll("#scaleGroup [data-scale]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.scale = Number(btn.getAttribute("data-scale"));
+        syncScaleButtons();
+      });
+    });
+
+    document.getElementById("btnIntMode").addEventListener("click", (e) => {
+      state.integerScale = !state.integerScale;
+      if (state.integerScale) {
+        state.scale = Math.max(1, Math.min(4, Math.round(state.scale)));
+      }
+      e.currentTarget.classList.toggle("teal-active", state.integerScale);
+      e.currentTarget.textContent = state.integerScale
+        ? I18N[currentLang].modeInt
+        : I18N[currentLang].modeSmooth;
+      syncScaleButtons();
+    });
+
+    document.getElementById("rngYaw").addEventListener("input", (e) => {
+      state.yawDeg = Number(e.target.value);
+      document.getElementById("valYaw").textContent = `${Math.round(state.yawDeg)}°`;
+    });
+
+    document.querySelectorAll("[data-yaw]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.yawDeg = Number(btn.getAttribute("data-yaw"));
+        document.getElementById("rngYaw").value = String(state.yawDeg);
+        document.getElementById("valYaw").textContent = `${state.yawDeg}°`;
+      });
+    });
+
+    document.getElementById("rngPitch").addEventListener("input", (e) => {
+      state.pitchDeg = Number(e.target.value);
+      document.getElementById("valPitch").textContent = `${Math.round(state.pitchDeg)}°`;
+    });
+
+    document.querySelectorAll("#terrainGroup [data-terrain]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.terrain = btn.getAttribute("data-terrain");
+        document.querySelectorAll("#terrainGroup [data-terrain]").forEach((b) =>
+          b.classList.toggle("active", b === btn)
+        );
+      });
+    });
+
+    document.querySelectorAll("#outlineGroup [data-outline]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.outlinePreset = btn.getAttribute("data-outline");
+        document.querySelectorAll("#outlineGroup [data-outline]").forEach((b) =>
+          b.classList.toggle("active", b === btn)
+        );
+      });
+    });
+
+    document.getElementById("chkSelectGreen").addEventListener("change", (e) => {
+      state.selectGreen = e.target.checked;
+    });
+
+    function applyManualRestack(spacingVal) {
+      state.restackAnim = null;
+      document.getElementById("btnLoop").classList.remove("active");
+      state.restackSpacing = spacingVal;
+      document.getElementById("valSpacing").textContent = spacingVal.toFixed(2);
+      const targets = state.restackAll
+        ? state.entities
+        : state.entities.filter((e) => e.id === state.selectedId);
+      for (const e of targets) {
+        e.spacing = spacingVal;
+        e.visibleSlices = state.progressiveReveal
+          ? Math.max(1, Math.min(e.asset.sliceCount, Math.ceil(spacingVal * e.asset.sliceCount)))
+          : e.asset.sliceCount;
+      }
+    }
+
+    document.getElementById("rngSpacing").addEventListener("input", (e) => {
+      applyManualRestack(Number(e.target.value));
+    });
+
+    document.getElementById("btnBuild").addEventListener("click", () => {
+      document.getElementById("btnLoop").classList.remove("active");
+      state.restackAnim = {
+        mode: "build",
+        startTs: performance.now(),
+        durationMs: 700,
+        all: state.restackAll,
+      };
+    });
+
+    document.getElementById("btnDemolish").addEventListener("click", () => {
+      document.getElementById("btnLoop").classList.remove("active");
+      state.restackAnim = {
+        mode: "demolish",
+        startTs: performance.now(),
+        durationMs: 650,
+        all: state.restackAll,
+      };
+    });
+
+    document.getElementById("btnLoop").addEventListener("click", (e) => {
+      if (state.restackAnim && state.restackAnim.mode === "loop") {
+        state.restackAnim = null;
+        e.currentTarget.classList.remove("active");
+        applyManualRestack(1.0);
+        document.getElementById("rngSpacing").value = "1";
+      } else {
+        e.currentTarget.classList.add("active");
+        state.restackAnim = {
+          mode: "loop",
+          startTs: performance.now(),
+          durationMs: 2250,
+          all: state.restackAll,
+        };
+      }
+    });
+
+    document.getElementById("chkProgressive").addEventListener("change", (e) => {
+      state.progressiveReveal = e.target.checked;
+      if (!state.restackAnim) applyManualRestack(state.restackSpacing);
+    });
+
+    document.getElementById("chkRestackAll").addEventListener("change", (e) => {
+      state.restackAll = e.target.checked;
+    });
+
+    document.getElementById("chkAutoSweep").addEventListener("change", (e) => {
+      state.autoSweep = e.target.checked;
+    });
+
+    document.getElementById("chkDynamicSun").addEventListener("change", (e) => {
+      state.dynamicSun = e.target.checked;
+    });
+
+    document.getElementById("chkDebugOverlay").addEventListener("change", (e) => {
+      state.showDebug = e.target.checked;
+    });
+
+    document.querySelectorAll("#shadowModeGroup [data-shadow]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.shadowMode = btn.getAttribute("data-shadow") || "projected";
+        document.querySelectorAll("#shadowModeGroup [data-shadow]").forEach((b) =>
+          b.classList.toggle("active", b === btn)
+        );
+      });
+    });
+
+    document.querySelectorAll("#angleCacheGroup [data-cache]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-cache") || "32";
+        if (state.angleCacheMode !== mode) {
+          state.angleCacheMode = mode;
+          renderer.clearAngleCache();
+        }
+        document.querySelectorAll("#angleCacheGroup [data-cache]").forEach((b) =>
+          b.classList.toggle("active", b === btn)
+        );
+      });
+    });
+
+    document.getElementById("btnFireTankA")?.addEventListener("click", () => {
+      const ent = state.entities.find((e) => e.id === "tank_alpha");
+      if (ent) triggerEntityFire(ent);
+    });
+
+    document.getElementById("btnFireTankB")?.addEventListener("click", () => {
+      const ent = state.entities.find((e) => e.id === "tank_beta");
+      if (ent) triggerEntityFire(ent);
+    });
+
+    document.getElementById("btnFireSelected")?.addEventListener("click", () => {
+      const ent = state.entities.find((e) => e.id === state.selectedId);
+      if (ent) triggerEntityFire(ent);
+    });
+
+    document.getElementById("chkAutoFire")?.addEventListener("change", (e) => {
+      state.autoFire = e.target.checked;
+    });
+
+    document.querySelectorAll("#teamGroup [data-team]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.teamColor = btn.getAttribute("data-team");
+        document.querySelectorAll("#teamGroup [data-team]").forEach((b) =>
+          b.classList.toggle("active", b === btn)
+        );
+      });
+    });
+
+    document.getElementById("btnLangToggle").addEventListener("click", () => {
+      applyLanguage(currentLang === "en" ? "ar" : "en");
+    });
+
+    document.getElementById("btnResetLayout").addEventListener("click", () => {
+      state.yawDeg = 35;
+      state.pitchDeg = 45;
+      state.panX = 0;
+      state.panY = 0;
+      document.getElementById("rngYaw").value = "35";
+      document.getElementById("valYaw").textContent = "35°";
+      document.getElementById("rngPitch").value = "45";
+      document.getElementById("valPitch").textContent = "45°";
+      state.entities.forEach((e, idx) => {
+        const def = INITIAL_LAYOUT[e.id];
+        if (def) {
+          e.x = def.x;
+          e.y = def.y;
+        } else {
+          e.x = (idx - 1) * 110;
+          e.y = idx % 2 === 0 ? -70 : 70;
+        }
+        e.spacing = 1.0;
+        e.visibleSlices = e.asset.sliceCount;
+      });
+      state.restackAnim = null;
+      document.getElementById("btnLoop").classList.remove("active");
+      document.getElementById("rngSpacing").value = "1";
+      document.getElementById("valSpacing").textContent = "1.00";
+    });
+
+    // ZIP & Folder Import Button + Drag & Drop
+    const zipInput = document.getElementById("zipInput");
+    document.getElementById("btnImportZip")?.addEventListener("click", () => {
+      zipInput.value = "";
+      zipInput.click();
+    });
+    zipInput?.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files.length > 0) {
+        handleImportedFiles(e.target.files);
+      }
+    });
+
+    // Folder Import Button + Drag & Drop
+    const folderInput = document.getElementById("folderInput");
+    document.getElementById("btnImportFolder").addEventListener("click", () => {
+      folderInput.value = "";
+      folderInput.click();
+    });
+    folderInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files.length > 0) {
+        handleImportedFiles(e.target.files);
+      }
+    });
+
+    const dropOverlay = document.getElementById("dropOverlay");
+    let dragCounter = 0;
+    stageWrap.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dragCounter++;
+      dropOverlay.classList.add("visible");
+    });
+    stageWrap.addEventListener("dragover", (e) => {
+      e.preventDefault();
+    });
+    stageWrap.addEventListener("dragleave", () => {
+      dragCounter = Math.max(0, dragCounter - 1);
+      if (dragCounter === 0) dropOverlay.classList.remove("visible");
+    });
+    stageWrap.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dragCounter = 0;
+      dropOverlay.classList.remove("visible");
+      if (e.dataTransfer) {
+        const collected = await collectFilesFromDataTransfer(e.dataTransfer);
+        await handleImportedFiles(collected);
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // Boot
+    // -----------------------------------------------------------------------
+    const ro = new ResizeObserver(() => resizeCanvas());
+    ro.observe(stageWrap);
+    resizeCanvas();
+    applyLanguage("en");
+    spawnBaseScene();
+    loadLiveStudioAssets();
+    requestAnimationFrame(renderFrame);
+  </script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# User data, uploads, exports & local state
+uploads/
+exports/
+projects/
+user_presets.json
+user_palettes.json
+kitbash_library.json
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log

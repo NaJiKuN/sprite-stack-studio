@@ -1,0 +1,4312 @@
+/**
+ * VoxelStack Studio Pro v2.6 — Zero-Dependency RTS Sprite-Stack Runtime Kit
+ *
+ * Clean ES6 module usable directly in browsers (`<script type="module">`) and
+ * importable in Node.js (for automated verification of easing, silhouette
+ * outline, ancestor-aware depth sorting, hierarchy transforms, multi-frame
+ * atlas indexing, socket world/screen projection, recoil curves, and Ray-AABB
+ * occlusion without requiring a DOM).
+ *
+ * Exports:
+ *  - easeOutCubic(t)
+ *  - easeInOutCubic(t)
+ *  - computeRestackState(progress, options)
+ *  - applySilhouetteOutline(imageData, mode, color)
+ *  - sortRenderables(entities, cameraYawRad)
+ *  - normalizeMotionSpec(motion, legacyMotionType)
+ *  - evaluatePartMotion(part, options)
+ *  - createUnitState()
+ *  - evaluateRecoilCurve(u)
+ *  - stepUnitState(unitState, dtSec)
+ *  - evaluatePartRecoil(partId, unitState)
+ *  - resolvePartHierarchyTransforms(parts, evalMotionFn, options)
+ *  - sortPartCacheAncestorAware(partCache, resolvedById)
+ *  - normalizeAssetMeta(meta, overrides)
+ *  - resolveSocketWorldPos(socket, resolvedById, options)
+ *  - computeSocketOcclusionRayAABB(socketWorld, resolvedById, options)
+ *  - projectSocketToScreen(socketWorld, resolvedById, options)
+ *  - getSocketWorldPos(asset, socketId, options)
+ *  - getSocketScreenPos(asset, socketId, screenX, screenY, options)
+ *  - triggerFire(asset, unitState, options)
+ *  - loadStackedAsset(metadataUrl)
+ *  - loadStackedAssetFromPreview(previewPayload, overrides)
+ *  - loadStackedAssetFromFiles(filesOrMap)
+ *  - createProceduralStackedAsset(options)
+ *  - SpriteStackRenderer
+ *  - computeShadowThrowVector(sunAzDeg, sunElevDeg)
+ *  - OUTLINE_PRESETS
+ *  - TEAM_COLOR_PRESETS
+ *  - rgbToOklab(r, g, b)
+ *  - parsePaletteHexColors(colors)
+ *  - buildOklabPaletteLut32(hexColors)
+ *  - applyPaletteLut32Pixel(lut, r, g, b)
+ */
+
+// ---------------------------------------------------------------------------
+// Constants & Color Presets
+// ---------------------------------------------------------------------------
+
+export const OUTLINE_PRESETS = Object.freeze({
+  off: null,
+  dark: [11, 14, 20, 255],
+  select: [46, 232, 108, 255],
+  enemy: [255, 66, 66, 255],
+  amber: [245, 166, 35, 255],
+});
+
+export const TEAM_COLOR_PRESETS = Object.freeze({
+  original: null,
+  cyan: [46, 196, 214],
+  red: [220, 68, 55],
+  blue: [59, 130, 246],
+  gold: [229, 168, 35],
+  green: [46, 168, 101],
+  olive: [122, 143, 70],
+});
+
+const EPS = 1e-6;
+
+// ---------------------------------------------------------------------------
+// 0. Oklab Color Space & Shared 32x32x32 3D-LUT (Palette Lock)
+// ---------------------------------------------------------------------------
+
+const _OKLAB_LUT32_CACHE = new Map();
+const _OKLAB_LUT32_CACHE_MAX = 16;
+
+function srgbByteToLinear(u8) {
+  const c = (u8 < 0 ? 0 : u8 > 255 ? 255 : u8) / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+/**
+ * Convert sRGB bytes `(r, g, b)` in `[0..255]` to Björn Ottosson's Oklab `[L, a, b]`.
+ * @param {number} r
+ * @param {number} g
+ * @param {number} b
+ * @returns {[number, number, number]}
+ */
+export function rgbToOklab(r, g, b) {
+  const R = srgbByteToLinear(r);
+  const G = srgbByteToLinear(g);
+  const B = srgbByteToLinear(b);
+  const l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
+  const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
+  const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
+  return [
+    0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+  ];
+}
+
+function toHexByte(n) {
+  const v = Math.max(0, Math.min(255, Math.round(Number(n) || 0)));
+  return v.toString(16).padStart(2, "0");
+}
+
+/**
+ * Parse a palette specification (array of `#rrggbb`/`#rgb`/`[r,g,b]`, or delimited
+ * hex string) into `{ rgb: Uint8Array(K*3), count, key, hexList }`.
+ *
+ * @param {Array<string|number[]>|string|null|undefined} colors
+ * @returns {{ rgb: Uint8Array, count: number, key: string, hexList: string[] }}
+ */
+export function parsePaletteHexColors(colors) {
+  let rawList = [];
+  if (Array.isArray(colors)) {
+    rawList = colors;
+  } else if (typeof colors === "string") {
+    rawList = colors.split(/[\s,;]+/).filter(Boolean);
+  }
+
+  const seen = new Set();
+  const triples = [];
+  const hexList = [];
+
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let valid = false;
+
+    if (typeof item === "string") {
+      let hex = item.trim().replace(/^#/, "");
+      if (/^[0-9a-f]{3}$/i.test(hex)) {
+        hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+      }
+      if (/^[0-9a-f]{6}([0-9a-f]{2})?$/i.test(hex)) {
+        r = parseInt(hex.slice(0, 2), 16);
+        g = parseInt(hex.slice(2, 4), 16);
+        b = parseInt(hex.slice(4, 6), 16);
+        valid = true;
+      }
+    } else if (Array.isArray(item) || ArrayBuffer.isView(item)) {
+      if (item.length >= 3) {
+        r = Math.max(0, Math.min(255, Math.round(Number(item[0]) || 0)));
+        g = Math.max(0, Math.min(255, Math.round(Number(item[1]) || 0)));
+        b = Math.max(0, Math.min(255, Math.round(Number(item[2]) || 0)));
+        valid = true;
+      }
+    }
+
+    if (!valid) continue;
+    const normHex = `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
+    if (seen.has(normHex)) continue;
+    seen.add(normHex);
+    hexList.push(normHex);
+    triples.push(r, g, b);
+  }
+
+  return {
+    rgb: new Uint8Array(triples),
+    count: hexList.length,
+    key: hexList.join(","),
+    hexList,
+  };
+}
+
+/**
+ * Build (and memoize) a 32×32×32 Oklab 3D-LUT (`Uint8Array(32*32*32*3)`) mapping
+ * every quantized RGB cell `(ri, gi, bi)` to its nearest palette entry in Oklab.
+ *
+ * @param {Array<string|number[]>|string} hexColors
+ * @returns {{ lut: Uint8Array, key: string, count: number } | null}
+ */
+export function buildOklabPaletteLut32(hexColors) {
+  const parsed = parsePaletteHexColors(hexColors);
+  if (parsed.count === 0) return null;
+
+  const cached = _OKLAB_LUT32_CACHE.get(parsed.key);
+  if (cached) {
+    _OKLAB_LUT32_CACHE.delete(parsed.key);
+    _OKLAB_LUT32_CACHE.set(parsed.key, cached);
+    return cached;
+  }
+
+  const k = parsed.count;
+  const palRgb = parsed.rgb;
+  const palL = new Float64Array(k);
+  const palA = new Float64Array(k);
+  const palB = new Float64Array(k);
+
+  for (let i = 0; i < k; i++) {
+    const [L, a, b] = rgbToOklab(palRgb[i * 3], palRgb[i * 3 + 1], palRgb[i * 3 + 2]);
+    palL[i] = L;
+    palA[i] = a;
+    palB[i] = b;
+  }
+
+  const lin32 = new Float64Array(32);
+  for (let i = 0; i < 32; i++) {
+    lin32[i] = srgbByteToLinear((i << 3) | 4);
+  }
+
+  const lut = new Uint8Array(32 * 32 * 32 * 3);
+  let outIdx = 0;
+  for (let ri = 0; ri < 32; ri++) {
+    const R = lin32[ri];
+    for (let gi = 0; gi < 32; gi++) {
+      const G = lin32[gi];
+      for (let bi = 0; bi < 32; bi++) {
+        const B = lin32[bi];
+        const l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
+        const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
+        const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
+        const L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+        const a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        const b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let p = 0; p < k; p++) {
+          const dL = L - palL[p];
+          const da = a - palA[p];
+          const db = b - palB[p];
+          const d = dL * dL + da * da + db * db;
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = p;
+          }
+        }
+
+        const pOff = bestIdx * 3;
+        lut[outIdx++] = palRgb[pOff];
+        lut[outIdx++] = palRgb[pOff + 1];
+        lut[outIdx++] = palRgb[pOff + 2];
+      }
+    }
+  }
+
+  const entry = { lut, key: parsed.key, count: k };
+  _OKLAB_LUT32_CACHE.set(parsed.key, entry);
+  while (_OKLAB_LUT32_CACHE.size > _OKLAB_LUT32_CACHE_MAX) {
+    const oldest = _OKLAB_LUT32_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    _OKLAB_LUT32_CACHE.delete(oldest);
+  }
+  return entry;
+}
+
+/**
+ * Look up a single RGB pixel in a 32×32×32 LUT built by `buildOklabPaletteLut32`.
+ * @param {Uint8Array} lut
+ * @param {number} r
+ * @param {number} g
+ * @param {number} b
+ * @returns {[number, number, number]}
+ */
+export function applyPaletteLut32Pixel(lut, r, g, b) {
+  const ri = r > 255 ? 255 : r < 0 ? 0 : Math.round(r);
+  const gi = g > 255 ? 255 : g < 0 ? 0 : Math.round(g);
+  const bi = b > 255 ? 255 : b < 0 ? 0 : Math.round(b);
+  const idx = (((ri >> 3) << 10) | ((gi >> 3) << 5) | (bi >> 3)) * 3;
+  return [lut[idx], lut[idx + 1], lut[idx + 2]];
+}
+
+// ---------------------------------------------------------------------------
+// 1. Easing & Re-stack (Construction / Demolition) Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Cubic ease-out curve mapping `[0, 1] -> [0, 1]`.
+ * @param {number} t
+ * @returns {number}
+ */
+export function easeOutCubic(t) {
+  const u = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  const inv = 1 - u;
+  return 1 - inv * inv * inv;
+}
+
+/**
+ * Cubic ease-in-out curve mapping `[0, 1] -> [0, 1]`.
+ * @param {number} t
+ * @returns {number}
+ */
+export function easeInOutCubic(t) {
+  const u = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  if (u < 0.5) {
+    return 4 * u * u * u;
+  }
+  const f = -2 * u + 2;
+  return 1 - (f * f * f) / 2;
+}
+
+/**
+ * Compute Re-stack vertical slice spacing and visible slice ceiling for RTS
+ * construction ("build": 0 -> 1) or demolition ("demolish": 1 -> 0).
+ *
+ * @param {number} progress Normalized progress in [0, 1]
+ * @param {object} [options]
+ * @param {"build"|"demolish"} [options.mode="build"]
+ * @param {boolean} [options.progressiveReveal=false]
+ * @param {number} [options.totalSlices=36]
+ * @returns {{ spacing: number, visibleSlices: number }}
+ */
+export function computeRestackState(
+  progress,
+  { mode = "build", progressiveReveal = false, totalSlices = 36 } = {}
+) {
+  const p = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  const total = Math.max(1, Math.round(Number(totalSlices) || 36));
+  const isDemolish = String(mode || "build").toLowerCase() === "demolish";
+
+  let spacing = isDemolish ? 1 - easeInOutCubic(p) : easeOutCubic(p);
+  if (spacing <= 1e-12) spacing = 0;
+  else if (spacing >= 1 - 1e-12) spacing = 1;
+
+  let visibleSlices = total;
+  if (progressiveReveal) {
+    visibleSlices = Math.max(1, Math.min(total, Math.ceil(spacing * total)));
+  }
+
+  return { spacing, visibleSlices };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Post-Stack Pixel-Exact Silhouette Outline (Browser ImageData + Node-safe)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse an RGBA color specified as `[r,g,b,a]`, `[r,g,b]`, preset key, or `#rrggbb`.
+ * @param {number[]|string|null|undefined} color
+ * @returns {number[]|null}
+ */
+function parseRgbaColor(color) {
+  if (color == null) return null;
+  if (typeof color === "string") {
+    const key = color.trim().toLowerCase();
+    if (key in OUTLINE_PRESETS) return OUTLINE_PRESETS[key];
+    const hex = key.replace(/^#/, "");
+    if (/^[0-9a-f]{3}$/i.test(hex)) {
+      const h6 = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+      return [
+        parseInt(h6.slice(0, 2), 16),
+        parseInt(h6.slice(2, 4), 16),
+        parseInt(h6.slice(4, 6), 16),
+        255,
+      ];
+    }
+    if (/^[0-9a-f]{6}$/i.test(hex)) {
+      return [
+        parseInt(hex.slice(0, 2), 16),
+        parseInt(hex.slice(2, 4), 16),
+        parseInt(hex.slice(4, 6), 16),
+        255,
+      ];
+    }
+    if (/^[0-9a-f]{8}$/i.test(hex)) {
+      return [
+        parseInt(hex.slice(0, 2), 16),
+        parseInt(hex.slice(2, 4), 16),
+        parseInt(hex.slice(4, 6), 16),
+        parseInt(hex.slice(6, 8), 16),
+      ];
+    }
+    return OUTLINE_PRESETS.dark;
+  }
+  if (Array.isArray(color) || ArrayBuffer.isView(color)) {
+    const r = Math.max(0, Math.min(255, Math.round(Number(color[0]) || 0)));
+    const g = Math.max(0, Math.min(255, Math.round(Number(color[1]) || 0)));
+    const b = Math.max(0, Math.min(255, Math.round(Number(color[2]) || 0)));
+    const a =
+      color.length >= 4
+        ? Math.max(0, Math.min(255, Math.round(Number(color[3]))))
+        : 255;
+    return [r, g, b, a];
+  }
+  return OUTLINE_PRESETS.dark;
+}
+
+/**
+ * Pure pixel post-process applying a crisp 1px silhouette outline directly onto
+ * an `ImageData` (or plain Node `{ width, height, data }` buffer).
+ *
+ * Strictly writes ONLY to transparent pixels (`alpha === 0`) that neighbor an
+ * opaque pixel (`alpha >= 128`). Never alters interior or semi-transparent pixels.
+ *
+ * @param {{ width: number, height: number, data: Uint8ClampedArray|Uint8Array|number[] }} imageData
+ * @param {"off"|"4n"|"8n"} [mode="4n"]
+ * @param {number[]|string} [color=[11, 14, 20, 255]]
+ * @returns {typeof imageData}
+ */
+export function applySilhouetteOutline(
+  imageData,
+  mode = "4n",
+  color = [11, 14, 20, 255]
+) {
+  if (!imageData || !imageData.data) return imageData;
+  const effMode = String(mode || "off").toLowerCase();
+  if (effMode !== "4n" && effMode !== "8n") return imageData;
+
+  const rgba = parseRgbaColor(color);
+  if (!rgba) return imageData;
+
+  const w = Math.max(0, Math.floor(imageData.width || 0));
+  const h = Math.max(0, Math.floor(imageData.height || 0));
+  const data = imageData.data;
+  if (w === 0 || h === 0 || data.length < w * h * 4) return imageData;
+
+  const pixelCount = w * h;
+  const opaque = new Uint8Array(pixelCount);
+  let anyOpaque = false;
+
+  for (let i = 0; i < pixelCount; i++) {
+    if (data[i * 4 + 3] >= 128) {
+      opaque[i] = 1;
+      anyOpaque = true;
+    }
+  }
+  if (!anyOpaque) return imageData;
+
+  const [cr, cg, cb, ca] = rgba;
+  const use8 = effMode === "8n";
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    const hasUp = y > 0;
+    const hasDn = y + 1 < h;
+
+    for (let x = 0; x < w; x++) {
+      const idx = rowOff + x;
+      const off = idx * 4;
+      if (data[off + 3] !== 0) continue;
+
+      const hasL = x > 0;
+      const hasR = x + 1 < w;
+
+      let hit =
+        (hasL && opaque[idx - 1]) ||
+        (hasR && opaque[idx + 1]) ||
+        (hasUp && opaque[idx - w]) ||
+        (hasDn && opaque[idx + w]);
+
+      if (!hit && use8) {
+        hit =
+          (hasL && hasUp && opaque[idx - w - 1]) ||
+          (hasR && hasUp && opaque[idx - w + 1]) ||
+          (hasL && hasDn && opaque[idx + w - 1]) ||
+          (hasR && hasDn && opaque[idx + w + 1]);
+      }
+
+      if (hit) {
+        data[off] = cr;
+        data[off + 1] = cg;
+        data[off + 2] = cb;
+        data[off + 3] = ca;
+      }
+    }
+  }
+
+  return imageData;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Hybrid RTS Depth Sorter (Fast pos.y + Exact Isometric Footprint Topo Sort)
+// ---------------------------------------------------------------------------
+
+/**
+ * Evaluate exact vertical depth interval `[minY, maxY]` of a convex 4-gon in
+ * camera space at horizontal screen coordinate `qx`.
+ * @param {Array<{x:number, y:number}>} corners
+ * @param {number} qx
+ * @returns {{ minY: number, maxY: number } | null}
+ */
+function verticalSpanAtX(corners, qx) {
+  let minY = Infinity;
+  let maxY = -Infinity;
+  const n = corners.length;
+
+  for (let i = 0; i < n; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % n];
+    const loX = a.x < b.x ? a.x : b.x;
+    const hiX = a.x < b.x ? b.x : a.x;
+    if (qx < loX - 1e-9 || qx > hiX + 1e-9) continue;
+
+    const dx = b.x - a.x;
+    if (Math.abs(dx) < 1e-9) {
+      if (a.y < minY) minY = a.y;
+      if (a.y > maxY) maxY = a.y;
+      if (b.y < minY) minY = b.y;
+      if (b.y > maxY) maxY = b.y;
+    } else {
+      const t = Math.max(0, Math.min(1, (qx - a.x) / dx));
+      const y = a.y + t * (b.y - a.y);
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  return minY <= maxY ? { minY, maxY } : null;
+}
+
+/**
+ * Determine strict back-to-front depth order between two oriented rectangular
+ * footprints whose camera-X projections overlap.
+ *
+ * Returns:
+ *  -1 if `a` lies strictly behind `b` (`a` must draw before `b`)
+ *  +1 if `b` lies strictly behind `a` (`b` must draw before `a`)
+ *   0 if the two footprints overlap in ground space (caller falls back to midpoint depth)
+ */
+function compareCameraFootprints(a, b) {
+  const overlapMin = a.minX > b.minX ? a.minX : b.minX;
+  const overlapMax = a.maxX < b.maxX ? a.maxX : b.maxX;
+  if (overlapMax <= overlapMin + EPS) return 0;
+
+  // Fast vertical AABB separation check
+  if (a.maxY <= b.minY + EPS) return -1;
+  if (b.maxY <= a.minY + EPS) return 1;
+
+  // Collect piecewise-linear breakpoints of both convex envelopes inside (overlapMin, overlapMax)
+  const xs = [overlapMin, overlapMax];
+  for (let i = 0; i < 4; i++) {
+    const ax = a.corners[i].x;
+    if (ax > overlapMin + EPS && ax < overlapMax - EPS) xs.push(ax);
+    const bx = b.corners[i].x;
+    if (bx > overlapMin + EPS && bx < overlapMax - EPS) xs.push(bx);
+  }
+  xs.sort((u, v) => u - v);
+
+  // Deduplicate close x breakpoints
+  const uniq = [xs[0]];
+  for (let i = 1; i < xs.length; i++) {
+    if (xs[i] - uniq[uniq.length - 1] > 1e-5) {
+      uniq.push(xs[i]);
+    }
+  }
+
+  let aStrictlyBehind = true;
+  let bStrictlyBehind = true;
+  let sampled = false;
+  const tol = 1e-3;
+
+  // On each open sub-interval (uniq[k], uniq[k+1]), upper and lower envelopes are affine,
+  // so sampling near both ends and the midpoint certifies strict separation everywhere on the interval.
+  for (let k = 0; k < uniq.length - 1; k++) {
+    const x0 = uniq[k];
+    const x1 = uniq[k + 1];
+    const span = x1 - x0;
+    if (span <= 1e-6) continue;
+
+    const probes = [x0 + span * 0.05, x0 + span * 0.5, x1 - span * 0.05];
+    for (let p = 0; p < probes.length; p++) {
+      const qx = probes[p];
+      const sa = verticalSpanAtX(a.corners, qx);
+      const sb = verticalSpanAtX(b.corners, qx);
+      if (!sa || !sb) continue;
+      sampled = true;
+
+      if (sa.maxY > sb.minY + tol) aStrictlyBehind = false;
+      if (sb.maxY > sa.minY + tol) bStrictlyBehind = false;
+    }
+  }
+
+  if (!sampled) return 0;
+  if (aStrictlyBehind && !bStrictlyBehind) return -1;
+  if (bStrictlyBehind && !aStrictlyBehind) return 1;
+  return 0;
+}
+
+/**
+ * Min-heap helper keyed by node `(screenY, screenX, idx)` for deterministic Kahn's sort.
+ */
+class DepthMinHeap {
+  constructor(nodes) {
+    this._nodes = nodes;
+    this._heap = [];
+  }
+
+  get size() {
+    return this._heap.length;
+  }
+
+  _less(i, j) {
+    const a = this._nodes[this._heap[i]];
+    const b = this._nodes[this._heap[j]];
+    if (a.screenY !== b.screenY) return a.screenY < b.screenY;
+    if (a.screenX !== b.screenX) return a.screenX < b.screenX;
+    return a.idx < b.idx;
+  }
+
+  push(val) {
+    const h = this._heap;
+    h.push(val);
+    let i = h.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!this._less(i, p)) break;
+      const tmp = h[i];
+      h[i] = h[p];
+      h[p] = tmp;
+      i = p;
+    }
+  }
+
+  pop() {
+    const h = this._heap;
+    if (h.length === 0) return -1;
+    const top = h[0];
+    const last = h.pop();
+    if (h.length > 0) {
+      h[0] = last;
+      let i = 0;
+      const n = h.length;
+      while (true) {
+        const l = i * 2 + 1;
+        const r = l + 1;
+        let smallest = i;
+        if (l < n && this._less(l, smallest)) smallest = l;
+        if (r < n && this._less(r, smallest)) smallest = r;
+        if (smallest === i) break;
+        const tmp = h[i];
+        h[i] = h[smallest];
+        h[smallest] = tmp;
+        i = smallest;
+      }
+    }
+    return top;
+  }
+}
+
+/**
+ * Hybrid RTS Depth Sorter returning a new array ordered back-to-front for drawing.
+ *
+ * - Fast Path: When no entity has a rectangular footprint (`is_rectangular`,
+ *   `recommended_sort === "iso_footprint"`, or footprint aspect >= 1.25), sorts
+ *   directly by ascending rotated `screenY = x * sin(yaw) + y * cos(yaw)`.
+ * - Hybrid Isometric Footprint Path: Transforms each entity's oriented footprint
+ *   `[-fw/2..+fw/2] x [-fd/2..+fd/2]` around `(x, y)` into camera space, resolves
+ *   exact front/behind constraints for horizontally overlapping pairs, and runs
+ *   deterministic Kahn's topological sort with a `screenY` min-heap (and graceful
+ *   `screenY` cycle breaking).
+ *
+ * @template T
+ * @param {T[]} entities
+ * @param {number} [cameraYawRad=0]
+ * @returns {T[]}
+ */
+export function sortRenderables(entities, cameraYawRad = 0) {
+  if (!Array.isArray(entities) || entities.length <= 1) {
+    return Array.isArray(entities) ? entities.slice() : [];
+  }
+
+  const yaw = Number.isFinite(cameraYawRad) ? cameraYawRad : 0;
+  const cosY = Math.cos(yaw);
+  const sinY = Math.sin(yaw);
+  const n = entities.length;
+
+  let hasRectangular = false;
+  const nodes = new Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const e = entities[i];
+    const x = Number(e?.x ?? e?.pos?.[0] ?? 0) || 0;
+    const y = Number(e?.y ?? e?.pos?.[1] ?? 0) || 0;
+    const fp =
+      e?.footprint ||
+      e?.sorting?.footprint_xy ||
+      e?.asset?.sorting?.footprint_xy ||
+      e?.asset?.workingSize ||
+      [64, 64];
+    const fw = Math.max(1, Number(fp[0]) || 64);
+    const fd = Math.max(1, Number(fp[1]) || 64);
+    const aspect = Math.max(fw, fd) / Math.max(1, Math.min(fw, fd));
+
+    const sorting = e?.sorting || e?.asset?.sorting || null;
+    const isRect = Boolean(
+      sorting?.is_rectangular ||
+        sorting?.recommended_sort === "iso_footprint" ||
+        aspect >= 1.25
+    );
+    if (isRect) hasRectangular = true;
+
+    const screenX = x * cosY - y * sinY;
+    const screenY = x * sinY + y * cosY;
+
+    nodes[i] = {
+      idx: i,
+      entity: e,
+      x,
+      y,
+      fw,
+      fd,
+      angle: Number(e?.angle ?? e?.rotation ?? 0) || 0,
+      screenX,
+      screenY,
+      minX: screenX,
+      maxX: screenX,
+      minY: screenY,
+      maxY: screenY,
+      corners: null,
+    };
+  }
+
+  // Fast Path: purely square / compact units & buildings -> classic pos.y sort
+  if (!hasRectangular) {
+    nodes.sort(
+      (a, b) =>
+        a.screenY - b.screenY || a.screenX - b.screenX || a.idx - b.idx
+    );
+    return nodes.map((nd) => nd.entity);
+  }
+
+  // Hybrid Isometric Footprint Topological Sort Path
+  for (let i = 0; i < n; i++) {
+    const nd = nodes[i];
+    const hw = nd.fw * 0.5;
+    const hd = nd.fd * 0.5;
+    const cosE = nd.angle ? Math.cos(nd.angle) : 1;
+    const sinE = nd.angle ? Math.sin(nd.angle) : 0;
+
+    // 4 local rectangle corners in CCW order
+    const lx = [-hw, hw, hw, -hw];
+    const ly = [-hd, -hd, hd, hd];
+    const corners = new Array(4);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    for (let c = 0; c < 4; c++) {
+      const wx = nd.x + lx[c] * cosE - ly[c] * sinE;
+      const wy = nd.y + lx[c] * sinE + ly[c] * cosE;
+      const cx = wx * cosY - wy * sinY;
+      const cy = wx * sinY + wy * cosY;
+      corners[c] = { x: cx, y: cy };
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+    }
+
+    nd.corners = corners;
+    nd.minX = minX;
+    nd.maxX = maxX;
+    nd.minY = minY;
+    nd.maxY = maxY;
+  }
+
+  const adj = Array.from({ length: n }, () => []);
+  const inDeg = new Int32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const a = nodes[i];
+    for (let j = i + 1; j < n; j++) {
+      const b = nodes[j];
+      // Skip non-overlapping horizontal screen intervals
+      if (a.maxX <= b.minX + EPS || b.maxX <= a.minX + EPS) continue;
+
+      let cmp = compareCameraFootprints(a, b);
+      if (cmp === 0) {
+        // Overlapping footprints: fall back to rotated midpoint depth
+        if (Math.abs(a.screenY - b.screenY) > EPS) {
+          cmp = a.screenY < b.screenY ? -1 : 1;
+        }
+      }
+
+      if (cmp < 0) {
+        adj[i].push(j);
+        inDeg[j]++;
+      } else if (cmp > 0) {
+        adj[j].push(i);
+        inDeg[i]++;
+      }
+    }
+  }
+
+  const heap = new DepthMinHeap(nodes);
+  const placed = new Uint8Array(n);
+  const ordered = new Array(n);
+  let outIdx = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (inDeg[i] === 0) heap.push(i);
+  }
+
+  while (outIdx < n) {
+    if (heap.size === 0) {
+      // Gracefully break any cycle by smallest screenY (deterministic tie-break)
+      let best = -1;
+      for (let i = 0; i < n; i++) {
+        if (placed[i]) continue;
+        if (best === -1) {
+          best = i;
+        } else {
+          const cur = nodes[i];
+          const prev = nodes[best];
+          if (
+            cur.screenY < prev.screenY - EPS ||
+            (Math.abs(cur.screenY - prev.screenY) <= EPS &&
+              (inDeg[i] < inDeg[best] ||
+                (inDeg[i] === inDeg[best] && cur.idx < prev.idx)))
+          ) {
+            best = i;
+          }
+        }
+      }
+      if (best === -1) break;
+      heap.push(best);
+    }
+
+    const u = heap.pop();
+    if (u < 0 || placed[u]) continue;
+    placed[u] = 1;
+    ordered[outIdx++] = nodes[u].entity;
+
+    const neighbors = adj[u];
+    for (let k = 0; k < neighbors.length; k++) {
+      const v = neighbors[k];
+      if (placed[v]) continue;
+      inDeg[v]--;
+      if (inDeg[v] <= 0) {
+        heap.push(v);
+      }
+    }
+  }
+
+  return ordered;
+}
+
+// ---------------------------------------------------------------------------
+// 3b. v2.5 Motion, Parent-Child Hierarchy & Local-Anchor Depth Sort Helpers
+// ---------------------------------------------------------------------------
+
+const LEGACY_MOTION_DEFAULTS = Object.freeze({
+  static: { mode: "static", axis: "z", direction: 1, speed_deg_s: 0, sweep_deg: 60, frame_count: 1, symmetry_period: 360 },
+  turret: { mode: "sweep", axis: "z", direction: 1, speed_deg_s: 83, sweep_deg: 60, frame_count: 1, symmetry_period: 360 },
+  rotor: { mode: "spin", axis: "z", direction: 1, speed_deg_s: 470, sweep_deg: 60, frame_count: 1, symmetry_period: 360 },
+  radar: { mode: "spin", axis: "z", direction: 1, speed_deg_s: 106, sweep_deg: 60, frame_count: 1, symmetry_period: 360 },
+});
+
+/**
+ * Normalize a v2.5 `motion` object (with fallback to legacy `motion_type`).
+ */
+export function normalizeMotionSpec(motion, legacyMotionType = "static") {
+  const legacyKey = String(legacyMotionType || "static").trim().toLowerCase();
+  const base = LEGACY_MOTION_DEFAULTS[legacyKey] || LEGACY_MOTION_DEFAULTS.static;
+  if (!motion || typeof motion !== "object") {
+    return { ...base };
+  }
+  const modeRaw = String(motion.mode ?? base.mode).trim().toLowerCase();
+  const mode = modeRaw === "static" || modeRaw === "spin" || modeRaw === "sweep" ? modeRaw : base.mode;
+  const axisRaw = String(motion.axis ?? base.axis).trim().toLowerCase();
+  const axis = axisRaw === "z" || axisRaw === "x" || axisRaw === "y" ? axisRaw : base.axis;
+  const dirNum = Number(motion.direction ?? base.direction);
+  const direction = Number.isFinite(dirNum) && dirNum < 0 ? -1 : 1;
+  const speedNum = Number(motion.speed_deg_s ?? base.speed_deg_s);
+  const speed_deg_s = Number.isFinite(speedNum) ? speedNum : base.speed_deg_s;
+  const sweepNum = Number(motion.sweep_deg ?? base.sweep_deg);
+  const sweep_deg = Number.isFinite(sweepNum) ? sweepNum : base.sweep_deg;
+  const fcNum = Number(motion.frame_count ?? base.frame_count);
+  const frame_count = Number.isFinite(fcNum) ? Math.max(1, Math.round(fcNum)) : base.frame_count;
+  const symNum = Number(motion.symmetry_period ?? base.symmetry_period);
+  const symmetry_period = symNum === 90 || symNum === 180 || symNum === 360 ? symNum : 360;
+  return { mode, axis, direction, speed_deg_s, sweep_deg, frame_count, symmetry_period };
+}
+
+function computeFrameIdxFromDeg(angleDeg, symmetryPeriod, frameCount) {
+  const fc = Math.max(1, Number(frameCount) || 1);
+  if (fc <= 1) return 0;
+  const sym = symmetryPeriod === 90 || symmetryPeriod === 180 ? symmetryPeriod : 360;
+  const wrapped = ((angleDeg % sym) + sym) % sym;
+  return Math.floor((wrapped / sym) * fc) % fc;
+}
+
+function quantizeXYAngleRad(angleDeg, symmetryPeriod, frameCount) {
+  const fc = Math.max(1, Number(frameCount) || 1);
+  const sym = symmetryPeriod === 90 || symmetryPeriod === 180 ? symmetryPeriod : 360;
+  const stepDeg = sym / fc;
+  const full360 = ((angleDeg % 360) + 360) % 360;
+  const snappedDeg = Math.floor(full360 / stepDeg) * stepDeg;
+  return (snappedDeg * Math.PI) / 180;
+}
+
+/**
+ * Evaluate a part's motion at a given time or explicit angle overrides.
+ * Returns `{ yawRad, frameIdx, xyAxis, xyAngleRad }`.
+ */
+export function evaluatePartMotion(part, opts = {}) {
+  const motion = part?.motion || normalizeMotionSpec(null, part?.motionType || part?.motion_type || "static");
+  const frameCount = Math.max(1, Number(part?.frameCount ?? part?.frame_count ?? motion.frame_count ?? 1) || 1);
+  const isXY = motion.axis === "x" || motion.axis === "y";
+
+  if (opts.partAngles && part?.id in opts.partAngles) {
+    const angRad = Number(opts.partAngles[part.id]) || 0;
+    if (isXY) {
+      const angleDeg = (angRad * 180) / Math.PI;
+      return {
+        yawRad: 0,
+        frameIdx: computeFrameIdxFromDeg(angleDeg, motion.symmetry_period, frameCount),
+        xyAxis: motion.axis,
+        xyAngleRad: quantizeXYAngleRad(angleDeg, motion.symmetry_period, frameCount),
+      };
+    }
+    return { yawRad: angRad, frameIdx: 0, xyAxis: null, xyAngleRad: 0 };
+  }
+
+  if (opts.timeSec !== undefined || opts.animTime !== undefined) {
+    if (motion.mode === "static") {
+      return { yawRad: 0, frameIdx: 0, xyAxis: isXY ? motion.axis : null, xyAngleRad: 0 };
+    }
+    const t = Number(opts.timeSec ?? opts.animTime) || 0;
+    const autoAnim = opts.autoAnim !== false;
+    const manualDeg =
+      opts.turretAngleDeg !== undefined
+        ? Number(opts.turretAngleDeg) || 0
+        : ((Number(opts.turretAngle) || 0) * 180) / Math.PI;
+    const manualRad = (manualDeg * Math.PI) / 180;
+    const dir = motion.direction < 0 ? -1 : 1;
+    const speedDegS = Number(motion.speed_deg_s) || 0;
+    const sweepDeg = Number(motion.sweep_deg) || 60;
+    const speedRad = (speedDegS * Math.PI) / 180;
+    const sweepRad = (sweepDeg * Math.PI) / 180;
+    const omega = speedRad / Math.max(0.15, sweepRad);
+
+    if (isXY) {
+      let angleDeg = manualDeg;
+      if (motion.mode === "spin") {
+        angleDeg = autoAnim ? dir * speedDegS * t : manualDeg;
+      } else if (motion.mode === "sweep") {
+        angleDeg = autoAnim ? manualDeg + dir * Math.sin(t * omega) * sweepDeg : manualDeg;
+      }
+      return {
+        yawRad: 0,
+        frameIdx: computeFrameIdxFromDeg(angleDeg, motion.symmetry_period, frameCount),
+        xyAxis: motion.axis,
+        xyAngleRad: quantizeXYAngleRad(angleDeg, motion.symmetry_period, frameCount),
+      };
+    }
+
+    let yawRad = 0;
+    if (motion.mode === "spin") {
+      yawRad = autoAnim ? dir * speedRad * t : manualRad;
+    } else if (motion.mode === "sweep") {
+      yawRad = autoAnim ? manualRad + dir * Math.sin(t * omega) * sweepRad : manualRad;
+    }
+    return { yawRad, frameIdx: 0, xyAxis: null, xyAngleRad: 0 };
+  }
+
+  // Legacy caller fallback using turretAngle / rotorAngle / radarAngle
+  const mt = String(part?.motionType || part?.motion_type || "static").toLowerCase();
+  if (motion.mode === "static" && mt === "static") {
+    return { yawRad: 0, frameIdx: 0, xyAxis: isXY ? motion.axis : null, xyAngleRad: 0 };
+  }
+  let fallbackRad = 0;
+  if (mt === "rotor") fallbackRad = Number(opts.rotorAngle) || 0;
+  else if (mt === "radar") fallbackRad = Number(opts.radarAngle) || 0;
+  else if (mt === "turret") fallbackRad = Number(opts.turretAngle) || 0;
+  else if (motion.mode === "spin") fallbackRad = Number(opts.rotorAngle) || 0;
+  else if (motion.mode === "sweep") fallbackRad = Number(opts.turretAngle) || 0;
+
+  if (isXY) {
+    const angleDeg = (fallbackRad * 180) / Math.PI;
+    return {
+      yawRad: 0,
+      frameIdx: computeFrameIdxFromDeg(angleDeg, motion.symmetry_period, frameCount),
+      xyAxis: motion.axis,
+      xyAngleRad: quantizeXYAngleRad(angleDeg, motion.symmetry_period, frameCount),
+    };
+  }
+  return { yawRad: fallbackRad, frameIdx: 0, xyAxis: null, xyAngleRad: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// 3c. Stateless Per-Unit State & Recoil Evaluation
+// ---------------------------------------------------------------------------
+
+/**
+ * Create an isolated per-unit runtime state for recoil & alternating fire.
+ * @returns {{ recoilByPart: Record<string, object>, fireCursorByKey: Record<string, number> }}
+ */
+export function createUnitState() {
+  return { recoilByPart: {}, fireCursorByKey: {} };
+}
+
+/**
+ * Recoil curve over normalized time `u in [0, 1]`:
+ *  - Crisp kick-out (`u < 0.16`): `1 - (1 - u/0.16)^2`
+ *  - Smooth ease-out recovery (`u >= 0.16`): `1 - easeInOutCubic((u - 0.16) / 0.84)`
+ */
+export function evaluateRecoilCurve(u) {
+  if (!Number.isFinite(u) || u <= 0 || u >= 1) return 0;
+  if (u < 0.16) {
+    const k = 1 - u / 0.16;
+    return 1 - k * k;
+  }
+  return 1 - easeInOutCubic((u - 0.16) / 0.84);
+}
+
+/**
+ * Advance all active recoil timers on `unitState` by `dtSec` seconds.
+ * @param {object} unitState
+ * @param {number} dtSec
+ */
+export function stepUnitState(unitState, dtSec) {
+  if (!unitState || !unitState.recoilByPart) return unitState;
+  const dtMs = Math.max(0, Number(dtSec) || 0) * 1000;
+  for (const pid of Object.keys(unitState.recoilByPart)) {
+    const rec = unitState.recoilByPart[pid];
+    if (!rec) {
+      delete unitState.recoilByPart[pid];
+      continue;
+    }
+    rec.elapsedMs = (Number(rec.elapsedMs) || 0) + dtMs;
+    const dur = Math.max(1, Number(rec.durationMs) || 180);
+    if (rec.elapsedMs >= dur) {
+      delete unitState.recoilByPart[pid];
+    }
+  }
+  return unitState;
+}
+
+/**
+ * Evaluate current horizontal recoil displacement for `partId` on `unitState`.
+ * @param {string} partId
+ * @param {object|null|undefined} unitState
+ * @returns {{ offsetPx: number, aimYawRad: number }}
+ */
+export function evaluatePartRecoil(partId, unitState) {
+  if (!unitState || !unitState.recoilByPart || !partId) {
+    return { offsetPx: 0, aimYawRad: 0 };
+  }
+  const rec = unitState.recoilByPart[partId];
+  if (!rec) return { offsetPx: 0, aimYawRad: 0 };
+  const dur = Math.max(1, Number(rec.durationMs) || 180);
+  const u = (Number(rec.elapsedMs) || 0) / dur;
+  const offsetPx = (Number(rec.distancePx) || 0) * evaluateRecoilCurve(u);
+  return { offsetPx, aimYawRad: Number(rec.aimYawRad) || 0 };
+}
+
+/**
+ * Resolve top-down world transforms `(worldX, worldY, worldYaw, anchorWorldX, anchorWorldY)`
+ * across arbitrary parent-child nesting depths (cycle-safe), with optional
+ * per-part local override callback `getLocal(part)` and per-unit horizontal recoil.
+ * Supports both runtime camelCase and studio snake_case part fields.
+ */
+export function resolvePartHierarchyTransforms(
+  parts,
+  evalMotionFn = () => ({ yawRad: 0, frameIdx: 0 }),
+  opts = {}
+) {
+  const { unitState = null, recoilScale = 1.0, getLocal = null } = opts || {};
+  const hasGetLocal = typeof getLocal === "function";
+  const byId = new Map();
+  for (const p of parts || []) {
+    byId.set(p.id, p);
+  }
+  const resolved = new Map();
+  const visiting = new Set();
+
+  const resolveOne = (partId) => {
+    if (resolved.has(partId)) return resolved.get(partId);
+    const part = byId.get(partId);
+    if (!part) return null;
+
+    const loc = hasGetLocal ? getLocal(part) || {} : null;
+    const baseZOffset = Number(part.zOffset ?? part.z_offset ?? 0) || 0;
+    const effZOffset =
+      loc && loc.zOffset !== undefined
+        ? Number(loc.zOffset) || 0
+        : loc && loc.dz !== undefined
+          ? baseZOffset + Math.round(Number(loc.dz) || 0)
+          : baseZOffset;
+    const scaleRatio =
+      loc && loc.scaleRatio !== undefined
+        ? Math.max(0.05, Number(loc.scaleRatio) || 1)
+        : 1;
+    const slicesPerFrame = Math.max(
+      1,
+      Number(part.slicesPerFrame ?? part.slices_per_frame ?? part.sliceCount ?? part.slice_count ?? 1)
+    );
+
+    if (visiting.has(partId)) {
+      const fallback = {
+        part,
+        parentId: null,
+        worldX: 0,
+        worldY: 0,
+        worldYaw: 0,
+        anchorWorldX: 0,
+        anchorWorldY: 0,
+        effZOffset,
+        frameIdx: 0,
+        slicesPerFrame,
+        xyAxis: null,
+        xyAngleRad: 0,
+        scaleRatio,
+        localYaw: 0,
+      };
+      resolved.set(partId, fallback);
+      return fallback;
+    }
+
+    visiting.add(partId);
+    const rawParentId =
+      loc && loc.parentId !== undefined
+        ? loc.parentId
+        : part.parentId !== undefined
+          ? part.parentId
+          : part.parent_id;
+    const effParentId =
+      rawParentId && rawParentId !== part.id && byId.has(rawParentId) ? rawParentId : null;
+
+    let pWorldX = 0;
+    let pWorldY = 0;
+    let pYaw = 0;
+    if (effParentId) {
+      const pNode = resolveOne(effParentId);
+      if (pNode) {
+        pWorldX = pNode.worldX;
+        pWorldY = pNode.worldY;
+        pYaw = pNode.worldYaw;
+      }
+    }
+
+    const attach = part.attachOffsetXY || part.attach_offset_xy || [0, 0];
+    const lx = (Number(attach[0]) || 0) + (loc && loc.dx !== undefined ? Number(loc.dx) || 0 : 0);
+    const ly = (Number(attach[1]) || 0) + (loc && loc.dy !== undefined ? Number(loc.dy) || 0 : 0);
+    const anchor =
+      loc && Array.isArray(loc.localAnchorXy)
+        ? loc.localAnchorXy
+        : loc && Array.isArray(loc.localAnchorXY)
+          ? loc.localAnchorXY
+          : part.localAnchorXY || part.local_anchor_xy || [0, 0];
+    const anchorLx = Number(anchor[0]) || 0;
+    const anchorLy = Number(anchor[1]) || 0;
+
+    const cosP = Math.cos(pYaw);
+    const sinP = Math.sin(pYaw);
+    let worldX = pWorldX + lx * cosP - ly * sinP;
+    let worldY = pWorldY + lx * sinP + ly * cosP;
+    const anchorWorldX = pWorldX + anchorLx * cosP - anchorLy * sinP;
+    const anchorWorldY = pWorldY + anchorLx * sinP + anchorLy * cosP;
+
+    const baseYawDeg =
+      (Number(part.baseYawDeg ?? part.base_yaw_deg ?? part.yaw_deg ?? 0) || 0) +
+      (loc && loc.yawDeg !== undefined ? Number(loc.yawDeg) || 0 : 0);
+    const baseYawRad = (baseYawDeg * Math.PI) / 180;
+    const evalRes = evalMotionFn(part) || { yawRad: 0, frameIdx: 0, xyAxis: null, xyAngleRad: 0 };
+    const motionYawRad = Number(evalRes.yawRad) || 0;
+    const localYaw = baseYawRad + motionYawRad;
+    const worldYaw = pYaw + localYaw;
+
+    // Horizontal-only recoil applied along negative aim vector before child/socket inheritance
+    const rec = evaluatePartRecoil(part.id, unitState);
+    if (rec.offsetPx !== 0 && recoilScale !== 0) {
+      const kick = rec.offsetPx * recoilScale;
+      worldX += Math.sin(worldYaw + rec.aimYawRad) * kick;
+      worldY -= Math.cos(worldYaw + rec.aimYawRad) * kick;
+    }
+
+    visiting.delete(partId);
+    const node = {
+      part,
+      parentId: effParentId,
+      worldX,
+      worldY,
+      worldYaw,
+      anchorWorldX,
+      anchorWorldY,
+      effZOffset,
+      frameIdx: Number(evalRes.frameIdx) || 0,
+      slicesPerFrame,
+      xyAxis: evalRes.xyAxis || null,
+      xyAngleRad: Number(evalRes.xyAngleRad) || 0,
+      scaleRatio,
+      localYaw,
+    };
+    resolved.set(partId, node);
+    return node;
+  };
+
+  for (const p of parts || []) {
+    resolveOne(p.id);
+  }
+  return resolved;
+}
+
+/**
+ * Order `partCache` cleanly using ancestor-aware local-anchor lateral depth sorting.
+ * Whenever `C` is a descendant of `P`, `C` draws AFTER `P` if `C.sortY >= C.anchorSortY`,
+ * and BEFORE `P` if `C.sortY < C.anchorSortY`. Unrelated parts sort by `sortY`.
+ */
+export function sortPartCacheAncestorAware(entries, resolvedById) {
+  const n = entries.length;
+  if (n <= 1) return entries.slice();
+
+  const isAncestor = (ancId, descId) => {
+    const seen = new Set();
+    let cur = resolvedById.get(descId);
+    while (cur && cur.parentId && !seen.has(cur.parentId)) {
+      if (cur.parentId === ancId) return true;
+      seen.add(cur.parentId);
+      cur = resolvedById.get(cur.parentId);
+    }
+    return false;
+  };
+
+  const adj = Array.from({ length: n }, () => []);
+  const inDeg = new Int32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const ei = entries[i];
+      const ej = entries[j];
+      if (isAncestor(ei.part.id, ej.part.id)) {
+        if (ej.sortY >= ej.anchorSortY - EPS) {
+          adj[i].push(j);
+          inDeg[j]++;
+        } else {
+          adj[j].push(i);
+          inDeg[i]++;
+        }
+      } else if (isAncestor(ej.part.id, ei.part.id)) {
+        if (ei.sortY >= ei.anchorSortY - EPS) {
+          adj[j].push(i);
+          inDeg[i]++;
+        } else {
+          adj[i].push(j);
+          inDeg[j]++;
+        }
+      }
+    }
+  }
+
+  const placed = new Uint8Array(n);
+  const ordered = new Array(n);
+  for (let step = 0; step < n; step++) {
+    let best = -1;
+    for (let i = 0; i < n; i++) {
+      if (placed[i] || inDeg[i] > 0) continue;
+      if (best === -1) {
+        best = i;
+      } else {
+        const a = entries[i];
+        const b = entries[best];
+        const aZ = Number(a.effZOffset ?? a.part?.zOffset ?? a.part?.z_offset ?? 0) || 0;
+        const bZ = Number(b.effZOffset ?? b.part?.zOffset ?? b.part?.z_offset ?? 0) || 0;
+        if (
+          a.sortY < b.sortY - EPS ||
+          (Math.abs(a.sortY - b.sortY) <= EPS &&
+            (aZ < bZ || (aZ === bZ && i < best)))
+        ) {
+          best = i;
+        }
+      }
+    }
+    if (best === -1) {
+      for (let i = 0; i < n; i++) {
+        if (!placed[i] && (best === -1 || entries[i].sortY < entries[best].sortY)) {
+          best = i;
+        }
+      }
+    }
+    placed[best] = 1;
+    ordered[step] = entries[best];
+    const neighbors = adj[best];
+    for (let k = 0; k < neighbors.length; k++) {
+      inDeg[neighbors[k]]--;
+    }
+  }
+
+  return ordered;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Atlas Geometry & Asset Loaders (Browser)
+// ---------------------------------------------------------------------------
+
+function resolveAtlasCellGeometry(imgW, imgH, cols, rows, sw, sh, pad, atlasMeta = null) {
+  const safeCols = Math.max(1, Number(cols) || 1);
+  const safeRows = Math.max(1, Number(rows) || 1);
+  const p = Math.max(0, Number(pad) || 0);
+
+  if (
+    atlasMeta &&
+    Number.isFinite(atlasMeta.stride_x) &&
+    Number.isFinite(atlasMeta.stride_y) &&
+    atlasMeta.stride_x >= sw &&
+    atlasMeta.stride_y >= sh
+  ) {
+    const sx = Number(atlasMeta.stride_x);
+    const sy = Number(atlasMeta.stride_y);
+    const expectedInnerW = safeCols * sw + Math.max(0, safeCols - 1) * p;
+    const expectedOuterW = safeCols * sw + (safeCols + 1) * p;
+    const originX = imgW === expectedOuterW && imgW !== expectedInnerW ? p : 0;
+    const expectedInnerH = safeRows * sh + Math.max(0, safeRows - 1) * p;
+    const expectedOuterH = safeRows * sh + (safeRows + 1) * p;
+    const originY = imgH === expectedOuterH && imgH !== expectedInnerH ? p : 0;
+    return { originX, originY, strideX: sx, strideY: sy };
+  }
+
+  let originX = 0;
+  let strideX = sw;
+  if (p > 0) {
+    if (imgW === safeCols * (sw + 2 * p)) {
+      originX = p;
+      strideX = sw + 2 * p;
+    } else if (imgW === safeCols * sw + (safeCols + 1) * p) {
+      originX = p;
+      strideX = sw + p;
+    } else if (imgW === safeCols * sw + Math.max(0, safeCols - 1) * p) {
+      originX = 0;
+      strideX = sw + p;
+    } else if (safeCols > 1) {
+      strideX = Math.floor((imgW - sw) / (safeCols - 1));
+    } else {
+      originX = Math.floor((imgW - sw) / 2);
+    }
+  }
+
+  let originY = 0;
+  let strideY = sh;
+  if (p > 0) {
+    if (imgH === safeRows * (sh + 2 * p)) {
+      originY = p;
+      strideY = sh + 2 * p;
+    } else if (imgH === safeRows * sh + (safeRows + 1) * p) {
+      originY = p;
+      strideY = sh + p;
+    } else if (imgH === safeRows * sh + Math.max(0, safeRows - 1) * p) {
+      originY = 0;
+      strideY = sh + p;
+    } else if (safeRows > 1) {
+      strideY = Math.floor((imgH - sh) / (safeRows - 1));
+    } else {
+      originY = Math.floor((imgH - sh) / 2);
+    }
+  }
+
+  return { originX, originY, strideX, strideY };
+}
+
+function loadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    if (!url) {
+      resolve(null);
+      return;
+    }
+    if (typeof Image === "undefined") {
+      reject(new Error("Image loading requires a browser DOM environment"));
+      return;
+    }
+    const img = new Image();
+    if (!String(url).startsWith("data:") && !String(url).startsWith("blob:")) {
+      img.crossOrigin = "anonymous";
+    }
+    img.onload = () => resolve(img);
+    img.onerror = (err) => reject(new Error(`Failed to load image: ${url} (${err?.type || "error"})`));
+    img.src = url;
+  });
+}
+
+function extractImageData(source) {
+  if (!source || typeof document === "undefined") return null;
+  const w = source.naturalWidth || source.width || 0;
+  const h = source.naturalHeight || source.height || 0;
+  if (w === 0 || h === 0) return null;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(source, 0, 0);
+  return ctx.getImageData(0, 0, w, h);
+}
+
+function buildDefaultSorting(workingSize, exportScale = 1.0, pivotOrigin = "center") {
+  const fw = Math.max(1, Math.round((workingSize?.[0] || 64) * exportScale));
+  const fd = Math.max(1, Math.round((workingSize?.[1] || 64) * exportScale));
+  const aspect = Number((Math.max(fw, fd) / Math.max(1, Math.min(fw, fd))).toFixed(3));
+  const isRect = aspect >= 1.25;
+  let anchor = [Number((fw / 2).toFixed(3)), Number((fd / 2).toFixed(3))];
+  if (pivotOrigin === "bottom-center") anchor = [Number((fw / 2).toFixed(3)), fd];
+  else if (pivotOrigin === "top-left") anchor = [0, 0];
+
+  return {
+    base_anchor_xy: anchor,
+    footprint_xy: [fw, fd],
+    aspect_ratio: aspect,
+    is_rectangular: isRect,
+    recommended_sort: isRect ? "iso_footprint" : "pos_y",
+    restack_default_duration_ms: 650,
+    outline_mode_recommended: "post_stack_lowres_4n",
+    outline_baked_in_slices: false,
+  };
+}
+
+const VALID_SOCKET_KINDS = new Set(["muzzle", "exhaust", "light", "custom"]);
+const VALID_DRAW_LAYERS = new Set(["auto", "front", "back"]);
+
+function normalizeRecoilSpec(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const rawDist = r.distance_px ?? r.distancePx ?? 6.0;
+  const distNum = Number(rawDist);
+  const rawDur = r.duration_ms ?? r.durationMs ?? 180;
+  const durNum = Number(rawDur);
+  const rawRpm = r.rpm ?? 120;
+  const rpmNum = Number(rawRpm);
+  const fm = String(r.fire_mode ?? r.fireMode ?? "alternate").trim().toLowerCase();
+  return {
+    enabled: Boolean(r.enabled),
+    distancePx: Math.max(0, Math.min(64, Number.isFinite(distNum) ? distNum : 6.0)),
+    durationMs: Math.max(40, Math.min(2000, Math.round(Number.isFinite(durNum) ? durNum : 180))),
+    fireMode: fm === "simultaneous" ? "simultaneous" : "alternate",
+    rpm: Math.max(10, Math.min(2400, Math.round(Number.isFinite(rpmNum) ? rpmNum : 120))),
+  };
+}
+
+function normalizeSocketSpec(raw, index = 0) {
+  const s = raw && typeof raw === "object" ? raw : {};
+  const kindRaw = String(s.kind || "muzzle").trim().toLowerCase();
+  const kind = VALID_SOCKET_KINDS.has(kindRaw) ? kindRaw : "muzzle";
+  const dlRaw = String(s.draw_layer ?? s.drawLayer ?? "auto").trim().toLowerCase();
+  const drawLayer = VALID_DRAW_LAYERS.has(dlRaw) ? dlRaw : "auto";
+  const parentId = String(s.parent_id ?? s.parentId ?? "base_hull") || "base_hull";
+  const rawOff = Array.isArray(s.offset_1x_px)
+    ? s.offset_1x_px
+    : Array.isArray(s.offset1xPx)
+      ? s.offset1xPx
+      : [0, 0];
+  const offset1xPx = [Number(rawOff[0]) || 0, Number(rawOff[1]) || 0];
+  const rawLocalOff = Array.isArray(s.local_offset_px)
+    ? s.local_offset_px
+    : Array.isArray(s.localOffsetPx)
+      ? s.localOffsetPx
+      : null;
+  const localOffsetPx = rawLocalOff ? [Number(rawLocalOff[0]) || 0, Number(rawLocalOff[1]) || 0] : null;
+  const z1xPx = Number(s.z_1x_px ?? s.z1xPx ?? 0) || 0;
+  const localZPx =
+    s.local_z_px != null || s.localZPx != null ? Number(s.local_z_px ?? s.localZPx) || 0 : null;
+  const localZSlice =
+    s.local_z_slice != null || s.localZSlice != null
+      ? Number(s.local_z_slice ?? s.localZSlice) || 0
+      : null;
+  const zSlice =
+    s.z_slice != null || s.zSlice != null ? Number(s.z_slice ?? s.zSlice) || 0 : null;
+  const yawDeg = Number(s.yaw_deg ?? s.yawDeg ?? 0) || 0;
+  const fireOrder = Math.round(Number(s.fire_order ?? s.fireOrder ?? index) || 0);
+  const fireGroup = String(s.fire_group ?? s.fireGroup ?? "main") || "main";
+  const id = String(s.id || `sock_${index}`);
+  const name = String(s.name || id);
+  const color = String(s.color || "#38e8ff");
+  const out = {
+    id,
+    name,
+    kind,
+    parent_id: parentId,
+    parentId,
+    offset_1x_px: offset1xPx,
+    offset1xPx,
+    z_1x_px: z1xPx,
+    z1xPx,
+    yaw_deg: yawDeg,
+    yawDeg,
+    color,
+    fire_group: fireGroup,
+    fireGroup,
+    fire_order: fireOrder,
+    fireOrder,
+    draw_layer: drawLayer,
+    drawLayer,
+  };
+  if (localOffsetPx) {
+    out.local_offset_px = localOffsetPx;
+    out.localOffsetPx = localOffsetPx;
+  }
+  if (localZPx !== null) {
+    out.local_z_px = localZPx;
+    out.localZPx = localZPx;
+  }
+  if (localZSlice !== null) {
+    out.local_z_slice = localZSlice;
+    out.localZSlice = localZSlice;
+  }
+  if (zSlice !== null) {
+    out.z_slice = zSlice;
+    out.zSlice = zSlice;
+  }
+  return out;
+}
+
+/**
+ * Normalize top-level asset metadata (`sockets`, `scaleUsed`, `exportScale`, etc.)
+ * across `metadata.json`, live `/api/preview` payloads, and overrides.
+ */
+export function normalizeAssetMeta(meta = {}, overrides = {}) {
+  const m = meta && typeof meta === "object" ? meta : {};
+  const ov = overrides && typeof overrides === "object" ? overrides : {};
+  const rawSockets = Array.isArray(ov.sockets)
+    ? ov.sockets
+    : Array.isArray(m.sockets)
+      ? m.sockets
+      : [];
+  const sockets = rawSockets.map((s, idx) => normalizeSocketSpec(s, idx));
+  const canonicalSize = m.canonical_size || [96, 96, 48];
+  const workingSize = m.working_size || canonicalSize;
+  const exportScale = Number(ov.exportScale ?? m.export_scale ?? m.exportScale ?? 1.0) || 1.0;
+  const scaleUsed = Number(ov.scaleUsed ?? m.scale_used ?? m.scaleUsed ?? 1.0) || 1.0;
+  const canonicalDz = Number(m.canonical_dz) > 0 ? Number(m.canonical_dz) : 0;
+  const baseZScale = Number(m.z_scale ?? ov.zScale ?? 1.0) || 1.0;
+  const rawPl = ov.paletteLock ?? m.palette_lock ?? m.paletteLock ?? null;
+  let paletteLock = null;
+  if (rawPl && typeof rawPl === "object") {
+    paletteLock = {
+      enabled: Boolean(rawPl.enabled),
+      paletteId: rawPl.paletteId ?? rawPl.palette_id ?? null,
+      colors: Array.isArray(rawPl.colors) ? rawPl.colors.slice() : [],
+    };
+  } else if (m.palette_lock_enabled !== undefined || Array.isArray(m.palette_lock_colors)) {
+    paletteLock = {
+      enabled: Boolean(m.palette_lock_enabled),
+      paletteId: m.palette_lock_id ?? null,
+      colors: Array.isArray(m.palette_lock_colors) ? m.palette_lock_colors.slice() : [],
+    };
+  }
+  return {
+    canonicalSize,
+    workingSize,
+    exportScale,
+    scaleUsed,
+    canonicalDz,
+    baseZScale,
+    sockets,
+    paletteLock,
+  };
+}
+
+function createNormalizedPart(partSpec, images) {
+  const { colorImg, normalImg, emissiveImg, teamImg } = images;
+  const refImg = colorImg || normalImg || emissiveImg || teamImg;
+  const sliceW = Number(partSpec.slice_w ?? partSpec.slice_size?.[0] ?? 64);
+  const sliceH = Number(partSpec.slice_h ?? partSpec.slice_size?.[1] ?? 64);
+  const imgW = refImg ? refImg.naturalWidth || refImg.width : sliceW;
+  const imgH = refImg ? refImg.naturalHeight || refImg.height : sliceH;
+
+  const atlas = partSpec.atlas || null;
+  const gridCols = Math.max(1, Number(atlas?.cols ?? partSpec.grid_cols ?? 1));
+  const gridRows = Math.max(1, Number(atlas?.rows ?? partSpec.grid_rows ?? 1));
+  const cellPad = Math.max(0, Number(atlas?.cell_padding ?? partSpec.cell_padding ?? 0));
+  const geom = resolveAtlasCellGeometry(
+    imgW,
+    imgH,
+    gridCols,
+    gridRows,
+    sliceW,
+    sliceH,
+    cellPad,
+    atlas
+  );
+
+  const zOffset = Number(partSpec.z_offset ?? partSpec.z_start ?? 0);
+  const sliceCount = Math.max(1, Number(partSpec.slice_count || 1));
+  const frameCount = Math.max(1, Number(partSpec.frame_count ?? partSpec.motion?.frame_count ?? 1) || 1);
+  const slicesPerFrame = Math.max(
+    1,
+    Number(partSpec.slices_per_frame || Math.floor(sliceCount / frameCount) || 1)
+  );
+  const motion = normalizeMotionSpec(partSpec.motion, partSpec.motion_type || "static");
+  const rawParent = partSpec.parent_id;
+  const idStr = String(partSpec.id || "base_hull");
+  const parentId =
+    rawParent === null || rawParent === ""
+      ? null
+      : rawParent !== undefined
+        ? String(rawParent)
+        : idStr === "base_hull"
+          ? null
+          : "base_hull";
+  const localAnchorXY =
+    Array.isArray(partSpec.local_anchor_xy) && partSpec.local_anchor_xy.length >= 2
+      ? [Number(partSpec.local_anchor_xy[0]) || 0, Number(partSpec.local_anchor_xy[1]) || 0]
+      : [0, 0];
+
+  const rawGridSize = Array.isArray(partSpec.grid_size)
+    ? partSpec.grid_size
+    : Array.isArray(partSpec.gridSize)
+      ? partSpec.gridSize
+      : [0, 0];
+  const gridSize = [Number(rawGridSize[0]) || 0, Number(rawGridSize[1]) || 0];
+
+  const rawTightBox = Array.isArray(partSpec.tight_box_xy)
+    ? partSpec.tight_box_xy
+    : Array.isArray(partSpec.tightBoxXY)
+      ? partSpec.tightBoxXY
+      : null;
+  const tightBoxXY =
+    rawTightBox && rawTightBox.length >= 4
+      ? [
+          Number(rawTightBox[0]) || 0,
+          Number(rawTightBox[1]) || 0,
+          Number(rawTightBox[2]) || 0,
+          Number(rawTightBox[3]) || 0,
+        ]
+      : [0, 0, sliceW, sliceH];
+
+  const bakedLayerScale =
+    Number(partSpec.baked_layer_scale ?? partSpec.bakedLayerScale ?? 1.0) || 1.0;
+
+  const rawPivotZ = partSpec.pivot_z_local ?? partSpec.pivotZLocal;
+  const pivotZLocal =
+    rawPivotZ != null && Number.isFinite(Number(rawPivotZ))
+      ? Number(rawPivotZ)
+      : slicesPerFrame * 0.5;
+
+  const zBaseLocal = Number(partSpec.z_base_local ?? partSpec.zBaseLocal ?? 0.0) || 0.0;
+  const recoil = normalizeRecoilSpec(partSpec.recoil);
+
+  return {
+    id: idStr,
+    name: String(partSpec.name || partSpec.id || "Base Hull"),
+    motionType: String(partSpec.motion_type || "static"),
+    parentId,
+    localAnchorXY,
+    baseYawDeg: Number(partSpec.base_yaw_deg ?? partSpec.yaw_deg ?? 0) || 0,
+    motion,
+    frameCount,
+    slicesPerFrame,
+    sourceKind: String(partSpec.source_kind || "cut_part"),
+    sliceW,
+    sliceH,
+    sliceCount,
+    zStart: Number(partSpec.z_start ?? zOffset),
+    zEnd: Number(partSpec.z_end ?? zOffset + slicesPerFrame),
+    zOffset,
+    gridSize,
+    tightBoxXY,
+    bakedLayerScale,
+    pivotZLocal,
+    zBaseLocal,
+    recoil,
+    pivotXY: [
+      Number(partSpec.pivot_xy?.[0] ?? sliceW * 0.5),
+      Number(partSpec.pivot_xy?.[1] ?? sliceH * 0.5),
+    ],
+    attachOffsetXY: [
+      Number(partSpec.attach_offset_xy?.[0] ?? 0),
+      Number(partSpec.attach_offset_xy?.[1] ?? 0),
+    ],
+    gridCols,
+    gridRows,
+    cellPadding: cellPad,
+    geom,
+    colorImg: colorImg || null,
+    normalImg: normalImg || null,
+    emissiveImg: emissiveImg || null,
+    teamImg: teamImg || null,
+    _colorData: null,
+    _normalData: null,
+    _emissiveData: null,
+    _teamData: null,
+    _dataExtracted: false,
+    _compCanvas: null,
+    _compCtx: null,
+    _compSig: null,
+  };
+}
+
+/**
+ * Fetch an exported VoxelStack `metadata.json` bundle, resolve relative image
+ * paths (`color`, `normal`, `emissive`, `team_mask`) for every part, load all
+ * `HTMLImageElement`s in parallel, and return a render-ready asset object.
+ *
+ * @param {string} metadataUrl
+ * @returns {Promise<object>}
+ */
+export async function loadStackedAsset(metadataUrl) {
+  const res = await fetch(metadataUrl);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch metadata (${res.status}): ${metadataUrl}`);
+  }
+  const metadata = await res.json();
+  const baseHref =
+    typeof window !== "undefined" && window.location
+      ? window.location.href
+      : "http://localhost/";
+  const resolvedMetaUrl = new URL(metadataUrl, baseHref);
+
+  const resolveRel = (relPath) => {
+    if (!relPath) return null;
+    return new URL(relPath, resolvedMetaUrl).href;
+  };
+
+  const rawParts = Array.isArray(metadata.parts) ? metadata.parts : [];
+  let maxZ = Math.max(1, Number(metadata.slice_count) || 1);
+
+  const parts = await Promise.all(
+    rawParts.map(async (p) => {
+      const files = p.files || {};
+      const [colorImg, normalImg, emissiveImg, teamImg] = await Promise.all([
+        loadImageElement(resolveRel(files.color)),
+        loadImageElement(resolveRel(files.normal)),
+        loadImageElement(resolveRel(files.emissive)),
+        loadImageElement(resolveRel(files.team_mask)),
+      ]);
+      const part = createNormalizedPart(p, {
+        colorImg,
+        normalImg,
+        emissiveImg,
+        teamImg,
+      });
+      maxZ = Math.max(maxZ, part.zOffset + part.slicesPerFrame);
+      return part;
+    })
+  );
+
+  const metaNorm = normalizeAssetMeta(metadata);
+  const baseSliceCount = Math.max(1, Number(metadata.base_slice_count || metadata.slice_count || maxZ) || maxZ);
+  const sorting =
+    metadata.sorting ||
+    buildDefaultSorting(metaNorm.workingSize, metaNorm.exportScale, metadata.pivot_origin || "center");
+
+  return {
+    id: String(metadata.asset_id || "stacked_asset"),
+    name: String(metadata.asset_id || "Stacked Asset"),
+    metadata,
+    canonicalSize: metaNorm.canonicalSize,
+    workingSize: metaNorm.workingSize,
+    exportScale: metaNorm.exportScale,
+    scaleUsed: metaNorm.scaleUsed,
+    canonicalDz: metaNorm.canonicalDz,
+    baseZScale: metaNorm.baseZScale,
+    baseSliceCount,
+    normalConvention: String(metadata.normal_convention || "opengl"),
+    pivotOrigin: String(metadata.pivot_origin || "center"),
+    sliceCount: maxZ,
+    sorting,
+    sockets: metaNorm.sockets,
+    paletteLock: metaNorm.paletteLock,
+    parts,
+  };
+}
+
+/**
+ * Convert a live Studio `/api/build-preview` JSON payload into the exact same
+ * render-ready asset structure returned by `loadStackedAsset()`.
+ *
+ * @param {object} previewPayload
+ * @param {object} [overrides]
+ * @returns {Promise<object>}
+ */
+export async function loadStackedAssetFromPreview(previewPayload, overrides = {}) {
+  const rawParts = Array.isArray(previewPayload?.parts) ? previewPayload.parts : [];
+  let maxZ = Math.max(1, Number(previewPayload?.slice_count) || 0);
+
+  const parts = await Promise.all(
+    rawParts.map(async (p) => {
+      const [colorImg, normalImg, emissiveImg, teamImg] = await Promise.all([
+        loadImageElement(p.color_url),
+        loadImageElement(p.normal_url),
+        loadImageElement(p.emissive_url),
+        loadImageElement(p.team_url),
+      ]);
+      const part = createNormalizedPart(p, {
+        colorImg,
+        normalImg,
+        emissiveImg,
+        teamImg,
+      });
+      maxZ = Math.max(maxZ, part.zOffset + part.slicesPerFrame);
+      return part;
+    })
+  );
+
+  const metaNorm = normalizeAssetMeta(previewPayload, overrides);
+  const baseSliceCount = Math.max(
+    1,
+    Number(previewPayload.base_slice_count || previewPayload.slice_count || maxZ) || maxZ
+  );
+  const sorting =
+    overrides.sorting ||
+    previewPayload.sorting ||
+    buildDefaultSorting(metaNorm.workingSize, metaNorm.exportScale, overrides.pivotOrigin || "center");
+
+  return {
+    id: String(overrides.id || previewPayload.asset_id || "preview_asset"),
+    name: String(overrides.name || overrides.id || "Preview Asset"),
+    metadata: previewPayload,
+    canonicalSize: metaNorm.canonicalSize,
+    workingSize: metaNorm.workingSize,
+    exportScale: metaNorm.exportScale,
+    scaleUsed: metaNorm.scaleUsed,
+    canonicalDz: metaNorm.canonicalDz,
+    baseZScale: metaNorm.baseZScale,
+    baseSliceCount,
+    normalConvention: String(overrides.normalConvention || "opengl"),
+    pivotOrigin: String(overrides.pivotOrigin || "center"),
+    sliceCount: maxZ,
+    sorting,
+    sockets: metaNorm.sockets,
+    paletteLock: metaNorm.paletteLock,
+    parts,
+  };
+}
+
+/**
+ * Load an exported asset bundle from dropped/selected browser `File` objects
+ * (containing `metadata.json` + associated slice PNGs).
+ *
+ * @param {FileList|File[]|Map<string, File>} filesInput
+ * @returns {Promise<object>}
+ */
+export async function loadStackedAssetFromFiles(filesInput) {
+  const fileEntries = [];
+  if (filesInput instanceof Map) {
+    for (const [relPath, file] of filesInput.entries()) {
+      fileEntries.push({
+        path: String(relPath).replace(/\\/g, "/").replace(/^\/+/, ""),
+        file,
+      });
+    }
+  } else {
+    const list = Array.from(filesInput || []);
+    for (const file of list) {
+      const p = (file.webkitRelativePath || file.name || "")
+        .replace(/\\/g, "/")
+        .replace(/^\/+/, "");
+      fileEntries.push({ path: p, file });
+    }
+  }
+
+  const metaEntry = fileEntries.find((e) => /(^|\/)metadata\.json$/i.test(e.path));
+  if (!metaEntry) {
+    throw new Error("Dropped folder does not contain metadata.json");
+  }
+
+  const metaDir = metaEntry.path.includes("/")
+    ? metaEntry.path.slice(0, metaEntry.path.lastIndexOf("/") + 1)
+    : "";
+
+  const metadata = JSON.parse(await metaEntry.file.text());
+
+  const findFile = (relPath) => {
+    if (!relPath) return null;
+    const cleanRel = String(relPath).replace(/\\/g, "/").replace(/^\.\//, "");
+    const target = (metaDir + cleanRel).toLowerCase();
+    const exact = fileEntries.find((e) => e.path.toLowerCase() === target);
+    if (exact) return exact.file;
+    const suffix = fileEntries.find((e) =>
+      e.path.toLowerCase().endsWith("/" + cleanRel.toLowerCase()) ||
+      e.path.toLowerCase() === cleanRel.toLowerCase()
+    );
+    return suffix ? suffix.file : null;
+  };
+
+  const blobUrls = [];
+  const loadRelFile = async (relPath) => {
+    const f = findFile(relPath);
+    if (!f) return null;
+    const url = URL.createObjectURL(f);
+    blobUrls.push(url);
+    return loadImageElement(url);
+  };
+
+  try {
+    const rawParts = Array.isArray(metadata.parts) ? metadata.parts : [];
+    let maxZ = Math.max(1, Number(metadata.slice_count) || 1);
+
+    const parts = await Promise.all(
+      rawParts.map(async (p) => {
+        const files = p.files || {};
+        const [colorImg, normalImg, emissiveImg, teamImg] = await Promise.all([
+          loadRelFile(files.color),
+          loadRelFile(files.normal),
+          loadRelFile(files.emissive),
+          loadRelFile(files.team_mask),
+        ]);
+        const part = createNormalizedPart(p, {
+          colorImg,
+          normalImg,
+          emissiveImg,
+          teamImg,
+        });
+        maxZ = Math.max(maxZ, part.zOffset + part.slicesPerFrame);
+        return part;
+      })
+    );
+
+    const metaNorm = normalizeAssetMeta(metadata);
+    const baseSliceCount = Math.max(1, Number(metadata.base_slice_count || metadata.slice_count || maxZ) || maxZ);
+    const sorting =
+      metadata.sorting ||
+      buildDefaultSorting(metaNorm.workingSize, metaNorm.exportScale, metadata.pivot_origin || "center");
+
+    return {
+      id: String(metadata.asset_id || "dropped_asset"),
+      name: String(metadata.asset_id || "Dropped Asset"),
+      metadata,
+      canonicalSize: metaNorm.canonicalSize,
+      workingSize: metaNorm.workingSize,
+      exportScale: metaNorm.exportScale,
+      scaleUsed: metaNorm.scaleUsed,
+      canonicalDz: metaNorm.canonicalDz,
+      baseZScale: metaNorm.baseZScale,
+      baseSliceCount,
+      normalConvention: String(metadata.normal_convention || "opengl"),
+      pivotOrigin: String(metadata.pivot_origin || "center"),
+      sliceCount: maxZ,
+      sorting,
+      sockets: metaNorm.sockets,
+      paletteLock: metaNorm.paletteLock,
+      parts,
+      dispose() {
+        for (const u of blobUrls) {
+          try {
+            URL.revokeObjectURL(u);
+          } catch (_) {}
+        }
+        blobUrls.length = 0;
+      },
+    };
+  } catch (err) {
+    for (const u of blobUrls) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch (_) {}
+    }
+    throw err;
+  }
+}
+
+/**
+ * Create a self-contained procedural stacked RTS asset directly on offscreen
+ * canvases (with genuine color, normal, emissive, and team-mask slice atlases).
+ * Ideal for rectangular footprint stress-tests (e.g. 192x80 Naval Frigate /
+ * Armored Wall Fortification) or offline demo fallback.
+ *
+ * @param {object} [options]
+ * @returns {object}
+ */
+export function createProceduralStackedAsset({
+  id = "naval_bastion_192x80",
+  name = "Naval Frigate / Bastion Wall (192x80)",
+  width = 192,
+  depth = 80,
+  height = 48,
+  slices = 32,
+  archetype = "naval_wall",
+  accentRgb = [46, 196, 214],
+  emissiveRgb = [64, 224, 255],
+  hullRgb = [96, 108, 122],
+} = {}) {
+  if (typeof document === "undefined") {
+    throw new Error("createProceduralStackedAsset requires a browser DOM environment");
+  }
+
+  const W = Math.max(16, Math.round(width));
+  const D = Math.max(16, Math.round(depth));
+  const H = Math.max(12, Math.round(height));
+  const N = Math.max(8, Math.round(slices));
+
+  const packAtlasFromDrawer = (partW, partH, count, drawSliceFn) => {
+    const pad = 1;
+    const cols = Math.max(1, Math.ceil(Math.sqrt((count * partH) / partW)));
+    const rows = Math.max(1, Math.ceil(count / cols));
+    const strideX = partW + pad;
+    const strideY = partH + pad;
+    const atlasW = cols * partW + Math.max(0, cols - 1) * pad;
+    const atlasH = rows * partH + Math.max(0, rows - 1) * pad;
+
+    const makeCanvas = () => {
+      const c = document.createElement("canvas");
+      c.width = atlasW;
+      c.height = atlasH;
+      return c;
+    };
+
+    const colorC = makeCanvas();
+    const normC = makeCanvas();
+    const emisC = makeCanvas();
+    const teamC = makeCanvas();
+
+    const cCtx = colorC.getContext("2d");
+    const nCtx = normC.getContext("2d");
+    const eCtx = emisC.getContext("2d");
+    const tCtx = teamC.getContext("2d");
+
+    for (let z = 0; z < count; z++) {
+      const col = z % cols;
+      const row = Math.floor(z / cols);
+      const ox = col * strideX;
+      const oy = row * strideY;
+
+      cCtx.save();
+      nCtx.save();
+      eCtx.save();
+      tCtx.save();
+      cCtx.translate(ox, oy);
+      nCtx.translate(ox, oy);
+      eCtx.translate(ox, oy);
+      tCtx.translate(ox, oy);
+      cCtx.beginPath();
+      cCtx.rect(0, 0, partW, partH);
+      cCtx.clip();
+      nCtx.beginPath();
+      nCtx.rect(0, 0, partW, partH);
+      nCtx.clip();
+      eCtx.beginPath();
+      eCtx.rect(0, 0, partW, partH);
+      eCtx.clip();
+      tCtx.beginPath();
+      tCtx.rect(0, 0, partW, partH);
+      tCtx.clip();
+
+      drawSliceFn({ z, count, w: partW, h: partH, cCtx, nCtx, eCtx, tCtx });
+
+      cCtx.restore();
+      nCtx.restore();
+      eCtx.restore();
+      tCtx.restore();
+    }
+
+    return {
+      colorImg: colorC,
+      normalImg: normC,
+      emissiveImg: emisC,
+      teamImg: teamC,
+      atlas: {
+        layout: "grid",
+        cols,
+        rows,
+        width: atlasW,
+        height: atlasH,
+        cell_padding: pad,
+        stride_x: strideX,
+        stride_y: strideY,
+      },
+    };
+  };
+
+  const rgbStr = (rgb, mul = 1, alpha = 1) =>
+    `rgba(${Math.min(255, Math.round(rgb[0] * mul))},${Math.min(
+      255,
+      Math.round(rgb[1] * mul)
+    )},${Math.min(255, Math.round(rgb[2] * mul))},${alpha})`;
+
+  const drawBox = (ctx, x, y, w, h, fill) => {
+    ctx.fillStyle = fill;
+    ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+  };
+
+  const parts = [];
+
+  if (archetype === "naval_wall") {
+    // 1. Long rectangular 192x80 Armored Naval Bastion / Warship Hull
+    const hullSlices = N;
+    const hullMaps = packAtlasFromDrawer(W, D, hullSlices, ({ z, count, w, h, cCtx, nCtx, eCtx, tCtx }) => {
+      const zt = z / Math.max(1, count - 1);
+      const shade = 0.72 + zt * 0.36;
+
+      // Tapered armored hull / fortified wall body
+      if (zt <= 0.62) {
+        const bevel = zt < 0.14 ? (0.14 - zt) * 14 : zt > 0.5 ? (zt - 0.5) * 18 : 0;
+        const bowTaper = Math.max(8, 20 + bevel);
+        const padY = Math.max(4, 6 + bevel * 0.7);
+        const drawHullPoly = (ctx, fill) => {
+          ctx.fillStyle = fill;
+          ctx.beginPath();
+          ctx.moveTo(bowTaper, padY);
+          ctx.lineTo(w - bowTaper, padY);
+          ctx.lineTo(w - 5, h * 0.5);
+          ctx.lineTo(w - bowTaper, h - padY);
+          ctx.lineTo(bowTaper, h - padY);
+          ctx.lineTo(6, h * 0.5);
+          ctx.closePath();
+          ctx.fill();
+        };
+
+        drawHullPoly(cCtx, rgbStr(hullRgb, shade));
+        // Normal map: flat top normal on deck, bevel normals on flanks
+        drawHullPoly(nCtx, zt > 0.52 ? "rgb(128,128,250)" : "rgb(142,155,210)");
+
+        // Armored armor ribs along the long axis
+        for (let rx = 28; rx <= w - 36; rx += 22) {
+          drawBox(cCtx, rx, padY + 2, 6, h - padY * 2 - 4, rgbStr(hullRgb, shade * 0.84));
+        }
+
+        // Deck plate top detail
+        if (zt >= 0.44 && zt <= 0.62) {
+          drawBox(cCtx, 28, padY + 8, w - 56, h - padY * 2 - 16, rgbStr(hullRgb, 1.04));
+          // Team-color tactical stripe running down deck
+          drawBox(cCtx, 36, h * 0.5 - 4, w - 72, 8, rgbStr(accentRgb, 0.95));
+          drawBox(tCtx, 36, h * 0.5 - 4, w - 72, 8, "rgba(255,255,255,0.92)");
+          // Edge running lights (emissive)
+          if (zt >= 0.52) {
+            for (let lx = 34; lx <= w - 42; lx += 30) {
+              drawBox(eCtx, lx, padY + 3, 5, 3, rgbStr(emissiveRgb, 1));
+              drawBox(eCtx, lx, h - padY - 6, 5, 3, rgbStr(emissiveRgb, 1));
+              drawBox(cCtx, lx, padY + 3, 5, 3, rgbStr(emissiveRgb, 1));
+              drawBox(cCtx, lx, h - padY - 6, 5, 3, rgbStr(emissiveRgb, 1));
+            }
+          }
+        }
+      }
+
+      // Armored bridge superstructure (offset slightly toward stern)
+      if (zt >= 0.48 && zt <= 0.96) {
+        const localT = (zt - 0.48) / 0.48;
+        const bw = 46 - localT * 12;
+        const bd = 34 - localT * 8;
+        const bx = w * 0.34 - bw * 0.5;
+        const by = h * 0.5 - bd * 0.5;
+        drawBox(cCtx, bx, by, bw, bd, rgbStr(hullRgb, 0.92 + localT * 0.25));
+        drawBox(nCtx, bx, by, bw, bd, localT > 0.8 ? "rgb(128,128,252)" : "rgb(155,140,215)");
+        // Glowing bridge visor strip
+        if (localT > 0.48 && localT < 0.78) {
+          drawBox(cCtx, bx + bw - 4, by + 5, 4, bd - 10, rgbStr(emissiveRgb, 1));
+          drawBox(eCtx, bx + bw - 4, by + 5, 4, bd - 10, rgbStr(emissiveRgb, 1));
+        }
+        // Team insignia band on superstructure
+        if (localT > 0.12 && localT < 0.38) {
+          drawBox(cCtx, bx + 4, by + 2, bw - 8, 4, rgbStr(accentRgb, 1));
+          drawBox(tCtx, bx + 4, by + 2, bw - 8, 4, "rgba(255,255,255,0.95)");
+          drawBox(cCtx, bx + 4, by + bd - 6, bw - 8, 4, rgbStr(accentRgb, 1));
+          drawBox(tCtx, bx + 4, by + bd - 6, bw - 8, 4, "rgba(255,255,255,0.95)");
+        }
+      }
+    });
+
+    parts.push(
+      createNormalizedPart(
+        {
+          id: "base_hull",
+          name: "Armored Hull",
+          motion_type: "static",
+          slice_w: W,
+          slice_h: D,
+          slice_count: hullSlices,
+          z_start: 0,
+          z_end: hullSlices,
+          z_offset: 0,
+          pivot_xy: [W * 0.5, D * 0.5],
+          attach_offset_xy: [0, 0],
+          atlas: hullMaps.atlas,
+        },
+        hullMaps
+      )
+    );
+
+    // 2. Articulated Fore Twin-Rail Turret mounted on bow deck
+    const tSize = 52;
+    const tSlices = 10;
+    const tZOff = Math.round(hullSlices * 0.56);
+    const turretMaps = packAtlasFromDrawer(tSize, tSize, tSlices, ({ z, count, w, h, cCtx, nCtx, eCtx, tCtx }) => {
+      const zt = z / Math.max(1, count - 1);
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      const r = 13 - zt * 3;
+      cCtx.fillStyle = rgbStr(hullRgb, 0.95 + zt * 0.25);
+      cCtx.beginPath();
+      cCtx.arc(cx, cy, r, 0, Math.PI * 2);
+      cCtx.fill();
+
+      nCtx.fillStyle = zt > 0.75 ? "rgb(128,128,252)" : "rgb(148,148,220)";
+      nCtx.beginPath();
+      nCtx.arc(cx, cy, r, 0, Math.PI * 2);
+      nCtx.fill();
+
+      // Twin railgun barrels extending along +X
+      if (zt >= 0.25 && zt <= 0.75) {
+        drawBox(cCtx, cx + 4, cy - 6, 19, 4, rgbStr([160, 172, 186], 0.95));
+        drawBox(cCtx, cx + 4, cy + 2, 19, 4, rgbStr([160, 172, 186], 0.95));
+        drawBox(nCtx, cx + 4, cy - 6, 19, 4, "rgb(128,128,240)");
+        drawBox(nCtx, cx + 4, cy + 2, 19, 4, "rgb(128,128,240)");
+        // Glowing rail core
+        drawBox(eCtx, cx + 10, cy - 5, 11, 2, rgbStr(emissiveRgb, 1));
+        drawBox(eCtx, cx + 10, cy + 3, 11, 2, rgbStr(emissiveRgb, 1));
+      }
+
+      if (zt >= 0.65) {
+        drawBox(cCtx, cx - 6, cy - 4, 8, 8, rgbStr(accentRgb, 1));
+        drawBox(tCtx, cx - 6, cy - 4, 8, 8, "rgba(255,255,255,0.95)");
+      }
+    });
+
+    parts.push(
+      createNormalizedPart(
+        {
+          id: "fore_turret",
+          name: "Fore Rail Turret",
+          motion_type: "turret",
+          slice_w: tSize,
+          slice_h: tSize,
+          slice_count: tSlices,
+          z_start: tZOff,
+          z_end: tZOff + tSlices,
+          z_offset: tZOff,
+          pivot_xy: [tSize * 0.5, tSize * 0.5],
+          attach_offset_xy: [W * 0.22, 0],
+          atlas: turretMaps.atlas,
+        },
+        turretMaps
+      )
+    );
+  } else {
+    // Generic compact RTS building / turret bunker fallback
+    const bMaps = packAtlasFromDrawer(W, D, N, ({ z, count, w, h, cCtx, nCtx, eCtx, tCtx }) => {
+      const zt = z / Math.max(1, count - 1);
+      const inset = 6 + Math.max(0, zt - 0.55) * 18;
+      drawBox(cCtx, inset, inset, w - inset * 2, h - inset * 2, rgbStr(hullRgb, 0.78 + zt * 0.34));
+      drawBox(nCtx, inset, inset, w - inset * 2, h - inset * 2, zt > 0.85 ? "rgb(128,128,250)" : "rgb(142,148,220)");
+      if (zt > 0.3 && zt < 0.5) {
+        drawBox(cCtx, inset + 4, inset + 4, w - inset * 2 - 8, 6, rgbStr(accentRgb, 1));
+        drawBox(tCtx, inset + 4, inset + 4, w - inset * 2 - 8, 6, "rgba(255,255,255,0.95)");
+      }
+      if (zt > 0.75) {
+        drawBox(cCtx, w * 0.5 - 6, h * 0.5 - 6, 12, 12, rgbStr(emissiveRgb, 1));
+        drawBox(eCtx, w * 0.5 - 6, h * 0.5 - 6, 12, 12, rgbStr(emissiveRgb, 1));
+      }
+    });
+    parts.push(
+      createNormalizedPart(
+        {
+          id: "base_hull",
+          name: "Base Hull",
+          motion_type: "static",
+          slice_w: W,
+          slice_h: D,
+          slice_count: N,
+          z_start: 0,
+          z_end: N,
+          z_offset: 0,
+          pivot_xy: [W * 0.5, D * 0.5],
+          attach_offset_xy: [0, 0],
+          atlas: bMaps.atlas,
+        },
+        bMaps
+      )
+    );
+  }
+
+  let maxZ = N;
+  for (const p of parts) {
+    maxZ = Math.max(maxZ, p.zOffset + p.sliceCount);
+  }
+
+  const workingSize = [W, D, H];
+  const sorting = buildDefaultSorting(workingSize, 1.0, "center");
+
+  return {
+    id,
+    name,
+    metadata: {
+      schema_version: "2.0",
+      asset_id: id,
+      canonical_size: workingSize,
+      working_size: workingSize,
+      slice_count: maxZ,
+      export_scale: 1.0,
+      scale_used: 1.0,
+      normal_convention: "opengl",
+      pivot_origin: "center",
+      sorting,
+      sockets: [],
+    },
+    canonicalSize: workingSize,
+    workingSize,
+    exportScale: 1.0,
+    scaleUsed: 1.0,
+    canonicalDz: 0,
+    baseZScale: 1.0,
+    baseSliceCount: maxZ,
+    normalConvention: "opengl",
+    pivotOrigin: "center",
+    sliceCount: maxZ,
+    sorting,
+    sockets: [],
+    parts,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Socket World/Screen Projection, Ray-AABB Occlusion & TriggerFire
+// ---------------------------------------------------------------------------
+
+function resolveWorldDzPerSlice(asset, opts = {}) {
+  if (Number(opts.worldDzPerSlice) > 0) return Number(opts.worldDzPerSlice);
+  const zScale = Math.max(0.1, Number(opts.zScale ?? 1.0));
+  const wH = Number(asset?.workingSize?.[2] || 48);
+  const maxZ = Math.max(1, Number(asset?.sliceCount) || 1);
+  return asset?.canonicalDz > 0
+    ? asset.canonicalDz * (zScale / (asset.baseZScale || 1.0))
+    : (wH / Math.max(1, asset?.baseSliceCount || maxZ)) * zScale;
+}
+
+/**
+ * Resolve a socket's 3D world position and 3D aim vector relative to its parent part.
+ */
+export function resolveSocketWorldPos(socket, resolvedById, opts = {}) {
+  if (!socket) return null;
+  const worldDzPerSlice = Math.max(1e-4, Number(opts.worldDzPerSlice) || 1.0);
+  const scaleUsed = Number(opts.scaleUsed ?? 1.0) || 1.0;
+  const zScale = Math.max(0.1, Number(opts.zScale ?? 1.0));
+  const canonicalDz = opts.canonicalDz > 0 ? Number(opts.canonicalDz) : null;
+
+  const requestedPid = String(socket.parent_id ?? socket.parentId ?? "base_hull") || "base_hull";
+  const parentNode =
+    resolvedById?.get(requestedPid) ||
+    resolvedById?.get("base_hull") ||
+    resolvedById?.values().next().value ||
+    null;
+
+  const socketYawRad = ((Number(socket.yaw_deg ?? socket.yawDeg ?? 0) || 0) * Math.PI) / 180;
+  let aimLx = -Math.sin(socketYawRad);
+  let aimLy = Math.cos(socketYawRad);
+  let aimLz = 0;
+
+  if (!parentNode) {
+    return {
+      socket,
+      parentId: requestedPid,
+      worldX: 0,
+      worldY: 0,
+      zSlice: 0,
+      aimWorldX: aimLx,
+      aimWorldY: aimLy,
+      aimWorldZ: aimLz,
+      aimYawRad: socketYawRad,
+    };
+  }
+
+  const parentPart = parentNode.part || {};
+  const scaleRatio = Number(parentNode.scaleRatio ?? 1) || 1;
+  const rawLocalOffset = socket.local_offset_px || socket.localOffsetPx;
+  const rawOffset1x = socket.offset_1x_px || socket.offset1xPx;
+  const hasLocalOffset = Array.isArray(rawLocalOffset);
+  const hasOffset1x = Array.isArray(rawOffset1x);
+  const useExported =
+    opts.useExportedLocal !== undefined
+      ? Boolean(opts.useExportedLocal) && hasLocalOffset
+      : hasLocalOffset && !hasOffset1x;
+
+  let lx = 0;
+  let ly = 0;
+  let zLocal = 0;
+
+  if (useExported) {
+    lx = (Number(rawLocalOffset[0]) || 0) * scaleRatio;
+    ly = (Number(rawLocalOffset[1]) || 0) * scaleRatio;
+    const rawLocalZSlice = socket.local_z_slice ?? socket.localZSlice;
+    if (rawLocalZSlice != null && Number.isFinite(Number(rawLocalZSlice))) {
+      zLocal = Number(rawLocalZSlice);
+    } else {
+      const zBase = Number(parentPart.z_base_local ?? parentPart.zBaseLocal ?? 0) || 0;
+      const localZPx = Number(socket.local_z_px ?? socket.localZPx ?? 0) || 0;
+      const dzRef = canonicalDz > 0 ? canonicalDz : worldDzPerSlice;
+      zLocal = zBase + (localZPx * zScale) / Math.max(1e-4, dzRef);
+    }
+  } else {
+    const off = hasOffset1x ? rawOffset1x : [0, 0];
+    const partBakedScale = Number(parentPart.baked_layer_scale ?? parentPart.bakedLayerScale ?? 1.0) || 1.0;
+    const effLayerScale = partBakedScale * scaleRatio;
+    lx = (Number(off[0]) || 0) * scaleUsed * effLayerScale;
+    ly = (Number(off[1]) || 0) * scaleUsed * effLayerScale;
+    const dzRef = canonicalDz > 0 ? canonicalDz : worldDzPerSlice;
+    const zBase = Number(parentPart.z_base_local ?? parentPart.zBaseLocal ?? 0) || 0;
+    const z1xPx = Number(socket.z_1x_px ?? socket.z1xPx ?? 0) || 0;
+    zLocal = zBase + (z1xPx * scaleUsed * effLayerScale * zScale) / Math.max(1e-4, dzRef);
+  }
+
+  // Apply exact rotator.py 3D X/Y rotation around local Z pivot in isotropic dz space
+  if (parentNode.xyAxis === "x" || parentNode.xyAxis === "y") {
+    const rawPivZ = parentPart.pivot_z_local ?? parentPart.pivotZLocal;
+    const zPiv =
+      rawPivZ != null && Number.isFinite(Number(rawPivZ))
+        ? Number(rawPivZ)
+        : parentNode.slicesPerFrame * 0.5;
+    const dzRatio = Math.max(1e-4, worldDzPerSlice);
+    const dzPhys = (zLocal - zPiv) * dzRatio;
+    const ang = Number(parentNode.xyAngleRad) || 0;
+    const c = Math.cos(ang);
+    const s = Math.sin(ang);
+
+    if (parentNode.xyAxis === "x") {
+      const ry = ly * c - dzPhys * s;
+      const rz = ly * s + dzPhys * c;
+      ly = ry;
+      zLocal = zPiv + rz / dzRatio;
+
+      const ary = aimLy * c - aimLz * s;
+      const arz = aimLy * s + aimLz * c;
+      aimLy = ary;
+      aimLz = arz;
+    } else {
+      const rx = lx * c + dzPhys * s;
+      const rz = -lx * s + dzPhys * c;
+      lx = rx;
+      zLocal = zPiv + rz / dzRatio;
+
+      const arx = aimLx * c + aimLz * s;
+      const arz = -aimLx * s + aimLz * c;
+      aimLx = arx;
+      aimLz = arz;
+    }
+  }
+
+  const cosW = Math.cos(parentNode.worldYaw);
+  const sinW = Math.sin(parentNode.worldYaw);
+  const worldX = parentNode.worldX + (lx * cosW - ly * sinW);
+  const worldY = parentNode.worldY + (lx * sinW + ly * cosW);
+  const zSlice = parentNode.effZOffset + zLocal;
+
+  const aimWorldX = aimLx * cosW - aimLy * sinW;
+  const aimWorldY = aimLx * sinW + aimLy * cosW;
+  const aimWorldZ = aimLz;
+
+  return {
+    socket,
+    parentId: parentNode.part?.id || requestedPid,
+    worldX,
+    worldY,
+    zSlice,
+    aimWorldX,
+    aimWorldY,
+    aimWorldZ,
+    aimYawRad: parentNode.worldYaw + socketYawRad,
+  };
+}
+
+/**
+ * Single Source of Truth Ray-AABB Slab occlusion test in isotropic pixel space.
+ */
+export function computeSocketOcclusionRayAABB(socketWorld, resolvedById, opts = {}) {
+  if (!socketWorld) return false;
+  const rawLayer = opts.drawLayer ?? socketWorld.socket?.draw_layer ?? socketWorld.socket?.drawLayer ?? "auto";
+  const drawLayer = String(rawLayer || "auto").trim().toLowerCase();
+  if (drawLayer === "front") return false;
+  if (drawLayer === "back") return true;
+
+  if (!resolvedById || resolvedById.size === 0) return false;
+
+  const totalYaw = Number(opts.totalYaw) || 0;
+  const pitchRad = Number(opts.pitchRad ?? Math.PI / 4);
+  const worldDzPerSlice = Math.max(1e-4, Number(opts.worldDzPerSlice) || 1.0);
+  const pxScale = Math.max(0.05, Number(opts.pxScale ?? 1.0));
+  const inset = Number(opts.inset ?? 2.0);
+  const eps = Number(opts.eps ?? 3.5);
+  const getPivotXy = typeof opts.getPivotXy === "function" ? opts.getPivotXy : null;
+
+  const candidates = [];
+  if (resolvedById.has("base_hull")) candidates.push("base_hull");
+  if (socketWorld.parentId && socketWorld.parentId !== "base_hull") {
+    candidates.push(socketWorld.parentId);
+  }
+
+  const sinP = Math.sin(pitchRad);
+  const cosP = Math.cos(pitchRad);
+  const epsHit = eps * pxScale;
+  const ins = inset * pxScale;
+
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const occ = resolvedById.get(candidates[ci]);
+    if (!occ || !occ.part) continue;
+
+    // Skip union boxes of X/Y multi-frame parts (mostly empty air across frames)
+    const m = occ.part.motion || {};
+    const axis = String(m.axis || "z").trim().toLowerCase();
+    const fc = Math.max(1, Number(occ.part.frameCount ?? occ.part.frame_count ?? m.frame_count ?? 1) || 1);
+    if ((axis === "x" || axis === "y") && fc > 1) continue;
+
+    const sw = Number(occ.part.sliceW ?? occ.part.slice_w ?? 0) || 0;
+    const sh = Number(occ.part.sliceH ?? occ.part.slice_h ?? 0) || 0;
+    if (sw <= 0 || sh <= 0) continue;
+
+    const rawPiv = getPivotXy
+      ? getPivotXy(occ.part)
+      : occ.part.pivotXY || occ.part.pivot_xy || [sw * 0.5, sh * 0.5];
+    const pivX = Number(rawPiv?.[0] ?? sw * 0.5) || 0;
+    const pivY = Number(rawPiv?.[1] ?? sh * 0.5) || 0;
+    const sr = Number(occ.scaleRatio ?? 1) || 1;
+
+    const insZ = Math.min(ins, 0.25 * occ.slicesPerFrame * worldDzPerSlice);
+    const xMin = -pivX * sr + ins;
+    const xMax = (sw - pivX) * sr - ins;
+    const yMin = -pivY * sr + ins;
+    const yMax = (sh - pivY) * sr - ins;
+    const zMin = occ.effZOffset * worldDzPerSlice + insZ;
+    const zMax = (occ.effZOffset + occ.slicesPerFrame) * worldDzPerSlice - insZ;
+    if (xMax <= xMin || yMax <= yMin || zMax <= zMin) continue;
+
+    const dx = socketWorld.worldX - occ.worldX;
+    const dy = socketWorld.worldY - occ.worldY;
+    const cosO = Math.cos(occ.worldYaw);
+    const sinO = Math.sin(occ.worldYaw);
+    const ox = dx * cosO + dy * sinO;
+    const oy = -dx * sinO + dy * cosO;
+    const oz = socketWorld.zSlice * worldDzPerSlice;
+
+    const a = totalYaw + occ.worldYaw;
+    const dirX = Math.sin(a) * cosP;
+    const dirY = Math.cos(a) * cosP;
+    const dirZ = sinP;
+
+    let tEnter = -Infinity;
+    let tExit = Infinity;
+    let hit = true;
+    const axes = [
+      [ox, dirX, xMin, xMax],
+      [oy, dirY, yMin, yMax],
+      [oz, dirZ, zMin, zMax],
+    ];
+
+    for (let ai = 0; ai < 3; ai++) {
+      const [o, d, bMin, bMax] = axes[ai];
+      if (Math.abs(d) < 1e-9) {
+        if (o < bMin || o > bMax) {
+          hit = false;
+          break;
+        }
+      } else {
+        let t1 = (bMin - o) / d;
+        let t2 = (bMax - o) / d;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        if (t1 > tEnter) tEnter = t1;
+        if (t2 < tExit) tExit = t2;
+        if (tEnter > tExit) {
+          hit = false;
+          break;
+        }
+      }
+    }
+
+    if (hit) {
+      const tStart = Math.max(tEnter, 0);
+      if (tExit >= tStart && tExit - tStart > epsHit) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Project a resolved world socket into screen space with 3D `screenAngle`, `depth`, and `occluded`.
+ */
+export function projectSocketToScreen(socketWorld, resolvedById, opts = {}) {
+  if (!socketWorld) return null;
+  const cx = Number(opts.cx) || 0;
+  const cy = Number(opts.cy) || 0;
+  const totalYaw = Number(opts.totalYaw) || 0;
+  const pitchRad = Number(opts.pitchRad ?? Math.PI / 4);
+  const zoom = Number(opts.zoom ?? 1) || 1;
+  const worldDzPerSlice = Math.max(1e-4, Number(opts.worldDzPerSlice) || 1.0);
+  const screenEffStep =
+    opts.screenEffStep !== undefined
+      ? Number(opts.screenEffStep)
+      : worldDzPerSlice * Math.cos(pitchRad) * zoom;
+  const pxScale = Math.max(0.05, Number(opts.pxScale ?? 1.0));
+  const getPivotXy = typeof opts.getPivotXy === "function" ? opts.getPivotXy : null;
+
+  const cosY = Math.cos(totalYaw);
+  const sinY = Math.sin(totalYaw);
+  const sinP = Math.sin(pitchRad);
+  const cosP = Math.cos(pitchRad);
+
+  const wx = socketWorld.worldX;
+  const wy = socketWorld.worldY;
+  const rx = wx * cosY - wy * sinY;
+  const ry = wx * sinY + wy * cosY;
+
+  const x = cx + rx * zoom;
+  const y = cy + ry * sinP * zoom - socketWorld.zSlice * screenEffStep;
+
+  const fx = socketWorld.aimWorldX * cosY - socketWorld.aimWorldY * sinY;
+  const fy = socketWorld.aimWorldX * sinY + socketWorld.aimWorldY * cosY;
+  const fz = socketWorld.aimWorldZ;
+  const screenAngle = Math.atan2(fy * sinP - fz * cosP, fx);
+  const depth = ry * cosP + socketWorld.zSlice * worldDzPerSlice * sinP;
+
+  const occluded = computeSocketOcclusionRayAABB(socketWorld, resolvedById, {
+    totalYaw,
+    pitchRad,
+    worldDzPerSlice,
+    pxScale,
+    drawLayer: opts.drawLayer ?? socketWorld.socket?.draw_layer ?? socketWorld.socket?.drawLayer ?? "auto",
+    inset: opts.inset ?? 2.0,
+    eps: opts.eps ?? 3.5,
+    getPivotXy,
+  });
+
+  return {
+    x,
+    y,
+    rx,
+    ry,
+    worldX: wx,
+    worldY: wy,
+    zSlice: socketWorld.zSlice,
+    aimYawRad: socketWorld.aimYawRad,
+    screenAngle,
+    depth,
+    occluded,
+  };
+}
+
+/**
+ * Resolve a socket's world position by `socketId` on an asset.
+ */
+export function getSocketWorldPos(asset, socketId, opts = {}) {
+  if (!asset || !Array.isArray(asset.sockets)) return null;
+  const socket = asset.sockets.find((s) => s.id === socketId);
+  if (!socket) return null;
+
+  const resolvedById =
+    opts.resolvedById ||
+    resolvePartHierarchyTransforms(asset.parts, (p) => evaluatePartMotion(p, opts), {
+      unitState: opts.unitState || opts.state || null,
+      recoilScale: opts.recoilScale ?? 1.0,
+      getLocal: opts.getLocal || null,
+    });
+
+  const worldDzPerSlice = resolveWorldDzPerSlice(asset, opts);
+  const scaleUsed = Number(opts.scaleUsed ?? asset.scaleUsed ?? 1.0) || 1.0;
+  const zScale = Math.max(0.1, Number(opts.zScale ?? 1.0));
+  const canonicalDz =
+    opts.canonicalDz > 0
+      ? Number(opts.canonicalDz)
+      : asset.canonicalDz > 0
+        ? asset.canonicalDz
+        : worldDzPerSlice;
+  const hasLocalOffset = Array.isArray(socket.local_offset_px || socket.localOffsetPx);
+  const useExportedLocal =
+    opts.useExportedLocal !== undefined
+      ? Boolean(opts.useExportedLocal)
+      : hasLocalOffset && opts.scaleUsed === undefined;
+
+  return resolveSocketWorldPos(socket, resolvedById, {
+    worldDzPerSlice,
+    scaleUsed,
+    zScale,
+    canonicalDz,
+    useExportedLocal,
+  });
+}
+
+/**
+ * Resolve a socket's projected screen position, `screenAngle`, `depth`, and `occluded`.
+ */
+export function getSocketScreenPos(asset, socketId, screenX, screenY, opts = {}) {
+  if (!asset || !Array.isArray(asset.sockets)) return null;
+  const resolvedById =
+    opts.resolvedById ||
+    resolvePartHierarchyTransforms(asset.parts, (p) => evaluatePartMotion(p, opts), {
+      unitState: opts.unitState || opts.state || null,
+      recoilScale: opts.recoilScale ?? 1.0,
+      getLocal: opts.getLocal || null,
+    });
+
+  const sw = getSocketWorldPos(asset, socketId, { ...opts, resolvedById });
+  if (!sw) return null;
+
+  const yawRad = Number(opts.yawRad) || 0;
+  const entityAngle = Number(opts.entityAngle) || 0;
+  const totalYaw = opts.totalYaw !== undefined ? Number(opts.totalYaw) || 0 : yawRad + entityAngle;
+  const pitchRad = Math.max(0.25, Math.min(1.45, Number(opts.pitchRad ?? Math.PI / 4)));
+  const integerMode = opts.integerScale !== false;
+  const rawScale = Math.max(0.25, Number(opts.scale ?? 2));
+  const effScale =
+    opts.zoom !== undefined
+      ? Number(opts.zoom) || 1
+      : integerMode
+        ? Math.max(1, Math.min(6, Math.round(rawScale)))
+        : rawScale;
+  const spacing = Math.max(0, Math.min(1, Number(opts.spacing ?? 1.0)));
+  const worldDzPerSlice = resolveWorldDzPerSlice(asset, opts);
+  const nativeStep = worldDzPerSlice * Math.cos(pitchRad) * spacing;
+  const screenEffStep =
+    opts.screenEffStep !== undefined ? Number(opts.screenEffStep) : nativeStep * effScale;
+  const pxScale = Number(opts.pxScale ?? opts.scaleUsed ?? asset.scaleUsed ?? 1.0) || 1.0;
+
+  const proj = projectSocketToScreen(sw, resolvedById, {
+    cx: screenX,
+    cy: screenY,
+    totalYaw,
+    pitchRad,
+    zoom: effScale,
+    worldDzPerSlice,
+    screenEffStep,
+    pxScale,
+    drawLayer: opts.drawLayer,
+    inset: opts.inset ?? 2.0,
+    eps: opts.eps ?? 3.5,
+    getPivotXy: opts.getPivotXy || null,
+  });
+
+  return proj
+    ? {
+        ...proj,
+        socket: sw.socket,
+        parentId: sw.parentId,
+      }
+    : null;
+}
+
+/**
+ * Fire muzzle sockets on an asset using `unitState`, advancing alternating cursors
+ * and triggering horizontal part recoil without storing any state on `asset` or renderer.
+ */
+export function triggerFire(asset, unitState, opts = {}) {
+  if (!asset || !unitState) return { firedSockets: [] };
+  if (!unitState.recoilByPart) unitState.recoilByPart = {};
+  if (!unitState.fireCursorByKey) unitState.fireCursorByKey = {};
+
+  const allSockets = Array.isArray(asset.sockets) ? asset.sockets : [];
+  const filterPid = opts.partId ? String(opts.partId) : null;
+  const filterGroup = opts.fireGroup ? String(opts.fireGroup) : null;
+
+  const muzzles = allSockets.filter((s) => {
+    if (String(s.kind || "muzzle").toLowerCase() !== "muzzle") return false;
+    const pid = String(s.parent_id ?? s.parentId ?? "base_hull") || "base_hull";
+    if (filterPid && pid !== filterPid) return false;
+    const fg = String(s.fire_group ?? s.fireGroup ?? "main") || "main";
+    if (filterGroup && fg !== filterGroup) return false;
+    return true;
+  });
+
+  if (muzzles.length === 0) return { firedSockets: [] };
+
+  const byParent = new Map();
+  for (const s of muzzles) {
+    const pid = String(s.parent_id ?? s.parentId ?? "base_hull") || "base_hull";
+    if (!byParent.has(pid)) byParent.set(pid, []);
+    byParent.get(pid).push(s);
+  }
+
+  const chosenSockets = [];
+  for (const [pid, group] of byParent.entries()) {
+    group.sort((a, b) => {
+      const oa = Number(a.fire_order ?? a.fireOrder ?? 0) || 0;
+      const ob = Number(b.fire_order ?? b.fireOrder ?? 0) || 0;
+      if (oa !== ob) return oa - ob;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    const parentPart = (asset.parts || []).find((p) => p.id === pid);
+    const recoil = parentPart?.recoil ? normalizeRecoilSpec(parentPart.recoil) : normalizeRecoilSpec(null);
+    const fireMode = String(opts.fireMode || recoil.fireMode || "alternate").toLowerCase();
+
+    let firedGroup;
+    if (fireMode === "simultaneous") {
+      firedGroup = group;
+    } else {
+      const cursorKey = `${pid}:${filterGroup || "all"}`;
+      const curIdx = (Number(unitState.fireCursorByKey[cursorKey]) || 0) % group.length;
+      firedGroup = [group[curIdx]];
+      unitState.fireCursorByKey[cursorKey] = (curIdx + 1) % group.length;
+    }
+
+    chosenSockets.push(...firedGroup);
+
+    if (recoil.enabled || opts.forceRecoil) {
+      const dist =
+        opts.distancePx !== undefined ? Math.max(0, Number(opts.distancePx) || 0) : recoil.distancePx;
+      const dur =
+        opts.durationMs !== undefined ? Math.max(40, Number(opts.durationMs) || 180) : recoil.durationMs;
+      if (dist > 0) {
+        let sinSum = 0;
+        let cosSum = 0;
+        for (const ms of firedGroup) {
+          const rad = ((Number(ms.yaw_deg ?? ms.yawDeg ?? 0) || 0) * Math.PI) / 180;
+          sinSum += Math.sin(rad);
+          cosSum += Math.cos(rad);
+        }
+        const avgYawRad = Math.atan2(sinSum, cosSum);
+        unitState.recoilByPart[pid] = {
+          elapsedMs: 0,
+          durationMs: dur,
+          distancePx: dist,
+          aimYawRad: avgYawRad,
+        };
+      }
+    }
+  }
+
+  const resolvedById = resolvePartHierarchyTransforms(asset.parts, (p) => evaluatePartMotion(p, opts), {
+    unitState,
+    recoilScale: opts.recoilScale ?? 1.0,
+    getLocal: opts.getLocal || null,
+  });
+
+  const hasScreen =
+    (opts.screenX !== undefined && opts.screenY !== undefined) ||
+    (opts.cx !== undefined && opts.cy !== undefined);
+  const sx = Number(opts.screenX ?? opts.cx ?? 0);
+  const sy = Number(opts.screenY ?? opts.cy ?? 0);
+
+  const firedSockets = chosenSockets.map((sock) => {
+    const wp = getSocketWorldPos(asset, sock.id, { ...opts, unitState, resolvedById });
+    if (hasScreen) {
+      const sp = getSocketScreenPos(asset, sock.id, sx, sy, { ...opts, unitState, resolvedById });
+      if (sp) return { socketId: sock.id, ...sp };
+    }
+    return { socketId: sock.id, ...wp };
+  });
+
+  return { firedSockets };
+}
+
+// ---------------------------------------------------------------------------
+// 5. SpriteStackRenderer — 1:1 Low-Res Offscreen Buffer + Integer Scale Engine
+// ---------------------------------------------------------------------------
+
+/**
+ * Compute directional ground-shadow throw vector `(kX, kY)` matching `_getPartDrawable`'s
+ * exact light vector convention (`lx = cos(el)*cos(az)`, `ly = cos(el)*sin(az)`, `lz = sin(el)`),
+ * clamping sun elevation to `[28°, 85°]` so shadows remain crisp and bounded.
+ *
+ * A voxel at physical height `zPhys` casts onto ground plane `z = 0` at:
+ * `(wx + zPhys * kX, wy + zPhys * kY)` — strictly opposite the lit side.
+ *
+ * @param {number} [sunAzDeg=45]
+ * @param {number} [sunElevDeg=55]
+ * @returns {{ kX: number, kY: number, lx: number, ly: number, lz: number, elevDeg: number }}
+ */
+export function computeShadowThrowVector(sunAzDeg = 45, sunElevDeg = 55) {
+  const rawAz =
+    sunAzDeg !== null && sunAzDeg !== "" && Number.isFinite(Number(sunAzDeg))
+      ? Number(sunAzDeg)
+      : 45;
+  const rawEl =
+    sunElevDeg !== null && sunElevDeg !== "" && Number.isFinite(Number(sunElevDeg))
+      ? Number(sunElevDeg)
+      : 55;
+  const azRad = (rawAz * Math.PI) / 180;
+  const elClamped = Math.max(28, Math.min(85, rawEl));
+  const elRad = (elClamped * Math.PI) / 180;
+  const lx = Math.cos(elRad) * Math.cos(azRad);
+  const ly = Math.cos(elRad) * Math.sin(azRad);
+  const lz = Math.sin(elRad);
+  return {
+    kX: -lx / lz,
+    kY: -ly / lz,
+    lx,
+    ly,
+    lz,
+    elevDeg: elClamped,
+  };
+}
+
+/**
+ * Zero-dependency 2D Canvas Sprite-Stack Renderer implementing:
+ *  - 1:1 Low-Res Offscreen Buffer + Integer Scaling (`1x..6x`, zero mixels!)
+ *    with optional smooth fractional zoom fallback
+ *  - Post-Stack Silhouette Outline (`off` / `4n` / `8n` + RTS color presets)
+ *  - Re-stack (`spacing: 0..1` + `progressiveReveal` / `visibleSlices`)
+ *  - Multi-Part Articulation (`turretAngle`, `rotorAngle`, `radarAngle`) around
+ *    exact canonical `pivot_xy` + `attach_offset_xy` + `z_offset`
+ *  - Cached Dynamic Normal-Map Sun Lighting + Emissive Glow + Team Color Swap
+ *  - Projected Directional Ground Shadow (`projected` / `oval` / `off`)
+ */
+export class SpriteStackRenderer {
+  constructor(defaults = {}) {
+    this.defaults = {
+      integerScale: true,
+      crispPixels: true,
+      outlineMode: "4n",
+      outlineColor: OUTLINE_PRESETS.dark,
+      dynamicSun: true,
+      sunAzDeg: 45,
+      sunElevDeg: 55,
+      emissiveGlow: true,
+      teamColor: null,
+      zScale: 1.0,
+      drawShadow: true,
+      shadowMode: "projected",
+      shadowColor: "#000000",
+      shadowAlpha: 0.44,
+      angleCache: true,
+      angleSteps: 32,
+      angleCacheMaxEntries: 256,
+      ...defaults,
+    };
+
+    // Reusable offscreen low-res buffer (lazy initialized on first draw)
+    this._bufCanvas = null;
+    this._bufCtx = null;
+
+    // Reusable offscreen projected-shadow composite buffer (prevents double-darkening)
+    this._shadowBufCanvas = null;
+    this._shadowBufCtx = null;
+
+    // Lazy Per-Part Angle Cache (1:1 native offscreen canvases keyed by LRU)
+    this._angleCache = new Map();
+    this._angleCacheHits = 0;
+    this._angleCacheMisses = 0;
+
+    // Lazy Per-Part Projected Shadow Angle Cache
+    this._shadowAngleCache = new Map();
+    this._shadowAngleCacheHits = 0;
+    this._shadowAngleCacheMisses = 0;
+  }
+
+  /**
+   * Return current Per-Part Angle Cache statistics.
+   * @returns {{ size: number, maxEntries: number, hits: number, misses: number, hitRate: number, shadowSize: number, shadowHits: number, shadowMisses: number }}
+   */
+  getAngleCacheStats() {
+    const maxEntries = Math.max(16, Math.round(Number(this.defaults.angleCacheMaxEntries) || 256));
+    const hits = this._angleCacheHits;
+    const misses = this._angleCacheMisses;
+    const total = hits + misses;
+    return {
+      size: this._angleCache.size,
+      maxEntries,
+      hits,
+      misses,
+      hitRate: total > 0 ? hits / total : 0,
+      shadowSize: this._shadowAngleCache.size,
+      shadowHits: this._shadowAngleCacheHits,
+      shadowMisses: this._shadowAngleCacheMisses,
+    };
+  }
+
+  /**
+   * Clear all cached per-part angle and shadow-angle entries and reset hit/miss counters.
+   */
+  clearAngleCache() {
+    this._angleCache.clear();
+    this._angleCacheHits = 0;
+    this._angleCacheMisses = 0;
+    this._shadowAngleCache.clear();
+    this._shadowAngleCacheHits = 0;
+    this._shadowAngleCacheMisses = 0;
+  }
+
+  _ensureShadowBuffer(w, h) {
+    if (typeof document === "undefined") {
+      throw new Error("SpriteStackRenderer.drawEntity requires a browser Canvas DOM");
+    }
+    if (!this._shadowBufCanvas) {
+      this._shadowBufCanvas = document.createElement("canvas");
+      this._shadowBufCtx = this._shadowBufCanvas.getContext("2d", { willReadFrequently: false });
+    }
+    const needW = Math.max(8, Math.ceil(w));
+    const needH = Math.max(8, Math.ceil(h));
+    if (this._shadowBufCanvas.width < needW || this._shadowBufCanvas.height < needH) {
+      this._shadowBufCanvas.width = Math.max(this._shadowBufCanvas.width, needW);
+      this._shadowBufCanvas.height = Math.max(this._shadowBufCanvas.height, needH);
+    }
+    this._shadowBufCtx.clearRect(0, 0, needW, needH);
+    return { canvas: this._shadowBufCanvas, ctx: this._shadowBufCtx, w: needW, h: needH };
+  }
+
+  _resolveShadowMode(opts) {
+    if (opts.drawShadow === false) return "off";
+    const mode = String(opts.shadowMode || "projected").trim().toLowerCase();
+    if (mode === "oval" || mode === "off") return mode;
+    if (mode === "none" || mode === "false") return "off";
+    return "projected";
+  }
+
+  _resolveShadowColor(color) {
+    if (color == null || color === "") {
+      return { rgb: [0, 0, 0], css: "#000000", key: "0,0,0", isBlack: true };
+    }
+    const rgba = parseRgbaColor(color);
+    if (!rgba) {
+      return { rgb: [0, 0, 0], css: "#000000", key: "0,0,0", isBlack: true };
+    }
+    const r = rgba[0];
+    const g = rgba[1];
+    const b = rgba[2];
+    const isBlack = r === 0 && g === 0 && b === 0;
+    return {
+      rgb: [r, g, b],
+      css: isBlack ? "#000000" : `rgb(${r},${g},${b})`,
+      key: `${r},${g},${b}`,
+      isBlack,
+    };
+  }
+
+  _getPartShadowCanvas(part) {
+    if (!part || !part.colorImg) return null;
+    if (part._shadowCanvas && part._shadowColorImgRef === part.colorImg) {
+      return part._shadowCanvas;
+    }
+    if (!part._dataExtracted) {
+      part._colorData = extractImageData(part.colorImg);
+      part._normalData = extractImageData(part.normalImg);
+      part._emissiveData = extractImageData(part.emissiveImg);
+      part._teamData = extractImageData(part.teamImg);
+      part._dataExtracted = true;
+    }
+    const srcData = part._colorData;
+    const w = srcData?.width || part.colorImg.naturalWidth || part.colorImg.width || 0;
+    const h = srcData?.height || part.colorImg.naturalHeight || part.colorImg.height || 0;
+    if (w <= 0 || h <= 0) return null;
+    if (typeof document === "undefined") {
+      throw new Error("SpriteStackRenderer.drawEntity requires a browser Canvas DOM");
+    }
+
+    const sc = document.createElement("canvas");
+    sc.width = w;
+    sc.height = h;
+    const sCtx = sc.getContext("2d");
+
+    if (srcData && srcData.data) {
+      const outImg = sCtx.createImageData(w, h);
+      const src = srcData.data;
+      const dst = outImg.data;
+      for (let i = 0; i < src.length; i += 4) {
+        if (src[i + 3] >= 128) {
+          dst[i] = 0;
+          dst[i + 1] = 0;
+          dst[i + 2] = 0;
+          dst[i + 3] = 255;
+        }
+      }
+      sCtx.putImageData(outImg, 0, 0);
+    } else {
+      sCtx.drawImage(part.colorImg, 0, 0);
+      sCtx.save();
+      sCtx.globalCompositeOperation = "source-in";
+      sCtx.fillStyle = "#000000";
+      sCtx.fillRect(0, 0, w, h);
+      sCtx.restore();
+    }
+
+    part._shadowCanvas = sc;
+    part._shadowColorImgRef = part.colorImg;
+    return sc;
+  }
+
+  _ensureOffscreenBuffer(w, h) {
+    if (typeof document === "undefined") {
+      throw new Error("SpriteStackRenderer.drawEntity requires a browser Canvas DOM");
+    }
+    if (!this._bufCanvas) {
+      this._bufCanvas = document.createElement("canvas");
+      this._bufCtx = this._bufCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    const needW = Math.max(8, Math.ceil(w));
+    const needH = Math.max(8, Math.ceil(h));
+    if (this._bufCanvas.width < needW || this._bufCanvas.height < needH) {
+      this._bufCanvas.width = Math.max(this._bufCanvas.width, needW);
+      this._bufCanvas.height = Math.max(this._bufCanvas.height, needH);
+    }
+    this._bufCtx.clearRect(0, 0, needW, needH);
+    return { canvas: this._bufCanvas, ctx: this._bufCtx, w: needW, h: needH };
+  }
+
+  _resolveTeamRgb(teamColor) {
+    if (!teamColor || teamColor === "original") return null;
+    if (typeof teamColor === "string") {
+      const k = teamColor.trim().toLowerCase();
+      if (k in TEAM_COLOR_PRESETS) return TEAM_COLOR_PRESETS[k];
+      const parsed = parseRgbaColor(teamColor);
+      return parsed ? parsed.slice(0, 3) : null;
+    }
+    if (Array.isArray(teamColor) && teamColor.length >= 3) {
+      return [Number(teamColor[0]) || 0, Number(teamColor[1]) || 0, Number(teamColor[2]) || 0];
+    }
+    return null;
+  }
+
+  _resolvePaletteLut(asset, opts) {
+    const raw =
+      opts && opts.paletteLock != null ? opts.paletteLock : asset?.paletteLock;
+    if (!raw || typeof raw !== "object" || !raw.enabled) return null;
+    const colors = Array.isArray(raw.colors) ? raw.colors : [];
+    if (colors.length < 2) return null;
+    return buildOklabPaletteLut32(colors);
+  }
+
+  /**
+   * Ensure a part's lit/team-swapped composite atlas canvas matches current
+   * lighting parameters. Cached per part so 60 FPS orbiting & animation do zero
+   * per-frame pixel loops.
+   */
+  _getPartDrawable(part, asset, opts) {
+    if (!part.colorImg) return null;
+
+    const teamRgb = this._resolveTeamRgb(opts.teamColor);
+    const wantSun = Boolean(opts.dynamicSun && part.normalImg);
+    const wantEmissive = Boolean(opts.emissiveGlow && part.emissiveImg);
+    const wantTeam = Boolean(teamRgb && part.teamImg);
+    const paletteLut = this._resolvePaletteLut(asset, opts);
+    const lut = paletteLut ? paletteLut.lut : null;
+
+    if (!wantSun && !wantEmissive && !wantTeam && !lut) {
+      return part.colorImg;
+    }
+
+    const az = Math.round(Number(opts.sunAzDeg) || 0);
+    const el = Math.round(Number(opts.sunElevDeg) || 55);
+    const conv = asset.normalConvention || "opengl";
+    const lutKey = paletteLut ? paletteLut.key : "none";
+    const sig = `${teamRgb ? teamRgb.join(",") : "0"}|${wantSun ? 1 : 0}|${az}|${el}|${wantEmissive ? 1 : 0}|${conv}|${lutKey}`;
+
+    if (part._compCanvas && part._compSig === sig) {
+      return part._compCanvas;
+    }
+
+    if (!part._dataExtracted) {
+      part._colorData = extractImageData(part.colorImg);
+      part._normalData = extractImageData(part.normalImg);
+      part._emissiveData = extractImageData(part.emissiveImg);
+      part._teamData = extractImageData(part.teamImg);
+      part._dataExtracted = true;
+    }
+
+    if (!part._colorData) return part.colorImg;
+
+    const w = part._colorData.width;
+    const h = part._colorData.height;
+    if (!part._compCanvas) {
+      part._compCanvas = document.createElement("canvas");
+      part._compCanvas.width = w;
+      part._compCanvas.height = h;
+      part._compCtx = part._compCanvas.getContext("2d");
+    } else if (part._compCanvas.width !== w || part._compCanvas.height !== h) {
+      part._compCanvas.width = w;
+      part._compCanvas.height = h;
+    }
+
+    const ctx = part._compCtx;
+    const outImg = ctx.createImageData(w, h);
+    const dst = outImg.data;
+    const src = part._colorData.data;
+    const norm = wantSun && part._normalData ? part._normalData.data : null;
+    const rawEmis = part._emissiveData ? part._emissiveData.data : null;
+    const rawTeam = part._teamData ? part._teamData.data : null;
+    const emis = wantEmissive ? rawEmis : null;
+    const team = wantTeam ? rawTeam : null;
+
+    const azRad = (az * Math.PI) / 180;
+    const elRad = (el * Math.PI) / 180;
+    const lx = Math.cos(elRad) * Math.cos(azRad);
+    const ly = Math.cos(elRad) * Math.sin(azRad);
+    const lz = Math.sin(elRad);
+    const flipY = conv === "directx";
+
+    const len = src.length;
+    for (let i = 0; i < len; i += 4) {
+      const a = src[i + 3];
+      if (a === 0) continue;
+
+      let r = src[i];
+      let g = src[i + 1];
+      let b = src[i + 2];
+
+      // 1. Live Team Color Swap
+      if (team && team[i + 3] > 0) {
+        const tStr = team[i + 3] / 255;
+        if (tStr > 0.02) {
+          const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          const shade = 0.22 + 1.28 * lum;
+          const hi = lum > 0.78 ? (lum - 0.78) * 140 : 0;
+          const tr = Math.min(255, teamRgb[0] * shade + hi);
+          const tg = Math.min(255, teamRgb[1] * shade + hi);
+          const tb = Math.min(255, teamRgb[2] * shade + hi);
+          const inv = 1 - tStr;
+          r = r * inv + tr * tStr;
+          g = g * inv + tg * tStr;
+          b = b * inv + tb * tStr;
+        }
+      }
+
+      // Emissive mask (protects lights from directional darkening)
+      let emStr = 0;
+      let er = 0;
+      let eg = 0;
+      let eb = 0;
+      if (emis && emis[i + 3] > 0) {
+        er = emis[i];
+        eg = emis[i + 1];
+        eb = emis[i + 2];
+        emStr = emis[i + 3] / 255;
+      }
+
+      // 2. Dynamic Normal-Map Sun Shading
+      if (norm && norm[i + 3] > 0) {
+        const nx = norm[i] / 127.5 - 1.0;
+        let ny = norm[i + 1] / 127.5 - 1.0;
+        if (flipY) ny = -ny;
+        const nz = norm[i + 2] / 127.5 - 1.0;
+        const ndotl = Math.max(0, nx * lx + ny * ly + nz * lz);
+        const rim = Math.max(0, 1.0 - Math.abs(nz)) * 0.08;
+        const sunMul = 0.68 + 0.56 * ndotl + rim;
+        const finalMul = sunMul * (1.0 - emStr) + emStr;
+        r *= finalMul;
+        g *= finalMul;
+        b *= finalMul;
+      }
+
+      // 3. Emissive Glow Lift
+      if (emStr > 0.04) {
+        r += er * 0.36 * emStr;
+        g += eg * 0.36 * emStr;
+        b += eb * 0.36 * emStr;
+      }
+
+      // 4. Oklab 3D-LUT Palette Lock (protecting emissive > 0.15 and team_mask > 0.15)
+      if (lut) {
+        const emAlpha = rawEmis ? rawEmis[i + 3] : 0;
+        const tmAlpha = rawTeam ? rawTeam[i + 3] : 0;
+        if (emAlpha <= 38 && tmAlpha <= 38) {
+          const ri = r >= 255 ? 255 : r <= 0 ? 0 : (r + 0.5) | 0;
+          const gi = g >= 255 ? 255 : g <= 0 ? 0 : (g + 0.5) | 0;
+          const bi = b >= 255 ? 255 : b <= 0 ? 0 : (b + 0.5) | 0;
+          const lIdx = (((ri >> 3) << 10) | ((gi >> 3) << 5) | (bi >> 3)) * 3;
+          r = lut[lIdx];
+          g = lut[lIdx + 1];
+          b = lut[lIdx + 2];
+        }
+      }
+
+      dst[i] = r > 255 ? 255 : r < 0 ? 0 : r;
+      dst[i + 1] = g > 255 ? 255 : g < 0 ? 0 : g;
+      dst[i + 2] = b > 255 ? 255 : b < 0 ? 0 : b;
+      dst[i + 3] = a;
+    }
+
+    ctx.putImageData(outImg, 0, 0);
+    part._compSig = sig;
+    return part._compCanvas;
+  }
+
+  _getPartLocalAngle(part, opts) {
+    if (opts.partAngles && part.id in opts.partAngles) {
+      return Number(opts.partAngles[part.id]) || 0;
+    }
+    const mt = part.motionType || "static";
+    if (mt === "turret") return Number(opts.turretAngle) || 0;
+    if (mt === "rotor") return Number(opts.rotorAngle) || 0;
+    if (mt === "radar") return Number(opts.radarAngle) || 0;
+    return 0;
+  }
+
+  /**
+   * Draw a single stacked RTS entity onto `targetCtx` anchored at ground center
+   * `(screenX, screenY)`.
+   *
+   * Uses a tight 1:1 native low-res offscreen buffer -> post-stack silhouette
+   * outline -> integer upscale (`1x..6x`) so every rendered pixel is crisp with
+   * zero mixels.
+   *
+   * @param {CanvasRenderingContext2D} targetCtx
+   * @param {object} asset Asset from `loadStackedAsset*()` or `createProceduralStackedAsset()`
+   * @param {number} screenX Ground center X on target canvas
+   * @param {number} screenY Ground center Y on target canvas
+   * @param {object} [options]
+   * @returns {{ x: number, y: number, width: number, height: number, scale: number, bufW: number, bufH: number }}
+   */
+  drawEntity(targetCtx, asset, screenX, screenY, options = {}) {
+    if (!targetCtx || !asset || !Array.isArray(asset.parts) || asset.parts.length === 0) {
+      return { x: screenX, y: screenY, width: 0, height: 0, scale: 1, bufW: 0, bufH: 0 };
+    }
+
+    const opts = { ...this.defaults, ...options };
+    const yawRad = Number(opts.yawRad) || 0;
+    const entityAngle = Number(opts.entityAngle) || 0;
+    const totalYaw = yawRad + entityAngle;
+    const pitchRad = Math.max(0.25, Math.min(1.45, Number(opts.pitchRad ?? Math.PI / 4)));
+    const squashY = Math.sin(pitchRad);
+    const cosP = Math.cos(pitchRad);
+    const cosY = Math.cos(totalYaw);
+    const sinY = Math.sin(totalYaw);
+
+    const integerMode = opts.integerScale !== false;
+    const rawScale = Math.max(0.25, Number(opts.scale ?? 2));
+    const effScale = integerMode ? Math.max(1, Math.min(6, Math.round(rawScale))) : rawScale;
+    const crisp = integerMode ? true : opts.crispPixels !== false;
+
+    const spacing = Math.max(0, Math.min(1, Number(opts.spacing ?? 1.0)));
+    const zScale = Math.max(0.1, Number(opts.zScale ?? 1.0));
+    const wW = Number(asset.workingSize?.[0] || 64);
+    const wD = Number(asset.workingSize?.[1] || 64);
+    const wH = Number(asset.workingSize?.[2] || 48);
+    const maxZ = Math.max(1, Number(asset.sliceCount) || 1);
+
+    const visibleSlices =
+      opts.visibleSlices != null
+        ? Math.max(1, Math.min(maxZ, Math.round(Number(opts.visibleSlices))))
+        : maxZ;
+
+    // 1:1 native pixel vertical step per slice
+    const worldDzPerSlice =
+      asset.canonicalDz > 0
+        ? asset.canonicalDz * (zScale / (asset.baseZScale || 1.0))
+        : (wH / Math.max(1, asset.baseSliceCount || maxZ)) * zScale;
+    const nativeStep = worldDzPerSlice * cosP * spacing;
+    const totalStackPx = (visibleSlices - 1) * nativeStep;
+
+    const effShadowMode = this._resolveShadowMode(opts);
+
+    // 1. Resolve hierarchy world transforms & compute tight 1:1 offscreen buffer bounds
+    const outlineMode = String(opts.outlineMode || "off").toLowerCase();
+    const outlineMargin = outlineMode === "4n" || outlineMode === "8n" ? 4 : 2;
+    const useAngleCache =
+      opts.angleCache !== false && spacing >= 0.999 && visibleSlices >= maxZ;
+
+    let maxReachX = Math.hypot(wW, wD) * 0.52;
+    let maxReachDownY = maxReachX * squashY;
+    let maxReachUpY = maxReachX * squashY;
+
+    const resolvedById = resolvePartHierarchyTransforms(
+      asset.parts,
+      (p) => evaluatePartMotion(p, opts),
+      { unitState: opts.unitState || opts.state || null, recoilScale: 1.0 }
+    );
+
+    const rawEntries = [];
+    for (let i = 0; i < asset.parts.length; i++) {
+      const part = asset.parts[i];
+      if (opts.partVisibility && opts.partVisibility[part.id] === false) continue;
+
+      let drawable = null;
+      if (useAngleCache) {
+        if (!part.colorImg) continue;
+      } else {
+        drawable = this._getPartDrawable(part, asset, opts);
+        if (!drawable) continue;
+      }
+
+      const node = resolvedById.get(part.id);
+      const worldX = node ? node.worldX : 0;
+      const worldY = node ? node.worldY : 0;
+      const worldYaw = node ? node.worldYaw : 0;
+      const anchorWorldX = node ? node.anchorWorldX : 0;
+      const anchorWorldY = node ? node.anchorWorldY : 0;
+
+      const rx = worldX * cosY - worldY * sinY;
+      const ry = worldX * sinY + worldY * cosY;
+      const anchorSortY = anchorWorldX * sinY + anchorWorldY * cosY;
+
+      const maxCornerR = Math.hypot(
+        Math.max(part.pivotXY[0], part.sliceW - part.pivotXY[0]),
+        Math.max(part.pivotXY[1], part.sliceH - part.pivotXY[1])
+      );
+
+      maxReachX = Math.max(maxReachX, Math.abs(rx) + maxCornerR);
+      maxReachDownY = Math.max(maxReachDownY, ry * squashY + maxCornerR * squashY);
+      maxReachUpY = Math.max(maxReachUpY, -ry * squashY + maxCornerR * squashY);
+
+      rawEntries.push({
+        part,
+        drawable,
+        rx,
+        ry,
+        sortY: ry,
+        anchorSortY,
+        worldYaw,
+        angle: totalYaw + worldYaw,
+        effZOffset: node ? node.effZOffset : part.zOffset,
+        scaleRatio: node ? node.scaleRatio : 1,
+        frameIdx: node ? node.frameIdx : 0,
+        slicesPerFrame: node ? node.slicesPerFrame : part.slicesPerFrame || part.sliceCount,
+      });
+    }
+
+    if (rawEntries.length === 0) {
+      return { x: screenX, y: screenY, width: 0, height: 0, scale: effScale, bufW: 0, bufH: 0 };
+    }
+
+    // Back-to-front part ordering with ancestor-aware local-anchor depth sorting
+    const partCache = sortPartCacheAncestorAware(rawEntries, resolvedById);
+
+    let minZ = 0;
+    for (let i = 0; i < partCache.length; i++) {
+      const entry = partCache[i];
+      if (entry.effZOffset < minZ) minZ = entry.effZOffset;
+    }
+    maxReachDownY += Math.max(0, -minZ) * nativeStep;
+
+    const pad = outlineMargin + 2;
+    const bufCx = Math.ceil(maxReachX + pad);
+    const bufCy = Math.ceil(maxReachUpY + totalStackPx + pad);
+    const bufW = Math.ceil(bufCx + maxReachX + pad);
+    const bufH = Math.ceil(bufCy + maxReachDownY + pad);
+
+    if (effShadowMode === "oval") {
+      this._drawOvalShadow(targetCtx, screenX, screenY, wW, wD, effScale, squashY, totalYaw, opts);
+    }
+
+    if (useAngleCache) {
+      return this._drawEntityAngleCached(targetCtx, asset, screenX, screenY, opts, {
+        totalYaw,
+        cosY,
+        sinY,
+        pitchRad,
+        squashY,
+        effScale,
+        crisp,
+        integerMode,
+        zScale,
+        worldDzPerSlice,
+        nativeStep,
+        partCache,
+        outlineMode,
+        outlineMargin,
+        effShadowMode,
+        bufCx,
+        bufCy,
+        bufW,
+        bufH,
+      });
+    }
+
+    if (effShadowMode === "projected") {
+      this._drawProjectedShadowLive(targetCtx, partCache, opts, {
+        cosY,
+        sinY,
+        squashY,
+        effScale,
+        crisp,
+        integerMode,
+        worldDzPerSlice,
+        spacing,
+        minZ,
+        visibleSlices,
+        screenX,
+        screenY,
+      });
+    }
+
+    const { canvas: bufCanvas, ctx: bCtx } = this._ensureOffscreenBuffer(bufW, bufH);
+    bCtx.imageSmoothingEnabled = false;
+
+    // Sub-slice fill prevents Venetian-blind gaps at low pitch angles
+    const subDraws =
+      nativeStep > 0.001 ? Math.min(4, Math.max(1, Math.ceil(nativeStep / 0.95))) : 1;
+
+    // 3. Stack all visible slices bottom-to-top onto 1:1 offscreen buffer
+    for (let z = minZ; z < visibleSlices; z++) {
+      const zY = z * nativeStep;
+
+      for (let pi = 0; pi < partCache.length; pi++) {
+        const entry = partCache[pi];
+        const part = entry.part;
+        const localZ = z - entry.effZOffset;
+        if (localZ < 0 || localZ >= entry.slicesPerFrame) continue;
+
+        const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
+        const col = atlasSliceIdx % part.gridCols;
+        const row = Math.floor(atlasSliceIdx / part.gridCols);
+        const sxAtlas = part.geom.originX + col * part.geom.strideX;
+        const syAtlas = part.geom.originY + row * part.geom.strideY;
+        const bx = bufCx + entry.rx;
+        const byBase = bufCy + entry.ry * squashY;
+        const drawX = crisp ? Math.round(bx) : bx;
+
+        let lastDrawY = NaN;
+        for (let s = 0; s < subDraws; s++) {
+          const subOffset = (s / subDraws) * nativeStep;
+          const rawDrawY = byBase - zY - subOffset;
+          const drawY = crisp ? Math.round(rawDrawY) : rawDrawY;
+          if (crisp) {
+            if (drawY === lastDrawY) continue;
+            lastDrawY = drawY;
+          }
+          bCtx.save();
+          bCtx.translate(drawX, drawY);
+          bCtx.scale(1, squashY);
+          bCtx.rotate(entry.angle);
+          if (entry.scaleRatio && entry.scaleRatio !== 1) {
+            bCtx.scale(entry.scaleRatio, entry.scaleRatio);
+          }
+          bCtx.drawImage(
+            entry.drawable,
+            sxAtlas,
+            syAtlas,
+            part.sliceW,
+            part.sliceH,
+            -part.pivotXY[0],
+            -part.pivotXY[1],
+            part.sliceW,
+            part.sliceH
+          );
+          bCtx.restore();
+        }
+      }
+    }
+
+    // 4. Post-Stack Silhouette Outline strictly on the 1:1 low-res buffer BEFORE upscale!
+    if (outlineMode === "4n" || outlineMode === "8n") {
+      const imgData = bCtx.getImageData(0, 0, bufW, bufH);
+      applySilhouetteOutline(imgData, outlineMode, opts.outlineColor);
+      bCtx.putImageData(imgData, 0, 0);
+    }
+
+    // 5. Blit crisp upscaled offscreen buffer to main target canvas
+    const destW = integerMode ? bufW * effScale : bufW * effScale;
+    const destH = integerMode ? bufH * effScale : bufH * effScale;
+    const destX = integerMode
+      ? Math.round(screenX - bufCx * effScale)
+      : screenX - bufCx * effScale;
+    const destY = integerMode
+      ? Math.round(screenY - bufCy * effScale)
+      : screenY - bufCy * effScale;
+
+    targetCtx.save();
+    targetCtx.imageSmoothingEnabled = !crisp;
+    targetCtx.drawImage(bufCanvas, 0, 0, bufW, bufH, destX, destY, destW, destH);
+    targetCtx.restore();
+
+    // 6. Optional subtle additive emissive bloom pass on target canvas (does not bloat outline)
+    if (opts.emissiveGlow) {
+      let hasEmissive = false;
+      for (let i = 0; i < partCache.length; i++) {
+        if (partCache[i].part.emissiveImg) {
+          hasEmissive = true;
+          break;
+        }
+      }
+      if (hasEmissive) {
+        targetCtx.save();
+        targetCtx.globalCompositeOperation = "lighter";
+        targetCtx.globalAlpha = 0.22;
+        targetCtx.imageSmoothingEnabled = !crisp;
+        for (let z = minZ; z < visibleSlices; z += 2) {
+          const zY = z * nativeStep;
+          for (let pi = 0; pi < partCache.length; pi++) {
+            const entry = partCache[pi];
+            const part = entry.part;
+            if (!part.emissiveImg) continue;
+            const localZ = z - entry.effZOffset;
+            if (localZ < 0 || localZ >= entry.slicesPerFrame) continue;
+
+            const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
+            const col = atlasSliceIdx % part.gridCols;
+            const row = Math.floor(atlasSliceIdx / part.gridCols);
+            const sxAtlas = part.geom.originX + col * part.geom.strideX;
+            const syAtlas = part.geom.originY + row * part.geom.strideY;
+            const bx = bufCx + entry.rx;
+            const byBase = bufCy + entry.ry * squashY;
+            const drawX = crisp ? Math.round(bx) : bx;
+            const drawY = crisp ? Math.round(byBase - zY) : byBase - zY;
+
+            targetCtx.save();
+            targetCtx.translate(
+              destX + drawX * effScale,
+              destY + drawY * effScale
+            );
+            targetCtx.scale(effScale, effScale * squashY);
+            targetCtx.rotate(entry.angle);
+            targetCtx.drawImage(
+              part.emissiveImg,
+              sxAtlas,
+              syAtlas,
+              part.sliceW,
+              part.sliceH,
+              -part.pivotXY[0],
+              -part.pivotXY[1],
+              part.sliceW,
+              part.sliceH
+            );
+            targetCtx.restore();
+          }
+        }
+        targetCtx.restore();
+      }
+    }
+
+    return {
+      x: destX,
+      y: destY,
+      width: destW,
+      height: destH,
+      scale: effScale,
+      bufW,
+      bufH,
+    };
+  }
+
+  _drawOvalShadow(targetCtx, screenX, screenY, wW, wD, effScale, squashY, totalYaw, opts) {
+    const sAlpha = Math.max(0, Math.min(0.85, Number(opts.shadowAlpha ?? 0.44)));
+    if (sAlpha <= 0) return;
+    const shadowColorInfo = this._resolveShadowColor(opts.shadowColor);
+    const [sr, sg, sb] = shadowColorInfo.rgb;
+    const shRx = Math.max(wW, wD) * 0.46 * effScale;
+    const shRy = Math.min(wW, wD) * 0.46 * effScale;
+    targetCtx.save();
+    targetCtx.translate(screenX, screenY + 2 * effScale * 0.5);
+    targetCtx.scale(1, squashY);
+    targetCtx.rotate(totalYaw);
+    const radMax = Math.max(shRx, shRy) * 1.15;
+    const grad = targetCtx.createRadialGradient(0, 0, radMax * 0.12, 0, 0, radMax);
+    grad.addColorStop(0, `rgba(${sr},${sg},${sb},${sAlpha})`);
+    grad.addColorStop(0.65, `rgba(${sr},${sg},${sb},${(sAlpha * 0.45).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(${sr},${sg},${sb},0)`);
+    targetCtx.fillStyle = grad;
+    targetCtx.scale(shRx / Math.max(1, radMax), shRy / Math.max(1, radMax));
+    targetCtx.beginPath();
+    targetCtx.arc(0, 0, radMax, 0, Math.PI * 2);
+    targetCtx.fill();
+    targetCtx.restore();
+  }
+
+  _drawProjectedShadowLive(targetCtx, partCache, opts, state) {
+    const sAlpha = Math.max(0, Math.min(0.85, Number(opts.shadowAlpha ?? 0.44)));
+    if (sAlpha <= 0) return;
+
+    const {
+      cosY,
+      sinY,
+      squashY,
+      effScale,
+      crisp,
+      integerMode,
+      worldDzPerSlice,
+      spacing,
+      minZ,
+      visibleSlices,
+      screenX,
+      screenY,
+    } = state;
+
+    const throwVec = computeShadowThrowVector(opts.sunAzDeg, opts.sunElevDeg);
+    const kRotX = throwVec.kX * cosY - throwVec.kY * sinY;
+    const kRotY = throwVec.kX * sinY + throwVec.kY * cosY;
+    const shadowColorInfo = this._resolveShadowColor(opts.shadowColor);
+    const dzSpacing = worldDzPerSlice * spacing;
+
+    let minX = 0;
+    let maxX = 0;
+    let minY = 0;
+    let maxY = 0;
+    let anyPart = false;
+
+    for (let pi = 0; pi < partCache.length; pi++) {
+      const entry = partCache[pi];
+      const part = entry.part;
+      const shAtlas = this._getPartShadowCanvas(part);
+      if (!shAtlas) continue;
+      entry.shadowCanvas = shAtlas;
+
+      const zStart = Math.max(minZ, entry.effZOffset);
+      const zEnd = Math.min(visibleSlices - 1, entry.effZOffset + entry.slicesPerFrame - 1);
+      if (zEnd < zStart) continue;
+      anyPart = true;
+
+      const sr = entry.scaleRatio || 1;
+      const partR =
+        Math.hypot(
+          Math.max(part.pivotXY[0], part.sliceW - part.pivotXY[0]),
+          Math.max(part.pivotXY[1], part.sliceH - part.pivotXY[1])
+        ) * sr;
+
+      const zMinPhys = zStart * dzSpacing;
+      const zMaxPhys = (zEnd + 1) * dzSpacing;
+      const xA = entry.rx + zMinPhys * kRotX;
+      const xB = entry.rx + zMaxPhys * kRotX;
+      const yA = (entry.ry + zMinPhys * kRotY) * squashY;
+      const yB = (entry.ry + zMaxPhys * kRotY) * squashY;
+
+      minX = Math.min(minX, Math.min(xA, xB) - partR);
+      maxX = Math.max(maxX, Math.max(xA, xB) + partR);
+      minY = Math.min(minY, Math.min(yA, yB) - partR * squashY);
+      maxY = Math.max(maxY, Math.max(yA, yB) + partR * squashY);
+    }
+    if (!anyPart) return;
+
+    const shPad = 4;
+    const shBufCx = Math.ceil(Math.max(4, -minX + shPad));
+    const shBufCy = Math.ceil(Math.max(4, -minY + shPad));
+    const shBufW = Math.ceil(shBufCx + Math.max(4, maxX + shPad));
+    const shBufH = Math.ceil(shBufCy + Math.max(4, maxY + shPad));
+
+    const { canvas: shBuf, ctx: sCtx } = this._ensureShadowBuffer(shBufW, shBufH);
+    sCtx.imageSmoothingEnabled = false;
+
+    const shadowStepPx = Math.hypot(dzSpacing * kRotX, dzSpacing * kRotY * squashY);
+    const shSubDraws =
+      shadowStepPx > 0.001 ? Math.min(4, Math.max(1, Math.ceil(shadowStepPx / 0.95))) : 1;
+
+    for (let z = minZ; z < visibleSlices; z++) {
+      for (let pi = 0; pi < partCache.length; pi++) {
+        const entry = partCache[pi];
+        const part = entry.part;
+        const shAtlas = entry.shadowCanvas;
+        if (!shAtlas) continue;
+
+        const localZ = z - entry.effZOffset;
+        if (localZ < 0 || localZ >= entry.slicesPerFrame) continue;
+
+        const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
+        const col = atlasSliceIdx % part.gridCols;
+        const row = Math.floor(atlasSliceIdx / part.gridCols);
+        const sxAtlas = part.geom.originX + col * part.geom.strideX;
+        const syAtlas = part.geom.originY + row * part.geom.strideY;
+
+        let lastDrawX = NaN;
+        let lastDrawY = NaN;
+        for (let s = 0; s < shSubDraws; s++) {
+          const zPhys = (z + s / shSubDraws) * dzSpacing;
+          const rawDrawX = shBufCx + entry.rx + zPhys * kRotX;
+          const rawDrawY = shBufCy + (entry.ry + zPhys * kRotY) * squashY;
+          const drawX = crisp ? Math.round(rawDrawX) : rawDrawX;
+          const drawY = crisp ? Math.round(rawDrawY) : rawDrawY;
+          if (crisp) {
+            if (drawX === lastDrawX && drawY === lastDrawY) continue;
+            lastDrawX = drawX;
+            lastDrawY = drawY;
+          }
+          sCtx.save();
+          sCtx.translate(drawX, drawY);
+          sCtx.scale(1, squashY);
+          sCtx.rotate(entry.angle);
+          if (entry.scaleRatio && entry.scaleRatio !== 1) {
+            sCtx.scale(entry.scaleRatio, entry.scaleRatio);
+          }
+          sCtx.drawImage(
+            shAtlas,
+            sxAtlas,
+            syAtlas,
+            part.sliceW,
+            part.sliceH,
+            -part.pivotXY[0],
+            -part.pivotXY[1],
+            part.sliceW,
+            part.sliceH
+          );
+          sCtx.restore();
+        }
+      }
+    }
+
+    if (!shadowColorInfo.isBlack) {
+      sCtx.save();
+      sCtx.globalCompositeOperation = "source-in";
+      sCtx.fillStyle = shadowColorInfo.css;
+      sCtx.fillRect(0, 0, shBufW, shBufH);
+      sCtx.restore();
+    }
+
+    const shDestX = integerMode
+      ? Math.round(screenX - shBufCx * effScale)
+      : screenX - shBufCx * effScale;
+    const shDestY = integerMode
+      ? Math.round(screenY - shBufCy * effScale)
+      : screenY - shBufCy * effScale;
+
+    targetCtx.save();
+    targetCtx.globalAlpha *= sAlpha;
+    targetCtx.imageSmoothingEnabled = !crisp;
+    targetCtx.drawImage(
+      shBuf,
+      0,
+      0,
+      shBufW,
+      shBufH,
+      shDestX,
+      shDestY,
+      shBufW * effScale,
+      shBufH * effScale
+    );
+    targetCtx.restore();
+  }
+
+  _buildPartShadowAngleCacheEntry(
+    part,
+    shAtlas,
+    entry,
+    quantAngleRad,
+    quantTotalYawRad,
+    squashY,
+    worldDzPerSlice,
+    throwVec,
+    shadowColorInfo,
+    crisp
+  ) {
+    if (typeof document === "undefined") {
+      throw new Error("SpriteStackRenderer.drawEntity requires a browser Canvas DOM");
+    }
+    const sr = entry.scaleRatio || 1;
+    const maxCornerR =
+      Math.hypot(
+        Math.max(part.pivotXY[0], part.sliceW - part.pivotXY[0]),
+        Math.max(part.pivotXY[1], part.sliceH - part.pivotXY[1])
+      ) * sr;
+
+    const cosTY = Math.cos(quantTotalYawRad);
+    const sinTY = Math.sin(quantTotalYawRad);
+    const kRotX = throwVec.kX * cosTY - throwVec.kY * sinTY;
+    const kRotY = throwVec.kX * sinTY + throwVec.kY * cosTY;
+
+    const maxLocalZPhys = Math.max(1, entry.slicesPerFrame) * worldDzPerSlice;
+    const endX = maxLocalZPhys * kRotX;
+    const endY = maxLocalZPhys * kRotY * squashY;
+
+    const pad = 3;
+    const minX = Math.min(0, endX) - maxCornerR;
+    const maxX = Math.max(0, endX) + maxCornerR;
+    const minY = Math.min(0, endY) - maxCornerR * squashY;
+    const maxY = Math.max(0, endY) + maxCornerR * squashY;
+
+    const bufCx = Math.ceil(Math.max(3, -minX + pad));
+    const bufCy = Math.ceil(Math.max(3, -minY + pad));
+    const bufW = Math.max(8, Math.ceil(bufCx + Math.max(3, maxX + pad)));
+    const bufH = Math.max(8, Math.ceil(bufCy + Math.max(3, maxY + pad)));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = bufW;
+    canvas.height = bufH;
+    const pCtx = canvas.getContext("2d");
+    pCtx.imageSmoothingEnabled = false;
+
+    const shadowStepPx = Math.hypot(worldDzPerSlice * kRotX, worldDzPerSlice * kRotY * squashY);
+    const shSubDraws =
+      shadowStepPx > 0.001 ? Math.min(4, Math.max(1, Math.ceil(shadowStepPx / 0.95))) : 1;
+
+    let lastDrawX = NaN;
+    let lastDrawY = NaN;
+    for (let localZ = 0; localZ < entry.slicesPerFrame; localZ++) {
+      const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
+      const col = atlasSliceIdx % part.gridCols;
+      const row = Math.floor(atlasSliceIdx / part.gridCols);
+      const sxAtlas = part.geom.originX + col * part.geom.strideX;
+      const syAtlas = part.geom.originY + row * part.geom.strideY;
+
+      for (let s = 0; s < shSubDraws; s++) {
+        const zPhys = (localZ + s / shSubDraws) * worldDzPerSlice;
+        const rawDrawX = bufCx + zPhys * kRotX;
+        const rawDrawY = bufCy + zPhys * kRotY * squashY;
+        const drawX = crisp ? Math.round(rawDrawX) : rawDrawX;
+        const drawY = crisp ? Math.round(rawDrawY) : rawDrawY;
+        if (crisp) {
+          if (drawX === lastDrawX && drawY === lastDrawY) continue;
+          lastDrawX = drawX;
+          lastDrawY = drawY;
+        }
+        pCtx.save();
+        pCtx.translate(drawX, drawY);
+        pCtx.scale(1, squashY);
+        pCtx.rotate(quantAngleRad);
+        if (sr !== 1) {
+          pCtx.scale(sr, sr);
+        }
+        pCtx.drawImage(
+          shAtlas,
+          sxAtlas,
+          syAtlas,
+          part.sliceW,
+          part.sliceH,
+          -part.pivotXY[0],
+          -part.pivotXY[1],
+          part.sliceW,
+          part.sliceH
+        );
+        pCtx.restore();
+      }
+    }
+
+    if (!shadowColorInfo.isBlack) {
+      pCtx.save();
+      pCtx.globalCompositeOperation = "source-in";
+      pCtx.fillStyle = shadowColorInfo.css;
+      pCtx.fillRect(0, 0, bufW, bufH);
+      pCtx.restore();
+    }
+
+    return { canvas, bufW, bufH, bufCx, bufCy };
+  }
+
+  _buildPartAngleCacheEntry(
+    part,
+    drawable,
+    entry,
+    quantAngleRad,
+    squashY,
+    nativeStep,
+    subDraws,
+    outlineMode,
+    outlineMargin,
+    crisp,
+    opts
+  ) {
+    if (typeof document === "undefined") {
+      throw new Error("SpriteStackRenderer.drawEntity requires a browser Canvas DOM");
+    }
+    const sr = entry.scaleRatio || 1;
+    const maxCornerR =
+      Math.hypot(
+        Math.max(part.pivotXY[0], part.sliceW - part.pivotXY[0]),
+        Math.max(part.pivotXY[1], part.sliceH - part.pivotXY[1])
+      ) * sr;
+    const partStackPx = Math.max(0, entry.slicesPerFrame - 1) * nativeStep;
+    const pad = outlineMargin + 2;
+    const bufCx = Math.ceil(maxCornerR + pad);
+    const bufCy = Math.ceil(maxCornerR * squashY + partStackPx + pad);
+    const bufW = Math.max(8, Math.ceil(bufCx + maxCornerR + pad));
+    const bufH = Math.max(8, Math.ceil(bufCy + maxCornerR * squashY + pad));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = bufW;
+    canvas.height = bufH;
+    const pCtx =
+      canvas.getContext("2d", {
+        willReadFrequently: outlineMode === "4n" || outlineMode === "8n",
+      }) || canvas.getContext("2d");
+    pCtx.imageSmoothingEnabled = false;
+
+    const drawX = bufCx;
+    let lastDrawY = NaN;
+    for (let localZ = 0; localZ < entry.slicesPerFrame; localZ++) {
+      const zY = localZ * nativeStep;
+      const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
+      const col = atlasSliceIdx % part.gridCols;
+      const row = Math.floor(atlasSliceIdx / part.gridCols);
+      const sxAtlas = part.geom.originX + col * part.geom.strideX;
+      const syAtlas = part.geom.originY + row * part.geom.strideY;
+
+      for (let s = 0; s < subDraws; s++) {
+        const subOffset = (s / subDraws) * nativeStep;
+        const rawDrawY = bufCy - zY - subOffset;
+        const drawY = crisp ? Math.round(rawDrawY) : rawDrawY;
+        if (crisp) {
+          if (drawY === lastDrawY) continue;
+          lastDrawY = drawY;
+        }
+        pCtx.save();
+        pCtx.translate(drawX, drawY);
+        pCtx.scale(1, squashY);
+        pCtx.rotate(quantAngleRad);
+        if (sr !== 1) {
+          pCtx.scale(sr, sr);
+        }
+        pCtx.drawImage(
+          drawable,
+          sxAtlas,
+          syAtlas,
+          part.sliceW,
+          part.sliceH,
+          -part.pivotXY[0],
+          -part.pivotXY[1],
+          part.sliceW,
+          part.sliceH
+        );
+        pCtx.restore();
+      }
+    }
+
+    if (outlineMode === "4n" || outlineMode === "8n") {
+      const imgData = pCtx.getImageData(0, 0, bufW, bufH);
+      applySilhouetteOutline(imgData, outlineMode, opts.outlineColor);
+      pCtx.putImageData(imgData, 0, 0);
+    }
+
+    if (opts.emissiveGlow !== false && part.emissiveImg) {
+      pCtx.save();
+      pCtx.globalCompositeOperation = "lighter";
+      pCtx.globalAlpha = 0.22;
+      pCtx.imageSmoothingEnabled = false;
+      for (let localZ = 0; localZ < entry.slicesPerFrame; localZ += 2) {
+        const zY = localZ * nativeStep;
+        const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
+        const col = atlasSliceIdx % part.gridCols;
+        const row = Math.floor(atlasSliceIdx / part.gridCols);
+        const sxAtlas = part.geom.originX + col * part.geom.strideX;
+        const syAtlas = part.geom.originY + row * part.geom.strideY;
+        const drawY = crisp ? Math.round(bufCy - zY) : bufCy - zY;
+
+        pCtx.save();
+        pCtx.translate(drawX, drawY);
+        pCtx.scale(1, squashY);
+        pCtx.rotate(quantAngleRad);
+        if (sr !== 1) {
+          pCtx.scale(sr, sr);
+        }
+        pCtx.drawImage(
+          part.emissiveImg,
+          sxAtlas,
+          syAtlas,
+          part.sliceW,
+          part.sliceH,
+          -part.pivotXY[0],
+          -part.pivotXY[1],
+          part.sliceW,
+          part.sliceH
+        );
+        pCtx.restore();
+      }
+      pCtx.restore();
+    }
+
+    return { canvas, bufW, bufH, bufCx, bufCy };
+  }
+
+  _orderPartCacheZTiered(partCache) {
+    if (!Array.isArray(partCache) || partCache.length <= 1) return partCache;
+    const indexed = partCache.map((entry, idx) => ({
+      entry,
+      idx,
+      z: Number(entry.effZOffset) || 0,
+    }));
+    indexed.sort((a, b) => a.z - b.z || a.idx - b.idx);
+
+    const ordered = [];
+    let tierStart = 0;
+    let tierAnchorZ = indexed[0].z;
+    for (let i = 1; i <= indexed.length; i++) {
+      if (i === indexed.length || indexed[i].z - tierAnchorZ > 2) {
+        const tier = indexed.slice(tierStart, i);
+        tier.sort((a, b) => a.idx - b.idx);
+        for (let k = 0; k < tier.length; k++) {
+          ordered.push(tier[k].entry);
+        }
+        if (i < indexed.length) {
+          tierStart = i;
+          tierAnchorZ = indexed[i].z;
+        }
+      }
+    }
+    return ordered;
+  }
+
+  _drawEntityAngleCached(targetCtx, asset, screenX, screenY, opts, state) {
+    const {
+      totalYaw,
+      cosY,
+      sinY,
+      pitchRad,
+      squashY,
+      effScale,
+      crisp,
+      integerMode,
+      zScale,
+      worldDzPerSlice,
+      nativeStep,
+      partCache,
+      outlineMode,
+      outlineMargin,
+      effShadowMode,
+      bufCx,
+      bufCy,
+      bufW,
+      bufH,
+    } = state;
+
+    const steps = Math.max(4, Math.round(Number(opts.angleSteps) || 32));
+    const stepRad = (Math.PI * 2) / steps;
+    const maxEntries = Math.max(16, Math.round(Number(opts.angleCacheMaxEntries) || 256));
+    const assetKey = asset.assetId || asset.id || "asset";
+    const pitchQ = Math.round(pitchRad * 1000);
+    const zScaleQ = Math.round(zScale * 100);
+
+    let outlineColorKey = "none";
+    if (outlineMode === "4n" || outlineMode === "8n") {
+      const oc = parseRgbaColor(opts.outlineColor);
+      outlineColorKey = oc ? oc.join(",") : String(opts.outlineColor ?? "default");
+    }
+
+    const teamRgb = this._resolveTeamRgb(opts.teamColor);
+    const teamKey = teamRgb ? teamRgb.join(",") : "original";
+    const sunKey = opts.dynamicSun
+      ? `${Math.round(Number(opts.sunAzDeg ?? 45))}:${Math.round(Number(opts.sunElevDeg ?? 55))}`
+      : "static";
+    const emisKey = opts.emissiveGlow !== false ? 1 : 0;
+    const paletteLut = this._resolvePaletteLut(asset, opts);
+    const lutKey = opts.paletteLutKey || (paletteLut ? paletteLut.key : "none");
+    const subDraws =
+      nativeStep > 0.001 ? Math.min(4, Math.max(1, Math.ceil(nativeStep / 0.95))) : 1;
+    const blitParts = this._orderPartCacheZTiered(partCache);
+
+    if (effShadowMode === "projected") {
+      const sAlpha = Math.max(0, Math.min(0.85, Number(opts.shadowAlpha ?? 0.44)));
+      if (sAlpha > 0) {
+        const throwVec = computeShadowThrowVector(opts.sunAzDeg, opts.sunElevDeg);
+        const shadowColorInfo = this._resolveShadowColor(opts.shadowColor);
+        const shSunAzQ = Math.round(Number(opts.sunAzDeg ?? 45));
+        const shSunElQ = Math.round(throwVec.elevDeg);
+        const qTotalYaw = ((Math.round(totalYaw / stepRad) % steps) + steps) % steps;
+        const quantTotalYawRad = qTotalYaw * stepRad;
+        const kRotXExact = throwVec.kX * cosY - throwVec.kY * sinY;
+        const kRotYExact = throwVec.kX * sinY + throwVec.kY * cosY;
+
+        const shPlacements = [];
+        let shMinX = 0;
+        let shMaxX = 0;
+        let shMinY = 0;
+        let shMaxY = 0;
+
+        for (let i = 0; i < blitParts.length; i++) {
+          const entry = blitParts[i];
+          const part = entry.part;
+          const partTotalAngle = totalYaw + entry.worldYaw;
+          const qAngle = ((Math.round(partTotalAngle / stepRad) % steps) + steps) % steps;
+          const quantAngleRad = qAngle * stepRad;
+          const srTag =
+            entry.scaleRatio && entry.scaleRatio !== 1
+              ? `|sr=${Math.round(entry.scaleRatio * 1000)}`
+              : "";
+          const shSunKey =
+            qTotalYaw === qAngle
+              ? `${shSunAzQ}:${shSunElQ}`
+              : `${shSunAzQ}:${shSunElQ}:ty=${qTotalYaw}`;
+
+          const shKey =
+            [
+              assetKey,
+              part.id,
+              `${steps}:${qAngle}`,
+              entry.frameIdx,
+              pitchQ,
+              zScaleQ,
+              shSunKey,
+              shadowColorInfo.key,
+            ].join("|") + srTag;
+
+          let cachedSh = this._shadowAngleCache.get(shKey);
+          if (cachedSh) {
+            this._shadowAngleCache.delete(shKey);
+            this._shadowAngleCache.set(shKey, cachedSh);
+            this._shadowAngleCacheHits++;
+          } else {
+            this._shadowAngleCacheMisses++;
+            const shAtlas = this._getPartShadowCanvas(part);
+            if (!shAtlas) continue;
+            cachedSh = this._buildPartShadowAngleCacheEntry(
+              part,
+              shAtlas,
+              entry,
+              quantAngleRad,
+              quantTotalYawRad,
+              squashY,
+              worldDzPerSlice,
+              throwVec,
+              shadowColorInfo,
+              crisp
+            );
+            this._shadowAngleCache.set(shKey, cachedSh);
+            while (this._shadowAngleCache.size > maxEntries) {
+              const oldestShKey = this._shadowAngleCache.keys().next().value;
+              if (oldestShKey === undefined) break;
+              this._shadowAngleCache.delete(oldestShKey);
+            }
+          }
+
+          const effZPhys = entry.effZOffset * worldDzPerSlice;
+          const rawOffX = entry.rx + effZPhys * kRotXExact;
+          const rawOffY = (entry.ry + effZPhys * kRotYExact) * squashY;
+          const offX = crisp ? Math.round(rawOffX) : rawOffX;
+          const offY = crisp ? Math.round(rawOffY) : rawOffY;
+          const left = offX - cachedSh.bufCx;
+          const top = offY - cachedSh.bufCy;
+          shMinX = Math.min(shMinX, left);
+          shMaxX = Math.max(shMaxX, left + cachedSh.bufW);
+          shMinY = Math.min(shMinY, top);
+          shMaxY = Math.max(shMaxY, top + cachedSh.bufH);
+          shPlacements.push({ cachedSh, left, top });
+        }
+
+        if (shPlacements.length > 0) {
+          const shBufCx = Math.ceil(Math.max(2, -shMinX + 2));
+          const shBufCy = Math.ceil(Math.max(2, -shMinY + 2));
+          const shBufW = Math.ceil(shBufCx + Math.max(2, shMaxX + 2));
+          const shBufH = Math.ceil(shBufCy + Math.max(2, shMaxY + 2));
+          const { canvas: shBuf, ctx: sCtx } = this._ensureShadowBuffer(shBufW, shBufH);
+          sCtx.imageSmoothingEnabled = false;
+
+          for (let i = 0; i < shPlacements.length; i++) {
+            const pl = shPlacements[i];
+            sCtx.drawImage(
+              pl.cachedSh.canvas,
+              shBufCx + pl.left,
+              shBufCy + pl.top
+            );
+          }
+
+          const shDestX = integerMode
+            ? Math.round(screenX - shBufCx * effScale)
+            : screenX - shBufCx * effScale;
+          const shDestY = integerMode
+            ? Math.round(screenY - shBufCy * effScale)
+            : screenY - shBufCy * effScale;
+
+          targetCtx.save();
+          targetCtx.globalAlpha *= sAlpha;
+          targetCtx.imageSmoothingEnabled = !crisp;
+          targetCtx.drawImage(
+            shBuf,
+            0,
+            0,
+            shBufW,
+            shBufH,
+            shDestX,
+            shDestY,
+            shBufW * effScale,
+            shBufH * effScale
+          );
+          targetCtx.restore();
+        }
+      }
+    }
+
+    for (let i = 0; i < blitParts.length; i++) {
+      const entry = blitParts[i];
+      const part = entry.part;
+      const partTotalAngle = totalYaw + entry.worldYaw;
+      const qAngle = ((Math.round(partTotalAngle / stepRad) % steps) + steps) % steps;
+      const quantAngleRad = qAngle * stepRad;
+      const srTag = entry.scaleRatio && entry.scaleRatio !== 1 ? `|sr=${Math.round(entry.scaleRatio * 1000)}` : "";
+
+      const key =
+        [
+          assetKey,
+          part.id,
+          `${steps}:${qAngle}`,
+          entry.frameIdx,
+          pitchQ,
+          zScaleQ,
+          outlineMode,
+          outlineColorKey,
+          teamKey,
+          sunKey,
+          emisKey,
+          lutKey,
+        ].join("|") + srTag;
+
+      let cached = this._angleCache.get(key);
+      if (cached) {
+        this._angleCache.delete(key);
+        this._angleCache.set(key, cached);
+        this._angleCacheHits++;
+      } else {
+        this._angleCacheMisses++;
+        const drawable = this._getPartDrawable(part, asset, opts);
+        if (!drawable) continue;
+        cached = this._buildPartAngleCacheEntry(
+          part,
+          drawable,
+          entry,
+          quantAngleRad,
+          squashY,
+          nativeStep,
+          subDraws,
+          outlineMode,
+          outlineMargin,
+          crisp,
+          opts
+        );
+        this._angleCache.set(key, cached);
+        while (this._angleCache.size > maxEntries) {
+          const oldestKey = this._angleCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          this._angleCache.delete(oldestKey);
+        }
+      }
+
+      const rawPartScreenX = screenX + entry.rx * effScale;
+      const rawPartScreenY =
+        screenY + (entry.ry * squashY - entry.effZOffset * nativeStep) * effScale;
+      const partScreenX = crisp ? Math.round(rawPartScreenX) : rawPartScreenX;
+      const partScreenY = crisp ? Math.round(rawPartScreenY) : rawPartScreenY;
+      const blitX = crisp
+        ? Math.round(partScreenX - cached.bufCx * effScale)
+        : partScreenX - cached.bufCx * effScale;
+      const blitY = crisp
+        ? Math.round(partScreenY - cached.bufCy * effScale)
+        : partScreenY - cached.bufCy * effScale;
+
+      targetCtx.save();
+      targetCtx.imageSmoothingEnabled = !crisp;
+      targetCtx.drawImage(
+        cached.canvas,
+        0,
+        0,
+        cached.bufW,
+        cached.bufH,
+        blitX,
+        blitY,
+        cached.bufW * effScale,
+        cached.bufH * effScale
+      );
+      targetCtx.restore();
+    }
+
+    const destW = bufW * effScale;
+    const destH = bufH * effScale;
+    const destX = integerMode ? Math.round(screenX - bufCx * effScale) : screenX - bufCx * effScale;
+    const destY = integerMode ? Math.round(screenY - bufCy * effScale) : screenY - bufCy * effScale;
+
+    return {
+      x: destX,
+      y: destY,
+      width: destW,
+      height: destH,
+      scale: effScale,
+      bufW,
+      bufH,
+    };
+  }
+
+  getSocketWorldPos(asset, socketId, opts = {}) {
+    return getSocketWorldPos(asset, socketId, { ...this.defaults, ...opts });
+  }
+
+  getSocketScreenPos(asset, socketId, screenX, screenY, opts = {}) {
+    return getSocketScreenPos(asset, socketId, screenX, screenY, { ...this.defaults, ...opts });
+  }
+
+  triggerFire(asset, unitState, opts = {}) {
+    return triggerFire(asset, unitState, { ...this.defaults, ...opts });
+  }
+}

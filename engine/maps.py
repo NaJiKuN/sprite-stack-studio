@@ -1,0 +1,810 @@
+"""Core PBR & Shading Baker — ultra-fast pure vectorized NumPy (SDF normals, visibility-aware projection, AO, masks)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from .project import decode_mask_dict
+from .palette import resolve_active_palette_colors, snap_rgb_pts_oklab
+from .slice_patch import diffuse_nearest_occupied_rgb
+from .types import ViewBundle, VoxelVolume
+
+
+def _sample_z_rows(H: int, Z: int) -> np.ndarray:
+    """Map voxel z in [0..Z-1] (0=bottom, Z-1=top) to elevation row [H-1..0] (0=top, H-1=bottom)."""
+    if Z <= 1:
+        return np.array([max(0, H // 2)], dtype=np.int32)
+    return np.clip(np.round(np.linspace(H - 1, 0, Z)), 0, max(0, H - 1)).astype(np.int32)
+
+
+def _gaussian_kernel_1d(sigma: float) -> np.ndarray:
+    if sigma <= 0.0:
+        return np.array([1.0], dtype=np.float32)
+    radius = max(1, int(np.ceil(2.0 * sigma)))
+    x = np.arange(-radius, radius + 1, dtype=np.float32)
+    k = np.exp(-0.5 * (x / float(sigma)) ** 2)
+    k /= np.sum(k)
+    return k.astype(np.float32)
+
+
+def _convolve1d_symmetric(arr: np.ndarray, kernel: np.ndarray, axis: int) -> np.ndarray:
+    """Fast in-place symmetric 1D convolution along `axis` with zero-padding (air outside)."""
+    r = len(kernel) // 2
+    if r == 0:
+        return arr.astype(np.float32, copy=True)
+
+    pad_width = [(0, 0)] * arr.ndim
+    pad_width[axis] = (r, r)
+    padded = np.pad(arr, pad_width, mode="constant", constant_values=0.0)
+
+    n = arr.shape[axis]
+    sl_a: list[slice] = [slice(None)] * arr.ndim
+    sl_b: list[slice] = [slice(None)] * arr.ndim
+
+    # Center tap
+    sl_a[axis] = slice(r, r + n)
+    out = padded[tuple(sl_a)] * float(kernel[r])
+    tmp = np.empty_like(out)
+
+    # Exploit Gaussian symmetry: k[r - d] == k[r + d]
+    for d in range(1, r + 1):
+        w = float(kernel[r + d])
+        sl_a[axis] = slice(r - d, r - d + n)
+        sl_b[axis] = slice(r + d, r + d + n)
+        np.add(padded[tuple(sl_a)], padded[tuple(sl_b)], out=tmp)
+        tmp *= w
+        out += tmp
+
+    return out
+
+
+def _gaussian_blur_3d(field: np.ndarray, sigma: float) -> np.ndarray:
+    if sigma <= 0.0:
+        return field.astype(np.float32, copy=True)
+    kernel = _gaussian_kernel_1d(sigma)
+    tmp = _convolve1d_symmetric(field, kernel, axis=0)
+    tmp = _convolve1d_symmetric(tmp, kernel, axis=1)
+    tmp = _convolve1d_symmetric(tmp, kernel, axis=2)
+    return tmp
+
+
+def compute_sdf_normals(occ: np.ndarray, sigma: float = 1.4) -> np.ndarray:
+    """Compute smooth outward-pointing unit normals via separable 3D Gaussian smoothing.
+
+    Args:
+        occ: Boolean voxel occupancy of shape (Z, D, W).
+        sigma: Gaussian smoothing sigma in voxels (0.0 disables smoothing for comparison).
+
+    Returns:
+        float32 array of shape (Z, D, W, 3) containing unit (nx, ny, nz) where
+        +X is right, +Y is front, +Z is up.
+    """
+    occ_f = occ.astype(np.float32)
+    field = _gaussian_blur_3d(occ_f, float(sigma)) if sigma and sigma > 0.0 else occ_f
+
+    padded = np.pad(field, 1, mode="constant", constant_values=0.0)
+    # Outward-pointing central finite differences (from occupied=1 toward air=0)
+    gx = padded[1:-1, 1:-1, :-2] - padded[1:-1, 1:-1, 2:]
+    gy = padded[1:-1, :-2, 1:-1] - padded[1:-1, 2:, 1:-1]
+    gz = padded[:-2, 1:-1, 1:-1] - padded[2:, 1:-1, 1:-1]
+
+    norm_sq = gx * gx
+    norm_sq += gy * gy
+    norm_sq += gz * gz
+    np.sqrt(norm_sq, out=norm_sq)
+
+    valid = norm_sq > 1e-6
+    inv = np.zeros_like(norm_sq)
+    np.divide(1.0, norm_sq, out=inv, where=valid)
+
+    normals = np.empty(occ.shape + (3,), dtype=np.float32)
+    np.multiply(gx, inv, out=normals[..., 0])
+    np.multiply(gy, inv, out=normals[..., 1])
+    np.multiply(gz, inv, out=normals[..., 2])
+    normals[..., 2] = np.where(valid, normals[..., 2], 1.0)
+    return normals
+
+
+def encode_normal_map(
+    normals: np.ndarray,
+    occ: np.ndarray,
+    convention: str = "opengl",
+) -> np.ndarray:
+    """Encode unit float32 normals (Z, D, W, 3) into uint8 RGBA (Z, D, W, 4).
+
+    Maps [-1, 1] -> [0, 255]. When convention == 'directx', flips the green (Y)
+    channel cleanly as `255 - OpenGL_G` on occupied voxels.
+    """
+    out = np.zeros(occ.shape + (4,), dtype=np.uint8)
+    if not occ.any():
+        return out
+
+    n_occ = normals[occ]
+    nx = np.clip(n_occ[:, 0], -1.0, 1.0)
+    ny = np.clip(n_occ[:, 1], -1.0, 1.0)
+    nz = np.clip(n_occ[:, 2], -1.0, 1.0)
+
+    r = np.clip(np.round((nx * 0.5 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+    g = np.clip(np.round((ny * 0.5 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+    b = np.clip(np.round((nz * 0.5 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+
+    if str(convention).lower() == "directx":
+        g = (255 - g).astype(np.uint8)
+
+    packed = np.empty((r.shape[0], 4), dtype=np.uint8)
+    packed[:, 0] = r
+    packed[:, 1] = g
+    packed[:, 2] = b
+    packed[:, 3] = 255
+    out[occ] = packed
+    return out
+
+
+def _compute_first_hit_depths(occ: np.ndarray) -> dict[str, np.ndarray]:
+    """Compute 2D first-hit depth maps along all 5 camera rays in pure vectorized NumPy."""
+    Z, D, W = occ.shape
+    z_top = (Z - 1) - np.argmax(occ[::-1, :, :], axis=0)      # (D, W)
+    y_front = (D - 1) - np.argmax(occ[:, ::-1, :], axis=1)    # (Z, W)
+    y_back = np.argmax(occ, axis=1)                           # (Z, W)
+    x_left = np.argmax(occ, axis=2)                           # (Z, D)
+    x_right = (W - 1) - np.argmax(occ[:, :, ::-1], axis=2)    # (Z, D)
+    return {
+        "z_top": z_top.astype(np.int32),
+        "y_front": y_front.astype(np.int32),
+        "y_back": y_back.astype(np.int32),
+        "x_left": x_left.astype(np.int32),
+        "x_right": x_right.astype(np.int32),
+    }
+
+
+def _dilate_view_rgb(rgba: np.ndarray, steps: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """Bleed opaque RGB 1-2px outward into transparent borders to avoid dark halo sampling."""
+    rgb = rgba[..., :3].astype(np.float32) * (1.0 / 255.0)
+    valid = rgba[..., 3] > 16
+    orig_valid = valid.copy()
+
+    cur_rgb = rgb.copy()
+    cur_valid = valid.copy()
+    h, w = cur_valid.shape
+    for _ in range(max(0, int(steps))):
+        if cur_valid.all():
+            break
+        acc = np.zeros_like(cur_rgb)
+        cnt = np.zeros((h, w), dtype=np.float32)
+        p_rgb = np.pad(cur_rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        p_val = np.pad(cur_valid.astype(np.float32), ((1, 1), (1, 1)), mode="constant", constant_values=0.0)
+        for dy in (-1, 0, 1):
+            ys = slice(1 + dy, 1 + dy + h)
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                xs = slice(1 + dx, 1 + dx + w)
+                v = p_val[ys, xs]
+                acc += p_rgb[ys, xs] * v[..., None]
+                cnt += v
+        fill = (~cur_valid) & (cnt > 0.0)
+        if not fill.any():
+            break
+        cur_rgb[fill] = acc[fill] / cnt[fill, None]
+        cur_valid |= fill
+
+    return cur_rgb, orig_valid
+
+
+def _pow4_pos(x: np.ndarray) -> np.ndarray:
+    t = np.maximum(0.0, x)
+    t *= t
+    t *= t
+    return t
+
+
+def _chroma_dist(c1: np.ndarray, c2: np.ndarray) -> np.ndarray:
+    """Lighting-invariant chromaticity L2 distance between (N, 3) float32 RGB arrays."""
+    ch1 = c1 - c1.mean(axis=-1, keepdims=True)
+    ch2 = c2 - c2.mean(axis=-1, keepdims=True)
+    diff = ch1 - ch2
+    return np.sqrt(diff[:, 0] ** 2 + diff[:, 1] ** 2 + diff[:, 2] ** 2)
+
+
+def project_visibility_aware_colors(
+    vol: VoxelVolume,
+    normals: np.ndarray,
+    symmetry: bool = False,
+    visibility_tol: int = 2,
+    return_coverage: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Project 4-view RGBA colors onto occupied voxels with first-hit visibility and +X protection.
+
+    Evaluates strictly on occupied voxels in compact 1D buffers for ~15x faster throughput.
+    Projects SIDE onto visible right-facing (+X) walls when `symmetry=True` OR when local
+    left/right outer geometry and TOP/FRONT/BACK rim chromaticity match (preventing smeared
+    +X side walls on 4-view uploads while still blocking bleed from asymmetric left wings).
+    Returns float32 RGB in [0.0, 1.0] of shape (Z, D, W, 3).
+    """
+    occ = vol.occ
+    vb = vol.view_bundle
+    Z, D, W = occ.shape
+    H = vb.H
+    rgb_out = np.zeros((Z, D, W, 3), dtype=np.float32)
+
+    zz, yy, xx = np.nonzero(occ)
+    if zz.size == 0:
+        if return_coverage:
+            return rgb_out, np.zeros((Z, D, W), dtype=bool)
+        return rgb_out
+
+    z_rows = _sample_z_rows(H, Z)
+    tol = max(0, int(visibility_tol))
+
+    # 2D view color planes (exact coordinate convention):
+    # TOP (D, W): y=0 BACK..D-1 FRONT, x=0 LEFT..W-1 RIGHT
+    top_rgb_2d, top_a_2d = _dilate_view_rgb(vb.views[0], steps=2)
+    # SIDE (H, D) left-facing: row 0 TOP..H-1 BOTTOM, col 0 FRONT (y=D-1)..D-1 BACK (y=0)
+    side_rgb_2d, side_a_2d = _dilate_view_rgb(vb.views[1], steps=2)
+    side_rgb_zy = side_rgb_2d[z_rows, ::-1, :]
+    side_a_zy = side_a_2d[z_rows, ::-1]
+    # FRONT (H, W): row 0 TOP..H-1 BOTTOM, col 0 LEFT (x=0)..W-1 RIGHT (x=W-1)
+    front_rgb_2d, front_a_2d = _dilate_view_rgb(vb.views[2], steps=2)
+    front_rgb_zx = front_rgb_2d[z_rows, :, :]
+    front_a_zx = front_a_2d[z_rows, :]
+    # BACK (H, W): row 0 TOP..H-1 BOTTOM, col 0 RIGHT (x=W-1)..W-1 LEFT (x=0)
+    back_rgb_2d, back_a_2d = _dilate_view_rgb(vb.views[3], steps=2)
+    back_rgb_zx = back_rgb_2d[z_rows, ::-1, :]
+    back_a_zx = back_a_2d[z_rows, ::-1]
+
+    # First-hit visibility evaluated directly on occupied coordinates
+    depths = _compute_first_hit_depths(occ)
+    vis_top = (depths["z_top"][yy, xx] - zz) <= tol
+    vis_front = (depths["y_front"][zz, xx] - yy) <= tol
+    vis_back = (yy - depths["y_back"][zz, xx]) <= tol
+    vis_left = (xx - depths["x_left"][zz, yy]) <= tol
+
+    a_top = top_a_2d[yy, xx]
+    a_side = side_a_zy[zz, yy]
+    a_front = front_a_zx[zz, xx]
+    a_back = back_a_zx[zz, xx]
+
+    n_occ = normals[zz, yy, xx]
+    nx = n_occ[:, 0]
+    ny = n_occ[:, 1]
+    nz = n_occ[:, 2]
+
+    # Sharp Dominant-Face Power Weights (max(0, dot(N, V))^4 * visible_mask * valid_alpha)
+    w_top = _pow4_pos(nz) * (vis_top & a_top)
+    w_front = _pow4_pos(ny) * (vis_front & a_front)
+    w_back = _pow4_pos(-ny) * (vis_back & a_back)
+    w_left = _pow4_pos(-nx) * (vis_left & a_side)
+
+    vis_right = (depths["x_right"][zz, yy] - xx) <= tol
+
+    if symmetry:
+        w_side = w_left + _pow4_pos(nx) * (vis_right & a_side)
+    else:
+        w_side = w_left.copy()
+        cand_r = vis_right & a_side & (nx > 0.0)
+        if cand_r.any():
+            r_idx = np.nonzero(cand_r)[0]
+            rz, ry = zz[r_idx], yy[r_idx]
+            x_l = depths["x_left"][rz, ry]
+            x_r = depths["x_right"][rz, ry]
+            lr_diff = np.abs(x_l - (W - 1 - x_r))
+            sym_tol = max(3, int(round(0.08 * W)))
+            occ_x_sum = occ.sum(axis=2)
+            span_x = np.maximum(1, x_r - x_l + 1)
+            geom_ok = (lr_diff <= sym_tol) | (
+                (occ_x_sum[rz, ry] >= 0.85 * span_x) & (span_x <= int(0.45 * W))
+            )
+
+            t_ok = (~(top_a_2d[ry, x_l] & top_a_2d[ry, x_r])) | (
+                _chroma_dist(top_rgb_2d[ry, x_l], top_rgb_2d[ry, x_r]) <= 0.28
+            )
+            f_ok = (~(front_a_zx[rz, x_l] & front_a_zx[rz, x_r])) | (
+                _chroma_dist(front_rgb_zx[rz, x_l], front_rgb_zx[rz, x_r]) <= 0.30
+            )
+            b_ok = (~(back_a_zx[rz, x_l] & back_a_zx[rz, x_r])) | (
+                _chroma_dist(back_rgb_zx[rz, x_l], back_rgb_zx[rz, x_r]) <= 0.30
+            )
+            allow_r = geom_ok & t_ok & f_ok & b_ok
+            w_side[r_idx] += _pow4_pos(nx[r_idx]) * allow_r
+
+    w_sum = w_top + w_front + w_back + w_side
+    has_primary = w_sum > 1e-3
+
+    out_occ = np.empty((zz.size, 3), dtype=np.float32)
+
+    if has_primary.any():
+        p_idx = np.nonzero(has_primary)[0]
+        pz, py, px = zz[p_idx], yy[p_idx], xx[p_idx]
+        num = top_rgb_2d[py, px] * w_top[p_idx, None]
+        num += front_rgb_zx[pz, px] * w_front[p_idx, None]
+        num += back_rgb_zx[pz, px] * w_back[p_idx, None]
+        num += side_rgb_zy[pz, py] * w_side[p_idx, None]
+        num /= w_sum[p_idx, None]
+        out_occ[p_idx] = num
+
+    # Fallback ONLY for occupied voxels without direct visible primary weight
+    # (e.g. +X right walls when symmetry=False, occluded interiors, undersides):
+    # Strictly uses {TOP, FRONT, BACK} — NEVER SIDE_L!
+    if (~has_primary).any():
+        f_idx = np.nonzero(~has_primary)[0]
+        fz, fy, fx = zz[f_idx], yy[f_idx], xx[f_idx]
+        fnx, fny, fnz = nx[f_idx], ny[f_idx], nz[f_idx]
+        y_frac = fy.astype(np.float32) / float(max(1, D - 1))
+
+        fb_top = (0.35 + 1.5 * vis_top[f_idx].astype(np.float32) + np.maximum(0.0, fnz)) * np.where(
+            a_top[f_idx], 1.0, 0.15
+        )
+        fb_front = (0.15 + 0.85 * y_frac + 1.5 * vis_front[f_idx].astype(np.float32) + np.maximum(0.0, fny)) * np.where(
+            a_front[f_idx], 1.0, 0.15
+        )
+        fb_back = (
+            0.15 + 0.85 * (1.0 - y_frac) + 1.5 * vis_back[f_idx].astype(np.float32) + np.maximum(0.0, -fny)
+        ) * np.where(a_back[f_idx], 1.0, 0.15)
+
+        fb_sum = np.maximum(fb_top + fb_front + fb_back, 1e-6)
+        fb_rgb = top_rgb_2d[fy, fx] * fb_top[:, None]
+        fb_rgb += front_rgb_zx[fz, fx] * fb_front[:, None]
+        fb_rgb += back_rgb_zx[fz, fx] * fb_back[:, None]
+        fb_rgb /= fb_sum[:, None]
+
+        if not symmetry:
+            # Subtle clean architectural shade on synthesized +X right wall faces
+            right_shade = np.where(fnx > 0.45, 0.94, 1.0).astype(np.float32)
+            fb_rgb *= right_shade[:, None]
+
+        out_occ[f_idx] = fb_rgb
+
+    np.clip(out_occ, 0.0, 1.0, out=out_occ)
+    rgb_out[zz, yy, xx] = out_occ
+    if return_coverage:
+        cov_occ = a_top | a_side | a_front | a_back
+        cov_mask = np.zeros((Z, D, W), dtype=bool)
+        cov_mask[zz, yy, xx] = cov_occ
+        return rgb_out, cov_mask
+    return rgb_out
+
+
+def _erode_3d_cube(occ: np.ndarray, radius: int) -> np.ndarray:
+    """Fast exact 3D box erosion of half-width `radius` (width 2*radius+1)."""
+    cur = occ.astype(bool, copy=True)
+    for _ in range(max(1, int(radius))):
+        if not cur.any():
+            return cur
+        pz = np.pad(cur, ((1, 1), (0, 0), (0, 0)), mode="constant", constant_values=False)
+        ez = pz[:-2] & pz[1:-1] & pz[2:]
+        py = np.pad(ez, ((0, 0), (1, 1), (0, 0)), mode="constant", constant_values=False)
+        ey = py[:, :-2, :] & py[:, 1:-1, :] & py[:, 2:, :]
+        px = np.pad(ey, ((0, 0), (0, 0), (1, 1)), mode="constant", constant_values=False)
+        cur = px[:, :, :-2] & px[:, :, 1:-1] & px[:, :, 2:]
+    return cur
+
+
+def compute_voxel_ao(
+    occ: np.ndarray,
+    radius: int = 2,
+    normals: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fast vectorized multi-offset outward-hemisphere 26-neighbor Voxel AO in [0.35, 1.0].
+
+    Uses an exact 3D interior shortcut (voxels completely enclosed within `radius` are
+    mathematically 100% occluded -> 0.35) and evaluates 26-neighbor hemisphere sampling
+    strictly on the surface band via compact flat 1D indexing.
+    """
+    Z, D, W = occ.shape
+    ao_out = np.ones((Z, D, W), dtype=np.float32)
+    if not occ.any():
+        return ao_out
+
+    r_max = max(1, min(int(radius), 4))
+    deep_interior = _erode_3d_cube(occ, r_max)
+    if deep_interior.any():
+        ao_out[deep_interior] = 0.35
+
+    surface_band = occ & (~deep_interior)
+    zz, yy, xx = np.nonzero(surface_band)
+    if zz.size == 0:
+        return ao_out
+
+    occ_f = occ.astype(np.float32)
+
+    if normals is not None and normals.shape == (Z, D, W, 3):
+        n_occ = normals[zz, yy, xx]
+        nx, ny, nz = n_occ[:, 0], n_occ[:, 1], n_occ[:, 2]
+    else:
+        p1 = np.pad(occ_f, 1, mode="constant", constant_values=0.0)
+        gx = p1[zz + 1, yy + 1, xx] - p1[zz + 1, yy + 1, xx + 2]
+        gy = p1[zz + 1, yy, xx + 1] - p1[zz + 1, yy + 2, xx + 1]
+        gz = p1[zz, yy + 1, xx + 1] - p1[zz + 2, yy + 1, xx + 1]
+        gn = np.sqrt(gx * gx + gy * gy + gz * gz)
+        valid = gn > 1e-6
+        inv = np.where(valid, 1.0 / np.maximum(gn, 1e-6), 0.0)
+        nx = gx * inv
+        ny = gy * inv
+        nz = np.where(valid, gz * inv, 1.0)
+
+    padded_occ = np.pad(occ_f, r_max, mode="constant", constant_values=0.0)
+    _, pD, pW = padded_occ.shape
+    stride_z = pD * pW
+    stride_y = pW
+    flat_occ = padded_occ.ravel()
+
+    base_idx = (zz + r_max) * stride_z + (yy + r_max) * stride_y + (xx + r_max)
+
+    occ_sum = np.zeros(zz.size, dtype=np.float32)
+    weight_sum = np.zeros(zz.size, dtype=np.float32)
+    dot_buf = np.empty(zz.size, dtype=np.float32)
+
+    offsets_26: list[tuple[int, int, int, float, float, float, float]] = []
+    for dz in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dz == 0 and dy == 0 and dx == 0:
+                    continue
+                dist = float(np.sqrt(dx * dx + dy * dy + dz * dz))
+                offsets_26.append((dz, dy, dx, dx / dist, dy / dist, dz / dist, 1.0 / dist))
+
+    for step in range(1, r_max + 1):
+        step_w = 1.0 / float(step)
+        for dz, dy, dx, ux, uy, uz, inv_d in offsets_26:
+            if step >= 2 and (dz != 0 and dy != 0 and dx != 0):
+                continue
+            up_bias = 1.15 if dz > 0 else 1.0
+            scale_w = step_w * inv_d * up_bias
+
+            np.multiply(nx, ux, out=dot_buf)
+            if uy != 0.0:
+                dot_buf += uy * ny
+            if uz != 0.0:
+                dot_buf += uz * nz
+            dot_buf -= 0.12
+            np.maximum(dot_buf, 0.0, out=dot_buf)
+            dot_buf *= scale_w
+
+            delta_idx = (dz * step) * stride_z + (dy * step) * stride_y + (dx * step)
+            weight_sum += dot_buf
+            dot_buf *= flat_occ[base_idx + delta_idx]
+            occ_sum += dot_buf
+
+    occlusion = np.where(weight_sum > 1e-5, occ_sum / np.maximum(weight_sum, 1e-5), 0.0)
+    ao_vals = np.clip(1.0 - np.clip(occlusion * 1.15, 0.0, 1.0) * 0.65, 0.35, 1.0).astype(np.float32)
+    ao_out[zz, yy, xx] = ao_vals
+    return ao_out
+
+
+def _rgb_to_hsv_1d(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized float32 RGB (N, 3) [0,1] -> (H_deg [0,360), S [0,1], V [0,1])."""
+    r = rgb[:, 0]
+    g = rgb[:, 1]
+    b = rgb[:, 2]
+
+    cmax = np.maximum(np.maximum(r, g), b)
+    cmin = np.minimum(np.minimum(r, g), b)
+    delta = cmax - cmin
+
+    v = cmax
+    s = np.where(cmax > 1e-6, delta / np.maximum(cmax, 1e-6), 0.0)
+
+    h = np.zeros_like(cmax)
+    nz = delta > 1e-6
+    safe_d = np.where(nz, delta, 1.0)
+
+    r_max = nz & (cmax == r)
+    g_max = nz & (~r_max) & (cmax == g)
+    b_max = nz & (~r_max) & (~g_max)
+
+    h[r_max] = 60.0 * (((g[r_max] - b[r_max]) / safe_d[r_max]) % 6.0)
+    h[g_max] = 60.0 * (((b[g_max] - r[g_max]) / safe_d[g_max]) + 2.0)
+    h[b_max] = 60.0 * (((r[b_max] - g[b_max]) / safe_d[b_max]) + 4.0)
+    h = np.mod(h, 360.0)
+    return h.astype(np.float32), s.astype(np.float32), v.astype(np.float32)
+
+
+def _apply_2d_brush_overrides_1d(
+    vals_1d: np.ndarray,
+    zz: np.ndarray,
+    yy: np.ndarray,
+    xx: np.ndarray,
+    occ: np.ndarray,
+    vb: ViewBundle,
+    user_masks: dict[str, Any] | None,
+    kind: str,
+    symmetry: bool = False,
+    visibility_tol: int = 3,
+) -> np.ndarray:
+    """Project 2D canonical user brush overrides (+1 force, -1 erase) onto visible occupied voxels."""
+    if not user_masks or zz.size == 0:
+        return vals_1d
+
+    Z, D, W = occ.shape
+    H = vb.H
+    view_shapes = {
+        "top": (D, W),
+        "side": (H, D),
+        "front": (H, W),
+        "back": (H, W),
+    }
+    decoded = decode_mask_dict(user_masks, kind=kind, view_shapes=view_shapes)
+    if not decoded:
+        return vals_1d
+
+    depths = _compute_first_hit_depths(occ)
+    z_rows = _sample_z_rows(H, Z)
+    tol = max(0, int(visibility_tol))
+
+    out = vals_1d.copy()
+    add = np.zeros(zz.size, dtype=bool)
+    erase = np.zeros(zz.size, dtype=bool)
+
+    if "top" in decoded:
+        vis = (depths["z_top"][yy, xx] - zz) <= tol
+        m = decoded["top"][yy, xx]
+        add |= vis & (m > 0)
+        erase |= vis & (m < 0)
+
+    if "side" in decoded:
+        vis_l = (xx - depths["x_left"][zz, yy]) <= tol
+        vis = (vis_l | ((depths["x_right"][zz, yy] - xx) <= tol)) if symmetry else vis_l
+        m_zy = decoded["side"][z_rows, ::-1]
+        m = m_zy[zz, yy]
+        add |= vis & (m > 0)
+        erase |= vis & (m < 0)
+
+    if "front" in decoded:
+        vis = (depths["y_front"][zz, xx] - yy) <= tol
+        m_zx = decoded["front"][z_rows, :]
+        m = m_zx[zz, xx]
+        add |= vis & (m > 0)
+        erase |= vis & (m < 0)
+
+    if "back" in decoded:
+        vis = (yy - depths["y_back"][zz, xx]) <= tol
+        m_zx = decoded["back"][z_rows, ::-1]
+        m = m_zx[zz, xx]
+        add |= vis & (m > 0)
+        erase |= vis & (m < 0)
+
+    out[add] = 1.0
+    out[erase] = 0.0
+    return out
+
+
+def extract_emissive_and_team_masks(
+    vb: ViewBundle,
+    vol: VoxelVolume,
+    base_rgb: np.ndarray,
+    normals: np.ndarray,
+    preset: dict[str, Any],
+    user_emissive_masks: dict[str, Any] | None = None,
+    user_team_masks: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract float32 emissive_mask and team_mask in [0, 1] using vectorized HSV + 2D brush overrides."""
+    del normals
+    occ = vol.occ
+    emissive_out = np.zeros(occ.shape, dtype=np.float32)
+    team_out = np.zeros(occ.shape, dtype=np.float32)
+
+    zz, yy, xx = np.nonzero(occ)
+    if zz.size == 0:
+        return emissive_out, team_out
+
+    rgb = base_rgb[zz, yy, xx].astype(np.float32, copy=False)
+    if float(np.max(rgb)) > 1.5:
+        rgb = rgb * (1.0 / 255.0)
+
+    h_deg, s, v = _rgb_to_hsv_1d(rgb)
+    luma = 0.2126 * rgb[:, 0] + 0.7152 * rgb[:, 1] + 0.0722 * rgb[:, 2]
+
+    if bool(preset.get("emissive_enabled", True)):
+        luma_min = float(preset.get("emissive_luma_min", 0.62))
+        sat_min = float(preset.get("emissive_sat_min", 0.38))
+        # Balanced perceptual brightness (Rec.709 luma + HSV value) catches warm
+        # molten orange/amber lights (e.g. VID cores) as cleanly as cyan ATC lights,
+        # while strict saturation >= sat_min rejects sunlit tan/sandbag walls.
+        em_bright = 0.35 * luma + 0.65 * v
+        if luma_min <= 1e-6:
+            e_bright = np.ones_like(em_bright)
+        else:
+            e_bright = np.clip((em_bright - (luma_min - 0.04)) / 0.08, 0.0, 1.0)
+        if sat_min <= 1e-6:
+            e_sat = np.ones_like(s)
+        else:
+            e_sat = np.clip((s - sat_min) / 0.08, 0.0, 1.0)
+        em_1d = (e_bright * e_sat).astype(np.float32)
+    else:
+        em_1d = np.zeros(zz.size, dtype=np.float32)
+
+    if bool(preset.get("team_enabled", True)):
+        team_hue = float(preset.get("team_hue", 205.0))
+        team_hue_tol = float(preset.get("team_hue_tol", 25.0))
+        if team_hue <= 1.0 and team_hue_tol <= 1.0:
+            team_hue *= 360.0
+            team_hue_tol *= 360.0
+        team_sat_min = float(preset.get("team_sat_min", 0.40))
+        team_val_min = float(preset.get("team_val_min", 0.25))
+
+        dh = np.abs(h_deg - (team_hue % 360.0))
+        dh = np.minimum(dh, 360.0 - dh)
+        t_hue = np.clip(
+            1.0 - np.maximum(0.0, dh - team_hue_tol * 0.75) / max(1.0, team_hue_tol * 0.35),
+            0.0,
+            1.0,
+        )
+        t_sat = np.clip((s - (team_sat_min - 0.04)) / 0.08, 0.0, 1.0)
+        t_val = np.clip((v - (team_val_min - 0.04)) / 0.08, 0.0, 1.0)
+        tm_1d = (t_hue * t_sat * t_val).astype(np.float32)
+    else:
+        tm_1d = np.zeros(zz.size, dtype=np.float32)
+
+    symmetry = bool(preset.get("symmetry", False))
+    em_1d = _apply_2d_brush_overrides_1d(em_1d, zz, yy, xx, occ, vb, user_emissive_masks, "emissive", symmetry)
+    tm_1d = _apply_2d_brush_overrides_1d(tm_1d, zz, yy, xx, occ, vb, user_team_masks, "team", symmetry)
+
+    emissive_out[zz, yy, xx] = np.clip(em_1d, 0.0, 1.0)
+    team_out[zz, yy, xx] = np.clip(tm_1d, 0.0, 1.0)
+    return emissive_out, team_out
+
+
+def _quantize_rgb_pts(pts_u8: np.ndarray, num_colors: int) -> np.ndarray:
+    """Fast adaptive palette quantization strictly on occupied RGB points (N, 3)."""
+    n = pts_u8.shape[0]
+    if n == 0:
+        return pts_u8
+    k = max(2, min(256, int(num_colors)))
+    width = min(n, 4096)
+    height = (n + width - 1) // width
+    buf = np.empty((height * width, 3), dtype=np.uint8)
+    buf[:n] = pts_u8
+    if height * width > n:
+        buf[n:] = pts_u8[-1]
+
+    img = Image.fromarray(buf.reshape((height, width, 3)), mode="RGB")
+    q_img = img.quantize(colors=k, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).convert("RGB")
+    return np.asarray(q_img, dtype=np.uint8).reshape((-1, 3))[:n].copy()
+
+
+def shade_and_bake_maps(
+    vol: VoxelVolume,
+    preset: dict[str, Any],
+    user_emissive_masks: dict[str, Any] | None = None,
+    user_team_masks: dict[str, Any] | None = None,
+    auto_add_mask: np.ndarray | None = None,
+    color_override_mask: np.ndarray | None = None,
+    color_override_rgb: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Bake full PBR slice maps: lit/unlit diffuse, SDF normals, emissive, team mask, and AO."""
+    occ = vol.occ
+    vb = vol.view_bundle
+
+    sigma = float(preset.get("normal_smooth_sigma", 1.4))
+    symmetry = bool(preset.get("symmetry", False))
+    ao_radius = int(preset.get("ao_radius", 2))
+    ao_strength = float(preset.get("ao_strength", 0.45))
+    light_strength = float(preset.get("light_strength", 0.30))
+    light_azimuth = float(preset.get("light_azimuth", 315.0))
+    light_elevation = float(preset.get("light_elevation", 52.0))
+    rim_strength = float(preset.get("rim_strength", 0.12))
+    normal_convention = str(preset.get("normal_convention", "opengl"))
+    quantize_colors = int(preset.get("quantize_colors", 0))
+
+    normals = compute_sdf_normals(occ, sigma=sigma)
+    has_auto = auto_add_mask is not None and bool(np.any(auto_add_mask))
+    if has_auto:
+        base_rgb, cov_mask = project_visibility_aware_colors(
+            vol, normals, symmetry=symmetry, visibility_tol=2, return_coverage=True
+        )
+        auto_occ = np.asarray(auto_add_mask, dtype=bool) & occ
+        needs_fill = auto_occ & ((~cov_mask) | (base_rgb.sum(axis=-1) < 1e-4))
+        if needs_fill.any():
+            seed_valid = occ & (~needs_fill)
+            if color_override_mask is not None:
+                seed_valid &= ~np.asarray(color_override_mask, dtype=bool)
+            base_rgb = diffuse_nearest_occupied_rgb(seed_valid, base_rgb, needs_fill, max_iters=16)
+    else:
+        base_rgb = project_visibility_aware_colors(vol, normals, symmetry=symmetry, visibility_tol=2)
+
+    # Apply explicit raw unlit color overrides BEFORE emissive/team/AO/lighting/palette!
+    if (
+        color_override_mask is not None
+        and color_override_rgb is not None
+        and bool(np.any(color_override_mask))
+    ):
+        cm = np.asarray(color_override_mask, dtype=bool) & occ
+        if cm.any():
+            base_rgb[cm] = np.clip(np.asarray(color_override_rgb, dtype=np.float32)[cm], 0.0, 1.0)
+
+    ao = compute_voxel_ao(occ, radius=ao_radius, normals=normals)
+    emissive_mask, team_mask = extract_emissive_and_team_masks(
+        vb,
+        vol,
+        base_rgb,
+        normals,
+        preset,
+        user_emissive_masks=user_emissive_masks,
+        user_team_masks=user_team_masks,
+    )
+
+    color_lit = np.zeros(occ.shape + (4,), dtype=np.uint8)
+    color_unlit = np.zeros(occ.shape + (4,), dtype=np.uint8)
+    emissive_rgba = np.zeros(occ.shape + (4,), dtype=np.uint8)
+    team_rgba = np.zeros(occ.shape + (4,), dtype=np.uint8)
+    normal_rgba = encode_normal_map(normals, occ, convention=normal_convention)
+
+    zz, yy, xx = np.nonzero(occ)
+    if zz.size > 0:
+        b_pts = base_rgb[zz, yy, xx]
+        n_pts = normals[zz, yy, xx]
+        ao_pts = ao[zz, yy, xx]
+        em_pts = emissive_mask[zz, yy, xx]
+        tm_pts = team_mask[zz, yy, xx]
+
+        az = np.deg2rad(light_azimuth)
+        el = np.deg2rad(light_elevation)
+        lx = float(np.cos(el) * np.cos(az))
+        ly = float(np.cos(el) * np.sin(az))
+        lz = float(np.sin(el))
+
+        nx, ny, nz = n_pts[:, 0], n_pts[:, 1], n_pts[:, 2]
+        ndotl = np.clip(nx * lx + ny * ly + nz * lz, 0.0, 1.0)
+        lit_factor = (1.0 - light_strength) + light_strength * (0.48 + 0.78 * ndotl)
+
+        # Subtle grazing rim light oriented toward typical RTS camera
+        ndotv = np.abs(ny * 0.55 + nz * 0.83516465)
+        rim = ((1.0 - np.clip(ndotv, 0.0, 1.0)) ** 2.5) * np.clip(nz * 0.5 + 0.5, 0.2, 1.0)
+        rim_add = rim_strength * rim * 0.30
+
+        # CRITICAL: Gate AO & directional shadowing strictly by (1.0 - emissive_mask)
+        # so glowing emissive voxels NEVER darken!
+        non_em = 1.0 - em_pts
+        eff_ao = 1.0 - non_em * ao_strength * (1.0 - ao_pts)
+        eff_lit = 1.0 + non_em * (lit_factor - 1.0)
+        shade_mul = eff_lit * eff_ao
+
+        lit_pts = np.clip(b_pts * shade_mul[:, None] + (non_em * rim_add)[:, None], 0.0, 1.0)
+        lit_u8 = np.clip(np.round(lit_pts * 255.0), 0.0, 255.0).astype(np.uint8)
+        unlit_u8 = np.clip(np.round(b_pts * 255.0), 0.0, 255.0).astype(np.uint8)
+
+        palette_colors = resolve_active_palette_colors(preset)
+        if palette_colors:
+            lit_u8 = snap_rgb_pts_oklab(lit_u8, palette_colors, em_pts=em_pts, tm_pts=tm_pts)
+            unlit_u8 = snap_rgb_pts_oklab(unlit_u8, palette_colors, em_pts=em_pts, tm_pts=tm_pts)
+        elif quantize_colors > 0:
+            lit_u8 = _quantize_rgb_pts(lit_u8, quantize_colors)
+
+        lit_rgba_1d = np.empty((zz.size, 4), dtype=np.uint8)
+        lit_rgba_1d[:, :3] = lit_u8
+        lit_rgba_1d[:, 3] = 255
+        color_lit[zz, yy, xx] = lit_rgba_1d
+
+        unlit_rgba_1d = np.empty((zz.size, 4), dtype=np.uint8)
+        unlit_rgba_1d[:, :3] = unlit_u8
+        unlit_rgba_1d[:, 3] = 255
+        color_unlit[zz, yy, xx] = unlit_rgba_1d
+
+        em_u8 = np.clip(np.round(em_pts * 255.0), 0.0, 255.0).astype(np.uint8)
+        em_rgba_1d = np.empty((zz.size, 4), dtype=np.uint8)
+        em_rgba_1d[:, :3] = np.clip(np.round(b_pts * em_pts[:, None] * 255.0), 0.0, 255.0).astype(np.uint8)
+        em_rgba_1d[:, 3] = em_u8
+        emissive_rgba[zz, yy, xx] = em_rgba_1d
+
+        tm_u8 = np.clip(np.round(tm_pts * 255.0), 0.0, 255.0).astype(np.uint8)
+        tm_rgba_1d = np.empty((zz.size, 4), dtype=np.uint8)
+        tm_rgba_1d[:, 0] = tm_u8
+        tm_rgba_1d[:, 1] = tm_u8
+        tm_rgba_1d[:, 2] = tm_u8
+        tm_rgba_1d[:, 3] = tm_u8
+        team_rgba[zz, yy, xx] = tm_rgba_1d
+
+    return {
+        "color_lit": color_lit,
+        "color_unlit": color_unlit,
+        "normal_rgba": normal_rgba,
+        "emissive_rgba": emissive_rgba,
+        "team_rgba": team_rgba,
+        "ao": ao,
+        "normals": normals,
+        "emissive_mask": emissive_mask,
+        "team_mask": team_mask,
+    }
