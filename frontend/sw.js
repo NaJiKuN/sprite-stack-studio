@@ -1,4 +1,4 @@
-/* VoxelStack Studio Pro v3.0 — Lightweight Network-First PWA Service Worker */
+/* VoxelStack Studio Pro v0.01 — Lightweight Network-First PWA Service Worker */
 const CACHE_NAME = "voxelstack-shell-v267";
 const SHELL_URLS = [
   "/",

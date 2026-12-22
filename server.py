@@ -40,6 +40,7 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
+from engine import APP_VERSION
 from engine import batch as engine_batch
 from engine import carver as engine_carver
 from engine import cavity as engine_cavity
@@ -121,7 +122,7 @@ VIEW_ORDER = ("top", "side", "front", "back")
 
 app = FastAPI(
     title="VoxelStack Studio Pro",
-    version="2.5.0",
+    version=APP_VERSION,
     description="WYSIWYG 2D Sprite-Stacking Studio & Direct 3D Mesh PBR Slice Baker",
 )
 
@@ -1216,6 +1217,7 @@ def api_health() -> dict[str, Any]:
     items = _scan_library()
     return {
         "ok": True,
+        "version": f"v{APP_VERSION}",
         "numpy_version": np.__version__,
         "library_count": len(items),
     }

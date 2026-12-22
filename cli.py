@@ -36,6 +36,7 @@ if str(STUDIO_ROOT) not in sys.path:
 
 from PIL import Image
 
+from engine import APP_VERSION
 from engine import batch as engine_batch
 from engine import carver as engine_carver
 from engine import exporter as engine_exporter
@@ -423,7 +424,12 @@ def _run_batch(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cli.py",
-        description="VoxelStack Studio Pro - Headless Single & Batch Sprite-Stack Baker",
+        description=f"VoxelStack Studio Pro v{APP_VERSION} - Headless Single & Batch Sprite-Stack Baker",
+    )
+    p.add_argument(
+        "--version",
+        action="version",
+        version=f"VoxelStack Studio Pro v{APP_VERSION}",
     )
     mode = p.add_mutually_exclusive_group(required=False)
     mode.add_argument("--input", "-i", type=str, help="Path to a single 4-view sheet image (e.g. views.png)")
@@ -512,7 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _build_import_3d_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cli.py import-3d",
-        description="VoxelStack Studio Pro v2.4 - Headless Direct Sculta 3D GLB Bundle Baker",
+        description=f"VoxelStack Studio Pro v{APP_VERSION} - Headless Direct Sculta 3D GLB Bundle Baker",
     )
     p.add_argument("bundle_dir", type=str, help="Path to Sculta 3D bundle directory (model.glb + locked views)")
     p.add_argument("--out", "-o", type=str, default="./exports/cli_3d_out", help="Output directory")

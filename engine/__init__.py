@@ -1,5 +1,13 @@
 """VoxelStack Studio Pro Core Engine package."""
 
+from pathlib import Path
+
+_VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
+try:
+    APP_VERSION: str = _VERSION_FILE.read_text(encoding="utf-8").strip() or "0.01"
+except OSError:
+    APP_VERSION = "0.01"
+
 from .carver import build_voxel_volume, compute_thin_protection_mask
 from .cavity import (
     apply_cavity_carving,
@@ -45,6 +53,7 @@ from .types import (
 )
 
 __all__ = [
+    "APP_VERSION",
     "ViewBundle",
     "VoxelVolume",
     "ShapeSpec",

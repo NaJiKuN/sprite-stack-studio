@@ -1,6 +1,16 @@
-# VoxelStack Studio Pro v2.2
+# VoxelStack Studio Pro v0.01
 
-A portable, zero-framework **WYSIWYG 2D Sprite-Stacking Studio, PBR Slice Baker & RTS Runtime Kit** designed for isometric / RTS assets (buildings, turrets, armor, infantry, aircraft, naval units, and props). Convert 4-view orthographic sheets (`TOP | SIDE | FRONT | BACK`) into crisp, multi-part sprite-stack atlases with Gaussian SDF normal maps, voxel AO, emissive & team-color masks, contact-footprint under-cut inpainting, GPU-safe grid atlases, and a zero-dependency ES6 runtime renderer.
+A portable, zero-framework **WYSIWYG 2.5D Sprite-Stacking Studio, PBR Slice Baker & RTS Runtime Kit** for isometric / top-down 2D games (buildings, turrets, armor, infantry, aircraft, naval units, and props).
+
+Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **MagicaVoxel `.vox` files**, or **Sculta 3D `.glb` bundles** into crisp, articulated multi-layer sprite-stack atlases with Gaussian SDF normals, voxel AO, emissive & team-color masks (`C·N·E·T`), Oklab palette lock, direct Z-slice pixel touch-up, GPU-safe grid atlases, a zero-dependency ES6 runtime, and a Godot 4.2+ adapter.
+
+---
+
+## Versioning Policy
+
+- **`v0.01`, `v0.02`, …** — Incremental releases, new tools, UX improvements, and bug fixes.
+- **`v1.00`, `v2.00`, …** — Major architectural milestones or breaking changes.
+- Single source of truth: [`VERSION`](VERSION) (loaded by `engine.APP_VERSION`, `server.py`, and `cli.py`).
 
 ---
 
@@ -23,7 +33,38 @@ start.bat
 pip install -r requirements.txt
 uvicorn server:app --host 127.0.0.1 --port 8765
 ```
-Open `http://127.0.0.1:8765` in your browser (or open the interactive multi-building RTS runtime demo at `http://127.0.0.1:8765/runtime/runtime_demo.html`). The web studio runs in Arabic (RTL) by default with an instant **AR / EN** toggle in the top command bar.
+Open `http://127.0.0.1:8765` in your browser (or open the interactive RTS runtime sandbox at `http://127.0.0.1:8765/runtime/runtime_demo.html`). The web studio runs in **Arabic (RTL)** by default with an instant **AR / EN** toggle, full **Desktop + Mobile PWA** support, and installable fullscreen mode.
+
+---
+
+## Key Capabilities (`v0.01`)
+
+### Multi-Source Input & Smart Pre-Flight
+- **4-View Orthographic Sheets (`TOP | SIDE | FRONT | BACK`)**: Automatic connected-component extraction, border background cleaning, elevation-only sky-hole cleaning (preserves TOP decals), `SIDE` nose direction toggle, Auto-Align `FRONT`/`BACK` X-shift, and per-view integer `(dx, dy)` nudges.
+- **Direct 3D & Voxel Imports**: Native MagicaVoxel `.vox` importer (`engine/vox_importer.py`) and Sculta 3D `.glb` multi-part bundle voxelizer (`engine/mesh_voxelizer.py`).
+- **Smart Draft Mode**: Automatically previews large assets (`W > 112px`) at `0.5×` for sub-150ms iteration while keeping small units at `1.0×` and storing all masks, parts, sockets, and slice patches in canonical coordinates.
+
+### Voxel Carving, Precision Masking & PBR Atlases
+- **Visual-Hull + Photo-Hull & Cavity Carving**: Local-contrast dark-faction safe cavity suggestions, `Relief Depth` carving, explicit `Through` (Red) cuts that respect manual `Lock Solid` (Green) without being blocked by automatic `Thin-Feature Protection`, plus `Rounding`, `Bevel`, `L/R Symmetry`, and `Hollowing`.
+- **Precision RTS Masking Suite**: Brush, Oklab Magic Wand (live tolerance re-tuning), pure-byte Rectangle, `0°/45°/90°` snapped Polygon, and independent `L/R` mirror toggle.
+- **Target Footprint & Oklab Palette Lock**: Presets (`32px–128px+` or custom) that rescale footprint and Z-slice density together, plus zero-dither perceptual Oklab palette quantization (exempting emissive & team channels).
+- **Visibility-Aware `C·N·E·T` Baking**: First-hit camera ray color projection, Gaussian SDF normals (`OpenGL +Y` / `DirectX -Y`), voxel AO, AO-exempt emissive maps, faction team-color masks, contact-footprint under-cut inpainting, and GPU-safe Auto-Grid atlases (`<= 4096×4096`).
+
+### Multi-Layer Assembly, Articulation, Sockets & Kitbash
+- **Unified Layer Stack (`Parent-Child` + `canonical_dz`)**: Combine independent models (e.g., tank hull + turret, helicopter hull + top rotor + tail rotor) with locked vertical slice density (`canonical_dz`) to prevent mixels or vertical stretching.
+- **Custom Z & Multi-Frame X/Y Motion**: Single-frame live Z-axis rotation plus isotropic inverse-mapped `X/Y` multi-frame baking (`symmetry_period` halving VRAM for symmetric rotors/blades), with ancestor-aware local-anchor depth sorting.
+- **3D Sockets, Stateless Recoil & VFX**: Attach `muzzle`, `exhaust`, `smoke`, and `light` hardpoints in `1.0×` parent-relative coordinates (`offset_1x_px`, `z_1x_px`), preview directional recoil and muzzle flash in 3D, and project exact screen positions + `Ray-AABB` occlusion identically in the studio and runtime.
+- **Duplicate / Mirror X & Persistent Kitbash Library**: Mirror sub-layers cleanly and save/insert reusable sub-assemblies (`layer + pivot + sockets + recoil`) directly from the Parts quick tab.
+
+### Tomographic Inspection & Direct Z-Slice Touch-Up
+- **Viewport-First Neutral Graphite UI**: Resizable desktop splitters, dockable Shading & Overlays panels, unified playback bar (`Build/Demolish`, `Explode/Spread`, `Auto-Motion`, `Fire`/`Burst`), and tabbed mobile drawer keeping `>= 62%` live 3D viewport.
+- **Signature Vertical `Z-Stack Rail` + Cross-View `Z-Line`**: Drag across Z-slices on the 3D viewport while seeing the synchronized slice cut line across `SIDE`, `FRONT`, and `BACK`.
+- **`1:1` In-Game Truth PiP, `8/16-Dir` Snap, Live Atlas Inspector & Hold `A/B`**: Inspect real-size silhouette readability over RTS terrain, snap camera yaw to `8/16` tactical directions, inspect baked `C·N·E·T` atlas sheets with padding/occupancy stats, and hold `A/B` for instant before/after comparison.
+- **Z-Slice Touch-Up Studio (`slice_editor.js` + `engine/slice_patch.py`)**: Edit individual Z-slices directly on server-truth raw occupancy & unlit color with `Onion Skin` (`z-1` / `z+1`), `TOP` ghost reference, hollow/1px-wall guard, `Q/E` flipbook navigation, idempotent Row-RLE storage in `.ssproj`, bidirectional Z-count rescaling, and non-silent `preflight_sig` drift detection.
+
+### Zero-Dependency Runtimes & Game Engine Adapters
+- **ES6 Web/Canvas2D Runtime (`runtime/sprite_stack_runtime.js`)**: Low-res `1:1` integer pixel buffer, post-stack `4n`/`8n` silhouette outline, lazy per-part angle cache, live `Re-stack` build/demolish + progressive reveal, hybrid `pos_y` / `iso_footprint` sorting, stateless per-unit `unitState` recoil, and standalone interactive demo (`runtime/runtime_demo.html`).
+- **Godot 4.2+ Adapter (`adapters/godot/`)**: Drop-in `SpriteStack2D.gd` `@tool` node and `sprite_stack.gdshader` supporting normal-map sun, emissive glow, team-color swap, GPU Oklab palette lock, and directional ground shadows.
 
 ---
 
@@ -31,113 +72,96 @@ Open `http://127.0.0.1:8765` in your browser (or open the interactive multi-buil
 
 ```text
 sprite_stack_studio/
-├── server.py          # FastAPI backend, REST API, /runtime routes, LRU preview cache, batch jobs, portable ZIP
-├── cli.py             # Headless single-asset and batch folder baker
-├── requirements.txt   # Minimal Python dependencies (NumPy, Pillow, FastAPI, Uvicorn)
-├── start.sh           # Portable Linux/macOS launcher
-├── start.bat          # Portable Windows launcher
-├── engine/            # Pure vectorized NumPy voxel carving, PBR baking & atlas packing
-│   ├── types.py       # Shared data contracts (ViewBundle, VoxelVolume, PartRegion, BakedPart)
-│   ├── presets.py     # 9 RTS category presets + faction team chips + Quick-Split part templates
-│   ├── preflight.py   # 4-view extraction, border BG cleaning, elevation sky-hole clean, Auto-Align F/B, Draft scaling
-│   ├── cavity.py      # Dark-faction safe local-contrast cavity suggester & relief/through carver
-│   ├── carver.py      # Vectorized visual-hull & Photo-Hull carver, thin-feature protection, rounding & hollowing
-│   ├── maps.py        # Gaussian SDF normals (OpenGL/DirectX), visibility-aware color, AO, emissive/team
-│   ├── splitter.py    # Composite Cylinder+Box 3D part split, contact-footprint inpaint, tight XY crop
-│   ├── exporter.py    # GPU-safe Auto-Grid atlas packer, VRAM estimator, sorting metadata & runtime bundler
-│   ├── project.py     # Strict two-layer .ssproj v2 serializer (pipeline_preset + asset_overrides)
-│   ├── batch.py       # Multi-asset batch exporter with strict per-asset override isolation
-│   └── pipeline.py    # Unified end-to-end orchestration entry point
-├── frontend/          # Vanilla HTML5/CSS/ES6 Bilingual Studio UI + 1:1 Pixel-Buffer Canvas2D Viewport
-├── runtime/           # Zero-dependency ES6 RTS Runtime Reference Kit
-│   ├── sprite_stack_runtime.js  # Low-res pixel-buffer renderer, outline post-process, re-stack & hybrid depth sorter
-│   └── runtime_demo.html        # Standalone multi-building interactive RTS scene & sorting sandbox
-├── uploads/           # User-uploaded sprite sheets
-├── projects/          # Saved .ssproj v2 project files
-└── exports/           # Exported slice bundles, batch archives, and portable studio ZIP
+├── VERSION                      # Single source of truth for application version (0.01)
+├── server.py                    # FastAPI backend, REST API, LRU raw-slice & preview caches, batch jobs
+├── cli.py                       # Headless single-asset, batch folder, and Sculta 3D GLB baker
+├── requirements.txt             # Minimal Python dependencies (NumPy, Pillow, FastAPI, Uvicorn)
+├── start.sh / start.bat         # Portable Linux/macOS and Windows launchers
+├── engine/                      # Vectorized NumPy voxel carving, PBR baking & atlas packing
+│   ├── types.py                 # Shared data contracts (ViewBundle, VoxelVolume, PartRegion, BakedPart)
+│   ├── presets.py               # 9 RTS category presets, custom user presets, faction chips & quick splits
+│   ├── preflight.py             # 4-view extraction, BG/sky cleaning, Auto-Align F/B, Smart Draft scaling
+│   ├── cavity.py                # Local-contrast cavity suggester & relief/through/lock carver
+│   ├── carver.py                # Visual-hull & Photo-Hull carver, thin protection, rounding & hollowing
+│   ├── slice_patch.py           # Idempotent Row-RLE Z-slice touch-up patches, preflight_sig & color diffusion
+│   ├── maps.py                  # Gaussian SDF normals, visibility-aware albedo, AO, emissive & team masks
+│   ├── palette.py               # Perceptual Oklab palette extraction & zero-dither locking
+│   ├── splitter.py              # Composite Cylinder+Box 3D split, contact-footprint inpaint & tight crop
+│   ├── rotator.py               # Isotropic inverse-mapped X/Y multi-frame voxel rotator
+│   ├── kitbash.py               # Persistent reusable Kitbash part library storage
+│   ├── vox_importer.py          # Native MagicaVoxel (.vox) parser & importer
+│   ├── mesh_voxelizer.py        # Direct GLB/OBJ & Sculta 3D multi-part mesh voxelizer
+│   ├── exporter.py              # GPU-safe Auto-Grid atlas packer, VRAM telemetry, sockets & runtime bundler
+│   ├── project.py               # Strict two-layer .ssproj serializer (pipeline_preset + asset_overrides)
+│   ├── batch.py                 # Isolated multi-asset batch baker
+│   └── pipeline.py              # Unified end-to-end 4-view, .vox, Sculta 3D & multi-layer orchestrator
+├── frontend/                    # Vanilla HTML5/CSS/ES6 Bilingual Studio UI + PWA
+│   ├── index.html / styles.css  # Neutral Graphite viewport-first studio layout (Desktop + Mobile)
+│   ├── app.js                   # Main studio controller, history/undo, layers, sockets & preset workflows
+│   ├── viewer3d.js              # 360° 1:1 pixel-buffer viewport, Z-Stack Rail, 1:1 PiP & VFX preview
+│   ├── editor4view.js           # 4-view inspector, cross-view Z-line & precision RTS masking canvas
+│   ├── slice_editor.js          # Standalone Z-Slice Touch-Up modal (Onion Skin, unlit eyedropper, RLE)
+│   ├── atlas_inspector.js       # Live C·N·E·T atlas sheet inspector
+│   ├── desktop_ux_module.js     # Dockable panels, splitters & contextual keyboard shortcuts
+│   ├── footprint_module.js      # Target Footprint controller
+│   ├── palette_module.js        # Oklab Palette Lock UI controller
+│   ├── kitbash_module.js        # Duplicate / Mirror X & Kitbash UI controller
+│   ├── i18n.js                  # Bilingual Arabic (RTL) / English (LTR) dictionary
+│   └── sw.js / manifest.webmanifest / icons/  # Installable PWA shell
+├── runtime/                     # Zero-dependency ES6 RTS Runtime Reference Kit
+│   ├── sprite_stack_runtime.js  # Shared transform/socket/recoil math, outline, angle cache & depth sorter
+│   └── runtime_demo.html        # Standalone interactive RTS terrain & multi-unit runtime sandbox
+├── adapters/godot/              # Godot 4.2+ SpriteStack2D node, PBR Oklab shader & setup guide
+└── tests/                       # Automated verification tests (e.g. test_slice_patch_v31a.py)
 ```
-
----
-
-## Key Features
-
-### Pro Viewport & Runtime Kit (v2.2)
-- **Low-Res Offscreen Buffer + Integer Scale (`1×..6×`)**: Stacks all slices at native `1:1` pixel resolution onto an offscreen canvas (`imageSmoothingEnabled = false`) and blits to screen at exact integer zoom (`1×–6×`) for zero-mixel retro crispness, with smooth floating-point zoom available when toggled off.
-- **Post-Stack Silhouette Outline (`4n` / `8n`)**: Fast pixel-exact 4-neighbor or 8-neighbor silhouette pass applied *after* stacking on the low-res offscreen buffer (with Dark, Friendly Select, Enemy Target, and Hover Amber swatches plus Studio / Desert / Concrete / Night terrain backdrops). Exported slice PNGs stay 100% pure un-outlined RGBA (`outline_baked_in_slices: false`).
-- **Live `Re-stack` (`0 → 1`) + Progressive Reveal**: Scales vertical slice spacing smoothly from `0.0` (collapsed flat) to `1.0` (full height) with `easeOutCubic` Build / Demolish playback and optional Progressive Reveal (`visibleSlices` rising monotonically alongside spacing) for authentic RTS construction and demolition animations.
-- **Hybrid `pos.y` / `iso_footprint` Sorting in `metadata.json`**: Every exported `metadata.json` includes a `sorting` block (`base_anchor_xy`, `footprint_xy`, `aspect_ratio`, `is_rectangular`, `recommended_sort`, `restack_default_duration_ms`, `outline_mode_recommended`, `outline_baked_in_slices`) and automatically bundles `sprite_stack_runtime.js`. Square units (`aspect_ratio < 1.25`) use fast `pos_y` sorting while rectangular buildings/ships (`aspect_ratio >= 1.25`) switch to oriented `iso_footprint` topological sorting in `sortRenderables()`.
-- **Standalone RTS Runtime Demo (`/runtime/runtime_demo.html`)**: Open `/runtime/runtime_demo.html` directly from the studio (or via the Export tab button) to drag multiple live buildings and rectangular hulls across RTS terrain, test hybrid depth sorting across 360° camera yaw, toggle integer scaling and outlines, and trigger Re-stack build/demolish animations.
-
-### Core Voxel & PBR Pipeline
-- **Smart Pre-Flight & 4-View Inspector**: Automatic connected-component extraction of `[TOP, SIDE, FRONT, BACK]`, clean border background removal, elevation-only sky-hole cleaning (preserves TOP decals like helipad `'H'` markings), `SIDE` nose orientation toggle, Auto-Align F/B X-shift, and per-view integer `(dx, dy)` alignment nudges.
-- **Smart Draft Mode**: Automatically previews large buildings (`W > 112px`) at `0.5×` for sub-150ms interactive updates while keeping small units (`W <= 112px`) at native `1.0×` so fine details never vanish. All painted masks and parts stay stored in canonical `1.0×` coordinates.
-- **Dark-Faction Safe Cavity & Photo-Hull Carving**: Suggests recessed bays/hangars via enclosed local-frame contrast rather than raw pixel darkness, paired with `Relief Depth` carving (solid back wall `>= 2px`), silhouette-preserving Photo-Hull space carving, and `Thin-Feature Protection`.
-- **Visibility-Aware Color & Gaussian SDF Normals**: First-hit camera ray visibility + dominant-face power weighting prevents asymmetric left-side features from bleeding onto the unobserved `+X` right wall when `symmetry=false`. Separable 3D Gaussian smoothing on occupancy yields smooth `OpenGL (+Y)` / `DirectX (-Y)` normal maps, AO-exempt emissive maps, and faction team-color masks.
-- **Composite Multi-Part Split & Contact-Footprint Under-Cut Inpaint**: Split turrets, rotors, and radars using unions of `Cylinder` and `Box` shapes with per-part `override_rounding` and `override_hollow`, tight XY cropping, single-canonical-frame zero-wobble pivots, and multi-ring boundary diffusion inpainting strictly on true contact footprints.
-- **GPU-Safe Auto-Grid Atlases & Two-Layer `.ssproj` v2**: Packs slices within `<= 4096×4096` with configurable `cell_padding` (`0 / 1 / 2 px`), empty-slice trimming, VRAM telemetry, and strict separation between reusable `pipeline_preset` and per-asset `asset_overrides` for leak-free batch exports.
 
 ---
 
 ## CLI Usage
 
-### List Built-in Presets
 ```bash
+# Show version or list built-in presets
+python3 cli.py --version
 python3 cli.py --list-presets
-```
 
-### Single-Asset Bake
-```bash
-python3 cli.py \
-  --input /home/antigravity/atc_realistic_sheets/12_atc_rail_pillbox/views.png \
-  --preset defense \
-  --out ./exports/12_atc_rail_pillbox
-```
-
-With a saved `.ssproj` file and ZIP archive:
-```bash
+# Single-asset bake (with optional .ssproj and ZIP)
 python3 cli.py \
   --input views.png \
-  --project ./projects/12_atc_rail_pillbox.ssproj \
-  --out ./exports/12_atc_rail_pillbox \
+  --preset defense \
+  --project ./projects/asset.ssproj \
+  --out ./exports/asset_out \
   --zip
-```
 
-### Batch Folder Bake
-```bash
+# Batch folder bake
 python3 cli.py \
-  --batch-dir /home/antigravity/vid_realistic_sheets \
+  --batch-dir ./sheets_dir \
   --preset building \
-  --out ./exports/vid_batch \
   --projects-dir ./projects \
+  --out ./exports/batch_out \
   --zip
-```
 
-Use `--no-overrides` to ignore saved `.ssproj` per-asset overrides during a batch run.
+# Direct Sculta 3D GLB bundle bake
+python3 cli.py import-3d ./sculta_bundle_dir --preset armor --out ./exports/sculta_out --zip
+```
 
 ---
 
-## REST API & Runtime Routes Summary
+## REST API Summary
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Runtime health, NumPy version, library count |
-| `GET` | `/api/presets` | All category presets, faction team chips, and quick-split part templates |
-| `GET` | `/api/library` | Built-in 48-asset sheet library + uploaded sheets |
-| `GET` | `/api/asset-image` | Serves PNG image by `asset_id` or allowlisted `path` |
-| `POST` | `/api/upload` | Uploads sheet to `uploads/` and runs Pre-Flight inspection |
-| `POST` | `/api/inspect-views` | Extracts aligned 4 views (`top`, `side`, `front`, `back`) as base64 PNGs |
-| `POST` | `/api/auto-align` | Computes optimal FRONT/BACK X-shift alignment + IoU improvement |
-| `POST` | `/api/suggest-cavity` | Suggests recessed cavity overlay masks + per-view pixel counts |
-| `POST` | `/api/build-preview` | Runs pipeline (`draft` or `bake`, LRU-cached) and returns slice atlases |
-| `POST` | `/api/export` | Full `1.0×` production bake (`metadata.json` with `sorting` + `sprite_stack_runtime.js`) + ZIP |
-| `GET` | `/api/download-export/{filename}` | Streams exported ZIP file safely from `exports/` |
-| `POST` | `/api/project/save` | Saves strict two-layer v2 `.ssproj` into `projects/` |
-| `GET` | `/api/project/list` | Lists saved `.ssproj` projects |
-| `GET` | `/api/project/load/{asset_id}` | Loads parsed `.ssproj` JSON |
-| `POST` | `/api/batch` | Starts background batch export job (faction, `ALL`, or ID list) |
-| `GET` | `/api/batch/{job_id}` | Polls batch job status, progress, results, and ZIP URL |
-| `GET` | `/api/download-studio-zip` | Packages and streams clean portable `sprite_stack_studio.zip` (including `runtime/`) |
-| `GET` | `/runtime/{filename}` | Serves zero-dependency runtime kit (`/runtime/sprite_stack_runtime.js`, `/runtime/runtime_demo.html`) |
+| `GET` | `/api/health` | Runtime health, app version (`v0.01`), NumPy version, library count |
+| `GET/POST/DELETE` | `/api/presets`, `/api/presets/custom`, `/api/presets/default` | Built-in & custom presets, default preset, faction chips, quick splits |
+| `GET/POST/DELETE` | `/api/kitbash` | Persistent reusable Kitbash sub-assemblies |
+| `GET/POST/DELETE` | `/api/palettes`, `/api/palettes/custom`, `/api/palettes/extract` | Oklab palettes and automatic palette extraction |
+| `GET` | `/api/library`, `/api/asset-image` | Asset library listing and safe image serving |
+| `POST` | `/api/upload`, `/api/upload-layer`, `/api/import-sculta-bundle` | Upload 4-view sheets, `.vox` files, extra layers, or Sculta 3D bundles |
+| `POST` | `/api/inspect-views`, `/api/auto-align`, `/api/suggest-cavity`, `/api/auto-fit-split` | Pre-Flight 4-view inspection, alignment, cavity suggestion & auto-split |
+| `POST` | `/api/build-preview` (`/api/preview`) | Build draft/full preview atlases (LRU-cached) and issue `build_token` |
+| `POST` | `/api/raw-slice-bundle`, `/api/slice-patch/resolve` | Server-truth raw Z-slice PNGs (`lit` + `unlit`) & `preflight_sig` patch resolution |
+| `POST` | `/api/export`, `/api/batch`, `GET /api/batch/{job_id}` | Full `1.0×` production export (`C·N·E·T`, `metadata.json`, runtime) & batch jobs |
+| `POST/GET` | `/api/project/save`, `/api/project/list`, `/api/project/load/{asset_id}` | Two-layer `.ssproj` persistence |
+| `GET` | `/api/download-export/{filename}`, `/api/download-studio-zip`, `/runtime/{filename}` | Export downloads, portable studio ZIP & runtime kit serving |
 
 ### Standardized 2D Mask PNG RGBA Encoding
 All brush masks are exchanged as canonical-resolution PNG data URLs:
