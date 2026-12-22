@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v2.7 — Target Footprint Module
+ * VoxelStack Studio v2.7 — Target Footprint Module
  *
  * Standalone ES module managing RTS pixel-footprint presets, custom pixel
  * clamping (16..512), proportional slice count calculation, and DOM sync.

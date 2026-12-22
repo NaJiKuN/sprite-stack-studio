@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v3.1 — Live Atlas Sheet Inspector (C · N · E · T)
+ * VoxelStack Studio v3.1 — Live Atlas Sheet Inspector (C · N · E · T)
  *
  * Zero-network-request inspector reading already-decoded atlas Images/Canvases
  * from viewport.getAtlasInspectorData(), visualizing cell grid boundaries,

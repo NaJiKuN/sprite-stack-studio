@@ -1,4 +1,4 @@
-"""Idempotent sparse Row-RLE voxel slice patch engine (Stage 2.5) for VoxelStack Studio Pro v3.1.
+"""Idempotent sparse Row-RLE voxel slice patch engine (Stage 2.5) for VoxelStack Studio v3.1.
 
 Supports unified canonical 1.0x patching across:
   - 4-view visual-hull pipeline (`four_view`)

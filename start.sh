@@ -9,7 +9,7 @@ PORT="${VOXELSTACK_PORT:-8765}"
 URL="http://${HOST}:${PORT}"
 
 echo "=================================================="
-echo "  VoxelStack Studio Pro - Portable Local Server"
+echo "  VoxelStack Studio - Portable Local Server"
 echo "=================================================="
 
 # Resolve Python interpreter: prefer existing .venv, then active python3 with deps, else create .venv
@@ -54,6 +54,6 @@ if [[ "${NO_BROWSER:-0}" != "1" ]]; then
   ) &
 fi
 
-echo "[start] Launching VoxelStack Studio Pro at $URL"
+echo "[start] Launching VoxelStack Studio at $URL"
 echo "[info]  Press Ctrl+C to stop."
 exec "$PYTHON_BIN" -m uvicorn server:app --host "$HOST" --port "$PORT"

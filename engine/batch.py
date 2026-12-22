@@ -1,4 +1,4 @@
-"""Isolated Two-Layer Batch Exporter for VoxelStack Studio Pro."""
+"""Isolated Two-Layer Batch Exporter for VoxelStack Studio."""
 
 from __future__ import annotations
 

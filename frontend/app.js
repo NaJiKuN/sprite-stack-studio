@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v2.5 — Main Studio Application Controller
+ * VoxelStack Studio v2.5 — Main Studio Application Controller
  *
  * SINGLE SOURCE OF TRUTH:
  * The entire UI reflects ONE `.ssproj` v2 project state object:

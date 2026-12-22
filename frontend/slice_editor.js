@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v3.1 — Standalone Z-Slice Touch-Up Studio (`slice_editor.js`)
+ * VoxelStack Studio v3.1 — Standalone Z-Slice Touch-Up Studio (`slice_editor.js`)
  *
  * Isolated from editor4view.js (Voxel Slice Space vs 4-View Projection Space).
  * Server-truth raw voxel slices (alpha > 0 === vol.occ[z] bit-exact) via bounded LRU

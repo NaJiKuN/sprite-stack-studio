@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro — Interactive 4-View Inspector & Canonical Mask Studio
+ * VoxelStack Studio — Interactive 4-View Inspector & Canonical Mask Studio
  *
  * Modes:
  *  1. preflight      : Clean BG, Elevation Sky-Holes, SIDE nose, per-view (dx, dy) nudge

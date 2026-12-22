@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless CLI baker for VoxelStack Studio Pro.
+"""Headless CLI baker for VoxelStack Studio.
 
 Supports single-file baking and batch folder baking with strict two-layer
 .ssproj v2 per-asset override isolation.
@@ -424,12 +424,12 @@ def _run_batch(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cli.py",
-        description=f"VoxelStack Studio Pro v{APP_VERSION} - Headless Single & Batch Sprite-Stack Baker",
+        description=f"VoxelStack Studio v{APP_VERSION} - Headless Single & Batch Sprite-Stack Baker",
     )
     p.add_argument(
         "--version",
         action="version",
-        version=f"VoxelStack Studio Pro v{APP_VERSION}",
+        version=f"VoxelStack Studio v{APP_VERSION}",
     )
     mode = p.add_mutually_exclusive_group(required=False)
     mode.add_argument("--input", "-i", type=str, help="Path to a single 4-view sheet image (e.g. views.png)")
@@ -518,7 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _build_import_3d_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cli.py import-3d",
-        description=f"VoxelStack Studio Pro v{APP_VERSION} - Headless Direct Sculta 3D GLB Bundle Baker",
+        description=f"VoxelStack Studio v{APP_VERSION} - Headless Direct Sculta 3D GLB Bundle Baker",
     )
     p.add_argument("bundle_dir", type=str, help="Path to Sculta 3D bundle directory (model.glb + locked views)")
     p.add_argument("--out", "-o", type=str, default="./exports/cli_3d_out", help="Output directory")

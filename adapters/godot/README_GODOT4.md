@@ -1,4 +1,4 @@
-# VoxelStack Studio Pro — Godot 4.2+ Export Adapter (`SpriteStack2D`)
+# VoxelStack Studio — Godot 4.2+ Export Adapter (`SpriteStack2D`)
 
 محوّل تشغيل فوري لمحرك **Godot 4.2+** بدون أي إضافات خارجية: يدعم تكديس الشرائح الحقيقي، الظل الأرضي المُسقَط باتجاه الشمس (`Projected Ground Shadow`) بدون تغميق مزدوج، إضاءة `Normal-Map` الحية، التوهج (`Emissive`)، تبديل لون الفريق (`Team Color`)، قفل الباليت بالـ GPU عبر `Oklab` (`Oklab Palette Lock`)، الارتداد المستقل لكل وحدة، ونقاط الربط (`Sockets` + `Ray-AABB Occlusion`).
 

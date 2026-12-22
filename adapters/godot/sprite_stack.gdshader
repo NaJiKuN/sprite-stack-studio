@@ -1,6 +1,6 @@
 shader_type canvas_item;
 
-// VoxelStack Studio Pro v0.01 — Godot 4.2+ Sprite-Stack PBR & Oklab Shader
+// VoxelStack Studio v0.01 — Godot 4.2+ Sprite-Stack PBR & Oklab Shader
 // Supports per-part Normal-Map Sun, Emissive Glow, Team Color Swap,
 // GPU Oklab Palette Lock (zero dither), and optional 4n/8n Silhouette Outline.
 

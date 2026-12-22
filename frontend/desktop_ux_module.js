@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v2.9 — Desktop UX Module
+ * VoxelStack Studio v2.9 — Desktop UX Module
  *
  * Self-contained controller for v2.9 Single-DOM desktop UX:
  * - Non-modal pinnable viewport panels (Shading, Overlays) with instant RTL/LTR insets

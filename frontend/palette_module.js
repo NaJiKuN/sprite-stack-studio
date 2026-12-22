@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v2.7 — Oklab Palette Lock Module
+ * VoxelStack Studio v2.7 — Oklab Palette Lock Module
  *
  * Standalone ES module managing built-in & custom RTS palettes,
  * Oklab K-Means++ palette extraction, hex swatch parsing/editing,

@@ -1,4 +1,4 @@
-"""High-level end-to-end baking pipeline for VoxelStack Studio Pro."""
+"""High-level end-to-end baking pipeline for VoxelStack Studio."""
 
 from __future__ import annotations
 

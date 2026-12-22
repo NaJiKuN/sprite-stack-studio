@@ -1,11 +1,11 @@
 /**
- * VoxelStack Studio Pro — Bilingual i18n Dictionary (Arabic RTL default / English LTR)
+ * VoxelStack Studio — Bilingual i18n Dictionary (Arabic RTL default / English LTR)
  * Zero external dependencies. Clean technical CAD/RTS terminology.
  */
 
 export const I18N = {
   ar: {
-    app_title: "VoxelStack Studio Pro",
+    app_title: "VoxelStack Studio",
     app_subtitle: "استوديو تحويل الصفائح إلى طبقات فوكسل",
     no_asset: "اختر أصلاً للبدء",
     preset_label: "قالب الفئة",
@@ -762,7 +762,7 @@ export const I18N = {
     slice_resolved_rescale: "تمت إعادة قياس الرقع نسبياً"
   },
   en: {
-    app_title: "VoxelStack Studio Pro",
+    app_title: "VoxelStack Studio",
     app_subtitle: "4-View to Voxel Sprite-Stack Studio",
     no_asset: "Select an asset to begin",
     preset_label: "Preset",

@@ -2,7 +2,7 @@
 class_name SpriteStack2D
 extends Node2D
 
-## VoxelStack Studio Pro v0.01 — Godot 4.2+ Sprite-Stack Runtime & @tool Node.
+## VoxelStack Studio v0.01 — Godot 4.2+ Sprite-Stack Runtime & @tool Node.
 ## Renders multi-part articulated sprite stacks with GPU PBR shading (normal sun,
 ## emissive glow, team color swap, Oklab palette lock), projected directional
 ## ground shadows without overlap banding, per-instance recoil, and 3D Ray-AABB

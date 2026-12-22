@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v0.01 — Zero-Dependency RTS Sprite-Stack Runtime Kit
+ * VoxelStack Studio v0.01 — Zero-Dependency RTS Sprite-Stack Runtime Kit
  *
  * Clean ES6 module usable directly in browsers (`<script type="module">`) and
  * importable in Node.js (for automated verification of easing, silhouette

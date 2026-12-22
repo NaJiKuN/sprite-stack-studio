@@ -654,7 +654,7 @@ def write_glb_meshes(
 
     _pad4(bin_buf)
     gltf: dict[str, Any] = {
-        "asset": {"version": "2.0", "generator": "VoxelStack Studio Pro v2.4"},
+        "asset": {"version": "2.0", "generator": "VoxelStack Studio v0.01"},
         "scene": 0,
         "scenes": [{"nodes": list(range(len(nodes)))}],
         "nodes": nodes,

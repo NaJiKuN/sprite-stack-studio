@@ -1,4 +1,4 @@
-# VoxelStack Studio Pro v0.01
+# VoxelStack Studio v0.01
 
 A portable, zero-framework **WYSIWYG 2.5D Sprite-Stacking Studio, PBR Slice Baker & RTS Runtime Kit** for isometric / top-down 2D games (buildings, turrets, armor, infantry, aircraft, naval units, and props).
 

@@ -1,4 +1,4 @@
-"""FastAPI backend server for VoxelStack Studio Pro.
+"""FastAPI backend server for VoxelStack Studio.
 
 Serves the bilingual WYSIWYG Web Studio frontend and exposes the REST API for:
 - Built-in 48-asset faction library + drag-and-drop sheet uploads
@@ -121,7 +121,7 @@ VIEW_ORDER = ("top", "side", "front", "back")
 # ---------------------------------------------------------------------------
 
 app = FastAPI(
-    title="VoxelStack Studio Pro",
+    title="VoxelStack Studio",
     version=APP_VERSION,
     description="WYSIWYG 2D Sprite-Stacking Studio & Direct 3D Mesh PBR Slice Baker",
 )

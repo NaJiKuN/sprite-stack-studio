@@ -1,4 +1,4 @@
-"""VoxelStack Studio Pro Core Engine package."""
+"""VoxelStack Studio Core Engine package."""
 
 from pathlib import Path
 

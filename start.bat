@@ -10,7 +10,7 @@ if "%PORT%"=="" set "PORT=8765"
 set "URL=http://%HOST%:%PORT%"
 
 echo ==================================================
-echo   VoxelStack Studio Pro - Portable Local Server
+echo   VoxelStack Studio - Portable Local Server
 echo ==================================================
 
 set "PYTHON_BIN="
@@ -72,7 +72,7 @@ if not %ERRORLEVEL%==0 (
 )
 
 :launch
-echo [start] Launching VoxelStack Studio Pro at %URL%
+echo [start] Launching VoxelStack Studio at %URL%
 echo [info]  Press Ctrl+C to stop.
 
 if not "%NO_BROWSER%"=="1" (

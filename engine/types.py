@@ -1,4 +1,4 @@
-"""Shared data structures and serialization helpers for VoxelStack Studio Pro."""
+"""Shared data structures and serialization helpers for VoxelStack Studio."""
 
 from __future__ import annotations
 

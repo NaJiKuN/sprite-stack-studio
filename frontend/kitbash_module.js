@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro v2.7 — Duplicate, Mirror X & Persistent Kitbash Module
+ * VoxelStack Studio v2.7 — Duplicate, Mirror X & Persistent Kitbash Module
  *
  * Standalone ES module managing:
  * - Layer duplication & axis-aware Mirror X (flips Y/Z motion direction, keeps X)

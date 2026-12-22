@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio Pro — WYSIWYG 360° 2D Sprite-Stacking Viewport Engine (v2.2)
+ * VoxelStack Studio — WYSIWYG 360° 2D Sprite-Stacking Viewport Engine (v2.2)
  *
  * GOLDEN RULE: Renders the ACTUAL generated PNG slices stacked slice-by-slice
  * bottom-to-top on HTML5 Canvas 2D with true sprite-stacking Z-offset,

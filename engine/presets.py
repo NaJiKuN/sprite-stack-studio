@@ -1,4 +1,4 @@
-"""Category pipeline presets and quick-split part templates for VoxelStack Studio Pro."""
+"""Category pipeline presets and quick-split part templates for VoxelStack Studio."""
 
 from __future__ import annotations
 

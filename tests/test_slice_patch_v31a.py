@@ -1,4 +1,4 @@
-"""Batch 3.1a verification suite for VoxelStack Studio Pro v3.1 Z-Slice Touch-Up engine."""
+"""Batch 3.1a verification suite for VoxelStack Studio v3.1 Z-Slice Touch-Up engine."""
 
 from __future__ import annotations
 
