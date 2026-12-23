@@ -1,12 +1,34 @@
 # VoxelStack Studio v1.2.1
 
-A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` PNG Sprite-Stacking + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK** and **WebGL2 Reference Runtime**.
+A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` PNG Sprite-Stacking + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK**, a **WebGL2 Reference Runtime**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction Pipeline (`vscsg/1`)**.
 
-Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **MagicaVoxel `.vox` files**, or **Sculta 3D `.glb` bundles** into either classic sprite-stack atlases (`Path A`) or compact binary **`.vsvox` v1** voxel volumes (`Path B`) with exact Chebyshev $L_\infty$ distance fields, `2×RGBA8` View-Relative LRU Impostors, `6-DOF` articulated ray-marching, unified sun-relative surface-voxel shadows, depth-directed `EntityID` pixel outlines, ground-plane texel-snapped camera presentation, and `9/9` Strategic Zoom Icon Melt.
+Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`) or compact binary **`.vsvox` v1** voxel volumes (`Path B`) with exact Chebyshev $L_\infty$ distance fields, `2×RGBA8` View-Relative LRU Impostors, `6-DOF` articulated ray-marching, unified sun-relative surface-voxel shadows, depth-directed `EntityID` pixel outlines, ground-plane texel-snapped camera presentation, and `9/9` Strategic Zoom Icon Melt.
 
 ---
 
-## Two Production Rendering Paths
+## Table of Contents
+
+- [Dual-Mode Architecture Overview](#dual-mode-architecture-overview)
+- [Release Milestones (`v1.0` → Latest)](#release-milestones-v10--latest)
+- [Quick Start](#quick-start)
+- [Complete Feature Catalog & Examples](#complete-feature-catalog--examples)
+  - [1. Classic 4-View Orthographic Baking (`Path A` + `Path B` Dual Export)](#1-classic-4-view-orthographic-baking-path-a--path-b-dual-export)
+  - [2. MagicaVoxel `.vox` & Sculta 3D `.glb` Pipelines + `.vsvox.json` Manifest](#2-magicavoxel-vox--sculta-3d-glb-pipelines--vsvoxjson-manifest)
+  - [3. Single-Image 360° Inverse Reconstruction (`vscsg/1`, `build-csg`, `refine-ref`)](#3-single-image-360-inverse-reconstruction-vscsg1-build-csg-refine-ref)
+  - [4. Binary `.vsvox` v1 Codec, Exact Chebyshev $L_\infty$ DF, 16-Entry `MaterialLUT` & Z-Cutaway](#4-binary-vsvox-v1-codec-exact-chebyshev-l_infty-df-16-entry-materiallut--z-cutaway)
+  - [5. Godot 4.3+ Drop-In AI-Native SDK (`install-sdk`, `VoxelViewportRig`, RD Compute)](#5-godot-43-drop-in-ai-native-sdk-install-sdk-voxelviewportrig-rd-compute)
+  - [6. 6-DOF Articulated Physics, Closed-Form `ChassisSpringODE`, Recoil & 3D Sockets](#6-6-dof-articulated-physics-closed-form-chassisspringode-recoil--3d-sockets)
+  - [7. HeightMap Terrain, Unified Shadows, Depth-Directed Outlines, Camera & RTS Picking](#7-heightmap-terrain-unified-shadows-depth-directed-outlines-camera--rts-picking)
+  - [8. Strategic Zoom Icon Melt (`9/9` — Godot 4 & WebGL2)](#8-strategic-zoom-icon-melt-99--godot-4--webgl2)
+  - [9. WebGL2 Path B Reference Runtime & FastAPI REST API](#9-webgl2-path-b-reference-runtime--fastapi-rest-api)
+- [Live Studio Visual Showcase](#live-studio-visual-showcase)
+- [Verification & Automated Test Matrix](#verification--automated-test-matrix)
+- [Directory Structure](#directory-structure)
+- [Versioning Policy](#versioning-policy)
+
+---
+
+## Dual-Mode Architecture Overview
 
 | Feature | **Path A — Sprite-Stacking** (`SpriteStack2D` / Canvas2D) | **Path B — `.vsvox` Hybrid Voxel Engine** (`Godot 4.3+ RD Compute` & `WebGL2`) |
 | :--- | :--- | :--- |
@@ -14,53 +36,411 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
 | **Primary Runtime** | `runtime/sprite_stack_runtime.js`, `adapters/godot/SpriteStack2D.gd` | `adapters/godot/voxel_path_b/` (Drop-In SDK), `runtime/voxel_gl_runtime.js` (WebGL2) |
 | **Rendering Architecture** | Stacked 2D slice layers + lazy angle cache | **Bucketed `2048²` LRU Impostor Atlas** (`1` instanced draw/page) + **Strict Single-Axis 3D DDA + Exact $L_\infty$ Jump** (`1` instanced OBB draw/part type) |
 | **Articulation & Physics** | Z-yaw + pre-baked X/Y frames | Full **6-DOF Quaternion Hierarchy** (`hull -> turret -> gun`), Gate 4.1 barrel recoil, **Closed-Form Exact `ChassisSpringODE`** (`20 / 60 / 144 Hz` cross-FPS determinism, `Squat & Dive`, monotonic Lyapunov `Spring Sleep`, `80%` Zero-Gimbal Gyro-Stabilizer) |
-| **Shadows, Outlines & Pixel Purity** | Directional projected ground shadow | **Sun-Relative `R8` Surface-Voxel Shadow Atlas** (`0%` camera-turn invalidation) -> unified `RG16F/RG8` MAX shadow mask (`+Z_w·k_throw`), **0-Frame Linear HDR `7-bit Slot + 1-bit Select` Depth-Directed Outlines** (crisp borders inside multi-selected squads, `0` front-unit eating), & **Ground-Plane Texel-Snapped Camera + Sharp-Bilinear AA** (`0%` pixel/shadow swim) |
-| **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) -> **`0` voxel parts drawn, `150–400` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes)** |
+| **Shadows, Outlines & Pixel Purity** | Directional projected ground shadow | **Sun-Relative `R8` Surface-Voxel Shadow Atlas** (`0%` camera-turn invalidation) → unified `RG16F/RG8` MAX shadow mask (`+Z_w·k_throw`), **0-Frame Linear HDR `7-bit Slot + 1-bit Select` Depth-Directed Outlines** (crisp borders inside multi-selected squads, `0` front-unit eating), & **Ground-Plane Texel-Snapped Camera + Sharp-Bilinear AA** (`0%` pixel/shadow swim) |
+| **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) → **`0` voxel parts drawn, `150–400` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes)** |
 | **AI-Native SDK & Large Loads (`V8`)** | Instant PNG decode | `128×128×96` RG8 building loads in **`< 5 ms`** via C++ `zlib` (zero `GDExtension`), `123`-line **`LLM_CONTRACT.md`**, warn-once self-repairing diagnostics, & closed-loop **`rig.run_scene_audit()`** |
+
+---
+
+## Release Milestones (`v1.0` → Latest)
+
+| Release / Commit | Key Capabilities Delivered |
+| :--- | :--- |
+| **`v1.0` (`c3fd3b1`)** | Dual-mode `.vsvox` v1 codec (`RG8/RGBA8` + `df_zlib` + `MaterialLUT`), exact Chebyshev $L_\infty$ DF, WebGL2 Path B runtime (`runtime/voxel_gl_runtime.js` + `/runtime/path_b_demo.html`), `/api/vsvox/{build_token}`, and base Godot 4 adapter. |
+| **`v1.1` (`5393a80`)** | Godot 4.3+ `RenderingDevice` GLSL 450 Compute Baker (`2×RGBA8` Impostors, `R8` Sun-Relative Shadows, unified `RG16F` mask), `CompositorEffect` outline, `20-float` packed `MultiMesh`, `ChassisSpringODE`, and physical RTS Vertical Slice (`G1–G5`). |
+| **`v1.2` (`b4812d7`)** | Phase 4A **`9/9` Strategic Zoom Icon Melt** (`0.32 s`, `0.42/0.48` hysteresis, `icon_class` shapes) in both Godot 4 & WebGL2, plus **`Squat & Dive`** longitudinal acceleration/braking pitch coupling (`G6`). |
+| **`v1.2.1` (`1481e90`)** | AI-native Drop-In SDK (`cli.py install-sdk`, `LLM_CONTRACT.md`), `VoxelViewportRig` (`0-Frame` linear HDR `EntityID`, ground-plane texel-snapped camera + Sharp-Bilinear AA, `Ray-March + 8-step Bisection` terrain pick, `run_scene_audit()`), lazy `7-bit` Slot + `1-bit` Select depth-directed outlines, closed-form cross-FPS `ChassisSpringODE`, `get_asset_schema()`, `resolve_sockets_world_vs()`, and warn-once diagnostics (`G7–G8` + `G8-VK`). |
+| **Post-`v1.2.1` (`c455821`)** | Pure NumPy+Pillow **`vscsg/1` Parametric CSG DSL** & **Closed-Loop 360° Inverse Reconstruction** (`cli.py build-csg`, `cli.py refine-ref`, `docs/AI_MODEL_BUILDER_CONTRACT.md`), solid-hull `direct_contact` roof-inpaint fix in `engine/splitter.py`, and lazy shader initialization fix in `VoxelWorldBatch3D.gd` for assets registered before `_ready()`. |
 
 ---
 
 ## Quick Start
 
-### 1. Launch the Portable Web Studio (WYSIWYG Baker + Live Path B Lab)
+### 1. Launch the Portable Web Studio & Interactive Labs
 ```bash
 pip install -r requirements.txt
 uvicorn server:app --host 127.0.0.1 --port 8765
 ```
-Open `http://127.0.0.1:8765` (Arabic RTL / English LTR toggle), or launch the standalone WebGL2 Path B Lab at `http://127.0.0.1:8765/path_b_demo.html`.
+- **Main Studio (RTL Arabic / LTR English):** `http://127.0.0.1:8765`
+- **Path B WebGL2 Hybrid RTS Lab (150 units):** `http://127.0.0.1:8765/runtime/path_b_demo.html`
+- **Path A Canvas2D Sprite-Stack Sandbox:** `http://127.0.0.1:8765/runtime/runtime_demo.html`
 
-### 2. Install the Godot 4.3+ Drop-In SDK into Your Game Project (LLM-Ready!)
+### 2. Install the Godot 4.3+ Drop-In SDK into Your Game Project
 ```bash
 python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean
 ```
-This copies the clean, self-contained `voxel_path_b/` SDK (`0` hardcoded `res://` paths — including `VoxelViewportRig.gd`, `VoxelWorldBatch3D.gd`, `VoxelRDComputeBaker.gd`, `rd/*.glsl`, `HeightMapTerrain.gd`, `ChassisSpringODE.gd`, and the `123`-line **`LLM_CONTRACT.md`**) and prints the 2-line `AGENTS.md` pointer for AI coding agents. Verify any generated Godot project headlessly (compilation + 3 live `_physics_process`/`render_frame` frames + `rig.run_scene_audit()`) with:
+
+### 3. Open or Verify the Included Godot 4.3+ / 4.4+ Vertical Slice
 ```bash
+# Interactive project
+godot --path adapters/godot
+
+# Automated verification suite G1–G8 (headless) or live Vulkan (G1–G8 + G8-VK)
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
+```
+
+---
+
+## Complete Feature Catalog & Examples
+
+### 1. Classic 4-View Orthographic Baking (`Path A` + `Path B` Dual Export)
+
+Bake a horizontal 4-view orthographic sheet (`TOP | SIDE | FRONT | BACK`) with optional **Photo-Hull upper-tier carving**, **auto-aligned front/back**, **automatic articulated part splitting** (`defense_turret`, `heli_rotors`, `warship_guns`), **faction team-color presets** (`atc`, `vid`, `hfs`), and **dual Path A + Path B export** (`metadata.json` + `.vsvox` + `.vsvox.json`).
+
+**Example — Headless CLI bake:**
+```bash
+# Inspect all built-in RTS presets and faction team presets
+python3 cli.py --list-presets
+
+# Bake 4-view sheet -> Path A PNG atlases + Path B .vsvox (with precomputed Chebyshev DF)
+python3 cli.py --input tank_views.png \
+  --preset defense \
+  --asset-id prism_turret \
+  --out ./exports/prism_turret \
+  --format dual \
+  --auto-split defense_turret \
+  --faction-team atc \
+  --precompute-df on \
+  --photo-hull \
+  --clean-bg
+```
+
+**Example — Path A Godot 4.2+ `SpriteStack2D` usage (`adapters/godot/SpriteStack2D.gd`):**
+```gdscript
+extends Node2D
+
+@onready var unit: SpriteStack2D = $SpriteStack2D
+
+func _ready() -> void:
+	if unit.load_manifest("res://assets/prism_turret/metadata.json") != OK:
+		return
+	unit.use_team_color = true
+	unit.team_color = Color(0.18, 0.77, 0.84)
+	unit.dynamic_sun = true
+	unit.sun_az_deg = 45.0
+	unit.sun_elev_deg = 55.0
+	unit.shadow_mode = 0 # 0 = Projected, 1 = Oval, 2 = Off
+
+func fire() -> void:
+	var fired: Array[Dictionary] = unit.trigger_fire("", "main")
+	for hit in fired:
+		if not hit["occluded"]:
+			print("Muzzle @ ", hit["position"], " angle=", hit["screen_angle"])
+	var exhaust: Dictionary = unit.get_socket_screen_pos("exhaust_l")
+	if not exhaust.is_empty():
+		print("Exhaust depth=", exhaust["depth"])
+```
+
+---
+
+### 2. MagicaVoxel `.vox` & Sculta 3D `.glb` Pipelines + `.vsvox.json` Manifest
+
+Convert MagicaVoxel `.vox` files (single or batch directory, with optional `--sockets-json`) or multi-part Sculta 3D `.glb` bundles directly into lean **`.vsvox` v1** binaries plus an **anti-hallucination `<asset>.vsvox.json` manifest** recording exact `part_ids`, `socket_ids`, `grid_size`, `pivot_xyz`, and `attach_xyz`.
+
+**Example — CLI conversion:**
+```bash
+# Single .vox file (or directory) with custom 3D sockets JSON
+python3 cli.py import-vox path/to/tank.vox \
+  --out ../my_rts_game/assets \
+  --preset armor \
+  --format vsvox \
+  --precompute-df on \
+  --sockets-json sockets.json
+
+# Multi-part Sculta 3D .glb bundle (model.glb + part_metadata.json)
+python3 cli.py import-3d path/to/glb_bundle \
+  --out ../my_rts_game/assets \
+  --preset armor \
+  --format vsvox \
+  --precompute-df on
+```
+
+**Example — Generated `.vsvox.json` manifest excerpt (`adapters/godot/vertical_slice/assets/grizzly_v2.vsvox.json`):**
+```json
+{
+  "schema": "vsvox-manifest/1",
+  "file": "grizzly_v2.vsvox",
+  "bytes": 17441,
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "part_ids": ["grizzly-hull", "grizzly-turret", "grizzly-gun-0"],
+  "socket_ids": ["muzzle_0", "headlight_l", "headlight_r"]
+}
+```
+
+---
+
+### 3. Single-Image 360° Inverse Reconstruction (`vscsg/1`, `build-csg`, `refine-ref`)
+
+Turn a single orthographic pixel-art sprite or perspective concept-art image into a **360°-consistent, 6-DOF articulated `.vsvox`** using pure `Python + NumPy + Pillow` (zero PyTorch/CUDA dependencies). See [docs/AI_MODEL_BUILDER_CONTRACT.md](docs/AI_MODEL_BUILDER_CONTRACT.md) for the full LLM authoring contract (`85` lines).
+
+Key features included:
+- **Parametric `vscsg/1` CSG DSL (`engine/csg_voxel.py`):** 8 mechanical primitives (`box`, `chamfer_box`, `wedge`, `cylinder`, `tube`/`capsule`, `polygon_extrude`, `sphere`/`ellipsoid`, `voxel_list`), self-repairing `csg_validate()`, `roof_locked` turret attachment, dynamic local bounds (zero clipping), and 3D 6-connected floating-dust checks (`--drop-floating`).
+- **Inverse Reference Engine (`engine/inverse_ref.py`):** harmonic-free **Grid-Phase Variance Minimization** pixel-scale detection, 3-condition thin-safe `strip_painted_outline` (keeps `1 px` antennas, avoids stripping dark treads), vectorized **`Per-Part OBB 3D DDA`** rendering (zero cracks at `45°`), **`Huber-Chamfer`** pose registration, balanced coordinate-descent fitting with interior **`EdgeChamfer`** + exact set-theoretic `-yaw_ref` (`Excess-Only` for rotated turrets & side radars), normalized **Linear-RGB de-lighting** (`a + g = 1.0`) with cast-shadow ghost inpainting & `Zero-AO²`, and a **4-panel `critic_sheet.png` (`REF | RENDER | DIFF | 360°`) + `diff_audit.json`**.
+- **Fixed Solid-Hull Roof Inpainting (`engine/splitter.py`):** updates `albedo_ao_rgb` and `material_ids` across ALL `direct_contact | hollow_cap | reinforce` voxels so solid hulls never show black `(0, 0, 0)` turret rings when the turret rotates.
+
+**Example — Minimal `vscsg/1` JSON (`tank.vscsg.json`):**
+```json
+{
+  "schema": "vscsg/1",
+  "asset_id": "light_tank",
+  "canonical_dz": 1.0,
+  "default_elev_deg": 42.8,
+  "parts": [
+    {
+      "id": "hull", "parent_id": null, "attach_xyz": [0, 0, 0], "mirror_x": true,
+      "ops": [
+        {"type": "chamfer_box", "min": [-11, -16, 1], "max": [11, 16, 9], "chamfer_xy": 2, "chamfer_z": 1, "color": "#c8d0d8", "color_tag": "armor", "material_id": 1},
+        {"type": "box", "min": [8, -17, 0], "max": [13, 17, 7], "mirror_x": true, "color": "#1a1f26", "color_tag": "treads", "material_id": 3}
+      ]
+    },
+    {
+      "id": "turret", "parent_id": "hull", "attach_xyz": [0, -1, 9], "attach_mode": "roof_locked", "mirror_x": true,
+      "ops": [
+        {"type": "chamfer_box", "min": [-6, -7, 0], "max": [6, 6, 6], "chamfer_xy": 2, "chamfer_z": 1, "color": "#a8b4c0", "color_tag": "turret", "material_id": 1}
+      ]
+    },
+    {
+      "id": "gun", "parent_id": "turret", "attach_xyz": [0, 6, 3], "mirror_x": true,
+      "ops": [
+        {"type": "tube", "p0": [0, 0, 0], "p1": [0, 14, 0], "radius": 1.4, "color": "#38404a", "color_tag": "barrel", "material_id": 1}
+      ]
+    }
+  ],
+  "sockets": [
+    {"id": "muzzle_0", "parent_id": "gun", "kind": "muzzle", "local_offset_px": [0, 14], "local_z_px": 0, "fire_group": "main"}
+  ]
+}
+```
+
+**Example — CLI commands (`build-csg` & `refine-ref`):**
+```bash
+# 1) Orthographic pixel-art reference -> auto scale + thin-safe outline strip + numeric fit + de-light
+python3 cli.py build-csg tank.vscsg.json \
+  --ref sprite_ref.png \
+  --out ./out_ortho \
+  --fit --project-colors --strip-outline auto --projection ortho --drop-floating
+
+# 2) Perspective concept-art reference -> upfront W_proj x H_proj sizing + fit + de-light
+python3 cli.py build-csg railgun.vscsg.json \
+  --ref concept_tank.png \
+  --out ./out_persp \
+  --fit --project-colors --projection perspective --target-size 34x44x22 --drop-floating
+
+# 3) Refine an imported .glb/.vox/.vsvox (Pose -> Bounded u_sym Carve -> De-Light -> Splitter -> .vsvox)
+python3 cli.py refine-ref raw_model.vox \
+  --ref sprite_ref.png \
+  --out ./out_refined \
+  --split auto --mirror-x --max-carve 2
+```
+
+---
+
+### 4. Binary `.vsvox` v1 Codec, Exact Chebyshev $L_\infty$ DF, 16-Entry `MaterialLUT` & Z-Cutaway
+
+Store each part in compact `RG8` (`<= 65,279` skin voxels) or auto-upgraded `RGBA8` `Grid3D` paired with a `2×RGBA8` `SkinTable` (albedo+AO, octahedral 8+8-bit normals `< 0.5°` max error, team/emissive/material bits) and precomputed `zlib` Chebyshev $L_\infty$ distance field (`0` error vs brute force, `< 5 ms` Godot load for `128×128×96`).
+
+**Example — Python encoding, decoding & DF API:**
+```python
+import json
+from pathlib import Path
+from engine.csg_voxel import compile_csg_spec, compiled_csg_to_vsvox_bytes
+from engine.distance_field import compute_chebyshev_df_3d
+from engine.vsvox import decode_vsvox, write_vsvox_file, write_vsvox_manifest
+
+spec = json.loads(Path("tank.vscsg.json").read_text(encoding="utf-8"))
+bundle = compile_csg_spec(spec, drop_floating=True)
+payload = compiled_csg_to_vsvox_bytes(bundle, precompute_df="on", has_true_underside=True)
+
+vs_path = write_vsvox_file("out/light_tank.vsvox", payload)
+manifest = write_vsvox_manifest(vs_path, payload)
+
+decoded = decode_vsvox(payload, build_gpu_grids=True)
+df_u8 = compute_chebyshev_df_3d(decoded["parts"][0]["occ"], max_dist=255)
+print("Parts:", manifest["part_ids"], "Max DF:", int(df_u8.max()))
+```
+
+**Example — Live building Z-Cutaway & construction Re-stack entity properties (Godot 4):**
+```gdscript
+var factory_ent := {
+	"id": "bldg_power_1",
+	"asset_id": "power_factory",
+	"pos_vs": Vector3(64.0, 32.0, 0.0),
+	"is_static_building": true,
+	"cutaway_z": 28.0,       # Expose interior (v == 0) above Z=28 (-1.0 = off)
+	"restack_spacing": 0.72, # Animate construction / collapse (1.0 = normal)
+}
+```
+
+---
+
+### 5. Godot 4.3+ Drop-In AI-Native SDK (`install-sdk`, `VoxelViewportRig`, RD Compute)
+
+Install the self-contained SDK (`0` hardcoded `res://` paths — works on `Forward+ / Mobile` with GLSL 450 `RenderingDevice` Compute shaders, `Compatibility` fallback, and `--headless`) and give AI coding agents the `123`-line [LLM_CONTRACT.md](adapters/godot/voxel_path_b/LLM_CONTRACT.md).
+
+**Example — Install, wire `AGENTS.md`, and run headless CI self-audit:**
+```bash
+python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean
+
+# Add these 2 lines to your game repo's AGENTS.md / CLAUDE.md:
+# - Voxel rendering & physics use the VoxelStack Path B Drop-In SDK at `addons/voxel_path_b/`.
+# - ALWAYS read `addons/voxel_path_b/LLM_CONTRACT.md` BEFORE editing any scene, camera, unit, or shader.
+
 godot --headless --quit-after 3 --path ../my_rts_game
 ```
 
-### 3. Convert MagicaVoxel `.vox` or 3D `.glb` Assets to `.vsvox` + `.vsvox.json`
-```bash
-# Single .vox file or batch directory -> .vsvox + anti-hallucination .vsvox.json manifest
-python3 cli.py import-vox path/to/tank.vox --out ../my_rts_game/assets --preset armor
+**Example — Minimal working `VoxelViewportRig` scene (`~28` lines, GDScript):**
+```gdscript
+extends Control
 
-# Sculta multi-part 3D .glb bundle -> .vsvox + .vsvox.json
-python3 cli.py import-3d path/to/glb_bundle --out ../my_rts_game/assets --preset armor --format vsvox
+const _Rig := preload("res://addons/voxel_path_b/VoxelViewportRig.gd")
+const _Terrain := preload("res://addons/voxel_path_b/HeightMapTerrain.gd")
 
-# Classic 4-view orthographic sprite sheet -> Dual Path A + Path B export
-python3 cli.py --input views.png --preset defense --out ./out --format dual
+var rig: Control
+var terrain: MeshInstance3D
+var lighting := {"sun_az_deg": 315.0, "sun_el_deg": 52.0}
+
+func _ready() -> void:
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	rig = _Rig.new()
+	add_child(rig)
+	rig.ensure_initialized()
+	terrain = _Terrain.new()
+	rig.attach_terrain(terrain)
+
+	rig.batch.register_vsvox_asset("grizzly", "res://assets/grizzly_v2.vsvox")
+	var schema: Dictionary = rig.batch.get_asset_schema("grizzly")
+	print("Parts: ", schema["part_ids"], " Sockets: ", schema["socket_ids"])
+
+	# Always attach 3D VFX / projectiles via rig.add_world_node() (Layer 1)
+	var fx := GPUParticles3D.new()
+	rig.add_world_node(fx)
+	rig.set_camera(Vector3.ZERO, 0.0, 1.0, 42.8)
+
+func _process(delta: float) -> void:
+	var ents := [{"id": "u_01", "asset_id": "grizzly", "pos_vs": Vector3.ZERO, "use_team": true, "team_color": Color(0.95, 0.76, 0.16)}]
+	var stats: Dictionary = rig.render_frame(ents, lighting, minf(delta, 0.05))
+	if stats.get("debug_warnings", 0) > 0:
+		print(rig.run_scene_audit(ents, lighting))
 ```
 
-### 4. Run the Godot 4.3+ Physical RTS Vertical Slice & Verification Gates (`G1–G8`)
+---
+
+### 6. 6-DOF Articulated Physics, Closed-Form `ChassisSpringODE`, Recoil & 3D Sockets
+
+`ChassisSpringODE.gd` uses an exact **closed-form exponential-trig propagator** (`0.0000000°` drift across `20 / 60 / 144 Hz`), monotonic **Lyapunov `Spring Sleep`**, **`Squat & Dive`** pitch torque from longitudinal acceleration/braking, **`80%` Zero-Gimbal Gyro-Stabilization**, and Gate 4.1 recoil along the child barrel's own frame (`R(q_world^(c))`). Query exact muzzle/exhaust/light positions straight from `.vsvox` via `resolve_sockets_world_vs()`.
+
+**Example — Physics step, Squat & Dive, recoil impulse & socket query (GDScript):**
+```gdscript
+const _ODE := preload("res://addons/voxel_path_b/ChassisSpringODE.gd")
+var tank := _ODE.new()
+
+func _physics_process(delta: float) -> void:
+	# longitudinal_accel > 0 -> nose lifts (Squat); < 0 -> nose dives (Dive)
+	var accel_vs: float = -45.0 # braking
+	tank.step_physics(delta, Callable(terrain, "sample_height"), accel_vs)
+
+func fire_main_cannon() -> void:
+	tank.apply_recoil_impulse(2.4)
+	var ent: Dictionary = tank.to_batch_entity(
+		"tank_01", "grizzly", Color(0.22, 0.56, 0.96), true, true,
+		"grizzly-turret", "grizzly-gun-0"
+	)
+	for sock in rig.batch.resolve_sockets_world_vs("grizzly", ent):
+		if str(sock["id"]) == "muzzle_0":
+			spawn_shell(sock["world_pos_gd"], sock["world_dir_gd"])
+```
+
+---
+
+### 7. HeightMap Terrain, Unified Shadows, Depth-Directed Outlines, Camera & RTS Picking
+
+- **`HeightMapTerrain.gd`:** analytical $O(1)$ height sampling + `set_height_grid()` / `load_from_heightmap_image()` with automatic `mesh_rebuilt` sync to the `EntityID` mirror.
+- **Unified `RG16F` Shadows & Multi-Select Outlines:** grounded casters write `G = 0` (zero self-shadow acne); elevated aircraft (`caster_layer: 1`) write `G = altitude` to darken roofs underneath. `EntityID` packs a lazy collision-free **`7-bit` slot (`1..127`) + `1-bit` select flag (`bit 7 = 128`)** for crisp depth-directed green borders even inside multi-selected squads (`0` front-unit eating).
+- **Texel-Snapped Camera & Unconditional Picking:** ground-plane texel snapping (`c_render.z ≡ c.z`) eliminates shadow/pixel swim; `Sharp-Bilinear AA` prevents fat-pixel crawling on non-integer displays (`720p`/`1440p`); `screen_to_ground_vs()` uses 1D Ray-March + 8-step Bisection (`< 0.02` vox on `60°` cliffs); `pick_entity_at_screen()` disambiguates overlapping units (e.g. Gunship over Tank) by highest `d_cam`.
+
+**Example — Custom terrain, mouse pan, cliff pick & box-select (GDScript):**
+```gdscript
+# 1. Load custom heightmap (auto-updates EntityID mirror via terrain.mesh_rebuilt)
+terrain.load_from_heightmap_image(height_img, 48.0, 8.0, 0.0)
+
+# 2. Smooth ground-plane camera pan (delta_px from InputEventMouseMotion.relative)
+var pan_xy: Vector2 = rig.screen_delta_to_world_pan(delta_px)
+cam_center_vs -= Vector3(pan_xy.x, pan_xy.y, 0.0)
+rig.set_camera(cam_center_vs, cam_yaw_rad, cam_zoom, 42.8)
+
+# 3. Exact terrain intersection & camera-depth-sorted unit picking / box select
+var ground_pt: Vector3 = rig.screen_to_ground_vs(mouse_pos, Callable(terrain, "sample_height"))
+var hit_ent: Dictionary = rig.pick_entity_at_screen(mouse_pos, entities)
+var squad: Array[Dictionary] = rig.query_entities_in_rect(drag_rect, entities)
+```
+
+---
+
+### 8. Strategic Zoom Icon Melt (`9/9` — Godot 4 & WebGL2)
+
+Zooming out past `0.42` smoothly dissolves 3D models into crisp procedural tactical icons over **`0.32 s`** (`0.42 / 0.48` hysteresis prevents edge chatter): **`0` voxel parts drawn, `150–400` units in `1` Instanced Icon Draw Call (`<= 4` total frame DCs, `0` new LRU bakes)**. Supports distinct icon classes (`0 = "armor"`, `1 = "aircraft"`, `2 = "building"`).
+
+**Example — Triggering strategic icon melt (Godot 4 & WebGL2):**
+```gdscript
+# Godot 4: pass icon_class optionally (auto-inferred from caster_layer / is_static_building)
+var ents := [
+	{"id": "tank_1", "asset_id": "grizzly", "pos_vs": Vector3(-20, 0, 0), "icon_class": 0},
+	{"id": "heli_1", "asset_id": "gunship", "pos_vs": Vector3(0, 0, 48), "caster_layer": 1, "icon_class": 1},
+	{"id": "hq_1",   "asset_id": "power_factory", "pos_vs": Vector3(40, 0, 0), "is_static_building": true, "icon_class": 2},
+]
+rig.set_camera(Vector3.ZERO, 0.0, 0.35, 42.8) # <= 0.42 melts all units in 0.32 s
+```
+
+```js
+// WebGL2 / Node.js: standalone hysteresis controller (runtime/voxel_gl_runtime.js)
+import { StrategicIconController } from "./runtime/voxel_gl_runtime.js";
+
+const iconCtrl = new StrategicIconController();
+iconCtrl.step(0.35, 0.16); // meltRaw -> 0.50 (mid-dissolve, suppresses new LRU bakes)
+iconCtrl.step(0.35, 0.20); // meltRaw -> 1.00 (0 voxel parts drawn, 1 icon draw call)
+```
+
+---
+
+### 9. WebGL2 Path B Reference Runtime & FastAPI REST API
+
+**Example — Embedding `VoxelGLRenderer` (`runtime/voxel_gl_runtime.js`):**
+```js
+import { createProceduralVsvoxAsset } from "./runtime/vsvox_loader.js";
+import { VoxelGLRenderer } from "./runtime/voxel_gl_runtime.js";
+
+const canvas = document.getElementById("gl-canvas");
+const renderer = new VoxelGLRenderer(canvas, { shaderBaseUrl: "./runtime/shaders" });
+await renderer.init();
+renderer.registerAsset("tank", createProceduralVsvoxAsset("tank"));
+
+const tel = renderer.renderFrame({
+  entities: [{ id: "t_0", assetId: "tank", x: 0, y: 0, z: 0, yawRad: 0.78, useTeam: true, teamRgb: [0.18, 0.77, 0.84], selected: true }],
+  camera: { centerX: 0, centerY: 0, yawRad: 0.35, elevRad: (42.8 * Math.PI) / 180, pixelScale: 2, isTurning: false },
+  lighting: { sunAzDeg: 315, sunElevDeg: 52, sunColor: [1, 0.96, 0.88], ambientColor: [0.35, 0.39, 0.46], shadowStrength: 0.58 },
+  options: { outlineMode: 1, bloomStrength: 0.45, shadows: true, debugTint: false, paletteLock: false, inspectMode: 0 },
+  dtSec: 0.016,
+});
+console.log("Draw Calls:", tel.drawCallsTotal, "Shadow format:", tel.shadowFormat);
+```
+
+**Example — FastAPI REST endpoints (`server.py`, default `http://127.0.0.1:8765`):**
 ```bash
-# Open interactive Vertical Slice in Godot 4.3+ / 4.4+
-godot --path adapters/godot
+# Health, presets, and 16-entry MaterialLUT
+curl http://127.0.0.1:8765/api/health
+curl http://127.0.0.1:8765/api/materials
 
-# Run automated verification suite (G1–G8) headlessly (or without --quit on Vulkan for live G8-VK HDR + depth-seam checks)
-godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
-
-# Run Python (.vsvox + CLI + isolated `--headless --quit-after 3` SDK audit) & Node (WebGL2 math + 9/9 Icon Melt) suites
-python3 -m unittest tests/test_vsvox_contract.py -v
-node --test tests/test_runtime_gl_math.mjs
+# Upload a 4-view sheet (or .vox), preview -> fetch live binary .vsvox, and export dual bundle
+curl -F "file=@tank_views.png" http://127.0.0.1:8765/api/upload
+curl -X POST http://127.0.0.1:8765/api/build-preview \
+  -H "Content-Type: application/json" \
+  -d '{"asset_id":"tank_views","pipeline_preset":{"category":"defense","slice_count":28},"quality":"draft"}'
+curl -o live.vsvox http://127.0.0.1:8765/api/vsvox/<build_token>
+curl -X POST http://127.0.0.1:8765/api/export \
+  -H "Content-Type: application/json" \
+  -d '{"asset_id":"tank_views","export_format":"dual","precompute_df":"on"}'
 ```
 
 ---
@@ -87,20 +467,49 @@ node --test tests/test_runtime_gl_math.mjs
 
 ---
 
+## Verification & Automated Test Matrix
+
+Run the full cross-language verification matrix from the repository root:
+
+```bash
+# 1. Python suites: .vsvox codec/DF/CLI/SDK + vscsg/1 inverse reconstruction (14 tests)
+python3 -m unittest tests/test_vsvox_contract.py tests/test_inverse_reconstruct.py -v
+
+# 2. Node.js WebGL2 math, LRU, Handback, 6-DOF Recoil, Shadows, Culling & 9/9 Icons (7 tests)
+node --test tests/test_runtime_gl_math.mjs
+
+# 3. JS syntax validation across all runtime & frontend modules
+for f in runtime/*.js frontend/*.js; do node --check "$f" || exit 1; done
+
+# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Gates G1–G8 (headless)
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
+
+# 5. Godot 4.4.1 Live Vulkan Forward+ Gates G1–G8 + G8-VK (HDR EntityID + depth-directed seams)
+xvfb-run -a env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json GODOT_SILENCE_ROOT_WARNING=1 \
+  godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
+```
+
+---
+
 ## Directory Structure
 
 ```text
 sprite_stack_studio/
 ├── VERSION                                 # Single source of truth (1.2.1)
-├── cli.py                                  # Headless baker: 4-view, import-vox, import-3d, install-sdk
-├── server.py                               # FastAPI studio backend & REST API (/api/vsvox, batch, projects)
+├── cli.py                                  # Headless CLI: 4-view, import-vox, import-3d, install-sdk, build-csg, refine-ref
+├── server.py                               # FastAPI studio backend & REST API (/api/vsvox, upload, export, batch, projects)
 ├── engine/
 │   ├── vsvox.py                            # Binary .vsvox v1 codec + build_vsvox_manifest (.vsvox.json)
 │   ├── distance_field.py                   # Exact 3D Chebyshev L∞ distance field (0 error vs brute force)
 │   ├── materials.py                        # 16-entry MaterialLUT + octahedral 8+8-bit normal encoding
+│   ├── csg_voxel.py                        # vscsg/1 parametric CSG compiler, validator, 8 primitives & .vsvox encoder
+│   ├── inverse_ref.py                      # Grid-Phase scale, thin-safe outline strip, OBB 3D DDA, fitting, de-lighting & critic sheet
+│   ├── splitter.py                         # Articulated part splitting + solid-hull direct_contact roof inpainting
 │   ├── pipeline.py, vox_importer.py, ...   # 4-view, MagicaVoxel .vox, and 3D .glb voxelization pipelines
 │   └── exporter.py                         # Dual Path A + Path B bundle & manifest exporter
 ├── runtime/
+│   ├── path_b_demo.html                    # Interactive Path B WebGL2 150-unit RTS Showcase
+│   ├── runtime_demo.html                   # Interactive Path A Canvas2D Sprite-Stack Sandbox
 │   ├── voxel_gl_runtime.js                 # WebGL2 Path B engine (Impostor + OBB + Shadows + 9/9 Icons)
 │   ├── voxel_atlas_lru.js, vsvox_loader.js # Bucketed Fixed-Tile Slabs LRU + binary .vsvox JS decoder
 │   ├── sprite_stack_runtime.js             # Path A Canvas2D runtime
@@ -110,7 +519,7 @@ sprite_stack_studio/
 │   ├── README_GODOT4.md                    # Bilingual (EN/AR) Godot 4 Path A & Path B integration guide
 │   ├── SpriteStack2D.gd, sprite_stack.gdshader # Path A 2D sprite-stack adapter
 │   ├── voxel_path_b/                       # Self-contained Drop-In Godot 4.3+ Path B SDK!
-│   │   ├── LLM_CONTRACT.md                 # Concise (<=150 lines) LLM-ready SDK spec & hard invariants
+│   │   ├── LLM_CONTRACT.md                 # Concise (123 lines) LLM-ready SDK spec & hard invariants
 │   │   ├── VoxelViewportRig.gd             # 0-Frame HDR EntityID + Texel-Snapped Sharp-Bilinear + Picking + Pan + Audit
 │   │   ├── VoxelWorldBatch3D.gd            # Hybrid Impostor/OBB/Icon + Lazy 7-bit EntityID + Sockets + Warn-Once Diagnostics
 │   │   ├── VoxelRDComputeBaker.gd + rd/    # GLSL 450 RD Compute Baker (2×RGBA8, R8 Shadows, RG16F Mask, Depth Outline)
@@ -118,9 +527,13 @@ sprite_stack_studio/
 │   │   ├── VoxelAtlasLRU.gd, VoxelHandbackController.gd, VsvoxLoader.gd
 │   │   ├── HeightMapTerrain.gd, terrain_pixel.gdshader, ChassisSpringODE.gd
 │   │   └── *.gdshader                      # Impostor, Ray-March, EntityID, Strategic Icon shaders
-│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + Gates G1–G8 tests
-├── docs/VOXEL_ENGINE_DEVELOPMENT_PLAN.md   # Frozen mathematical & hardware architecture specification
-└── tests/                                  # Automated Python (V1/V2/V8/CLI/SDK) & Node (V1/V3–V6/4A) tests
+│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + assets/ + Gates G1–G8 tests
+├── scripts/build_vertical_slice_assets.py  # Reproducible generator for Vertical Slice .vsvox assets
+├── docs/
+│   ├── AI_MODEL_BUILDER_CONTRACT.md        # Concise (85 lines) LLM contract for vscsg/1 + build-csg / refine-ref
+│   ├── VOXEL_ENGINE_DEVELOPMENT_PLAN.md    # Frozen mathematical & hardware architecture specification
+│   └── media/                              # README showcase GIFs & screenshots
+└── tests/                                  # Python (V1/V2/V8/CLI/SDK/Inverse) & Node.js (V1/V3–V6/4A) suites
 ```
 
 ---
@@ -128,4 +541,4 @@ sprite_stack_studio/
 ## Versioning Policy
 
 - **`v1.x.y`** — Production Dual-Mode (`Path A + Path B`) releases (`VERSION` is the single source of truth loaded by `engine.APP_VERSION`, `server.py`, and `cli.py`).
-- See [adapters/godot/README_GODOT4.md](adapters/godot/README_GODOT4.md) and [adapters/godot/voxel_path_b/LLM_CONTRACT.md](adapters/godot/voxel_path_b/LLM_CONTRACT.md) for Godot 4 integration details.
+- See [adapters/godot/README_GODOT4.md](adapters/godot/README_GODOT4.md), [adapters/godot/voxel_path_b/LLM_CONTRACT.md](adapters/godot/voxel_path_b/LLM_CONTRACT.md), and [docs/AI_MODEL_BUILDER_CONTRACT.md](docs/AI_MODEL_BUILDER_CONTRACT.md) for integration contracts.
