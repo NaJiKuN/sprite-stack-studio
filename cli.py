@@ -254,6 +254,9 @@ def _run_single(args: argparse.Namespace) -> int:
         str(out_dir),
         asset_id,
         include_maps=include_maps,
+        export_format=getattr(args, "format", "dual"),
+        precompute_df=getattr(args, "precompute_df", "auto"),
+        has_true_underside=str(result.get("source_mode") or "").lower() in ("vox", "sculta_3d", "glb"),
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -490,6 +493,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-align FRONT/BACK X-shift during Pre-Flight",
     )
     p.add_argument(
+        "--format",
+        type=str,
+        choices=["dual", "stack", "vsvox"],
+        default="dual",
+        help="Export mode: dual (Path A slices + Path B .vsvox), stack (Path A only), or vsvox (Path B only)",
+    )
+    p.add_argument(
+        "--precompute-df",
+        type=str,
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Precompute Chebyshev L∞ df_zlib in .vsvox (auto/on/off; on recommended for Godot 4)",
+    )
+    p.add_argument(
         "--auto-split",
         type=str,
         choices=["defense_turret", "heli_rotors", "warship_guns"],
@@ -563,6 +580,20 @@ def _build_import_3d_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--zip", action="store_true", help="Also write a .zip archive next to --out")
     p.add_argument("--no-runtime", action="store_true", help="Omit sprite_stack_runtime.js from export")
+    p.add_argument(
+        "--format",
+        type=str,
+        choices=["dual", "stack", "vsvox"],
+        default="dual",
+        help="Export mode: dual, stack, or vsvox",
+    )
+    p.add_argument(
+        "--precompute-df",
+        type=str,
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Precompute Chebyshev L∞ df_zlib in .vsvox (auto/on/off)",
+    )
     return p
 
 
@@ -620,6 +651,9 @@ def _run_import_3d(argv: list[str]) -> int:
         asset_id,
         include_maps=include_maps,
         include_runtime=not bool(args.no_runtime),
+        export_format=getattr(args, "format", "dual"),
+        precompute_df=getattr(args, "precompute_df", "auto"),
+        has_true_underside=True,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     mstats = result.get("mesh_stats", {})

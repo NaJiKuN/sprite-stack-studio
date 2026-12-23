@@ -13,7 +13,9 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .materials import DEFAULT_MATERIAL_LUT
 from .palette import resolve_palette_lock_metadata
+from .vsvox import FLAG_HAS_PRECOMPUTED_DF, FLAG_HAS_TRUE_UNDERSIDE, build_vsvox_from_baked_parts, write_vsvox_file
 from .types import (
     BakedPart,
     SocketSpec,
@@ -26,7 +28,7 @@ from .types import (
     socket_spec_to_dict,
 )
 
-EXPORT_SCHEMA_VERSION = "2.0"
+EXPORT_SCHEMA_VERSION = "3.0"
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -363,11 +365,20 @@ def export_asset_bundle(
     sockets: list[dict[str, Any]] | None = None,
     recoil_by_part: dict[str, dict[str, Any]] | None = None,
     include_godot_adapter: bool = True,
+    export_format: str = "dual",
+    precompute_df: bool | str = "auto",
+    has_true_underside: bool = False,
 ) -> dict[str, Any]:
-    """Write per-part (or root for single-part) pure un-outlined PNG slice atlases, metadata.json, and optional runtime/Godot adapter."""
+    """Write per-part (or root for single-part) pure un-outlined PNG slice atlases, `.vsvox`, metadata.json v3.0, and optional runtime/Godot adapters."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     cfg = preset if isinstance(preset, dict) else {}
+
+    fmt = str(export_format or "dual").strip().lower()
+    if fmt not in ("dual", "stack", "vsvox"):
+        fmt = "dual"
+    write_stack = fmt in ("dual", "stack")
+    write_vsvox = fmt in ("dual", "vsvox")
 
     layout = str(cfg.get("atlas_layout", "auto_grid"))
     max_tex_size = int(cfg.get("max_tex_size", 4096))
@@ -402,7 +413,7 @@ def export_asset_bundle(
 
         atlas_info: dict[str, Any] | None = None
 
-        if maps_cfg["color"]:
+        if write_stack and maps_cfg["color"]:
             img, info = pack_slice_atlas(
                 part.color,
                 layout=layout,
@@ -415,7 +426,7 @@ def export_asset_bundle(
             files["color"] = f"{rel_prefix}slices.png"
             atlas_info = info
 
-        if maps_cfg["normal"]:
+        if write_stack and maps_cfg["normal"]:
             img, info = pack_slice_atlas(
                 part.normal,
                 layout=layout,
@@ -429,7 +440,7 @@ def export_asset_bundle(
             if atlas_info is None:
                 atlas_info = info
 
-        if maps_cfg["emissive"]:
+        if write_stack and maps_cfg["emissive"]:
             img, info = pack_slice_atlas(
                 part.emissive,
                 layout=layout,
@@ -443,7 +454,7 @@ def export_asset_bundle(
             if atlas_info is None:
                 atlas_info = info
 
-        if maps_cfg["team_mask"]:
+        if write_stack and maps_cfg["team_mask"]:
             img, info = pack_slice_atlas(
                 part.team_mask,
                 layout=layout,
@@ -549,12 +560,28 @@ def export_asset_bundle(
 
     runtime_file: str | None = None
     if include_runtime:
-        runtime_src = STUDIO_ROOT / "runtime" / "sprite_stack_runtime.js"
+        rt_dir = STUDIO_ROOT / "runtime"
+        runtime_src = rt_dir / "sprite_stack_runtime.js"
         if runtime_src.is_file():
             runtime_dst = out_path / "sprite_stack_runtime.js"
             if runtime_src.resolve() != runtime_dst.resolve():
                 shutil.copy2(runtime_src, runtime_dst)
             runtime_file = "sprite_stack_runtime.js"
+        if write_vsvox:
+            for extra_rt in ("vsvox_loader.js", "voxel_atlas_lru.js", "voxel_gl_runtime.js"):
+                src_rt = rt_dir / extra_rt
+                if src_rt.is_file():
+                    dst_rt = out_path / extra_rt
+                    if src_rt.resolve() != dst_rt.resolve():
+                        shutil.copy2(src_rt, dst_rt)
+            shaders_src = rt_dir / "shaders"
+            if shaders_src.is_dir():
+                shaders_dst = out_path / "shaders"
+                shaders_dst.mkdir(parents=True, exist_ok=True)
+                for sh_f in shaders_src.glob("*.glsl"):
+                    dst_f = shaders_dst / sh_f.name
+                    if sh_f.resolve() != dst_f.resolve():
+                        shutil.copy2(sh_f, dst_f)
 
     godot_adapter_file: str | None = None
     if include_godot_adapter:
@@ -570,6 +597,15 @@ def export_asset_bundle(
                     if src_f.resolve() != dst_f.resolve():
                         shutil.copy2(src_f, dst_f)
             godot_adapter_file = "godot/SpriteStack2D.gd"
+            path_b_src = godot_src_dir / "voxel_path_b"
+            if write_vsvox and path_b_src.is_dir():
+                path_b_dst = godot_dst_dir / "voxel_path_b"
+                path_b_dst.mkdir(parents=True, exist_ok=True)
+                for pf in path_b_src.iterdir():
+                    if pf.is_file():
+                        dst_f = path_b_dst / pf.name
+                        if pf.resolve() != dst_f.resolve():
+                            shutil.copy2(pf, dst_f)
 
     sorting_meta = compute_sorting_metadata(vb, cfg, export_scale)
 
@@ -649,8 +685,36 @@ def export_asset_bundle(
             }
         )
 
+    vsvox_meta: dict[str, Any] | None = None
+    if write_vsvox and baked_parts:
+        # Default precompute_df=True when bundling Godot 4 adapter so V8 (<10ms) works out of the box
+        eff_pre_df: bool | str = True if (precompute_df == "auto" and include_godot_adapter) else precompute_df
+        vsvox_filename = f"{_safe_id(asset_id)}.vsvox"
+        vsvox_bytes = build_vsvox_from_baked_parts(
+            baked_parts,
+            vb,
+            cfg,
+            sockets=sockets_meta,
+            recoil_by_part=recoil_map,
+            precompute_df=eff_pre_df,
+            has_true_underside=bool(has_true_underside),
+        )
+        write_vsvox_file(out_path / vsvox_filename, vsvox_bytes)
+        hdr_flags = int.from_bytes(vsvox_bytes[6:8], "little")
+        vsvox_meta = {
+            "file": vsvox_filename,
+            "bytes": len(vsvox_bytes),
+            "version": 1,
+            "path_b_ready": True,
+            "has_precomputed_df": bool(hdr_flags & FLAG_HAS_PRECOMPUTED_DF),
+            "has_true_underside": bool(hdr_flags & FLAG_HAS_TRUE_UNDERSIDE),
+            "impostor_snapshot": None,
+            "material_lut": DEFAULT_MATERIAL_LUT,
+        }
+
     metadata: dict[str, Any] = {
         "schema_version": EXPORT_SCHEMA_VERSION,
+        "export_format": fmt,
         "asset_id": str(asset_id),
         "canonical_size": [int(vb.orig_W), int(vb.orig_D), int(vb.orig_H)],
         "working_size": [int(vb.W), int(vb.D), int(vb.H)],
@@ -669,6 +733,8 @@ def export_asset_bundle(
         "parts": parts_meta,
         "sockets": sockets_meta,
     }
+    if vsvox_meta is not None:
+        metadata["vsvox"] = vsvox_meta
     if runtime_file is not None:
         metadata["runtime_file"] = runtime_file
     if godot_adapter_file is not None:

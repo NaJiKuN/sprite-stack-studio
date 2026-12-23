@@ -1017,10 +1017,12 @@ def run_pipeline(
     raw_cavity = raw_overrides.get("cavity_masks") or masks_b64.get("cavity")
     raw_emissive = raw_overrides.get("emissive_masks") or masks_b64.get("emissive")
     raw_team = raw_overrides.get("team_masks") or masks_b64.get("team")
+    raw_material = raw_overrides.get("material_masks") or masks_b64.get("material")
 
     cavity_masks = decode_mask_dict(raw_cavity, kind="cavity", view_shapes=view_shapes)
     emissive_masks = decode_mask_dict(raw_emissive, kind="emissive", view_shapes=view_shapes)
     team_masks = decode_mask_dict(raw_team, kind="team", view_shapes=view_shapes)
+    material_masks = decode_mask_dict(raw_material, kind="material", view_shapes=view_shapes)
 
     # Stage 2: 3D visual-hull carving, thin protection, rounding/bevel, cavity, hollowing
     ts = time.perf_counter()
@@ -1046,7 +1048,7 @@ def run_pipeline(
     vol.occ = occ_patched
     vol.thin_mask = vol.thin_mask & vol.occ
 
-    # Stage 3: SDF normals, visibility-aware 4-view color projection, Voxel AO, emissive & team masks
+    # Stage 3: SDF normals, visibility-aware 4-view color projection, Voxel AO, emissive, team & material masks
     ts = time.perf_counter()
     full_maps = shade_and_bake_maps(
         vol,
@@ -1056,6 +1058,8 @@ def run_pipeline(
         auto_add_mask=auto_add_mask if auto_add_mask.any() else None,
         color_override_mask=color_ov_mask if color_ov_mask.any() else None,
         color_override_rgb=color_ov_rgb if color_ov_mask.any() else None,
+        user_material_masks=material_masks if material_masks else None,
+        canonical_dz=_compute_canonical_dz(vb, eff_preset),
     )
     stage_ms["bake_maps"] = round((time.perf_counter() - ts) * 1000.0, 2)
 
@@ -2091,11 +2095,11 @@ def _shade_vox_maps(
         user_team_masks=user_team_masks,
     )
     if emissive_override is None or not np.any(emissive_override > 0.0):
-        return maps
+        return _attach_path_b_maps(maps, occ, eff_preset)
 
     zz, yy, xx = np.nonzero(occ)
     if zz.size == 0:
-        return maps
+        return _attach_path_b_maps(maps, occ, eff_preset)
 
     old_em_1d = maps["emissive_mask"][zz, yy, xx]
     ov_1d = np.clip(emissive_override[zz, yy, xx].astype(np.float32, copy=False), 0.0, 1.0)
@@ -2109,7 +2113,7 @@ def _shade_vox_maps(
 
     changed = np.abs(eff_em_1d - old_em_1d) > 1e-5
     if not np.any(changed):
-        return maps
+        return _attach_path_b_maps(maps, occ, eff_preset)
 
     cz, cy, cx = zz[changed], yy[changed], xx[changed]
     em_c = eff_em_1d[changed]
@@ -2163,6 +2167,39 @@ def _shade_vox_maps(
         np.round(b_c * em_c[:, None] * 255.0), 0.0, 255.0
     ).astype(np.uint8)
     maps["emissive_rgba"][cz, cy, cx, 3] = em_u8
+    return _attach_path_b_maps(maps, occ, eff_preset)
+
+
+def _attach_path_b_maps(
+    maps: dict[str, np.ndarray],
+    occ: np.ndarray,
+    eff_preset: dict[str, Any],
+) -> dict[str, np.ndarray]:
+    """Attach pure unlit `albedo_ao_rgb` (uint8) and heuristic 4-bit `material_ids` for `.vsvox` Path B."""
+    from .materials import classify_material_ids
+
+    unlit = maps.get("color_unlit")
+    if unlit is not None and "albedo_ao_rgb" not in maps:
+        ao_strength = float(eff_preset.get("ao_strength", 0.45))
+        em_m = maps.get("emissive_mask")
+        ao_m = maps.get("ao")
+        non_em = (1.0 - np.clip(em_m, 0.0, 1.0)) if em_m is not None else 1.0
+        eff_ao = (1.0 - non_em * ao_strength * (1.0 - np.clip(ao_m, 0.0, 1.0))) if ao_m is not None else 1.0
+        albedo_ao = np.zeros(occ.shape + (3,), dtype=np.uint8)
+        albedo_ao[occ] = np.clip(
+            np.round(unlit[occ, :3].astype(np.float32) * (eff_ao[occ, None] if isinstance(eff_ao, np.ndarray) else eff_ao)),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+        maps["albedo_ao_rgb"] = albedo_ao
+    if "material_ids" not in maps and unlit is not None:
+        maps["material_ids"] = classify_material_ids(
+            occ,
+            unlit[..., :3],
+            emissive_mask=maps.get("emissive_mask"),
+            team_mask=maps.get("team_mask"),
+            normals=maps.get("normals"),
+        )
     return maps
 
 

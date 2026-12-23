@@ -64,3 +64,41 @@ func fire_weapon() -> void:
 - **`get_socket_screen_pos(socket_id)`**: إرجاع موقع الشاشة (`position`)، زاوية الاتجاه ثلاثي الأبعاد (`screen_angle`)، العمق (`depth`)، وحالة الحجب الهندسي (`occluded` عبر اختبار `Ray-AABB`).
 - **الظل المُسقَط ولون الفريق والشمس**: اضبط `shadow_mode` (`0 = مُسقَط باتجاه الشمس`، `1 = بيضاوي`، `2 = إيقاف`) و`use_team_color` / `team_color` و`sun_az_deg` / `sun_elev_deg` مباشرة من الـ Inspector أو الكود.
 - **حدود السيليويت (`outline_mode`)**: افتراضياً `0` (إيقاف) لأعلى أداء؛ عند ضبطه على `1` (`4n`) أو `2` (`8n`) يستخدم `SpriteStack2D` تمريرة `SubViewport` داخلية بدقة `1:1` لتطبيق شادر الحدود على الحواف الخارجية فقط دون خطوط بين الشرائح.
+
+---
+
+## Path B — Godot 4.2+ Spatial Ortho Adapter (`voxel_path_b/` — `.vsvox` v1)
+
+لمشاريع الـ RTS الثقيلة أو التي تتطلب **فيزياء 6-DOF حقيقية (منحدرات، تعليق، رفع سبطانات)**، و**عمق لكل بكسل (`DEPTH`) بلا أخطاء فرز**، و**Instanced OBB Ray-Marching**:
+
+| الملف | الدور |
+| :--- | :--- |
+| `voxel_path_b/VsvoxLoader.gd` | قراءة `.vsvox` v1 عبر `C++ PackedByteArray.decompress(COMPRESSION_DEFLATE)` (`< 10 ms` لمبنى `128×128×96`) وبناء `ImageTexture3D (FORMAT_RG8 / FORMAT_RGBA8)` + `SkinTable`. |
+| `voxel_path_b/VoxelWorldBatch3D.gd` | إدارة `MultiMeshInstance3D` في كاميرا `Camera3D` أورثوغرافيّة مع كشف تلقائي لـ **Reversed-Z** (`Forward+/Mobile` مقابل `Compatibility`)، وحساب `Asymmetric Shadow Overscan` وارتداد `6-DOF`. |
+| `voxel_path_b/voxel_impostor.gdshader` | شيدر `spatial` للـ `2×RGBA8` Impostors مع استعادة `12-bit Local Z-Height` وكتابة `DEPTH` وقراءة ظل Hardware Z-Buffer بإسقاط `+ Z_w · k_throw`. |
+| `voxel_path_b/voxel_raymarch.gdshader` | شيدر `spatial` لتنفيذ `Strict Single-Axis 3D DDA + Exact Integer L∞ Jump` + تظليل المقطع الداخلي `interior_rgb` عند `Z-Cutaway`. |
+
+### مثال استخدام سريع لـ Path B (GDScript)
+
+```gdscript
+extends Node3D
+
+@onready var batch: VoxelWorldBatch3D = $VoxelWorldBatch3D
+
+func _ready() -> void:
+	# تحميل .vsvox v1 مع df_zlib / grid_zlib مسبق الحساب (<10ms لمبنى ضخم)
+	var asset := batch.register_vsvox_asset("tank", "res://assets/tank/tank.vsvox")
+	print("Loaded .vsvox in %.2f ms (parts=%d)" % [asset["load_ms"], asset["parts"].size()])
+
+	# تمرير 100 وحدة في 1 MultiMesh Draw Call لكل نوع قطعة فريد
+	var units: Array[Dictionary] = []
+	for i in range(100):
+		units.append({
+			"asset_id": "tank",
+			"pos_vs": Vector3((i % 10) * 44.0, int(i / 10) * 48.0, 0.0),
+			"quat_vs": Quaternion.IDENTITY,
+			"scale": 1.0,
+		})
+	var draw_calls := batch.update_instances(units)
+	print("Active Instanced OBB Draw Calls: %d" % draw_calls)
+```

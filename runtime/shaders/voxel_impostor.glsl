@@ -1,0 +1,271 @@
+// VoxelStack Studio v1.0 — Instanced 2×RGBA8 Impostor Quad & RG8 Shadow Pass Shaders (GLSL ES 3.00)
+// Implements Gates 1.1, 3.1, 3.2, 3.3, 3.4 & 4.3 of the frozen contract (v1.0-rc2).
+
+// @STAGE: IMPOSTOR_VERT
+#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec2 aQuad;          // [0..1]^2 unit quad
+layout(location = 1) in vec4 aInstScreen;    // xy = pivot screen pos (art-px, Y-up), zw = cell size (art-px)
+layout(location = 2) in vec4 aInstUvRect;    // xy = uvMin, zw = uvSize inside 2048^2 page
+layout(location = 3) in vec4 aInstPivotZ;    // xyz = worldPivotPos, w = zMinLocal
+layout(location = 4) in vec4 aInstTeamRgb;   // rgb = teamColor, a = useTeam
+layout(location = 5) in vec4 aInstMeta;      // x = entityId, y = cellCenterOffsetX, z = cellCenterOffsetY, w = debugFlag
+
+uniform vec2 uArtHalfSize;
+uniform vec3 uCamCenter;
+uniform vec3 uCamToCam;
+uniform vec2 uDepthRange; // (dFar, dNear)
+
+out vec2 vUv;
+out vec2 vDeltaScreen; // (dsx, dsy_up) relative to projected pivot in art-px
+flat out vec4 vPivotZ;
+flat out vec4 vTeamRgb;
+flat out vec4 vMeta;
+flat out float vPivotDepth;
+
+void main() {
+    vec2 localPx = aQuad * aInstScreen.zw - aInstMeta.yz;
+    vec2 screenPx = aInstScreen.xy + localPx;
+    vec2 ndcXY = screenPx / uArtHalfSize;
+
+    vDeltaScreen = localPx;
+    vUv = aInstUvRect.xy + aQuad * aInstUvRect.zw;
+    vPivotZ = aInstPivotZ;
+    vTeamRgb = aInstTeamRgb;
+    vMeta = aInstMeta;
+    vPivotDepth = dot(aInstPivotZ.xyz - uCamCenter, uCamToCam);
+
+    float uDepth = clamp((uDepthRange.y - vPivotDepth) / max(1e-4, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+    gl_Position = vec4(ndcXY, uDepth * 2.0 - 1.0, 1.0);
+}
+
+// @STAGE: IMPOSTOR_FRAG
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+
+const float HEIGHT_QUANT_STEP = 0.125;
+
+in vec2 vUv;
+in vec2 vDeltaScreen;
+flat in vec4 vPivotZ;
+flat in vec4 vTeamRgb;
+flat in vec4 vMeta;
+flat in float vPivotDepth;
+
+layout(location = 0) out vec4 oColor;
+layout(location = 1) out vec4 oEmissive;
+layout(location = 2) out uint oEntityId;
+
+uniform sampler2D uAtlasTex0;
+uniform sampler2D uAtlasTex1;
+uniform sampler2D uShadowMask;
+uniform sampler3D uOklabLut;
+
+uniform vec3 uCamCenter;
+uniform vec3 uCamRight;
+uniform vec3 uCamToCam;
+uniform vec2 uDepthRange; // (dFar, dNear)
+uniform float uCamYawRad;
+uniform float uElevRad;
+
+uniform vec3 uSunDirVR;
+uniform vec3 uSunColor;
+uniform vec3 uAmbientColor;
+uniform float uShadowStrength;
+uniform float uZShadowMax;
+uniform vec2 uKThrowWorld;
+uniform vec4 uShadowUvXform;
+uniform vec4 uMaterialLut[16];
+uniform int uPointLightCount;
+uniform vec4 uPointLightPosRad[32];
+uniform vec4 uPointLightColInt[32];
+uniform bool uUseOklabLut;
+uniform int uDebugTintMode;
+
+vec3 decodeOctahedral(vec2 enc) {
+    vec2 f = enc * 2.0 - 1.0;
+    float z = 1.0 - abs(f.x) - abs(f.y);
+    if (z < 0.0) {
+        vec2 s = vec2(f.x >= 0.0 ? 1.0 : -1.0, f.y >= 0.0 ? 1.0 : -1.0);
+        f += (-z) * (-s);
+    }
+    return normalize(vec3(f, z));
+}
+
+void main() {
+    vec4 t0 = texture(uAtlasTex0, vUv);
+    vec4 t1 = texture(uAtlasTex1, vUv);
+
+    int hLo = int(round(t0.a * 255.0));
+    int metaA = int(round(t1.a * 255.0));
+    int metaB = int(round(t1.b * 255.0));
+    int h12 = ((metaA & 15) << 8) | hLo;
+    if (h12 == 0) discard;
+
+    // Gate 3.1: Exact depth & 3D world position recovery from 12-bit Local Z-Height
+    float localZ = vPivotZ.w + float(h12 - 1) * HEIGHT_QUANT_STEP;
+    float sinE = max(0.15, sin(uElevRad));
+    float cosE = cos(uElevRad);
+    float deltaYCam = (localZ * cosE - vDeltaScreen.y) / sinE;
+    float deltaDCam = (localZ - vDeltaScreen.y * cosE) / sinE;
+    float dCam = vPivotDepth + deltaDCam;
+    gl_FragDepth = clamp((uDepthRange.y - dCam) / max(1e-4, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+
+    // Exact 3D world position for Socket Point Lights & +Z_w * k_throw Shadow Lookup
+    vec2 camHorizF = vec2(sin(uCamYawRad), cos(uCamYawRad));
+    vec3 hitWorld = vPivotZ.xyz
+                  + vDeltaScreen.x * uCamRight
+                  + vec3(deltaYCam * camHorizF.x, deltaYCam * camHorizF.y, localZ);
+
+    vec3 nVR = decodeOctahedral(t1.rg);
+    float teamW = float((metaB >> 4) & 15) / 15.0;
+    float emW = float(metaB & 15) / 15.0;
+    int matId = (metaA >> 4) & 15;
+
+    // 2. Team Color Swap
+    vec3 rgb = t0.rgb;
+    if (vTeamRgb.a > 0.5 && teamW > 0.02) {
+        float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
+        float shade = 0.22 + 1.28 * lum;
+        float hi = (lum > 0.78) ? ((lum - 0.78) * 0.55) : 0.0;
+        vec3 teamShaded = clamp(vTeamRgb.rgb * shade + vec3(hi), 0.0, 1.0);
+        rgb = mix(rgb, teamShaded, teamW);
+    }
+
+    // 3. View-Relative Sun + MaterialLUT + Socket Point Lights + RG8 Max-Height Shadow
+    vec4 matP = uMaterialLut[clamp(matId, 0, 15)];
+    float roughness = matP.x;
+    float specStr = matP.y;
+    float fresStr = matP.w;
+
+    float ndotl = max(0.0, dot(nVR, uSunDirVR));
+    vec3 viewVR = normalize(vec3(0.0, cosE, sinE));
+    vec3 halfV = normalize(uSunDirVR + viewVR);
+    float specPow = mix(64.0, 6.0, roughness);
+    float spec = pow(max(0.0, dot(nVR, halfV)), specPow) * specStr * step(0.01, ndotl);
+    float rim = pow(1.0 - max(0.0, dot(nVR, viewVR)), 2.5) * fresStr;
+
+    // Gate 3.3: Ground-projected +Z_w * k_throw shadow check (elevated casters G > 0 only)
+    float shadowMul = 1.0;
+    if (uShadowStrength > 0.001 && hitWorld.z > 0.25) {
+        vec2 gProj = hitWorld.xy + hitWorld.z * uKThrowWorld;
+        vec2 relG = gProj - uCamCenter.xy;
+        float rxg = relG.x * cos(uCamYawRad) - relG.y * sin(uCamYawRad);
+        float ryg = relG.x * sin(uCamYawRad) + relG.y * cos(uCamYawRad);
+        vec2 gScreen = vec2(rxg, -ryg * sinE);
+        vec2 sUv = gScreen * uShadowUvXform.xy + uShadowUvXform.zw;
+        if (sUv.x >= 0.0 && sUv.x <= 1.0 && sUv.y >= 0.0 && sUv.y <= 1.0) {
+            vec2 sm = texture(uShadowMask, sUv).rg;
+            if (sm.g > 0.002 && hitWorld.z < (sm.g * uZShadowMax - 1.25)) {
+                shadowMul = 1.0 - uShadowStrength;
+            }
+        }
+    }
+
+    vec3 directLight = (uSunColor * (0.38 + 0.82 * ndotl) + vec3(spec * 0.45)) * shadowMul;
+    vec3 lit = rgb * (uAmbientColor + directLight) + vec3(rim * 0.25);
+
+    // View-Relative Socket Point Lights
+    vec3 relHit = hitWorld - uCamCenter;
+    float cCam = cos(uCamYawRad);
+    float sCam = sin(uCamYawRad);
+    vec3 hitVR = vec3(cCam * relHit.x - sCam * relHit.y, sCam * relHit.x + cCam * relHit.y, relHit.z);
+    for (int i = 0; i < 32; i++) {
+        if (i >= uPointLightCount) break;
+        vec3 toL = uPointLightPosRad[i].xyz - hitVR;
+        float dist = length(toL);
+        float rad = max(1.0, uPointLightPosRad[i].w);
+        if (dist < rad) {
+            float atten = 1.0 - (dist / rad);
+            atten *= atten;
+            float pNdotL = max(0.15, dot(nVR, toL / max(1e-4, dist)));
+            lit += rgb * uPointLightColInt[i].rgb * (uPointLightColInt[i].w * atten * pNdotL);
+        }
+    }
+
+    vec3 finalRgb = mix(lit, rgb + rgb * (0.42 * emW), emW);
+    finalRgb = clamp(finalRgb, 0.0, 1.0);
+
+    if (uUseOklabLut && emW <= 0.15 && teamW <= 0.15) {
+        finalRgb = texture(uOklabLut, finalRgb * (31.0 / 32.0) + (0.5 / 32.0)).rgb;
+    }
+
+    // Optional Tiberian Worlds debug tint: Amber = Baked Impostor Cell
+    if (uDebugTintMode == 1) {
+        vec3 amber = vec3(1.0, 0.72, 0.24);
+        finalRgb = mix(finalRgb, finalRgb * amber + amber * 0.12, 0.48);
+    }
+
+    oColor = vec4(finalRgb, 1.0);
+    oEmissive = vec4(rgb * emW, emW);
+    oEntityId = uint(clamp(int(round(vMeta.x)), 0, 255));
+}
+
+// @STAGE: SHADOW_QUAD_VERT
+#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aQuad;        // [0..1]^2
+layout(location = 1) in vec4 aInstRect;    // xy = ground shadow screen pos (art-px, Y-up), zw = halfSize (art-px)
+layout(location = 2) in vec4 aInstUvRect;  // xy = uvMin, zw = uvSize (or negative width for procedural ellipse)
+layout(location = 3) in vec4 aInstShadow;  // x = altitudeNorm (0 for GROUND, >0 for ELEVATED), y = sunCamYawRad
+
+uniform vec4 uShadowUvXform; // xy = scale, zw = bias -> [0..1] UV inside asymmetric shadow FBO
+uniform float uElevRad;      // camera elevation E (squashes ground Y by -sin(E))
+
+out vec2 vUv;
+out vec2 vLocalQuad;
+flat out float vAltNorm;
+flat out float vUseTex;
+
+void main() {
+    vec2 cPos = (aQuad - 0.5) * 2.0;
+    float useTex = (aInstUvRect.z > 0.0) ? 1.0 : 0.0;
+    vec2 screenPos;
+    if (useTex > 0.5) {
+        // Rotate Sun-Aligned ground quad offset (du, dv) into camera horizontal ground space
+        float du = cPos.x * aInstRect.z;
+        float dv = cPos.y * aInstRect.w;
+        float cS = cos(aInstShadow.y);
+        float sS = sin(aInstShadow.y);
+        float drx = du * cS - dv * sS;
+        float dry = du * sS + dv * cS;
+        screenPos = aInstRect.xy + vec2(drx, -dry * max(0.15, sin(uElevRad)));
+    } else {
+        screenPos = aInstRect.xy + cPos * aInstRect.zw;
+    }
+    vec2 sUv = screenPos * uShadowUvXform.xy + uShadowUvXform.zw;
+    gl_Position = vec4(sUv * 2.0 - 1.0, 0.0, 1.0);
+    vUv = aInstUvRect.xy + aQuad * aInstUvRect.zw;
+    vLocalQuad = cPos;
+    vAltNorm = aInstShadow.x;
+    vUseTex = useTex;
+}
+
+// @STAGE: SHADOW_QUAD_FRAG
+#version 300 es
+precision highp float;
+
+in vec2 vUv;
+in vec2 vLocalQuad;
+flat in float vAltNorm;
+flat in float vUseTex;
+
+layout(location = 0) out vec4 oMask; // RG8 with gl.MAX blend: R = coverage, G = elevated altitude (0 for ground!)
+
+uniform sampler2D uShadowAtlas;
+
+void main() {
+    float cov = 0.0;
+    if (vUseTex > 0.5) {
+        cov = texture(uShadowAtlas, vUv).r;
+    } else {
+        cov = (dot(vLocalQuad, vLocalQuad) <= 1.0) ? 1.0 : 0.0;
+    }
+    if (cov < 0.5) discard;
+    oMask = vec4(1.0, vAltNorm, 0.0, 1.0);
+}

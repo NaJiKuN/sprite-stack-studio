@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .materials import MATERIAL_PREVIEW_COLORS
 from .slice_patch import normalize_slice_patches
 from .types import (
     LayerSpec,
@@ -55,6 +56,7 @@ def default_asset_overrides() -> dict[str, Any]:
             "cavity": {},
             "emissive": {},
             "team": {},
+            "material": {},
         },
     }
 
@@ -135,7 +137,7 @@ def normalize_asset_overrides(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     masks_b64 = raw.get("masks_b64")
     if isinstance(masks_b64, dict):
-        for kind in ("cavity", "emissive", "team"):
+        for kind in ("cavity", "emissive", "team", "material"):
             sub = masks_b64.get(kind)
             if isinstance(sub, dict):
                 base["masks_b64"][kind] = {
@@ -247,6 +249,12 @@ def encode_mask_to_b64(mask: np.ndarray, kind: str = "cavity", with_data_url: bo
         # +1=force team (Magenta/Pink), -1=erase team (Cyan)
         rgba[arr > 0] = (235, 60, 220, 204)
         rgba[arr < 0] = (40, 220, 220, 204)
+    elif k == "material":
+        # 1..16 -> Material ID 0..15 encoded via MATERIAL_PREVIEW_COLORS
+        for mid in range(16):
+            hx = MATERIAL_PREVIEW_COLORS[mid].lstrip("#")
+            rgb = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16), 210)
+            rgba[arr == (mid + 1)] = rgb
     else:
         raise ValueError(f"Unknown mask kind: {kind!r}")
 
@@ -333,6 +341,18 @@ def decode_mask_from_b64(
         # Add (Magenta/Pink: R>150, B>150), Erase (Cyan: G>150, B>150, R<100)
         out[opaque & (r > 150) & (b > 150)] = 1
         out[opaque & (g > 150) & (b > 150) & (r < 100)] = -1
+    elif k == "material":
+        # Decode opaque pixels to nearest MATERIAL_PREVIEW_COLORS index + 1 (1..16)
+        if np.any(opaque):
+            pal = np.array(
+                [[int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)] for hx in MATERIAL_PREVIEW_COLORS],
+                dtype=np.int32,
+            )  # (16, 3)
+            pts = rgba[opaque, :3].astype(np.int32)
+            diff = pts[:, None, :] - pal[None, :, :]
+            d2 = np.sum(diff * diff, axis=2)
+            nearest = np.argmin(d2, axis=1).astype(np.int8) + np.int8(1)
+            out[opaque] = nearest
     else:
         raise ValueError(f"Unknown mask kind: {kind!r}")
 

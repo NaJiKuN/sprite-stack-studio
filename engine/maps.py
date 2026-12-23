@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .materials import classify_material_ids
 from .project import decode_mask_dict
 from .palette import resolve_active_palette_colors, snap_rgb_pts_oklab
 from .slice_patch import diffuse_nearest_occupied_rgb
@@ -71,12 +72,14 @@ def _gaussian_blur_3d(field: np.ndarray, sigma: float) -> np.ndarray:
     return tmp
 
 
-def compute_sdf_normals(occ: np.ndarray, sigma: float = 1.4) -> np.ndarray:
-    """Compute smooth outward-pointing unit normals via separable 3D Gaussian smoothing.
+def compute_sdf_normals(occ: np.ndarray, sigma: float = 1.4, canonical_dz: float = 1.0) -> np.ndarray:
+    """Compute smooth outward-pointing physical unit normals via separable 3D Gaussian smoothing.
 
     Args:
         occ: Boolean voxel occupancy of shape (Z, D, W).
         sigma: Gaussian smoothing sigma in voxels (0.0 disables smoothing for comparison).
+        canonical_dz: Physical Z thickness per voxel slice (divides gz before normalizing
+            so SkinTable normals are true physical unit vectors under Gate 2.1).
 
     Returns:
         float32 array of shape (Z, D, W, 3) containing unit (nx, ny, nz) where
@@ -90,6 +93,9 @@ def compute_sdf_normals(occ: np.ndarray, sigma: float = 1.4) -> np.ndarray:
     gx = padded[1:-1, 1:-1, :-2] - padded[1:-1, 1:-1, 2:]
     gy = padded[1:-1, :-2, 1:-1] - padded[1:-1, 2:, 1:-1]
     gz = padded[:-2, 1:-1, 1:-1] - padded[2:, 1:-1, 1:-1]
+    dz_eff = float(canonical_dz) if float(canonical_dz) > 1e-4 else 1.0
+    if abs(dz_eff - 1.0) > 1e-4:
+        gz = gz * np.float32(1.0 / dz_eff)
 
     norm_sq = gx * gx
     norm_sq += gy * gy
@@ -665,6 +671,51 @@ def _quantize_rgb_pts(pts_u8: np.ndarray, num_colors: int) -> np.ndarray:
     return np.asarray(q_img, dtype=np.uint8).reshape((-1, 3))[:n].copy()
 
 
+def _apply_2d_material_override_3d(
+    occ: np.ndarray,
+    vb: ViewBundle,
+    user_material_masks: dict[str, Any] | None,
+    symmetry: bool = False,
+    visibility_tol: int = 3,
+) -> np.ndarray | None:
+    """Project canonical 2D Material ID brush overrides (1..16 -> 0..15) onto visible voxels."""
+    if not user_material_masks:
+        return None
+    Z, D, W = occ.shape
+    H = vb.H
+    view_shapes = {"top": (D, W), "side": (H, D), "front": (H, W), "back": (H, W)}
+    decoded = decode_mask_dict(user_material_masks, kind="material", view_shapes=view_shapes)
+    if not decoded:
+        return None
+    zz, yy, xx = np.nonzero(occ)
+    if zz.size == 0:
+        return None
+    depths = _compute_first_hit_depths(occ)
+    z_rows = _sample_z_rows(H, Z)
+    tol = max(0, int(visibility_tol))
+    ov = np.full(occ.shape, -1, dtype=np.int16)
+    vals = np.full(zz.size, -1, dtype=np.int16)
+
+    def _apply_view(vis_mask: np.ndarray, m_1d: np.ndarray) -> None:
+        hit = vis_mask & (m_1d > 0)
+        if np.any(hit):
+            vals[hit] = (m_1d[hit].astype(np.int16) - 1) & 15
+
+    if "top" in decoded:
+        _apply_view((depths["z_top"][yy, xx] - zz) <= tol, decoded["top"][yy, xx])
+    if "side" in decoded:
+        vis_l = (xx - depths["x_left"][zz, yy]) <= tol
+        vis = (vis_l | ((depths["x_right"][zz, yy] - xx) <= tol)) if symmetry else vis_l
+        _apply_view(vis, decoded["side"][z_rows, ::-1][zz, yy])
+    if "front" in decoded:
+        _apply_view((depths["y_front"][zz, xx] - yy) <= tol, decoded["front"][z_rows, :][zz, xx])
+    if "back" in decoded:
+        _apply_view((yy - depths["y_back"][zz, xx]) <= tol, decoded["back"][z_rows, ::-1][zz, xx])
+
+    ov[zz, yy, xx] = vals
+    return ov
+
+
 def shade_and_bake_maps(
     vol: VoxelVolume,
     preset: dict[str, Any],
@@ -673,8 +724,10 @@ def shade_and_bake_maps(
     auto_add_mask: np.ndarray | None = None,
     color_override_mask: np.ndarray | None = None,
     color_override_rgb: np.ndarray | None = None,
+    user_material_masks: dict[str, Any] | None = None,
+    canonical_dz: float | None = None,
 ) -> dict[str, np.ndarray]:
-    """Bake full PBR slice maps: lit/unlit diffuse, SDF normals, emissive, team mask, and AO."""
+    """Bake full PBR slice maps: lit/unlit diffuse, Albedo*AO, SDF normals, emissive, team, and 4-bit material IDs."""
     occ = vol.occ
     vb = vol.view_bundle
 
@@ -689,7 +742,13 @@ def shade_and_bake_maps(
     normal_convention = str(preset.get("normal_convention", "opengl"))
     quantize_colors = int(preset.get("quantize_colors", 0))
 
-    normals = compute_sdf_normals(occ, sigma=sigma)
+    if canonical_dz is None:
+        z_scale = float(preset.get("z_scale", 1.0))
+        eff_dz = float(vb.H * z_scale) / float(max(1, occ.shape[0]))
+    else:
+        eff_dz = float(canonical_dz)
+
+    normals = compute_sdf_normals(occ, sigma=sigma, canonical_dz=eff_dz)
     has_auto = auto_add_mask is not None and bool(np.any(auto_add_mask))
     if has_auto:
         base_rgb, cov_mask = project_visibility_aware_colors(
@@ -728,9 +787,14 @@ def shade_and_bake_maps(
 
     color_lit = np.zeros(occ.shape + (4,), dtype=np.uint8)
     color_unlit = np.zeros(occ.shape + (4,), dtype=np.uint8)
+    albedo_ao_rgb = np.zeros(occ.shape + (3,), dtype=np.uint8)
     emissive_rgba = np.zeros(occ.shape + (4,), dtype=np.uint8)
     team_rgba = np.zeros(occ.shape + (4,), dtype=np.uint8)
     normal_rgba = encode_normal_map(normals, occ, convention=normal_convention)
+    mat_ov_3d = _apply_2d_material_override_3d(occ, vb, user_material_masks, symmetry=symmetry)
+    material_ids = classify_material_ids(
+        occ, base_rgb, emissive_mask=emissive_mask, team_mask=team_mask, normals=normals, user_material_override=mat_ov_3d
+    )
 
     zz, yy, xx = np.nonzero(occ)
     if zz.size > 0:
@@ -783,6 +847,10 @@ def shade_and_bake_maps(
         unlit_rgba_1d[:, 3] = 255
         color_unlit[zz, yy, xx] = unlit_rgba_1d
 
+        # Pure unlit Albedo * eff_AO (emissive protected from AO) for Path B SkinTable / .vsvox
+        albedo_ao_u8 = np.clip(np.round(b_pts * eff_ao[:, None] * 255.0), 0.0, 255.0).astype(np.uint8)
+        albedo_ao_rgb[zz, yy, xx] = albedo_ao_u8
+
         em_u8 = np.clip(np.round(em_pts * 255.0), 0.0, 255.0).astype(np.uint8)
         em_rgba_1d = np.empty((zz.size, 4), dtype=np.uint8)
         em_rgba_1d[:, :3] = np.clip(np.round(b_pts * em_pts[:, None] * 255.0), 0.0, 255.0).astype(np.uint8)
@@ -800,6 +868,7 @@ def shade_and_bake_maps(
     return {
         "color_lit": color_lit,
         "color_unlit": color_unlit,
+        "albedo_ao_rgb": albedo_ao_rgb,
         "normal_rgba": normal_rgba,
         "emissive_rgba": emissive_rgba,
         "team_rgba": team_rgba,
@@ -807,4 +876,5 @@ def shade_and_bake_maps(
         "normals": normals,
         "emissive_mask": emissive_mask,
         "team_mask": team_mask,
+        "material_ids": material_ids,
     }
