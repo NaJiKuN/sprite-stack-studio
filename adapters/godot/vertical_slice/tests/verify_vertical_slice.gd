@@ -24,15 +24,16 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice Verification (Gates G1-G5) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice Verification (Gates G1-G6) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
 	_test_g4_shaders_and_rd_glsl_contract()
 	_test_g5_600_tick_physical_simulation()
+	_test_g6_phase4a_squat_dive_and_icon_melt()
 
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G5 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G6 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
@@ -239,6 +240,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 		"res://voxel_path_b/voxel_impostor.gdshader",
 		"res://voxel_path_b/voxel_raymarch.gdshader",
 		"res://voxel_path_b/voxel_entity_id.gdshader",
+		"res://voxel_path_b/voxel_strategic_icon.gdshader",
 		"res://vertical_slice/terrain_pixel.gdshader",
 		"res://sprite_stack.gdshader",
 	]
@@ -314,7 +316,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 	_assert_true(baker != null and comp != null, "G4 headless RD guard instantiation failed")
 	if owns_rd and rd_dev != null:
 		rd_dev.free()
-	print("PASS G4: 5/5 .gdshader loaded & parsed cleanly | 4/4 RD GLSL 450 verified (Vulkan SPIR-V + Pipelines: %d/4) | PC bytes=80/64 exact" % spirv_compiled)
+	print("PASS G4: 6/6 .gdshader loaded & parsed cleanly | 4/4 RD GLSL 450 verified (Vulkan SPIR-V + Pipelines: %d/4) | PC bytes=80/64 exact" % spirv_compiled)
 
 
 ## Gate G5: 600-tick (10s @ 60Hz) full physical simulation of Grizzly V2 + Gunship (540°/s rotor) + Power Factory 128×128×96
@@ -457,4 +459,109 @@ func _test_g5_600_tick_physical_simulation() -> void:
 	batch.queue_free()
 	print("PASS G5: 600 ticks | chatter=%d | rotor_540dps=100%% IMPOSTOR | recoil->IMPOSTOR=%.3fs (via 0.15s slew) | cam_turn_bakes=0/0 | factory_V8=%.2fms (<10ms)" % [
 		total_chatter, returned_to_impostor_sec, factory_ms
+	])
+
+
+## Gate G6 (Phase 4A): Longitudinal Squat & Dive + Stop-and-Go 0 Chatter + 150-Unit 9/9 Icon Melt (1 DC in 0.32s)
+func _test_g6_phase4a_squat_dive_and_icon_melt() -> void:
+	var dt: float = 1.0 / 60.0
+	var terrain := _HeightMapTerrain.new()
+	terrain.build_demo_terrain()
+	var hfn := Callable(terrain, "sample_height")
+
+	# 1. Squat (nose lifts > +1.0° on launch) & Dive (nose dips < -1.8° on hard brake) + Spring Sleep
+	var ode := _ChassisSpringODE.new()
+	ode.pos_xy = Vector2(0.0, 0.0)
+	ode.sample_ground_targets(hfn)
+	ode.pitch_rad = ode.target_pitch_rad
+	ode.roll_rad = ode.target_roll_rad
+	ode.is_sleeping = true
+
+	var max_squat_deg: float = 0.0
+	var min_dive_deg: float = 0.0
+	# Launch (+95 vox/s^2 for 0.45s) -> Cruise (0 for 0.50s) -> Hard Brake (-175 vox/s^2 for 0.25s) -> Settle (0.50s)
+	for tick in range(105):
+		var a_fwd: float = 0.0
+		if tick < 27:
+			a_fwd = 95.0
+		elif tick >= 57 and tick < 72:
+			a_fwd = -175.0
+		ode.step_physics(dt, Callable(), a_fwd)
+		var pd: float = rad_to_deg(ode.pitch_rad)
+		if tick < 27:
+			max_squat_deg = maxf(max_squat_deg, pd)
+		elif tick >= 57 and tick < 78:
+			min_dive_deg = minf(min_dive_deg, pd)
+
+	_assert_true(max_squat_deg > 1.0, "G6 Squat peak %.2f° must lift nose > +1.0° on launch" % max_squat_deg)
+	_assert_true(min_dive_deg < -1.8, "G6 Dive peak %.2f° must dip nose < -1.8° on hard braking" % min_dive_deg)
+	_assert_true(ode.is_sleeping and ode.pitch_vel == 0.0, "G6 Stop-and-go must re-enter Spring Sleep with pitch_vel == 0.0")
+
+	# 2. 150-Unit Stress Scene -> 9/9 Strategic Zoom Icon Melt in 0.32s -> 0 parts drawn, 150 icons in 1 Draw Call!
+	var batch := _VoxelWorldBatch3D.new()
+	root.add_child(batch)
+	batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+	var entities: Array[Dictionary] = []
+	entities.append(ode.to_batch_entity("hero", "grizzly", Color(0.95, 0.76, 0.16), true, true))
+	entities.append({
+		"id": "pf_1", "asset_id": "power_factory",
+		"pos_vs": Vector3(-78.0, 48.0, terrain.sample_height(-78.0, 48.0)),
+		"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "caster_layer": 0,
+	})
+	entities.append({
+		"id": "gs_1", "asset_id": "gunship",
+		"pos_vs": Vector3(30.0, 20.0, 68.0),
+		"quat_vs": Quaternion.IDENTITY, "caster_layer": 1,
+	})
+	for i in range(147):
+		var col: int = i % 15
+		var row: int = i / 15
+		var wx: float = -240.0 + float(col) * 34.0
+		var wy: float = -180.0 + float(row) * 36.0
+		var t_ode := _ChassisSpringODE.new()
+		t_ode.pos_xy = Vector2(wx, wy)
+		t_ode.hull_yaw_rad = float((i * 29) % 360) * PI / 180.0
+		t_ode.sample_ground_targets(hfn)
+		t_ode.pitch_rad = t_ode.target_pitch_rad
+		t_ode.roll_rad = t_ode.target_roll_rad
+		entities.append(t_ode.to_batch_entity("u_%d" % i, "grizzly", Color(0.22, 0.54, 0.94), true, false))
+
+	# Warm 3 close-up frames, record LRU bake count BEFORE zooming out
+	for _w in range(3):
+		batch.update_frame(entities, {"art_w": 480, "art_h": 270, "zoom": 1.0, "simulate_rd_resident": true}, {}, dt)
+	var imp_bakes_before: int = int(batch.impostor_lru.stats["bakes"])
+	var shd_bakes_before: int = int(batch.shadow_lru.stats["bakes"])
+
+	# Zoom out into Strategic View (zoom=0.25 -> art_w=1920, art_h=1080 covers all 150 units!)
+	# Step exact 20 ticks (0.333s >= 0.32s melt!)
+	var tel: Dictionary = {}
+	for _t in range(20):
+		tel = batch.update_frame(entities, {"art_w": 1920, "art_h": 1080, "zoom": 0.25, "simulate_rd_resident": true}, {}, dt)
+
+	var imp_bakes_zoomout: int = int(batch.impostor_lru.stats["bakes"]) - imp_bakes_before
+	var shd_bakes_zoomout: int = int(batch.shadow_lru.stats["bakes"]) - shd_bakes_before
+
+	_assert_true(imp_bakes_zoomout == 0 and shd_bakes_zoomout == 0, "G6 strategic zoom-out triggered %d imp / %d shd LRU bakes (must be 0!)" % [imp_bakes_zoomout, shd_bakes_zoomout])
+	_assert_true(int(tel["parts_visible"]) == 0, "G6 melted strategic view must draw 0 voxel parts, got %d" % int(tel["parts_visible"]))
+	_assert_true(int(tel["draw_calls_impostor"]) == 0 and int(tel["draw_calls_obb"]) == 0, "G6 melted view must emit 0 Impostor/OBB draw calls")
+	_assert_true(int(tel["icons_visible"]) == 150, "G6 all 150 units must render as strategic icons, got %d" % int(tel["icons_visible"]))
+	_assert_true(int(tel["draw_calls_icons"]) == 1, "G6 all 150 icons must render in 1 single Instanced Draw Call")
+	var strat_dc: int = int(tel["draw_calls_total"])
+	var strat_pack_ms: float = float(tel["pack_ms"])
+	_assert_true(strat_dc <= 4, "G6 strategic frame total draw calls %d must be <= 4" % strat_dc)
+	_assert_true(strat_pack_ms < 1.0, "G6 150-icon bulk pack %.3f ms must be < 1.0 ms" % strat_pack_ms)
+
+	# Zoom back in (zoom=1.0) over 20 ticks (0.333s) -> returns cleanly to 0 icons!
+	for _t in range(20):
+		tel = batch.update_frame(entities, {"art_w": 480, "art_h": 270, "zoom": 1.0, "simulate_rd_resident": true}, {}, dt)
+	_assert_true(int(tel["icons_visible"]) == 0 and int(tel["draw_calls_icons"]) == 0, "G6 zoom-in must melt icons back to 0")
+	_assert_true(int(batch.handback.total_chatter_events) == 0, "G6 zoom roundtrip must produce 0 handback chatter")
+
+	terrain.free()
+	batch.queue_free()
+	print("PASS G6: Squat=+%.2f° / Dive=%.2f° [SLEEP] | 150 units -> 0 parts, 150 icons in 1 DC (total=%d DCs, pack=%.3fms, 0/0 LRU bakes)" % [
+		max_squat_deg, min_dive_deg, strat_dc, strat_pack_ms
 	])

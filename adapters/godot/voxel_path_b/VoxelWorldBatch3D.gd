@@ -21,6 +21,14 @@ const ENTITY_ID_LAYER_MASK := 2
 const MAIN_SCENE_LAYER_MASK := 1
 const Z_LOCAL_BIAS := -128.0 # 12-bit height covers [-128.0 .. +383.75] voxels at 0.125 step
 
+# Phase 4A: 9/9 Strategic Zoom Icon Melt contract (shared bit-for-bit with WebGL2 runtime!)
+const STRATEGIC_ZOOM_ENTER := 0.42
+const STRATEGIC_ZOOM_EXIT := 0.48
+const ICON_MELT_DURATION_SEC := 0.32
+const ICON_CLASS_ARMOR := 0
+const ICON_CLASS_AIRCRAFT := 1
+const ICON_CLASS_BUILDING := 2
+
 const _VsvoxLoader := preload("VsvoxLoader.gd")
 const _VoxelAtlasLRU := preload("VoxelAtlasLRU.gd")
 const _VoxelHandback := preload("VoxelHandbackController.gd")
@@ -45,6 +53,14 @@ var _imp_batches: Dictionary = {}   # page_id -> { mmi, mmi_id, mm, mat, mat_id 
 var _raymarch_shader: Shader = null
 var _impostor_shader: Shader = null
 var _entity_id_shader: Shader = null
+var _icon_shader: Shader = null
+
+var _icon_mmi: MultiMeshInstance3D = null
+var _icon_mm: MultiMesh = null
+var _icon_mat: ShaderMaterial = null
+var _in_strategic_zoom: bool = false
+var icon_melt_raw: float = 0.0
+var icon_melt_u: float = 0.0
 
 var impostor_lru: RefCounted = null
 var shadow_lru: RefCounted = null
@@ -336,6 +352,77 @@ func _load_shaders() -> void:
 	_raymarch_shader = _load_shader_safe(base_dir.path_join("voxel_raymarch.gdshader"))
 	_impostor_shader = _load_shader_safe(base_dir.path_join("voxel_impostor.gdshader"))
 	_entity_id_shader = _load_shader_safe(base_dir.path_join("voxel_entity_id.gdshader"))
+	_icon_shader = _load_shader_safe(base_dir.path_join("voxel_strategic_icon.gdshader"))
+	_ensure_strategic_icon_batch()
+
+
+func _ensure_strategic_icon_batch() -> void:
+	if _icon_mmi != null:
+		return
+	var quad := QuadMesh.new()
+	quad.size = Vector2(1.0, 1.0)
+	_icon_mat = ShaderMaterial.new()
+	if _icon_shader != null:
+		_icon_mat.shader = _icon_shader
+	quad.material = _icon_mat
+
+	_icon_mm = MultiMesh.new()
+	_icon_mm.transform_format = MultiMesh.TRANSFORM_3D
+	_icon_mm.use_colors = true
+	_icon_mm.use_custom_data = true
+	_icon_mm.mesh = quad
+	_icon_mm.custom_aabb = AABB(Vector3(-4096.0, -512.0, -4096.0), Vector3(8192.0, 1024.0, 8192.0))
+	_icon_mm.instance_count = 0
+
+	_icon_mmi = MultiMeshInstance3D.new()
+	_icon_mmi.name = "StrategicIconsBatch"
+	_icon_mmi.layers = MAIN_SCENE_LAYER_MASK
+	_icon_mmi.ignore_occlusion_culling = true
+	_icon_mmi.visible = false
+	_icon_mmi.multimesh = _icon_mm
+	add_child(_icon_mmi)
+
+
+## Phase 4A pure-CPU 9/9 Strategic Zoom Icon Melt state step (0.32s melt + 0.42/0.48 hysteresis!).
+static func step_icon_melt_state(in_strategic: bool, melt_raw: float, cam_zoom: float, dt_sec: float) -> Dictionary:
+	var next_strat: bool = in_strategic
+	if not next_strat and cam_zoom <= STRATEGIC_ZOOM_ENTER:
+		next_strat = true
+	elif next_strat and cam_zoom >= STRATEGIC_ZOOM_EXIT:
+		next_strat = false
+
+	var step_delta: float = maxf(0.0, dt_sec) / ICON_MELT_DURATION_SEC
+	var next_raw: float = clampf(melt_raw + (step_delta if next_strat else -step_delta), 0.0, 1.0)
+	var u: float = next_raw * next_raw * (3.0 - 2.0 * next_raw)
+	return {
+		"in_strategic": next_strat,
+		"melt_raw": next_raw,
+		"melt_u": u,
+		"suppress_bakes": next_raw > 0.0,
+		"skip_models": next_raw >= 1.0,
+	}
+
+
+static func resolve_entity_icon_class(ent: Dictionary) -> int:
+	if ent.has("icon_class"):
+		var raw_c = ent["icon_class"]
+		if raw_c is int:
+			return clampi(int(raw_c), 0, 2)
+		var s := str(raw_c).to_lower()
+		if s == "aircraft" or s == "air": return ICON_CLASS_AIRCRAFT
+		if s == "building" or s == "structure": return ICON_CLASS_BUILDING
+		return ICON_CLASS_ARMOR
+	if bool(ent.get("is_static_building", false)):
+		return ICON_CLASS_BUILDING
+	if int(ent.get("caster_layer", 0)) == 1:
+		return ICON_CLASS_AIRCRAFT
+	return ICON_CLASS_ARMOR
+
+
+func reset_icon_melt() -> void:
+	_in_strategic_zoom = false
+	icon_melt_raw = 0.0
+	icon_melt_u = 0.0
 
 
 static func _load_shader_safe(path: String) -> Shader:
@@ -512,11 +599,29 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 	var elev_deg: float = rad_to_deg(elev_rad)
 	var art_w: int = int(camera.get("art_w", 480))
 	var art_h: int = int(camera.get("art_h", 270))
+	var cam_zoom: float = maxf(0.10, float(camera.get("zoom", 1.0)))
+	var enable_icon_melt: bool = bool(camera.get("enable_icon_melt", true))
 	var cam_turning: bool = bool(camera.get("is_turning", false))
 	var force_raymarch: bool = bool(camera.get("force_raymarch", false)) or (rd_baker == null or not rd_baker.is_rd_available())
 	var simulate_rd_for_tests: bool = bool(camera.get("simulate_rd_resident", false))
 	if simulate_rd_for_tests:
 		force_raymarch = false
+
+	# Phase 4A: 9/9 Strategic Zoom Icon Melt (0.32s dissolve -> 0 parts drawn, 1 Instanced Icon Draw Call!)
+	var melt_st: Dictionary
+	if enable_icon_melt:
+		melt_st = step_icon_melt_state(_in_strategic_zoom, icon_melt_raw, cam_zoom, dt_sec)
+		_in_strategic_zoom = bool(melt_st["in_strategic"])
+		icon_melt_raw = float(melt_st["melt_raw"])
+		icon_melt_u = float(melt_st["melt_u"])
+	else:
+		melt_st = {"in_strategic": false, "melt_raw": 0.0, "melt_u": 0.0, "suppress_bakes": false, "skip_models": false}
+		_in_strategic_zoom = false
+		icon_melt_raw = 0.0
+		icon_melt_u = 0.0
+	var suppress_new_bakes: bool = bool(melt_st["suppress_bakes"])
+	var skip_models: bool = bool(melt_st["skip_models"])
+	var model_scale_mul: float = lerpf(1.0, 0.72, icon_melt_u) if icon_melt_u > 0.001 else 1.0
 
 	var sun_az: float = float(lighting.get("sun_az_deg", sun_azimuth_deg))
 	var sun_el: float = float(lighting.get("sun_el_deg", sun_elevation_deg))
@@ -545,6 +650,7 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 	for k in _obb_batches.keys():
 		obb_buckets[k] = []
 	var imp_buckets: Dictionary = {} # page_id -> Array of { xform, col, custom }
+	var icon_instances: Array[Dictionary] = []
 	var shd_quad_floats := PackedFloat32Array()
 	var shd_quad_count: int = 0
 
@@ -562,9 +668,40 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 		var aid: String = str(ent.get("asset_id", "default"))
 		if not _assets.has(aid):
 			continue
+
+		# Phase 4A: Strategic Zoom Icon collection (1 instanced quad per visible unit!)
+		if icon_melt_u > 0.001:
+			var r_pos: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			var ic_cls: int = resolve_entity_icon_class(ent)
+			var base_sz: float = 14.5 if ic_cls == ICON_CLASS_BUILDING else 9.0
+			var icon_sz: float = (base_sz / maxf(0.18, cam_zoom)) * lerpf(0.68, 1.0, icon_melt_u)
+			var ic_cull: Dictionary = _VoxelAtlasLRU.cull_part_two_stage(
+				r_pos, icon_sz * 0.75, icon_sz * 0.55, icon_sz * 0.55,
+				Vector2(cam_center_vs.x, cam_center_vs.y), cam_yaw_rad, elev_rad, view_hw, view_hh
+			)
+			if bool(ic_cull["visible"]):
+				var ic_team: Color = ent.get("team_color", Color(0.18, 0.77, 0.84, 1.0))
+				var r_q: Quaternion = (ent.get("quat_vs", Quaternion.IDENTITY) as Quaternion).normalized()
+				var r_ypr: Vector3 = quat_to_zyx_vs(r_q)
+				var rel_heading: float = r_ypr.x + cam_yaw_rad
+				var ic_sel: float = 1.0 if bool(ent.get("selected", false)) else 0.0
+				var ic_gd_pos: Vector3 = vsvox_to_godot_pos(Vector3(r_pos.x, r_pos.y, r_pos.z + 8.0))
+				var ic_basis := Basis(cam_right_gd * icon_sz, cam_up_gd * icon_sz, cam_fwd_gd)
+				icon_instances.append({
+					"xform": Transform3D(ic_basis, ic_gd_pos),
+					"col": Color(ic_team.r, ic_team.g, ic_team.b, icon_melt_u),
+					"custom": Color(float(ic_cls), rel_heading, ic_sel, 0.0),
+				})
+			elif skip_models:
+				culled_s1 += 1
+
+		# Once melted (icon_melt_raw >= 1.0), skip ALL model hierarchy, LRU, shadow & OBB/Impostor work!
+		if skip_models:
+			continue
+
 		var decoded: Dictionary = _assets[aid]
 		var can_dz: float = float(decoded.get("canonical_dz", 1.0))
-		var sc: float = maxf(0.05, float(ent.get("scale", 1.0)))
+		var sc: float = maxf(0.05, float(ent.get("scale", 1.0))) * model_scale_mul
 		var is_static: bool = bool(ent.get("is_static_building", false))
 		var use_team: float = 1.0 if bool(ent.get("use_team", false)) else 0.0
 		var team_c: Color = ent.get("team_color", Color(0.18, 0.77, 0.84, 1.0))
@@ -592,13 +729,13 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 				cam_yaw_rad, elev_rad, view_hw, view_hh, sun_exp.x, sun_exp.x, sun_exp.y, sun_exp.y
 			)
 			if bool(shd_cull["visible"]):
-				var is_elev: bool = bool(int(ent.get("caster_layer", p["caster_layer_default"])) == 1 or w_pos.z > 16.0)
+				var is_elev: bool = int(ent.get("caster_layer", p["caster_layer_default"])) == 1
 				var alt_world: float = (w_pos.z + 2.0) if is_elev else 0.0
 				var sun_rel_yaw: float = float(node["world_yaw_rad"]) - sun_az_rad
 				var q_shd: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(sun_rel_yaw, 96 if is_static else 48)
 				var shd_key: String = _VoxelAtlasLRU.make_shadow_key(aid, str(p["id"]), int(q_shd["idx"]), sun_el)
 				var shd_slot = shadow_lru.peek(shd_key)
-				if shd_slot == null:
+				if shd_slot == null and not suppress_new_bakes:
 					var sb: Dictionary = compute_sun_shadow_bounds(p, can_dz, float(q_shd["snapped_rad"]), sun_el_rad)
 					var acq_s: Dictionary = shadow_lru.acquire(shd_key, float(sb["cell_w"]), float(sb["cell_h"]))
 					if str(acq_s["status"]) == "bake_now":
@@ -618,7 +755,7 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 								"sun_rel_yaw_rad": float(q_shd["snapped_rad"]),
 								"sun_elev_rad": sun_el_rad,
 							})
-				else:
+				elif shd_slot != null:
 					shadow_lru.acquire(shd_key, float(shd_slot["cell_w"]), float(shd_slot["cell_h"]))
 
 				var kt: Vector2 = shadow_layout["k_throw_world"]
@@ -668,7 +805,7 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 				var existing = impostor_lru.peek(imp_key)
 				if existing != null:
 					slot = impostor_lru.acquire(imp_key, float(existing["cell_w"]), float(existing["cell_h"]))["slot"]
-				else:
+				elif not suppress_new_bakes:
 					var ib: Dictionary = compute_impostor_bounds(p, can_dz, float(qf["snapped_rad"]), elev_rad)
 					var acq: Dictionary = impostor_lru.acquire(imp_key, float(ib["cell_w"]), float(ib["cell_h"]))
 					if str(acq["status"]) == "bake_now":
@@ -737,18 +874,20 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 					"custom": Color(eid_norm, cut_z if cut_active else -1.0, restack_sp, float(hb["ease"])),
 				})
 
-	# Queue RD Compute Shadow Composition & flush all dirty RD Compute jobs on render thread
+	# Queue RD Compute Shadow Composition & flush dirty RD jobs (skip shadow resize when melted to icons!)
 	if rd_baker != null and rd_baker.is_rd_available():
-		rd_baker.queue_shadow_compose(
-			int(shadow_layout["shadow_w"]), int(shadow_layout["shadow_h"]),
-			shadow_layout["uv_xform"], shd_quad_floats, shd_quad_count
-		)
+		if not skip_models:
+			rd_baker.queue_shadow_compose(
+				int(shadow_layout["shadow_w"]), int(shadow_layout["shadow_h"]),
+				shadow_layout["uv_xform"], shd_quad_floats, shd_quad_count
+			)
 		rd_baker.flush_render_thread()
 
 	# Bulk push all MultiMesh buffers via RenderingServer.multimesh_set_buffer (20 floats/inst, Trap #3!)
 	var t_pack0: int = Time.get_ticks_usec()
 	var dc_obb: int = 0
 	var dc_imp: int = 0
+	var dc_icons: int = 0
 	# Synchronize exactly with Ortho Camera3D (cam_dist=512, near=1, far=2048) so GPUParticles3D & terrain match 1:1!
 	var depth_range: Vector2 = camera.get("depth_range", Vector2(-1536.0, 511.0))
 
@@ -790,6 +929,23 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 			if rec["mat_id"] != null:
 				_sync_id_params(rec["mat_id"], cam_center_vs, cam_to_cam_vs, elev_rad, depth_range)
 
+	# Push 1 SINGLE Instanced Draw Call for ALL Strategic Zoom Icons (9/9 Icon Melt!)
+	if icon_instances.size() > 0 and _icon_mm == null:
+		if _icon_shader == null:
+			_load_shaders()
+		_ensure_strategic_icon_batch()
+	if _icon_mm != null and _icon_mmi != null:
+		var ic_cnt: int = icon_instances.size()
+		var ic_buf := PackedFloat32Array()
+		ic_buf.resize(ic_cnt * INSTANCE_STRIDE_FLOATS)
+		for i in range(ic_cnt):
+			var it: Dictionary = icon_instances[i]
+			write_instance_20f(ic_buf, i, it["xform"], it["col"], it["custom"])
+		push_multimesh_buffer_20f(_icon_mm, ic_cnt, ic_buf)
+		_icon_mmi.visible = ic_cnt > 0
+		if ic_cnt > 0:
+			dc_icons = 1
+
 	var pack_ms: float = float(Time.get_ticks_usec() - t_pack0) / 1000.0
 	var total_ms: float = float(Time.get_ticks_usec() - t0_usec) / 1000.0
 	var imp_tel: Dictionary = impostor_lru.get_telemetry()
@@ -798,11 +954,15 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 	last_telemetry = {
 		"draw_calls_impostor": dc_imp,
 		"draw_calls_obb": dc_obb,
-		"draw_calls_total": dc_imp + dc_obb + 2,
+		"draw_calls_icons": dc_icons,
+		"draw_calls_total": dc_imp + dc_obb + dc_icons + 2,
 		"parts_visible": parts_visible,
 		"parts_impostor": parts_impostor,
 		"parts_raymarch": parts_raymarch,
 		"parts_slew": parts_slew,
+		"icons_visible": icon_instances.size(),
+		"icon_melt_u": icon_melt_u,
+		"in_strategic_zoom": _in_strategic_zoom,
 		"culled_stage1": culled_s1,
 		"culled_stage2": culled_s2,
 		"avg_ease": ease_sum / float(ease_cnt) if ease_cnt > 0 else 0.0,

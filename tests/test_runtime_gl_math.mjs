@@ -27,14 +27,19 @@ import {
 } from "../runtime/voxel_atlas_lru.js";
 import {
   HandbackController,
+  ICON_CLASS_AIRCRAFT,
+  ICON_CLASS_ARMOR,
+  ICON_CLASS_BUILDING,
   PART_MODE_HANDBACK_SLEW,
   PART_MODE_IMPOSTOR,
   PART_MODE_RAY_MARCH,
+  StrategicIconController,
   computeAsymmetricShadowLayout,
   projectShadowSurfaceUV,
   projectWorldPointOrtho,
   quatFromEulerZYX,
   quatRotateVec3,
+  resolveEntityIconClass,
   resolveHierarchy6DOF,
 } from "../runtime/voxel_gl_runtime.js";
 
@@ -318,4 +323,52 @@ test("Gate V6: Two-Stage Frustum Culling rejects off-screen units before LRU loo
   });
   assert.equal(farOff.visible, false);
   assert.equal(farOff.stageCulled, 1);
+});
+
+test("Phase 4A (9/9 Strategic Zoom Icon Melt): 0.42/0.48 Hysteresis, 0.32s Melt, LRU Bake Protection & Icon Class", () => {
+  const ctrl = new StrategicIconController();
+
+  // 1. Hovering inside hysteresis deadband [0.43..0.47] never triggers premature melt
+  for (let i = 0; i < 20; i++) {
+    const st = ctrl.step(0.45, 0.016);
+    assert.equal(st.inStrategic, false);
+    assert.equal(st.meltRaw, 0);
+    assert.equal(st.suppressBakes, false);
+    assert.equal(st.skipModels, false);
+  }
+
+  // 2. Zoom out <= 0.42 -> melts smoothly over exact 0.32s with suppressBakes=true from tick 1
+  const dt = 0.016;
+  let st = ctrl.step(0.30, dt);
+  assert.equal(st.inStrategic, true);
+  assert.equal(st.suppressBakes, true, "New LRU bakes MUST freeze immediately on strategic melt");
+  assert.equal(st.skipModels, false, "Models must still crossfade before 0.32s completes");
+
+  // After 10 ticks (0.16s = half melt): meltU == 0.5
+  for (let i = 1; i < 10; i++) st = ctrl.step(0.30, dt);
+  assert.ok(Math.abs(st.meltU - 0.5) < 1e-4, `Expected 0.5 smoothstep at 0.16s, got ${st.meltU}`);
+
+  // After 20 ticks (0.32s): skipModels === true (0 voxel parts drawn, 1 instanced icon draw call!)
+  for (let i = 10; i < 20; i++) st = ctrl.step(0.30, dt);
+  assert.equal(st.meltRaw, 1.0);
+  assert.equal(st.meltU, 1.0);
+  assert.equal(st.skipModels, true);
+
+  // 3. Hysteresis exit check: zooming to 0.46 stays in strategic mode until >= 0.48
+  st = ctrl.step(0.46, dt);
+  assert.equal(st.inStrategic, true);
+  assert.equal(st.skipModels, true);
+
+  // 4. Zoom back in >= 0.48 -> dissolves smoothly back to 3D models in 0.32s
+  for (let i = 0; i < 20; i++) st = ctrl.step(1.0, dt);
+  assert.equal(st.inStrategic, false);
+  assert.equal(st.meltRaw, 0.0);
+  assert.equal(st.suppressBakes, false);
+  assert.equal(st.skipModels, false);
+
+  // 5. Icon class auto-resolution (ground tanks on tall hills stay ARMOR; zero .vsvox changes!)
+  assert.equal(resolveEntityIconClass({ z: 0 }), ICON_CLASS_ARMOR);
+  assert.equal(resolveEntityIconClass({ z: 34, casterLayer: 0 }), ICON_CLASS_ARMOR);
+  assert.equal(resolveEntityIconClass({ z: 68, casterLayer: 1 }), ICON_CLASS_AIRCRAFT);
+  assert.equal(resolveEntityIconClass({ isStaticBuilding: true }), ICON_CLASS_BUILDING);
 });

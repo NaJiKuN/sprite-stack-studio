@@ -357,6 +357,67 @@ export const PART_MODE_IMPOSTOR = 0;
 export const PART_MODE_RAY_MARCH = 1;
 export const PART_MODE_HANDBACK_SLEW = 2;
 
+// Phase 4A: 9/9 Strategic Zoom Icon Melt contract (shared bit-for-bit with Godot 4!)
+export const STRATEGIC_ZOOM_ENTER = 0.42;
+export const STRATEGIC_ZOOM_EXIT = 0.48;
+export const ICON_MELT_DURATION_S = 0.32;
+export const ICON_CLASS_ARMOR = 0;
+export const ICON_CLASS_AIRCRAFT = 1;
+export const ICON_CLASS_BUILDING = 2;
+
+export function resolveEntityIconClass(entity) {
+  if (entity.iconClass !== undefined && entity.iconClass !== null) {
+    if (typeof entity.iconClass === "number") return Math.max(0, Math.min(2, entity.iconClass | 0));
+    const s = String(entity.iconClass).toLowerCase();
+    if (s === "aircraft" || s === "air") return ICON_CLASS_AIRCRAFT;
+    if (s === "building" || s === "structure") return ICON_CLASS_BUILDING;
+    return ICON_CLASS_ARMOR;
+  }
+  if (entity.isStaticBuilding) return ICON_CLASS_BUILDING;
+  if (entity.casterLayer === 1) return ICON_CLASS_AIRCRAFT;
+  return ICON_CLASS_ARMOR;
+}
+
+/**
+ * Pure-CPU 9/9 Strategic Zoom Icon Melt controller (Node-testable, exact Godot 4 parity):
+ * - Hysteresis: enter strategic icons when zoom <= 0.42, exit when zoom >= 0.48
+ * - 0.32 s smoothstep melt (`meltU`)
+ * - Suppresses new LRU bakes (`suppressBakes = meltRaw > 0`) to prevent 2048² Atlas thrashing
+ * - Skips 100% of voxel part rendering once melted (`skipModels = meltRaw >= 1.0`)
+ */
+export class StrategicIconController {
+  constructor() {
+    this.inStrategic = false;
+    this.meltRaw = 0.0;
+    this.meltU = 0.0;
+  }
+
+  step(camZoom, dtSec) {
+    const z = Math.max(0.05, Number(camZoom) || 1.0);
+    if (!this.inStrategic && z <= STRATEGIC_ZOOM_ENTER) {
+      this.inStrategic = true;
+    } else if (this.inStrategic && z >= STRATEGIC_ZOOM_EXIT) {
+      this.inStrategic = false;
+    }
+    const delta = Math.max(0, Number(dtSec) || 0) / ICON_MELT_DURATION_S;
+    this.meltRaw = Math.max(0.0, Math.min(1.0, this.meltRaw + (this.inStrategic ? delta : -delta)));
+    this.meltU = this.meltRaw * this.meltRaw * (3.0 - 2.0 * this.meltRaw);
+    return {
+      inStrategic: this.inStrategic,
+      meltRaw: this.meltRaw,
+      meltU: this.meltU,
+      suppressBakes: this.meltRaw > 0.0,
+      skipModels: this.meltRaw >= 1.0,
+    };
+  }
+
+  reset() {
+    this.inStrategic = false;
+    this.meltRaw = 0.0;
+    this.meltU = 0.0;
+  }
+}
+
 const DEG2RAD = Math.PI / 180;
 const ENTER_TILT_RAD = 0.35 * DEG2RAD;
 const EXIT_TILT_RAD = 0.15 * DEG2RAD;
@@ -573,6 +634,7 @@ export class VoxelGLRenderer {
       onDestroyPage: (h) => this._destroyShadowAtlasPage(h),
     });
     this.handback = new HandbackController();
+    this.iconMelt = new StrategicIconController();
 
     this._uploadedAssets = new Map();
     this._programs = {};
@@ -597,11 +659,15 @@ export class VoxelGLRenderer {
       drawCallsImpostor: 0,
       drawCallsRayMarch: 0,
       drawCallsShadow: 0,
+      drawCallsIcons: 0,
       drawCallsPost: 0,
       partsVisible: 0,
       partsImpostor: 0,
       partsRayMarch: 0,
       partsHandbackSlew: 0,
+      iconsVisible: 0,
+      iconMeltU: 0,
+      inStrategicZoom: false,
       partsCulledStage1: 0,
       partsCulledStage2: 0,
       bakesThisFrame: 0,
@@ -645,6 +711,7 @@ export class VoxelGLRenderer {
     this._programs.liveObb = compileProgram(gl, ddaHdr + dda.LIVE_OBB_VERT, ddaHdr + dda.LIVE_OBB_FRAG, "liveObb");
     this._programs.impostor = compileProgram(gl, imp.IMPOSTOR_VERT, imp.IMPOSTOR_FRAG, "impostor");
     this._programs.shadowQuad = compileProgram(gl, imp.SHADOW_QUAD_VERT, imp.SHADOW_QUAD_FRAG, "shadowQuad");
+    this._programs.strategicIcon = compileProgram(gl, imp.STRATEGIC_ICON_VERT, imp.STRATEGIC_ICON_FRAG, "strategicIcon");
     this._programs.ground = compileProgram(gl, post.FULLSCREEN_VERT, post.GROUND_FRAG, "ground");
     this._programs.outline = compileProgram(gl, post.FULLSCREEN_VERT, post.OUTLINE_FRAG, "outline");
     this._programs.kawase = compileProgram(gl, post.FULLSCREEN_VERT, post.KAWASE_FRAG, "kawase");
@@ -737,7 +804,27 @@ export class VoxelGLRenderer {
     }
     this._vaos.obb = obbVao;
 
-    // 5. Empty VAO for fullscreen triangle passes
+    // 5. Instanced Strategic Icon VAO (9/9 Icon Melt, max 4096 icons in 1 draw call, 12 floats/inst)
+    const iconInstVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, iconInstVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, 4096 * 12 * 4, gl.DYNAMIC_DRAW);
+    this._buffers.iconInstVbo = iconInstVbo;
+
+    const iconVao = gl.createVertexArray();
+    gl.bindVertexArray(iconVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, iconInstVbo);
+    const iconStride = 12 * 4;
+    for (let loc = 1; loc <= 3; loc++) {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, iconStride, (loc - 1) * 16);
+      gl.vertexAttribDivisor(loc, 1);
+    }
+    this._vaos.strategicIcon = iconVao;
+
+    // 6. Empty VAO for fullscreen triangle passes
     this._vaos.empty = gl.createVertexArray();
     gl.bindVertexArray(null);
   }
@@ -1208,15 +1295,30 @@ export class VoxelGLRenderer {
       zStructMax: Number(opts.zStructMax ?? 80),
       zAirMax: Number(opts.zAirMax ?? 160),
     });
-    this._ensureShadowFbo(shadowLayout.shadowW, shadowLayout.shadowH);
 
     // Reset per-frame telemetry & budgets
     this.atlasLRU.beginFrame();
     this.shadowAtlasLRU.beginFrame();
+    const camZoom = Math.max(0.1, Number(cam.zoom ?? 1.0));
+    const meltSt = opts.enableIconMelt === false
+      ? { inStrategic: false, meltRaw: 0, meltU: 0, suppressBakes: false, skipModels: false }
+      : this.iconMelt.step(camZoom, dtSec);
+    const suppressNewBakes = meltSt.suppressBakes;
+    const skipModels = meltSt.skipModels;
+    const iconMeltU = meltSt.meltU;
+    const modelScaleMul = iconMeltU > 0.001 ? (1.0 - 0.28 * iconMeltU) : 1.0;
+
+    if (!skipModels) {
+      this._ensureShadowFbo(shadowLayout.shadowW, shadowLayout.shadowH);
+    } else if (!this._shadowFbo) {
+      this._ensureShadowFbo(8, 8);
+    }
+
     const tel = this.telemetry;
     tel.drawCallsTotal = 0; tel.drawCallsImpostor = 0; tel.drawCallsRayMarch = 0;
-    tel.drawCallsShadow = 0; tel.drawCallsPost = 0;
+    tel.drawCallsShadow = 0; tel.drawCallsIcons = 0; tel.drawCallsPost = 0;
     tel.partsVisible = 0; tel.partsImpostor = 0; tel.partsRayMarch = 0; tel.partsHandbackSlew = 0;
+    tel.iconsVisible = 0; tel.iconMeltU = iconMeltU; tel.inStrategicZoom = meltSt.inStrategic;
     tel.partsCulledStage1 = 0; tel.partsCulledStage2 = 0;
     tel.bakesThisFrame = 0; tel.bakeMsThisFrame = 0;
     tel.artRes = [artW, artH]; tel.shadowRes = [shadowLayout.shadowW, shadowLayout.shadowH];
@@ -1225,6 +1327,7 @@ export class VoxelGLRenderer {
     const impostorByPage = new Map(); // pageId -> float[]
     const rayMarchByPartKey = new Map(); // `${assetId}|${partIdx}` -> { uploaded, part, canonicalDz, insts: float[] }
     const shadowQuads = []; // float[]
+    const iconQuads = []; // float[] (12 floats/icon -> 1 instanced draw call!)
     const pointLightPosRad = new Float32Array(32 * 4);
     const pointLightColInt = new Float32Array(32 * 4);
     let pointLightCount = 0;
@@ -1242,9 +1345,36 @@ export class VoxelGLRenderer {
       if (!upAsset) continue;
       if (!activeMatLut) activeMatLut = upAsset.asset.materialLut;
 
+      const teamRgb = ent.teamRgb || [0.18, 0.77, 0.84];
+
+      // Phase 4A: 9/9 Strategic Icon collection (1 instanced quad per visible entity!)
+      if (iconMeltU > 0.001) {
+        const icCls = resolveEntityIconClass(ent);
+        const baseHalf = (icCls === ICON_CLASS_BUILDING ? 9.5 : 6.0) * (0.68 + 0.32 * iconMeltU);
+        const wx = Number(ent.x) || 0, wy = Number(ent.y) || 0, wz = Number(ent.z) || 0;
+        const icCull = cullPartTwoStage({
+          worldX: wx, worldY: wy, worldZ: wz,
+          boundingRadius: baseHalf * 1.4, cellHalfW: baseHalf, cellHalfH: baseHalf,
+          camCenterX, camCenterY, camYawRad, camElevRad: elevRad, viewHalfW, viewHalfH,
+        });
+        if (icCull.visible) {
+          const proj = projectWorldPointOrtho([wx, wy, wz + 6.0], { centerX: camCenterX, centerY: camCenterY, yawRad: camYawRad, elevRad });
+          const relHeading = (Number(ent.yawRad) || 0) + camYawRad;
+          iconQuads.push(
+            proj.sx, proj.syUp, baseHalf, baseHalf,
+            teamRgb[0], teamRgb[1], teamRgb[2], iconMeltU,
+            icCls, relHeading, ent.selected ? 1.0 : 0.0, 0.0
+          );
+          tel.iconsVisible += 1;
+        } else if (skipModels) {
+          tel.partsCulledStage1 += 1;
+        }
+      }
+
+      if (skipModels) continue;
+
       const entityId = ent.selected ? 255 : ((ei % 254) + 1);
       const hier = resolveHierarchy6DOF(upAsset.asset, ent);
-      const teamRgb = ent.teamRgb || [0.18, 0.77, 0.84];
       const useTeam = ent.useTeam ? 1.0 : 0.0;
       const cutawayZ = ent.cutawayZ != null ? Number(ent.cutawayZ) : -1;
       const restackSpacing = ent.restackSpacing != null ? Number(ent.restackSpacing) : 1.0;
@@ -1277,7 +1407,7 @@ export class VoxelGLRenderer {
         const upPart = upAsset.parts[pi];
         const [W, D, Z] = upPart.part.gridSize;
         const canDz = upAsset.asset.canonicalDz;
-        const sc = node.scale;
+        const sc = node.scale * modelScaleMul;
         const cellW = Math.ceil((Math.hypot(W, D) + 4) * sc);
         const cellH = Math.ceil((Math.hypot(W, D) * sinE + Z * canDz * cosE + 6) * sc);
 
@@ -1313,7 +1443,7 @@ export class VoxelGLRenderer {
           const shdKey = BucketedAtlasLRU.makeShadowKey(ent.assetId, upPart.part.id, qShd.idx, sunElevDeg);
 
           let shdSlot = this.shadowAtlasLRU._byKey.get(shdKey) || null;
-          if (!shdSlot) {
+          if (!shdSlot && !suppressNewBakes) {
             const bounds = this._computeSunShadowBounds(upPart, canDz, qShd.snappedRad, sunElRad);
             const acqS = this.shadowAtlasLRU.acquire(shdKey, bounds.cellW, bounds.cellH);
             if (acqS.status === "bake_now") {
@@ -1322,7 +1452,7 @@ export class VoxelGLRenderer {
             } else if (acqS.status === "hit") {
               shdSlot = acqS.slot;
             }
-          } else {
+          } else if (shdSlot) {
             this.shadowAtlasLRU.acquire(shdKey, shdSlot.cellW, shdSlot.cellH);
           }
 
@@ -1397,19 +1527,18 @@ export class VoxelGLRenderer {
         let slot = null;
         if (!forceRayMarch && !camTurning && !cutawayActive && !restackActive &&
             Math.max(Math.abs(node.worldPitchRad), Math.abs(node.worldRollRad)) <= 0.35 * DEG2RAD) {
-          let impBounds = null;
-          let reqW = cellW, reqH = cellH;
-          if (!this.atlasLRU._byKey.has(impKey)) {
-            impBounds = this._computeImpostorBounds(upPart, canDz, qf.snappedRad, elevRad);
-            reqW = impBounds.cellW;
-            reqH = impBounds.cellH;
-          }
-          const acq = this.atlasLRU.acquire(impKey, reqW, reqH);
-          if (acq.status === "hit") {
-            slot = acq.slot;
-          } else if (acq.status === "bake_now") {
-            this._bakeImpostorSlot(upPart, canDz, acq.slot, qf.snappedRad, elevRad, impBounds);
-            slot = acq.slot;
+          const existingSlot = this.atlasLRU._byKey.get(impKey) || null;
+          if (existingSlot) {
+            slot = this.atlasLRU.acquire(impKey, existingSlot.cellW, existingSlot.cellH).slot;
+          } else if (!suppressNewBakes) {
+            const impBounds = this._computeImpostorBounds(upPart, canDz, qf.snappedRad, elevRad);
+            const acq = this.atlasLRU.acquire(impKey, impBounds.cellW, impBounds.cellH);
+            if (acq.status === "hit") {
+              slot = acq.slot;
+            } else if (acq.status === "bake_now") {
+              this._bakeImpostorSlot(upPart, canDz, acq.slot, qf.snappedRad, elevRad, impBounds);
+              slot = acq.slot;
+            }
           }
         }
 
@@ -1473,7 +1602,7 @@ export class VoxelGLRenderer {
       sunDirVR,
       sunColor: lighting.sunColor || [1.0, 0.96, 0.88],
       ambientColor: lighting.ambientColor || [0.34, 0.37, 0.44],
-      shadowStrength: opts.shadows === false ? 0.0 : Number(lighting.shadowStrength ?? 0.58),
+      shadowStrength: (opts.shadows === false || skipModels) ? 0.0 : Number(lighting.shadowStrength ?? 0.58) * (1.0 - iconMeltU),
       shadowLayout,
       materialLut,
       pointLightCount,
@@ -1484,31 +1613,33 @@ export class VoxelGLRenderer {
     };
 
     // --- PASS 1: Unified RG8 (or dual-guarded RG16F) Max-Height Shadow Mask ---
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._shadowFbo.fbo);
-    gl.viewport(0, 0, shadowLayout.shadowW, shadowLayout.shadowH);
-    gl.disable(gl.DEPTH_TEST);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    if (shadowQuads.length > 0 && frameLightState.shadowStrength > 0.001) {
-      gl.enable(gl.BLEND);
-      gl.blendEquation(gl.MAX);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      const sp = this._programs.shadowQuad;
-      gl.useProgram(sp);
-      gl.activeTexture(gl.TEXTURE0);
-      if (this.shadowAtlasLRU.pages.length > 0) {
-        gl.bindTexture(gl.TEXTURE_2D, this.shadowAtlasLRU.pages[0].gpuHandle.tex);
+    if (!skipModels) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._shadowFbo.fbo);
+      gl.viewport(0, 0, shadowLayout.shadowW, shadowLayout.shadowH);
+      gl.disable(gl.DEPTH_TEST);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (shadowQuads.length > 0 && frameLightState.shadowStrength > 0.001) {
+        gl.enable(gl.BLEND);
+        gl.blendEquation(gl.MAX);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        const sp = this._programs.shadowQuad;
+        gl.useProgram(sp);
+        gl.activeTexture(gl.TEXTURE0);
+        if (this.shadowAtlasLRU.pages.length > 0) {
+          gl.bindTexture(gl.TEXTURE_2D, this.shadowAtlasLRU.pages[0].gpuHandle.tex);
+        }
+        gl.uniform1i(gl.getUniformLocation(sp, "uShadowAtlas"), 0);
+        gl.uniform4fv(gl.getUniformLocation(sp, "uShadowUvXform"), shadowLayout.uvXform);
+        gl.uniform1f(gl.getUniformLocation(sp, "uElevRad"), elevRad);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.shdInstVbo);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(shadowQuads));
+        gl.bindVertexArray(this._vaos.shadow);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, shadowQuads.length / 12);
+        gl.bindVertexArray(null);
+        gl.disable(gl.BLEND);
+        tel.drawCallsShadow += 1;
       }
-      gl.uniform1i(gl.getUniformLocation(sp, "uShadowAtlas"), 0);
-      gl.uniform4fv(gl.getUniformLocation(sp, "uShadowUvXform"), shadowLayout.uvXform);
-      gl.uniform1f(gl.getUniformLocation(sp, "uElevRad"), elevRad);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.shdInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(shadowQuads));
-      gl.bindVertexArray(this._vaos.shadow);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, shadowQuads.length / 12);
-      gl.bindVertexArray(null);
-      gl.disable(gl.BLEND);
-      tel.drawCallsShadow += 1;
     }
 
     // --- PASS 2: Low-Res 1:1 Art-Pixel Scene FBO (Ground + Instanced Impostors + Instanced OBB Ray-March) ---
@@ -1642,7 +1773,7 @@ export class VoxelGLRenderer {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this._artFbo.entityIdTex);
       gl.uniform1i(gl.getUniformLocation(op, "uEntityIdTex"), 2);
-      gl.uniform1i(gl.getUniformLocation(op, "uOutlineMode"), Number(opts.outlineMode ?? 1));
+      gl.uniform1i(gl.getUniformLocation(op, "uOutlineMode"), skipModels ? 0 : Number(opts.outlineMode ?? 1));
       gl.uniform4fv(gl.getUniformLocation(op, "uOutlineColor"), opts.outlineColor || [0.043, 0.055, 0.078, 0.92]);
       gl.uniform4fv(gl.getUniformLocation(op, "uSelectOutlineColor"), [0.18, 0.91, 0.42, 1.0]);
       gl.bindVertexArray(this._vaos.empty);
@@ -1650,8 +1781,25 @@ export class VoxelGLRenderer {
       tel.drawCallsPost += 1;
     }
 
-    // --- PASS 4: Lightweight Dual-Kawase Emissive Bloom ---
-    const bloomStrength = Number(opts.bloomStrength ?? 0.55);
+    // --- PASS 3B: 9/9 Strategic Zoom Instanced Icons (1 drawArraysInstanced for all units!) ---
+    if (iconQuads.length > 0 && this._programs.strategicIcon) {
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      const icp = this._programs.strategicIcon;
+      gl.useProgram(icp);
+      gl.uniform2f(gl.getUniformLocation(icp, "uArtHalfSize"), viewHalfW, viewHalfH);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers.iconInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(iconQuads));
+      gl.bindVertexArray(this._vaos.strategicIcon);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, iconQuads.length / 12);
+      gl.bindVertexArray(null);
+      gl.disable(gl.BLEND);
+      tel.drawCallsIcons += 1;
+    }
+
+    // --- PASS 4: Lightweight Dual-Kawase Emissive Bloom (skipped when models melted to icons!) ---
+    const bloomStrength = skipModels ? 0.0 : Number(opts.bloomStrength ?? 0.55);
     let bloomFinalTex = this._artFbo.emissiveTex;
     if (bloomStrength > 0.01 && this._bloomFbos.length >= 3) {
       const kp = this._programs.kawase;
@@ -1708,7 +1856,7 @@ export class VoxelGLRenderer {
     }
 
     tel.drawCallsTotal =
-      tel.drawCallsShadow + tel.drawCallsImpostor + tel.drawCallsRayMarch + tel.drawCallsPost;
+      tel.drawCallsShadow + tel.drawCallsImpostor + tel.drawCallsRayMarch + tel.drawCallsIcons + tel.drawCallsPost;
     return tel;
   }
 

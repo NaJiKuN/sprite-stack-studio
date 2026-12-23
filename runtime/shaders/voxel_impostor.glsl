@@ -269,3 +269,96 @@ void main() {
     if (cov < 0.5) discard;
     oMask = vec4(1.0, vAltNorm, 0.0, 1.0);
 }
+
+// @STAGE: STRATEGIC_ICON_VERT
+#version 300 es
+precision highp float;
+
+// Phase 4A: 9/9 Strategic Zoom Instanced Icon Pass (1 drawArraysInstanced for all 150-400+ units!)
+layout(location = 0) in vec2 aQuad;        // [0..1]^2
+layout(location = 1) in vec4 aInstRect;    // xy = screen center (art-px, Y-up), zw = halfSize (art-px)
+layout(location = 2) in vec4 aInstColor;   // rgb = teamColor, a = meltAlpha
+layout(location = 3) in vec4 aInstMeta;    // x = iconClass (0=armor,1=air,2=building), y = relHeadingRad, z = selected
+
+uniform vec2 uArtHalfSize;
+
+out vec2 vLocal;
+flat out vec4 vColor;
+flat out vec4 vMeta;
+
+void main() {
+    vec2 cPos = (aQuad - 0.5) * 2.0;
+    vec2 screenPx = aInstRect.xy + cPos * aInstRect.zw;
+    gl_Position = vec4(screenPx / uArtHalfSize, 0.0, 1.0);
+    vLocal = cPos;
+    vColor = aInstColor;
+    vMeta = aInstMeta;
+}
+
+// @STAGE: STRATEGIC_ICON_FRAG
+#version 300 es
+precision highp float;
+
+in vec2 vLocal;
+flat in vec4 vColor;
+flat in vec4 vMeta;
+
+layout(location = 0) out vec4 oColor;
+
+float sdBox(vec2 p, vec2 b) {
+    vec2 d = abs(p) - b;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+}
+
+float sdDiamond(vec2 p, float r) {
+    return (abs(p.x) + abs(p.y)) - r;
+}
+
+float sdHex(vec2 p, float r) {
+    vec2 q = abs(p);
+    return max(q.x * 0.8660254 + q.y * 0.5, q.y) - r;
+}
+
+void main() {
+    if (vColor.a <= 0.01) discard;
+    int iconCls = int(round(vMeta.x));
+    float heading = vMeta.y;
+    bool isSel = vMeta.z > 0.5;
+    vec2 p = vLocal;
+
+    float dOuter = 1.0;
+    float dGlyph = 1.0;
+    if (iconCls == 1) {
+        dOuter = sdDiamond(p, 0.72);
+        dGlyph = min(sdBox(p - vec2(0.0, 0.04), vec2(0.38, 0.08)), sdBox(p, vec2(0.10, 0.34)));
+    } else if (iconCls == 2) {
+        dOuter = sdHex(p, 0.78);
+        dGlyph = max(sdBox(p, vec2(0.28, 0.28)), -sdBox(p, vec2(0.14, 0.14)));
+    } else {
+        dOuter = sdBox(p, vec2(0.68, 0.56)) - 0.08;
+        float r = length(vec2(p.x * 0.78, p.y * 1.15));
+        dGlyph = max(r - 0.30, -(r - 0.17));
+    }
+
+    float dArrow = 1.0;
+    if (iconCls != 2) {
+        float ch = cos(-heading);
+        float sh = sin(-heading);
+        vec2 rp = vec2(ch * p.x - sh * p.y, sh * p.x + ch * p.y);
+        vec2 ap = rp - vec2(0.0, 0.80);
+        dArrow = max(abs(ap.x) * 1.35 + ap.y, -ap.y - 0.16) - 0.12;
+    }
+
+    float dShape = min(dOuter, dArrow);
+    float borderW = isSel ? 0.14 : 0.11;
+    if (dShape > borderW) discard;
+
+    vec3 borderCol = isSel ? vec3(0.20, 0.96, 0.46) : vec3(0.05, 0.07, 0.10);
+    vec3 fillCol = mix(vColor.rgb * 0.82, vColor.rgb * 1.12, clamp(p.y * 0.5 + 0.5, 0.0, 1.0));
+    vec3 col = borderCol;
+    if (dShape <= 0.0) {
+        col = (dArrow <= 0.0) ? vec3(0.96, 0.98, 1.0) : fillCol;
+        if (dOuter <= 0.0 && dGlyph <= 0.0) col = vec3(0.95, 0.97, 1.0);
+    }
+    oColor = vec4(clamp(col, 0.0, 1.0), vColor.a);
+}

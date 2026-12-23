@@ -27,6 +27,8 @@ var zeta: float = 0.65           # Underdamped armored damping ratio
 var track_half_w: float = 12.0   # Half track width along local X (voxels)
 var track_half_l: float = 16.0   # Half wheelbase along local Y (voxels)
 var stabilize_factor: float = 0.80 # 80% turret gyro stabilization
+var accel_pitch_gain: float = 0.14 # Longitudinal Squat & Dive gain (rad/s^2 per voxel/s^2)
+var max_accel_torque: float = 35.0 # Cap longitudinal pitch torque (~±5° max squat/dive)
 
 # Kinematic logical state in VoxelStack Z-up world coordinates
 var pos_xy: Vector2 = Vector2.ZERO
@@ -34,6 +36,8 @@ var ground_z: float = 0.0
 var hull_yaw_rad: float = 0.0
 var turret_rel_yaw_rad: float = 0.0
 var gun_elev_rad: float = 0.0
+var fwd_speed: float = 0.0       # Signed longitudinal velocity along local +Y (voxels/s)
+var last_longitudinal_accel: float = 0.0
 
 # Analytical ODE chassis tilt state (hull-local pitch around +X, roll around +Y)
 var pitch_rad: float = 0.0
@@ -90,21 +94,33 @@ func apply_recoil_impulse(impulse_rad_s: float = 2.0) -> void:
 	recoil_timer = 0.0
 
 
-## Step analytical Symplectic Euler 2nd-order suspension ODE + barrel recoil curve.
-func step_physics(dt: float, height_fn: Callable = Callable()) -> void:
+## Step analytical Symplectic Euler 2nd-order suspension ODE + longitudinal Squat/Dive + barrel recoil.
+## `longitudinal_accel` (voxels/s^2 along local +Y):
+##   > 0 (launch/acceleration) -> +pitch torque -> nose lifts (Squat)
+##   < 0 (braking/stop)        -> -pitch torque -> nose dips  (Dive)
+func step_physics(dt: float, height_fn: Callable = Callable(), longitudinal_accel: float = 0.0) -> void:
 	if height_fn.is_valid():
 		sample_ground_targets(height_fn)
+
+	last_longitudinal_accel = longitudinal_accel
+	var pitch_drive_torque: float = clampf(accel_pitch_gain * longitudinal_accel, -max_accel_torque, max_accel_torque)
 
 	var ep: float = target_pitch_rad - pitch_rad
 	var er: float = target_roll_rad - roll_rad
 	if is_sleeping:
-		if absf(ep) >= SLEEP_ANGLE_RAD or absf(er) >= SLEEP_ANGLE_RAD or absf(pitch_vel) >= SLEEP_VEL_RAD_S or absf(roll_vel) >= SLEEP_VEL_RAD_S:
+		if (
+			absf(ep) >= SLEEP_ANGLE_RAD
+			or absf(er) >= SLEEP_ANGLE_RAD
+			or absf(pitch_vel) >= SLEEP_VEL_RAD_S
+			or absf(roll_vel) >= SLEEP_VEL_RAD_S
+			or absf(pitch_drive_torque) > 0.25
+		):
 			is_sleeping = false
 
 	if not is_sleeping:
 		var wn2: float = omega_n * omega_n
 		var damp: float = 2.0 * zeta * omega_n
-		var acc_p: float = wn2 * ep - damp * pitch_vel
+		var acc_p: float = wn2 * ep - damp * pitch_vel + pitch_drive_torque
 		var acc_r: float = wn2 * er - damp * roll_vel
 		# Symplectic Euler: update velocity first, then position
 		pitch_vel += acc_p * dt
@@ -114,7 +130,8 @@ func step_physics(dt: float, height_fn: Callable = Callable()) -> void:
 
 		# Spring Sleep Threshold (Snap-to-Target) -> kills exponential tail, guarantees 0 Chatter!
 		if (
-			absf(target_pitch_rad - pitch_rad) < SLEEP_ANGLE_RAD
+			absf(pitch_drive_torque) <= 0.25
+			and absf(target_pitch_rad - pitch_rad) < SLEEP_ANGLE_RAD
 			and absf(pitch_vel) < SLEEP_VEL_RAD_S
 			and absf(target_roll_rad - roll_rad) < SLEEP_ANGLE_RAD
 			and absf(roll_vel) < SLEEP_VEL_RAD_S

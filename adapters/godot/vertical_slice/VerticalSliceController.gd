@@ -313,7 +313,7 @@ func _build_telemetry_hud() -> void:
 	vbox.add_child(_ease_bar)
 
 	var help := Label.new()
-	help.text = "LMB: Move | Mouse: Aim | Space: Fire | Q/E: Orbit | Wheel: Zoom\nTab: 150-Unit Stress | T: Debug Tint | L: Noon/Dusk | R: Reset"
+	help.text = "LMB: Move | Mouse: Aim | Space: Fire | Q/E: Orbit | Wheel/Z: Strategic Zoom\nTab: 150-Unit Stress | T: Debug Tint | L: Noon/Dusk | R: Reset"
 	help.add_theme_font_size_override("font_size", 11)
 	help.add_theme_color_override("font_color", Color(0.62, 0.72, 0.82, 0.92))
 	vbox.add_child(help)
@@ -330,18 +330,23 @@ func _unhandled_input(event: InputEvent) -> void:
 				_batch.debug_tint_mode = 1 if _batch.debug_tint_mode == 0 else 0
 			KEY_L:
 				_is_dusk = not _is_dusk
+			KEY_Z:
+				_cam_zoom = 0.28 if _cam_zoom > 0.45 else 1.0
 			KEY_R:
 				_hero.pos_xy = Vector2(0.0, -16.0)
 				_hero.hull_yaw_rad = -PI * 0.25
+				_hero.fwd_speed = 0.0
 				_hero.pitch_vel = 0.0
 				_hero.roll_vel = 0.0
 				_hero_has_target = false
+				_cam_zoom = 1.0
 				_batch.handback.reset()
+				_batch.reset_icon_melt()
 	elif event is InputEventMouseButton:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
-			_cam_zoom = clampf(_cam_zoom * 1.15, 0.65, 2.5)
+			_cam_zoom = clampf(_cam_zoom * 1.15, 0.24, 2.5)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
-			_cam_zoom = clampf(_cam_zoom / 1.15, 0.65, 2.5)
+			_cam_zoom = clampf(_cam_zoom / 1.15, 0.24, 2.5)
 		elif event.button_index == MOUSE_BUTTON_MIDDLE:
 			_mouse_orbiting = event.pressed
 			_last_mouse_pos = event.position
@@ -413,11 +418,14 @@ func _process(delta: float) -> void:
 
 	# Assemble entity list & run full Path B hybrid frame update
 	var entities: Array[Dictionary] = _build_entity_list()
-	var art_h: int = maxi(120, int(round(float(ART_BASE_H) / _cam_zoom)))
-	var art_w: int = maxi(214, int(round(float(ART_BASE_W) / _cam_zoom)))
-	if _main_vp.size != Vector2i(art_w, art_h):
-		_main_vp.size = Vector2i(art_w, art_h)
-		_eid_vp.size = Vector2i(art_w, art_h)
+	var world_view_h: int = maxi(120, int(round(float(ART_BASE_H) / _cam_zoom)))
+	var world_view_w: int = maxi(214, int(round(float(ART_BASE_W) / _cam_zoom)))
+	# Cap SubViewport RT at 960x540 when zoomed far out so strategic overview stays crisp & low-fillrate!
+	var vp_w: int = clampi(world_view_w, 214, 960)
+	var vp_h: int = clampi(world_view_h, 120, 540)
+	if _main_vp.size != Vector2i(vp_w, vp_h):
+		_main_vp.size = Vector2i(vp_w, vp_h)
+		_eid_vp.size = Vector2i(vp_w, vp_h)
 
 	var lighting: Dictionary = _get_lighting_dict()
 	var tel: Dictionary = _batch.update_frame(
@@ -426,8 +434,9 @@ func _process(delta: float) -> void:
 			"center_vs": _cam_center_vs,
 			"yaw_rad": _cam_yaw_rad,
 			"elev_rad": deg_to_rad(CAMERA_ELEV_DEG),
-			"art_w": art_w,
-			"art_h": art_h,
+			"art_w": world_view_w,
+			"art_h": world_view_h,
+			"zoom": _cam_zoom,
 			"is_turning": _cam_yaw_vel > 0.05,
 		},
 		lighting,
@@ -441,11 +450,13 @@ func _step_simulation(dt: float) -> void:
 	_sim_time += dt
 	var hfn := Callable(_terrain, "sample_height")
 
-	# 1. Hero Tank kinematic click-to-move steering + analytical 4-point ODE
+	# 1. Hero Tank kinematic click-to-move with finite acceleration/braking -> Squat & Dive ODE!
+	var prev_v: float = _hero.fwd_speed
+	var desired_v: float = 0.0
 	if _hero_has_target:
 		var to_t: Vector2 = _hero_move_target - _hero.pos_xy
 		var dist: float = to_t.length()
-		if dist < 2.0:
+		if dist < 3.0:
 			_hero_has_target = false
 		else:
 			var desired_yaw: float = atan2(-to_t.x, to_t.y)
@@ -454,10 +465,21 @@ func _step_simulation(dt: float) -> void:
 			dyaw -= PI
 			_hero.hull_yaw_rad += clampf(dyaw, -2.4 * dt, 2.4 * dt)
 			var align: float = maxf(0.15, cos(dyaw))
-			var fwd := Vector2(-sin(_hero.hull_yaw_rad), cos(_hero.hull_yaw_rad))
-			_hero.pos_xy += fwd * (42.0 * align * dt)
-			_hero.pos_xy.x = clampf(_hero.pos_xy.x, -420.0, 420.0)
-			_hero.pos_xy.y = clampf(_hero.pos_xy.y, -420.0, 420.0)
+			# Braking ramp near destination for realistic armored nose-dive stop
+			var stop_ramp: float = clampf(dist / 16.0, 0.0, 1.0)
+			desired_v = 48.0 * align * stop_ramp
+
+	if desired_v > _hero.fwd_speed:
+		_hero.fwd_speed = minf(desired_v, _hero.fwd_speed + 95.0 * dt)
+	else:
+		_hero.fwd_speed = maxf(desired_v, _hero.fwd_speed - 175.0 * dt)
+
+	var a_fwd: float = (_hero.fwd_speed - prev_v) / maxf(0.0001, dt)
+	if _hero.fwd_speed > 0.01:
+		var fwd := Vector2(-sin(_hero.hull_yaw_rad), cos(_hero.hull_yaw_rad))
+		_hero.pos_xy += fwd * (_hero.fwd_speed * dt)
+		_hero.pos_xy.x = clampf(_hero.pos_xy.x, -420.0, 420.0)
+		_hero.pos_xy.y = clampf(_hero.pos_xy.y, -420.0, 420.0)
 
 	# Turret smooth aim toward mouse cursor
 	var to_aim: Vector2 = _hero_aim_world - _hero.pos_xy
@@ -471,7 +493,7 @@ func _step_simulation(dt: float) -> void:
 		diff -= PI
 		_hero.turret_rel_yaw_rad += clampf(diff, -3.2 * dt, 3.2 * dt)
 
-	_hero.step_physics(dt, hfn)
+	_hero.step_physics(dt, hfn, a_fwd)
 
 	# 2. Orbiting Gunship (540°/s Pure-Yaw rotor -> stays 100% IMPOSTOR!)
 	_gunship_angle = fposmod(_gunship_angle + 0.42 * dt, TAU)
@@ -586,6 +608,7 @@ func _sync_terrain_shader(shadow_layout: Dictionary, lighting: Dictionary) -> vo
 	var sun_vr_az: float = sun_az_rad + _cam_yaw_rad
 	var sun_dir_vr := Vector3(cos(sun_el_rad) * cos(sun_vr_az), cos(sun_el_rad) * sin(sun_vr_az), sin(sun_el_rad)).normalized()
 
+	var eff_shd: float = float(lighting["shadow_strength"]) * (1.0 - float(_batch.icon_melt_u))
 	for m in [_terrain_mat, _terrain_id_mat]:
 		m.set_shader_parameter("cam_center_vs", _cam_center_vs)
 		m.set_shader_parameter("cam_to_cam_vs", cam_to_cam_vs)
@@ -594,7 +617,7 @@ func _sync_terrain_shader(shadow_layout: Dictionary, lighting: Dictionary) -> vo
 		m.set_shader_parameter("sun_dir_vr", sun_dir_vr)
 		m.set_shader_parameter("sun_color", lighting["sun_color"])
 		m.set_shader_parameter("ambient_color", lighting["ambient_color"])
-		m.set_shader_parameter("shadow_strength", float(lighting["shadow_strength"]))
+		m.set_shader_parameter("shadow_strength", eff_shd)
 		m.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
 		m.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
 
@@ -604,23 +627,24 @@ func _update_hud(tel: Dictionary) -> void:
 	var mode_tag: String = "150-UNIT STRESS" if _stress_mode else "HERO SHOWCASE"
 	var tod_tag: String = "DUSK" if _is_dusk else "NOON"
 	var sleep_tag: String = "SLEEP" if _hero.is_sleeping else "ACTIVE"
-	_ease_bar.value = float(tel.get("avg_ease", 0.0))
+	var melt_pct: float = float(tel.get("icon_melt_u", 0.0)) * 100.0
+	_ease_bar.value = float(tel.get("icon_melt_u", 0.0)) if melt_pct > 0.5 else float(tel.get("avg_ease", 0.0))
 	_hud_label.text = (
 		"VOXELSTACK PATH B — GODOT 4 (%s)\n"
-		+ "Mode: %s | Time: %s | FPS: %d\n"
-		+ "Draw Calls: %d (Imp:%d OBB:%d) | Pack: %.2f ms\n"
-		+ "Parts Vis: %d (Imp:%d RM:%d Slew:%d) | Culled: %d/%d\n"
-		+ "LRU Hit: %.1f%% (Bakes:%d) | Chatter: %d | Ease: %.2f\n"
+		+ "Mode: %s | %s | Zoom: %.2fx | FPS: %d\n"
+		+ "Draw Calls: %d (Imp:%d OBB:%d Icon:%d) | Pack: %.2f ms\n"
+		+ "Parts Vis: %d (Imp:%d RM:%d Slew:%d) | Icons: %d (Melt:%.0f%%)\n"
+		+ "LRU Hit: %.1f%% (Bakes:%d) | Chatter: %d | Culled: %d/%d\n"
 		+ "Hero Pitch/Roll: %.2f° / %.2f° [%s] | Gyro: 80%%\n"
 		+ "Power Factory 128×128×96 Load (V8): %.2f ms"
 	) % [
-		rd_tag, mode_tag, tod_tag, Engine.get_frames_per_second(),
-		int(tel.get("draw_calls_total", 0)), int(tel.get("draw_calls_impostor", 0)), int(tel.get("draw_calls_obb", 0)),
+		rd_tag, mode_tag, tod_tag, _cam_zoom, Engine.get_frames_per_second(),
+		int(tel.get("draw_calls_total", 0)), int(tel.get("draw_calls_impostor", 0)), int(tel.get("draw_calls_obb", 0)), int(tel.get("draw_calls_icons", 0)),
 		float(tel.get("pack_ms", 0.0)),
 		int(tel.get("parts_visible", 0)), int(tel.get("parts_impostor", 0)), int(tel.get("parts_raymarch", 0)), int(tel.get("parts_slew", 0)),
-		int(tel.get("culled_stage1", 0)), int(tel.get("culled_stage2", 0)),
+		int(tel.get("icons_visible", 0)), melt_pct,
 		float(tel.get("imp_lru_hit_rate", 1.0)) * 100.0, int(tel.get("imp_lru_bakes", 0)),
-		int(tel.get("chatter_count", 0)), float(tel.get("avg_ease", 0.0)),
+		int(tel.get("chatter_count", 0)), int(tel.get("culled_stage1", 0)), int(tel.get("culled_stage2", 0)),
 		rad_to_deg(_hero.pitch_rad), rad_to_deg(_hero.roll_rad), sleep_tag,
 		_factory_load_ms,
 	]

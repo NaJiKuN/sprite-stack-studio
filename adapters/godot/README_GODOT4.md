@@ -78,8 +78,9 @@ func fire_weapon() -> void:
 | `voxel_path_b/VoxelHandbackController.gd` | آلة حالات `IMPOSTOR <-> RAY_MARCH <-> HANDBACK_SLEW` مع Hysteresis (`0.35° / 0.15° + 80 ms`)، استثناء `Pure-Yaw` للمراوح والأبراج الأفقية، وانزلاق زاوية `0.15 s` + عداد `Chatter`. |
 | `voxel_path_b/VoxelRDComputeBaker.gd` + `rd/*.glsl` | شيدرات GLSL 450 Compute لخبز `2×RGBA8` Impostors و`R8` Sun-Relative Shadows مباشرةً داخل `Texture2DRD` (صفر فساد sRGB/Tonemap) + تجميع قناع الظلال الموحد `RG16F` (محمي بـ `if rd != null` ليعمل بسلاسة في `--headless` و`Compatibility`). |
 | `voxel_path_b/VoxelOutlineCompositor.gd` + `voxel_entity_id.gdshader` | `CompositorEffect` لرسم حدود السيليويت بتمريرة `EntityID` + `Depth` مزدوجة (`1-DC` عبر مشاركة نفس `MultiMesh` RIDs على الطبقة 2)، مما يعطي حدود تلامس `Z=0` كاملة وصفر خطوط بين أجزاء نفس الوحدة. |
+| `voxel_path_b/voxel_strategic_icon.gdshader` | تمريرة `9/9 Strategic Zoom Icon Melt` الإجرائية (`0.32 s` مع Hysteresis `0.42/0.48`): تُذيب `150–400` وحدة عند البعد في **`1` Instanced Draw Call** لأيقونات تكتيكية (`0` أجزاء فوكسل و`0%` إبطال `LRU`). |
 | `voxel_path_b/VoxelWorldBatch3D.gd` | منسّق المشهد الهجين مع ضخ بيانات `MultiMesh` بدفعة واحدة `RenderingServer.multimesh_set_buffer` (`20 floats/instance`، `< 2 ms` لـ 150 وحدة / 400 جزء)، وكشف تلقائي لـ `Reversed-Z` وارتداد Gate 4.1. |
-| `vertical_slice/` + `project.godot` | مشهد اختبار فيزيائي RTS تفاعلي كامل (`Grizzly V2` بتعليق تحليلي `ChassisSpringODE` رباعي النقاط ومثبّت برج `80%` بلا انجراف + `Gunship` + `Power Factory 128×128×96`) + بوابات التحقق الآلي `G1–G5`. |
+| `vertical_slice/` + `project.godot` | مشهد اختبار فيزيائي RTS تفاعلي كامل (`Grizzly V2` بتعليق تحليلي `ChassisSpringODE` رباعي النقاط مع `Squat & Dive` ومثبّت برج `80%` بلا انجراف + `Gunship` + `Power Factory 128×128×96`) + بوابات التحقق الآلي `G1–G6`. |
 
 ### تشغيل المشهد التفاعلي واختبارات G1–G5
 
