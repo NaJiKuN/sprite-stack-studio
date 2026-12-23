@@ -25,6 +25,11 @@ import {
 import { initDesktopUx } from "./desktop_ux_module.js?v=267";
 import { createAtlasInspectorController } from "./atlas_inspector.js?v=267";
 import { createSliceEditorController } from "./slice_editor.js?v=267";
+import { VoxelPathBStudioController } from "./viewer3d_gl.js";
+import { MaterialBrushController } from "./material_module.js";
+
+let pathBViewport = null;
+let materialBrushCtrl = null;
 
 // Fallback default preset matching engine/presets.py contract
 const DEFAULT_PIPELINE_PRESET = {
@@ -2638,6 +2643,9 @@ async function applyScultaPreviewResponse(data, opts = {}) {
 
   updateBakedCutPartsSnapshot(data.parts);
   if (data.build_token) state.lastBuildToken = data.build_token;
+  if (data.vsvox_url && pathBViewport) {
+    pathBViewport.setVsvoxUrl(data.vsvox_url);
+  }
   if (data.main_volume_z) state.lastMainVolumeZ = data.main_volume_z;
   if (data.preflight_sig) state.lastPreflightSig = data.preflight_sig;
   if (data.patch_status) state.lastPatchStatus = data.patch_status;
@@ -2801,7 +2809,9 @@ async function runPreviewBuild(quality = "draft", autoFit = false) {
     if (reqId !== state.buildRequestSeq) return;
     updateBakedCutPartsSnapshot(data.parts);
     if (data.build_token) state.lastBuildToken = data.build_token;
-    if (data.main_volume_z) state.lastMainVolumeZ = data.main_volume_z;
+    if (data.vsvox_url && pathBViewport) {
+      pathBViewport.setVsvoxUrl(data.vsvox_url);
+    }
     if (data.preflight_sig) state.lastPreflightSig = data.preflight_sig;
     if (data.patch_status) state.lastPatchStatus = data.patch_status;
     syncZRailUI();
@@ -6907,7 +6917,8 @@ async function exportCurrentAssetZip() {
       pipeline_preset: state.project.pipeline_preset,
       asset_overrides: state.project.asset_overrides,
       include_maps: state.includeMaps,
-      include_godot_adapter: Boolean(document.getElementById("p-include_godot_adapter")?.checked ?? true)
+      include_godot_adapter: Boolean(document.getElementById("p-include_godot_adapter")?.checked ?? true),
+      export_format: document.getElementById("p-export_format")?.value || "dual"
     };
     if (state.sourceMode === "sculta_3d_glb" && state.activeBundleDir) {
       expPayload.bundle_dir = state.activeBundleDir;
@@ -8848,6 +8859,20 @@ async function init() {
       onSocketDrag: handleViewportSocketDrag
     }
   );
+
+  // Instantiate Path B WebGL2 Dual-Mode Studio Controller & 4-bit Material Swatches
+  pathBViewport = new VoxelPathBStudioController(document.getElementById("vp-canvas-wrap"));
+  document.querySelectorAll("#vp-render-path [data-render-path]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const mode = btn.getAttribute("data-render-path");
+      document.querySelectorAll("#vp-render-path [data-render-path]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      await pathBViewport.setActive(mode === "path_b");
+    });
+  });
+  materialBrushCtrl = new MaterialBrushController(document.getElementById("material-lut-swatches"));
+  materialBrushCtrl.init();
 
   // Instantiate Interactive 4-View Inspector & Mask Studio
   inspector = new FourViewInspector({

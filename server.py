@@ -46,6 +46,7 @@ from engine import carver as engine_carver
 from engine import cavity as engine_cavity
 from engine import exporter as engine_exporter
 from engine import kitbash as engine_kitbash
+from engine import materials as engine_materials
 from engine import palette as engine_palette
 from engine import pipeline as engine_pipeline
 from engine import preflight as engine_preflight
@@ -55,6 +56,7 @@ from engine import slice_patch as engine_slice_patch
 from engine import splitter as engine_splitter
 from engine import types as engine_types
 from engine import vox_importer as engine_vox
+from engine import vsvox as engine_vsvox
 
 # ---------------------------------------------------------------------------
 # Paths & Directories
@@ -149,6 +151,10 @@ _PREVIEW_CACHE_LOCK = threading.Lock()
 _RAW_SLICE_CACHE_MAX = 3
 _RAW_SLICE_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _RAW_SLICE_CACHE_LOCK = threading.Lock()
+
+_VSVOX_CACHE_MAX = 8
+_VSVOX_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_VSVOX_CACHE_LOCK = threading.Lock()
 
 _SCULTA_SESSIONS_MAX = 64
 _SCULTA_SESSIONS: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -1144,6 +1150,8 @@ class ExportRequest(BaseModel):
     include_maps: dict[str, bool] | None = None
     include_runtime: bool = True
     include_godot_adapter: bool = True
+    export_format: str = "dual"
+    precompute_df: str = "auto"
 
 
 class ProjectSaveRequest(BaseModel):
@@ -2051,6 +2059,28 @@ def _format_preview_response(
     )
 
     _, raw_meta = _store_raw_volume_cache(res, preset, quality)
+    build_tok = str(raw_meta["build_token"])
+
+    # Cache live Path B `.vsvox` binary keyed by build_token so viewer3d_gl.js can fetch immediately
+    vsvox_url: str | None = None
+    try:
+        src_mode = str(res.get("source_mode") or "four_view").lower()
+        has_underside = src_mode in ("vox", "sculta_3d", "glb")
+        vsvox_payload = engine_vsvox.build_vsvox_from_baked_parts(
+            baked_parts,
+            vb,
+            preset,
+            precompute_df=False,  # WebGL2 runs <2ms 2-pass L∞ DF on load for smallest wire payload
+            has_true_underside=has_underside,
+        )
+        with _VSVOX_CACHE_LOCK:
+            _VSVOX_CACHE[build_tok] = vsvox_payload
+            _VSVOX_CACHE.move_to_end(build_tok)
+            while len(_VSVOX_CACHE) > _VSVOX_CACHE_MAX:
+                _VSVOX_CACHE.popitem(last=False)
+        vsvox_url = f"/api/vsvox/{build_tok}"
+    except Exception:
+        vsvox_url = None
 
     response_body: dict[str, Any] = {
         "timing_ms": elapsed_ms,
@@ -2064,7 +2094,8 @@ def _format_preview_response(
         "slice_count": total_slices,
         "base_slice_count": base_slice_count,
         "z_scale": z_scale,
-        "build_token": raw_meta["build_token"],
+        "build_token": build_tok,
+        "vsvox_url": vsvox_url,
         "preflight_sig": raw_meta["preflight_sig"],
         "patch_status": raw_meta["patch_status"],
         "main_volume_z": raw_meta["main_volume_z"],
@@ -2592,6 +2623,28 @@ def api_slice_patch_resolve(req: SlicePatchResolveRequest) -> dict[str, Any]:
     return {"slice_patches": resolved}
 
 
+@app.get("/api/materials")
+def api_materials() -> dict[str, Any]:
+    """Return canonical 16-entry MaterialLUT and preview colors for Path B studio masking."""
+    return {
+        "materials": engine_materials.DEFAULT_MATERIAL_LUT,
+        "preview_colors": list(engine_materials.MATERIAL_PREVIEW_COLORS),
+    }
+
+
+@app.get("/api/vsvox/{build_token}")
+def api_get_vsvox(build_token: str) -> Response:
+    """Serve live cached `.vsvox` v1 binary for Path B WebGL2 preview viewport."""
+    tok = (build_token or "").strip()
+    with _VSVOX_CACHE_LOCK:
+        payload = _VSVOX_CACHE.get(tok)
+        if payload is not None:
+            _VSVOX_CACHE.move_to_end(tok)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="VSVOX_CACHE_MISS: rebuild preview to refresh token.")
+    return Response(content=payload, media_type="application/octet-stream")
+
+
 @app.post("/api/export")
 def api_export(req: ExportRequest) -> dict[str, Any]:
     safe_asset_id = _sanitize_id(req.asset_id, fallback="export_asset")
@@ -2657,6 +2710,9 @@ def api_export(req: ExportRequest) -> dict[str, Any]:
             "include_runtime": bool(req.include_runtime),
             "sockets": norm_overrides.get("sockets"),
             "recoil_by_part": norm_overrides.get("recoil_by_part"),
+            "export_format": str(getattr(req, "export_format", "dual") or "dual"),
+            "precompute_df": str(getattr(req, "precompute_df", "auto") or "auto"),
+            "has_true_underside": str(res.get("source_mode") or "").lower() in ("vox", "sculta_3d", "glb"),
         }
         if "include_godot_adapter" in inspect.signature(engine_exporter.export_asset_bundle).parameters:
             export_kwargs["include_godot_adapter"] = bool(req.include_godot_adapter)

@@ -64,3 +64,56 @@ func fire_weapon() -> void:
 - **`get_socket_screen_pos(socket_id)`**: إرجاع موقع الشاشة (`position`)، زاوية الاتجاه ثلاثي الأبعاد (`screen_angle`)، العمق (`depth`)، وحالة الحجب الهندسي (`occluded` عبر اختبار `Ray-AABB`).
 - **الظل المُسقَط ولون الفريق والشمس**: اضبط `shadow_mode` (`0 = مُسقَط باتجاه الشمس`، `1 = بيضاوي`، `2 = إيقاف`) و`use_team_color` / `team_color` و`sun_az_deg` / `sun_elev_deg` مباشرة من الـ Inspector أو الكود.
 - **حدود السيليويت (`outline_mode`)**: افتراضياً `0` (إيقاف) لأعلى أداء؛ عند ضبطه على `1` (`4n`) أو `2` (`8n`) يستخدم `SpriteStack2D` تمريرة `SubViewport` داخلية بدقة `1:1` لتطبيق شادر الحدود على الحواف الخارجية فقط دون خطوط بين الشرائح.
+
+---
+
+## Path B — Godot 4.3+ Spatial Ortho + RD Compute Adapter (`voxel_path_b/` — `.vsvox` v1)
+
+لمشاريع الـ RTS الثقيلة أو التي تتطلب **فيزياء 6-DOF حقيقية (منحدرات، تعليق، رفع سبطانات)**، و**عمق لكل بكسل (`DEPTH`) بلا أخطاء فرز**، و**خبز حي للـ Impostors والظلال على الـ GPU عبر `RenderingDevice` Compute Shaders (`Forward+ / Mobile`)**:
+
+| الملف | الدور |
+| :--- | :--- |
+| `voxel_path_b/VsvoxLoader.gd` | قراءة `.vsvox` v1 عبر `C++ PackedByteArray.decompress(COMPRESSION_DEFLATE)` (`< 10 ms` لمبنى `128×128×96`) وبناء `ImageTexture3D (FORMAT_RG8 / FORMAT_RGBA8)` + `SkinTable`. |
+| `voxel_path_b/VoxelAtlasLRU.gd` | مدير `2048² Bucketed Fixed-Tile Slabs LRU` نقي على الـ CPU (`64/96/128/192/256 px` بدون تجزؤ) مع `Two-Stage Frustum Culling` ومفاتيح View-Relative / Sun-Relative (`0%` إبطال عند دوران الكاميرا). |
+| `voxel_path_b/VoxelHandbackController.gd` | آلة حالات `IMPOSTOR <-> RAY_MARCH <-> HANDBACK_SLEW` مع Hysteresis (`0.35° / 0.15° + 80 ms`)، استثناء `Pure-Yaw` للمراوح والأبراج الأفقية، وانزلاق زاوية `0.15 s` + عداد `Chatter`. |
+| `voxel_path_b/VoxelRDComputeBaker.gd` + `rd/*.glsl` | شيدرات GLSL 450 Compute لخبز `2×RGBA8` Impostors و`R8` Sun-Relative Shadows مباشرةً داخل `Texture2DRD` (صفر فساد sRGB/Tonemap) + تجميع قناع الظلال الموحد `RG16F` (محمي بـ `if rd != null` ليعمل بسلاسة في `--headless` و`Compatibility`). |
+| `voxel_path_b/VoxelOutlineCompositor.gd` + `voxel_entity_id.gdshader` | `CompositorEffect` لرسم حدود السيليويت بتمريرة `EntityID` + `Depth` مزدوجة (`1-DC` عبر مشاركة نفس `MultiMesh` RIDs على الطبقة 2)، مما يعطي حدود تلامس `Z=0` كاملة وصفر خطوط بين أجزاء نفس الوحدة. |
+| `voxel_path_b/voxel_strategic_icon.gdshader` | تمريرة `9/9 Strategic Zoom Icon Melt` الإجرائية (`0.32 s` مع Hysteresis `0.42/0.48`): تُذيب `150–400` وحدة عند البعد في **`1` Instanced Draw Call** لأيقونات تكتيكية (`0` أجزاء فوكسل و`0%` إبطال `LRU`). |
+| `voxel_path_b/VoxelWorldBatch3D.gd` | منسّق المشهد الهجين مع ضخ بيانات `MultiMesh` بدفعة واحدة `RenderingServer.multimesh_set_buffer` (`20 floats/instance`، `< 2 ms` لـ 150 وحدة / 400 جزء)، وكشف تلقائي لـ `Reversed-Z` وارتداد Gate 4.1. |
+| `vertical_slice/` + `project.godot` | مشهد اختبار فيزيائي RTS تفاعلي كامل (`Grizzly V2` بتعليق تحليلي `ChassisSpringODE` رباعي النقاط مع `Squat & Dive` ومثبّت برج `80%` بلا انجراف + `Gunship` + `Power Factory 128×128×96`) + بوابات التحقق الآلي `G1–G6`. |
+
+### تشغيل المشهد التفاعلي واختبارات G1–G5
+
+```bash
+# فتح المشروع التفاعلي مباشرة في محرر Godot 4.3+ / 4.4+:
+godot --path adapters/godot
+
+# تشغيل بوابات التحقق الآلي G1–G5 بدون واجهة رسومية (CI / Headless):
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
+```
+
+### مثال استخدام سريع لـ Path B (GDScript)
+
+```gdscript
+extends Node3D
+
+@onready var batch: VoxelWorldBatch3D = $VoxelWorldBatch3D
+
+func _ready() -> void:
+	# تحميل .vsvox v1 مع df_zlib / grid_zlib مسبق الحساب (<10ms لمبنى ضخم)
+	var asset := batch.register_vsvox_asset("tank", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	print("Loaded .vsvox in %.2f ms (parts=%d)" % [asset["load_ms"], asset["parts"].size()])
+
+	# تحديث 150 وحدة عبر التحديث الهجين الكامل (LRU + Handback + RD Compute + Bulk 20-float MultiMesh)
+	var units: Array[Dictionary] = []
+	for i in range(150):
+		units.append({
+			"id": "tank_%d" % i,
+			"asset_id": "grizzly",
+			"pos_vs": Vector3((i % 15) * 36.0, int(i / 15) * 40.0, 0.0),
+			"quat_vs": Quaternion.IDENTITY,
+			"scale": 1.0,
+		})
+	var tel := batch.update_frame(units, {"art_w": 480, "art_h": 270}, {}, 1.0 / 60.0)
+	print("Draw Calls: %d | MultiMesh Pack: %.2f ms" % [tel["draw_calls_total"], tel["pack_ms"]])
+```

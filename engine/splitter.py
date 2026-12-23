@@ -312,6 +312,9 @@ def _crop_part_to_baked(
     source_kind: str = "cut_part",
     baked_layer_scale: float = 1.0,
     pivot_z_frac: float | None = None,
+    albedo_ao_map: np.ndarray | None = None,
+    material_ids_map: np.ndarray | None = None,
+    caster_layer_default: int = 0,
 ) -> BakedPart:
     """Tightly crop a single part in XY (and Z if enabled) from ONE canonical coordinate space."""
     Z = occ_p.shape[0]
@@ -390,6 +393,16 @@ def _crop_part_to_baked(
     e_crop = (emissive_map[z_start:z_end, y0:y1, x0:x1] * sub_occ_u8).astype(np.uint8, copy=True)
     t_crop = (team_map[z_start:z_end, y0:y1, x0:x1] * sub_occ_u8).astype(np.uint8, copy=True)
     a_crop = np.where(sub_occ, ao_map[z_start:z_end, y0:y1, x0:x1], 1.0).astype(np.float32, copy=True)
+    albedo_ao_crop = (
+        (albedo_ao_map[z_start:z_end, y0:y1, x0:x1, :3] * sub_occ_u8).astype(np.uint8, copy=True)
+        if albedo_ao_map is not None
+        else None
+    )
+    mat_crop = (
+        np.where(sub_occ, material_ids_map[z_start:z_end, y0:y1, x0:x1], 0).astype(np.uint8, copy=True)
+        if material_ids_map is not None
+        else None
+    )
 
     pivot_xy = (canon_px - float(x0), canon_py - float(y0))
     n_slices = int(c_crop.shape[0])
@@ -426,6 +439,9 @@ def _crop_part_to_baked(
         baked_layer_scale=eff_layer_scale,
         pivot_z_local=pivot_z_local,
         z_base_local=z_base_local,
+        albedo_ao=albedo_ao_crop,
+        material_ids=mat_crop,
+        caster_layer_default=int(caster_layer_default),
     )
 
 
@@ -448,10 +464,14 @@ def split_and_inpaint_parts(
 
     color_lit = full_maps["color_lit"]
     color_unlit = full_maps.get("color_unlit", color_lit)
+    albedo_ao_rgb = full_maps.get("albedo_ao_rgb")
+    material_ids = full_maps.get("material_ids")
     normal_rgba = full_maps["normal_rgba"]
     emissive_rgba = full_maps["emissive_rgba"]
     team_rgba = full_maps["team_rgba"]
     ao = full_maps["ao"]
+    cat_s = str(preset.get("category", "")).strip().lower()
+    caster_layer = 1 if cat_s in ("aircraft", "helicopter", "gunship", "vtol", "drone") else 0
 
     active_parts = [
         p for p in (parts or []) if p is not None and p.visible and p.id != "base_hull" and len(p.shapes) > 0
@@ -478,6 +498,9 @@ def split_and_inpaint_parts(
             frame_count=1,
             slices_per_frame=0,
             source_kind="cut_part",
+            albedo_ao_map=albedo_ao_rgb,
+            material_ids_map=material_ids,
+            caster_layer_default=caster_layer,
         )
         return [base_baked]
 
@@ -542,6 +565,9 @@ def split_and_inpaint_parts(
         frame_count=1,
         slices_per_frame=0,
         source_kind="cut_part",
+        albedo_ao_map=albedo_ao_rgb,
+        material_ids_map=material_ids,
+        caster_layer_default=caster_layer,
     )
     result: list[BakedPart] = [base_baked]
     baked_by_id: dict[str, BakedPart] = {"base_hull": base_baked}
@@ -599,6 +625,9 @@ def split_and_inpaint_parts(
             frame_count=1,
             slices_per_frame=0,
             source_kind="cut_part",
+            albedo_ao_map=albedo_ao_rgb,
+            material_ids_map=material_ids,
+            caster_layer_default=caster_layer,
         )
         result.append(baked_p)
         baked_by_id[baked_p.id] = baked_p

@@ -270,6 +270,11 @@
           <div class="viewport-pane" data-vp-mob-tab="view">
             <div class="vp-quickbar" id="vp-quickbar">
               <div class="vp-quickbar-main">
+                <div class="seg-group" id="vp-render-path" title="Switch Path A (Classic 2D Z-Stack) vs Path B (WebGL2 Hybrid Impostor + 6-DOF Ray-March)">
+                  <button class="seg-btn active" data-render-path="path_a" type="button">Path A</button>
+                  <button class="seg-btn" data-render-path="path_b" type="button" style="color:#38e8ff;">Path B · GL</button>
+                </div>
+
                 <div class="seg-group" id="vp-map-modes">
                   <button class="seg-btn active" data-map-mode="final" type="button" data-i18n="map_final_short" data-i18n-title="map_final">نهائي</button>
                   <button class="seg-btn" data-map-mode="diffuse" type="button" data-i18n="map_diffuse_short" data-i18n-title="map_diffuse">لون</button>
@@ -1417,6 +1422,18 @@
                 <span data-i18n="lbl_include_godot">تضمين محوّل Godot 4 (.gd + .gdshader)</span>
                 <input id="p-include_godot_adapter" class="cad-check" type="checkbox" checked />
               </label>
+              <div class="param-row" style="margin-top:6px;">
+                <label for="p-export_format">صيغة التصدير (Dual / Path A / .vsvox)</label>
+                <select id="p-export_format" class="cad-select" style="width:100%;">
+                  <option value="dual" selected>Dual (Z-Stack + .vsvox v1 — Recommended)</option>
+                  <option value="stack">Path A Only (2D Z-Stack Atlases)</option>
+                  <option value="vsvox">Path B Only (.vsvox Binary + metadata v3)</option>
+                </select>
+              </div>
+              <div class="param-row" style="margin-top:6px;">
+                <label>جدول المواد 4-bit (Material ID — Path B)</label>
+                <div id="material-lut-swatches" class="swatch-row" style="flex-wrap:wrap;gap:4px;"></div>
+              </div>
             </div>
 
             <div class="param-section" data-section-key="maps_export" data-mobile-collapsible="true">

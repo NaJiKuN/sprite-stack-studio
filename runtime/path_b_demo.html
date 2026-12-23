@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoxelStack Studio v1.0 — Path B WebGL2 Hybrid RTS Showcase (150 Units)</title>
+  <style>
+    :root { --bg:#0d1014; --panel:#161b22; --border:#2b333e; --amber:#e59b32; --cyan:#38e8ff; --ink:#edf2f7; --muted:#94a3b8; }
+    * { box-sizing:border-box; }
+    html,body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--ink); font-family:'Segoe UI',system-ui,sans-serif; font-size:12px; }
+    .topbar { height:44px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; padding:0 12px; gap:10px; }
+    .brand { display:flex; align-items:center; gap:8px; font-weight:700; }
+    .pill { background:#1e293b; border:1px solid #334155; border-radius:999px; padding:2px 8px; font-size:11px; color:var(--cyan); text-decoration:none; }
+    .pill.active { background:rgba(56,232,255,0.16); border-color:var(--cyan); }
+    .wrap { position:relative; width:100%; height:calc(100vh - 44px); }
+    canvas { width:100%; height:100%; display:block; cursor:grab; image-rendering:pixelated; }
+    .hud { position:absolute; top:12px; left:12px; background:rgba(13,16,22,0.88); border:1px solid var(--border); border-radius:8px; padding:10px 12px; width:295px; font-family:ui-monospace,Consolas,monospace; font-size:11px; backdrop-filter:blur(6px); }
+    .controls { position:absolute; top:12px; right:12px; background:rgba(13,16,22,0.90); border:1px solid var(--border); border-radius:8px; padding:10px 12px; width:260px; display:flex; flex-direction:column; gap:7px; backdrop-filter:blur(6px); }
+    .row { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+    button, select { background:#1e293b; border:1px solid #3b4656; color:var(--ink); border-radius:5px; padding:4px 8px; font-size:11px; cursor:pointer; min-width:0; max-width:155px; }
+    button.on { border-color:var(--cyan); color:var(--cyan); background:rgba(56,232,255,0.12); }
+    .slab-grid { display:grid; grid-template-columns:repeat(8,1fr); gap:2px; margin-top:6px; }
+    .slab { height:11px; border-radius:2px; font-size:8px; text-align:center; line-height:11px; color:#0b0f14; font-weight:700; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span style="background:var(--amber);color:#0b0f14;padding:2px 6px;border-radius:4px;">VS</span>
+      <span>VoxelStack v1.0 · Path B WebGL2 Hybrid Showcase</span>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <a class="pill" href="./runtime_demo.html">Path A · Canvas2D Z-Stack</a>
+      <span class="pill active">Path B · WebGL2 Hybrid (150 Units)</span>
+    </div>
+  </header>
+  <div class="wrap">
+    <canvas id="gl-canvas"></canvas>
+    <div class="hud">
+      <div class="row" style="margin-bottom:5px;">
+        <strong style="color:var(--cyan);">TIBERIAN-CLASS TELEMETRY</strong>
+        <span id="shd-fmt" style="color:var(--amber);">RG8</span>
+      </div>
+      <div id="tel-dc">Draw Calls: —</div>
+      <div id="tel-parts" style="color:var(--muted);margin-top:2px;">Parts: —</div>
+      <div id="tel-cull" style="color:var(--muted);margin-top:2px;">Culled: —</div>
+      <div id="tel-lru" style="color:var(--muted);margin-top:2px;">LRU Hit: —</div>
+      <div class="row" style="margin-top:6px;">
+        <span style="color:var(--muted);">Ease</span>
+        <div style="flex:1;height:6px;background:#1e293b;border-radius:3px;overflow:hidden;">
+          <div id="ease-bar" style="width:0%;height:100%;background:linear-gradient(90deg,#e59b32,#38e8ff);"></div>
+        </div>
+        <span id="ease-val" style="min-width:30px;text-align:right;">0%</span>
+      </div>
+      <div style="color:var(--muted);margin-top:6px;font-size:10px;">2048² Bucketed Slabs (16×512²)</div>
+      <div id="slab-grid" class="slab-grid"></div>
+    </div>
+
+    <div class="controls">
+      <strong style="color:var(--amber);">Interactive Controls (Drag to Orbit)</strong>
+      <div class="row">
+        <span>Time of Day</span>
+        <select id="sel-tod">
+          <option value="noon" selected>Noon (Desert)</option>
+          <option value="dusk">Dusk (Concrete)</option>
+          <option value="night">Night (Socket Lights + Bloom)</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>Inspector</span>
+        <select id="sel-inspect">
+          <option value="0">Final Composite</option>
+          <option value="1">RG8 Max-Height Shadow Mask</option>
+          <option value="2">Per-Pixel Depth Buffer</option>
+          <option value="3">1-Byte EntityID Buffer</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>Pixel Scale</span>
+        <select id="sel-scale">
+          <option value="1">1× Native</option>
+          <option value="2" selected>2× Crisp</option>
+          <option value="3">3× Close-Up</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="btn-orbit" style="flex:1;">Auto-Turn Camera</button>
+        <button id="btn-tint" class="on" style="flex:1;">Debug Tint: ON</button>
+      </div>
+      <div class="row">
+        <button id="btn-slope" style="flex:1;">6-DOF Slope Wave</button>
+        <button id="btn-fire" style="flex:1;border-color:#ea580c;color:#fed7aa;">Fire Volley</button>
+      </div>
+      <div class="row">
+        <button id="btn-outline" class="on" style="flex:1;">EntityID Outline: 4n</button>
+        <button id="btn-oklab" style="flex:1;">Oklab Lock: Off</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { createProceduralVsvoxAsset } from "./vsvox_loader.js";
+    import { VoxelGLRenderer } from "./voxel_gl_runtime.js";
+
+    const canvas = document.getElementById("gl-canvas");
+    const renderer = new VoxelGLRenderer(canvas, { shaderBaseUrl: "./shaders", maxBakeCellsPerFrame: 12, maxBakeMsPerFrame: 2.0 });
+    await renderer.init();
+    document.getElementById("shd-fmt").textContent = renderer.telemetry.shadowFormat;
+
+    renderer.registerAsset("tank", createProceduralVsvoxAsset("tank"));
+    renderer.registerAsset("gunship", createProceduralVsvoxAsset("gunship"));
+    renderer.registerAsset("powerplant", createProceduralVsvoxAsset("powerplant"));
+    renderer.setOklabPalette(["#12161f","#28323e","#485460","#7a8478","#aeb6a2","#d6b984","#3098d8","#e04838","#f2a830","#38e8ff"]);
+
+    // Build 150-unit RTS battlefield (100 tanks + 30 elevated gunships + 20 power plants = 380 parts!)
+    const entities = [];
+    for (let i = 0; i < 100; i++) {
+      const col = i % 10, row = (i / 10) | 0;
+      entities.push({
+        id: `tank_${i}`, assetId: "tank",
+        x: (col - 4.5) * 44, y: (row - 4.5) * 48, z: 0,
+        yawRad: ((i % 8) / 8) * Math.PI * 2,
+        pitchRad: 0, rollRad: 0,
+        useTeam: true, teamRgb: i % 2 === 0 ? [0.18, 0.77, 0.84] : [0.88, 0.28, 0.22],
+        selected: i === 44,
+        partPoses: { grizzly_turret: { yawRad: 0 }, grizzly_gun: { rollRad: 0 } },
+        recoilByPart: {},
+        muzzleFlash: 0,
+      });
+    }
+    for (let i = 0; i < 20; i++) {
+      const col = i % 5, row = (i / 5) | 0;
+      entities.push({
+        id: `plant_${i}`, assetId: "powerplant", isStaticBuilding: true,
+        x: (col - 2) * 96, y: (row - 1.5) * 96, z: 0,
+        yawRad: 0, useTeam: true, teamRgb: [0.23, 0.55, 0.96],
+      });
+    }
+    for (let i = 0; i < 30; i++) {
+      entities.push({
+        id: `gunship_${i}`, assetId: "gunship", casterLayer: 1,
+        baseX: ((i % 6) - 2.5) * 86, baseY: (((i / 6) | 0) - 2) * 86, phase: i * 0.7,
+        x: 0, y: 0, z: 76,
+        yawRad: 0, pitchRad: 0, rollRad: 0,
+        useTeam: true, teamRgb: [0.95, 0.72, 0.20],
+        partPoses: { gunship_rotor: { yawRad: 0 } },
+      });
+    }
+    // Pin Gunship #0 right over Power Plant #7 (Z=40 roof) so its green-channel height shadow sweeps directly across the building!
+    entities[120].baseX = entities[107].x;
+    entities[120].baseY = entities[107].y;
+
+    const TOD = {
+      noon: { sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.96, 0.88], ambientColor: [0.35, 0.39, 0.46], shadowStrength: 0.58, groundTheme: 1 },
+      dusk: { sunAzDeg: 245, sunElevDeg: 30, sunColor: [1.0, 0.62, 0.34], ambientColor: [0.22, 0.21, 0.34], shadowStrength: 0.65, groundTheme: 2 },
+      night: { sunAzDeg: 215, sunElevDeg: 40, sunColor: [0.20, 0.28, 0.46], ambientColor: [0.10, 0.14, 0.22], shadowStrength: 0.42, groundTheme: 3 },
+    };
+
+    const st = {
+      camYaw: 0.35, elev: (42.8 * Math.PI) / 180, pixelScale: 2,
+      dragging: false, autoOrbit: false, debugTint: true, slopeWave: false,
+      outlineMode: 1, oklab: false, inspectMode: 0, tod: "noon", volleyT: 0,
+    };
+
+    let lx = 0, ly = 0;
+    canvas.addEventListener("pointerdown", (e) => { st.dragging = true; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!st.dragging) return;
+      st.camYaw += (e.clientX - lx) * 0.01;
+      st.elev = Math.max(0.32, Math.min(1.38, st.elev + (e.clientY - ly) * 0.007));
+      lx = e.clientX; ly = e.clientY;
+    });
+    canvas.addEventListener("pointerup", () => { st.dragging = false; });
+
+    document.getElementById("sel-tod").onchange = (e) => st.tod = e.target.value;
+    document.getElementById("sel-inspect").onchange = (e) => st.inspectMode = Number(e.target.value);
+    document.getElementById("sel-scale").onchange = (e) => st.pixelScale = Number(e.target.value);
+    document.getElementById("btn-orbit").onclick = (e) => { st.autoOrbit = !st.autoOrbit; e.target.classList.toggle("on", st.autoOrbit); };
+    document.getElementById("btn-tint").onclick = (e) => { st.debugTint = !st.debugTint; e.target.classList.toggle("on", st.debugTint); e.target.textContent = st.debugTint ? "Debug Tint: ON" : "Debug Tint: OFF"; };
+    document.getElementById("btn-slope").onclick = (e) => { st.slopeWave = !st.slopeWave; e.target.classList.toggle("on", st.slopeWave); };
+    document.getElementById("btn-fire").onclick = () => { st.volleyT = 0.001; };
+    document.getElementById("btn-outline").onclick = (e) => { st.outlineMode = (st.outlineMode + 1) % 3; e.target.classList.toggle("on", st.outlineMode > 0); e.target.textContent = `EntityID Outline: ${["Off","4n","8n"][st.outlineMode]}`; };
+    document.getElementById("btn-oklab").onclick = (e) => { st.oklab = !st.oklab; e.target.classList.toggle("on", st.oklab); e.target.textContent = st.oklab ? "Oklab Lock: ON" : "Oklab Lock: Off"; };
+
+    const slabGrid = document.getElementById("slab-grid");
+    for (let i = 0; i < 16; i++) { const d = document.createElement("div"); d.className = "slab"; slabGrid.appendChild(d); }
+
+    let tPrev = performance.now(), simT = 0;
+    function frame(ts) {
+      const dt = Math.min(0.05, Math.max(0.001, (ts - tPrev) / 1000));
+      tPrev = ts; simT += dt;
+      if (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight) {
+        canvas.width = canvas.clientWidth; canvas.height = canvas.clientHeight;
+      }
+      if (st.autoOrbit) st.camYaw += dt * 0.55;
+
+      let recOff = 0, flash = 0;
+      if (st.volleyT > 0) {
+        st.volleyT += dt;
+        const u = st.volleyT / 0.25;
+        if (u >= 1) st.volleyT = 0;
+        else { recOff = 5.5 * (1 - u); flash = Math.max(0, 1 - u * 3); }
+      }
+
+      for (let i = 0; i < 100; i++) {
+        const e = entities[i];
+        e.partPoses.grizzly_turret.yawRad = Math.sin(simT * 0.8 + i * 0.2) * 0.65;
+        e.partPoses.grizzly_gun.rollRad = st.slopeWave ? (0.18 + Math.sin(simT * 2 + i) * 0.12) : 0;
+        e.pitchRad = st.slopeWave && i < 12 ? Math.sin(simT * 2.5 + i) * 0.22 : 0;
+        e.recoilByPart = recOff > 0 ? { grizzly_gun: { offsetPx: recOff, aimYawRad: 0 } } : {};
+        e.muzzleFlash = flash;
+      }
+      for (let i = 120; i < 150; i++) {
+        const g = entities[i];
+        const a = simT * 0.7 + g.phase;
+        g.x = g.baseX + Math.cos(a) * 26;
+        g.y = g.baseY + Math.sin(a) * 18;
+        g.yawRad = a + Math.PI * 0.5;
+        g.partPoses.gunship_rotor.yawRad = simT * 11.0;
+      }
+
+      const tod = TOD[st.tod];
+      const tel = renderer.renderFrame({
+        entities,
+        camera: { centerX: 0, centerY: 0, yawRad: st.camYaw, elevRad: st.elev, pixelScale: st.pixelScale, isTurning: st.dragging || st.autoOrbit },
+        lighting: tod,
+        options: {
+          groundTheme: tod.groundTheme,
+          outlineMode: st.outlineMode,
+          bloomStrength: st.tod === "night" ? 0.85 : 0.45,
+          shadows: true,
+          socketLights: true,
+          debugTint: st.debugTint,
+          paletteLock: st.oklab,
+          inspectMode: st.inspectMode,
+        },
+        dtSec: dt,
+      });
+
+      const lru = renderer.atlasLRU.getTelemetry();
+      document.getElementById("tel-dc").textContent = `Draw Calls: ${tel.drawCallsTotal} (Imp ${tel.drawCallsImpostor} | OBB ${tel.drawCallsRayMarch} | Shd ${tel.drawCallsShadow})`;
+      document.getElementById("tel-parts").textContent = `Visible: ${tel.partsVisible} (Imp ${tel.partsImpostor} | RM ${tel.partsRayMarch} | Slew ${tel.partsHandbackSlew})`;
+      document.getElementById("tel-cull").textContent = `Culled: ${tel.partsCulledStage1 + tel.partsCulledStage2} (S1 ${tel.partsCulledStage1} / S2 ${tel.partsCulledStage2}) | Art ${tel.artRes[0]}×${tel.artRes[1]}`;
+      document.getElementById("tel-lru").textContent = `LRU Hit: ${(lru.hitRate * 100).toFixed(1)}% | Slots ${lru.usedSlots}/${lru.totalSlots} | Evict ${lru.evictions}`;
+      const ep = Math.round(tel.avgEase * 100);
+      document.getElementById("ease-bar").style.width = `${ep}%`;
+      document.getElementById("ease-val").textContent = `${ep}%`;
+      const sbs = lru.pageSuperBlocks[0] || [];
+      const colMap = { 0: "#1e293b", 64: "#0ea5e9", 96: "#10b981", 128: "#f59e0b", 192: "#f97316", 256: "#ef4444" };
+      for (let i = 0; i < 16; i++) {
+        const tier = sbs[i] || 0;
+        slabGrid.children[i].style.background = colMap[tier] || "#475569";
+        slabGrid.children[i].textContent = tier ? String(tier) : "";
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>

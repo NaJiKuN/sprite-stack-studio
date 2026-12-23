@@ -1,0 +1,477 @@
+/**
+ * VoxelStack Studio v1.0 — Path B WebGL2 Studio Viewport & 6-DOF Diagnostic Lab
+ *
+ * Mounts inside `#vp-canvas-wrap` when the user switches from Path A (Canvas2D Z-Stack)
+ * to Path B (WebGL2 Hybrid Impostor + 6-DOF 3D SDF Ray-March).
+ *
+ * Features:
+ * - Loads live `.vsvox` binary from `/api/vsvox/{build_token}` (or procedural fallback)
+ * - 6-DOF Slope/Suspension/Barrel-Elevation test gizmo + Damped Spring Hysteresis tester
+ * - Tiberian Worlds telemetry overlay (Cyan RM / Yellow Handback Slew / Amber Impostor,
+ *   Ease 0-100% bar, Draw Calls, 2048^2 Bucketed LRU Super-Block Heatmap, RG/Depth/EntityID inspect)
+ * - Bit-exact GPU Offline Snapshot (2xRGBA8 PNG) downloader
+ */
+
+import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js";
+import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js";
+
+const TOD_PRESETS = {
+  noon: { sunAzDeg: 315, sunElevDeg: 56, sunColor: [1.0, 0.97, 0.90], ambientColor: [0.36, 0.40, 0.48], shadowStrength: 0.58, groundTheme: 1 },
+  dusk: { sunAzDeg: 250, sunElevDeg: 30, sunColor: [1.0, 0.64, 0.36], ambientColor: [0.24, 0.22, 0.34], shadowStrength: 0.65, groundTheme: 2 },
+  night: { sunAzDeg: 210, sunElevDeg: 40, sunColor: [0.22, 0.30, 0.48], ambientColor: [0.10, 0.14, 0.22], shadowStrength: 0.40, groundTheme: 3 },
+  studio: { sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, groundTheme: 0 },
+};
+
+export class VoxelPathBStudioController {
+  constructor(wrapEl) {
+    this.wrapEl = wrapEl;
+    this.active = false;
+    this.renderer = null;
+    this.assetId = "studio_asset";
+    this.currentVsvoxUrl = null;
+    this._raf = 0;
+    this._lastTs = 0;
+    this._animT = 0;
+
+    this.state = {
+      camYawRad: 0.6,
+      elevRad: (42.8 * Math.PI) / 180,
+      pixelScale: 2,
+      isTurning: false,
+      slopePitchDeg: 0,
+      slopeRollDeg: 0,
+      barrelPitchDeg: 0,
+      springMode: "off", // "off" | "micro" (±0.20° hysteresis check) | "heavy" (±12° suspension)
+      recoilT: 0,
+      muzzleFlash: 0,
+      tod: "studio",
+      debugTint: false,
+      inspectMode: 0, // 0=final, 1=shadow_rg, 2=depth, 3=entity_id
+      outlineMode: 1,
+      bloomStrength: 0.55,
+      cutawayZ: -1,
+      restackSpacing: 1.0,
+      autoOrbit: false,
+      flyGunship: false,
+      teamPreset: 0, // 0=off, 1=cyan, 2=red, 3=gold
+    };
+    this._activeDec = null;
+
+    this._buildDom();
+  }
+
+  _buildDom() {
+    const root = document.createElement("div");
+    root.id = "vp-pathb-root";
+    root.hidden = true;
+    root.style.cssText =
+      "position:absolute;inset:0;z-index:12;display:flex;flex-direction:column;background:#0f1216;overflow:hidden;";
+
+    const canvas = document.createElement("canvas");
+    canvas.id = "vp-pathb-canvas";
+    canvas.style.cssText = "width:100%;height:100%;display:block;cursor:grab;image-rendering:pixelated;";
+    root.appendChild(canvas);
+
+    // Compact Tiberian Worlds Telemetry + 6-DOF Controls HUD
+    const hud = document.createElement("div");
+    hud.id = "vp-pathb-hud";
+    hud.dir = "ltr";
+    hud.style.cssText =
+      "position:absolute;top:8px;left:8px;right:8px;pointer-events:none;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-family:var(--font-mono,monospace);font-size:11px;color:#e2e8f0;";
+
+    hud.innerHTML = `
+      <div style="pointer-events:auto;background:rgba(15,18,24,0.88);border:1px solid #2b3442;border-radius:6px;padding:7px 9px;min-width:235px;backdrop-filter:blur(6px);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;">
+          <strong style="color:#38e8ff;font-size:11px;">PATH B · WebGL2 HYBRID</strong>
+          <span id="pb-shadow-fmt" style="background:#1e293b;padding:1px 5px;border-radius:3px;color:#f5a623;">RG8</span>
+        </div>
+        <div id="pb-stats-line1" style="color:#cbd5e1;">DC: 0 (Imp 0 / RM 0 / Shd 0)</div>
+        <div id="pb-stats-line2" style="color:#94a3b8;margin-top:2px;">Parts: 0 | LRU Hit: 100% | Slabs: 0</div>
+        <div style="margin-top:5px;display:flex;align-items:center;gap:6px;">
+          <span style="color:#94a3b8;font-size:10px;">Ease</span>
+          <div style="flex:1;height:6px;background:#1e293b;border-radius:3px;overflow:hidden;">
+            <div id="pb-ease-bar" style="width:0%;height:100%;background:linear-gradient(90deg,#f5a623,#38e8ff);transition:width 40ms linear;"></div>
+          </div>
+          <span id="pb-ease-pct" style="min-width:30px;text-align:right;font-size:10px;">0%</span>
+        </div>
+        <div id="pb-slab-map" style="margin-top:6px;display:grid;grid-template-columns:repeat(8,1fr);gap:2px;" title="2048² LRU Bucketed Super-Blocks (16×512²)"></div>
+      </div>
+
+      <div style="pointer-events:auto;background:rgba(15,18,24,0.90);border:1px solid #2b3442;border-radius:6px;padding:8px 10px;width:248px;display:flex;flex-direction:column;gap:6px;backdrop-filter:blur(6px);">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="color:#e59b32;font-size:11px;">6-DOF &amp; Debug Lab</strong>
+          <button id="pb-btn-snap" type="button" style="background:#1e293b;border:1px solid #3b4656;color:#e2e8f0;border-radius:4px;padding:2px 6px;font-size:10px;cursor:pointer;">Snapshot 2×RGBA8</button>
+        </div>
+        <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span>Pitch</span>
+          <input id="pb-pitch" type="range" min="-30" max="30" step="0.5" value="0" style="flex:1;" />
+          <span id="pb-pitch-v" style="min-width:34px;text-align:right;">0°</span>
+        </label>
+        <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span>Roll</span>
+          <input id="pb-roll" type="range" min="-30" max="30" step="0.5" value="0" style="flex:1;" />
+          <span id="pb-roll-v" style="min-width:34px;text-align:right;">0°</span>
+        </label>
+        <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span>Cut Z</span>
+          <input id="pb-cutz" type="range" min="-1" max="64" step="1" value="-1" style="flex:1;" />
+          <span id="pb-cutz-v" style="min-width:34px;text-align:right;">Off</span>
+        </label>
+        <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span>Re-stack</span>
+          <input id="pb-restack" type="range" min="0.1" max="1" step="0.05" value="1" style="flex:1;" />
+          <span id="pb-restack-v" style="min-width:34px;text-align:right;">1.00</span>
+        </label>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;">
+          <select id="pb-tod" style="flex:1;background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10.5px;">
+            <option value="studio">Studio</option>
+            <option value="noon">Noon</option>
+            <option value="dusk">Dusk</option>
+            <option value="night">Night + Lights</option>
+          </select>
+          <select id="pb-inspect" style="flex:1;background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10.5px;">
+            <option value="0">Final</option>
+            <option value="1">RG Shadow</option>
+            <option value="2">Depth</option>
+            <option value="3">EntityID</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;">
+          <button id="pb-btn-tint" type="button" style="flex:1;background:#1e293b;border:1px solid #3b4656;color:#cbd5e1;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Tint: Off</button>
+          <button id="pb-btn-spring" type="button" style="flex:1;background:#1e293b;border:1px solid #3b4656;color:#cbd5e1;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Spring: Off</button>
+          <button id="pb-btn-orbit" type="button" style="flex:1;background:#1e293b;border:1px solid #3b4656;color:#cbd5e1;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Orbit</button>
+          <button id="pb-btn-team" type="button" style="flex:1;background:#1e293b;border:1px solid #3b4656;color:#cbd5e1;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Team: Off</button>
+        </div>
+        <div style="display:flex;gap:4px;">
+          <button id="pb-btn-fire" type="button" style="flex:1;background:#7c2d12;border:1px solid #ea580c;color:#ffedd5;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Fire 6-DOF Recoil</button>
+          <button id="pb-btn-gunship" type="button" style="flex:1;background:#1e3a5f;border:1px solid #38bdf8;color:#e0f2fe;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">+ Fly Gunship</button>
+        </div>
+      </div>
+    `;
+    root.appendChild(hud);
+    this.wrapEl.appendChild(root);
+
+    this.rootEl = root;
+    this.canvas = canvas;
+    this._bindEvents();
+  }
+
+  _bindEvents() {
+    let dragging = false, lastX = 0, lastY = 0;
+    this.canvas.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      this.canvas.setPointerCapture(e.pointerId);
+      this.canvas.style.cursor = "grabbing";
+    });
+    this.canvas.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      this.state.camYawRad += dx * 0.012;
+      this.state.elevRad = Math.max(0.30, Math.min(1.38, this.state.elevRad + dy * 0.008));
+      this.state.isTurning = true;
+    });
+    const endDrag = () => {
+      dragging = false;
+      this.state.isTurning = false;
+      this.canvas.style.cursor = "grab";
+    };
+    this.canvas.addEventListener("pointerup", endDrag);
+    this.canvas.addEventListener("pointercancel", endDrag);
+    this.canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      this.state.pixelScale = Math.max(1, Math.min(6, this.state.pixelScale + (e.deltaY < 0 ? 1 : -1)));
+    }, { passive: false });
+
+    const q = (id) => this.rootEl.querySelector(`#${id}`);
+    q("pb-pitch").addEventListener("input", (e) => {
+      this.state.slopePitchDeg = Number(e.target.value);
+      q("pb-pitch-v").textContent = `${this.state.slopePitchDeg}°`;
+    });
+    q("pb-roll").addEventListener("input", (e) => {
+      this.state.slopeRollDeg = Number(e.target.value);
+      q("pb-roll-v").textContent = `${this.state.slopeRollDeg}°`;
+    });
+    q("pb-cutz").addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      this.state.cutawayZ = v;
+      q("pb-cutz-v").textContent = v < 0 ? "Off" : `Z${v}`;
+    });
+    q("pb-restack").addEventListener("input", (e) => {
+      this.state.restackSpacing = Number(e.target.value);
+      q("pb-restack-v").textContent = this.state.restackSpacing.toFixed(2);
+    });
+    q("pb-tod").addEventListener("change", (e) => { this.state.tod = e.target.value; });
+    q("pb-inspect").addEventListener("change", (e) => { this.state.inspectMode = Number(e.target.value); });
+    q("pb-btn-tint").addEventListener("click", (e) => {
+      this.state.debugTint = !this.state.debugTint;
+      e.target.textContent = this.state.debugTint ? "Tint: Cyan/Amb" : "Tint: Off";
+      e.target.style.borderColor = this.state.debugTint ? "#38e8ff" : "#3b4656";
+    });
+    q("pb-btn-spring").addEventListener("click", (e) => {
+      const order = ["off", "micro", "heavy"];
+      const next = order[(order.indexOf(this.state.springMode) + 1) % order.length];
+      this.state.springMode = next;
+      e.target.textContent = next === "off" ? "Spring: Off" : (next === "micro" ? "Spring ±0.2°" : "Spring ±12°");
+    });
+    q("pb-btn-orbit").addEventListener("click", (e) => {
+      this.state.autoOrbit = !this.state.autoOrbit;
+      e.target.style.borderColor = this.state.autoOrbit ? "#e59b32" : "#3b4656";
+    });
+    q("pb-btn-team").addEventListener("click", (e) => {
+      this.state.teamPreset = (this.state.teamPreset + 1) % 4;
+      const labels = ["Team: Off", "Team: Cyan", "Team: Red", "Team: Gold"];
+      const cols = ["#3b4656", "#38e8ff", "#ef4444", "#eab308"];
+      e.target.textContent = labels[this.state.teamPreset];
+      e.target.style.borderColor = cols[this.state.teamPreset];
+    });
+    q("pb-btn-fire").addEventListener("click", () => {
+      this.state.recoilT = 0.001;
+      this.state.muzzleFlash = 1.0;
+    });
+    q("pb-btn-gunship").addEventListener("click", (e) => {
+      this.state.flyGunship = !this.state.flyGunship;
+      e.target.style.borderColor = this.state.flyGunship ? "#2ee86c" : "#38bdf8";
+    });
+    q("pb-btn-snap").addEventListener("click", () => this.downloadOfflineSnapshot());
+  }
+
+  async ensureInit() {
+    if (this.renderer) return;
+    this.renderer = new VoxelGLRenderer(this.canvas, { preserveDrawingBuffer: true });
+    await this.renderer.init();
+    this.renderer.registerAsset("demo_tank", createProceduralVsvoxAsset("tank"));
+    this.renderer.registerAsset("demo_gunship", createProceduralVsvoxAsset("gunship"));
+    const fmtEl = this.rootEl.querySelector("#pb-shadow-fmt");
+    if (fmtEl) fmtEl.textContent = this.renderer.telemetry.shadowFormat;
+  }
+
+  async setVsvoxUrl(url) {
+    this.currentVsvoxUrl = url || null;
+    if (!this.active || !url) return;
+    try {
+      await this.ensureInit();
+      const dec = await loadVsvoxFromUrl(url);
+      this.renderer.registerAsset("studio_asset", dec);
+      this.assetId = "studio_asset";
+      this._activeDec = dec;
+      const maxZ = Math.max(...dec.parts.map((p) => p.gridSize[2]), 16);
+      const cutInput = this.rootEl.querySelector("#pb-cutz");
+      if (cutInput) cutInput.max = String(maxZ);
+    } catch (err) {
+      console.warn("Path B .vsvox load fallback:", err);
+      this.assetId = "demo_tank";
+      this._activeDec = null;
+    }
+  }
+
+  async setActive(enabled) {
+    this.active = Boolean(enabled);
+    this.rootEl.hidden = !this.active;
+    if (!this.active) {
+      if (this._raf) cancelAnimationFrame(this._raf);
+      this._raf = 0;
+      return;
+    }
+    await this.ensureInit();
+    if (this.currentVsvoxUrl) {
+      await this.setVsvoxUrl(this.currentVsvoxUrl);
+    } else {
+      this.assetId = "demo_tank";
+    }
+    this._lastTs = performance.now();
+    const tick = (ts) => {
+      if (!this.active) return;
+      const dt = Math.min(0.05, Math.max(0.001, (ts - this._lastTs) / 1000));
+      this._lastTs = ts;
+      this._renderStep(dt);
+      this._raf = requestAnimationFrame(tick);
+    };
+    this._raf = requestAnimationFrame(tick);
+  }
+
+  _renderStep(dt) {
+    if (!this.renderer || !this.renderer.ready) return;
+    const rect = this.wrapEl.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cw = Math.max(64, Math.round(rect.width * dpr));
+    const ch = Math.max(64, Math.round(rect.height * dpr));
+    if (this.canvas.width !== cw || this.canvas.height !== ch) {
+      this.canvas.width = cw;
+      this.canvas.height = ch;
+    }
+
+    this._animT += dt;
+    if (this.state.autoOrbit) this.state.camYawRad += dt * 0.55;
+
+    let effPitchDeg = this.state.slopePitchDeg;
+    let effRollDeg = this.state.slopeRollDeg;
+    if (this.state.springMode === "micro") {
+      effPitchDeg += Math.sin(this._animT * 7.5) * 0.20;
+      effRollDeg += Math.cos(this._animT * 6.2) * 0.18;
+    } else if (this.state.springMode === "heavy") {
+      effPitchDeg += Math.sin(this._animT * 3.0) * 12.0;
+      effRollDeg += Math.cos(this._animT * 2.4) * 9.0;
+    }
+
+    let recoilOff = 0;
+    if (this.state.recoilT > 0) {
+      this.state.recoilT += dt;
+      const u = this.state.recoilT / 0.24;
+      if (u >= 1.0) this.state.recoilT = 0;
+      else recoilOff = 6.0 * (u < 0.16 ? (1 - Math.pow(1 - u / 0.16, 2)) : Math.pow(1 - (u - 0.16) / 0.84, 2));
+    }
+    this.state.muzzleFlash = Math.max(0, this.state.muzzleFlash - dt * 5.0);
+
+    const deg = Math.PI / 180;
+    const teamPal = [null, [0.18, 0.77, 0.84], [0.88, 0.22, 0.22], [0.92, 0.72, 0.16]];
+    const teamRgb = teamPal[this.state.teamPreset] || [0.18, 0.77, 0.84];
+    const recoilByPart = {};
+    if (recoilOff > 0) {
+      const upAsset = this.renderer._uploadedAssets.get(this.assetId);
+      const parts = upAsset?.decoded?.parts || [];
+      let matched = 0;
+      for (const p of parts) {
+        if (p.recoil?.enabled) {
+          recoilByPart[p.id] = { offsetPx: recoilOff, aimYawRad: 0 };
+          matched += 1;
+        }
+      }
+      if (matched === 0 && parts.length > 0) {
+        const targetPart = parts[parts.length - 1];
+        recoilByPart[targetPart.id] = { offsetPx: recoilOff, aimYawRad: 0 };
+      }
+    }
+    const entities = [
+      {
+        id: "studio_main",
+        assetId: this.assetId,
+        x: 0,
+        y: 0,
+        z: 0,
+        yawRad: 0,
+        pitchRad: effPitchDeg * deg,
+        rollRad: effRollDeg * deg,
+        scale: 1.0,
+        useTeam: this.state.teamPreset > 0,
+        teamRgb,
+        cutawayZ: this.state.cutawayZ,
+        restackSpacing: this.state.restackSpacing,
+        muzzleFlash: this.state.muzzleFlash,
+        recoilByPart,
+      },
+    ];
+
+    if (this.state.flyGunship) {
+      const a = this._animT * 0.85;
+      entities.push({
+        id: "overfly_gunship",
+        assetId: "demo_gunship",
+        casterLayer: 1,
+        x: Math.cos(a) * 34,
+        y: Math.sin(a) * 24,
+        z: 58,
+        yawRad: a + Math.PI * 0.5,
+        pitchRad: 6 * deg,
+        useTeam: true,
+        teamRgb: [0.18, 0.77, 0.84],
+        partPoses: { gunship_rotor: { yawRad: this._animT * 9.0 } },
+      });
+    }
+
+    const tod = TOD_PRESETS[this.state.tod] || TOD_PRESETS.studio;
+    const tel = this.renderer.renderFrame({
+      entities,
+      camera: {
+        centerX: 0,
+        centerY: 0,
+        yawRad: this.state.camYawRad,
+        elevRad: this.state.elevRad,
+        pixelScale: this.state.pixelScale,
+        isTurning: this.state.isTurning || this.state.autoOrbit,
+      },
+      lighting: tod,
+      options: {
+        groundTheme: tod.groundTheme,
+        outlineMode: this.state.outlineMode,
+        bloomStrength: this.state.bloomStrength,
+        shadows: true,
+        socketLights: true,
+        debugTint: this.state.debugTint,
+        inspectMode: this.state.inspectMode,
+      },
+      dtSec: dt,
+    });
+
+    this._updateHud(tel);
+  }
+
+  _updateHud(tel) {
+    const q = (id) => this.rootEl.querySelector(`#${id}`);
+    const lru = this.renderer.atlasLRU.getTelemetry();
+    const l1 = q("pb-stats-line1");
+    const l2 = q("pb-stats-line2");
+    if (l1) {
+      l1.textContent = `DC: ${tel.drawCallsTotal} (Imp ${tel.drawCallsImpostor} | OBB ${tel.drawCallsRayMarch} | Shd ${tel.drawCallsShadow})`;
+    }
+    if (l2) {
+      l2.textContent = `Parts: ${tel.partsImpostor}i/${tel.partsRayMarch}r/${tel.partsHandbackSlew}s | LRU ${(lru.hitRate * 100).toFixed(1)}% | ${tel.artRes[0]}×${tel.artRes[1]}`;
+    }
+    const pct = Math.round(tel.avgEase * 100);
+    const bar = q("pb-ease-bar");
+    const pctEl = q("pb-ease-pct");
+    if (bar) bar.style.width = `${pct}%`;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+
+    const mapEl = q("pb-slab-map");
+    if (mapEl && lru.pageSuperBlocks && lru.pageSuperBlocks[0]) {
+      const sbs = lru.pageSuperBlocks[0];
+      if (mapEl.children.length !== 16) {
+        mapEl.innerHTML = "";
+        for (let i = 0; i < 16; i++) {
+          const cell = document.createElement("div");
+          cell.style.cssText = "height:9px;border-radius:2px;font-size:7px;text-align:center;line-height:9px;";
+          mapEl.appendChild(cell);
+        }
+      }
+      const colors = { 0: "#1e293b", 64: "#0ea5e9", 96: "#10b981", 128: "#f59e0b", 192: "#f97316", 256: "#ef4444" };
+      for (let i = 0; i < 16; i++) {
+        const tier = sbs[i] || 0;
+        const c = mapEl.children[i];
+        c.style.background = colors[tier] || "#64748b";
+        c.textContent = tier ? String(tier) : "";
+        c.style.color = tier ? "#0b0f14" : "transparent";
+      }
+    }
+  }
+
+  downloadOfflineSnapshot() {
+    if (!this.renderer || !this.renderer.ready) return;
+    const snaps = this.renderer.captureOfflineImpostorSnapshot(this.assetId, { facings: 16, elevDeg: (this.state.elevRad * 180) / Math.PI });
+    if (!snaps || snaps.length === 0) return;
+    const s = snaps[0];
+    const saveRgba = (rgba, w, h, name) => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      const img = ctx.createImageData(w, h);
+      // Flip Y from OpenGL readPixels
+      for (let y = 0; y < h; y++) {
+        const srcRow = (h - 1 - y) * w * 4;
+        const dstRow = y * w * 4;
+        img.data.set(rgba.subarray(srcRow, srcRow + w * 4), dstRow);
+      }
+      ctx.putImageData(img, 0, 0);
+      const a = document.createElement("a");
+      a.href = c.toDataURL("image/png");
+      a.download = name;
+      a.click();
+    };
+    saveRgba(s.tex0Rgba, s.sheetW, s.sheetH, `${this.assetId}_${s.partId}_impostor_tex0.png`);
+    saveRgba(s.tex1Rgba, s.sheetW, s.sheetH, `${this.assetId}_${s.partId}_impostor_tex1.png`);
+  }
+}

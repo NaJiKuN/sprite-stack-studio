@@ -1,0 +1,218 @@
+@tool
+class_name ChassisSpringODE
+extends RefCounted
+
+## VoxelStack Studio v1.0 — Analytical 4-Point Track Suspension & Zero-Gimbal Gyro-Stabilizer
+##
+## Implements Trap #2 & Gates G1/G2/G5 of the frozen Vertical Slice contract:
+## - Kinematic 2D ground-follower `(x, y, hull_yaw)` + O(1) 4-corner `HeightMapTerrain.sample_height`
+##   -> ZERO RigidBody/VehicleBody solver micro-jitter!
+## - 2nd-Order Spring-Damper ODE integrated via Symplectic Euler at fixed 60 Hz:
+##     theta_ddot = omega_n^2 * (theta_target - theta) - 2 * zeta * omega_n * theta_dot
+## - 3D Recoil Torque projected onto hull pitch & roll axes by turret relative angle Δψ and barrel pitch φ:
+##     delta_pitch_vel = -I_recoil * cos(Δψ) * cos(φ)
+##     delta_roll_vel  = -I_recoil * sin(Δψ) * cos(φ)
+## - Spring Sleep Threshold (Snap-to-Target) when |θ - θ*| < 0.08° AND |θ_dot| < 1.0°/s
+##   eliminates exponential tail -> deterministic ~0.35s return to IMPOSTOR with 0 Chatter!
+## - Zero-Gimbal-Drift 80% Turret Gyro-Stabilizer via pure quaternion slerp (ZERO Euler composition!):
+##     q_turret_world = R_z(hull_yaw) * slerp(q_tilt_local, IDENTITY, 0.80) * R_z(turret_rel_yaw)
+
+const SLEEP_ANGLE_RAD := deg_to_rad(0.08)
+const SLEEP_VEL_RAD_S := deg_to_rad(1.0)
+const FIXED_DT := 1.0 / 60.0
+
+# Tunable suspension parameters (armored torsion-bar: crisp kick + 0.25-0.37s Spring Sleep!)
+var omega_n: float = 20.0        # Natural frequency (rad/s)
+var zeta: float = 0.65           # Underdamped armored damping ratio
+var track_half_w: float = 12.0   # Half track width along local X (voxels)
+var track_half_l: float = 16.0   # Half wheelbase along local Y (voxels)
+var stabilize_factor: float = 0.80 # 80% turret gyro stabilization
+var accel_pitch_gain: float = 0.14 # Longitudinal Squat & Dive gain (rad/s^2 per voxel/s^2)
+var max_accel_torque: float = 35.0 # Cap longitudinal pitch torque (~±5° max squat/dive)
+
+# Kinematic logical state in VoxelStack Z-up world coordinates
+var pos_xy: Vector2 = Vector2.ZERO
+var ground_z: float = 0.0
+var hull_yaw_rad: float = 0.0
+var turret_rel_yaw_rad: float = 0.0
+var gun_elev_rad: float = 0.0
+var fwd_speed: float = 0.0       # Signed longitudinal velocity along local +Y (voxels/s)
+var last_longitudinal_accel: float = 0.0
+
+# Analytical ODE chassis tilt state (hull-local pitch around +X, roll around +Y)
+var pitch_rad: float = 0.0
+var roll_rad: float = 0.0
+var pitch_vel: float = 0.0
+var roll_vel: float = 0.0
+var target_pitch_rad: float = 0.0
+var target_roll_rad: float = 0.0
+var is_sleeping: bool = true
+
+# Barrel recoil curve state
+var recoil_timer: float = -1.0
+var recoil_duration: float = 0.22
+var recoil_distance_px: float = 4.5
+var current_recoil_px: float = 0.0
+
+
+## Sample the 4 track corners on `terrain` (`HeightMapTerrain` or any Callable `fn(x, y) -> float`)
+## to compute exact ground height & target slope `(target_pitch_rad, target_roll_rad)`.
+func sample_ground_targets(height_fn: Callable) -> void:
+	var cy: float = cos(hull_yaw_rad)
+	var sy: float = sin(hull_yaw_rad)
+	# Local +X right = (cy, sy), Local +Y forward = (-sy, cy)
+	var rx := Vector2(cy, sy) * track_half_w
+	var fy := Vector2(-sy, cy) * track_half_l
+
+	var p_fl: Vector2 = pos_xy - rx + fy
+	var p_fr: Vector2 = pos_xy + rx + fy
+	var p_rl: Vector2 = pos_xy - rx - fy
+	var p_rr: Vector2 = pos_xy + rx - fy
+
+	var z_fl: float = float(height_fn.call(p_fl.x, p_fl.y))
+	var z_fr: float = float(height_fn.call(p_fr.x, p_fr.y))
+	var z_rl: float = float(height_fn.call(p_rl.x, p_rl.y))
+	var z_rr: float = float(height_fn.call(p_rr.x, p_rr.y))
+
+	ground_z = 0.25 * (z_fl + z_fr + z_rl + z_rr)
+	var z_front: float = 0.5 * (z_fl + z_fr)
+	var z_rear: float = 0.5 * (z_rl + z_rr)
+	var z_left: float = 0.5 * (z_fl + z_rl)
+	var z_right: float = 0.5 * (z_fr + z_rr)
+
+	# +pitch lifts nose (+Y -> +Z); +roll dips right track (+X -> -Z)
+	target_pitch_rad = atan2(z_front - z_rear, 2.0 * track_half_l)
+	target_roll_rad = atan2(z_left - z_right, 2.0 * track_half_w)
+
+
+## Apply instantaneous 3D cannon Recoil Torque impulse onto chassis ODE + trigger barrel recoil!
+func apply_recoil_impulse(impulse_rad_s: float = 2.0) -> void:
+	var c_el: float = cos(gun_elev_rad)
+	pitch_vel += -impulse_rad_s * cos(turret_rel_yaw_rad) * c_el
+	roll_vel += -impulse_rad_s * sin(turret_rel_yaw_rad) * c_el
+	is_sleeping = false
+	recoil_timer = 0.0
+
+
+## Step analytical Symplectic Euler 2nd-order suspension ODE + longitudinal Squat/Dive + barrel recoil.
+## `longitudinal_accel` (voxels/s^2 along local +Y):
+##   > 0 (launch/acceleration) -> +pitch torque -> nose lifts (Squat)
+##   < 0 (braking/stop)        -> -pitch torque -> nose dips  (Dive)
+func step_physics(dt: float, height_fn: Callable = Callable(), longitudinal_accel: float = 0.0) -> void:
+	if height_fn.is_valid():
+		sample_ground_targets(height_fn)
+
+	last_longitudinal_accel = longitudinal_accel
+	var pitch_drive_torque: float = clampf(accel_pitch_gain * longitudinal_accel, -max_accel_torque, max_accel_torque)
+
+	var ep: float = target_pitch_rad - pitch_rad
+	var er: float = target_roll_rad - roll_rad
+	if is_sleeping:
+		if (
+			absf(ep) >= SLEEP_ANGLE_RAD
+			or absf(er) >= SLEEP_ANGLE_RAD
+			or absf(pitch_vel) >= SLEEP_VEL_RAD_S
+			or absf(roll_vel) >= SLEEP_VEL_RAD_S
+			or absf(pitch_drive_torque) > 0.25
+		):
+			is_sleeping = false
+
+	if not is_sleeping:
+		var wn2: float = omega_n * omega_n
+		var damp: float = 2.0 * zeta * omega_n
+		var acc_p: float = wn2 * ep - damp * pitch_vel + pitch_drive_torque
+		var acc_r: float = wn2 * er - damp * roll_vel
+		# Symplectic Euler: update velocity first, then position
+		pitch_vel += acc_p * dt
+		roll_vel += acc_r * dt
+		pitch_rad += pitch_vel * dt
+		roll_rad += roll_vel * dt
+
+		# Spring Sleep Threshold (Snap-to-Target) -> kills exponential tail, guarantees 0 Chatter!
+		if (
+			absf(pitch_drive_torque) <= 0.25
+			and absf(target_pitch_rad - pitch_rad) < SLEEP_ANGLE_RAD
+			and absf(pitch_vel) < SLEEP_VEL_RAD_S
+			and absf(target_roll_rad - roll_rad) < SLEEP_ANGLE_RAD
+			and absf(roll_vel) < SLEEP_VEL_RAD_S
+		):
+			pitch_rad = target_pitch_rad
+			roll_rad = target_roll_rad
+			pitch_vel = 0.0
+			roll_vel = 0.0
+			is_sleeping = true
+
+	# Barrel recoil envelope (fast kick back 16%, smooth hydraulic recovery 84%)
+	if recoil_timer >= 0.0:
+		recoil_timer += dt
+		var u: float = recoil_timer / maxf(0.01, recoil_duration)
+		if u >= 1.0:
+			recoil_timer = -1.0
+			current_recoil_px = 0.0
+		elif u < 0.16:
+			var t_kick: float = u / 0.16
+			current_recoil_px = recoil_distance_px * (1.0 - (1.0 - t_kick) * (1.0 - t_kick))
+		else:
+			var t_rec: float = (u - 0.16) / 0.84
+			current_recoil_px = recoil_distance_px * (1.0 - t_rec) * (1.0 - t_rec)
+	else:
+		current_recoil_px = 0.0
+
+
+## Hull tilt quaternion in hull-local space (pure horizontal swing with strictly zero Z-twist!).
+## Reduces identically to R_x(pitch) when roll==0 and R_y(roll) when pitch==0, and keeps q.z == 0
+## on compound pitch+roll slopes so slerp(q_tilt, IDENTITY, 0.80) has zero yaw drift!
+func get_hull_tilt_quat_vs() -> Quaternion:
+	var mag: float = sqrt(pitch_rad * pitch_rad + roll_rad * roll_rad)
+	if mag < 1e-7:
+		return Quaternion.IDENTITY
+	var axis := Vector3(pitch_rad / mag, roll_rad / mag, 0.0)
+	return Quaternion(axis, mag)
+
+
+## Hull world quaternion in VoxelStack Z-up space.
+func get_hull_world_quat_vs() -> Quaternion:
+	var q_yaw := Quaternion(Vector3(0.0, 0.0, 1.0), hull_yaw_rad)
+	return (q_yaw * get_hull_tilt_quat_vs()).normalized()
+
+
+## Zero-Gimbal-Drift 80% Turret Gyro-Stabilizer world quaternion (Trap #2 & Gate G2!):
+## Pure quaternion slerp absorbs `stabilize_factor` (80%) of hull tilt with ZERO Euler drift!
+func get_turret_world_quat_vs() -> Quaternion:
+	var q_yaw_hull := Quaternion(Vector3(0.0, 0.0, 1.0), hull_yaw_rad)
+	var q_tilt_damped: Quaternion = get_hull_tilt_quat_vs().slerp(Quaternion.IDENTITY, clampf(stabilize_factor, 0.0, 1.0))
+	var q_turret_rel := Quaternion(Vector3(0.0, 0.0, 1.0), turret_rel_yaw_rad)
+	return (q_yaw_hull * q_tilt_damped * q_turret_rel).normalized()
+
+
+## Gun barrel world quaternion (turret stabilized frame + local +X elevation pitch).
+func get_gun_world_quat_vs() -> Quaternion:
+	var q_elev := Quaternion(Vector3(1.0, 0.0, 0.0), gun_elev_rad)
+	return (get_turret_world_quat_vs() * q_elev).normalized()
+
+
+## Export ready-to-render entity dictionary for `VoxelWorldBatch3D.update_frame(...)`.
+func to_batch_entity(
+	entity_id: String,
+	asset_id: String,
+	team_color: Color = Color(0.95, 0.76, 0.16, 1.0),
+	use_team: bool = true,
+	selected: bool = false
+) -> Dictionary:
+	return {
+		"id": entity_id,
+		"asset_id": asset_id,
+		"pos_vs": Vector3(pos_xy.x, pos_xy.y, ground_z),
+		"quat_vs": get_hull_world_quat_vs(),
+		"scale": 1.0,
+		"use_team": use_team,
+		"team_color": team_color,
+		"selected": selected,
+		"part_poses": {
+			"grizzly-turret": {"world_quat_vs": get_turret_world_quat_vs()},
+			"grizzly-gun-0": {"world_quat_vs": get_gun_world_quat_vs()},
+		},
+		"recoil_by_part": {
+			"grizzly-gun-0": {"offset_px": current_recoil_px},
+		},
+	}

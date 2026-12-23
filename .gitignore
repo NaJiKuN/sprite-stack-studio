@@ -18,3 +18,7 @@ kitbash_library.json
 .DS_Store
 Thumbs.db
 *.log
+
+# Godot 4 local import cache
+.godot/
+*.godot_cache

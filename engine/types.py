@@ -210,6 +210,9 @@ class BakedPart:
     baked_layer_scale: float = 1.0       # layer.transform.scale baked into this part
     pivot_z_local: float | None = None   # local Z pivot slice in 0..slices_per_frame
     z_base_local: float = 0.0            # physical solid base z_lo inside local 0..slices_per_frame
+    albedo_ao: np.ndarray | None = None      # optional (Zs, Yp, Xp, 3) uint8 unlit Albedo * eff_AO for Path B .vsvox
+    material_ids: np.ndarray | None = None   # optional (Zs, Yp, Xp) uint8 4-bit MaterialID (0..15)
+    caster_layer_default: int = 0            # 0 = GROUND (G=0 shadow), 1 = ELEVATED (aircraft G=altitude)
 
     def __post_init__(self) -> None:
         self.frame_count = max(1, int(self.frame_count))
