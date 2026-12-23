@@ -55,12 +55,11 @@ vec3 rgb_to_oklab(vec3 srgb) {
 	);
 }
 
-bool is_opaque_in_bounds(vec2 n_uv) {
-	if (n_uv.x < cell_uv_bounds.x || n_uv.x > cell_uv_bounds.z ||
-		n_uv.y < cell_uv_bounds.y || n_uv.y > cell_uv_bounds.w) {
-		return false;
-	}
-	return texture(TEXTURE, n_uv).a >= 0.5;
+bool uv_in_bounds(vec2 n_uv) {
+	return (
+		n_uv.x >= cell_uv_bounds.x && n_uv.x <= cell_uv_bounds.z &&
+		n_uv.y >= cell_uv_bounds.y && n_uv.y <= cell_uv_bounds.w
+	);
 }
 
 void vertex() {
@@ -74,17 +73,25 @@ void fragment() {
 	if (base_col.a < 0.5) {
 		if (outline_mode > 0 && base_col.a <= 0.01) {
 			vec2 px = TEXTURE_PIXEL_SIZE;
+			vec2 u_l = UV + vec2(-px.x, 0.0);
+			vec2 u_r = UV + vec2(px.x, 0.0);
+			vec2 u_u = UV + vec2(0.0, -px.y);
+			vec2 u_d = UV + vec2(0.0, px.y);
 			bool hit =
-				is_opaque_in_bounds(UV + vec2(-px.x, 0.0)) ||
-				is_opaque_in_bounds(UV + vec2(px.x, 0.0)) ||
-				is_opaque_in_bounds(UV + vec2(0.0, -px.y)) ||
-				is_opaque_in_bounds(UV + vec2(0.0, px.y));
+				(uv_in_bounds(u_l) && texture(TEXTURE, u_l).a >= 0.5) ||
+				(uv_in_bounds(u_r) && texture(TEXTURE, u_r).a >= 0.5) ||
+				(uv_in_bounds(u_u) && texture(TEXTURE, u_u).a >= 0.5) ||
+				(uv_in_bounds(u_d) && texture(TEXTURE, u_d).a >= 0.5);
 			if (!hit && outline_mode >= 2) {
+				vec2 u_ul = UV + vec2(-px.x, -px.y);
+				vec2 u_ur = UV + vec2(px.x, -px.y);
+				vec2 u_dl = UV + vec2(-px.x, px.y);
+				vec2 u_dr = UV + vec2(px.x, px.y);
 				hit =
-					is_opaque_in_bounds(UV + vec2(-px.x, -px.y)) ||
-					is_opaque_in_bounds(UV + vec2(px.x, -px.y)) ||
-					is_opaque_in_bounds(UV + vec2(-px.x, px.y)) ||
-					is_opaque_in_bounds(UV + vec2(px.x, px.y));
+					(uv_in_bounds(u_ul) && texture(TEXTURE, u_ul).a >= 0.5) ||
+					(uv_in_bounds(u_ur) && texture(TEXTURE, u_ur).a >= 0.5) ||
+					(uv_in_bounds(u_dl) && texture(TEXTURE, u_dl).a >= 0.5) ||
+					(uv_in_bounds(u_dr) && texture(TEXTURE, u_dr).a >= 0.5);
 			}
 			if (hit) {
 				COLOR = outline_color * v_modulate;

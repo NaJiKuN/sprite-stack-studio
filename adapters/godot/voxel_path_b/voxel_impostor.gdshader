@@ -1,16 +1,16 @@
 shader_type spatial;
 render_mode unshaded, depth_draw_always, cull_disabled;
 
-// VoxelStack Studio v1.0 — Godot 4.2+ Path B Instanced 2×RGBA8 Impostor Shader
-// Implements Gates 1.1, 3.1, 3.2 (Reversed-Z aware DEPTH), 3.3 (+Z_w*k_throw Hardware Z Shadow),
-// and 4.3 (View-Relative Octahedral Normal + 16-entry MaterialLUT + Oklab Palette Lock).
+// VoxelStack Studio v1.0 — Godot 4.3+ Path B Instanced 2×RGBA8 Impostor Shader
+// Implements Gates 1.1, 3.1, 3.2 (Reversed-Z aware DEPTH), 3.3 (RG16F Unified Shadow Mask +Z_w*k_throw),
+// and 4.3 (View-Relative Octahedral Normal + 16-entry MaterialLUT + Per-Instance Team Color).
 
 const float HEIGHT_QUANT_STEP = 0.125;
+const float Z_LOCAL_BIAS = -128.0;
 
 uniform sampler2D atlas_tex0 : filter_nearest;
 uniform sampler2D atlas_tex1 : filter_nearest;
-uniform sampler2D shadow_depth_tex : filter_nearest;
-uniform sampler2D ground_shadow_tex : filter_nearest;
+uniform sampler2D shadow_mask_tex : filter_nearest; // Unified RG16F Shadow Mask (R=cov, G=elevated alt world)
 
 uniform vec3 cam_center_vs = vec3(0.0);
 uniform vec3 cam_right_vs = vec3(1.0, 0.0, 0.0);
@@ -24,18 +24,16 @@ uniform vec3 sun_dir_vr = vec3(0.4056, 0.4056, 0.8192);
 uniform vec3 sun_color = vec3(1.0, 0.96, 0.88);
 uniform vec3 ambient_color = vec3(0.35, 0.39, 0.46);
 uniform float shadow_strength = 0.58;
-uniform float z_shadow_max = 256.0;
 uniform vec2 k_throw_world = vec2(-0.55, -0.55);
 uniform vec4 shadow_uv_xform = vec4(0.002, 0.003, 0.5, 0.5);
 uniform vec4 material_lut[16];
-
-uniform bool use_team_color = false;
-uniform vec3 team_rgb = vec3(0.18, 0.77, 0.84);
+uniform int debug_tint_mode = 0; // 1 = Tiberian Worlds Amber Impostor tint
 
 varying vec2 v_uv;
 varying vec2 v_delta_screen;
 varying vec4 v_pivot_z;
 varying float v_pivot_depth;
+varying vec4 v_team_rgba; // rgb = team color, a = use_team (0..1)
 
 vec3 decode_octahedral(vec2 enc) {
 	vec2 f = enc * 2.0 - 1.0;
@@ -48,13 +46,20 @@ vec3 decode_octahedral(vec2 enc) {
 }
 
 void vertex() {
-	// Instance Custom Data carries UV rect (x,y,z,w); INSTANCE_CUSTOM or COLOR carries pivot Z
-	v_uv = UV;
-	v_delta_screen = VERTEX.xy;
-	// Convert Godot Y-up node origin (x, y_up, z_front) -> VoxelStack Z-up (x, z_front, y_up)
+	// 20-float packed MultiMesh layout:
+	// - INSTANCE_CUSTOM = (uv_min_x, uv_min_y, ±uv_w (sign encodes use_team!), uv_h)
+	// - COLOR           = (team_r, team_g, team_b, entity_id_norm)
+	float use_team_f = (INSTANCE_CUSTOM.z >= 0.0) ? 1.0 : 0.0;
+	// QuadMesh UV.y=0 is top (+0.5) while Compute baker row 0 is bottom (-0.5) -> flip V
+	vec2 cell_uv = vec2(UV.x, 1.0 - UV.y);
+	v_uv = INSTANCE_CUSTOM.xy + cell_uv * vec2(abs(INSTANCE_CUSTOM.z), INSTANCE_CUSTOM.w);
+	float q_w = length(MODEL_MATRIX[0].xyz);
+	float q_h = length(MODEL_MATRIX[1].xyz);
+	v_delta_screen = vec2(VERTEX.x * q_w, VERTEX.y * q_h);
+	v_team_rgba = vec4(COLOR.rgb, use_team_f);
 	vec3 g_origin = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 vs_origin = vec3(g_origin.x, g_origin.z, g_origin.y);
-	v_pivot_z = vec4(vs_origin, INSTANCE_CUSTOM.w);
+	v_pivot_z = vec4(vs_origin, Z_LOCAL_BIAS);
 	v_pivot_depth = dot(vs_origin - cam_center_vs, cam_to_cam_vs);
 }
 
@@ -92,11 +97,11 @@ void fragment() {
 	int mat_id = (meta_a >> 4) & 15;
 
 	vec3 rgb = t0.rgb;
-	if (use_team_color && team_w > 0.02) {
+	if (v_team_rgba.a > 0.5 && team_w > 0.02) {
 		float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
 		float shade = 0.22 + 1.28 * lum;
 		float hi = (lum > 0.78) ? ((lum - 0.78) * 0.55) : 0.0;
-		rgb = mix(rgb, clamp(team_rgb * shade + vec3(hi), 0.0, 1.0), team_w);
+		rgb = mix(rgb, clamp(v_team_rgba.rgb * shade + vec3(hi), 0.0, 1.0), team_w);
 	}
 
 	vec4 mat_p = material_lut[clamp(mat_id, 0, 15)];
@@ -105,7 +110,7 @@ void fragment() {
 	vec3 half_v = normalize(sun_dir_vr + view_vr);
 	float spec = pow(max(0.0, dot(n_vr, half_v)), mix(64.0, 6.0, mat_p.x)) * mat_p.y * step(0.01, ndotl);
 
-	// Gate 3.3: Ground-projected +Z_w * k_throw Hardware Z-Buffer Shadow Check (24-bit precision!)
+	// Gate 3.3: Unified RG16F Shadow Mask (+Z_w * k_throw coplanarity, zero 8-bit quantization, G=0 for ground!)
 	float shadow_mul = 1.0;
 	if (shadow_strength > 0.001 && hit_world.z > 0.25) {
 		vec2 g_proj = hit_world.xy + hit_world.z * k_throw_world;
@@ -114,15 +119,17 @@ void fragment() {
 		float ryg = rel_g.x * sin(cam_yaw_rad) + rel_g.y * cos(cam_yaw_rad);
 		vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 		if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
-			float sh_z_norm = texture(shadow_depth_tex, s_uv).r;
-			float caster_z = (u_reversed_z ? sh_z_norm : (1.0 - sh_z_norm)) * z_shadow_max;
-			if (caster_z > 1.0 && hit_world.z < caster_z - 1.25) {
-				shadow_mul = 1.0 - shadow_strength;
+			vec2 sh = texture(shadow_mask_tex, s_uv).rg;
+			if (sh.r > 0.5 && sh.g > 0.5 && hit_world.z < sh.g - 1.25) {
+				shadow_mul = 1.0 - shadow_strength * (1.0 - em_w);
 			}
 		}
 	}
 
 	vec3 lit = rgb * (ambient_color + (sun_color * (0.38 + 0.82 * ndotl) + vec3(spec * 0.45)) * shadow_mul);
 	vec3 final_rgb = clamp(mix(lit, rgb + rgb * (0.42 * em_w), em_w), 0.0, 1.0);
+	if (debug_tint_mode > 0) {
+		final_rgb = mix(final_rgb, vec3(0.95, 0.65, 0.18), 0.28); // Amber = Baked Impostor
+	}
 	ALBEDO = final_rgb;
 }

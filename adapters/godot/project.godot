@@ -1,0 +1,24 @@
+; Engine configuration file.
+; VoxelStack Studio v1.0 — Godot 4.3+ Path B Production & Physical RTS Vertical Slice
+
+config_version=5
+
+[application]
+
+config/name="VoxelStack Path B Vertical Slice"
+config/description="Godot 4.3+ RenderingDevice Compute Impostor/Shadow Path B + Analytical 4-Point Suspension Vertical Slice"
+run/main_scene="res://vertical_slice/vertical_slice.tscn"
+config/features=PackedStringArray("4.3", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+textures/canvas_textures/default_texture_filter=0
+anti_aliasing/quality/msaa_3d=0
+anti_aliasing/quality/screen_space_aa=0

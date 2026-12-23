@@ -601,9 +601,11 @@ def export_asset_bundle(
             if write_vsvox and path_b_src.is_dir():
                 path_b_dst = godot_dst_dir / "voxel_path_b"
                 path_b_dst.mkdir(parents=True, exist_ok=True)
-                for pf in path_b_src.iterdir():
-                    if pf.is_file():
-                        dst_f = path_b_dst / pf.name
+                for pf in path_b_src.rglob("*"):
+                    if pf.is_file() and pf.suffix in (".gd", ".gdshader", ".glsl", ".md"):
+                        rel_p = pf.relative_to(path_b_src)
+                        dst_f = path_b_dst / rel_p
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
                         if pf.resolve() != dst_f.resolve():
                             shutil.copy2(pf, dst_f)
 

@@ -1,20 +1,21 @@
 shader_type spatial;
 render_mode unshaded, depth_draw_always, cull_front;
 
-// VoxelStack Studio v1.0 — Godot 4.2+ Path B Instanced OBB Strict Single-Axis 3D DDA Ray-March Shader
+// VoxelStack Studio v1.0 — Godot 4.3+ Path B Instanced OBB Strict Single-Axis 3D DDA Ray-March Shader
 // Implements Gates 1.2, 2.1, 2.2 (Strict Single-Axis DDA + Integer L∞ Jump), 2.3 (Interior v==0),
-// and 3.2 (VoxelStack Z-up <-> Godot Y-up adapter + Reversed-Z aware DEPTH).
+// 3.2 (VoxelStack Z-up <-> Godot Y-up + Reversed-Z aware DEPTH), 3.3 (RG16F Unified Shadow Mask),
+// and 20-float packed MultiMesh buffers (per-instance Team Color, Cutaway Z, Re-stack, Debug Ease).
 
 uniform sampler3D grid_tex3d : filter_nearest;
 uniform sampler2D skin_tex0 : filter_nearest;
 uniform sampler2D skin_tex1 : filter_nearest;
+uniform sampler2D shadow_mask_tex : filter_nearest;
 uniform int grid_mode = 0; // 0 = RG8, 1 = RGBA8
 uniform ivec3 grid_dims = ivec3(32, 32, 32);
 uniform vec3 pivot_grid = vec3(16.0, 16.0, 0.0);
 uniform vec3 box_center_offset_gd = vec3(0.0, 16.0, 0.0);
 uniform float canonical_dz = 1.0;
 uniform vec3 interior_rgb = vec3(0.28, 0.30, 0.33);
-uniform int cutaway_z = -1;
 
 uniform vec3 cam_center_vs = vec3(0.0);
 uniform vec3 cam_to_cam_vs = vec3(0.0, 0.7337, 0.6794);
@@ -26,9 +27,11 @@ uniform bool u_reversed_z = true;
 uniform vec3 sun_dir_vr = vec3(0.4056, 0.4056, 0.8192);
 uniform vec3 sun_color = vec3(1.0, 0.96, 0.88);
 uniform vec3 ambient_color = vec3(0.35, 0.39, 0.46);
+uniform float shadow_strength = 0.58;
+uniform vec2 k_throw_world = vec2(-0.55, -0.55);
+uniform vec4 shadow_uv_xform = vec4(0.002, 0.003, 0.5, 0.5);
 uniform vec4 material_lut[16];
-uniform bool use_team_color = false;
-uniform vec3 team_rgb = vec3(0.18, 0.77, 0.84);
+uniform int debug_tint_mode = 0; // 1 = Cyan RM / Yellow Handback Slew
 
 varying vec3 v_world_g;
 varying vec3 v_rot_c0;
@@ -38,6 +41,8 @@ varying vec3 v_inv_c0;
 varying vec3 v_inv_c1;
 varying vec3 v_inv_c2;
 varying vec3 v_part_origin_vs;
+varying vec4 v_team_rgba;   // rgb = team_rgb, a = use_team
+varying vec4 v_inst_custom; // x = entity_id_norm, y = cutaway_z, z = restack_spacing, w = debug_ease
 
 vec3 decode_octahedral(vec2 enc) {
 	vec2 f = enc * 2.0 - 1.0;
@@ -69,37 +74,34 @@ void vertex() {
 	VERTEX += box_center_offset_gd;
 	v_world_g = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	vec3 g_orig = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-	// Godot (x, y_up, z_front) -> VoxelStack (x, z_front, y_up)
 	v_part_origin_vs = vec3(g_orig.x, g_orig.z, g_orig.y);
 	mat3 m3 = mat3(MODEL_MATRIX);
-	// Swap Y/Z basis columns & rows for VoxelStack Z-up local space
 	mat3 sw = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0));
 	mat3 rot_vs = sw * m3 * sw;
 	mat3 inv_rot_vs = inverse(rot_vs);
-	v_rot_c0 = rot_vs[0];
-	v_rot_c1 = rot_vs[1];
-	v_rot_c2 = rot_vs[2];
-	v_inv_c0 = inv_rot_vs[0];
-	v_inv_c1 = inv_rot_vs[1];
-	v_inv_c2 = inv_rot_vs[2];
+	v_rot_c0 = rot_vs[0]; v_rot_c1 = rot_vs[1]; v_rot_c2 = rot_vs[2];
+	v_inv_c0 = inv_rot_vs[0]; v_inv_c1 = inv_rot_vs[1]; v_inv_c2 = inv_rot_vs[2];
+	v_team_rgba = COLOR;
+	v_inst_custom = INSTANCE_CUSTOM;
 }
 
 void fragment() {
 	mat3 rot_vs = mat3(v_rot_c0, v_rot_c1, v_rot_c2);
 	mat3 inv_rot_vs = mat3(v_inv_c0, v_inv_c1, v_inv_c2);
 
-	// Convert fragment world pos on back face of OBB into VoxelStack Z-up space
 	vec3 hit_back_vs = vec3(v_world_g.x, v_world_g.z, v_world_g.y);
 	vec3 ray_dir_w = normalize(-cam_to_cam_vs);
 	vec3 ray_orig_w = hit_back_vs - ray_dir_w * 256.0;
 
-	float inv_dz = 1.0 / max(1e-4, canonical_dz);
+	float eff_dz = canonical_dz * clamp(v_inst_custom.z > 0.01 ? v_inst_custom.z : 1.0, 0.05, 1.0);
+	float inv_dz = 1.0 / max(1e-4, eff_dz);
 	vec3 o_loc = inv_rot_vs * (ray_orig_w - v_part_origin_vs);
 	vec3 d_loc = inv_rot_vs * ray_dir_w;
 	vec3 o_g = vec3(o_loc.x, o_loc.y, o_loc.z * inv_dz) + pivot_grid;
 	vec3 d = normalize(vec3(d_loc.x, d_loc.y, d_loc.z * inv_dz));
 
-	int z_lim = (cutaway_z > 0) ? min(cutaway_z, grid_dims.z) : grid_dims.z;
+	int cut_z = (v_inst_custom.y > 0.5) ? int(round(v_inst_custom.y)) : -1;
+	int z_lim = (cut_z > 0) ? min(cut_z, grid_dims.z) : grid_dims.z;
 	ivec3 dims = ivec3(grid_dims.x, grid_dims.y, z_lim);
 	vec3 inv_d = vec3(
 		abs(d.x) > 1e-7 ? 1.0 / d.x : 1e20,
@@ -197,7 +199,6 @@ void fragment() {
 				abs(d.z) > 1e-7 ? (next_b.z - o_g.z) * inv_d.z : 1e20
 			);
 		} else {
-			// Strict Single-Axis Tie-Break (prevents 45° diagonal teleport!)
 			if (t_max.x <= t_max.y && t_max.x <= t_max.z) {
 				t = max(t, t_max.x); c.x += step_dir.x; t_max.x += t_delta.x; face_n = vec3(-float(step_dir.x), 0.0, 0.0);
 			} else if (t_max.y <= t_max.z) {
@@ -211,7 +212,7 @@ void fragment() {
 	if (!hit) discard;
 
 	vec3 pos_g = o_g + t * d;
-	vec3 hit_loc_phys = vec3(pos_g.x - pivot_grid.x, pos_g.y - pivot_grid.y, (pos_g.z - pivot_grid.z) * canonical_dz);
+	vec3 hit_loc_phys = vec3(pos_g.x - pivot_grid.x, pos_g.y - pivot_grid.y, (pos_g.z - pivot_grid.z) * eff_dz);
 	vec3 hit_world_vs = v_part_origin_vs + rot_vs * hit_loc_phys;
 	float d_cam = dot(hit_world_vs - cam_center_vs, cam_to_cam_vs);
 	float u_depth = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
@@ -236,11 +237,11 @@ void fragment() {
 		mat_id = (ma >> 4) & 15;
 	}
 
-	if (use_team_color && team_w > 0.02) {
+	if (v_team_rgba.a > 0.5 && team_w > 0.02) {
 		float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
 		float shade = 0.22 + 1.28 * lum;
 		float hi = (lum > 0.78) ? ((lum - 0.78) * 0.55) : 0.0;
-		rgb = mix(rgb, clamp(team_rgb * shade + vec3(hi), 0.0, 1.0), team_w);
+		rgb = mix(rgb, clamp(v_team_rgba.rgb * shade + vec3(hi), 0.0, 1.0), team_w);
 	}
 
 	vec3 n_world = normalize(transpose(inv_rot_vs) * n_loc);
@@ -250,9 +251,33 @@ void fragment() {
 
 	vec4 mat_p = material_lut[clamp(mat_id, 0, 15)];
 	float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
-	vec3 view_vr = normalize(vec3(0.0, cos(elev_rad), sin(elev_rad)));
+	float sin_e = max(0.15, sin(elev_rad));
+	vec3 view_vr = normalize(vec3(0.0, cos(elev_rad), sin_e));
 	vec3 half_v = normalize(sun_dir_vr + view_vr);
 	float spec = pow(max(0.0, dot(n_vr, half_v)), mix(64.0, 6.0, mat_p.x)) * mat_p.y * step(0.01, ndotl);
-	vec3 lit = rgb * (ambient_color + sun_color * (0.38 + 0.82 * ndotl) + vec3(spec * 0.45));
-	ALBEDO = clamp(mix(lit, rgb + rgb * (0.42 * em_w), em_w), 0.0, 1.0);
+
+	// Gate 3.3: Unified RG16F Shadow Mask (+Z_w * k_throw coplanarity)
+	float shadow_mul = 1.0;
+	if (shadow_strength > 0.001 && hit_world_vs.z > 0.25) {
+		vec2 g_proj = hit_world_vs.xy + hit_world_vs.z * k_throw_world;
+		vec2 rel_g = g_proj - cam_center_vs.xy;
+		float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
+		float ryg = rel_g.x * s_cam + rel_g.y * c_cam;
+		vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
+		if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
+			vec2 sh = texture(shadow_mask_tex, s_uv).rg;
+			if (sh.r > 0.5 && sh.g > 0.5 && hit_world_vs.z < sh.g - 1.25) {
+				shadow_mul = 1.0 - shadow_strength * (1.0 - em_w);
+			}
+		}
+	}
+
+	vec3 lit = rgb * (ambient_color + (sun_color * (0.38 + 0.82 * ndotl) + vec3(spec * 0.45)) * shadow_mul);
+	vec3 final_rgb = clamp(mix(lit, rgb + rgb * (0.42 * em_w), em_w), 0.0, 1.0);
+	if (debug_tint_mode > 0) {
+		// Cyan = Live 3D Ray-March (ease == 1), Yellow = 0.15s Handback Slew (0 < ease < 1)
+		vec3 tint = (v_inst_custom.w > 0.99) ? vec3(0.22, 0.91, 1.0) : vec3(0.98, 0.85, 0.20);
+		final_rgb = mix(final_rgb, tint, 0.34);
+	}
+	ALBEDO = final_rgb;
 }

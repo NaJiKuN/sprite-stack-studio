@@ -237,10 +237,9 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 			var img_fmt: Image.Format = Image.FORMAT_RG8 if grid_mode == 0 else Image.FORMAT_RGBA8
 			var slice_stride: int = W * D * ch_bytes
 			slice_images.resize(Z)
-			var sp_grid := StreamPeerBuffer.new()
-			sp_grid.data_array = grid_bytes
 			for z in range(Z):
-				var sl_bytes: PackedByteArray = sp_grid.get_data(slice_stride)[1]
+				var off_z: int = z * slice_stride
+				var sl_bytes: PackedByteArray = grid_bytes.slice(off_z, off_z + slice_stride)
 				slice_images[z] = Image.create_from_data(W, D, false, img_fmt, sl_bytes)
 
 			grid_tex3d = ImageTexture3D.new()
