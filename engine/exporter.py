@@ -15,7 +15,13 @@ from PIL import Image
 
 from .materials import DEFAULT_MATERIAL_LUT
 from .palette import resolve_palette_lock_metadata
-from .vsvox import FLAG_HAS_PRECOMPUTED_DF, FLAG_HAS_TRUE_UNDERSIDE, build_vsvox_from_baked_parts, write_vsvox_file
+from .vsvox import (
+    FLAG_HAS_PRECOMPUTED_DF,
+    FLAG_HAS_TRUE_UNDERSIDE,
+    build_vsvox_from_baked_parts,
+    write_vsvox_file,
+    write_vsvox_manifest,
+)
 from .types import (
     BakedPart,
     SocketSpec,
@@ -701,15 +707,20 @@ def export_asset_bundle(
             precompute_df=eff_pre_df,
             has_true_underside=bool(has_true_underside),
         )
-        write_vsvox_file(out_path / vsvox_filename, vsvox_bytes)
+        vsvox_file_path = out_path / vsvox_filename
+        write_vsvox_file(vsvox_file_path, vsvox_bytes)
+        vsvox_manifest = write_vsvox_manifest(vsvox_file_path, vsvox_bytes)
         hdr_flags = int.from_bytes(vsvox_bytes[6:8], "little")
         vsvox_meta = {
             "file": vsvox_filename,
+            "manifest_file": f"{vsvox_filename}.json",
             "bytes": len(vsvox_bytes),
             "version": 1,
             "path_b_ready": True,
             "has_precomputed_df": bool(hdr_flags & FLAG_HAS_PRECOMPUTED_DF),
             "has_true_underside": bool(hdr_flags & FLAG_HAS_TRUE_UNDERSIDE),
+            "part_ids": vsvox_manifest["part_ids"],
+            "socket_ids": vsvox_manifest["socket_ids"],
             "impostor_snapshot": None,
             "material_lut": DEFAULT_MATERIAL_LUT,
         }

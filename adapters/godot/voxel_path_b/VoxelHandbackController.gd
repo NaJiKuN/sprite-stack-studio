@@ -68,6 +68,7 @@ func step(
 	var st: Dictionary
 	if _states.has(inst_key):
 		st = _states[inst_key]
+		st["last_seen_t"] = _sim_time_sec
 	else:
 		st = {
 			"mode": MODE_IMPOSTOR if cell_resident else MODE_RAY_MARCH,
@@ -77,6 +78,7 @@ func step(
 			"slew_t": 0.0,
 			"slew_start_yaw": world_yaw_rad,
 			"last_mode_flip_t": -10.0,
+			"last_seen_t": _sim_time_sec,
 			"chatter_count": 0,
 		}
 		_states[inst_key] = st
@@ -166,6 +168,26 @@ func step(
 
 func get_mode(inst_key: String) -> int:
 	return int(_states[inst_key]["mode"]) if _states.has(inst_key) else MODE_IMPOSTOR
+
+
+func get_sim_time() -> float:
+	return _sim_time_sec
+
+
+func get_tracked_count() -> int:
+	return _states.size()
+
+
+## Evict destroyed or long-off-screen part states so `_states` stays O(active_parts) in long matches.
+func prune_stale(max_idle_sec: float = 2.0) -> int:
+	var to_erase: Array = []
+	for k in _states.keys():
+		var last_t: float = float((_states[k] as Dictionary).get("last_seen_t", _sim_time_sec))
+		if (_sim_time_sec - last_t) > max_idle_sec:
+			to_erase.append(k)
+	for k in to_erase:
+		_states.erase(k)
+	return to_erase.size()
 
 
 func reset() -> void:

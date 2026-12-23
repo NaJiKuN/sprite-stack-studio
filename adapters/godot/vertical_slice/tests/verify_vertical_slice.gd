@@ -11,10 +11,17 @@ const _VoxelHandback := preload("res://voxel_path_b/VoxelHandbackController.gd")
 const _VoxelWorldBatch3D := preload("res://voxel_path_b/VoxelWorldBatch3D.gd")
 const _VoxelRDComputeBaker := preload("res://voxel_path_b/VoxelRDComputeBaker.gd")
 const _VoxelOutlineCompositor := preload("res://voxel_path_b/VoxelOutlineCompositor.gd")
-const _HeightMapTerrain := preload("res://vertical_slice/HeightMapTerrain.gd")
-const _ChassisSpringODE := preload("res://vertical_slice/ChassisSpringODE.gd")
+const _VoxelViewportRig := preload("res://voxel_path_b/VoxelViewportRig.gd")
+const _HeightMapTerrain := preload("res://voxel_path_b/HeightMapTerrain.gd")
+const _ChassisSpringODE := preload("res://voxel_path_b/ChassisSpringODE.gd")
 
 var _failures: Array[String] = []
+var _vk_rig: Control = null
+var _vk_ents: Array[Dictionary] = []
+var _vk_tick: int = 0
+var _vk_pending: bool = false
+var _vk_eid_img: Image = null
+var _vk_main_on: Image = null
 
 
 func _assert_true(cond: bool, msg: String) -> void:
@@ -24,22 +31,117 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice Verification (Gates G1-G6) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & Drop-In SDK Verification (Gates G1-G8) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
 	_test_g4_shaders_and_rd_glsl_contract()
 	_test_g5_600_tick_physical_simulation()
 	_test_g6_phase4a_squat_dive_and_icon_melt()
+	_test_g7_sdk_rig_picking_sockets_and_schema()
+	_test_g8_determinism_purity_and_ai_audit()
 
+	# On real Vulkan Forward+ (without `--quit` forced exit), run 4 live frames to verify
+	# bit-exact HDR EntityIDViewport readback & depth-directed inter-unit outline separation!
+	if RenderingServer.get_rendering_device() != null and not OS.get_cmdline_args().has("--quit"):
+		_start_g8_vulkan_live_check()
+		return
+	_finish_suite()
+
+
+func _finish_suite() -> void:
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G6 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G8 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
 		for f in _failures:
 			print("  - " + f)
 		quit(1)
+
+
+func _start_g8_vulkan_live_check() -> void:
+	_vk_pending = true
+	_vk_tick = 0
+	_vk_rig = _VoxelViewportRig.new()
+	root.add_child(_vk_rig)
+	_vk_rig.ensure_initialized()
+	_vk_rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_vk_rig.size = Vector2(1280.0, 720.0)
+	var t := _HeightMapTerrain.new()
+	t.build_constant_slope(0.0, 0.0)
+	_vk_rig.attach_terrain(t)
+	_vk_rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	_vk_rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	_vk_rig.set_camera(Vector3.ZERO, 0.0, 1.0, 42.8)
+	# Selected Gunship hovering strictly in front (z=+32) of selected grounded Grizzly (z=0):
+	# EVERY pixel of Gunship is strictly closer in depth -> 100% of seam MUST paint on Tank, 0% eating Gunship!
+	_vk_ents = [
+		{"id": "vk_sel_back", "asset_id": "grizzly", "pos_vs": Vector3(-4.0, 0.0, 0.0), "quat_vs": Quaternion.IDENTITY, "selected": true, "use_team": true, "team_color": Color(0.95, 0.76, 0.16)},
+		{"id": "vk_sel_front", "asset_id": "gunship", "pos_vs": Vector3(2.0, 10.0, 26.0), "quat_vs": Quaternion.IDENTITY, "selected": true, "caster_layer": 1, "use_team": true, "team_color": Color(0.25, 0.65, 0.96)},
+	]
+
+
+func _process(_delta: float) -> bool:
+	if not _vk_pending:
+		return false
+	_vk_tick += 1
+	_vk_rig.render_frame(_vk_ents, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0)
+	if _vk_tick == 4:
+		_vk_eid_img = _vk_rig.entity_id_viewport.get_texture().get_image()
+		_vk_main_on = _vk_rig.main_viewport.get_texture().get_image()
+		_vk_rig.outline_effect.outline_mode = 0
+		return false
+	if _vk_tick < 6:
+		return false
+	_vk_pending = false
+	var b_back: int = _vk_rig.batch.get_entity_id_byte("vk_sel_back", true)
+	var b_front: int = _vk_rig.batch.get_entity_id_byte("vk_sel_front", true)
+	var eid_img: Image = _vk_eid_img
+	var main_on: Image = _vk_main_on
+	var main_off: Image = _vk_rig.main_viewport.get_texture().get_image()
+	var hist := {}
+	var seam_total: int = 0
+	var seam_back_green: int = 0
+	var seam_front_eaten: int = 0
+	if eid_img != null and not eid_img.is_empty() and main_on != null and main_off != null:
+		var w: int = eid_img.get_width()
+		var h: int = eid_img.get_height()
+		for py in range(h):
+			for px in range(w):
+				var iv: int = int(round(eid_img.get_pixel(px, py).r * 255.0))
+				if iv > 0:
+					hist[iv] = int(hist.get(iv, 0)) + 1
+		const dirs4 := [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]
+		for py in range(1, h - 1):
+			for px in range(1, w - 1):
+				var c_id: int = int(round(eid_img.get_pixel(px, py).r * 255.0))
+				if c_id != b_back:
+					continue
+				for d4 in dirs4:
+					var nx: int = px + d4.x
+					var ny: int = py + d4.y
+					if int(round(eid_img.get_pixel(nx, ny).r * 255.0)) == b_front:
+						seam_total += 1
+						var cb_on: Color = main_on.get_pixel(px, py)
+						var cf_on: Color = main_on.get_pixel(nx, ny)
+						var cf_off: Color = main_off.get_pixel(nx, ny)
+						if cb_on.g > 0.85 and cb_on.g > cb_on.r + 0.25 and cb_on.g > cb_on.b + 0.15:
+							seam_back_green += 1
+						var front_diff: float = absf(cf_on.r - cf_off.r) + absf(cf_on.g - cf_off.g) + absf(cf_on.b - cf_off.b)
+						if front_diff > 1e-3:
+							seam_front_eaten += 1
+						break
+	var is_hdr_fmt: bool = eid_img != null and (eid_img.get_format() in [Image.FORMAT_RGBH, Image.FORMAT_RGBAH, Image.FORMAT_RGBF, Image.FORMAT_RGBAF])
+	_assert_true(is_hdr_fmt, "G8-VK EntityIDViewport must be linear HDR half/float format (got %d)" % (eid_img.get_format() if eid_img != null else -1))
+	_assert_true(hist.size() == 2 and int(hist.get(b_back, 0)) >= 200 and int(hist.get(b_front, 0)) >= 200, "G8-VK HDR EntityID must decode bit-exact 2 values {%d,%d}, got %s" % [b_back, b_front, str(hist)])
+	_assert_true(seam_total >= 5 and seam_back_green == seam_total and seam_front_eaten == 0, "G8-VK depth-directed multi-select seam failed (total=%d, back_green=%d, front_eaten=%d)" % [seam_total, seam_back_green, seam_front_eaten])
+	print("PASS G8-VK: HDR-Linear(fmt=%d) bit-exact %s | Depth-Directed Multi-Select Seam=%d/%d on back, %d/%d front modified!" % [
+		eid_img.get_format(), str(hist), seam_back_green, seam_total, seam_front_eaten, seam_total
+	])
+	_vk_rig.queue_free()
+	_finish_suite()
+	return true
 
 
 ## Gate G1: ChassisSpringODE (18° ramp settle, 0° vs 90° Recoil Torque split <1e-4, Spring Sleep <0.45s & vel==0)
@@ -241,7 +343,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 		"res://voxel_path_b/voxel_raymarch.gdshader",
 		"res://voxel_path_b/voxel_entity_id.gdshader",
 		"res://voxel_path_b/voxel_strategic_icon.gdshader",
-		"res://vertical_slice/terrain_pixel.gdshader",
+		"res://voxel_path_b/terrain_pixel.gdshader",
 		"res://sprite_stack.gdshader",
 	]
 	for sp in gdshaders:
@@ -258,7 +360,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 		{"path": "res://voxel_path_b/rd/voxel_bake_impostor.glsl", "bindings": 5, "pc_bytes": 80, "must_have": ["rgba8", "imageStore(u_atlas_tex0", "imageStore(u_atlas_tex1"]},
 		{"path": "res://voxel_path_b/rd/voxel_bake_shadow.glsl", "bindings": 2, "pc_bytes": 64, "must_have": ["r8", "imageStore(u_shadow_atlas"]},
 		{"path": "res://voxel_path_b/rd/voxel_shadow_compose.glsl", "bindings": 3, "pc_bytes": 32, "must_have": ["rg16f", "imageStore(u_shadow_mask", "struct ShadowQuad"]},
-		{"path": "res://voxel_path_b/rd/voxel_outline_comp.glsl", "bindings": 2, "pc_bytes": 48, "must_have": ["rgba16f", "imageLoad(u_color_img", "imageStore(u_color_img"]},
+		{"path": "res://voxel_path_b/rd/voxel_outline_comp.glsl", "bindings": 3, "pc_bytes": 48, "must_have": ["rgba16f", "u_depth_tex", "imageLoad(u_color_img", "imageStore(u_color_img"]},
 	]
 	var rd_dev: RenderingDevice = RenderingServer.get_rendering_device()
 	var owns_rd: bool = false
@@ -392,7 +494,7 @@ func _test_g5_600_tick_physical_simulation() -> void:
 			shd_bakes_during_cam_turn = int(batch.shadow_lru.stats["bakes"]) - shd_bakes_before_cam_turn
 
 		var entities: Array[Dictionary] = [
-			hero.to_batch_entity("hero_grizzly", "grizzly", Color(0.95, 0.76, 0.16), true, true),
+			hero.to_batch_entity("hero_grizzly", "grizzly", Color(0.95, 0.76, 0.16), true, true, "grizzly-turret", "grizzly-gun-0"),
 			{
 				"id": "gunship_1",
 				"asset_id": "gunship",
@@ -505,7 +607,7 @@ func _test_g6_phase4a_squat_dive_and_icon_melt() -> void:
 	batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
 
 	var entities: Array[Dictionary] = []
-	entities.append(ode.to_batch_entity("hero", "grizzly", Color(0.95, 0.76, 0.16), true, true))
+	entities.append(ode.to_batch_entity("hero", "grizzly", Color(0.95, 0.76, 0.16), true, true, "grizzly-turret", "grizzly-gun-0"))
 	entities.append({
 		"id": "pf_1", "asset_id": "power_factory",
 		"pos_vs": Vector3(-78.0, 48.0, terrain.sample_height(-78.0, 48.0)),
@@ -527,7 +629,7 @@ func _test_g6_phase4a_squat_dive_and_icon_melt() -> void:
 		t_ode.sample_ground_targets(hfn)
 		t_ode.pitch_rad = t_ode.target_pitch_rad
 		t_ode.roll_rad = t_ode.target_roll_rad
-		entities.append(t_ode.to_batch_entity("u_%d" % i, "grizzly", Color(0.22, 0.54, 0.94), true, false))
+		entities.append(t_ode.to_batch_entity("u_%d" % i, "grizzly", Color(0.22, 0.54, 0.94), true, false, "grizzly-turret", "grizzly-gun-0"))
 
 	# Warm 3 close-up frames, record LRU bake count BEFORE zooming out
 	for _w in range(3):
@@ -564,4 +666,398 @@ func _test_g6_phase4a_squat_dive_and_icon_melt() -> void:
 	batch.queue_free()
 	print("PASS G6: Squat=+%.2f° / Dive=%.2f° [SLEEP] | 150 units -> 0 parts, 150 icons in 1 DC (total=%d DCs, pack=%.3fms, 0/0 LRU bakes)" % [
 		max_squat_deg, min_dive_deg, strat_dc, strat_pack_ms
+	])
+
+
+## Gate G7 (Drop-In SDK): VoxelViewportRig non-16:9 aspect parity, Ray-March+Bisection on 60° cliff,
+## real-radius + d_cam Picking (3D + 9/9 Icons) + Box-Select, add_world_node, 3D Sockets & Schema, Custom ODE!
+func _test_g7_sdk_rig_picking_sockets_and_schema() -> void:
+	var rig := _VoxelViewportRig.new()
+	root.add_child(rig)
+	rig.ensure_initialized()
+
+	var terrain := _HeightMapTerrain.new()
+	terrain.build_demo_terrain()
+	rig.attach_terrain(terrain)
+	_assert_true(terrain.get_parent() == rig.main_viewport, "G7 attach_terrain must reparent terrain into main_viewport")
+
+	# 1. add_world_node() places 3D VFX inside main_viewport on Layer 1
+	var vfx := MeshInstance3D.new()
+	vfx.name = "TestProjectile"
+	rig.add_world_node(vfx, 1)
+	_assert_true(vfx.get_parent() == rig.main_viewport and vfx.layers == 1, "G7 add_world_node must parent VFX inside main_viewport Layer 1")
+
+	# 2. Register assets + verify get_asset_schema matches .vsvox.json manifest verbatim!
+	rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+	var schema: Dictionary = rig.batch.get_asset_schema("grizzly")
+	var man_raw: String = FileAccess.get_file_as_string("res://vertical_slice/assets/grizzly_v2.vsvox.json")
+	var man_json: Dictionary = JSON.parse_string(man_raw)
+	_assert_true(schema["part_ids"] == ["grizzly-hull", "grizzly-turret", "grizzly-gun-0"], "G7 get_asset_schema part_ids mismatch")
+	_assert_true(schema["socket_ids"] == ["muzzle_0", "headlight_l", "headlight_r"], "G7 get_asset_schema socket_ids mismatch")
+	_assert_true(Array(man_json["part_ids"]) == Array(schema["part_ids"]), "G7 .vsvox.json part_ids must match live schema")
+
+	# 3. Non-16:9 aspect ratio (21:9 ultrawide + 4:3) SubViewport match & zero click drift!
+	rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	var max_flat_err: float = 0.0
+	for disp_sz in [Vector2(2560.0, 1080.0), Vector2(1024.0, 768.0)]:
+		rig.size = disp_sz
+		rig.set_camera(Vector3(20.0, -10.0, 0.0), 0.35, 1.0, 42.8)
+		rig.render_frame([], {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0, {"simulate_rd_resident": true})
+		var vp_aspect: float = float(rig.main_viewport.size.x) / maxf(1.0, float(rig.main_viewport.size.y))
+		var disp_aspect: float = disp_sz.x / disp_sz.y
+		_assert_true(absf(vp_aspect - disp_aspect) < 0.02, "G7 viewport aspect %.3f must match display %.3f" % [vp_aspect, disp_aspect])
+		for pt in [Vector3(-120.0, 40.0, 0.0), Vector3(160.0, -55.0, 0.0), Vector3(20.0, -10.0, 0.0)]:
+			var scr: Vector2 = rig.world_to_screen(pt)
+			var back: Vector3 = rig.screen_to_ground_vs(scr)
+			max_flat_err = maxf(max_flat_err, (back - pt).length())
+	_assert_true(max_flat_err < 0.05, "G7 non-16:9 screen_to_ground_vs flat roundtrip err %.4f must be <0.05" % max_flat_err)
+
+	# 4. Ray-March + 8-step Bisection on camera-facing 60° cliff (tan(60°)*cot(42.8°)=1.87 > 1.0 -> fixed-point diverges!)
+	rig.size = Vector2(1280.0, 720.0)
+	rig.set_camera(Vector3(0.0, 0.0, 0.0), 0.0, 1.0, 42.8)
+	var cliff_fn := func(_wx: float, wy: float) -> float:
+		# Steep 60° camera-facing (+Y facing) escarpment rising toward -Y up to Z=48 plateau
+		return clampf((20.0 - wy) * tan(deg_to_rad(60.0)), 0.0, 48.0)
+	var cliff_pt := Vector3(15.0, 5.0, float(cliff_fn.call(15.0, 5.0)))
+	var cliff_scr: Vector2 = rig.world_to_screen(cliff_pt)
+	var cliff_hit: Vector3 = rig.screen_to_ground_vs(cliff_scr, cliff_fn, 96.0, -16.0)
+	var cliff_err: float = (cliff_hit - cliff_pt).length()
+	_assert_true(cliff_err < 0.02, "G7 60° cliff Ray-March+Bisection err %.4f must be < 0.02 vox" % cliff_err)
+
+	# Verify occluded back-face cliff hits the NEAREST visible plateau crest (never punches through!)
+	var back_cliff_fn := func(_wx: float, wy: float) -> float:
+		return clampf((wy + 20.0) * tan(deg_to_rad(60.0)), 0.0, 48.0)
+	var occluded_pt := Vector3(15.0, -5.0, float(back_cliff_fn.call(15.0, -5.0)))
+	var occ_hit: Vector3 = rig.screen_to_ground_vs(rig.world_to_screen(occluded_pt), back_cliff_fn, 96.0, -16.0)
+	_assert_true(occ_hit.z > occluded_pt.z + 10.0, "G7 occluded back-face ray must stop on nearer visible Z=48 crest, got z=%.2f" % occ_hit.z)
+
+	# 5. pick_entity_at_screen: Huge Power Factory outer wall + Gunship-over-Tank closest d_cam + 9/9 Icon mode + Box-Select
+	var pf_ent := {
+		"id": "pf_big", "asset_id": "power_factory", "pos_vs": Vector3(-110.0, 10.0, 0.0),
+		"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "caster_layer": 0,
+	}
+	var tank_back := {
+		"id": "tank_under", "asset_id": "grizzly", "pos_vs": Vector3(40.0, 0.0, 0.0),
+		"quat_vs": Quaternion.IDENTITY, "caster_layer": 0,
+	}
+	# Place Gunship so its visual center projects onto the EXACT same screen pixel as tank_back, but closer to camera!
+	var b_cam: Dictionary = rig._get_camera_basis_vs()
+	var tank_vc: Vector3 = rig.batch.get_entity_pick_bounds_vs(tank_back)["visual_center_vs"]
+	var gs_target_vc: Vector3 = tank_vc + (b_cam["to_cam"] as Vector3) * 85.0
+	var gs_ent := {
+		"id": "gs_over", "asset_id": "gunship",
+		"pos_vs": Vector3(gs_target_vc.x, gs_target_vc.y, gs_target_vc.z - 7.5),
+		"quat_vs": Quaternion.IDENTITY, "caster_layer": 1,
+	}
+	var pick_ents: Array[Dictionary] = [pf_ent, tank_back, gs_ent]
+
+	# Click outer corner of Power Factory (~50 px from its visual center -> must still hit due to real asset radius!)
+	var pf_vc: Vector3 = rig.batch.get_entity_pick_bounds_vs(pf_ent)["visual_center_vs"]
+	var pf_edge_scr: Vector2 = rig.world_to_screen(pf_vc) + Vector2(52.0, -24.0)
+	var hit_pf: Dictionary = rig.pick_entity_at_screen(pf_edge_scr, pick_ents)
+	_assert_true(str(hit_pf.get("id", "")) == "pf_big", "G7 clicking Power Factory outer wall must pick pf_big, got '%s'" % str(hit_pf.get("id", "")))
+
+	# Click overlapping Gunship-over-Tank pixel -> MUST pick Gunship (highest d_cam!)
+	var overlap_scr: Vector2 = rig.world_to_screen(tank_vc)
+	var hit_ov: Dictionary = rig.pick_entity_at_screen(overlap_scr, pick_ents)
+	_assert_true(str(hit_ov.get("id", "")) == "gs_over", "G7 overlapping Gunship over Tank must pick nearest d_cam gs_over, got '%s'" % str(hit_ov.get("id", "")))
+
+	# Box-select covering only right half of screen -> must capture tank_under & gs_over, NOT pf_big
+	var right_rect := Rect2(Vector2(620.0, 0.0), Vector2(660.0, 720.0))
+	var box_hits: Array[Dictionary] = rig.query_entities_in_rect(right_rect, pick_ents)
+	_assert_true(box_hits.size() == 2, "G7 box select expected 2 entities on right half, got %d" % box_hits.size())
+
+	# Switch to 9/9 Strategic Icon view -> verify picking still hits pf_big in icon mode!
+	rig.set_camera(Vector3.ZERO, 0.0, 0.28, 42.8)
+	for _t in range(20):
+		rig.render_frame(pick_ents, {}, 1.0 / 60.0, {"simulate_rd_resident": true})
+	var pf_ic_scr: Vector2 = rig.world_to_screen(Vector3(-110.0, 10.0, 8.0))
+	var hit_ic: Dictionary = rig.pick_entity_at_screen(pf_ic_scr, pick_ents)
+	_assert_true(str(hit_ic.get("id", "")) == "pf_big", "G7 9/9 icon mode picking failed for pf_big")
+
+	# 6. resolve_sockets_world_vs (world_pos_vs + world_dir_vs + world_quat_vs) under 90° turret + +25° barrel + Gate 4.1 recoil
+	var ode := _ChassisSpringODE.new()
+	ode.pos_xy = Vector2(50.0, 30.0)
+	ode.hull_yaw_rad = 0.0
+	ode.turret_rel_yaw_rad = deg_to_rad(90.0)
+	ode.gun_elev_rad = deg_to_rad(25.0)
+	ode.current_recoil_px = 0.0
+	var ent_no_rec: Dictionary = ode.to_batch_entity("t_sock", "grizzly", Color.GOLD, true, false, "grizzly-turret", "grizzly-gun-0")
+	ode.current_recoil_px = 4.5
+	var ent_rec: Dictionary = ode.to_batch_entity("t_sock", "grizzly", Color.GOLD, true, false, "grizzly-turret", "grizzly-gun-0")
+
+	var s0: Dictionary = rig.batch.get_socket_world_vs("grizzly", ent_no_rec, "muzzle_0")
+	var s1: Dictionary = rig.batch.get_socket_world_vs("grizzly", ent_rec, "muzzle_0")
+	var q_gun: Quaternion = ode.get_gun_world_quat_vs()
+	var exp_dir: Vector3 = (q_gun * Vector3(0.0, 1.0, 0.0)).normalized()
+	var exp_rec_delta: Vector3 = q_gun * Vector3(0.0, -4.5, 0.0)
+	var dir_err: float = ((s0["world_dir_vs"] as Vector3) - exp_dir).length()
+	var sock_rec_err: float = (((s1["world_pos_vs"] as Vector3) - (s0["world_pos_vs"] as Vector3)) - exp_rec_delta).length()
+	_assert_true(dir_err < 1e-5, "G7 socket world_dir_vs err %.7f must be <1e-5" % dir_err)
+	_assert_true(sock_rec_err < 1e-5, "G7 socket recoil delta err %.7f must be <1e-5" % sock_rec_err)
+
+	# 7. Generalized ChassisSpringODE.to_batch_entity() with custom part names (zero grizzly hardcoding!)
+	var custom_ent: Dictionary = ode.to_batch_entity("u_cust", "my_tank", Color.RED, true, false, "custom_turret", "custom_barrel")
+	_assert_true(custom_ent["part_poses"].has("custom_turret") and custom_ent["part_poses"].has("custom_barrel"), "G7 custom part names missing in to_batch_entity")
+	_assert_true(not custom_ent["part_poses"].has("grizzly-turret"), "G7 to_batch_entity leaked hardcoded grizzly part name!")
+
+	rig.queue_free()
+	print("PASS G7: non-16:9 err=%.4f | 60° cliff err=%.4f | Pick(PF+Gunship-d_cam+9/9+Box)=OK | Socket(pos/dir/recoil)=%.7f | CustomODE=OK" % [
+		max_flat_err, cliff_err, maxf(dir_err, sock_rec_err)
+	])
+
+
+## Gate G8 (9.9/10 Purity, Cross-FPS Determinism & AI Observability):
+## - 0-Frame EntityID SubViewport ordering + linear HDR (`use_hdr_2d = true`) empirical Vulkan readback
+## - Closed-form ODE cross-FPS parity (20/60/144 Hz <1e-5 rad) + monotonic Lyapunov wake/sleep (all 3 damping regimes)
+## - Lazy 7-bit EntityID Slot Free-List (0 off-screen exhaustion, 0 collisions, crisp multi-select) + Handback pruning
+## - Ground-plane Texel-Snapped Camera (c_render.z == c.z, 0% shadow swim) + 21:9/32:9 zoomed-out aspect lock
+## - Warn-once debug diagnostics + Terrain auto-sync + recursive VFX layers + 3-level centered bounds + pan + AI audit!
+func _test_g8_determinism_purity_and_ai_audit() -> void:
+	# 1. Closed-form Cross-FPS ODE parity (20 Hz vs 60 Hz vs 144 Hz) + Monotonic Lyapunov Wake/Sleep
+	var terrain := _HeightMapTerrain.new()
+	terrain.build_constant_slope(0.0, 18.0)
+	var hfn := Callable(terrain, "sample_height")
+
+	var fps_results: Array[Vector2] = []
+	for hz in [20, 60, 144]:
+		var ode := _ChassisSpringODE.new()
+		ode.apply_recoil_impulse(2.0)
+		var dt_step: float = 1.0 / float(hz)
+		var total_t: float = 0.25 # exactly 5 steps @ 20 Hz, 15 @ 60 Hz, 36 @ 144 Hz!
+		var n_steps: int = int(round(total_t * float(hz)))
+		for _i in range(n_steps):
+			ode.step_physics(dt_step, hfn, 140.0)
+		fps_results.append(Vector2(ode.pitch_rad, ode.pitch_vel))
+
+	var err_20_60: float = (fps_results[0] - fps_results[1]).length()
+	var err_144_60: float = (fps_results[2] - fps_results[1]).length()
+	_assert_true(err_20_60 < 1e-5, "G8 ODE 20Hz vs 60Hz err %.7f must be <1e-5" % err_20_60)
+	_assert_true(err_144_60 < 1e-5, "G8 ODE 144Hz vs 60Hz err %.7f must be <1e-5" % err_144_60)
+
+	# Verify monotonic Lyapunov envelope strictly decays + zero wake/sleep contradiction for 1.2°/s sub-threshold pulse!
+	var mono_ode := _ChassisSpringODE.new()
+	mono_ode.apply_recoil_impulse(2.0)
+	var prev_env: float = _ChassisSpringODE._spring_envelope(0.0, mono_ode.pitch_vel, mono_ode.omega_n, mono_ode.zeta)
+	for _k in range(15):
+		mono_ode.step_physics(1.0 / 60.0)
+		var cur_env: float = _ChassisSpringODE._spring_envelope(mono_ode.pitch_rad, mono_ode.pitch_vel, mono_ode.omega_n, mono_ode.zeta)
+		_assert_true(cur_env < prev_env, "G8 Lyapunov envelope must decay strictly monotonically (%.6f -> %.6f)" % [prev_env, cur_env])
+		prev_env = cur_env
+
+	var sub_ode := _ChassisSpringODE.new()
+	sub_ode.is_sleeping = true
+	sub_ode.apply_recoil_impulse(deg_to_rad(1.2)) # env = 1.2/20 = 0.06° < 0.08° sleep threshold!
+	_assert_true(sub_ode.is_sleeping, "G8 sub-threshold 1.2°/s impulse must NOT wake-then-sleep on same tick!")
+	sub_ode.step_physics(1.0 / 60.0)
+	_assert_true(sub_ode.is_sleeping, "G8 sub-threshold impulse must remain cleanly asleep")
+
+	# Verify critically damped (zeta=1.0) and overdamped (zeta=1.4) regimes converge & sleep cleanly
+	for z_case in [1.0, 1.4]:
+		var z_ode := _ChassisSpringODE.new()
+		z_ode.zeta = z_case
+		z_ode.apply_recoil_impulse(2.0)
+		for _t in range(90):
+			z_ode.step_physics(1.0 / 60.0)
+			if z_ode.is_sleeping:
+				break
+		_assert_true(z_ode.is_sleeping and absf(z_ode.pitch_rad) < 1e-6, "G8 damping regime zeta=%.1f failed to settle cleanly" % z_case)
+
+	# 2. VoxelViewportRig 0-Frame EntityID Ordering + HDR Linear + Recursive VFX + Terrain Auto-Sync
+	var rig := _VoxelViewportRig.new()
+	root.add_child(rig)
+	rig.ensure_initialized()
+	rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	rig.size = Vector2(1280.0, 720.0)
+	_assert_true(rig.entity_id_viewport.get_index() < rig.main_viewport.get_index(), "G8 entity_id_viewport MUST precede main_viewport (0-frame lag!)")
+	_assert_true(rig.entity_id_viewport.use_hdr_2d == true, "G8 entity_id_viewport must enable use_hdr_2d for linear 0..255 precision")
+
+	rig.attach_terrain(terrain)
+	# Custom grid + Heightmap Image loaders must update world_half & auto-sync _terrain_id_mirror.mesh!
+	var custom_h := PackedFloat32Array()
+	custom_h.resize(9 * 9)
+	for i in range(81):
+		custom_h[i] = float(i % 9) * 2.0
+	_assert_true(terrain.set_height_grid(9, 9, 16.0, custom_h), "G8 set_height_grid failed")
+	_assert_true(absf(terrain.world_half_w - 64.0) < 1e-4, "G8 set_height_grid did not update world_half_w")
+	_assert_true(rig._terrain_id_mirror.mesh == terrain.mesh, "G8 terrain.mesh_rebuilt did not auto-sync _terrain_id_mirror.mesh!")
+
+	var hm_img := Image.create(17, 17, false, Image.FORMAT_RGBA8)
+	for iy in range(17):
+		for ix in range(17):
+			var v: float = float(ix) / 16.0
+			hm_img.set_pixel(ix, iy, Color(v, v, v, 1.0))
+	_assert_true(terrain.load_from_heightmap_image(hm_img, 40.0, 16.0, 0.0), "G8 load_from_heightmap_image failed")
+	_assert_true(absf(terrain.sample_height(0.0, 0.0) - 20.0) < 0.1, "G8 8-bit heightmap image center height %.3f expected 20.0±0.1" % terrain.sample_height(0.0, 0.0))
+	_assert_true(rig._terrain_id_mirror.mesh == terrain.mesh, "G8 load_from_heightmap_image did not auto-sync _terrain_id_mirror.mesh!")
+	var hm_rf := Image.create(17, 17, false, Image.FORMAT_RF)
+	for iy in range(17):
+		for ix in range(17):
+			hm_rf.set_pixel(ix, iy, Color(float(ix) / 16.0, 0.0, 0.0, 1.0))
+	_assert_true(terrain.load_from_heightmap_image(hm_rf, 40.0, 16.0, 0.0), "G8 RF heightmap load failed")
+	_assert_true(absf(terrain.sample_height(0.0, 0.0) - 20.0) < 1e-4, "G8 RF heightmap center height %.5f expected 20.0" % terrain.sample_height(0.0, 0.0))
+
+	# Reset to flat Z=0 demo terrain for subsequent visibility/audit checks
+	terrain.grid_w = 65; terrain.grid_d = 65; terrain.cell_size = 16.0
+	terrain.build_constant_slope(0.0, 0.0)
+	terrain.rebuild_mesh()
+
+	# Recursive VFX layer assignment across nested Node3D -> MeshInstance3D -> GPUParticles3D
+	var vfx_root := Node3D.new()
+	var vfx_mesh := MeshInstance3D.new(); vfx_mesh.layers = 3; vfx_root.add_child(vfx_mesh)
+	var vfx_gpu := GPUParticles3D.new(); vfx_gpu.layers = 2; vfx_mesh.add_child(vfx_gpu)
+	rig.add_world_node(vfx_root, 1)
+	_assert_true(vfx_mesh.layers == 1 and vfx_gpu.layers == 1, "G8 add_world_node must recursively set layers=1 on nested VFX children!")
+
+	# 3. Ground-Plane Texel-Snapped Camera (c_render.z == c.z, 0% shadow swim) + Pan parity + Ultrawide 21:9/32:9 zoomed out!
+	rig.enable_texel_snap = true
+	rig.size = Vector2(1280.0, 720.0)
+	rig.set_camera(Vector3(0.0, 0.0, 0.0), 0.4, 1.0, 42.8)
+	var rc0: Vector3 = rig.get_render_center_vs()
+	var b0: Dictionary = rig._get_camera_basis_vs()
+	var tex_w: float = rig.get_world_view_size().y / float(rig.get_logical_viewport_size().y)
+	# Shift 0.3 art-texels right + 0.3 art-texels down along ground -> render center MUST stay rock solid & Z==0!
+	var ground_fwd := Vector3(sin(0.4), cos(0.4), 0.0)
+	var sub_shift: Vector3 = (b0["right"] as Vector3) * (0.3 * tex_w) + ground_fwd * (0.3 * tex_w / float(b0["sin_e"]))
+	rig.set_camera(sub_shift, 0.4, 1.0, 42.8)
+	var rc1: Vector3 = rig.get_render_center_vs()
+	var sub_off: Vector2 = rig.get_subtexel_offset_px()
+	_assert_true(absf(rc1.z - rig.cam_center_vs.z) < 1e-6, "G8 ground-plane texel snap must keep render_center_vs.z == cam_center_vs.z (0%% shadow swim!)")
+	_assert_true((rc1 - rc0).length() < 1e-5, "G8 render_center_vs must stay locked inside sub-texel (moved %.6f)" % (rc1 - rc0).length())
+	_assert_true(absf(sub_off.x - 0.3) < 1e-4 and absf(sub_off.y + 0.3) < 1e-4, "G8 subtexel offset (%.4f, %.4f) expected (0.3, -0.3)" % [sub_off.x, sub_off.y])
+	# Cross integer boundary (+0.7 texels right -> snaps by exactly +1.0 * tex_w along right!)
+	rig.set_camera((b0["right"] as Vector3) * (0.7 * tex_w), 0.4, 1.0, 42.8)
+	var rc2: Vector3 = rig.get_render_center_vs()
+	_assert_true(absf((rc2 - rc0).dot(b0["right"]) - tex_w) < 1e-4 and absf(rc2.z) < 1e-6, "G8 integer texel jump mismatch")
+
+	# Verify screen_delta_to_world_pan matches screen_to_ground_vs delta to < 1e-3 on rotated 21:9 camera!
+	rig.size = Vector2(2560.0, 1080.0)
+	rig.set_camera(Vector3(12.0, -8.0, 0.0), 0.65, 0.7, 42.8)
+	var p_scr0 := Vector2(900.0, 420.0)
+	var delta_px := Vector2(73.0, -41.0)
+	var pan_got: Vector2 = rig.screen_delta_to_world_pan(delta_px)
+	var g0: Vector3 = rig.screen_to_ground_vs(p_scr0)
+	var g1: Vector3 = rig.screen_to_ground_vs(p_scr0 + delta_px)
+	var pan_err: float = (pan_got - Vector2(g1.x - g0.x, g1.y - g0.y)).length()
+	_assert_true(pan_err < 1e-3, "G8 screen_delta_to_world_pan err %.6f must be <1e-3" % pan_err)
+
+	# Ultrawide 21:9 & 32:9 zoomed out hitting max_viewport_width=1280 with max_viewport_height=720!
+	rig.max_viewport_height = 720
+	for uw_sz in [Vector2(2560.0, 1080.0), Vector2(3840.0, 1080.0)]:
+		rig.size = uw_sz
+		rig.set_camera(Vector3.ZERO, 0.0, 0.35, 42.8)
+		var lsz: Vector2i = rig.get_logical_viewport_size()
+		var l_asp: float = float(lsz.x) / maxf(1.0, float(lsz.y))
+		var d_asp: float = uw_sz.x / uw_sz.y
+		_assert_true(lsz.x == rig.max_viewport_width, "G8 ultrawide zoomed-out should hit max_viewport_width cap")
+		_assert_true(absf(l_asp - d_asp) < 0.02, "G8 ultrawide %.1fx%.1f logical aspect %.3f drifted from %.3f" % [uw_sz.x, uw_sz.y, l_asp, d_asp])
+		var uw_pt := Vector3(180.0, -90.0, 0.0)
+		var uw_err: float = (rig.screen_to_ground_vs(rig.world_to_screen(uw_pt)) - uw_pt).length()
+		_assert_true(uw_err < 0.05, "G8 ultrawide zoomed-out click err %.4f must be <0.05" % uw_err)
+	rig.max_viewport_height = 540
+	rig.size = Vector2(1280.0, 720.0)
+	rig.set_camera(Vector3.ZERO, 0.0, 1.0, 42.8)
+
+	# 4. 3-Level Cumulative Hierarchy Bounds + Centered Aircraft `piv.z > 0`
+	var synth_3lvl := {
+		"canonical_dz": 1.0,
+		"parts": [
+			{"id": "hull", "parent_idx": -1, "grid_size": Vector3i(20, 20, 10), "pivot_xyz": Vector3(10, 10, 0), "attach_xyz": Vector3(0, 0, 0)},
+			{"id": "turret", "parent_idx": 0, "grid_size": Vector3i(12, 12, 8), "pivot_xyz": Vector3(6, 6, 0), "attach_xyz": Vector3(0, 0, 10)},
+			{"id": "tall_radar", "parent_idx": 1, "grid_size": Vector3i(6, 6, 14), "pivot_xyz": Vector3(3, 3, 0), "attach_xyz": Vector3(0, 0, 8)},
+		],
+	}
+	var b3: Dictionary = _VoxelWorldBatch3D._compute_asset_bounds(synth_3lvl)
+	# Cumulative top = 0 + 10 + 8 + 14 = 32, min_z_bot = 0 -> visual_center_z = 16.0!
+	_assert_true(absf(float(b3["max_z_top"]) - 32.0) < 1e-4 and absf(float(b3["visual_center_z"]) - 16.0) < 1e-4, "G8 3-level hierarchy cumulative bounds mismatch: %s" % str(b3))
+
+	var synth_air := {
+		"canonical_dz": 1.0,
+		"parts": [{"id": "body", "parent_idx": -1, "grid_size": Vector3i(16, 24, 16), "pivot_xyz": Vector3(8, 12, 8), "attach_xyz": Vector3.ZERO}],
+	}
+	var ba: Dictionary = _VoxelWorldBatch3D._compute_asset_bounds(synth_air)
+	_assert_true(absf(float(ba["min_z_bot"]) + 8.0) < 1e-4 and absf(float(ba["visual_center_z"])) < 1e-4, "G8 centered pivot asset bounds mismatch: %s" % str(ba))
+
+	# 5. Lazy 7-bit EntityID Pool (200 units = 160 off-screen + 40 visible -> ONLY 40 slots!) + Multi-Select + Pruning
+	rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+	var big_army: Array[Dictionary] = []
+	for i in range(160):
+		big_army.append({"id": "off_%d" % i, "asset_id": "grizzly", "pos_vs": Vector3(4000.0 + float(i) * 40.0, 0.0, 0.0), "quat_vs": Quaternion.IDENTITY})
+	for i in range(40):
+		var col_i: int = i % 8
+		var row_i: int = i / 8
+		big_army.append({
+			"id": "vis_%d" % i, "asset_id": "grizzly",
+			"pos_vs": Vector3(float(col_i) * 34.0 - 119.0, float(row_i) * 34.0 - 68.0, 0.0),
+			"quat_vs": Quaternion.IDENTITY,
+			"selected": i < 10,
+		})
+	var tel_lazy: Dictionary = rig.render_frame(big_army, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0, {"simulate_rd_resident": true})
+	_assert_true(int(tel_lazy["eid_slots_used"]) == 40 and int(tel_lazy["eid_overflow_count"]) == 0, "G8 lazy EntityID must allocate ONLY 40 slots for 40 visible of 200 units (got %d, ov=%d)" % [int(tel_lazy["eid_slots_used"]), int(tel_lazy["eid_overflow_count"])])
+
+	var sel_slots := {}
+	for i in range(10):
+		var eb: int = rig.batch.get_entity_id_byte("vis_%d" % i, true)
+		_assert_true((eb & 128) != 0 and (eb & 127) >= 1 and (eb & 127) <= 127, "G8 selected unit %d bad byte %d" % [i, eb])
+		sel_slots[eb & 127] = true
+	_assert_true(sel_slots.size() == 10, "G8 10 selected units must have 10 pairwise distinct 7-bit slots (got %d)" % sel_slots.size())
+
+	# Delete vis_0 -> vis_1's byte MUST stay identical; after 2.6s vis_0's slot & handback state MUST prune!
+	var vis1_before: int = rig.batch.get_entity_id_byte("vis_1", true)
+	var hb_before: int = rig.batch.handback.get_tracked_count()
+	var survivors: Array[Dictionary] = []
+	for e in big_army:
+		if str(e["id"]) != "vis_0":
+			survivors.append(e)
+	for _step in range(160): # 2.67 s @ 60 Hz
+		rig.render_frame(survivors, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0, {"simulate_rd_resident": true})
+	var vis1_after: int = rig.batch.get_entity_id_byte("vis_1", true)
+	_assert_true(vis1_after == vis1_before, "G8 deleting vis_0 changed surviving vis_1 EntityID (%d -> %d)!" % [vis1_before, vis1_after])
+	_assert_true(rig.batch.get_allocated_eid_count() == 39, "G8 dead unit EntityID slot did not prune back to 39 (got %d)" % rig.batch.get_allocated_eid_count())
+	_assert_true(rig.batch.handback.get_tracked_count() == hb_before - 3, "G8 dead 3-part unit Handback states did not prune (%d -> %d)" % [hb_before, rig.batch.handback.get_tracked_count()])
+
+	# 6. Warn-Once Debug Diagnostics (4 distinct silent mistakes across 2 frames -> 4 warnings total, 0 spam!)
+	rig.batch.clear_debug_warnings()
+	# Inject synthetic socket with bogus parent_id into a temporary alias for clean warn-once test
+	var g_copy: Dictionary = (rig.batch._assets["grizzly"] as Dictionary).duplicate()
+	g_copy["sockets"] = [{"id": "bad_sock", "parent_id": "nonexistent_parent", "kind": "muzzle", "local_offset_px": Vector2.ZERO, "local_z_px": 0.0, "yaw_deg": 0.0}]
+	rig.batch._assets["_g8_bad_sock_asset"] = g_copy
+	var bad_ents: Array[Dictionary] = [
+		{"id": "ok_1", "asset_id": "missing_asset_xyz", "pos_vs": Vector3.ZERO}, # Warn #1: unknown asset_id
+		{"asset_id": "grizzly", "pos_vs": Vector3.ZERO, "part_poses": {"typo_turret": {"yaw_rad": 0.2}}}, # Warn #2 missing id + Warn #3 typo part_poses
+	]
+	rig.render_frame(bad_ents, {}, 1.0 / 60.0, {"simulate_rd_resident": true})
+	rig.batch.resolve_sockets_world_vs("_g8_bad_sock_asset", {"id": "s1", "asset_id": "_g8_bad_sock_asset", "pos_vs": Vector3.ZERO}) # Warn #4 bogus socket parent_id
+	var w_cnt1: int = rig.batch.get_debug_warning_count()
+	# Repeat exact same frame -> MUST remain identically 4 (warn-once, zero spam!)
+	rig.render_frame(bad_ents, {}, 1.0 / 60.0, {"simulate_rd_resident": true})
+	rig.batch.resolve_sockets_world_vs("_g8_bad_sock_asset", {"id": "s1", "asset_id": "_g8_bad_sock_asset", "pos_vs": Vector3.ZERO})
+	var w_cnt2: int = rig.batch.get_debug_warning_count()
+	_assert_true(w_cnt1 == 4 and w_cnt2 == 4, "G8 warn-once diagnostics expected 4 -> 4, got %d -> %d" % [w_cnt1, w_cnt2])
+	rig.batch._assets.erase("_g8_bad_sock_asset")
+	rig.batch.clear_debug_warnings()
+
+	# 7. Closed-Loop AI Scene Audit (`run_scene_audit`): zero false positives on planted buildings & aircraft, catches sunk tank!
+	var audit_clean_ents: Array[Dictionary] = [
+		{"id": "t_ok", "asset_id": "grizzly", "pos_vs": Vector3(0.0, 0.0, 0.0), "quat_vs": Quaternion.IDENTITY, "caster_layer": 0},
+		{"id": "b_planted", "asset_id": "power_factory", "pos_vs": Vector3(-110.0, 10.0, -5.0), "quat_vs": Quaternion.IDENTITY, "is_static_building": true, "caster_layer": 0},
+		{"id": "air_fly", "asset_id": "gunship", "pos_vs": Vector3(60.0, 0.0, 55.0), "quat_vs": Quaternion.IDENTITY, "caster_layer": 1},
+	]
+	var aud_ok: Dictionary = rig.run_scene_audit(audit_clean_ents, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, Callable(), {"simulate_rd_resident": true})
+	_assert_true(bool(aud_ok["ok"]) and (aud_ok["ground_penetration_ids"] as Array).is_empty(), "G8 run_scene_audit false-alarmed on grounded tank / planted building / aircraft: %s" % str(aud_ok["issues"]))
+	_assert_true(absf(float(aud_ok["screen_coverage_ratio"]) - 1.0) < 1e-4, "G8 clean audit screen_coverage_ratio expected 1.0")
+
+	var sunk_ents: Array[Dictionary] = [{"id": "tank_sunk", "asset_id": "grizzly", "pos_vs": Vector3(0.0, 0.0, -10.0), "quat_vs": Quaternion.IDENTITY, "caster_layer": 0}]
+	var aud_bad: Dictionary = rig.run_scene_audit(sunk_ents, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, Callable(), {"simulate_rd_resident": true})
+	_assert_true(not bool(aud_bad["ok"]) and (aud_bad["ground_penetration_ids"] as Array).has("tank_sunk"), "G8 run_scene_audit failed to catch sunk unit tank_sunk!")
+
+	rig.queue_free()
+	print("PASS G8: CrossFPS=%.7f | LazyEID=40/200(0-ov) | SnapZ=0 | PanErr=%.5f | WarnOnce=4->4 | Audit=OK" % [
+		maxf(err_20_60, err_144_60), pan_err
 	])

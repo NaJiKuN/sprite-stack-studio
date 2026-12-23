@@ -1,0 +1,123 @@
+# VoxelStack Path B — Godot 4.3+ Drop-In SDK Contract (`LLM_CONTRACT.md`)
+
+> **SDK Version:** `1.2.1` (`Forward+ / Mobile` RD Compute + `Compatibility` Instanced OBB fallback, `--headless` safe).
+> **Scope:** Read this entire file before writing or editing any Godot 4 scene, unit, camera, terrain, or VFX script.
+
+---
+
+## 1. HARD INVARIANTS (NEVER DO)
+
+1. **NEVER** use `RigidBody3D`, `VehicleBody3D`, or `CharacterBody3D` for units. Solver micro-jitter breaks `Spring Sleep` and causes `RAY_MARCH` chatter. Use kinematic `(x, y, yaw)` + `ChassisSpringODE` + `HeightMapTerrain.sample_height(x, y)`.
+2. **NEVER** omit a **stable, unique** `"id"` (string/int) on every entity dictionary. Falling back to array index corrupts `HandbackController` & `EntityID` slots whenever any unit dies.
+3. **NEVER** guess `part_id` or `socket_id`. ALWAYS read `<asset>.vsvox.json` or call `rig.batch.get_asset_schema(asset_id)` at startup. (An unsplit `.vox` export has 1 part named `"base_hull"`.)
+4. **NEVER** place `VoxelWorldBatch3D` under a raw `Camera3D` without `VoxelViewportRig` (breaks `0-Frame` linear HDR `EntityID`, depth-directed outlines, texel-snapped shadows, and `depth_range`).
+5. **NEVER** add 3D VFX (`GPUParticles3D`, projectiles, decals) to the root `Control`. ALWAYS call `rig.add_world_node(node)` (recursively puts all child `VisualInstance3D` nodes on Layer `1`).
+6. **NEVER** mix `VoxelStack Z-up` with `Godot Y-up`, and **NEVER** swap quaternion axes without negating imaginary parts (`det = -1`). ALWAYS use `VoxelWorldBatch3D.vsvox_to_godot_pos(v)` and `vsvox_to_godot_quat(q)`.
+7. **NEVER** store `Pitch/Roll` cells in the `2048^2 LRU Atlas`. Tilted units (`> 0.35°`) use `Instanced OBB` (`1` DC/part type) and melt into `1` instanced icon DC at strategic zoom (`zoom <= 0.42`).
+8. **NEVER** hardcode `res://voxel_path_b/` inside SDK scripts, and **NEVER** alter `.vsvox` binary layout.
+
+---
+
+## 2. Coordinate Convention
+
+| Space | Right | Forward | Up | Used By |
+| :--- | :---: | :---: | :---: | :--- |
+| **VoxelStack (`*_vs`)** | `+X` | `+Y` | `+Z` | Entity dicts (`pos_vs`, `quat_vs`), `HeightMapTerrain`, `ChassisSpringODE`, `rig.set_camera()`, `screen_to_ground_vs()`, `screen_delta_to_world_pan()`, `resolve_sockets_world_vs()`. |
+| **Godot 3D (`*_gd`)** | `+X` | `+Z` | `+Y` | `Node3D.position`, `GPUParticles3D`, `ArrayMesh`. Convert via `vsvox_to_godot_pos(x,y,z)->(x,z,y)` & `vsvox_to_godot_quat(q)->Quaternion(-q.x,-q.z,-q.y,q.w)`. |
+
+---
+
+## 3. Input Schemas (`render_frame(entities, lighting, dt, camera_opts)`)
+
+### Entity Dictionary (`entities: Array` of `Dictionary`)
+| Key | Type | Required | Notes |
+| :--- | :--- | :---: | :--- |
+| `"id"` | `String` | **YES** | **Must be stable & unique across the unit's lifetime** (never array index!). |
+| `"asset_id"` | `String` | **YES** | Must match key passed to `rig.batch.register_vsvox_asset(asset_id, path)`. |
+| `"pos_vs"` | `Vector3` | **YES** | World pivot in VoxelStack Z-up `(x, y, z)`. |
+| `"quat_vs"` | `Quaternion` | No | Root orientation in Z-up (default `Quaternion.IDENTITY`). |
+| `"scale"` | `float` | No | Uniform scale (default `1.0`). |
+| `"use_team"` / `"team_color"` | `bool` / `Color` | No | Faction recolor mask (default `false` / cyan). |
+| `"selected"` | `bool` | No | `true` sets `bit 7` (`128`) atop a lazy collision-free `7-bit` slot (`1..127`): crisp depth-directed green borders even inside multi-selected squads! |
+| `"is_static_building"` | `bool` | No | `true` uses `384` facings + building hex icon in `9/9` view (and allows slope foundation sinking in `run_scene_audit`). |
+| `"caster_layer"` | `int` | No | `0` = ground (`G=0`, zero acne), `1` = aircraft (`G=altitude` casts over roofs + aircraft diamond icon). |
+| `"icon_class"` | `int` / `String` | No | Optional override: `0`/`"armor"`, `1`/`"aircraft"`, `2`/`"building"`. |
+| `"part_poses"` | `Dictionary` | No | `{ part_id: { "world_quat_vs": Quaternion } }` OR `{ part_id: { "yaw_rad": float, "pitch_rad": float, "roll_rad": float } }`. |
+| `"recoil_by_part"` | `Dictionary` | No | `{ part_id: { "offset_px": float } }` (recoil along child `-Y` bore via Gate 4.1 `R(q_world^(c))`). |
+| `"cutaway_z"` / `"restack_spacing"` | `float` | No | Building slice cutaway (`-1` off) or build/demolish Z-spacing (`1.0` normal). |
+
+### Lighting Dictionary (`lighting: Dictionary`)
+`{ "sun_az_deg": 315.0, "sun_el_deg": 52.0, "sun_color": Vector3(1.0, 0.96, 0.88), "ambient_color": Vector3(0.35, 0.39, 0.46), "shadow_strength": 0.58 }`
+
+---
+
+## 4. Core SDK API Signatures
+
+### `VoxelViewportRig` (`extends Control`)
+- `rig.ensure_initialized()` — Creates `0-Frame` linear HDR `EntityIDViewport` + ground-plane Texel-Snapped `ArtPixelViewport` + Sharp-Bilinear `display_rect` + `VoxelOutlineCompositor` + `rig.batch`.
+- `rig.attach_terrain(terrain)` / `rig.sync_terrain_mesh()` — Auto-wires Layer `1` terrain, `RG16F` shadows, and Layer `2` `EntityID` mirror (auto-synced via `terrain.mesh_rebuilt`).
+- `rig.add_world_node(node: Node3D, layer_mask: int = 1)` — **Required** for all 3D VFX (`GPUParticles3D`, projectiles); recursively assigns `layers`.
+- `rig.set_camera(center_vs, yaw_rad, zoom = 1.0, elev_deg = 42.8)` — `zoom <= 0.42` melts to `9/9` icons (`0.32 s`); `zoom >= 0.48` restores 3D.
+- `rig.render_frame(entities, lighting, dt_sec, camera_opts = {}) -> Dictionary` — Live telemetry (`draw_calls_total`, `parts_visible`, `icons_visible`, `eid_slots_used`, `chatter_count`, `debug_warnings`).
+- `rig.screen_delta_to_world_pan(delta_px: Vector2) -> Vector2` — Exact ground XY delta (`cam_center_vs -= Vector3(pan.x, pan.y, 0)` for mouse drag).
+- `rig.screen_to_ground_vs(screen_pos, height_fn = Callable()) -> Vector3` & `rig.world_to_screen(world_vs) -> Vector2` — Unconditional `Ray-March + 8-step Bisection` (`< 0.02` vox on cliffs).
+- `rig.pick_entity_at_screen(screen_pos, entities, min_radius_px = 16.0) -> Dictionary` & `rig.query_entities_in_rect(rect, entities) -> Array[Dictionary]`
+- `rig.run_scene_audit(entities, lighting = {}, height_fn = Callable()) -> Dictionary` — Closed-loop headless audit (`ok`, `issues`, `screen_coverage_ratio`, `ground_penetration_ids`, `project_settings_ok`).
+
+### `VoxelWorldBatch3D` (`rig.batch`), `ChassisSpringODE`, & `HeightMapTerrain`
+- `batch.register_vsvox_asset(asset_id, path)` / `batch.get_asset_schema(asset_id)` — Exact `{ part_ids, socket_ids, bounding_radius, visual_center_z, min_z_bot, max_z_top }`.
+- `batch.resolve_sockets_world_vs(asset_id, entity)` / `batch.get_socket_world_vs(asset_id, entity, socket_id)` — Returns `world_pos_vs, world_dir_vs, world_quat_vs, world_pos_gd, world_dir_gd`.
+- `terrain.sample_height(wx, wy) -> float` / `terrain.set_height_grid(w, d, cell_sz, heights)` / `terrain.load_from_heightmap_image(img, max_z, cell_sz)`
+- `ode.step_physics(dt, height_fn, longitudinal_accel = 0.0)` — Closed-form exact propagator + monotonic Lyapunov sleep (call inside `_physics_process` when driving over curved hills; unconditionally stable at any `dt`).
+- `ode.apply_recoil_impulse(impulse_rad_s = 2.0)` / `ode.to_batch_entity(id, asset_id, team_col, use_team, selected, turret_part_id = "", gun_part_id = "")`
+
+---
+
+## 5. Minimal Working Scene (`~28` Lines)
+
+```gdscript
+extends Control
+const _Rig := preload("res://addons/voxel_path_b/VoxelViewportRig.gd")
+const _Terrain := preload("res://addons/voxel_path_b/HeightMapTerrain.gd")
+const _ODE := preload("res://addons/voxel_path_b/ChassisSpringODE.gd")
+
+var rig: Control
+var terrain: MeshInstance3D
+var tank := _ODE.new()
+var lighting := {"sun_az_deg": 315.0, "sun_el_deg": 52.0}
+
+func _ready() -> void:
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	rig = _Rig.new(); add_child(rig)
+	terrain = _Terrain.new(); rig.attach_terrain(terrain)
+	rig.batch.register_vsvox_asset("grizzly", "res://assets/grizzly_v2.vsvox")
+	var schema: Dictionary = rig.batch.get_asset_schema("grizzly")
+	print("Parts: ", schema["part_ids"], " Sockets: ", schema["socket_ids"])
+	rig.set_camera(Vector3.ZERO, 0.0, 1.0, 42.8)
+
+func _physics_process(delta: float) -> void:
+	tank.step_physics(delta, Callable(terrain, "sample_height"))
+
+func _process(delta: float) -> void:
+	var ent: Dictionary = tank.to_batch_entity("unit_001", "grizzly", Color(0.95, 0.76, 0.16), true, true, "grizzly-turret", "grizzly-gun-0")
+	rig.render_frame([ent], lighting, minf(delta, 0.05))
+```
+
+---
+
+## 6. Mandatory `project.godot`, Asset CLI & Headless Self-Check
+
+```ini
+[rendering]
+renderer/rendering_method="forward_plus"
+textures/canvas_textures/default_texture_filter=0
+anti_aliasing/quality/msaa_3d=0
+anti_aliasing/quality/screen_space_aa=0
+```
+
+- **Convert `.vox` → `.vsvox` + `.vsvox.json`:** `python3 cli.py import-vox unit.vox --out <game>/assets --preset armor`
+- **Verify compilation + 3 live frames (`_physics_process` & `render_frame`) headlessly:**
+  ```bash
+  godot --headless --quit-after 3 --path <your_game_root>
+  ```
+  **Note:** Godot exits `0` even on `push_warning`! Confirm **0 `SCRIPT ERROR`**, **0 `SHADER ERROR`**, **0 `[VoxelWorldBatch3D]` warnings**, and `rig.run_scene_audit(...)["ok"] == true`.

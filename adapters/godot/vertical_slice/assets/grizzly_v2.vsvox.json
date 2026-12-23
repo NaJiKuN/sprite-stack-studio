@@ -1,0 +1,111 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "grizzly_v2.vsvox",
+  "bytes": 17441,
+  "canonical_size": [
+    28,
+    38,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "part_ids": [
+    "grizzly-hull",
+    "grizzly-turret",
+    "grizzly-gun-0"
+  ],
+  "parts": [
+    {
+      "id": "grizzly-hull",
+      "parent_id": null,
+      "grid_size": [
+        28,
+        38,
+        17
+      ],
+      "pivot_xyz": [
+        14.0,
+        19.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 2847,
+      "caster_layer_default": 0
+    },
+    {
+      "id": "grizzly-turret",
+      "parent_id": "grizzly-hull",
+      "grid_size": [
+        18,
+        22,
+        16
+      ],
+      "pivot_xyz": [
+        9.0,
+        10.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        -3.5,
+        11.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 713,
+      "caster_layer_default": 0
+    },
+    {
+      "id": "grizzly-gun-0",
+      "parent_id": "grizzly-turret",
+      "grid_size": [
+        3,
+        17,
+        4
+      ],
+      "pivot_xyz": [
+        1.5,
+        1.5,
+        1.5
+      ],
+      "attach_xyz": [
+        0.0,
+        5.0,
+        2.5
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 138,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0",
+    "headlight_l",
+    "headlight_r"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "grizzly-gun-0",
+      "kind": "muzzle",
+      "fire_group": "main"
+    },
+    {
+      "id": "headlight_l",
+      "parent_id": "grizzly-hull",
+      "kind": "light",
+      "fire_group": ""
+    },
+    {
+      "id": "headlight_r",
+      "parent_id": "grizzly-hull",
+      "kind": "light",
+      "fire_group": ""
+    }
+  ]
+}

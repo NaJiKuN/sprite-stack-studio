@@ -1,0 +1,81 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "gunship.vsvox",
+  "bytes": 8933,
+  "canonical_size": [
+    30,
+    36,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "part_ids": [
+    "gunship-hull",
+    "gunship-rotor"
+  ],
+  "parts": [
+    {
+      "id": "gunship-hull",
+      "parent_id": null,
+      "grid_size": [
+        24,
+        36,
+        13
+      ],
+      "pivot_xyz": [
+        12.0,
+        18.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 950,
+      "caster_layer_default": 1
+    },
+    {
+      "id": "gunship-rotor",
+      "parent_id": "gunship-hull",
+      "grid_size": [
+        30,
+        30,
+        3
+      ],
+      "pivot_xyz": [
+        15.0,
+        15.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        2.0,
+        12.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 140,
+      "caster_layer_default": 1
+    }
+  ],
+  "socket_ids": [
+    "wing_l",
+    "wing_r"
+  ],
+  "sockets": [
+    {
+      "id": "wing_l",
+      "parent_id": "gunship-hull",
+      "kind": "muzzle",
+      "fire_group": "rockets"
+    },
+    {
+      "id": "wing_r",
+      "parent_id": "gunship-hull",
+      "kind": "muzzle",
+      "fire_group": "rockets"
+    }
+  ]
+}

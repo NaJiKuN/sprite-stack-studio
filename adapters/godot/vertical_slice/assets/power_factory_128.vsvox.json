@@ -1,0 +1,42 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "power_factory_128.vsvox",
+  "bytes": 134269,
+  "canonical_size": [
+    128,
+    128,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": false,
+  "part_ids": [
+    "power-factory-main"
+  ],
+  "parts": [
+    {
+      "id": "power-factory-main",
+      "parent_id": null,
+      "grid_size": [
+        128,
+        128,
+        96
+      ],
+      "pivot_xyz": [
+        64.0,
+        64.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 39220,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [],
+  "sockets": []
+}

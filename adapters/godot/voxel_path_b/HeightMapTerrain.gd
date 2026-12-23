@@ -9,6 +9,8 @@ extends MeshInstance3D
 ## for 4-point vehicle suspension sampling, plus a matching Godot Y-up `ArrayMesh` that
 ## depth-intersects cleanly with Path B voxels and `GPUParticles3D`.
 
+signal mesh_rebuilt(new_mesh: ArrayMesh)
+
 @export var grid_w: int = 129
 @export var grid_d: int = 129
 @export var cell_size: float = 8.0
@@ -87,6 +89,42 @@ func build_constant_slope(slope_x_deg: float, slope_y_deg: float) -> void:
 			heights[iy * grid_w + ix] = wx * tx + wy * ty
 
 
+## Replace terrain height field from a custom grid (`new_w * new_d` floats in VoxelStack Z-up)
+## and automatically rebuild the 3D mesh + emit `mesh_rebuilt` for `VoxelViewportRig` sync.
+func set_height_grid(new_w: int, new_d: int, new_cell_size: float, new_heights: PackedFloat32Array) -> bool:
+	if new_w < 2 or new_d < 2 or new_cell_size <= 0.0 or new_heights.size() != new_w * new_d:
+		push_warning("[HeightMapTerrain] Invalid set_height_grid args (w=%d, d=%d, cell=%.2f, len=%d)" % [new_w, new_d, new_cell_size, new_heights.size()])
+		return false
+	grid_w = new_w
+	grid_d = new_d
+	cell_size = new_cell_size
+	world_half_w = float(grid_w - 1) * cell_size * 0.5
+	world_half_d = float(grid_d - 1) * cell_size * 0.5
+	heights = new_heights.duplicate()
+	rebuild_mesh()
+	return true
+
+
+## Load terrain elevation from a grayscale/RGB Godot `Image` (`pixel.r` mapped to `[min_z, max_z]`)
+## and automatically rebuild the 3D mesh + sync `VoxelViewportRig`'s EntityID mirror.
+func load_from_heightmap_image(img: Image, max_z: float = 48.0, new_cell_size: float = 8.0, min_z: float = 0.0) -> bool:
+	if img == null or img.is_empty():
+		push_warning("[HeightMapTerrain] load_from_heightmap_image received null/empty Image")
+		return false
+	var w: int = img.get_width()
+	var d: int = img.get_height()
+	if w < 2 or d < 2:
+		push_warning("[HeightMapTerrain] Heightmap Image must be at least 2x2 (got %dx%d)" % [w, d])
+		return false
+	var buf := PackedFloat32Array()
+	buf.resize(w * d)
+	for iy in range(d):
+		for ix in range(w):
+			var lum: float = img.get_pixel(ix, iy).r
+			buf[iy * w + ix] = lerpf(min_z, max_z, lum)
+	return set_height_grid(w, d, new_cell_size, buf)
+
+
 ## Strictly O(1) bilinear height sample in VoxelStack Z-up world coordinates (zero raycasts!).
 func sample_height(wx: float, wy: float) -> float:
 	if heights.is_empty():
@@ -153,3 +191,4 @@ func rebuild_mesh() -> void:
 			st.set_normal(Vector3(n01.x, n01.z, n01.y)); st.add_vertex(p01)
 
 	mesh = st.commit()
+	mesh_rebuilt.emit(mesh)

@@ -19,6 +19,8 @@ const MAX_SHADOW_OVERSCAN_PX := 128
 const INSTANCE_STRIDE_FLOATS := 20 # 12 Transform3D + 4 Color + 4 CustomData
 const ENTITY_ID_LAYER_MASK := 2
 const MAIN_SCENE_LAYER_MASK := 1
+const ENTITY_ID_MAX_SLOTS := 127
+const ENTITY_ID_SELECT_BIT := 128
 const Z_LOCAL_BIAS := -128.0 # 12-bit height covers [-128.0 .. +383.75] voxels at 0.125 step
 
 # Phase 4A: 9/9 Strategic Zoom Icon Melt contract (shared bit-for-bit with WebGL2 runtime!)
@@ -46,9 +48,14 @@ const _VoxelRDBaker := preload("VoxelRDComputeBaker.gd")
 @export var enable_entity_id_mirrors: bool = true
 
 var _is_reversed_z: bool = true
-var _assets: Dictionary = {}        # asset_id -> decoded Vsvox dict
-var _obb_batches: Dictionary = {}   # "asset_id|part_idx" -> { mmi, mmi_id, mm, mat, mat_id }
-var _imp_batches: Dictionary = {}   # page_id -> { mmi, mmi_id, mm, mat, mat_id }
+var _assets: Dictionary = {}          # asset_id -> decoded Vsvox dict
+var _obb_batches: Dictionary = {}     # "asset_id|part_idx" -> { mmi, mmi_id, mm, mat, mat_id }
+var _imp_batches: Dictionary = {}     # page_id -> { mmi, mmi_id, mm, mat, mat_id }
+var _warned_keys: Dictionary = {}     # warn_key -> message (warn-once debug diagnostics)
+var _eid_slot_by_ent: Dictionary = {} # ent_id_str -> 7-bit slot (1..127)
+var _eid_last_seen_t: Dictionary = {} # ent_id_str -> handback sim_time
+var _eid_free_slots: Array[int] = []  # deterministic free-list stack (pops 1..127)
+var _prune_accum_sec: float = 0.0
 
 var _raymarch_shader: Shader = null
 var _impostor_shader: Shader = null
@@ -76,6 +83,9 @@ func _init() -> void:
 	impostor_lru = _VoxelAtlasLRU.new(4, 8, 1.5, Callable(self, "_on_create_impostor_page"))
 	shadow_lru = _VoxelAtlasLRU.new(1, 16, 1.0)
 	handback = _VoxelHandback.new()
+	_eid_free_slots.resize(ENTITY_ID_MAX_SLOTS)
+	for s in range(ENTITY_ID_MAX_SLOTS):
+		_eid_free_slots[s] = ENTITY_ID_MAX_SLOTS - s # pop_back() hands out 1, 2, 3...
 
 
 func _ready() -> void:
@@ -503,9 +513,284 @@ func register_vsvox_asset(asset_id: String, path: String) -> Dictionary:
 	var decoded: Dictionary = _VsvoxLoader.load_vsvox(path, true, true)
 	if decoded.is_empty():
 		return {}
+	var pid_list: Array[String] = []
+	var pid_set: Dictionary = {}
+	for p in decoded.get("parts", []):
+		var pid: String = str(p["id"])
+		pid_list.append(pid)
+		pid_set[pid] = true
+	decoded["_part_ids"] = pid_list
+	decoded["_part_id_set"] = pid_set
+	decoded["_cached_bounds"] = _compute_asset_bounds(decoded)
 	_assets[asset_id] = decoded
 	_ensure_obb_batches(asset_id, decoded)
 	return decoded
+
+
+## Warn-once debug diagnostics (`OS.is_debug_build()`) so typos in asset_id / part_id / entity id
+## fail loudly with exact valid names instead of silently rendering invisible or frozen units.
+func _warn_once(warn_key: String, msg: String) -> void:
+	if not OS.is_debug_build():
+		return
+	if _warned_keys.has(warn_key):
+		return
+	_warned_keys[warn_key] = msg
+	push_warning("[VoxelWorldBatch3D] " + msg)
+
+
+func get_debug_warning_count() -> int:
+	return _warned_keys.size()
+
+
+func get_debug_warnings() -> Dictionary:
+	return _warned_keys.duplicate()
+
+
+func clear_debug_warnings() -> void:
+	_warned_keys.clear()
+
+
+func _validate_entity_part_keys(aid: String, decoded: Dictionary, ent: Dictionary) -> void:
+	if not OS.is_debug_build():
+		return
+	var pset: Dictionary = decoded.get("_part_id_set", {})
+	var valid_str: String = str(decoded.get("_part_ids", []))
+	var part_poses: Dictionary = ent.get("part_poses", {})
+	for k in part_poses.keys():
+		var ks: String = str(k)
+		if not pset.has(ks):
+			_warn_once("part_pose|%s|%s" % [aid, ks], "Unknown part_id '%s' in part_poses for asset '%s'. Valid part_ids: %s" % [ks, aid, valid_str])
+	var recoil_map: Dictionary = ent.get("recoil_by_part", {})
+	for k in recoil_map.keys():
+		var ks: String = str(k)
+		if not pset.has(ks):
+			_warn_once("recoil_part|%s|%s" % [aid, ks], "Unknown part_id '%s' in recoil_by_part for asset '%s'. Valid part_ids: %s" % [ks, aid, valid_str])
+
+
+## Lazy collision-free 7-bit Slot Free-List (1..127) + 1-bit Select (bit 7 = 128).
+## Only called AFTER at least one part of the entity passes Frustum Culling!
+func _acquire_entity_id_byte(ent_id_str: String, selected: bool, overflow_box: Array) -> int:
+	var now_t: float = float(handback.get_sim_time())
+	var slot: int
+	if _eid_slot_by_ent.has(ent_id_str):
+		slot = int(_eid_slot_by_ent[ent_id_str])
+		_eid_last_seen_t[ent_id_str] = now_t
+	elif not _eid_free_slots.is_empty():
+		slot = int(_eid_free_slots.pop_back())
+		_eid_slot_by_ent[ent_id_str] = slot
+		_eid_last_seen_t[ent_id_str] = now_t
+	else:
+		# Graceful fallback when >127 distinct units are simultaneously visible (non-owned slot)
+		slot = (absi(ent_id_str.hash()) % ENTITY_ID_MAX_SLOTS) + 1
+		overflow_box[0] = int(overflow_box[0]) + 1
+	return slot | (ENTITY_ID_SELECT_BIT if selected else 0)
+
+
+func prune_entity_id_slots(max_idle_sec: float = 2.0) -> int:
+	var now_t: float = float(handback.get_sim_time())
+	var to_erase: Array = []
+	for k in _eid_slot_by_ent.keys():
+		var last_t: float = float(_eid_last_seen_t.get(k, now_t))
+		if (now_t - last_t) > max_idle_sec:
+			to_erase.append(k)
+	for k in to_erase:
+		var freed_slot: int = int(_eid_slot_by_ent[k])
+		_eid_slot_by_ent.erase(k)
+		_eid_last_seen_t.erase(k)
+		_eid_free_slots.append(freed_slot)
+	return to_erase.size()
+
+
+func get_allocated_eid_count() -> int:
+	return _eid_slot_by_ent.size()
+
+
+func get_entity_id_byte(ent_id_str: String, selected: bool = false) -> int:
+	if not _eid_slot_by_ent.has(ent_id_str):
+		return 0
+	return int(_eid_slot_by_ent[ent_id_str]) | (ENTITY_ID_SELECT_BIT if selected else 0)
+
+
+## Exact cumulative multi-level hierarchy bounds (`hull -> turret -> tall radar` + centered `piv.z > 0`).
+static func _compute_asset_bounds(decoded: Dictionary) -> Dictionary:
+	var parts: Array = decoded.get("parts", [])
+	var can_dz: float = float(decoded.get("canonical_dz", 1.0))
+	var n: int = parts.size()
+	if n == 0:
+		return {"bounding_radius": 18.0, "visual_center_z": 8.0, "min_z_bot": 0.0, "max_z_top": 16.0}
+
+	var cum_att: Array[Vector3] = []
+	cum_att.resize(n)
+	for pi in range(n):
+		var acc := Vector3.ZERO
+		var cur: int = pi
+		var guard: int = 0
+		while cur >= 0 and cur < n and guard <= n:
+			acc += parts[cur]["attach_xyz"] as Vector3
+			var next_idx: int = int(parts[cur].get("parent_idx", -1))
+			if next_idx == cur:
+				break
+			cur = next_idx
+			guard += 1
+		cum_att[pi] = acc
+
+	var max_rad: float = 8.0
+	var min_z_bot: float = INF
+	var max_z_top: float = -INF
+	for pi in range(n):
+		var p: Dictionary = parts[pi]
+		var gsz: Vector3i = p["grid_size"]
+		var piv: Vector3 = p["pivot_xyz"]
+		var att: Vector3 = cum_att[pi]
+		var xy_rad: float = Vector2(att.x, att.y).length() + 0.5 * Vector2(float(gsz.x), float(gsz.y)).length()
+		var z_bot: float = att.z - piv.z * can_dz
+		var z_top: float = att.z + (float(gsz.z) - piv.z) * can_dz
+		min_z_bot = minf(min_z_bot, z_bot)
+		max_z_top = maxf(max_z_top, z_top)
+		max_rad = maxf(max_rad, xy_rad)
+	var total_h: float = maxf(1.0, max_z_top - min_z_bot)
+	max_rad = maxf(max_rad, total_h * 0.55)
+	return {
+		"bounding_radius": max_rad,
+		"visual_center_z": 0.5 * (min_z_bot + max_z_top),
+		"min_z_bot": min_z_bot,
+		"max_z_top": max_z_top,
+	}
+
+
+## Return exact live asset schema (part_ids, socket_ids, grid_sizes, visual pick bounds) so game code
+## and LLMs NEVER need to guess part or socket names!
+func get_asset_schema(asset_id: String) -> Dictionary:
+	if not _assets.has(asset_id):
+		return {}
+	var decoded: Dictionary = _assets[asset_id]
+	var parts: Array = decoded.get("parts", [])
+	var sockets: Array = decoded.get("sockets", [])
+	var can_dz: float = float(decoded.get("canonical_dz", 1.0))
+	var bounds: Dictionary = decoded.get("_cached_bounds", _compute_asset_bounds(decoded))
+	var part_ids: Array[String] = []
+	var parts_info: Array[Dictionary] = []
+	for pi in range(parts.size()):
+		var p: Dictionary = parts[pi]
+		var pid: String = str(p["id"])
+		part_ids.append(pid)
+		parts_info.append({
+			"id": pid,
+			"parent_idx": int(p.get("parent_idx", -1)),
+			"grid_size": p["grid_size"],
+			"pivot_xyz": p["pivot_xyz"],
+			"attach_xyz": p["attach_xyz"],
+			"grid_mode": "RGBA8" if int(p.get("grid_mode", 0)) == 1 else "RG8",
+			"caster_layer_default": int(p.get("caster_layer_default", 0)),
+		})
+	var socket_ids: Array[String] = []
+	var sockets_info: Array[Dictionary] = []
+	for s in sockets:
+		socket_ids.append(str(s["id"]))
+		sockets_info.append({
+			"id": str(s["id"]),
+			"parent_id": str(s["parent_id"]),
+			"kind": str(s["kind"]),
+			"fire_group": str(s["fire_group"]),
+		})
+	return {
+		"asset_id": asset_id,
+		"canonical_size": decoded.get("canonical_size", Vector3i.ZERO),
+		"canonical_dz": can_dz,
+		"has_true_underside": bool(decoded.get("has_true_underside", false)),
+		"bounding_radius": float(bounds["bounding_radius"]),
+		"visual_center_z": float(bounds["visual_center_z"]),
+		"min_z_bot": float(bounds["min_z_bot"]),
+		"max_z_top": float(bounds["max_z_top"]),
+		"part_ids": part_ids,
+		"parts": parts_info,
+		"socket_ids": socket_ids,
+		"sockets": sockets_info,
+	}
+
+
+## Resolve all 3D sockets for `entity` in exact 6-DOF + Gate 4.1 recoil space!
+## Returns Array of `{ id, kind, parent_id, fire_group, fire_order, color, world_pos_vs, world_dir_vs,
+## world_quat_vs, world_pos_gd, world_dir_gd }` for spawning bullets, muzzle flashes, exhausts, and lights.
+func resolve_sockets_world_vs(asset_id: String, entity: Dictionary) -> Array[Dictionary]:
+	if not _assets.has(asset_id):
+		_warn_once("asset|" + asset_id, "Unknown asset_id '%s' in resolve_sockets_world_vs(). Registered assets: %s" % [asset_id, str(_assets.keys())])
+		return []
+	var decoded: Dictionary = _assets[asset_id]
+	_validate_entity_part_keys(asset_id, decoded, entity)
+	var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, entity)
+	if hier.is_empty():
+		return []
+	var sc: float = maxf(0.05, float(entity.get("scale", 1.0)))
+	var by_id: Dictionary = {}
+	for h in hier:
+		by_id[str(h["part"]["id"])] = h
+	var out: Array[Dictionary] = []
+	for s in decoded.get("sockets", []):
+		var pid: String = str(s.get("parent_id", ""))
+		var pnode: Dictionary
+		if by_id.has(pid):
+			pnode = by_id[pid]
+		else:
+			if not pid.is_empty():
+				_warn_once("sock_parent|%s|%s|%s" % [asset_id, str(s.get("id", "")), pid], "Socket '%s' references unknown parent_id '%s' in asset '%s' (falling back to root part). Valid part_ids: %s" % [str(s.get("id", "")), pid, asset_id, str(by_id.keys())])
+			pnode = hier[0]
+		var p_pos: Vector3 = pnode["world_pos"]
+		var p_q: Quaternion = pnode["world_quat"]
+		var loff_xy: Vector2 = s.get("local_offset_px", Vector2.ZERO)
+		var loff := Vector3(loff_xy.x, loff_xy.y, float(s.get("local_z_px", 0.0))) * sc
+		var w_pos: Vector3 = p_pos + (p_q * loff)
+		var q_s_loc := Quaternion(Vector3(0.0, 0.0, 1.0), deg_to_rad(float(s.get("yaw_deg", 0.0))))
+		var w_q: Quaternion = (p_q * q_s_loc).normalized()
+		var w_dir: Vector3 = (w_q * Vector3(0.0, 1.0, 0.0)).normalized()
+		out.append({
+			"id": str(s["id"]),
+			"kind": str(s.get("kind", "custom")),
+			"parent_id": pid,
+			"fire_group": str(s.get("fire_group", "")),
+			"fire_order": int(s.get("fire_order", 0)),
+			"draw_layer": str(s.get("draw_layer", "auto")),
+			"color": s.get("color", Color.WHITE),
+			"world_pos_vs": w_pos,
+			"world_dir_vs": w_dir,
+			"world_quat_vs": w_q,
+			"world_pos_gd": vsvox_to_godot_pos(w_pos),
+			"world_dir_gd": vsvox_to_godot_pos(w_dir),
+		})
+	return out
+
+
+## Look up a single 3D socket by `socket_id` (returns empty Dictionary if missing).
+func get_socket_world_vs(asset_id: String, entity: Dictionary, socket_id: String) -> Dictionary:
+	for s in resolve_sockets_world_vs(asset_id, entity):
+		if str(s["id"]) == socket_id:
+			return s
+	return {}
+
+
+## Compute exact O(1) visual center (x, y, z + visual_center_z), vertical extent, and picking radius.
+func get_entity_pick_bounds_vs(entity: Dictionary) -> Dictionary:
+	var aid: String = str(entity.get("asset_id", "default"))
+	var pos_vs: Vector3 = entity.get("pos_vs", Vector3.ZERO)
+	var sc: float = maxf(0.05, float(entity.get("scale", 1.0)))
+	var rad: float = 18.0 * sc
+	var center_z: float = 8.0 * sc
+	var min_z_bot: float = 0.0
+	var max_z_top: float = 16.0 * sc
+	if _assets.has(aid):
+		var decoded: Dictionary = _assets[aid]
+		var bounds: Dictionary = decoded.get("_cached_bounds", _compute_asset_bounds(decoded))
+		rad = float(bounds["bounding_radius"]) * sc
+		center_z = float(bounds["visual_center_z"]) * sc
+		min_z_bot = float(bounds["min_z_bot"]) * sc
+		max_z_top = float(bounds["max_z_top"]) * sc
+	return {
+		"visual_center_vs": Vector3(pos_vs.x, pos_vs.y, pos_vs.z + center_z),
+		"radius_vs": rad,
+		"min_z_bot_vs": min_z_bot,
+		"max_z_top_vs": max_z_top,
+		"icon_class": resolve_entity_icon_class(entity),
+	}
 
 
 func _ensure_obb_batches(asset_id: String, decoded: Dictionary) -> void:
@@ -587,7 +872,7 @@ func _ensure_obb_batches(asset_id: String, decoded: Dictionary) -> void:
 
 
 ## Full Hybrid Frame Update: Frustum Culling -> LRU Impostor/Shadow -> Handback -> RD Compute -> MultiMesh Bulk Push.
-func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dictionary, dt_sec: float) -> Dictionary:
+func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_sec: float) -> Dictionary:
 	var t0_usec: int = Time.get_ticks_usec()
 	impostor_lru.begin_frame()
 	shadow_lru.begin_frame()
@@ -662,11 +947,13 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 	var culled_s2: int = 0
 	var ease_sum: float = 0.0
 	var ease_cnt: int = 0
+	var eid_overflow_box: Array = [0]
 
 	for ei in range(entities.size()):
 		var ent: Dictionary = entities[ei]
 		var aid: String = str(ent.get("asset_id", "default"))
 		if not _assets.has(aid):
+			_warn_once("asset|" + aid, "Unknown asset_id '%s' in update_frame(). Registered assets: %s" % [aid, str(_assets.keys())])
 			continue
 
 		# Phase 4A: Strategic Zoom Icon collection (1 instanced quad per visible unit!)
@@ -700,17 +987,21 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 			continue
 
 		var decoded: Dictionary = _assets[aid]
+		if not ent.has("id"):
+			_warn_once("missing_id|" + aid, "Entity for asset '%s' is missing required stable 'id' key (array-index fallback corrupts HandbackController & EntityID on unit death!)." % aid)
+		_validate_entity_part_keys(aid, decoded, ent)
 		var can_dz: float = float(decoded.get("canonical_dz", 1.0))
 		var sc: float = maxf(0.05, float(ent.get("scale", 1.0))) * model_scale_mul
 		var is_static: bool = bool(ent.get("is_static_building", false))
 		var use_team: float = 1.0 if bool(ent.get("use_team", false)) else 0.0
 		var team_c: Color = ent.get("team_color", Color(0.18, 0.77, 0.84, 1.0))
 		var team_packed := Color(team_c.r, team_c.g, team_c.b, use_team)
-		var eid_int: int = 255 if bool(ent.get("selected", false)) else ((ei % 254) + 1)
-		var eid_norm: float = float(eid_int) / 255.0
+		var is_selected: bool = bool(ent.get("selected", false))
 		var cut_z: float = float(ent.get("cutaway_z", -1.0))
 		var restack_sp: float = float(ent.get("restack_spacing", 1.0))
 		var ent_id_str: String = str(ent.get("id", ei))
+		var ent_eid_byte: int = -1
+		var eid_norm: float = 0.0
 
 		var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, ent)
 		for pi in range(hier.size()):
@@ -789,6 +1080,9 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 				else: culled_s2 += 1
 				continue
 			parts_visible += 1
+			if ent_eid_byte < 0:
+				ent_eid_byte = _acquire_entity_id_byte(ent_id_str, is_selected, eid_overflow_box)
+				eid_norm = float(ent_eid_byte) / 255.0
 
 			var n_facings: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5 * sc, is_static)
 			var rel_yaw: float = float(node["world_yaw_rad"]) + cam_yaw_rad
@@ -873,6 +1167,14 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 					"col": team_packed,
 					"custom": Color(eid_norm, cut_z if cut_active else -1.0, restack_sp, float(hb["ease"])),
 				})
+
+	# Periodic O(active) cleanup of destroyed units in HandbackController & EntityID Slot Pool
+	if not skip_models:
+		_prune_accum_sec += maxf(0.0, dt_sec)
+		if _prune_accum_sec >= 0.5:
+			_prune_accum_sec = 0.0
+			handback.prune_stale(2.0)
+			prune_entity_id_slots(2.0)
 
 	# Queue RD Compute Shadow Composition & flush dirty RD jobs (skip shadow resize when melted to icons!)
 	if rd_baker != null and rd_baker.is_rd_available():
@@ -970,6 +1272,9 @@ func update_frame(entities: Array[Dictionary], camera: Dictionary, lighting: Dic
 		"imp_lru_bakes": int(imp_tel["bakes"]),
 		"shd_lru_bakes": int(shd_tel["bakes"]),
 		"chatter_count": int(handback.total_chatter_events),
+		"eid_slots_used": _eid_slot_by_ent.size(),
+		"eid_overflow_count": int(eid_overflow_box[0]),
+		"debug_warnings": _warned_keys.size(),
 		"pack_ms": pack_ms,
 		"frame_cpu_ms": total_ms,
 		"shadow_layout": shadow_layout,
@@ -1014,7 +1319,7 @@ func _sync_id_params(mat_id: ShaderMaterial, cam_center_vs: Vector3, cam_to_cam_
 
 
 ## Backward-compatible OBB batching entry point (now powered by bulk 20-float `multimesh_set_buffer`!).
-func update_instances(entities: Array[Dictionary]) -> int:
+func update_instances(entities: Array) -> int:
 	var tel: Dictionary = update_frame(
 		entities,
 		{"force_raymarch": true, "art_w": 8192, "art_h": 8192},
