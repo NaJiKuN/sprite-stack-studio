@@ -1,0 +1,688 @@
+@tool
+class_name VoxelViewportRig
+extends Control
+
+## VoxelStack Studio v1.2 — Godot 4.3+ Path B Drop-In Viewport, Picking & VFX Rig
+##
+## Encapsulates ALL Path B hardware invariants in one reusable `Control` node:
+## - Aspect-matched Low-Res 1:1 Art-Pixel SubViewport + paired EntityID SubViewport sharing ONE
+##   explicit `World3D.new()` (zero click offset on 16:9, 16:10, 21:9, or resized windows!).
+## - Synchronized Orthographic Camera3D pair (dist=512, near=1, far=2048 -> depth_range=(-1536, 511))
+##   + `VoxelOutlineCompositor` (`CompositorEffect`) + `TONE_MAPPER_LINEAR` + `NEAREST` upscale.
+## - `add_world_node(node)` for all 3D VFX / projectiles / GPUParticles3D so they depth-sort 1:1.
+## - `attach_terrain(terrain)` auto-wiring Layer 2 EntityID mirror + RG16F Shadow Mask uniforms.
+## - `screen_to_ground_vs()` via unconditional 1D Ray-March + 8-step Bisection (never diverges on cliffs!).
+## - `pick_entity_at_screen()` using real asset bounding radius, visual center & closest `d_cam` priority,
+##   plus `query_entities_in_rect()` for RTS box selection.
+
+const _VoxelWorldBatch3D := preload("VoxelWorldBatch3D.gd")
+const _VoxelOutlineCompositor := preload("VoxelOutlineCompositor.gd")
+
+const CAM_DIST := 512.0
+const CAM_NEAR := 1.0
+const CAM_FAR := 2048.0
+const DEPTH_RANGE := Vector2(CAM_DIST - CAM_FAR, CAM_DIST - CAM_NEAR) # (-1536.0, 511.0)
+
+const _DISPLAY_PRESENT_SHADER_CODE := """
+shader_type canvas_item;
+uniform vec2 uv_scale = vec2(1.0, 1.0);
+uniform vec2 uv_offset = vec2(0.0, 0.0);
+uniform bool sharp_aa = true;
+void fragment() {
+	vec2 uv = vec2(0.5) + (UV - vec2(0.5)) * uv_scale + uv_offset;
+	if (sharp_aa) {
+		vec2 tex_sz = 1.0 / TEXTURE_PIXEL_SIZE;
+		vec2 pc = uv * tex_sz - 0.5;
+		vec2 i0 = floor(pc);
+		vec2 f = pc - i0;
+		vec2 fw = max(fwidth(pc), vec2(1e-5));
+		vec2 w = clamp((f - 0.5) / fw + 0.5, 0.0, 1.0);
+		uv = (i0 + 0.5 + w) / tex_sz;
+	}
+	COLOR = texture(TEXTURE, clamp(uv, vec2(0.0), vec2(1.0)));
+}
+"""
+
+@export var art_base_height: int = 270
+@export var max_viewport_height: int = 540
+@export var max_viewport_width: int = 1280
+@export var background_color: Color = Color(0.08, 0.10, 0.14, 1.0)
+@export var enable_texel_snap: bool = true
+@export var sharp_bilinear_upscale: bool = true
+
+var main_viewport: SubViewport = null
+var entity_id_viewport: SubViewport = null
+var main_camera: Camera3D = null
+var entity_id_camera: Camera3D = null
+var display_rect: TextureRect = null
+var outline_effect: CompositorEffect = null
+var batch: Node3D = null
+var world_root: SubViewport:
+	get:
+		return main_viewport
+
+var cam_center_vs: Vector3 = Vector3.ZERO
+var cam_yaw_rad: float = 0.0
+var cam_elev_deg: float = 42.8
+var cam_zoom: float = 1.0
+
+var _shared_world: World3D = null
+var _terrain: MeshInstance3D = null
+var _terrain_id_mirror: MeshInstance3D = null
+var _terrain_mat: ShaderMaterial = null
+var _terrain_id_mat: ShaderMaterial = null
+var _display_mat: ShaderMaterial = null
+var _render_center_vs: Vector3 = Vector3.ZERO
+var _subtexel_offset_px: Vector2 = Vector2.ZERO
+var _logical_vp_sz: Vector2i = Vector2i(480, 270)
+var _ortho_world_sz: Vector2 = Vector2(480.0, 270.0)
+var _initialized: bool = false
+
+
+func _ready() -> void:
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	ensure_initialized()
+
+
+## Safe to call manually before entering the tree (e.g. inside headless unit tests).
+func ensure_initialized() -> void:
+	if _initialized:
+		return
+	_initialized = true
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_shared_world = World3D.new()
+
+	var holder := Control.new()
+	holder.name = "ViewportHolder"
+	holder.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(holder)
+
+	_logical_vp_sz = _compute_viewport_px_size()
+	var init_sz: Vector2i = Vector2i(_logical_vp_sz.x + 2, _logical_vp_sz.y + 2) if enable_texel_snap else _logical_vp_sz
+
+	# CRITICAL: Add `entity_id_viewport` BEFORE `main_viewport` so Godot renders EntityID FIRST
+	# in the exact same frame N (0-frame lag for VoxelOutlineCompositor depth + ID boundary check!),
+	# and enable `use_hdr_2d = true` for bit-exact linear 0..255 storage without sRGB compression!
+	entity_id_viewport = SubViewport.new()
+	entity_id_viewport.name = "EntityIDViewport"
+	entity_id_viewport.size = init_sz
+	entity_id_viewport.world_3d = _shared_world
+	entity_id_viewport.use_hdr_2d = true
+	entity_id_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	entity_id_viewport.msaa_3d = Viewport.MSAA_DISABLED
+	entity_id_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	entity_id_viewport.transparent_bg = false
+	holder.add_child(entity_id_viewport)
+
+	main_viewport = SubViewport.new()
+	main_viewport.name = "ArtPixelViewport"
+	main_viewport.size = init_sz
+	main_viewport.world_3d = _shared_world
+	main_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	main_viewport.msaa_3d = Viewport.MSAA_DISABLED
+	main_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	main_viewport.transparent_bg = false
+	holder.add_child(main_viewport)
+
+	display_rect = TextureRect.new()
+	display_rect.name = "PixelDisplay"
+	display_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	# Aspect-matched SubViewport + STRETCH_SCALE + Sharp-Bilinear UV compensation = 1:1 parity & 0% swim!
+	display_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	display_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	display_rect.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR if sharp_bilinear_upscale else CanvasItem.TEXTURE_FILTER_NEAREST
+	display_rect.texture = main_viewport.get_texture()
+	display_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var present_shd := Shader.new()
+	present_shd.code = _DISPLAY_PRESENT_SHADER_CODE
+	_display_mat = ShaderMaterial.new()
+	_display_mat.shader = present_shd
+	display_rect.material = _display_mat
+	add_child(display_rect)
+
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = background_color
+	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+
+	main_camera = Camera3D.new()
+	main_camera.name = "MainOrthoCam"
+	main_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	main_camera.keep_aspect = Camera3D.KEEP_HEIGHT
+	main_camera.size = float(art_base_height)
+	main_camera.near = CAM_NEAR
+	main_camera.far = CAM_FAR
+	main_camera.cull_mask = 1
+	main_camera.environment = env
+	main_camera.current = true
+
+	outline_effect = _VoxelOutlineCompositor.new()
+	outline_effect.entity_id_texture = entity_id_viewport.get_texture()
+	var comp := Compositor.new()
+	comp.compositor_effects = [outline_effect]
+	main_camera.compositor = comp
+	main_viewport.add_child(main_camera)
+
+	var eid_env := Environment.new()
+	eid_env.background_mode = Environment.BG_COLOR
+	eid_env.background_color = Color(0.0, 0.0, 0.0, 1.0)
+	eid_env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+
+	entity_id_camera = Camera3D.new()
+	entity_id_camera.name = "EntityIDOrthoCam"
+	entity_id_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	entity_id_camera.keep_aspect = Camera3D.KEEP_HEIGHT
+	entity_id_camera.size = float(art_base_height)
+	entity_id_camera.near = CAM_NEAR
+	entity_id_camera.far = CAM_FAR
+	entity_id_camera.cull_mask = 2
+	entity_id_camera.environment = eid_env
+	entity_id_camera.current = true
+	entity_id_viewport.add_child(entity_id_camera)
+
+	batch = _VoxelWorldBatch3D.new()
+	batch.name = "VoxelWorldBatch3D"
+	batch.camera_elevation_deg = cam_elev_deg
+	main_viewport.add_child(batch)
+	_sync_cameras()
+
+
+static func _set_layers_recursive(n: Node, layer_mask: int) -> void:
+	if n is VisualInstance3D:
+		(n as VisualInstance3D).layers = layer_mask
+	for child in n.get_children():
+		_set_layers_recursive(child, layer_mask)
+
+
+## Add ANY 3D VFX / GPUParticles3D / Projectile / Ring node (or multi-node VFX scene) inside the
+## art-pixel 3D world! Recursively assigns `layer_mask` to all VisualInstance3D descendants.
+## NEVER add 3D gameplay VFX to the root Control (it would render behind TextureRect!).
+func add_world_node(node: Node3D, layer_mask: int = 1) -> void:
+	ensure_initialized()
+	_set_layers_recursive(node, layer_mask)
+	if node.get_parent() != main_viewport:
+		if node.get_parent() != null:
+			node.get_parent().remove_child(node)
+		main_viewport.add_child(node)
+
+
+## Keep the Layer-2 Terrain EntityID mirror synchronized after any `terrain.rebuild_mesh()` call.
+func sync_terrain_mesh(_new_mesh: Mesh = null) -> void:
+	if _terrain != null and is_instance_valid(_terrain) and _terrain_id_mirror != null and is_instance_valid(_terrain_id_mirror):
+		_terrain_id_mirror.mesh = _terrain.mesh
+		_terrain_id_mirror.transform = _terrain.transform
+
+
+## Attach a HeightMapTerrain (or any MeshInstance3D ground mesh): applies terrain_pixel.gdshader,
+## binds the RG16F Shadow Mask Texture2DRD, and creates its auto-synced Layer 2 EntityID mirror.
+func attach_terrain(terrain: MeshInstance3D) -> void:
+	ensure_initialized()
+	if _terrain != null and is_instance_valid(_terrain) and _terrain != terrain:
+		if _terrain.has_signal("mesh_rebuilt") and _terrain.is_connected("mesh_rebuilt", Callable(self, "sync_terrain_mesh")):
+			_terrain.disconnect("mesh_rebuilt", Callable(self, "sync_terrain_mesh"))
+	_terrain = terrain
+	var base_dir: String = (get_script() as Script).resource_path.get_base_dir()
+	var shd_path: String = base_dir.path_join("terrain_pixel.gdshader")
+	var terrain_shd: Shader = _VoxelWorldBatch3D._load_shader_safe(shd_path)
+	var rev_z: bool = _VoxelWorldBatch3D.detect_reversed_z()
+
+	_terrain_mat = ShaderMaterial.new()
+	_terrain_mat.shader = terrain_shd
+	_terrain_mat.set_shader_parameter("u_reversed_z", rev_z)
+	_terrain_mat.set_shader_parameter("depth_range", DEPTH_RANGE)
+	_terrain_mat.set_shader_parameter("entity_id_pass", false)
+
+	_terrain_id_mat = ShaderMaterial.new()
+	_terrain_id_mat.shader = terrain_shd
+	_terrain_id_mat.set_shader_parameter("u_reversed_z", rev_z)
+	_terrain_id_mat.set_shader_parameter("depth_range", DEPTH_RANGE)
+	_terrain_id_mat.set_shader_parameter("entity_id_pass", true)
+
+	terrain.layers = 1
+	terrain.material_override = _terrain_mat
+	add_world_node(terrain, 1)
+	if terrain.mesh == null and terrain.has_method("rebuild_mesh"):
+		terrain.call("rebuild_mesh")
+
+	if _terrain_id_mirror != null and is_instance_valid(_terrain_id_mirror):
+		_terrain_id_mirror.queue_free()
+	_terrain_id_mirror = MeshInstance3D.new()
+	_terrain_id_mirror.name = "TerrainEntityIDMirror"
+	_terrain_id_mirror.layers = 2
+	_terrain_id_mirror.mesh = terrain.mesh
+	_terrain_id_mirror.transform = terrain.transform
+	_terrain_id_mirror.material_override = _terrain_id_mat
+	main_viewport.add_child(_terrain_id_mirror)
+	if terrain.has_signal("mesh_rebuilt") and not terrain.is_connected("mesh_rebuilt", Callable(self, "sync_terrain_mesh")):
+		terrain.connect("mesh_rebuilt", Callable(self, "sync_terrain_mesh"))
+	_bind_terrain_shadow_tex()
+
+
+func _bind_terrain_shadow_tex() -> void:
+	if _terrain_mat == null or batch == null or batch.rd_baker == null or not batch.rd_baker.is_rd_available():
+		return
+	var shd_tex: Texture2DRD = batch.rd_baker.get_shadow_mask_texture()
+	if shd_tex != null and shd_tex.texture_rd_rid.is_valid():
+		_terrain_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
+		if _terrain_id_mat != null:
+			_terrain_id_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
+
+
+func set_camera(center_vs: Vector3, yaw_rad: float, zoom: float = 1.0, elev_deg: float = 42.8) -> void:
+	ensure_initialized()
+	cam_center_vs = center_vs
+	cam_yaw_rad = yaw_rad
+	cam_zoom = maxf(0.15, zoom)
+	cam_elev_deg = clampf(elev_deg, 15.0, 85.0)
+	_sync_cameras()
+
+
+## Return logical Control pixel size (falls back to 1280x720 in headless/unlaid-out tests).
+func get_display_size() -> Vector2:
+	var sz: Vector2 = size
+	if sz.x > 1.0 and sz.y > 1.0:
+		return sz
+	return Vector2(1280.0, 720.0)
+
+
+func get_world_view_size() -> Vector2:
+	var dsz: Vector2 = get_display_size()
+	var aspect: float = dsz.x / maxf(1.0, dsz.y)
+	var wh: float = float(art_base_height) / maxf(0.15, cam_zoom)
+	return Vector2(wh * aspect, wh)
+
+
+func _compute_viewport_px_size() -> Vector2i:
+	var dsz: Vector2 = get_display_size()
+	var aspect: float = dsz.x / maxf(1.0, dsz.y)
+	var wv_h: float = float(art_base_height) / maxf(0.15, cam_zoom)
+	var vp_h: int = clampi(int(round(wv_h)), 120, max_viewport_height)
+	var vp_w: int = int(round(float(vp_h) * aspect))
+	# Preserve exact display aspect even when ultrawide 21:9/32:9 hits max_viewport_width!
+	if vp_w > max_viewport_width:
+		vp_w = max_viewport_width
+		vp_h = maxi(120, int(round(float(vp_w) / aspect)))
+	elif vp_w < 160:
+		vp_w = 160
+		vp_h = mini(max_viewport_height, maxi(120, int(round(float(vp_w) / aspect))))
+	return Vector2i(vp_w, vp_h)
+
+
+func get_logical_viewport_size() -> Vector2i:
+	return _logical_vp_sz
+
+
+func get_render_center_vs() -> Vector3:
+	return _render_center_vs
+
+
+func get_subtexel_offset_px() -> Vector2:
+	return _subtexel_offset_px
+
+
+func _get_camera_basis_vs() -> Dictionary:
+	var elev_rad: float = deg_to_rad(cam_elev_deg)
+	var sin_e: float = maxf(0.15, sin(elev_rad))
+	var cos_e: float = cos(elev_rad)
+	var cy: float = cos(cam_yaw_rad)
+	var sy: float = sin(cam_yaw_rad)
+	return {
+		"elev_rad": elev_rad,
+		"sin_e": sin_e,
+		"cos_e": cos_e,
+		"right": Vector3(cy, -sy, 0.0),
+		"up": Vector3(-sy * sin_e, -cy * sin_e, cos_e).normalized(),
+		"to_cam": Vector3(sy * cos_e, cy * cos_e, sin_e).normalized(),
+	}
+
+
+func _sync_cameras() -> void:
+	if main_camera == null or entity_id_camera == null:
+		return
+	var b: Dictionary = _get_camera_basis_vs()
+	var wv: Vector2 = get_world_view_size()
+	_logical_vp_sz = _compute_viewport_px_size()
+	var alloc_sz: Vector2i = Vector2i(_logical_vp_sz.x + 2, _logical_vp_sz.y + 2) if enable_texel_snap else _logical_vp_sz
+	if main_viewport != null and main_viewport.size != alloc_sz:
+		main_viewport.size = alloc_sz
+		entity_id_viewport.size = alloc_sz
+
+	var texel_world: float = wv.y / maxf(1.0, float(_logical_vp_sz.y))
+	if enable_texel_snap:
+		var u_cam: float = cam_center_vs.dot(b["right"])
+		var v_cam: float = cam_center_vs.dot(b["up"])
+		var u_snap: float = round(u_cam / texel_world) * texel_world
+		var v_snap: float = round(v_cam / texel_world) * texel_world
+		var fx: float = (u_cam - u_snap) / texel_world
+		var fy: float = (v_cam - v_snap) / texel_world
+		_subtexel_offset_px = Vector2(fx, fy)
+		# Ground-plane horizontal snap (`_render_center_vs.z == cam_center_vs.z`):
+		# produces identical (-fx*t, -fy*t) screen shift AND keeps shadow mask 1:1 (0% shadow swimming)!
+		var ground_fwd := Vector3(sin(cam_yaw_rad), cos(cam_yaw_rad), 0.0)
+		_render_center_vs = cam_center_vs - (b["right"] as Vector3) * (fx * texel_world) + ground_fwd * (fy * texel_world / float(b["sin_e"]))
+		var ortho_h: float = texel_world * float(alloc_sz.y)
+		var ortho_w: float = texel_world * float(alloc_sz.x)
+		_ortho_world_sz = Vector2(ortho_w, ortho_h)
+		if _display_mat != null:
+			_display_mat.set_shader_parameter("uv_scale", Vector2(wv.x / ortho_w, wv.y / ortho_h))
+			_display_mat.set_shader_parameter("uv_offset", Vector2(fx / float(alloc_sz.x), -fy / float(alloc_sz.y)))
+			_display_mat.set_shader_parameter("sharp_aa", sharp_bilinear_upscale)
+	else:
+		_subtexel_offset_px = Vector2.ZERO
+		_render_center_vs = cam_center_vs
+		_ortho_world_sz = wv
+		if _display_mat != null:
+			_display_mat.set_shader_parameter("uv_scale", Vector2.ONE)
+			_display_mat.set_shader_parameter("uv_offset", Vector2.ZERO)
+			_display_mat.set_shader_parameter("sharp_aa", sharp_bilinear_upscale)
+
+	if display_rect != null:
+		display_rect.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR if sharp_bilinear_upscale else CanvasItem.TEXTURE_FILTER_NEAREST
+
+	var cam_pos_vs: Vector3 = _render_center_vs + (b["to_cam"] as Vector3) * CAM_DIST
+	var cam_pos_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(cam_pos_vs)
+	var right_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(b["right"])
+	var up_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(b["up"])
+	var back_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(b["to_cam"])
+	var xf := Transform3D(Basis(right_gd, up_gd, back_gd), cam_pos_gd)
+
+	main_camera.transform = xf
+	main_camera.size = _ortho_world_sz.y
+	entity_id_camera.transform = xf
+	entity_id_camera.size = _ortho_world_sz.y
+
+
+## Single-call frame update: resizes aspect-matched SubViewports, syncs texel-snapped cameras & terrain
+## shadows, and executes the full Path B hybrid batch render (`Impostors + OBB + RG16F Shadows + 9/9 Icons`).
+func render_frame(
+	entities: Array,
+	lighting: Dictionary,
+	dt_sec: float,
+	camera_opts: Dictionary = {}
+) -> Dictionary:
+	ensure_initialized()
+	_sync_cameras()
+
+	var cam_dict: Dictionary = {
+		"center_vs": _render_center_vs,
+		"yaw_rad": cam_yaw_rad,
+		"elev_rad": deg_to_rad(cam_elev_deg),
+		"art_w": int(round(_ortho_world_sz.x)),
+		"art_h": int(round(_ortho_world_sz.y)),
+		"zoom": cam_zoom,
+		"depth_range": DEPTH_RANGE,
+		"is_turning": bool(camera_opts.get("is_turning", false)),
+		"force_raymarch": bool(camera_opts.get("force_raymarch", false)),
+		"enable_icon_melt": bool(camera_opts.get("enable_icon_melt", true)),
+		"simulate_rd_resident": bool(camera_opts.get("simulate_rd_resident", false)),
+	}
+	var tel: Dictionary = batch.update_frame(entities, cam_dict, lighting, dt_sec)
+	_sync_terrain_uniforms(tel["shadow_layout"], lighting)
+	return tel
+
+
+func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> void:
+	if _terrain_mat == null:
+		return
+	if _terrain_mat.get_shader_parameter("shadow_mask_tex") == null:
+		_bind_terrain_shadow_tex()
+	var b: Dictionary = _get_camera_basis_vs()
+	var sun_az_rad: float = deg_to_rad(float(lighting.get("sun_az_deg", batch.sun_azimuth_deg)))
+	var sun_el_rad: float = deg_to_rad(clampf(float(lighting.get("sun_el_deg", batch.sun_elevation_deg)), 28.0, 85.0))
+	var sun_vr_az: float = sun_az_rad + cam_yaw_rad
+	var sun_dir_vr := Vector3(cos(sun_el_rad) * cos(sun_vr_az), cos(sun_el_rad) * sin(sun_vr_az), sin(sun_el_rad)).normalized()
+	var eff_shd: float = float(lighting.get("shadow_strength", 0.58)) * (1.0 - float(batch.icon_melt_u))
+
+	for m in [_terrain_mat, _terrain_id_mat]:
+		if m == null:
+			continue
+		m.set_shader_parameter("cam_center_vs", _render_center_vs)
+		m.set_shader_parameter("cam_to_cam_vs", b["to_cam"])
+		m.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
+		m.set_shader_parameter("elev_rad", float(b["elev_rad"]))
+		m.set_shader_parameter("sun_dir_vr", sun_dir_vr)
+		m.set_shader_parameter("sun_color", lighting.get("sun_color", Vector3(1.0, 0.96, 0.88)))
+		m.set_shader_parameter("ambient_color", lighting.get("ambient_color", Vector3(0.35, 0.39, 0.46)))
+		m.set_shader_parameter("shadow_strength", eff_shd)
+		m.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
+		m.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
+
+
+## Convert screen pixel delta into exact VoxelStack XY ground pan (`ground(p + delta) - ground(p)`),
+## accounting for `cam_yaw_rad`, `cam_zoom`, display aspect, and `1 / sin(elev_rad)` foreshortening.
+## Sign convention: for mouse-drag panning, subtract (`cam_center_vs -= Vector3(pan.x, pan.y, 0.0)`);
+## for directional screen-space movement, add (`+=`).
+func screen_delta_to_world_pan(delta_px: Vector2) -> Vector2:
+	var dsz: Vector2 = get_display_size()
+	var wv: Vector2 = get_world_view_size()
+	var b: Dictionary = _get_camera_basis_vs()
+	var dx_cam: float = delta_px.x * (wv.x / maxf(1.0, dsz.x))
+	var dy_cam: float = delta_px.y * (wv.y / maxf(1.0, dsz.y)) / float(b["sin_e"])
+	var cy: float = cos(cam_yaw_rad)
+	var sy: float = sin(cam_yaw_rad)
+	return Vector2(dx_cam * cy + dy_cam * sy, -dx_cam * sy + dy_cam * cy)
+
+
+## Closed-Loop AI Scene Audit: call inside `--headless --quit-after 3` to verify live visibility,
+## physical terrain grounding (via `min_z_bot_vs`, exempting aircraft & planted building foundations),
+## project.godot `[rendering]` contract, debug warnings, and EntityID / Handback budgets!
+func run_scene_audit(
+	entities: Array,
+	lighting: Dictionary = {},
+	height_fn: Callable = Callable(),
+	camera_opts: Dictionary = {}
+) -> Dictionary:
+	ensure_initialized()
+	var tel: Dictionary = render_frame(entities, lighting, 1.0 / 60.0, camera_opts)
+	var issues: Array[String] = []
+
+	# 1. Verify runtime project.godot [rendering] contract
+	var rm: String = str(ProjectSettings.get_setting("rendering/renderer/rendering_method", "forward_plus")).to_lower()
+	var tex_f: int = int(ProjectSettings.get_setting("rendering/textures/canvas_textures/default_texture_filter", 1))
+	var msaa: int = int(ProjectSettings.get_setting("rendering/anti_aliasing/quality/msaa_3d", 0))
+	var ssaa: int = int(ProjectSettings.get_setting("rendering/anti_aliasing/quality/screen_space_aa", 0))
+	var settings_ok: bool = (rm == "forward_plus" or rm == "mobile") and tex_f == 0 and msaa == 0 and ssaa == 0
+	if not settings_ok:
+		issues.append("project.godot [rendering] mismatch (method=%s, tex_filter=%d, msaa_3d=%d, ssaa=%d); set forward_plus, default_texture_filter=0, msaa_3d=0, screen_space_aa=0." % [rm, tex_f, msaa, ssaa])
+
+	# 2. Surface any warn-once debug diagnostics from VoxelWorldBatch3D
+	var dbg_warns: Dictionary = batch.get_debug_warnings()
+	for wk in dbg_warns.keys():
+		issues.append(str(dbg_warns[wk]))
+
+	# 3. Screen visibility & coverage ratio
+	var dsz: Vector2 = get_display_size()
+	var screen_rect := Rect2(Vector2.ZERO, dsz)
+	var on_screen_cnt: int = 0
+	var ground_fn: Callable = height_fn
+	if not ground_fn.is_valid() and _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("sample_height"):
+		ground_fn = Callable(_terrain, "sample_height")
+
+	var ground_pen_ids: Array[String] = []
+	for ei in range(entities.size()):
+		var ent: Dictionary = entities[ei]
+		var eid_s: String = str(ent.get("id", ei))
+		var pb: Dictionary = batch.get_entity_pick_bounds_vs(ent)
+		if screen_rect.has_point(world_to_screen(pb["visual_center_vs"])):
+			on_screen_cnt += 1
+		if ground_fn.is_valid() and int(ent.get("caster_layer", 0)) == 0:
+			var p_vs: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			var gz: float = float(ground_fn.call(p_vs.x, p_vs.y))
+			var bottom_z: float = p_vs.z + float(pb["min_z_bot_vs"])
+			var is_bldg: bool = bool(ent.get("is_static_building", false))
+			if bottom_z > gz + 6.0:
+				ground_pen_ids.append(eid_s)
+				issues.append("Entity '%s' floats %.1f vox above terrain (bottom_z=%.1f vs ground=%.1f); set pos_vs.z from terrain.sample_height(x, y)." % [eid_s, bottom_z - gz, bottom_z, gz])
+			elif (not is_bldg) and bottom_z < gz - 4.0:
+				ground_pen_ids.append(eid_s)
+				issues.append("Ground unit '%s' is sunk %.1f vox below terrain (bottom_z=%.1f vs ground=%.1f); check ChassisSpringODE or sample_height(x, y)." % [eid_s, gz - bottom_z, bottom_z, gz])
+
+	var cov_ratio: float = float(on_screen_cnt) / float(entities.size()) if entities.size() > 0 else 1.0
+	if entities.size() > 0 and int(tel["parts_visible"]) == 0 and int(tel["icons_visible"]) == 0:
+		issues.append("All %d entities are off-screen or unregistered (parts_visible=0, icons_visible=0); check rig.set_camera() center_vs and asset_id." % entities.size())
+	if int(tel["eid_overflow_count"]) > 0:
+		issues.append("EntityID 7-bit slot pool overflowed (%d visible units > 127); zoom out to 9/9 Strategic Icons or reduce visible cluster density." % int(tel["eid_overflow_count"]))
+	if int(tel["chatter_count"]) > 0:
+		issues.append("HandbackController recorded %d chatter events; verify no RigidBody3D jitter is driving unit orientation." % int(tel["chatter_count"]))
+
+	return {
+		"ok": issues.is_empty(),
+		"issues": issues,
+		"warnings_count": dbg_warns.size(),
+		"entity_count": entities.size(),
+		"parts_visible": int(tel["parts_visible"]),
+		"icons_visible": int(tel["icons_visible"]),
+		"screen_coverage_ratio": cov_ratio,
+		"draw_calls_total": int(tel["draw_calls_total"]),
+		"chatter_count": int(tel["chatter_count"]),
+		"eid_slots_used": int(tel["eid_slots_used"]),
+		"eid_overflow_count": int(tel["eid_overflow_count"]),
+		"ground_penetration_ids": ground_pen_ids,
+		"project_settings_ok": settings_ok,
+	}
+
+
+## Project a VoxelStack Z-up world position to Control local screen pixels (exact on any aspect ratio!).
+func world_to_screen(world_vs: Vector3) -> Vector2:
+	var dsz: Vector2 = get_display_size()
+	var wv: Vector2 = get_world_view_size()
+	var b: Dictionary = _get_camera_basis_vs()
+	var rel: Vector3 = world_vs - cam_center_vs
+	var sx: float = rel.dot(b["right"])
+	var sy_up: float = rel.dot(b["up"])
+	var ndc_x: float = sx / maxf(1e-4, wv.x * 0.5)
+	var ndc_y: float = sy_up / maxf(1e-4, wv.y * 0.5)
+	return Vector2((ndc_x * 0.5 + 0.5) * dsz.x, (-ndc_y * 0.5 + 0.5) * dsz.y)
+
+
+## Exact 3D orthographic pick onto HeightMap terrain using 1D Ray-March + 8-step Bisection!
+## - Never diverges even on steep >42.8° slopes or vertical cliffs (unlike fixed-point iteration!)
+## - Always hits the NEAREST visible hill crest along the camera ray (< 0.02 voxel accuracy)
+## - Falls back to exact analytical Z=0 intersection when `height_fn` is invalid.
+func screen_to_ground_vs(
+	screen_pos: Vector2,
+	height_fn: Callable = Callable(),
+	z_max: float = 128.0,
+	z_min: float = -32.0
+) -> Vector3:
+	var dsz: Vector2 = get_display_size()
+	var wv: Vector2 = get_world_view_size()
+	var b: Dictionary = _get_camera_basis_vs()
+	var ndc_x: float = (screen_pos.x / maxf(1.0, dsz.x) - 0.5) * 2.0
+	var ndc_y: float = -(screen_pos.y / maxf(1.0, dsz.y) - 0.5) * 2.0
+	var sx: float = ndc_x * (wv.x * 0.5)
+	var sy_up: float = ndc_y * (wv.y * 0.5)
+
+	var p0: Vector3 = cam_center_vs + (b["right"] as Vector3) * sx + (b["up"] as Vector3) * sy_up
+	var ray_dir: Vector3 = -(b["to_cam"] as Vector3) # ray_dir.z = -sin_e < 0
+	var sin_e: float = float(b["sin_e"])
+
+	if not height_fn.is_valid():
+		var t_flat: float = p0.z / sin_e
+		var pf: Vector3 = p0 + ray_dir * t_flat
+		return Vector3(pf.x, pf.y, 0.0)
+
+	# 1D Ray-March downward from z_max to z_min until first sign change f(t) = p.z - h(p.x, p.y) <= 0
+	var t_start: float = (p0.z - z_max) / sin_e
+	var t_end: float = (p0.z - z_min) / sin_e
+	var step_t: float = 4.0
+	var t_prev: float = t_start
+	var p_prev: Vector3 = p0 + ray_dir * t_prev
+	var f_prev: float = p_prev.z - float(height_fn.call(p_prev.x, p_prev.y))
+	if f_prev <= 0.0:
+		return Vector3(p_prev.x, p_prev.y, float(height_fn.call(p_prev.x, p_prev.y)))
+
+	var t_cur: float = t_start + step_t
+	while t_cur <= t_end + step_t:
+		var t_clamped: float = minf(t_cur, t_end)
+		var p_cur: Vector3 = p0 + ray_dir * t_clamped
+		var f_cur: float = p_cur.z - float(height_fn.call(p_cur.x, p_cur.y))
+		if f_cur <= 0.0:
+			# 8-step Bisection -> guaranteed convergence to < 4 / 256 = 0.0156 voxels!
+			var lo: float = t_prev
+			var hi: float = t_clamped
+			for _i in range(8):
+				var mid: float = 0.5 * (lo + hi)
+				var pm: Vector3 = p0 + ray_dir * mid
+				var fm: float = pm.z - float(height_fn.call(pm.x, pm.y))
+				if fm > 0.0:
+					lo = mid
+				else:
+					hi = mid
+			var hit_p: Vector3 = p0 + ray_dir * (0.5 * (lo + hi))
+			return Vector3(hit_p.x, hit_p.y, float(height_fn.call(hit_p.x, hit_p.y)))
+		if t_cur >= t_end:
+			break
+		t_prev = t_clamped
+		t_cur += step_t
+
+	# Fallback if terrain lies outside [z_min, z_max]
+	var t0: float = p0.z / sin_e
+	var p_fb: Vector3 = p0 + ray_dir * t0
+	return Vector3(p_fb.x, p_fb.y, float(height_fn.call(p_fb.x, p_fb.y)))
+
+
+## Pure-CPU entity picking matching BOTH 3D voxel mode & 9/9 Strategic Icon mode:
+## - Uses real registered asset bounding radius (so huge 128x128 buildings pick cleanly!)
+## - Projects visual center (x, y, z + half_h) instead of ground base
+## - Disambiguates overlapping units (e.g. Gunship over Tank) by highest `d_cam` (nearest to camera!)
+func pick_entity_at_screen(
+	screen_pos: Vector2,
+	entities: Array,
+	min_radius_px: float = 16.0
+) -> Dictionary:
+	ensure_initialized()
+	var dsz: Vector2 = get_display_size()
+	var wv: Vector2 = get_world_view_size()
+	var px_per_vox: float = dsz.y / maxf(1e-4, wv.y)
+	var b: Dictionary = _get_camera_basis_vs()
+	var to_cam: Vector3 = b["to_cam"]
+	var in_icons: bool = float(batch.icon_melt_u) >= 0.5
+
+	var best_ent: Dictionary = {}
+	var best_d_cam: float = -1e20
+	var best_dist: float = 1e20
+
+	for ent in entities:
+		var pb: Dictionary = batch.get_entity_pick_bounds_vs(ent)
+		var vc: Vector3
+		var rad_px: float
+		if in_icons:
+			var r_pos: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			vc = Vector3(r_pos.x, r_pos.y, r_pos.z + 8.0)
+			var is_bldg: bool = int(pb["icon_class"]) == _VoxelWorldBatch3D.ICON_CLASS_BUILDING
+			var icon_world_r: float = (14.5 if is_bldg else 9.0) * 0.55 / maxf(0.18, cam_zoom)
+			rad_px = maxf(min_radius_px, icon_world_r * px_per_vox)
+		else:
+			vc = pb["visual_center_vs"]
+			rad_px = maxf(min_radius_px, float(pb["radius_vs"]) * px_per_vox)
+
+		var scr: Vector2 = world_to_screen(vc)
+		var dist: float = scr.distance_to(screen_pos)
+		if dist <= rad_px:
+			var d_cam: float = (vc - cam_center_vs).dot(to_cam)
+			# Nearest-to-camera priority (higher d_cam wins; near-coplanar tie broken by cursor distance)
+			if d_cam > best_d_cam + 2.0 or (absf(d_cam - best_d_cam) <= 2.0 and dist < best_dist):
+				best_d_cam = d_cam
+				best_dist = dist
+				best_ent = ent
+	return best_ent
+
+
+## RTS Box-Selection: returns all entities whose visual center projects inside `screen_rect`.
+func query_entities_in_rect(screen_rect: Rect2, entities: Array) -> Array[Dictionary]:
+	ensure_initialized()
+	var r: Rect2 = screen_rect.abs()
+	var in_icons: bool = float(batch.icon_melt_u) >= 0.5
+	var selected: Array[Dictionary] = []
+	for ent in entities:
+		var vc: Vector3
+		if in_icons:
+			var p: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			vc = Vector3(p.x, p.y, p.z + 8.0)
+		else:
+			vc = batch.get_entity_pick_bounds_vs(ent)["visual_center_vs"]
+		if r.has_point(world_to_screen(vc)):
+			selected.append(ent)
+	return selected

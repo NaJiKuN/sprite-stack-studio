@@ -721,3 +721,61 @@ def build_vsvox_from_baked_parts(
         has_true_underside=has_true_underside,
         has_offline_impostor=has_offline_impostor,
     )
+
+
+def build_vsvox_manifest(vsvox_bytes: bytes, filename: str = "") -> dict[str, Any]:
+    """Build a compact anti-hallucination JSON schema manifest directly from `.vsvox` bytes."""
+    dec = decode_vsvox(vsvox_bytes)
+    parts_raw = dec.get("parts", [])
+    id_by_idx = [str(p["id"]) for p in parts_raw]
+    parts_out: list[dict[str, Any]] = []
+    for p in parts_raw:
+        pidx = int(p.get("parent_idx", -1))
+        parent_id = id_by_idx[pidx] if 0 <= pidx < len(id_by_idx) else None
+        parts_out.append(
+            {
+                "id": str(p["id"]),
+                "parent_id": parent_id,
+                "grid_size": [int(x) for x in p["grid_size"]],
+                "pivot_xyz": [round(float(x), 4) for x in p["pivot_xyz"]],
+                "attach_xyz": [round(float(x), 4) for x in p["attach_xyz"]],
+                "grid_mode": "RGBA8" if int(p.get("grid_mode", 0)) == 1 else "RG8",
+                "skin_count": int(p.get("skin_count", 0)),
+                "caster_layer_default": int(p.get("caster_layer_default", 0)),
+            }
+        )
+    sockets_out: list[dict[str, Any]] = []
+    for s in dec.get("sockets", []):
+        sockets_out.append(
+            {
+                "id": str(s["id"]),
+                "parent_id": str(s.get("parent_id", "")),
+                "kind": str(s.get("kind", "custom")),
+                "fire_group": str(s.get("fire_group", "")),
+            }
+        )
+    flags = int(dec.get("flags", 0))
+    return {
+        "schema": "vsvox-manifest/1",
+        "file": str(filename),
+        "bytes": len(vsvox_bytes),
+        "canonical_size": [int(x) for x in dec["canonical_size"]],
+        "canonical_dz": round(float(dec["canonical_dz"]), 6),
+        "has_precomputed_df": bool(flags & FLAG_HAS_PRECOMPUTED_DF),
+        "has_true_underside": bool(flags & FLAG_HAS_TRUE_UNDERSIDE),
+        "part_ids": [p["id"] for p in parts_out],
+        "parts": parts_out,
+        "socket_ids": [s["id"] for s in sockets_out],
+        "sockets": sockets_out,
+    }
+
+
+def write_vsvox_manifest(vsvox_path: str | Path, vsvox_bytes: bytes) -> dict[str, Any]:
+    """Write `<asset>.vsvox.json` sidecar manifest right beside `vsvox_path` and return its dict."""
+    import json as _json
+
+    vp = Path(vsvox_path)
+    manifest = build_vsvox_manifest(vsvox_bytes, filename=vp.name)
+    out_json = vp.parent / f"{vp.name}.json"
+    out_json.write_text(_json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest

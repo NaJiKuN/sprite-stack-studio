@@ -24,6 +24,7 @@ import inspect
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import zipfile
@@ -664,6 +665,12 @@ def _run_import_3d(argv: list[str]) -> int:
         f"{mstats.get('voxel_count', 0)} voxels) to {out_dir} in {elapsed_ms:.1f} ms "
         f"(VRAM est: {vram:.2f} MB)"
     )
+    if metadata.get("vsvox"):
+        vs_meta = metadata["vsvox"]
+        man_path = out_dir / str(vs_meta.get("manifest_file", ""))
+        if man_path.is_file():
+            print(f"[manifest] {man_path.name}:")
+            print(man_path.read_text(encoding="utf-8").strip())
     if metadata.get("gpu_warning"):
         print(f"[warn] GPU warning: {metadata['gpu_warning']}", file=sys.stderr)
 
@@ -675,10 +682,178 @@ def _run_import_3d(argv: list[str]) -> int:
     return 0
 
 
+def _build_import_vox_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py import-vox",
+        description="Convert MagicaVoxel .vox file (or directory of .vox files) into Path B .vsvox + .vsvox.json manifest.",
+    )
+    p.add_argument("vox_input", type=str, help="Path to a .vox file or a directory containing .vox files")
+    p.add_argument("--out", "-o", type=str, required=True, help="Output directory for exported .vsvox & manifest")
+    p.add_argument("--asset-id", type=str, default=None, help="Override asset ID (single file only)")
+    p.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
+    p.add_argument(
+        "--format",
+        type=str,
+        choices=["vsvox", "dual", "stack"],
+        default="vsvox",
+        help="Export mode (default: vsvox for lean game assets; use dual for Path A + Path B)",
+    )
+    p.add_argument(
+        "--precompute-df",
+        type=str,
+        choices=["on", "auto", "off"],
+        default="on",
+        help="Precompute Chebyshev L-inf df_zlib/grid_zlib inside .vsvox (default: on for <10ms Godot V8 load)",
+    )
+    p.add_argument(
+        "--sockets-json",
+        type=str,
+        default=None,
+        help="Optional JSON file containing a list of socket specs (or {sockets: [...], parts: [...]})",
+    )
+    p.add_argument("--mirror-x", action="store_true", help="Mirror the voxel volume along X before baking")
+    p.add_argument("--no-runtime", action="store_true", help="Omit JS/Godot adapter files from asset output dir")
+    p.add_argument("--include-adapters", action="store_true", help="Include runtime/godot adapters alongside asset export")
+    return p
+
+
+def _run_import_vox(argv: list[str]) -> int:
+    parser = _build_import_vox_parser()
+    args = parser.parse_args(argv)
+
+    src_path = Path(args.vox_input).expanduser().resolve()
+    if not src_path.exists():
+        print(f"[error] .vox path not found: {src_path}", file=sys.stderr)
+        return 1
+
+    vox_files: list[Path] = sorted(src_path.glob("*.vox")) if src_path.is_dir() else [src_path]
+    if not vox_files:
+        print(f"[error] No .vox files found in {src_path}", file=sys.stderr)
+        return 1
+
+    out_root = Path(args.out).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    sockets_list: list[dict[str, Any]] | None = None
+    asset_overrides: dict[str, Any] = {}
+    if args.sockets_json:
+        sp = Path(args.sockets_json).expanduser().resolve()
+        raw = json.loads(sp.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            sockets_list = raw
+        elif isinstance(raw, dict):
+            if isinstance(raw.get("sockets"), list):
+                sockets_list = raw["sockets"]
+            if isinstance(raw.get("parts"), list):
+                asset_overrides["parts"] = raw["parts"]
+
+    preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
+    include_rt = bool(args.include_adapters) and not bool(args.no_runtime)
+
+    for vf in vox_files:
+        t0 = time.perf_counter()
+        asset_id = _sanitize_id(args.asset_id if (len(vox_files) == 1 and args.asset_id) else vf.stem)
+        dest_dir = out_root if len(vox_files) == 1 else (out_root / asset_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        result = engine_pipeline.run_vox_pipeline(
+            vf,
+            pipeline_preset=preset,
+            asset_overrides=asset_overrides or None,
+            quality="bake",
+            mirror_x=bool(args.mirror_x),
+        )
+        metadata = engine_exporter.export_asset_bundle(
+            result["baked_parts"],
+            result["view_bundle"],
+            preset,
+            str(dest_dir),
+            asset_id,
+            include_runtime=include_rt,
+            include_godot_adapter=include_rt,
+            sockets=sockets_list,
+            export_format=args.format,
+            precompute_df=args.precompute_df,
+            has_true_underside=True,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        vs_meta = metadata.get("vsvox") or {}
+        print(
+            f"[import-vox] {vf.name} -> {dest_dir / str(vs_meta.get('file', asset_id + '.vsvox'))} "
+            f"({vs_meta.get('bytes', 0) / 1024.0:.2f} KB, {elapsed_ms:.1f} ms)"
+        )
+        man_path = dest_dir / str(vs_meta.get("manifest_file", ""))
+        if man_path.is_file():
+            print(man_path.read_text(encoding="utf-8").strip())
+
+    return 0
+
+
+def _build_install_sdk_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py install-sdk",
+        description="Install the self-contained Godot 4.3+ Path B Drop-In SDK (+ LLM_CONTRACT.md) into a game project.",
+    )
+    p.add_argument(
+        "--out",
+        "-o",
+        type=str,
+        required=True,
+        help="Destination folder inside your Godot game repo (e.g. ../my_rts_game/addons/voxel_path_b)",
+    )
+    p.add_argument(
+        "--clean",
+        action="store_true",
+        help="Remove stale SDK files in --out before copying fresh files",
+    )
+    return p
+
+
+def _run_install_sdk(argv: list[str]) -> int:
+    parser = _build_install_sdk_parser()
+    args = parser.parse_args(argv)
+
+    sdk_src = STUDIO_ROOT / "adapters" / "godot" / "voxel_path_b"
+    if not sdk_src.is_dir():
+        print(f"[error] Godot Path B SDK source not found: {sdk_src}", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out).expanduser().resolve()
+    if args.clean and out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    allowed_ext = {".gd", ".gdshader", ".glsl", ".md"}
+    copied: list[str] = []
+    for pf in sorted(sdk_src.rglob("*")):
+        if pf.is_file() and pf.suffix.lower() in allowed_ext:
+            rel = pf.relative_to(sdk_src)
+            dst = out_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pf, dst)
+            copied.append(str(rel).replace("\\", "/"))
+
+    rel_hint = out_dir.name
+    if out_dir.parent.name == "addons":
+        rel_hint = f"addons/{out_dir.name}"
+    print(f"[install-sdk] Installed VoxelStack Path B SDK v{APP_VERSION} ({len(copied)} files) -> {out_dir}")
+    for f in copied:
+        print(f"  + {f}")
+    print("\n--- Paste these 2 lines into your game repository's root AGENTS.md / CLAUDE.md ---")
+    print(f"- Voxel rendering & physics use the VoxelStack Path B Drop-In SDK at `{rel_hint}/`.")
+    print(f"- ALWAYS read `{rel_hint}/LLM_CONTRACT.md` BEFORE editing any scene, camera, unit, or shader.")
+    print("----------------------------------------------------------------------------------")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "import-3d":
         return _run_import_3d(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "import-vox":
+        return _run_import_vox(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "install-sdk":
+        return _run_install_sdk(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -707,7 +882,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_batch(args)
 
     parser.print_help()
-    print("\nSubcommands:\n  import-3d <bundle_dir> --out <dir> [--preset armor] [--slices 36]")
+    print(
+        "\nSubcommands:\n"
+        "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
+        "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
+        "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean]"
+    )
     return 1
 
 

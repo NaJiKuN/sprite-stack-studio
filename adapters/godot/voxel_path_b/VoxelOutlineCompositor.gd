@@ -9,7 +9,8 @@ extends CompositorEffect
 ## - Full Z=0 ground contact outline
 ## - 0 seam lines between articulated parts of the same unit
 ## - 0 interior stepped-building lines
-## - Bright green highlight on selected unit (EntityID == 255)
+## - Bright green highlight on selected units (7-bit slot 1..127 + bit 7 = 128 select flag)
+## - Depth-directed separation (`buffers.get_depth_layer`) never eats front units or selected halos!
 
 @export_range(0, 2, 1) var outline_mode: int = 1 # 0=Off, 1=4-neighbor, 2=8-neighbor
 @export var outline_color: Color = Color(0.05, 0.06, 0.09, 0.88)
@@ -96,9 +97,11 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		return
 
 	var view_count: int = buffers.get_view_count()
+	var is_rev_z: int = 1 if RenderingServer.get_current_rendering_method().to_lower() != "gl_compatibility" else 0
 	for view in range(view_count):
 		var color_img: RID = buffers.get_color_layer(view)
-		if not color_img.is_valid():
+		var depth_img: RID = buffers.get_depth_layer(view)
+		if not color_img.is_valid() or not depth_img.is_valid():
 			continue
 
 		var u0 := RDUniform.new()
@@ -112,10 +115,16 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		u1.add_id(_sampler_rid)
 		u1.add_id(eid_rd)
 
-		var uset: RID = _rd.uniform_set_create([u0, u1], _shader_rid, 0)
+		var u2 := RDUniform.new()
+		u2.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+		u2.binding = 2
+		u2.add_id(_sampler_rid)
+		u2.add_id(depth_img)
+
+		var uset: RID = _rd.uniform_set_create([u0, u1, u2], _shader_rid, 0)
 
 		var sp := StreamPeerBuffer.new()
-		sp.put_32(sz.x); sp.put_32(sz.y); sp.put_32(outline_mode); sp.put_32(0)
+		sp.put_32(sz.x); sp.put_32(sz.y); sp.put_32(outline_mode); sp.put_32(is_rev_z)
 		sp.put_float(outline_color.r); sp.put_float(outline_color.g); sp.put_float(outline_color.b); sp.put_float(outline_color.a)
 		sp.put_float(select_color.r); sp.put_float(select_color.g); sp.put_float(select_color.b); sp.put_float(select_color.a)
 		var pc_bytes: PackedByteArray = sp.data_array

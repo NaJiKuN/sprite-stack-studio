@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from engine.maps import compute_sdf_normals
-from engine.vsvox import VsvoxPartData, encode_vsvox
+from engine.vsvox import VsvoxPartData, encode_vsvox, write_vsvox_manifest
 
 
 def _camo_grizzly(x: int, y: int, z: int, base_rgb: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -342,7 +342,11 @@ def main() -> None:
         data = fn()
         target = out_dir / fname
         target.write_bytes(data)
-        print(f"Wrote {target.relative_to(REPO_ROOT)} ({len(data) / 1024.0:.2f} KB)")
+        man = write_vsvox_manifest(target, data)
+        print(
+            f"Wrote {target.relative_to(REPO_ROOT)} ({len(data) / 1024.0:.2f} KB) "
+            f"| parts={man['part_ids']} sockets={man['socket_ids']}"
+        )
 
 
 if __name__ == "__main__":

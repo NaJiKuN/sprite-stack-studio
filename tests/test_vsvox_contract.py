@@ -465,6 +465,169 @@ class TestVsvoxContract(unittest.TestCase):
             self.assertEqual(rv.status_code, 200)
             self.assertEqual(rv.content[:4], b"VSVX")
 
+    def test_cli_import_vox_manifest_and_install_sdk_godot_isolation(self) -> None:
+        """Drop-In SDK Gate: cli.py import-vox + .vsvox.json + install-sdk isolated Godot 4 headless run."""
+        import json
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        def _make_tiny_vox() -> bytes:
+            # Valid MagicaVoxel VOX 150 binary (8x8x6 solid armor block)
+            sx, sy, sz = 8, 8, 6
+            voxels = bytearray()
+            cnt = 0
+            for z in range(sz):
+                for y in range(1, sy - 1):
+                    for x in range(1, sx - 1):
+                        voxels.extend((x, y, z, 22))  # palette index 22
+                        cnt += 1
+            size_payload = struct.pack("<3I", sx, sy, sz)
+            xyzi_payload = struct.pack("<I", cnt) + bytes(voxels)
+            size_chunk = b"SIZE" + struct.pack("<II", len(size_payload), 0) + size_payload
+            xyzi_chunk = b"XYZI" + struct.pack("<II", len(xyzi_payload), 0) + xyzi_payload
+            children = size_chunk + xyzi_chunk
+            main_chunk = b"MAIN" + struct.pack("<II", 0, len(children)) + children
+            return b"VOX " + struct.pack("<I", 150) + main_chunk
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            vox_file = td_path / "mini_tank.vox"
+            vox_file.write_bytes(_make_tiny_vox())
+
+            game_root = td_path / "clean_game_project"
+            assets_out = game_root / "assets"
+            sdk_out = game_root / "addons" / "voxel_path_b"
+
+            # 1. Run `cli.py import-vox` -> verify .vsvox + .vsvox.json manifest!
+            r_vox = subprocess.run(
+                [sys.executable, str(repo_root / "cli.py"), "import-vox", str(vox_file), "--out", str(assets_out), "--preset", "armor"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_vox.returncode, 0, f"import-vox failed:\n{r_vox.stdout}\n{r_vox.stderr}")
+            vsvox_out = assets_out / "mini_tank.vsvox"
+            man_out = assets_out / "mini_tank.vsvox.json"
+            self.assertTrue(vsvox_out.is_file(), "import-vox did not write mini_tank.vsvox")
+            self.assertTrue(man_out.is_file(), "import-vox did not write mini_tank.vsvox.json")
+            manifest = json.loads(man_out.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["part_ids"], ["base_hull"])
+            self.assertTrue(manifest["has_precomputed_df"])
+            self.assertTrue(manifest["has_true_underside"])
+
+            # 2. Run `cli.py install-sdk` into non-standard `res://addons/voxel_path_b/` path!
+            r_sdk = subprocess.run(
+                [sys.executable, str(repo_root / "cli.py"), "install-sdk", "--out", str(sdk_out), "--clean"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_sdk.returncode, 0, f"install-sdk failed:\n{r_sdk.stdout}\n{r_sdk.stderr}")
+            for req in (
+                "LLM_CONTRACT.md",
+                "VoxelViewportRig.gd",
+                "VoxelWorldBatch3D.gd",
+                "HeightMapTerrain.gd",
+                "ChassisSpringODE.gd",
+                "terrain_pixel.gdshader",
+                "voxel_strategic_icon.gdshader",
+                "rd/voxel_bake_impostor.glsl",
+                "rd/voxel_outline_comp.glsl",
+            ):
+                self.assertTrue((sdk_out / req).is_file(), f"Missing installed SDK file: {req}")
+            # Zero hardcoded `res://` paths inside any installed SDK script/shader!
+            for pf in sdk_out.rglob("*"):
+                if pf.is_file() and pf.suffix in (".gd", ".gdshader", ".glsl"):
+                    self.assertNotIn("res://", pf.read_text(encoding="utf-8"), f"Hardcoded res:// found in {pf.name}")
+
+            # LLM_CONTRACT.md MUST stay strictly <= 150 lines (simplicity discipline!)
+            contract_lines = (sdk_out / "LLM_CONTRACT.md").read_text(encoding="utf-8").splitlines()
+            self.assertLessEqual(
+                len(contract_lines), 150, f"LLM_CONTRACT.md exceeded 150-line cap ({len(contract_lines)} lines)"
+            )
+
+            # 3. Boot a COMPLETELY ISOLATED Godot 4 project (no vertical_slice/, mounted at addons/voxel_path_b/)
+            # using a real main_scene + mandatory [rendering] block + literal `--headless --quit-after 3`!
+            godot_bin = shutil.which("godot") or ("/usr/local/bin/godot" if Path("/usr/local/bin/godot").is_file() else None)
+            if godot_bin:
+                (game_root / "project.godot").write_text(
+                    'config_version=5\n\n'
+                    '[application]\n'
+                    'config/name="IsolatedSDKSmoke"\n'
+                    'run/main_scene="res://main.tscn"\n\n'
+                    '[rendering]\n'
+                    'renderer/rendering_method="forward_plus"\n'
+                    'textures/canvas_textures/default_texture_filter=0\n'
+                    'anti_aliasing/quality/msaa_3d=0\n'
+                    'anti_aliasing/quality/screen_space_aa=0\n',
+                    encoding="utf-8",
+                )
+                (game_root / "main.gd").write_text(
+                    'extends Control\n'
+                    'const _Rig := preload("res://addons/voxel_path_b/VoxelViewportRig.gd")\n'
+                    'const _Terrain := preload("res://addons/voxel_path_b/HeightMapTerrain.gd")\n'
+                    'const _ODE := preload("res://addons/voxel_path_b/ChassisSpringODE.gd")\n'
+                    'var rig: Control\n'
+                    'var terrain: MeshInstance3D\n'
+                    'var ode := _ODE.new()\n'
+                    'var frames_ran: int = 0\n'
+                    'func _ready() -> void:\n'
+                    '\tset_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)\n'
+                    '\trig = _Rig.new()\n'
+                    '\tadd_child(rig)\n'
+                    '\tterrain = _Terrain.new()\n'
+                    '\trig.attach_terrain(terrain)\n'
+                    '\trig.batch.register_vsvox_asset("mini", "res://assets/mini_tank.vsvox")\n'
+                    '\tvar sch: Dictionary = rig.batch.get_asset_schema("mini")\n'
+                    '\tif sch["part_ids"] != ["base_hull"]:\n'
+                    '\t\tpush_error("BAD_PART_IDS"); get_tree().quit(2); return\n'
+                    '\trig.set_camera(Vector3.ZERO, 0.0, 1.0, 42.8)\n'
+                    'func _physics_process(delta: float) -> void:\n'
+                    '\tode.step_physics(delta, Callable(terrain, "sample_height"))\n'
+                    'func _process(delta: float) -> void:\n'
+                    '\tframes_ran += 1\n'
+                    '\tvar ent: Dictionary = ode.to_batch_entity("u1", "mini")\n'
+                    '\tvar tel: Dictionary = rig.render_frame([ent], {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, minf(delta, 0.05))\n'
+                    '\tif frames_ran == 2:\n'
+                    '\t\tvar aud: Dictionary = rig.run_scene_audit([ent], {"sun_az_deg": 315.0, "sun_el_deg": 52.0})\n'
+                    '\t\tif not bool(aud["ok"]):\n'
+                    '\t\t\tpush_error("AUDIT_FAIL: " + str(aud["issues"])); get_tree().quit(4); return\n'
+                    '\t\tprint("ISOLATED_SDK_AUDIT_OK parts=", int(tel["parts_visible"]), " frames=", frames_ran)\n',
+                    encoding="utf-8",
+                )
+                (game_root / "main.tscn").write_text(
+                    '[gd_scene load_steps=2 format=3]\n\n'
+                    '[ext_resource type="Script" path="res://main.gd" id="1"]\n\n'
+                    '[node name="Main" type="Control"]\n'
+                    'layout_mode = 3\n'
+                    'anchors_preset = 15\n'
+                    'script = ExtResource("1")\n',
+                    encoding="utf-8",
+                )
+                env = dict(os.environ)
+                env["GODOT_SILENCE_ROOT_WARNING"] = "1"
+                r_gd = subprocess.run(
+                    [godot_bin, "--headless", "--quit-after", "3", "--path", str(game_root)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=20,
+                    check=False,
+                )
+                combined = r_gd.stdout + "\n" + r_gd.stderr
+                self.assertEqual(r_gd.returncode, 0, f"Isolated Godot --quit-after 3 failed:\n{combined}")
+                self.assertIn("ISOLATED_SDK_AUDIT_OK", r_gd.stdout)
+                self.assertNotIn("SCRIPT ERROR", combined)
+                self.assertNotIn("SHADER ERROR", combined)
+                self.assertNotIn("[VoxelWorldBatch3D]", combined)
+
 
 if __name__ == "__main__":
     unittest.main()
