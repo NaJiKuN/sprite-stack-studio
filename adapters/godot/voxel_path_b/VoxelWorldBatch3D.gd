@@ -358,6 +358,9 @@ static func compute_sun_shadow_bounds(p: Dictionary, can_dz: float, sun_rel_yaw_
 
 
 func _load_shaders() -> void:
+	if _raymarch_shader != null and _impostor_shader != null and _entity_id_shader != null and _icon_shader != null:
+		return
+	_is_reversed_z = detect_reversed_z()
 	var base_dir: String = (get_script() as Script).resource_path.get_base_dir()
 	_raymarch_shader = _load_shader_safe(base_dir.path_join("voxel_raymarch.gdshader"))
 	_impostor_shader = _load_shader_safe(base_dir.path_join("voxel_impostor.gdshader"))
@@ -454,6 +457,8 @@ func _on_create_impostor_page(page_id: int) -> Dictionary:
 func _ensure_impostor_page_batch(page_id: int, page: Dictionary) -> void:
 	if _imp_batches.has(page_id):
 		return
+	if _impostor_shader == null:
+		_load_shaders()
 	var quad := QuadMesh.new()
 	quad.size = Vector2(1.0, 1.0)
 
@@ -794,6 +799,8 @@ func get_entity_pick_bounds_vs(entity: Dictionary) -> Dictionary:
 
 
 func _ensure_obb_batches(asset_id: String, decoded: Dictionary) -> void:
+	if _raymarch_shader == null:
+		_load_shaders()
 	var parts: Array = decoded.get("parts", [])
 	var can_dz: float = float(decoded.get("canonical_dz", 1.0))
 	var mat_lut: Array = decoded.get("material_lut", [])

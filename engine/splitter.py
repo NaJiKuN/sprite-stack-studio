@@ -159,17 +159,22 @@ def _apply_contact_footprint_inpaint(
     team_rgba: np.ndarray,
     ao: np.ndarray,
     normal_convention: str = "opengl",
-) -> None:
+) -> np.ndarray:
     """Cap and inpaint ONLY the contact footprint where cut parts sit directly on base_hull.
 
     Guarantees:
     - ZERO floating discs over empty air under overhanging gun barrels or rotor blades.
     - ZERO hollow alpha=0 holes under turret collars (even when shell_hollow was enabled).
     - Smooth multi-ring boundary diffusion from intact surrounding hull roof pixels.
+
+    Returns:
+        Boolean mask (Z, D, W) of ALL voxels modified by inpainting (`direct_contact | hollow_cap | reinforce`)
+        so callers can update `albedo_ao_rgb` and `material_ids` on solid AND hollowed hulls alike.
     """
     Z, D, W = occ_base.shape
+    inpainted_mask = np.zeros((Z, D, W), dtype=bool)
     if Z < 2:
-        return
+        return inpainted_mask
 
     up_normal = (
         np.array([128, 127, 255, 255], dtype=np.uint8)
@@ -269,6 +274,7 @@ def _apply_contact_footprint_inpaint(
         team_rgba[z, contact_z, 3] = t_vals
 
         ao[z, contact_z] = np.where(ring_dist[contact_z] == 1, 0.84, 0.90).astype(np.float32)
+        inpainted_mask[z, contact_z] = True
 
         # Reinforce cap to 2 voxels thick at z - 1 strictly inside enclosed hull interior
         if z > 0:
@@ -288,6 +294,9 @@ def _apply_contact_footprint_inpaint(
                 team_rgba[z - 1, reinforce, 2] = rt
                 team_rgba[z - 1, reinforce, 3] = rt
                 ao[z - 1, reinforce] = 0.85
+                inpainted_mask[z - 1, reinforce] = True
+
+    return inpainted_mask
 
 
 def _crop_part_to_baked(
@@ -520,13 +529,15 @@ def split_and_inpaint_parts(
     # Copy maps for base_hull so inpainting never mutates full_maps or cut parts
     base_lit = color_lit.copy()
     base_unlit = color_unlit.copy()
+    base_albedo_ao = albedo_ao_rgb.copy() if albedo_ao_rgb is not None else None
+    base_mat_ids = material_ids.copy() if material_ids is not None else None
     base_norm = normal_rgba.copy()
     base_emis = emissive_rgba.copy()
     base_team = team_rgba.copy()
     base_ao = ao.copy()
 
     if under_cut_inpaint and claimed.any() and occ_base.any():
-        _apply_contact_footprint_inpaint(
+        inpainted_mask = _apply_contact_footprint_inpaint(
             occ_base=occ_base,
             claimed=claimed,
             region_union=region_union,
@@ -544,6 +555,28 @@ def split_and_inpaint_parts(
             tm_b = base_team[occ_base, 3].astype(np.float32) / np.float32(255.0)
             base_lit[occ_base, :3] = snap_rgb_pts_oklab(base_lit[occ_base, :3], palette_colors, em_pts=em_b, tm_pts=tm_b)
             base_unlit[occ_base, :3] = snap_rgb_pts_oklab(base_unlit[occ_base, :3], palette_colors, em_pts=em_b, tm_pts=tm_b)
+
+        # Update BOTH solid-hull `direct_contact` AND `hollow_cap`/`reinforce` voxels in base_albedo_ao & base_mat_ids!
+        if inpainted_mask.any():
+            if base_albedo_ao is not None:
+                ao_str = float(preset.get("ao_strength", 0.35))
+                em_in = base_emis[inpainted_mask, 3].astype(np.float32) * np.float32(1.0 / 255.0)
+                eff_ao = 1.0 - (1.0 - em_in) * ao_str * (1.0 - np.clip(base_ao[inpainted_mask], 0.0, 1.0))
+                in_rgb = np.clip(
+                    np.round(base_unlit[inpainted_mask, :3].astype(np.float32) * eff_ao[:, None]),
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
+                base_albedo_ao[inpainted_mask, :3] = in_rgb
+                if base_albedo_ao.ndim == 4 and base_albedo_ao.shape[-1] >= 4:
+                    base_albedo_ao[inpainted_mask, 3] = 255
+            if base_mat_ids is not None:
+                donor_mat_mask = occ_base & (~inpainted_mask)
+                if donor_mat_mask.any():
+                    dom_mat = int(np.bincount(base_mat_ids[donor_mat_mask].astype(np.int32), minlength=16).argmax())
+                else:
+                    dom_mat = 0
+                base_mat_ids[inpainted_mask] = np.uint8(dom_mat)
 
     base_baked = _crop_part_to_baked(
         part_id="base_hull",
@@ -565,8 +598,8 @@ def split_and_inpaint_parts(
         frame_count=1,
         slices_per_frame=0,
         source_kind="cut_part",
-        albedo_ao_map=albedo_ao_rgb,
-        material_ids_map=material_ids,
+        albedo_ao_map=base_albedo_ao,
+        material_ids_map=base_mat_ids,
         caster_layer_default=caster_layer,
     )
     result: list[BakedPart] = [base_baked]
