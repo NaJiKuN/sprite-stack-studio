@@ -667,6 +667,65 @@ def build_mech_walker_v14() -> bytes:
     return compiled_csg_to_vsvox_bytes(bundle, ao_strength=0.30, normal_sigma=0.90, precompute_df="on", has_true_underside=True)
 
 
+def build_bridge_arch() -> bytes:
+    """96x32x26 Vaulted Stone/Steel Overpass Bridge (`bridge_arch.vsvox`) for Layered Bridges (v1.4.3):
+    - Grounded stone abutments at X in [0..14] & [82..96], open vaulted arch clearance z in [0..20] underneath!
+    - Solid road deck at z in [20..24] (`deck_z = 24.0`), low stone/steel parapets z in [24..26], `has_true_underside=True`.
+    """
+    W, D, Z = 96, 32, 26
+    A = _make_part(W, D, Z)
+    STONE_DARK = (86, 90, 96)
+    STONE_MID = (124, 128, 134)
+    STONE_LIGHT = (158, 162, 166)
+    ROAD_DARK = (54, 58, 64)
+    ROAD_MID = (74, 78, 86)
+    STRIPE_YELLOW = (224, 182, 42)
+    STEEL_TRIM = (62, 70, 82)
+
+    # 1. Grounded left & right masonry abutments + piers
+    _box(A, 0, 14, 1, 31, 0, 24, STONE_MID, mat=6, mottle=True)
+    _box(A, 82, 96, 1, 31, 0, 24, STONE_MID, mat=6, mottle=True)
+    _box(A, 12, 18, 0, 32, 0, 8, STONE_DARK, mat=6)
+    _box(A, 78, 84, 0, 32, 0, 8, STONE_DARK, mat=6)
+
+    # 2. Vaulted structural stone arch span (clearance z < 19 in center so tanks/boats pass underneath!)
+    cx_arch = 48.0
+    for x in range(14, 82):
+        u = abs(float(x) + 0.5 - cx_arch) / 34.0
+        arch_bot = int(round(18.0 - 14.0 * (u * u)))
+        arch_bot = max(4, min(19, arch_bot))
+        # Structural arch soffit & spandrel walls
+        _box(A, x, x + 1, 2, 30, arch_bot, 20, STONE_DARK if arch_bot < 16 else STONE_MID, mat=6, mottle=True)
+        # Ribbed stone trim on outer faces
+        _box(A, x, x + 1, 1, 3, max(4, arch_bot - 1), 22, STONE_LIGHT, mat=6)
+        _box(A, x, x + 1, 29, 31, max(4, arch_bot - 1), 22, STONE_LIGHT, mat=6)
+
+    # 3. Roadway deck (z = 20..24 -> deck_z = 24.0) with asphalt & dashed centerline
+    _box(A, 0, 96, 2, 30, 20, 24, ROAD_MID, mat=6)
+    _box(A, 0, 96, 4, 28, 22, 24, ROAD_DARK, mat=6)
+    for sx in range(4, 92, 10):
+        _box(A, sx, min(94, sx + 5), 15, 17, 23, 24, STRIPE_YELLOW, mat=14)
+
+    # 4. Crisp 2-vox side curb parapets & corner steel bollards (z = 24..26)
+    _box(A, 0, 96, 1, 3, 24, 26, STONE_LIGHT, mat=6)
+    _box(A, 0, 96, 29, 31, 24, 26, STONE_LIGHT, mat=6)
+    for bx in (2, 24, 47, 70, 92):
+        _box(A, bx, bx + 2, 1, 3, 24, 26, STEEL_TRIM, mat=2)
+        _box(A, bx, bx + 2, 29, 31, 24, 26, STEEL_TRIM, mat=2)
+
+    return encode_vsvox(
+        parts=[
+            _to_part("bridge-span", -1, A, (48.0, 16.0, 0.0), (0.0, 0.0, 0.0), sigma=0.9),
+        ],
+        canonical_size=(W, D, Z),
+        canonical_dz=1.0,
+        default_elev_deg=42.8,
+        sockets=[],
+        precompute_df="on",
+        has_true_underside=True,
+    )
+
+
 def main() -> None:
     out_dir = REPO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -677,6 +736,7 @@ def main() -> None:
         ("power_factory_128.vsvox", build_power_factory_128),
         ("trooper.vsvox", build_trooper_v14),
         ("mech_walker.vsvox", build_mech_walker_v14),
+        ("bridge_arch.vsvox", build_bridge_arch),
     ]:
         data = fn()
         target = out_dir / fname

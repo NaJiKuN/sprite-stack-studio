@@ -837,6 +837,57 @@ func register_vsvox_asset(asset_id: String, path: String) -> Dictionary:
 	return decoded
 
 
+## Copy-on-First-Carve registration: clones `base_asset_id` into isolated mutable `inst_id` sharing
+## `skin_tex0`/`skin_tex1`/`sockets`/`material_lut` zero-copy with its own `RGBA8` (`grid_mode = 1`) Texture3D!
+func register_destructible_clone(
+	base_asset_id: String,
+	inst_id: String,
+	part_idx: int,
+	destr_tex_state: Dictionary,
+	fallback_tex3d: Texture3D = null
+) -> Dictionary:
+	if not _assets.has(base_asset_id):
+		return {}
+	var src: Dictionary = _assets[base_asset_id]
+	var cloned: Dictionary = src.duplicate(false)
+	var src_parts: Array = src.get("parts", [])
+	var new_parts: Array[Dictionary] = []
+	for pi in range(src_parts.size()):
+		var pd: Dictionary = (src_parts[pi] as Dictionary).duplicate(false)
+		if pi == part_idx:
+			pd["grid_mode"] = 1
+			if not destr_tex_state.is_empty() and destr_tex_state.has("wrapper"):
+				pd["grid_tex3d"] = destr_tex_state["wrapper"]
+				pd["destr_tex_state"] = destr_tex_state
+			elif fallback_tex3d != null:
+				pd["grid_tex3d"] = fallback_tex3d
+		new_parts.append(pd)
+	cloned["parts"] = new_parts
+	cloned["_is_destructible_clone"] = true
+	_assets[inst_id] = cloned
+	_ensure_obb_batches(inst_id, cloned)
+	return cloned
+
+
+func unregister_destructible_clone(inst_id: String) -> void:
+	if not _assets.has(inst_id):
+		return
+	impostor_lru.invalidate_prefix("imp|%s|" % inst_id)
+	shadow_lru.invalidate_prefix("shd|%s|" % inst_id)
+	var prefix_b := "%s|" % inst_id
+	var drop_b: Array[String] = []
+	for bk in _obb_batches.keys():
+		if str(bk).begins_with(prefix_b):
+			drop_b.append(str(bk))
+	for bk in drop_b:
+		var rec: Dictionary = _obb_batches[bk]
+		for nk in ["mmi", "mmi_id", "mmi_refl"]:
+			if rec.get(nk, null) != null and is_instance_valid(rec[nk]):
+				(rec[nk] as Node).queue_free()
+		_obb_batches.erase(bk)
+	_assets.erase(inst_id)
+
+
 ## Warn-once debug diagnostics (`OS.is_debug_build()`) so typos in asset_id / part_id / entity id
 ## fail loudly with exact valid names instead of silently rendering invisible or frozen units.
 func _warn_once(warn_key: String, msg: String) -> void:
@@ -1253,6 +1304,7 @@ func prewarm_clip(asset_id: String, clip_name: String, elev_deg: float = -1.0, f
 							"center_x": float(ib["center_x"]), "center_y": float(ib["center_y"]),
 							"z_min_local": float(slot["z_min_phys"]),
 							"elev_rad": elev_rad, "rel_yaw_rad": snapped_rad,
+							"interior_rgb": p.get("interior_rgb", Color(0.28, 0.30, 0.33, 1.0)),
 						})
 	if rd_baker != null and rd_baker.is_rd_available() and baked > 0:
 		rd_baker.flush_render_thread()
@@ -1762,6 +1814,8 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 	var cam_turning: bool = bool(camera.get("is_turning", false))
 	var force_raymarch: bool = bool(camera.get("force_raymarch", false)) or (rd_baker == null or not rd_baker.is_rd_available())
 	var simulate_rd_for_tests: bool = bool(camera.get("simulate_rd_resident", false))
+	var terrain_node = camera.get("terrain_node", null)
+	var has_terr_h: bool = terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("sample_height")
 	if simulate_rd_for_tests:
 		force_raymarch = false
 
@@ -1921,6 +1975,12 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			if casts_shd and bool(shd_cull["visible"]):
 				var is_elev: bool = int(ent.get("caster_layer", p["caster_layer_default"])) == 1
 				var alt_world: float = (w_pos.z + 2.0) if is_elev else 0.0
+				if pose.has("shadow_caster_z_override") or ent.has("shadow_caster_z_override"):
+					alt_world = float(pose.get("shadow_caster_z_override", ent.get("shadow_caster_z_override", 0.0)))
+				elif not is_elev and has_terr_h:
+					var th_s: float = float(terrain_node.call("sample_height", w_pos.x, w_pos.y))
+					if w_pos.z > th_s + 4.0:
+						alt_world = w_pos.z + 2.0
 				var sun_rel_yaw: float = float(node["world_yaw_rad"]) - sun_az_rad
 				var shd_n_fac: int = 96 if is_static else (16 if p_fc > 1 else 48)
 				var q_shd: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(sun_rel_yaw, shd_n_fac)
@@ -1997,14 +2057,18 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				"p_dmg": clampf(float(pose.get("damage_level", ent_dmg)), 0.0, 1.0),
 			})
 
-		# v1.4.0 Hill-Locked Ground Contact AO (skip blueprints & deeply cloaked units!)
+		# v1.4.0 Hill-Locked Ground Contact AO (skip blueprints, deeply cloaked, & elevated bridge units!)
 		if ent_visible_any and not is_blueprint and ent_stealth <= 0.5 and not hier.is_empty():
 			var root_n: Dictionary = hier[0]
 			var root_p: Dictionary = root_n["part"]
 			var is_elev_ent: bool = int(ent.get("caster_layer", root_p["caster_layer_default"])) == 1
-			var want_ao: bool = bool(ent.get("contact_ao", not is_elev_ent))
-			if want_ao and not is_elev_ent:
-				var rp_pos: Vector3 = root_n["world_pos"]
+			var rp_pos: Vector3 = root_n["world_pos"]
+			var above_terrain: bool = bool(ent.get("on_platform", false))
+			if (not above_terrain) and (not is_elev_ent) and has_terr_h:
+				var th_ao: float = float(terrain_node.call("sample_height", rp_pos.x, rp_pos.y))
+				above_terrain = rp_pos.z > th_ao + 4.0
+			var want_ao: bool = bool(ent.get("contact_ao", (not is_elev_ent) and (not above_terrain)))
+			if want_ao and (not is_elev_ent) and (not above_terrain):
 				var rf_idx: int = int(root_n.get("frame_idx", 0))
 				var rgsz: Vector3i = root_p["grid_size"]
 				var rfb_arr: Array = root_p.get("frame_bounds", [])
@@ -2048,7 +2112,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				ss["shd_offset_v"] = float(sb["offset_v"])
 				shadow_lru.record_bake_duration(0.05)
 				if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
-					rd_baker.queue_shadow_bake({
+					var shd_job := {
 						"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
 						"grid_size": gsz, "grid_mode": int(p["grid_mode"]),
 						"frame_z_offset": sf_i * gsz.z,
@@ -2059,7 +2123,10 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 						"center_y": float(ss["cell_h"]) * 0.5 - float(sb["offset_v"]),
 						"sun_rel_yaw_rad": s_rad,
 						"sun_elev_rad": sun_el_rad,
-					})
+					}
+					if p.has("destr_tex_state"):
+						shd_job["destr_tex_state"] = p["destr_tex_state"]
+					rd_baker.queue_shadow_bake(shd_job)
 
 	# Emit all shadow quads now that Pass 2 shadow bakes are resident!
 	for se in shd_emit_list:
@@ -2140,7 +2207,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
 					var piv_bake: Vector3 = (p["pivot_xyz"] as Vector3) + Vector3(c_loc.x, c_loc.y, c_loc.z / maxf(1e-4, cdz))
 					var page_h: Dictionary = impostor_lru.pages[int(sl["page_id"])]["gpu_handle"]
-					rd_baker.queue_impostor_bake({
+					var imp_job := {
 						"page": page_h,
 						"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
 						"skin0_rid": (p["skin_tex0"] as Texture2D).get_rid(),
@@ -2153,7 +2220,11 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 						"center_x": float(ib["center_x"]), "center_y": float(ib["center_y"]),
 						"z_min_local": float(sl["z_min_phys"]),
 						"elev_rad": elev_rad, "rel_yaw_rad": s_rad,
-					})
+						"interior_rgb": p.get("interior_rgb", Color(0.28, 0.30, 0.33, 1.0)),
+					}
+					if p.has("destr_tex_state"):
+						imp_job["destr_tex_state"] = p["destr_tex_state"]
+					rd_baker.queue_impostor_bake(imp_job)
 
 	# Prune stale keys from _imp_miss_first_frame that are no longer requested
 	if not _imp_miss_first_frame.is_empty():
@@ -2258,9 +2329,10 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 	# Bulk push all MultiMesh buffers via RenderingServer.multimesh_set_buffer (20 floats/inst, Trap #3!)
 	var t_pack0: int = Time.get_ticks_usec()
 	var dc_obb: int = 0
+	var dc_destr: int = 0
 	var dc_imp: int = 0
 	var dc_icons: int = 0
-	# Synchronize exactly with Ortho Camera3D (cam_dist=512, near=1, far=2048) so GPUParticles3D & terrain match 1:1!
+	# Synchronize exactly with Ortho Camera3D (cam_dist=1024, near=1, far=3072) so GPUParticles3D & terrain match 1:1!
 	var depth_range: Vector2 = camera.get("depth_range", Vector2(-2048.0, 1023.0))
 
 	for bkey in obb_buckets.keys():
@@ -2278,6 +2350,9 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			(rec["mmi_id"] as MultiMeshInstance3D).visible = cnt > 0
 		if cnt > 0:
 			dc_obb += 1
+			var aid_b: String = str(bkey).split("|")[0]
+			if _assets.has(aid_b) and bool((_assets[aid_b] as Dictionary).get("_is_destructible_clone", false)):
+				dc_destr += 1
 			_sync_shader_params(rec["mat"], cam_center_vs, cam_right_vs, cam_to_cam_vs, cam_yaw_rad, elev_rad, depth_range, sun_dir_vr, lighting, shadow_layout)
 			if rec["mat_id"] != null:
 				_sync_id_params(rec["mat_id"], cam_center_vs, cam_to_cam_vs, elev_rad, depth_range)
@@ -2326,6 +2401,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 	last_telemetry = {
 		"draw_calls_impostor": dc_imp,
 		"draw_calls_obb": dc_obb,
+		"draw_calls_destructible": dc_destr,
 		"draw_calls_icons": dc_icons,
 		"draw_calls_total": dc_imp + dc_obb + dc_icons + 2,
 		"parts_visible": parts_visible,

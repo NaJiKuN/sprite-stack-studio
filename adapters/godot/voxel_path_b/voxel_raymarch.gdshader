@@ -274,6 +274,7 @@ void fragment() {
 	bool is_interior = false;
 	int skin_idx = -1;
 	vec3 face_n = vec3(0.0, 0.0, 1.0);
+	ivec3 hit_cell = ivec3(0);
 	float t = max(0.0, t_enter);
 
 	// Phase 5C Pre-DDA Half-Space Waterline Clip (clips ray entry at z_world >= u_water_clip_z
@@ -302,9 +303,9 @@ void fragment() {
 		ivec3 step_dir = ivec3(d.x >= 0.0 ? 1 : -1, d.y >= 0.0 ? 1 : -1, d.z >= 0.0 ? 1 : -1);
 		ivec3 c = clamp(ivec3(floor(o_g + t * d)), ivec3(0), dims - ivec3(1));
 		if (t_enter > 0.0 && enter_axis >= 0) {
-			if (enter_axis == 0) c.x = (step_dir.x > 0) ? 0 : (dims.x - 1);
-			else if (enter_axis == 1) c.y = (step_dir.y > 0) ? 0 : (dims.y - 1);
-			else if (enter_axis == 2) c.z = (step_dir.z > 0) ? 0 : (dims.z - 1);
+			if (enter_axis == 0) { c.x = (step_dir.x > 0) ? 0 : (dims.x - 1); face_n = vec3(-float(step_dir.x), 0.0, 0.0); }
+			else if (enter_axis == 1) { c.y = (step_dir.y > 0) ? 0 : (dims.y - 1); face_n = vec3(0.0, -float(step_dir.y), 0.0); }
+			else if (enter_axis == 2) { c.z = (step_dir.z > 0) ? 0 : (dims.z - 1); face_n = vec3(0.0, 0.0, -float(step_dir.z)); }
 		}
 
 		vec3 next_b = vec3(
@@ -326,8 +327,8 @@ void fragment() {
 		for (int iter = 0; iter < 384; iter++) {
 			if (c.x < 0 || c.x >= dims.x || c.y < 0 || c.y >= dims.y || c.z < 0 || c.z >= dims.z) break;
 			ivec2 cell = decode_grid_cell(c);
-			if (cell.x == 2) { hit = true; skin_idx = cell.y; break; }
-			if (cell.x == 0) { hit = true; is_interior = true; break; }
+			if (cell.x == 2) { hit = true; skin_idx = cell.y; hit_cell = c; break; }
+			if (cell.x == 0) { hit = true; is_interior = true; hit_cell = c; break; }
 
 			int dist = cell.y;
 			if (dist >= 2) {
@@ -425,7 +426,28 @@ void fragment() {
 		float em_w = 0.0;
 		int mat_id = 0;
 
-		if (!is_interior) {
+		if (is_interior) {
+			// Exact parity with rd/voxel_bake_impostor.glsl: 4-tap local u_grid3d cavity AO + scorch!
+			ivec3 fn_i = ivec3(round(face_n));
+			ivec3 c_front = hit_cell + fn_i;
+			ivec3 t1 = (abs(face_n.x) > 0.5) ? ivec3(0, 1, 0) : ivec3(1, 0, 0);
+			ivec3 t2 = (abs(face_n.z) > 0.5) ? ivec3(0, 1, 0) : ivec3(0, 0, 1);
+			float occ = 0.0;
+			ivec3 nbs[4] = ivec3[4](c_front + t1, c_front - t1, c_front + t2, c_front - t2);
+			for (int ni = 0; ni < 4; ni++) {
+				ivec3 nb = nbs[ni];
+				if (nb.x >= 0 && nb.x < dims.x && nb.y >= 0 && nb.y < dims.y && nb.z >= 0 && nb.z < dims.z) {
+					if (decode_grid_cell(nb).x != 1) {
+						occ += 1.0;
+					}
+				}
+			}
+			float cav_ao = 1.0 - 0.14 * occ;
+			float h_sc = fract(sin(dot(vec3(hit_cell), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+			float scorch = 0.78 + 0.28 * h_sc;
+			rgb = clamp(interior_rgb * (cav_ao * scorch), 0.0, 1.0);
+			mat_id = 6;
+		} else {
 			ivec2 st = ivec2(skin_idx & 1023, skin_idx >> 10);
 			vec4 s0 = texelFetch(skin_tex0, st, 0);
 			vec4 s1 = texelFetch(skin_tex1, st, 0);

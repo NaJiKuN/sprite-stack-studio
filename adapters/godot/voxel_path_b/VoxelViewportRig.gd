@@ -19,6 +19,7 @@ const _VoxelWorldBatch3D := preload("VoxelWorldBatch3D.gd")
 const _VoxelOutlineCompositor := preload("VoxelOutlineCompositor.gd")
 const _VoxelEnvironmentModule := preload("VoxelEnvironmentModule.gd")
 const _VoxelFogOfWar := preload("VoxelFogOfWar.gd")
+const _VoxelDestructibleVolume := preload("VoxelDestructibleVolume.gd")
 
 const CAM_DIST := 1024.0
 const CAM_NEAR := 1.0
@@ -73,6 +74,7 @@ var _shared_world: World3D = null
 var _viewport_holder: Control = null
 var _env_module: Node = null
 var _fow: RefCounted = null
+var _destructible: RefCounted = null
 var _build_grid_enabled: bool = false
 var _build_grid_rect: Vector4 = Vector4(0.0, 0.0, 16.0, 1.0)
 var _build_grid_dims: Vector2i = Vector2i.ZERO
@@ -310,6 +312,24 @@ func enable_fog_of_war(cfg: Dictionary = {}) -> RefCounted:
 
 func get_fog_of_war() -> RefCounted:
 	return _fow
+
+
+## Lazy Copy-on-First-Carve destructible volume manager (0 VRAM / 0 OBB DCs for intact buildings!).
+func get_destructible_manager() -> RefCounted:
+	ensure_initialized()
+	if _destructible == null:
+		_destructible = _VoxelDestructibleVolume.new(self, batch, _env_module)
+	elif _env_module != null and is_instance_valid(_env_module):
+		_destructible.call("set_environment_module", _env_module)
+	return _destructible
+
+
+func carve_entity_sphere(entity: Dictionary, world_pos_vs: Vector3, radius_vox: float, opts: Dictionary = {}) -> Dictionary:
+	return get_destructible_manager().call("carve_sphere", entity, world_pos_vs, radius_vox, opts)
+
+
+func carve_entity_grid_aabb(entity: Dictionary, min_g: Vector3i, max_g: Vector3i, opts: Dictionary = {}) -> Dictionary:
+	return get_destructible_manager().call("carve_grid_aabb", entity, min_g, max_g, opts)
 
 
 func _filter_fow_entities(entities: Array) -> Array:
@@ -661,6 +681,7 @@ func render_frame(
 		"force_raymarch": bool(camera_opts.get("force_raymarch", false)),
 		"enable_icon_melt": bool(camera_opts.get("enable_icon_melt", true)),
 		"simulate_rd_resident": bool(camera_opts.get("simulate_rd_resident", false)),
+		"terrain_node": _terrain,
 	}
 	var render_entities: Array = entities
 	if _env_module != null and is_instance_valid(_env_module):
@@ -805,6 +826,10 @@ func run_scene_audit(
 		if ground_fn.is_valid() and int(ent.get("caster_layer", 0)) == 0:
 			var p_vs: Vector3 = ent.get("pos_vs", Vector3.ZERO)
 			var gz: float = float(ground_fn.call(p_vs.x, p_vs.y))
+			if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("sample_height_layered"):
+				var lay_g: Dictionary = _terrain.call("sample_height_layered", p_vs.x, p_vs.y, p_vs.z)
+				if bool(lay_g.get("on_platform", false)):
+					gz = float(lay_g["z"])
 			var bottom_z: float = p_vs.z + float(pb["min_z_bot_vs"])
 			var is_bldg: bool = bool(ent.get("is_static_building", false))
 			if bottom_z > gz + 6.0:
@@ -935,7 +960,30 @@ func screen_to_ground_vs(
 	var ray_dir: Vector3 = -(b["to_cam"] as Vector3) # ray_dir.z = -sin_e < 0
 	var sin_e: float = float(b["sin_e"])
 
+	# v1.4.3 Layered Bridge / Overpass Deck intersection first along descending ray (nearest visible surface!)
+	var best_plat_t: float = INF
+	var best_plat_hit := Vector3.ZERO
+	if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("get_platforms"):
+		var plats: Array = _terrain.call("get_platforms")
+		for plat in plats:
+			var dz_p: float = float(plat.get("deck_z", 0.0))
+			var tp: float = (p0.z - dz_p) / sin_e
+			if tp < best_plat_t:
+				var hp: Vector3 = p0 + ray_dir * tp
+				var lo: Vector2 = plat["min_xy"]
+				var hi: Vector2 = plat["max_xy"]
+				if hp.x >= lo.x and hp.x <= hi.x and hp.y >= lo.y and hp.y <= hi.y:
+					var pz_exact: float = float(_terrain.call("sample_platform_z", plat, hp.x, hp.y))
+					if pz_exact > -1e10:
+						var tp2: float = (p0.z - pz_exact) / sin_e
+						var hp2: Vector3 = p0 + ray_dir * tp2
+						if hp2.x >= lo.x and hp2.x <= hi.x and hp2.y >= lo.y and hp2.y <= hi.y and tp2 < best_plat_t:
+							best_plat_t = tp2
+							best_plat_hit = Vector3(hp2.x, hp2.y, pz_exact)
+
 	if not height_fn.is_valid():
+		if best_plat_t < INF:
+			return best_plat_hit
 		var t_flat: float = p0.z / sin_e
 		var pf: Vector3 = p0 + ray_dir * t_flat
 		return Vector3(pf.x, pf.y, 0.0)
@@ -948,6 +996,8 @@ func screen_to_ground_vs(
 	var p_prev: Vector3 = p0 + ray_dir * t_prev
 	var f_prev: float = p_prev.z - float(height_fn.call(p_prev.x, p_prev.y))
 	if f_prev <= 0.0:
+		if best_plat_t < t_prev:
+			return best_plat_hit
 		return Vector3(p_prev.x, p_prev.y, float(height_fn.call(p_prev.x, p_prev.y)))
 
 	var t_cur: float = t_start + step_t
@@ -967,13 +1017,18 @@ func screen_to_ground_vs(
 					lo = mid
 				else:
 					hi = mid
-			var hit_p: Vector3 = p0 + ray_dir * (0.5 * (lo + hi))
+			var t_hit: float = 0.5 * (lo + hi)
+			if best_plat_t < t_hit:
+				return best_plat_hit
+			var hit_p: Vector3 = p0 + ray_dir * t_hit
 			return Vector3(hit_p.x, hit_p.y, float(height_fn.call(hit_p.x, hit_p.y)))
 		if t_cur >= t_end:
 			break
 		t_prev = t_clamped
 		t_cur += step_t
 
+	if best_plat_t < INF:
+		return best_plat_hit
 	# Fallback if terrain lies outside [z_min, z_max]
 	var t0: float = p0.z / sin_e
 	var p_fb: Vector3 = p0 + ray_dir * t0

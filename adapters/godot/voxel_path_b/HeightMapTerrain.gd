@@ -58,6 +58,10 @@ var biome_c1: Vector3 = Vector3(0.32, 0.44, 0.24) # G: Secondary ground (meadow 
 var biome_c2: Vector3 = Vector3(0.28, 0.29, 0.31) # B: Road / pavement (B > 0.35 suppresses grass!)
 var biome_c3: Vector3 = Vector3(0.44, 0.41, 0.37) # A: Cliff / rock / accent
 
+# v1.4.3 Layered Platforms / Bridges (true 2-layer units over & under arched bridges!)
+var platforms: Array[Dictionary] = []
+var _platform_seq: int = 1
+
 
 func _init() -> void:
 	_rd = RenderingServer.get_rendering_device()
@@ -430,8 +434,22 @@ func has_wreck_cover(wx: float, wy: float) -> bool:
 	return wreck_mask[_nearest_grid_idx(wx, wy)] != 0
 
 
-## O(1) Tactical Passability Query reading the exact same live RG32F height+wet+wreck field!
-func get_passability_info(wx: float, wy: float, amphibious: bool = false, max_slope_deg: float = 35.0) -> Dictionary:
+## O(1) Tactical Passability Query reading the exact same live RG32F height+wet+wreck field
+## (optional `current_z` checks layered bridge decks so tanks crossing bridges over rivers stay passable!).
+func get_passability_info(wx: float, wy: float, amphibious: bool = false, max_slope_deg: float = 35.0, current_z: float = -9999.0) -> Dictionary:
+	if current_z > -9000.0 and not platforms.is_empty():
+		var lay: Dictionary = sample_height_layered(wx, wy, current_z)
+		if bool(lay["on_platform"]):
+			return {
+				"passable": true,
+				"flooded": false,
+				"has_wreck_cover": false,
+				"slope_deg": 0.0,
+				"water_depth": 0.0,
+				"speed_mul": 1.0,
+				"on_platform": true,
+				"platform_id": str(lay["platform_id"]),
+			}
 	var flooded: bool = is_flooded(wx, wy)
 	var depth: float = get_water_depth(wx, wy)
 	var n: Vector3 = sample_normal_vs(wx, wy)
@@ -449,7 +467,93 @@ func get_passability_info(wx: float, wy: float, amphibious: bool = false, max_sl
 		"slope_deg": slope_deg,
 		"water_depth": depth,
 		"speed_mul": speed_mul,
+		"on_platform": false,
+		"platform_id": "",
 	}
+
+
+## ==================== v1.4.3 LAYERED PLATFORMS / OVERPASS BRIDGES ====================
+## Register a bridge/overpass deck: `{id, min_xy, max_xy, deck_z, ramp_len=0.0, ramp_axis="x", is_overhang=true}`.
+func add_platform(spec: Dictionary) -> String:
+	var pid: String = str(spec.get("id", "plat_%d" % _platform_seq))
+	_platform_seq += 1
+	var min_xy: Vector2 = spec.get("min_xy", Vector2(-48.0, -16.0)) as Vector2
+	var max_xy: Vector2 = spec.get("max_xy", Vector2(48.0, 16.0)) as Vector2
+	var lo := Vector2(minf(min_xy.x, max_xy.x), minf(min_xy.y, max_xy.y))
+	var hi := Vector2(maxf(min_xy.x, max_xy.x), maxf(min_xy.y, max_xy.y))
+	var entry := {
+		"id": pid,
+		"min_xy": lo,
+		"max_xy": hi,
+		"deck_z": float(spec.get("deck_z", 24.0)),
+		"ramp_len": maxf(0.0, float(spec.get("ramp_len", 0.0))),
+		"ramp_axis": str(spec.get("ramp_axis", "x")).to_lower(),
+		"is_overhang": bool(spec.get("is_overhang", true)),
+	}
+	for i in range(platforms.size()):
+		if str(platforms[i]["id"]) == pid:
+			platforms[i] = entry
+			return pid
+	platforms.append(entry)
+	return pid
+
+
+func remove_platform(platform_id: String) -> bool:
+	for i in range(platforms.size()):
+		if str(platforms[i]["id"]) == platform_id:
+			platforms.remove_at(i)
+			return true
+	return false
+
+
+func clear_platforms() -> void:
+	platforms.clear()
+
+
+func get_platforms() -> Array[Dictionary]:
+	return platforms
+
+
+func sample_platform_z(plat: Dictionary, wx: float, wy: float) -> float:
+	var lo: Vector2 = plat["min_xy"]
+	var hi: Vector2 = plat["max_xy"]
+	if wx < lo.x or wx > hi.x or wy < lo.y or wy > hi.y:
+		return -INF
+	var deck_z: float = float(plat["deck_z"])
+	var rlen: float = float(plat.get("ramp_len", 0.0))
+	if rlen <= 0.01:
+		return deck_z
+	var axis: String = str(plat.get("ramp_axis", "x"))
+	var d_end: float = minf(wx - lo.x, hi.x - wx) if axis == "x" else minf(wy - lo.y, hi.y - wy)
+	if d_end < rlen:
+		var t: float = clampf(d_end / rlen, 0.0, 1.0)
+		return lerpf(sample_height(wx, wy), deck_z, t)
+	return deck_z
+
+
+## True 2-layer height query: returns bridge deck Z when `current_z >= deck_z - clearance`,
+## otherwise returns underlying riverbed/terrain height so units pass cleanly underneath!
+func sample_height_layered(wx: float, wy: float, current_z: float, clearance: float = 14.0) -> Dictionary:
+	var base_z: float = sample_height(wx, wy)
+	var best_z: float = base_z
+	var on_plat: bool = false
+	var plat_id: String = ""
+	for plat in platforms:
+		var pz: float = sample_platform_z(plat, wx, wy)
+		if pz > -1e10 and current_z >= pz - clearance and pz >= best_z:
+			best_z = pz
+			on_plat = true
+			plat_id = str(plat["id"])
+	return {
+		"z": best_z,
+		"on_platform": on_plat,
+		"platform_id": plat_id,
+		"terrain_z": base_z,
+	}
+
+
+func sample_height_at_layer(wx: float, wy: float, current_z: float, clearance: float = 14.0) -> float:
+	return float(sample_height_layered(wx, wy, current_z, clearance)["z"])
 
 
 func get_terrain_grid_info() -> Dictionary:

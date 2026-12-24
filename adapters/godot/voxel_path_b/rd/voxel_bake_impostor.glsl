@@ -19,7 +19,7 @@ layout(push_constant, std430) uniform BakeParams {
 	ivec4 grid_info;     // xyz = W, D, Z, w = grid_mode (bit 0) | (frame_z_offset << 1)
 	vec4 pivot_dz;       // xyz = pivot_bake_grid, w = canonical_dz
 	vec4 cell_center_z;  // xy = cell_center_px, z = z_min_local, w = elev_rad
-	vec4 angle_pad;      // x = rel_yaw_rad, yzw = unused
+	vec4 angle_pad;      // x = rel_yaw_rad, yzw = interior_rgb (v1.4.3 carved interior shading!)
 } pc;
 
 vec3 decode_octahedral(vec2 enc) {
@@ -132,11 +132,12 @@ void main() {
 
 	float t = max(0.0, t_enter);
 	ivec3 step_dir = ivec3(d.x >= 0.0 ? 1 : -1, d.y >= 0.0 ? 1 : -1, d.z >= 0.0 ? 1 : -1);
+	vec3 face_n = vec3(0.0, 0.0, 1.0);
 	ivec3 c = clamp(ivec3(floor(o_g + t * d)), ivec3(0), dims - ivec3(1));
-	if (t_enter > 0.0) {
-		if (enter_axis == 0) c.x = (step_dir.x > 0) ? 0 : (dims.x - 1);
-		else if (enter_axis == 1) c.y = (step_dir.y > 0) ? 0 : (dims.y - 1);
-		else if (enter_axis == 2) c.z = (step_dir.z > 0) ? 0 : (dims.z - 1);
+	if (t_enter > 0.0 && enter_axis >= 0) {
+		if (enter_axis == 0) { c.x = (step_dir.x > 0) ? 0 : (dims.x - 1); face_n = vec3(-float(step_dir.x), 0.0, 0.0); }
+		else if (enter_axis == 1) { c.y = (step_dir.y > 0) ? 0 : (dims.y - 1); face_n = vec3(0.0, -float(step_dir.y), 0.0); }
+		else if (enter_axis == 2) { c.z = (step_dir.z > 0) ? 0 : (dims.z - 1); face_n = vec3(0.0, 0.0, -float(step_dir.z)); }
 	}
 
 	vec3 next_b = vec3(
@@ -156,12 +157,13 @@ void main() {
 	);
 
 	bool hit = false;
+	bool is_interior = false;
 	int skin_idx = -1;
 	for (int iter = 0; iter < 384; iter++) {
 		if (c.x < 0 || c.x >= dims.x || c.y < 0 || c.y >= dims.y || c.z < 0 || c.z >= dims.z) break;
 		ivec2 cell = decode_grid_cell(c, grid_mode, frame_z_offset);
 		if (cell.x == 2) { hit = true; skin_idx = cell.y; break; }
-		if (cell.x == 0) { break; }
+		if (cell.x == 0) { hit = true; is_interior = true; break; }
 
 		int dist = cell.y;
 		if (dist >= 2) {
@@ -181,9 +183,9 @@ void main() {
 			ivec3 lo = c - ivec3(dist - 1);
 			ivec3 hi = c + ivec3(dist - 1);
 			ivec3 cn = clamp(ivec3(floor(o_g + t * d)), lo, hi);
-			if (win == 0) cn.x = (step_dir.x > 0) ? b_far.x : (b_far.x - 1);
-			else if (win == 1) cn.y = (step_dir.y > 0) ? b_far.y : (b_far.y - 1);
-			else cn.z = (step_dir.z > 0) ? b_far.z : (b_far.z - 1);
+			if (win == 0) { cn.x = (step_dir.x > 0) ? b_far.x : (b_far.x - 1); face_n = vec3(-float(step_dir.x), 0.0, 0.0); }
+			else if (win == 1) { cn.y = (step_dir.y > 0) ? b_far.y : (b_far.y - 1); face_n = vec3(0.0, -float(step_dir.y), 0.0); }
+			else { cn.z = (step_dir.z > 0) ? b_far.z : (b_far.z - 1); face_n = vec3(0.0, 0.0, -float(step_dir.z)); }
 			c = cn;
 			next_b = vec3(
 				step_dir.x > 0 ? float(c.x + 1) : float(c.x),
@@ -197,27 +199,60 @@ void main() {
 			);
 		} else {
 			if (t_max.x <= t_max.y && t_max.x <= t_max.z) {
-				t = max(t, t_max.x); c.x += step_dir.x; t_max.x += t_delta.x;
+				t = max(t, t_max.x); c.x += step_dir.x; t_max.x += t_delta.x; face_n = vec3(-float(step_dir.x), 0.0, 0.0);
 			} else if (t_max.y <= t_max.z) {
-				t = max(t, t_max.y); c.y += step_dir.y; t_max.y += t_delta.y;
+				t = max(t, t_max.y); c.y += step_dir.y; t_max.y += t_delta.y; face_n = vec3(0.0, -float(step_dir.y), 0.0);
 			} else {
-				t = max(t, t_max.z); c.z += step_dir.z; t_max.z += t_delta.z;
+				t = max(t, t_max.z); c.z += step_dir.z; t_max.z += t_delta.z; face_n = vec3(0.0, 0.0, -float(step_dir.z));
 			}
 		}
 	}
 
-	if (!hit || skin_idx < 0) {
+	if (!hit || (!is_interior && skin_idx < 0)) {
 		imageStore(u_atlas_tex0, dst_px, vec4(0.0));
 		imageStore(u_atlas_tex1, dst_px, vec4(0.0));
 		return;
 	}
 
-	ivec2 st = ivec2(skin_idx & 1023, skin_idx >> 10);
-	vec4 s0 = texelFetch(u_skin0, st, 0);
-	vec4 s1 = texelFetch(u_skin1, st, 0);
+	vec3 albedo_out;
+	vec3 n_loc;
+	float s1_b_out;
+	int mat_byte;
+	if (is_interior) {
+		// Exact parity with voxel_raymarch.gdshader: 4-tap local u_grid3d cavity AO + scorch variation!
+		ivec3 fn_i = ivec3(round(face_n));
+		ivec3 c_front = c + fn_i;
+		ivec3 t1 = (abs(face_n.x) > 0.5) ? ivec3(0, 1, 0) : ivec3(1, 0, 0);
+		ivec3 t2 = (abs(face_n.z) > 0.5) ? ivec3(0, 1, 0) : ivec3(0, 0, 1);
+		float occ = 0.0;
+		ivec3 nbs[4] = ivec3[4](c_front + t1, c_front - t1, c_front + t2, c_front - t2);
+		for (int ni = 0; ni < 4; ni++) {
+			ivec3 nb = nbs[ni];
+			if (nb.x >= 0 && nb.x < dims.x && nb.y >= 0 && nb.y < dims.y && nb.z >= 0 && nb.z < dims.z) {
+				if (decode_grid_cell(nb, grid_mode, frame_z_offset).x != 1) {
+					occ += 1.0;
+				}
+			}
+		}
+		float cav_ao = 1.0 - 0.14 * occ;
+		float h_sc = fract(sin(dot(vec3(c), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+		float scorch = 0.78 + 0.28 * h_sc;
+		vec3 base_int = (dot(pc.angle_pad.yzw, pc.angle_pad.yzw) > 0.001) ? pc.angle_pad.yzw : vec3(0.28, 0.30, 0.33);
+		albedo_out = clamp(base_int * (cav_ao * scorch), 0.0, 1.0);
+		n_loc = face_n;
+		s1_b_out = 0.0;
+		mat_byte = 6 << 4; // Concrete / exposed rubble matte
+	} else {
+		ivec2 st = ivec2(skin_idx & 1023, skin_idx >> 10);
+		vec4 s0 = texelFetch(u_skin0, st, 0);
+		vec4 s1 = texelFetch(u_skin1, st, 0);
+		albedo_out = s0.rgb;
+		n_loc = decode_octahedral(s1.rg);
+		s1_b_out = s1.b;
+		mat_byte = int(round(s1.a * 255.0)) & 0xF0;
+	}
 
 	// Rotate Part-Local physical normal into View-Relative space by R_z(+rel_yaw)
-	vec3 n_loc = decode_octahedral(s1.rg);
 	float cp = cos(rel_yaw);
 	float sp = sin(rel_yaw);
 	vec3 n_vr = normalize(vec3(cp * n_loc.x - sp * n_loc.y, sp * n_loc.x + cp * n_loc.y, n_loc.z));
@@ -228,8 +263,7 @@ void main() {
 	int h12 = clamp(int(round((local_z_phys - pc.cell_center_z.z) / HEIGHT_QUANT_STEP)) + 1, 1, 4095);
 	int h_lo = h12 & 255;
 	int h_hi = (h12 >> 8) & 15;
-	int mat_byte = int(round(s1.a * 255.0)) & 0xF0;
 
-	imageStore(u_atlas_tex0, dst_px, vec4(s0.rgb, float(h_lo) / 255.0));
-	imageStore(u_atlas_tex1, dst_px, vec4(oct_vr, s1.b, float(mat_byte | h_hi) / 255.0));
+	imageStore(u_atlas_tex0, dst_px, vec4(albedo_out, float(h_lo) / 255.0));
+	imageStore(u_atlas_tex1, dst_px, vec4(oct_vr, s1_b_out, float(mat_byte | h_hi) / 255.0));
 }

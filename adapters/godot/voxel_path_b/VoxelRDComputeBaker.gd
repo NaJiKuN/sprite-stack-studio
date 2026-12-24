@@ -24,10 +24,15 @@ var _shd_bake_shd: RID = RID()
 var _pip_bake_shd: RID = RID()
 var _shd_compose_shd: RID = RID()
 var _pip_compose_shd: RID = RID()
+var _shd_brick_carve: RID = RID()
+var _pip_brick_carve: RID = RID()
+var _carve_scratch_a: RID = RID()
+var _carve_scratch_b: RID = RID()
 var _nearest_sampler: RID = RID()
 
 # Allocated 2048^2 atlas pages (each dict: { tex0_rd, tex1_rd, tex0_wrapper, tex1_wrapper })
 var _impostor_pages: Array[Dictionary] = []
+var _destr_volumes: Array[Dictionary] = []
 var _shadow_atlas_rd: RID = RID()
 var _shadow_atlas_wrapper: Texture2DRD = null
 
@@ -40,8 +45,9 @@ var _shadow_quad_ssbo: RID = RID()
 var _shadow_quad_cap: int = 0
 var _deferred_free_rids: Array[RID] = []
 var _cleaned_up: bool = false
-var _rt_owned_rids: Dictionary = {"fixed": [], "shadow_mask": RID(), "shadow_ssbo": RID(), "pages": [], "deferred": []}
+var _rt_owned_rids: Dictionary = {"fixed": [], "shadow_mask": RID(), "shadow_ssbo": RID(), "pages": [], "destr_volumes": [], "deferred": []}
 
+var _pending_carve_jobs: Array[Dictionary] = []
 var _pending_impostor_jobs: Array[Dictionary] = []
 var _pending_shadow_jobs: Array[Dictionary] = []
 var _pending_shadow_compose: Dictionary = {}
@@ -127,6 +133,16 @@ func _init_on_render_thread(shader_dir: String) -> void:
 	_shd_compose_shd = p3[0]
 	_pip_compose_shd = p3[1]
 
+	var p4: Array = _compile_compute_file(shader_dir.path_join("voxel_brick_carve.glsl"))
+	_shd_brick_carve = p4[0]
+	_pip_brick_carve = p4[1]
+
+	# Shared 34^3 uint ping-pong scratch SSBOs (157 KB each, 0 shared memory!) for separable brick carving
+	var scratch_bytes := PackedByteArray()
+	scratch_bytes.resize(34 * 34 * 34 * 4)
+	_carve_scratch_a = _rd.storage_buffer_create(scratch_bytes.size(), scratch_bytes)
+	_carve_scratch_b = _rd.storage_buffer_create(scratch_bytes.size(), scratch_bytes)
+
 	# Pre-create the single 2048^2 R8 Sun-Relative Surface-Voxel Shadow Atlas
 	var tf := RDTextureFormat.new()
 	tf.width = ATLAS_PAGE_SIZE
@@ -149,7 +165,8 @@ func _init_on_render_thread(shader_dir: String) -> void:
 	_rd.texture_clear(_shadow_mask_rd, Color(0.0, 0.0, 0.0, 0.0), 0, 1, 0, 1)
 	_rt_owned_rids["fixed"] = [
 		_pip_bake_imp, _shd_bake_imp, _pip_bake_shd, _shd_bake_shd,
-		_pip_compose_shd, _shd_compose_shd, _nearest_sampler, _shadow_atlas_rd,
+		_pip_compose_shd, _shd_compose_shd, _pip_brick_carve, _shd_brick_carve,
+		_carve_scratch_a, _carve_scratch_b, _nearest_sampler, _shadow_atlas_rd,
 	]
 
 
@@ -204,6 +221,66 @@ func queue_impostor_bake(job: Dictionary) -> void:
 	_pending_impostor_jobs.append(job)
 
 
+## Register a mutable RGBA8 Texture3DRD handle for Copy-on-First-Carve destructible volumes.
+## Texture creation & upload run strictly inside `_execute_batch_rt()` BEFORE Carve & Bake (0 race!).
+func register_destructible_volume(dims: Vector3i, init_rgba8_bytes: PackedByteArray) -> Dictionary:
+	var st := {
+		"tex3d_rd": RID(),
+		"wrapper": Texture3DRD.new(),
+		"dims": dims,
+		"pending_init_bytes": init_rgba8_bytes,
+		"freed": false,
+	}
+	_destr_volumes.append(st)
+	_rt_owned_rids["destr_volumes"] = _destr_volumes
+	return st
+
+
+func free_destructible_volume(st: Dictionary) -> void:
+	if st.is_empty() or bool(st.get("freed", false)):
+		return
+	st["freed"] = true
+	var wrap = st.get("wrapper", null)
+	if wrap is Texture3DRD:
+		(wrap as Texture3DRD).texture_rd_rid = RID()
+	if is_rd_available() and not _cleaned_up:
+		RenderingServer.call_on_render_thread(_free_single_destr_rt.bind(_rd, st))
+
+
+static func _free_single_destr_rt(rd: RenderingDevice, st: Dictionary) -> void:
+	if rd == null:
+		return
+	var r = st.get("tex3d_rd", RID())
+	if (r is RID) and (r as RID).is_valid() and rd.texture_is_valid(r as RID):
+		rd.free_rid(r as RID)
+	st["tex3d_rd"] = RID()
+
+
+## Queue a separable RGBA8 brick carve sub-box (`<= 32^3`) to execute STRICTLY BEFORE Bake in `_execute_batch_rt()`!
+func queue_brick_carve(job: Dictionary) -> void:
+	if not is_rd_available():
+		return
+	_pending_carve_jobs.append(job)
+
+
+## Diagnostic synchronous readback of a destructible RGBA8 Texture3DRD (call strictly inside Gate tests!).
+func read_destructible_grid_diagnostic_sync(st: Dictionary) -> PackedByteArray:
+	if not is_rd_available() or _cleaned_up or st.is_empty():
+		return PackedByteArray()
+	var box := {"bytes": PackedByteArray()}
+	RenderingServer.call_on_render_thread(_read_destr_grid_rt.bind(st, box))
+	RenderingServer.force_sync()
+	return box["bytes"]
+
+
+func _read_destr_grid_rt(st: Dictionary, box: Dictionary) -> void:
+	if _rd == null or _cleaned_up:
+		return
+	var r: RID = st.get("tex3d_rd", RID())
+	if r.is_valid() and _rd.texture_is_valid(r):
+		box["bytes"] = _rd.texture_get_data(r, 0)
+
+
 func queue_shadow_bake(job: Dictionary) -> void:
 	if not is_rd_available():
 		return
@@ -225,25 +302,59 @@ func queue_shadow_compose(shadow_w: int, shadow_h: int, uv_xform: Vector4, quad_
 ## Flush all queued RD Compute bakes & unified RG16F Shadow Mask composition on Godot's render thread.
 func flush_render_thread() -> void:
 	if not is_rd_available():
+		_pending_carve_jobs.clear()
 		_pending_impostor_jobs.clear()
 		_pending_shadow_jobs.clear()
 		_pending_shadow_compose.clear()
 		_last_baker_gpu_ms = 0.0
 		return
-	if _pending_impostor_jobs.is_empty() and _pending_shadow_jobs.is_empty() and _pending_shadow_compose.is_empty():
+	if _pending_carve_jobs.is_empty() and _pending_impostor_jobs.is_empty() and _pending_shadow_jobs.is_empty() and _pending_shadow_compose.is_empty():
 		# Zero stale timer when baker/shadow compose sleeps (e.g. 9/9 Strategic Zoom!)
 		_last_baker_gpu_ms = 0.0
 		return
+	var carve_jobs: Array[Dictionary] = _pending_carve_jobs.duplicate()
 	var imp_jobs: Array[Dictionary] = _pending_impostor_jobs.duplicate()
 	var shd_jobs: Array[Dictionary] = _pending_shadow_jobs.duplicate()
 	var comp_job: Dictionary = _pending_shadow_compose.duplicate()
+	_pending_carve_jobs.clear()
 	_pending_impostor_jobs.clear()
 	_pending_shadow_jobs.clear()
 	_pending_shadow_compose.clear()
-	RenderingServer.call_on_render_thread(_execute_batch_rt.bind(imp_jobs, shd_jobs, comp_job, gpu_profiling_enabled))
+	RenderingServer.call_on_render_thread(_execute_batch_rt.bind(carve_jobs, imp_jobs, shd_jobs, comp_job, gpu_profiling_enabled))
 
 
-func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary], comp_job: Dictionary, profile_gpu: bool) -> void:
+func _ensure_destr_tex3d_rt(st: Dictionary) -> RID:
+	if st.is_empty() or bool(st.get("freed", false)):
+		return RID()
+	var cur: RID = st.get("tex3d_rd", RID())
+	if cur.is_valid() and _rd.texture_is_valid(cur):
+		return cur
+	var dims: Vector3i = st["dims"]
+	var init_b: PackedByteArray = st.get("pending_init_bytes", PackedByteArray())
+	var tf := RDTextureFormat.new()
+	tf.texture_type = RenderingDevice.TEXTURE_TYPE_3D
+	tf.width = dims.x
+	tf.height = dims.y
+	tf.depth = dims.z
+	tf.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+	tf.usage_bits = (
+		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
+		| RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+		| RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+	)
+	var data_arr: Array[PackedByteArray] = [init_b] if init_b.size() == dims.x * dims.y * dims.z * 4 else []
+	cur = _rd.texture_create(tf, RDTextureView.new(), data_arr)
+	st["tex3d_rd"] = cur
+	st["pending_init_bytes"] = PackedByteArray()
+	var wrap = st.get("wrapper", null)
+	if wrap is Texture3DRD:
+		(wrap as Texture3DRD).texture_rd_rid = cur
+	return cur
+
+
+func _execute_batch_rt(carve_jobs: Array[Dictionary], imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary], comp_job: Dictionary, profile_gpu: bool) -> void:
 	if _rd == null or _cleaned_up:
 		return
 	if profile_gpu:
@@ -256,6 +367,61 @@ func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary],
 				_rd.free_rid(old_r)
 		_deferred_free_rids.clear()
 
+	# 0. STRICTLY BEFORE BAKE: Create/Carve mutable RGBA8 Texture3DRD volumes (4-pass separable L-inf, 0 shared mem!)
+	if _pip_brick_carve.is_valid() and _carve_scratch_a.is_valid() and _carve_scratch_b.is_valid() and not carve_jobs.is_empty():
+		for cjob in carve_jobs:
+			var dst_state: Dictionary = cjob.get("destr_tex_state", {})
+			var g_rd: RID = _ensure_destr_tex3d_rt(dst_state)
+			if not g_rd.is_valid() or not _rd.texture_is_valid(g_rd):
+				continue
+			if bool(cjob.get("init_only", false)):
+				continue
+			var b_min: Vector3i = cjob["box_min"]
+			var b_size: Vector3i = cjob["box_size"]
+			var dims: Vector3i = cjob["grid_size"]
+			var op_mode: int = int(cjob.get("op_mode", 0))
+			var fz_off: int = int(cjob.get("frame_z_offset", 0))
+			var sa: Vector4 = cjob.get("shape_a", Vector4.ZERO)
+			var sb: Vector4 = cjob.get("shape_b", Vector4.ZERO)
+
+			var uc0 := RDUniform.new(); uc0.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; uc0.binding = 0; uc0.add_id(g_rd)
+			var uc1 := RDUniform.new(); uc1.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; uc1.binding = 1; uc1.add_id(_carve_scratch_a)
+			var uc2 := RDUniform.new(); uc2.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; uc2.binding = 2; uc2.add_id(_carve_scratch_b)
+			var uset_c: RID = _rd.uniform_set_create([uc0, uc1, uc2], _shd_brick_carve, 0)
+			if not uset_c.is_valid():
+				continue
+
+			var hx: int = b_size.x + 2
+			var hy: int = b_size.y + 2
+			var hz: int = b_size.z + 2
+			var gx_h: int = int(ceil(float(hx) / 4.0))
+			var gy_h: int = int(ceil(float(hy) / 4.0))
+			var gz_h: int = int(ceil(float(hz) / 4.0))
+			var gx_b: int = int(ceil(float(b_size.x) / 4.0))
+			var gy_b: int = int(ceil(float(b_size.y) / 4.0))
+			var gz_b: int = int(ceil(float(b_size.z) / 4.0))
+
+			for pass_i in range(4):
+				var sp_c := StreamPeerBuffer.new()
+				sp_c.put_32(b_min.x); sp_c.put_32(b_min.y); sp_c.put_32(b_min.z); sp_c.put_32(pass_i)
+				sp_c.put_32(b_size.x); sp_c.put_32(b_size.y); sp_c.put_32(b_size.z); sp_c.put_32(op_mode)
+				sp_c.put_32(dims.x); sp_c.put_32(dims.y); sp_c.put_32(dims.z); sp_c.put_32(fz_off)
+				sp_c.put_float(sa.x); sp_c.put_float(sa.y); sp_c.put_float(sa.z); sp_c.put_float(sa.w)
+				sp_c.put_float(sb.x); sp_c.put_float(sb.y); sp_c.put_float(sb.z); sp_c.put_float(sb.w)
+				var pc_c: PackedByteArray = sp_c.data_array
+				var cl_c: int = _rd.compute_list_begin()
+				_rd.compute_list_bind_compute_pipeline(cl_c, _pip_brick_carve)
+				_rd.compute_list_bind_uniform_set(cl_c, uset_c, 0)
+				_rd.compute_list_set_push_constant(cl_c, pc_c, pc_c.size())
+				if pass_i < 3:
+					_rd.compute_list_dispatch(cl_c, gx_h, gy_h, gz_h)
+				else:
+					_rd.compute_list_dispatch(cl_c, gx_b, gy_b, gz_b)
+				_rd.compute_list_end()
+
+			if _rd.uniform_set_is_valid(uset_c):
+				_rd.free_rid(uset_c)
+
 	# 1. Bake dirty 2×RGBA8 Impostor cells
 	if _pip_bake_imp.is_valid() and not imp_jobs.is_empty():
 		for job in imp_jobs:
@@ -264,7 +430,11 @@ func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary],
 			var t1_rd: RID = page["tex1_rd"]
 			if not t0_rd.is_valid() or not t1_rd.is_valid() or not _rd.texture_is_valid(t0_rd) or not _rd.texture_is_valid(t1_rd):
 				continue
-			var grid_rd: RID = RenderingServer.texture_get_rd_texture(job["grid_tex3d_rid"])
+			var grid_rd: RID
+			if job.has("destr_tex_state"):
+				grid_rd = _ensure_destr_tex3d_rt(job["destr_tex_state"])
+			else:
+				grid_rd = RenderingServer.texture_get_rd_texture(job["grid_tex3d_rid"])
 			var s0_rd: RID = RenderingServer.texture_get_rd_texture(job["skin0_rid"])
 			var s1_rd: RID = RenderingServer.texture_get_rd_texture(job["skin1_rid"])
 			if not grid_rd.is_valid() or not s0_rd.is_valid() or not s1_rd.is_valid():
@@ -296,7 +466,11 @@ func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary],
 	# 2. Bake dirty Sun-Relative R8 Surface-Voxel Shadow Atlas cells
 	if _pip_bake_shd.is_valid() and _shadow_atlas_rd.is_valid() and _rd.texture_is_valid(_shadow_atlas_rd) and not shd_jobs.is_empty():
 		for job in shd_jobs:
-			var grid_rd: RID = RenderingServer.texture_get_rd_texture(job["grid_tex3d_rid"])
+			var grid_rd: RID
+			if job.has("destr_tex_state"):
+				grid_rd = _ensure_destr_tex3d_rt(job["destr_tex_state"])
+			else:
+				grid_rd = RenderingServer.texture_get_rd_texture(job["grid_tex3d_rid"])
 			if not grid_rd.is_valid() or not _rd.texture_is_valid(grid_rd):
 				continue
 			var u0 := RDUniform.new(); u0.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE; u0.binding = 0; u0.add_id(_nearest_sampler); u0.add_id(grid_rd)
@@ -409,7 +583,8 @@ static func _pack_impostor_pc(job: Dictionary) -> PackedByteArray:
 	sp.put_32(gs.x); sp.put_32(gs.y); sp.put_32(gs.z); sp.put_32(mode_z)
 	sp.put_float(piv.x); sp.put_float(piv.y); sp.put_float(piv.z); sp.put_float(float(job["canonical_dz"]))
 	sp.put_float(float(job["center_x"])); sp.put_float(float(job["center_y"])); sp.put_float(float(job["z_min_local"])); sp.put_float(float(job["elev_rad"]))
-	sp.put_float(float(job["rel_yaw_rad"])); sp.put_float(0.0); sp.put_float(0.0); sp.put_float(0.0)
+	var intr: Color = job.get("interior_rgb", Color(0.28, 0.30, 0.33, 1.0))
+	sp.put_float(float(job["rel_yaw_rad"])); sp.put_float(intr.r); sp.put_float(intr.g); sp.put_float(intr.b)
 	return sp.data_array
 
 
@@ -453,6 +628,7 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE and _rd != null and not _cleaned_up:
 		_cleaned_up = true
 		_rt_owned_rids["pages"] = _impostor_pages
+		_rt_owned_rids["destr_volumes"] = _destr_volumes
 		_rt_owned_rids["deferred"] = _deferred_free_rids
 		RenderingServer.call_on_render_thread(_free_owned_state_rt.bind(_rd, _rt_owned_rids))
 
@@ -461,6 +637,7 @@ func cleanup() -> void:
 	if not is_rd_available() or _cleaned_up:
 		return
 	_cleaned_up = true
+	_pending_carve_jobs.clear()
 	_pending_impostor_jobs.clear()
 	_pending_shadow_jobs.clear()
 	_pending_shadow_compose.clear()
@@ -471,11 +648,19 @@ func cleanup() -> void:
 	for page in _impostor_pages:
 		(page["tex0"] as Texture2DRD).texture_rd_rid = RID()
 		(page["tex1"] as Texture2DRD).texture_rd_rid = RID()
+	for dv in _destr_volumes:
+		var w = dv.get("wrapper", null)
+		if w is Texture3DRD:
+			(w as Texture3DRD).texture_rd_rid = RID()
+		dv["freed"] = true
 	_rt_owned_rids["pages"] = _impostor_pages
+	_rt_owned_rids["destr_volumes"] = _destr_volumes
 	_rt_owned_rids["deferred"] = _deferred_free_rids
 	_pip_bake_imp = RID(); _shd_bake_imp = RID()
 	_pip_bake_shd = RID(); _shd_bake_shd = RID()
 	_pip_compose_shd = RID(); _shd_compose_shd = RID()
+	_pip_brick_carve = RID(); _shd_brick_carve = RID()
+	_carve_scratch_a = RID(); _carve_scratch_b = RID()
 	_nearest_sampler = RID(); _shadow_atlas_rd = RID()
 	_shadow_mask_rd = RID(); _shadow_quad_ssbo = RID()
 	# Static FIFO render-thread cleanup: safe even when triggered from NOTIFICATION_PREDELETE!
@@ -506,11 +691,17 @@ static func _free_owned_state_rt(rd: RenderingDevice, state: Dictionary) -> void
 			if t1 is RID: rids.append(t1 as RID)
 			page["tex0_rd"] = RID()
 			page["tex1_rd"] = RID()
+	for dv in (state.get("destr_volumes", []) as Array):
+		if dv is Dictionary:
+			var t3 = dv.get("tex3d_rd", RID())
+			if t3 is RID: rids.append(t3 as RID)
+			dv["tex3d_rd"] = RID()
 	state["fixed"] = []
 	state["shadow_mask"] = RID()
 	state["shadow_ssbo"] = RID()
 	(state.get("deferred", []) as Array).clear()
 	(state.get("pages", []) as Array).clear()
+	(state.get("destr_volumes", []) as Array).clear()
 	for rid in rids:
 		if rid.is_valid():
 			rd.free_rid(rid)

@@ -454,6 +454,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 		{"path": "res://voxel_path_b/rd/voxel_env_surf.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 4, "pc_bytes": 64, "must_have": ["rgba8", "imageStore(u_surf_out", "struct EnvEmitter"]},
 		{"path": "res://voxel_path_b/rd/voxel_env_wave.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 6, "pc_bytes": 64, "must_have": ["rg16f", "imageStore(u_wave_out", "SplashRingBuf"]},
 		{"path": "res://voxel_path_b/rd/voxel_particles_sim.glsl", "ls": "local_size_x = 64, local_size_y = 1", "bindings": 7, "pc_bytes": 48, "must_have": ["rgba32f", "atomicAdd(sb.splash_count", "imageStore(u_part_pos"]},
+		{"path": "res://voxel_path_b/rd/voxel_brick_carve.glsl", "ls": "local_size_x = 4, local_size_y = 4, local_size_z = 4", "bindings": 3, "pc_bytes": 80, "must_have": ["rgba8", "image3D u_grid3d", "ScratchA", "ScratchB", "254u"]},
 	]
 	var rd_dev: RenderingDevice = RenderingServer.get_rendering_device()
 	var owns_rd: bool = false
@@ -511,7 +512,9 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 	_assert_true(baker != null and comp != null, "G4 headless RD guard instantiation failed")
 	if owns_rd and rd_dev != null:
 		rd_dev.free()
-	print("PASS G4: 9/9 .gdshader loaded & parsed cleanly | 7/7 RD GLSL 450 verified (Vulkan SPIR-V + Pipelines: %d/7) | PC bytes=80/64/48 exact" % spirv_compiled)
+	print("PASS G4: %d/%d .gdshader loaded & parsed cleanly | %d/%d RD GLSL 450 verified (Vulkan SPIR-V + Pipelines: %d/%d) | PC bytes=80/64/48 exact" % [
+		gdshaders.size(), gdshaders.size(), rd_specs.size(), rd_specs.size(), spirv_compiled, rd_specs.size()
+	])
 
 
 ## Gate G5: 600-tick (10s @ 60Hz) full physical simulation of Grizzly V2 + Gunship (540°/s rotor) + Power Factory 128×128×96
