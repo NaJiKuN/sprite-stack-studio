@@ -1,4 +1,4 @@
-# VoxelStack Studio v1.2.1
+# VoxelStack Studio v1.3.1
 
 A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` PNG Sprite-Stacking + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK**, a **WebGL2 Reference Runtime**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction Pipeline (`vscsg/1`)**.
 
@@ -38,7 +38,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
 | **Articulation & Physics** | Z-yaw + pre-baked X/Y frames | Full **6-DOF Quaternion Hierarchy** (`hull -> turret -> gun`), Gate 4.1 barrel recoil, **Closed-Form Exact `ChassisSpringODE`** (`20 / 60 / 144 Hz` cross-FPS determinism, `Squat & Dive`, monotonic Lyapunov `Spring Sleep`, `80%` Zero-Gimbal Gyro-Stabilizer) |
 | **Shadows, Outlines & Pixel Purity** | Directional projected ground shadow | **Sun-Relative `R8` Surface-Voxel Shadow Atlas** (`0%` camera-turn invalidation) → unified `RG16F/RG8` MAX shadow mask (`+Z_w·k_throw`), **0-Frame Linear HDR `7-bit Slot + 1-bit Select` Depth-Directed Outlines** (crisp borders inside multi-selected squads, `0` front-unit eating), & **Ground-Plane Texel-Snapped Camera + Sharp-Bilinear AA** (`0%` pixel/shadow swim) |
 | **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) → **`0` voxel parts drawn, `150–400` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes)** |
-| **AI-Native SDK & Large Loads (`V8`)** | Instant PNG decode | `128×128×96` RG8 building loads in **`< 5 ms`** via C++ `zlib` (zero `GDExtension`), `123`-line **`LLM_CONTRACT.md`**, warn-once self-repairing diagnostics, & closed-loop **`rig.run_scene_audit()`** |
+| **AI-Native SDK & Large Loads (`V8`)** | Instant PNG decode | `128×128×96` RG8 micro-greebled building (`45,139 <= 58K` skin) loads in **`< 6 ms`** via C++ `zlib` (zero `GDExtension`), `127`-line **`LLM_CONTRACT.md`**, warn-once self-repairing diagnostics, **`get_gpu_frame_timings()`**, & closed-loop **`rig.run_scene_audit()`** |
 
 ---
 
@@ -51,6 +51,8 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
 | **`v1.2` (`b4812d7`)** | Phase 4A **`9/9` Strategic Zoom Icon Melt** (`0.32 s`, `0.42/0.48` hysteresis, `icon_class` shapes) in both Godot 4 & WebGL2, plus **`Squat & Dive`** longitudinal acceleration/braking pitch coupling (`G6`). |
 | **`v1.2.1` (`1481e90`)** | AI-native Drop-In SDK (`cli.py install-sdk`, `LLM_CONTRACT.md`), `VoxelViewportRig` (`0-Frame` linear HDR `EntityID`, ground-plane texel-snapped camera + Sharp-Bilinear AA, `Ray-March + 8-step Bisection` terrain pick, `run_scene_audit()`), lazy `7-bit` Slot + `1-bit` Select depth-directed outlines, closed-form cross-FPS `ChassisSpringODE`, `get_asset_schema()`, `resolve_sockets_world_vs()`, and warn-once diagnostics (`G7–G8` + `G8-VK`). |
 | **Post-`v1.2.1` (`c455821`)** | Pure NumPy+Pillow **`vscsg/1` Parametric CSG DSL** & **Closed-Loop 360° Inverse Reconstruction** (`cli.py build-csg`, `cli.py refine-ref`, `docs/AI_MODEL_BUILDER_CONTRACT.md`), solid-hull `direct_contact` roof-inpaint fix in `engine/splitter.py`, and lazy shader initialization fix in `VoxelWorldBatch3D.gd` for assets registered before `_ready()`. |
+| **`v1.3.0` (`edeae30`)** | Phase 5 Living Battlefield (`VoxelEnvironmentModule` + `VoxelDebrisRig`): `1024² @ 1:1 RGBA8` toroidal treads/craters/grass-bend, `512² @ 2vox RG16F` Velocity-Verlet water waves (`ALPHA=0.36`, Sponge Border), `8/9` upside-down underside water reflections (`det=+1`, `0-Frame` lag), `80×80` 4-shell grass (`1 DC`), `2,048` GPU ballistic voxel particles (`1 DC`), `0.2 ms` GPU craters + river-breach flood passability, `6-DOF` flying turrets (`only_part_id` / `hidden_parts`), `16` battle PointLights, and `9/9` auto-sleep (`G9–G12`). |
+| **`v1.3.1`** | Phase 6 Hardening, Pixel-Art Craft & Telemetry: `18-bit` orthogonal `MODEL_MATRIX[2]` (`9-bit rel_yaw_384` exact `0.0000°` error, rotor camera-lock, `scale`-invariant damage/treads), world/object-locked `bayer4x4` (`0.05%` boiling), cross-FPS `20/30/60/144 Hz` Lockstep determinism for `VoxelEnvironmentModule` & `VoxelDebrisRig`, saturating ref-counted `wreck_mask`, brick-staggered `8×8` clustered grass, Linear-space **Oklab `ΔL=0` Hue-Shifted Lighting** (bit-exact parity across Godot 4, WebGL2 & Python), `4-stage` fragment volumetric damage (`0%` LRU Atlas pollution, reflected in `8/9` water) + `19-bit` buoyant smoke/sparks, micro-greebled `RG8` `power_factory_128` (`45,139 <= 58K`), shadow AABB early-reject, and 5-pass Vulkan GPU timestamps (`get_gpu_frame_timings()`, `G13-CPU` + `G13-VK`). |
 
 ---
 
@@ -472,19 +474,19 @@ curl -X POST http://127.0.0.1:8765/api/export \
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Python suites: .vsvox codec/DF/CLI/SDK + vscsg/1 inverse reconstruction (14 tests)
+# 1. Python suites: .vsvox codec/DF/CLI/SDK/Oklab-parity + vscsg/1 inverse reconstruction (15 tests)
 python3 -m unittest tests/test_vsvox_contract.py tests/test_inverse_reconstruct.py -v
 
-# 2. Node.js WebGL2 math, LRU, Handback, 6-DOF Recoil, Shadows, Culling & 9/9 Icons (7 tests)
+# 2. Node.js WebGL2 math, LRU, Handback, 6-DOF Recoil, Shadows, Culling, 9/9 Icons & Oklab parity (8 tests)
 node --test tests/test_runtime_gl_math.mjs
 
 # 3. JS syntax validation across all runtime & frontend modules
 for f in runtime/*.js frontend/*.js; do node --check "$f" || exit 1; done
 
-# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Gates G1–G8 (headless)
+# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Gates G1–G13 (headless)
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
-# 5. Godot 4.4.1 Live Vulkan Forward+ Gates G1–G8 + G8-VK (HDR EntityID + depth-directed seams)
+# 5. Godot 4.4.1 Live Vulkan Forward+ Gates G1–G13 + G8/G11/G12/G13-VK (5-pass GPU timing, boiling, Oklab contrast & torture frame)
 xvfb-run -a env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json GODOT_SILENCE_ROOT_WARNING=1 \
   godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 ```
@@ -495,7 +497,7 @@ xvfb-run -a env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json GODOT_SILE
 
 ```text
 sprite_stack_studio/
-├── VERSION                                 # Single source of truth (1.2.1)
+├── VERSION                                 # Single source of truth (1.3.1)
 ├── cli.py                                  # Headless CLI: 4-view, import-vox, import-3d, install-sdk, build-csg, refine-ref
 ├── server.py                               # FastAPI studio backend & REST API (/api/vsvox, upload, export, batch, projects)
 ├── engine/
@@ -519,15 +521,17 @@ sprite_stack_studio/
 │   ├── README_GODOT4.md                    # Bilingual (EN/AR) Godot 4 Path A & Path B integration guide
 │   ├── SpriteStack2D.gd, sprite_stack.gdshader # Path A 2D sprite-stack adapter
 │   ├── voxel_path_b/                       # Self-contained Drop-In Godot 4.3+ Path B SDK!
-│   │   ├── LLM_CONTRACT.md                 # Concise (123 lines) LLM-ready SDK spec & hard invariants
-│   │   ├── VoxelViewportRig.gd             # 0-Frame HDR EntityID + Texel-Snapped Sharp-Bilinear + Picking + Pan + Audit
-│   │   ├── VoxelWorldBatch3D.gd            # Hybrid Impostor/OBB/Icon + Lazy 7-bit EntityID + Sockets + Warn-Once Diagnostics
-│   │   ├── VoxelRDComputeBaker.gd + rd/    # GLSL 450 RD Compute Baker (2×RGBA8, R8 Shadows, RG16F Mask, Depth Outline)
+│   │   ├── LLM_CONTRACT.md                 # Concise (127 lines) LLM-ready SDK spec & hard invariants
+│   │   ├── VoxelViewportRig.gd             # 0-Frame HDR EntityID + Texel-Snapped Sharp-Bilinear + Picking + GPU Timing + Audit
+│   │   ├── VoxelWorldBatch3D.gd            # Hybrid Impostor/OBB/Icon + 18-bit MODEL_MATRIX[2] + Lazy 7-bit EntityID + Sockets
+│   │   ├── VoxelEnvironmentModule.gd       # Optional Living Battlefield: Water 8/9 Refl, Waves, 8x8 Grass, GPU Particles & Lockstep
+│   │   ├── VoxelDebrisRig.gd               # Lockstep 6-DOF Detached Turrets + Ref-Counted Wreck Cover + River Splashes
+│   │   ├── VoxelRDComputeBaker.gd + rd/    # 7 GLSL 450 Compute Shaders (Impostor, Shadow, Compose, EnvSurf/Wave, Particles, Outline)
 │   │   ├── VoxelOutlineCompositor.gd       # 1-DC Depth-Directed EntityID CompositorEffect (0 front-unit eating)
 │   │   ├── VoxelAtlasLRU.gd, VoxelHandbackController.gd, VsvoxLoader.gd
 │   │   ├── HeightMapTerrain.gd, terrain_pixel.gdshader, ChassisSpringODE.gd
-│   │   └── *.gdshader                      # Impostor, Ray-March, EntityID, Strategic Icon shaders
-│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + assets/ + Gates G1–G8 tests
+│   │   └── *.gdshader                      # Impostor, Ray-March, EntityID, Strategic Icon, Water, Grass, Particle shaders
+│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + assets/ + Gates G1–G13 tests
 ├── scripts/build_vertical_slice_assets.py  # Reproducible generator for Vertical Slice .vsvox assets
 ├── docs/
 │   ├── AI_MODEL_BUILDER_CONTRACT.md        # Concise (85 lines) LLM contract for vscsg/1 + build-csg / refine-ref

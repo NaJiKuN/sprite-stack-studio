@@ -44,6 +44,29 @@ var _cleaned_up: bool = false
 var _pending_impostor_jobs: Array[Dictionary] = []
 var _pending_shadow_jobs: Array[Dictionary] = []
 var _pending_shadow_compose: Dictionary = {}
+var gpu_profiling_enabled: bool = false
+var _last_baker_gpu_ms: float = 0.0
+
+
+func get_last_gpu_time_ms() -> float:
+	return _last_baker_gpu_ms
+
+
+static func read_named_timestamp_delta_ms(rd: RenderingDevice, begin_name: String, end_name: String) -> float:
+	if rd == null:
+		return 0.0
+	var cnt: int = rd.get_captured_timestamps_count()
+	var beg_ns: int = -1
+	var end_ns: int = -1
+	for i in range(cnt):
+		var nm: String = rd.get_captured_timestamp_name(i)
+		if nm == begin_name:
+			beg_ns = rd.get_captured_timestamp_gpu_time(i)
+		elif nm == end_name:
+			end_ns = rd.get_captured_timestamp_gpu_time(i)
+	if beg_ns >= 0 and end_ns >= beg_ns:
+		return float(end_ns - beg_ns) / 1000000.0
+	return 0.0
 
 
 func _init() -> void:
@@ -81,7 +104,7 @@ func _compile_compute_file(path: String) -> Array:
 
 
 func _init_on_render_thread(shader_dir: String) -> void:
-	if _rd == null:
+	if _rd == null or _cleaned_up:
 		return
 	var samp_state := RDSamplerState.new()
 	samp_state.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
@@ -140,6 +163,8 @@ func create_impostor_page() -> Dictionary:
 
 
 func _alloc_impostor_page_rt(page: Dictionary) -> void:
+	if _rd == null or _cleaned_up:
+		return
 	var tf := RDTextureFormat.new()
 	tf.width = ATLAS_PAGE_SIZE
 	tf.height = ATLAS_PAGE_SIZE
@@ -197,8 +222,11 @@ func flush_render_thread() -> void:
 		_pending_impostor_jobs.clear()
 		_pending_shadow_jobs.clear()
 		_pending_shadow_compose.clear()
+		_last_baker_gpu_ms = 0.0
 		return
 	if _pending_impostor_jobs.is_empty() and _pending_shadow_jobs.is_empty() and _pending_shadow_compose.is_empty():
+		# Zero stale timer when baker/shadow compose sleeps (e.g. 9/9 Strategic Zoom!)
+		_last_baker_gpu_ms = 0.0
 		return
 	var imp_jobs: Array[Dictionary] = _pending_impostor_jobs.duplicate()
 	var shd_jobs: Array[Dictionary] = _pending_shadow_jobs.duplicate()
@@ -206,12 +234,15 @@ func flush_render_thread() -> void:
 	_pending_impostor_jobs.clear()
 	_pending_shadow_jobs.clear()
 	_pending_shadow_compose.clear()
-	RenderingServer.call_on_render_thread(_execute_batch_rt.bind(imp_jobs, shd_jobs, comp_job))
+	RenderingServer.call_on_render_thread(_execute_batch_rt.bind(imp_jobs, shd_jobs, comp_job, gpu_profiling_enabled))
 
 
-func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary], comp_job: Dictionary) -> void:
+func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary], comp_job: Dictionary, profile_gpu: bool) -> void:
 	if _rd == null or _cleaned_up:
 		return
+	if profile_gpu:
+		_last_baker_gpu_ms = read_named_timestamp_delta_ms(_rd, "vs_baker_begin", "vs_baker_end")
+		_rd.capture_timestamp("vs_baker_begin")
 	# Drain any previously resized textures now that prior frame draws have completed
 	if not _deferred_free_rids.is_empty():
 		for old_r in _deferred_free_rids:
@@ -315,6 +346,9 @@ func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary],
 		_rd.compute_list_end()
 		if _rd.uniform_set_is_valid(uset):
 			_rd.free_rid(uset)
+
+	if profile_gpu:
+		_rd.capture_timestamp("vs_baker_end")
 
 
 func _ensure_shadow_mask_rt(sw: int, sh: int) -> void:

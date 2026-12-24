@@ -50,6 +50,7 @@ void fragment() {
 @export var background_color: Color = Color(0.08, 0.10, 0.14, 1.0)
 @export var enable_texel_snap: bool = true
 @export var sharp_bilinear_upscale: bool = true
+@export var enable_gpu_profiling: bool = false
 
 var main_viewport: SubViewport = null
 var entity_id_viewport: SubViewport = null
@@ -220,8 +221,59 @@ func enable_environment(cfg: Dictionary = {}) -> Node:
 	_env_module.name = "VoxelEnvironmentModule"
 	add_child(_env_module)
 	_env_module.call("setup", self, cfg)
+	if enable_gpu_profiling:
+		set_gpu_profiling(true)
 	_sync_cameras()
 	return _env_module
+
+
+## Enable/disable real Vulkan GPU timing across ALL 5 passes (main, EntityID, 8/9 reflection, env compute, baker/shadow compute).
+func set_gpu_profiling(enabled: bool) -> void:
+	enable_gpu_profiling = enabled
+	ensure_initialized()
+	if main_viewport != null:
+		RenderingServer.viewport_set_measure_render_time(main_viewport.get_viewport_rid(), enabled)
+	if entity_id_viewport != null:
+		RenderingServer.viewport_set_measure_render_time(entity_id_viewport.get_viewport_rid(), enabled)
+	if batch != null and batch.rd_baker != null:
+		batch.rd_baker.gpu_profiling_enabled = enabled
+	if _env_module != null and is_instance_valid(_env_module):
+		_env_module.set("gpu_profiling_enabled", enabled)
+		var wrv: SubViewport = _env_module.get("water_reflection_viewport")
+		if wrv != null:
+			RenderingServer.viewport_set_measure_render_time(wrv.get_viewport_rid(), enabled)
+
+
+## Read latest Vulkan GPU timings (note: Vulkan ring buffer lags 2-3 frames; settle >=6 frames before benchmarking!).
+func get_gpu_frame_timings() -> Dictionary:
+	var main_gpu: float = RenderingServer.viewport_get_measured_render_time_gpu(main_viewport.get_viewport_rid()) if main_viewport != null else 0.0
+	var main_cpu: float = RenderingServer.viewport_get_measured_render_time_cpu(main_viewport.get_viewport_rid()) if main_viewport != null else 0.0
+	var eid_gpu: float = RenderingServer.viewport_get_measured_render_time_gpu(entity_id_viewport.get_viewport_rid()) if entity_id_viewport != null else 0.0
+	var refl_gpu: float = 0.0
+	var env_comp: float = 0.0
+	if _env_module != null and is_instance_valid(_env_module):
+		var wrv: SubViewport = _env_module.get("water_reflection_viewport")
+		if wrv != null and wrv.render_target_update_mode != SubViewport.UPDATE_DISABLED:
+			refl_gpu = RenderingServer.viewport_get_measured_render_time_gpu(wrv.get_viewport_rid())
+		if _env_module.has_method("get_last_gpu_time_ms"):
+			env_comp = float(_env_module.call("get_last_gpu_time_ms"))
+	var baker_comp: float = 0.0
+	if batch != null and batch.rd_baker != null and batch.rd_baker.has_method("get_last_gpu_time_ms"):
+		baker_comp = float(batch.rd_baker.get_last_gpu_time_ms())
+	var adapter: String = RenderingServer.get_video_adapter_name()
+	var al: String = adapter.to_lower()
+	var is_sw: bool = ("llvmpipe" in al) or ("lavapipe" in al) or ("swiftshader" in al)
+	return {
+		"main_gpu_ms": main_gpu,
+		"eid_gpu_ms": eid_gpu,
+		"refl_gpu_ms": refl_gpu,
+		"env_compute_ms": env_comp,
+		"baker_compute_ms": baker_comp,
+		"total_gpu_ms": main_gpu + eid_gpu + refl_gpu + env_comp + baker_comp,
+		"main_cpu_ms": main_cpu,
+		"adapter_name": adapter,
+		"is_software_vulkan": is_sw,
+	}
 
 
 func get_environment_module() -> Node:

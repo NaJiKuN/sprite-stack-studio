@@ -628,6 +628,51 @@ class TestVsvoxContract(unittest.TestCase):
                 self.assertNotIn("SHADER ERROR", combined)
                 self.assertNotIn("[VoxelWorldBatch3D]", combined)
 
+    def test_v131_oklab_hue_shift_delta_l_zero_and_factory_budget(self) -> None:
+        """v1.3.1 Parity & Budget Gate: Oklab ΔL=0, 0 NaN extremes, exact Python/JS/Godot golden match, & RG8<=58K factory."""
+        from pathlib import Path
+        from engine.maps import apply_oklab_hue_shift_linear_np, apply_oklab_hue_shift_srgb_np
+
+        def _lin_to_okL(rgb: np.ndarray) -> np.ndarray:
+            r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+            l_ = np.cbrt(np.maximum(0.0, 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b))
+            m_ = np.cbrt(np.maximum(0.0, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b))
+            s_ = np.cbrt(np.maximum(0.0, 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b))
+            return 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+
+        # 1. Neutrality at strength == 0.0
+        probe = np.array([[0.40, 0.34, 0.25], [0.62, 0.52, 0.37], [0.50, 0.54, 0.60]], dtype=np.float32)
+        out0 = apply_oklab_hue_shift_linear_np(probe, np.array([0.05, 0.92, 0.45]), 0.0)
+        self.assertTrue(np.allclose(out0, probe, atol=1e-6))
+
+        # 2. Exact ΔL == 0.0000 preservation on in-gamut linear colors & zero NaN on saturated extremes!
+        shifted = apply_oklab_hue_shift_linear_np(probe, np.array([0.05, 0.92, 0.45]), 0.40)
+        self.assertLess(float(np.max(np.abs(_lin_to_okL(shifted) - _lin_to_okL(probe)))), 1e-4)
+        extremes = np.array([[0, 0, 0], [1, 1, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0]], dtype=np.float32)
+        ext_out = apply_oklab_hue_shift_srgb_np(extremes, np.array([0.0, 1.0, 0.05, 0.95, 0.1, 0.9]), 1.0)
+        self.assertTrue(np.all(np.isfinite(ext_out)))
+        self.assertTrue(np.all(ext_out >= 0.0) and np.all(ext_out <= 1.0))
+
+        # 3. Exact golden vectors shared with Node/WebGL2 & Godot 4
+        gold = [
+            ([0.40, 0.34, 0.25], 0.05, 0.40, [0.379108, 0.343532, 0.282047], [0.383516, 0.343786, 0.284965]),
+            ([0.62, 0.52, 0.37], 0.92, 0.40, [0.643790, 0.514816, 0.341751], [0.638589, 0.514075, 0.332989]),
+            ([0.50, 0.54, 0.60], 0.45, 0.38, [0.489501, 0.541210, 0.620224], [0.489639, 0.540802, 0.616998]),
+            ([0.18, 0.20, 0.24], 0.10, 0.38, [0.165819, 0.201316, 0.269606], [0.166231, 0.200586, 0.261886]),
+        ]
+        for col, le, st, exp_lin, exp_srgb in gold:
+            gl = apply_oklab_hue_shift_linear_np(np.array(col), np.array(le), st)
+            gs = apply_oklab_hue_shift_srgb_np(np.array(col), np.array(le), st)
+            self.assertLess(float(np.max(np.abs(gl - np.array(exp_lin)))), 1e-4)
+            self.assertLess(float(np.max(np.abs(gs - np.array(exp_srgb)))), 1e-4)
+
+        # 4. Micro-Greebled power_factory_128.vsvox stays strictly RG8 <= 58,000 skin voxels!
+        pf_path = Path(__file__).resolve().parents[1] / "adapters" / "godot" / "vertical_slice" / "assets" / "power_factory_128.vsvox"
+        pf_dec = decode_vsvox(pf_path.read_bytes(), build_gpu_grids=False)
+        p0 = pf_dec["parts"][0]
+        self.assertEqual(int(p0["grid_mode"]), 0, "power_factory_128 must stay RG8 (grid_mode == 0)")
+        self.assertLessEqual(int(p0["skin_count"]), 58000, f"power_factory_128 skin_count={p0['skin_count']} exceeded 58,000 RG8 budget!")
+
 
 if __name__ == "__main__":
     unittest.main()

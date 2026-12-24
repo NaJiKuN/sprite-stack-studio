@@ -90,6 +90,12 @@ var _debris_stepped_this_frame: bool = false
 var total_sim_ticks: int = 0
 var total_impulse_dispatches: int = 0
 var total_continuous_dispatches: int = 0
+var gpu_profiling_enabled: bool = false
+var _last_env_compute_gpu_ms: float = 0.0
+
+
+func get_last_gpu_time_ms() -> float:
+	return _last_env_compute_gpu_ms
 
 # Stage 2 Scene Nodes (Water, 8/9 Reflections, 80x80 Grass, 1-DC GPU Particles)
 var water_reflection_viewport: SubViewport = null
@@ -747,12 +753,14 @@ func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> 
 		_pending_spawns.clear()
 		_active_continuous.clear()
 		_last_emitters_pushed = 0
+		_last_env_compute_gpu_ms = 0.0
 		return
 
 	# CRITICAL Lockstep rule: on `substeps == 0` (e.g. 144 Hz), preserve impulses, spawns, continuous emitters,
 	# AND `_prev_toroidal_origin` intact until the next fixed `1/60 s` physics tick fires!
 	if substeps == 0:
 		_last_emitters_pushed = 0
+		_last_env_compute_gpu_ms = 0.0
 		return
 
 	var new_orig: Vector2i = snap_even_origin(Vector2(center_vs.x, center_vs.y))
@@ -774,6 +782,7 @@ func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> 
 	_spawn_cursor = (_spawn_cursor + sp_snap.size()) & (MAX_PARTICLES - 1)
 
 	if _rd == null or _cleaned_up:
+		_last_env_compute_gpu_ms = 0.0
 		return
 
 	var em_bytes: PackedByteArray = _pack_emitters_bytes(cont_snap, imp_snap)
@@ -790,7 +799,7 @@ func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> 
 	_tick_idx += substeps
 
 	RenderingServer.call_on_render_thread(
-		_dispatch_env_rt.bind(substeps, start_tick, orig_cur, orig_prev, do_reset, em_bytes, sp_bytes, run_parts, t_rd, has_t, t_info, water_level_z)
+		_dispatch_env_rt.bind(substeps, start_tick, orig_cur, orig_prev, do_reset, em_bytes, sp_bytes, run_parts, t_rd, has_t, t_info, water_level_z, gpu_profiling_enabled)
 	)
 
 
@@ -806,12 +815,26 @@ func _dispatch_env_rt(
 	t_rd: RID,
 	has_t: bool,
 	t_info: Dictionary,
-	w_level_z: float
+	w_level_z: float,
+	profile_gpu: bool
 ) -> void:
 	if _rd == null or _cleaned_up or not _rd_ready:
 		return
 	if not _pip_surf.is_valid() or not _pip_wave.is_valid():
 		return
+	if profile_gpu:
+		var cnt: int = _rd.get_captured_timestamps_count()
+		var beg_ns: int = -1
+		var end_ns: int = -1
+		for ti in range(cnt):
+			var nm: String = _rd.get_captured_timestamp_name(ti)
+			if nm == "vs_env_begin":
+				beg_ns = _rd.get_captured_timestamp_gpu_time(ti)
+			elif nm == "vs_env_end":
+				end_ns = _rd.get_captured_timestamp_gpu_time(ti)
+		if beg_ns >= 0 and end_ns >= beg_ns:
+			_last_env_compute_gpu_ms = float(end_ns - beg_ns) / 1000000.0
+		_rd.capture_timestamp("vs_env_begin")
 
 	var use_t_rd: RID = t_rd if (has_t and t_rd.is_valid() and _rd.texture_is_valid(t_rd)) else _fallback_terr_rd
 	var has_t_f: float = 1.0 if (has_t and t_rd.is_valid() and _rd.texture_is_valid(t_rd)) else 0.0
@@ -920,6 +943,9 @@ func _dispatch_env_rt(
 
 		_surf_idx = s_out
 		_wave_idx = w_out
+
+	if profile_gpu:
+		_rd.capture_timestamp("vs_env_end")
 
 	_surf_wrapper.texture_rd_rid = _surf_rd[_surf_idx]
 	_wave_wrapper.texture_rd_rid = _wave_rd[_wave_idx]

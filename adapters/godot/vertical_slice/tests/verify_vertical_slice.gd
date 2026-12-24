@@ -52,6 +52,9 @@ var _g12_peak_turning_dc: int = 0
 var _g12_max_combat_dc: int = 0
 var _g12_min_strat_dc: int = 999
 var _g12_strat_env_dc: int = 999
+var _g13_gpu_peak: Dictionary = {}
+var _g13_gpu_steady: Dictionary = {}
+var _g13_gpu_strat: Dictionary = {}
 
 
 func _assert_true(cond: bool, msg: String) -> void:
@@ -61,7 +64,7 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & Phase 5 Verification (Gates G1-G12) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.3.1 Verification (Gates G1-G13) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
@@ -74,8 +77,9 @@ func _initialize() -> void:
 	_test_g10_phase5b_rg32f_terrain_passability_and_env_pde()
 	_test_g11_stage2_headless_contract()
 	_test_g12_phase5d_debris_and_contract_headless()
+	_test_g13_v131_lockstep_damage_and_parity_headless()
 
-	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12 Torture-Frame!
+	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12/G13-VK!
 	if RenderingServer.get_rendering_device() != null and not OS.get_cmdline_args().has("--quit"):
 		_start_g8_vulkan_live_check()
 		return
@@ -84,7 +88,7 @@ func _initialize() -> void:
 
 func _finish_suite() -> void:
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G12 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G13 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
@@ -1865,7 +1869,161 @@ func _test_g12_phase5d_debris_and_contract_headless() -> void:
 	])
 
 
-## Gate G12-VK (The Single Composite Torture-Frame Benchmark on Live Vulkan 1.4):
+static func _godot_oklab_hue_shift_linear(c: Vector3, l_eff: float, strength: float) -> Vector3:
+	if strength <= 0.001:
+		return c
+	var cl := Vector3(maxf(0.0, c.x), maxf(0.0, c.y), maxf(0.0, c.z))
+	var l_c: float = 0.4122214708 * cl.x + 0.5363325363 * cl.y + 0.0514459929 * cl.z
+	var m_c: float = 0.2119034982 * cl.x + 0.6806995451 * cl.y + 0.1073969566 * cl.z
+	var s_c: float = 0.0883024619 * cl.x + 0.2817188376 * cl.y + 0.6299787005 * cl.z
+	var l_: float = pow(maxf(0.0, l_c), 1.0 / 3.0)
+	var m_: float = pow(maxf(0.0, m_c), 1.0 / 3.0)
+	var s_: float = pow(maxf(0.0, s_c), 1.0 / 3.0)
+	var ok_L: float = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+	var ok_a: float = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+	var ok_b: float = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+	var Lc: float = clampf(ok_L, 0.0, 1.0)
+	var env: float = 4.0 * Lc * (1.0 - Lc)
+	var s: float = clampf(strength, 0.0, 1.0)
+	var le: float = clampf(l_eff, 0.0, 1.0)
+	var sh_w: float = pow(maxf(0.0, 1.0 - le), 1.4)
+	var hi_w: float = smoothstep(0.55, 1.0, le)
+	ok_a += (s * env) * (0.012 * hi_w - 0.008 * sh_w)
+	ok_b += (s * env) * (0.032 * hi_w - 0.036 * sh_w)
+	var mid_b: float = 1.0 + 0.12 * s * (4.0 * le * (1.0 - le))
+	ok_a *= mid_b
+	ok_b *= mid_b
+	var lo: float = ok_L + 0.3963377774 * ok_a + 0.2158037573 * ok_b
+	var mo: float = ok_L - 0.1055613458 * ok_a - 0.0638541728 * ok_b
+	var so: float = ok_L - 0.0894841775 * ok_a - 1.2914855480 * ok_b
+	var l3: float = lo * lo * lo
+	var m3: float = mo * mo * mo
+	var s3: float = so * so * so
+	return Vector3(
+		clampf(maxf(0.0, +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3), 0.0, 1.0),
+		clampf(maxf(0.0, -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3), 0.0, 1.0),
+		clampf(maxf(0.0, -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3), 0.0, 1.0)
+	)
+
+
+## Gate G13-CPU (v1.3.1 Lockstep, Eviction, Volumetric Damage, RG8<=58K Factory & Studio-Engine Parity):
+func _test_g13_v131_lockstep_damage_and_parity_headless() -> void:
+	const _Debris := preload("res://voxel_path_b/VoxelDebrisRig.gd")
+
+	# 1. Cross-FPS Lockstep Parity for VoxelDebrisRig across 20 Hz, 60 Hz, and 144 Hz over 2.0 s!
+	var land_pos: Array[Vector3] = []
+	var land_q: Array[Quaternion] = []
+	for hz in [20, 60, 144]:
+		var t_sim := _HeightMapTerrain.new()
+		t_sim.build_constant_slope(6.0, -4.0)
+		var dr := _Debris.new()
+		dr.spawn_detached_part({
+			"id": "lock_turret", "asset_id": "grizzly", "part_id": "grizzly-turret",
+			"pos_vs": Vector3(0.0, 0.0, 16.0), "vel_vs": Vector3(18.0, -14.0, 52.0), "ang_vel_vs": Vector3(5.2, -3.7, 4.1),
+		}, t_sim)
+		var dt_h: float = 1.0 / float(hz)
+		var n_frames: int = hz * 3
+		for _f in range(n_frames):
+			dr.step(dt_h, t_sim, null)
+		var it: Dictionary = dr.get_item("lock_turret")
+		_assert_true(bool(it["settled"]), "G13 Lockstep debris at %d Hz must settle within 3s" % hz)
+		land_pos.append(it["pos_vs"] as Vector3)
+		land_q.append(it["quat_vs"] as Quaternion)
+		t_sim.cleanup_gpu()
+		t_sim.free()
+	var err_20: float = (land_pos[0] - land_pos[1]).length()
+	var err_144: float = (land_pos[2] - land_pos[1]).length()
+	var q_err: float = maxf(1.0 - absf(land_q[0].dot(land_q[1])), 1.0 - absf(land_q[2].dot(land_q[1])))
+	_assert_true(err_20 < 1e-3 and err_144 < 1e-3 and q_err < 1e-4, "G13 VoxelDebrisRig Lockstep mismatch 20/60/144 Hz (err20=%.5f, err144=%.5f, qerr=%.6f)" % [err_20, err_144, q_err])
+
+	# 2. Ref-counted wreck_mask eviction stress (40 wrecks > MAX_DEBRIS==32, incl. overlapping pair -> 0 orphan obstacles!)
+	var t_ev := _HeightMapTerrain.new()
+	t_ev.build_constant_slope(0.0, 0.0)
+	var dr_ev := _Debris.new()
+	# Spawn 2 stacked wrecks at (-200, -200), then 6 solo wrecks, then 32 more -> evicts first 8 (both stacked -> 0, or 1st stacked -> 1!)
+	# Actually spawn 1st at (-200, -200), 2nd at (-180, -200), and 2 stacked at (-160, -200) at indices 2 & 35!
+	dr_ev.spawn_detached_part({"id": "solo_evict", "asset_id": "grizzly", "part_id": "grizzly-turret", "pos_vs": Vector3(-200, -200, 1.5), "vel_vs": Vector3(0, 0, -2), "ang_vel_vs": Vector3.ZERO, "cover_radius": 8.0}, t_ev)
+	dr_ev.spawn_detached_part({"id": "stack_a", "asset_id": "grizzly", "part_id": "grizzly-turret", "pos_vs": Vector3(-160, -200, 1.5), "vel_vs": Vector3(0, 0, -2), "ang_vel_vs": Vector3.ZERO, "cover_radius": 8.0}, t_ev)
+	for _s in range(12):
+		dr_ev.step(1.0 / 60.0, t_ev, null)
+	_assert_true(t_ev.has_wreck_cover(-200.0, -200.0) and t_ev.has_wreck_cover(-160.0, -200.0), "G13 initial wrecks must register cover")
+	# Add second stacked wreck at (-160, -200) -> refcount becomes 2!
+	dr_ev.spawn_detached_part({"id": "stack_b", "asset_id": "grizzly", "part_id": "grizzly-turret", "pos_vs": Vector3(-160, -200, 1.5), "vel_vs": Vector3(0, 0, -2), "ang_vel_vs": Vector3.ZERO, "cover_radius": 8.0}, t_ev)
+	for _s in range(12):
+		dr_ev.step(1.0 / 60.0, t_ev, null)
+	# Spawn 31 more wrecks -> total 34 -> evicts solo_evict (index 0) and stack_a (index 1)!
+	for k in range(31):
+		var wx: float = -120.0 + float(k % 8) * 32.0
+		var wy: float = -120.0 + float(k / 8) * 32.0
+		dr_ev.spawn_detached_part({"id": "w_%d" % k, "asset_id": "grizzly", "part_id": "grizzly-turret", "pos_vs": Vector3(wx, wy, 1.5), "vel_vs": Vector3(0, 0, -2), "ang_vel_vs": Vector3.ZERO, "cover_radius": 8.0}, t_ev)
+	_assert_true(not t_ev.has_wreck_cover(-200.0, -200.0), "G13 evicted solo wreck MUST unregister from wreck_mask (0 orphan obstacle!)")
+	_assert_true(t_ev.has_wreck_cover(-160.0, -200.0), "G13 stacked wreck refcount 2->1 MUST keep cover until stack_b is cleared!")
+	dr_ev.clear(t_ev)
+	_assert_true(not t_ev.has_wreck_cover(-160.0, -200.0), "G13 clear() must release remaining wreck_mask refcounts cleanly!")
+	t_ev.cleanup_gpu()
+	t_ev.free()
+
+	# 3. Cross-FPS VoxelEnvironmentModule Lockstep across 20 / 30 / 60 / 144 Hz (1.00x impulses + 1.00x continuous!)
+	for hz in [20, 30, 60, 144]:
+		var env_l := _VoxelEnvironmentModule.new()
+		env_l.setup(null, {"water_level_z": 0.0, "particles": false})
+		env_l._needs_reset = false
+		var dt_h: float = 1.0 / float(hz)
+		# Run exactly 1.0 s: push 3 one-shot explosions + 1 continuous downwash every frame (with id dedup!)
+		for f in range(hz):
+			env_l.push_emitter({"id": "gs_0", "pos_vs": Vector3.ZERO, "radius": 32.0, "dir_xy": Vector2.ZERO, "strength": 1.0, "type": 2})
+			if f == 0 or f == (hz / 3) or f == ((2 * hz) / 3):
+				env_l.push_emitter({"pos_vs": Vector3(10, 10, 0), "radius": 18.0, "dir_xy": Vector2.ZERO, "strength": 1.5, "type": 3})
+			env_l.step_frame(Vector3.ZERO, dt_h, 0.0)
+		_assert_true(env_l.total_impulse_dispatches == 3, "G13 %d Hz impulse dispatches=%d must be exact 3 (0 doubling, 0 drops!)" % [hz, env_l.total_impulse_dispatches])
+		_assert_true(env_l.total_sim_ticks == 60 and env_l.total_continuous_dispatches == 60, "G13 %d Hz continuous ticks=%d / dispatches=%d must be exact 60 (1.00x Lockstep!)" % [hz, env_l.total_sim_ticks, env_l.total_continuous_dispatches])
+		env_l.cleanup()
+		env_l.free()
+
+	# 4. Progressive Volumetric Damage -> 0 extra LRU Atlas cells & 0 extra Draw Calls + 19-bit particle flags!
+	var b_dmg := _VoxelWorldBatch3D.new()
+	root.add_child(b_dmg)
+	b_dmg.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	var dmg_ents: Array[Dictionary] = []
+	for di in range(4):
+		dmg_ents.append({
+			"id": "dmg_%d" % di, "asset_id": "grizzly", "pos_vs": Vector3(float(di) * 42.0 - 60.0, 0.0, 0.0),
+			"quat_vs": Quaternion.IDENTITY, "damage_level": float(di) / 3.0,
+		})
+	var tel_d: Dictionary = {}
+	for _t in range(20):
+		tel_d = b_dmg.update_frame(dmg_ents, {"art_w": 480, "art_h": 270, "simulate_rd_resident": true}, {"hue_shift_strength": 0.38}, 1.0 / 60.0)
+	_assert_true(int(tel_d["imp_lru_bakes"]) == 3 and int(tel_d["draw_calls_impostor"]) == 1, "G13 4 damage levels at same yaw must share exact 3 LRU cells & 1 Impostor DC (got bakes=%d, dc=%d)" % [int(tel_d["imp_lru_bakes"]), int(tel_d["draw_calls_impostor"])])
+	var p19_smoke: int = int(round(_VoxelEnvironmentModule.pack_rgb565_size(Color(0.2, 0.2, 0.2), 2, true, false)))
+	var p19_spark: int = int(round(_VoxelEnvironmentModule.pack_rgb565_size(Color(1.0, 0.5, 0.1), 1, false, true)))
+	_assert_true(((p19_smoke >> 16) & 7) == 3 and ((p19_spark >> 16) & 7) == 4, "G13 19-bit buoyant_smoke/emissive_spark flags mismatch (%d, %d)" % [(p19_smoke >> 16) & 7, (p19_spark >> 16) & 7])
+	root.remove_child(b_dmg)
+	b_dmg.free()
+
+	# 5. Micro-Greebled power_factory_128.vsvox strict RG8 <= 58,000 budget & Gate V8 < 10 ms!
+	var t_pf0: int = Time.get_ticks_usec()
+	var pf_dec: Dictionary = _VsvoxLoader.load_vsvox("res://vertical_slice/assets/power_factory_128.vsvox", false, false)
+	var pf_ms: float = float(Time.get_ticks_usec() - t_pf0) / 1000.0
+	var pf_p0: Dictionary = pf_dec["parts"][0]
+	_assert_true(int(pf_p0["grid_mode"]) == 0 and int(pf_p0["skin_count"]) <= 58000 and pf_ms < 10.0, "G13 power_factory_128 budget failed (mode=%d, skin=%d, ms=%.2f)" % [int(pf_p0["grid_mode"]), int(pf_p0["skin_count"]), pf_ms])
+
+	# 6. Godot <-> Python <-> WebGL2 Linear Oklab Hue-Shift golden parity (< 1e-4)!
+	var gold_gd := [
+		[Vector3(0.40, 0.34, 0.25), 0.05, 0.40, Vector3(0.379108, 0.343532, 0.282047)],
+		[Vector3(0.62, 0.52, 0.37), 0.92, 0.40, Vector3(0.643790, 0.514816, 0.341751)],
+		[Vector3(0.50, 0.54, 0.60), 0.45, 0.38, Vector3(0.489501, 0.541210, 0.620224)],
+		[Vector3(0.18, 0.20, 0.24), 0.10, 0.38, Vector3(0.165819, 0.201316, 0.269606)],
+	]
+	for g in gold_gd:
+		var out_g: Vector3 = _godot_oklab_hue_shift_linear(g[0], float(g[1]), float(g[2]))
+		_assert_true((out_g - (g[3] as Vector3)).length() < 1e-4, "G13 Godot Oklab parity mismatch: %s vs %s" % [str(out_g), str(g[3])])
+
+	print("PASS G13-CPU: DebrisLockstep(20/60/144Hz err=%.5f) | RefCountEvict=0-orphan | EnvLockstep(20/30/60/144Hz=1.00x) | 4xDamage=0-LRU-poll | FactoryRG8=%d<=58K(%.2fms) | OklabParity<1e-4" % [
+		maxf(err_20, err_144), int(pf_p0["skin_count"]), pf_ms
+	])
+
+
+## Gate G12-VK + G13-VK (The Single Composite Torture-Frame Benchmark + 5-Pass Settled Vulkan GPU Timestamps):
 ## 150 units + river + hills + 80x80 grass + Dusk (16 active PointLights) + continuous camera rotation +
 ## 1.5x -> 0.32x -> 1.0x zoom sweep + live river-bank crater breach flipping passability + 6-DOF tumbling
 ## detached turret splashing waves beneath hovering 8/9-reflected gunships!
@@ -1971,6 +2129,10 @@ func _start_g12_vulkan_torture_frame() -> void:
 	_assert_true(bool(b_res["breached_water"]) and _g12_terr.is_flooded(-58.0, -24.0), "G12-VK Torture-Frame bank crater must breach river & flip is_flooded!")
 	_g12_env.call("spawn_particles", {"count": 64, "pos_vs": Vector3(-18.0, 4.0, 10.0), "speed": 52.0, "spread_z": 56.0, "life": 2.4, "size": 2, "asset_id": "grizzly"})
 	_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(20.0), 1.0, 42.8)
+	_g12_rig.set_gpu_profiling(true)
+	_g13_gpu_peak = {}
+	_g13_gpu_steady = {}
+	_g13_gpu_strat = {}
 
 
 func _step_g12_vulkan_torture_frame() -> bool:
@@ -1978,38 +2140,41 @@ func _step_g12_vulkan_torture_frame() -> bool:
 	var dt: float = 1.0 / 60.0
 	_g12_ents[1]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g12_tick) * 0.55, TAU)
 	_g12_ents[2]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g12_tick) * 0.55 + 1.0, TAU)
-	_g12_env.call("push_emitter", {"pos_vs": Vector3(12.0, -60.0, 0.0), "radius": 42.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2})
+	_g12_env.call("push_emitter", {"id": "gs_0", "pos_vs": Vector3(12.0, -60.0, 0.0), "radius": 42.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2})
 
-	# Full Torture-Frame Timeline:
-	# [1..8]:   Continuous camera orbit rotation + 6-DOF turret launch + 16 PointLights
-	# [9..26]:  Camera stops -> 0.15s Handback completes into IMPOSTOR while turret splashes into river!
-	# [27..48]: Zoom out to 0.30x Strategic Icons -> verify 9/9 Auto-Sleep <= 4 DCs & env == 0
-	# [49..86]: Zoom back to 1.0x -> un-melt + 0.15s Handback settle -> verify honest combat DC <= 14!
+	# Full Settled Torture-Frame Timeline (>= 6 frames per regime to flush 2-3 frame Vulkan Ring Buffer!):
+	# [1..10]:  Continuous camera orbit rotation + 6-DOF turret launch + 16 PointLights -> read PeakTurn GPU at tick 10!
+	# [11..44]: Camera stops -> 0.15s Handback + all visible LRU bakes complete -> read Settled Steady GPU + save showcase at tick 44!
+	# [45..74]: Zoom out to 0.30x Strategic Icons (30 frames -> 0.32s melt + >=10 settle frames!) -> read Settled 9/9 GPU at tick 74!
+	# [75..106]: Zoom back to 1.0x -> un-melt + 0.15s Handback settle -> verify honest combat DC <= 14!
 	var is_turn: bool = false
-	if _g12_tick <= 8:
-		var yaw_t: float = deg_to_rad(20.0 + float(_g12_tick) * 1.5)
+	if _g12_tick <= 10:
+		var yaw_t: float = deg_to_rad(20.0 + float(_g12_tick) * 1.4)
 		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), yaw_t, 1.0, 42.8)
 		is_turn = true
-	elif _g12_tick <= 26:
-		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 1.0, 42.8)
-	elif _g12_tick <= 48:
-		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 0.30, 42.8)
+	elif _g12_tick <= 44:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(34.0), 1.0, 42.8)
+	elif _g12_tick <= 74:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(34.0), 0.30, 42.8)
 	else:
-		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 1.0, 42.8)
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(34.0), 1.0, 42.8)
 
 	var tel: Dictionary = _g12_rig.render_frame(_g12_ents, _g12_light_16, dt, {"is_turning": is_turn})
 
 	if is_turn:
 		_g12_peak_turning_dc = maxi(_g12_peak_turning_dc, int(tel["draw_calls_total"]))
-
-	if _g12_tick == 26:
+	if _g12_tick == 10:
+		_g13_gpu_peak = _g12_rig.get_gpu_frame_timings()
+	elif _g12_tick == 44:
 		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
+		_g13_gpu_steady = _g12_rig.get_gpu_frame_timings()
 		var tort_img: Image = _g12_rig.main_viewport.get_texture().get_image()
 		tort_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase6_craft_dusk_damage.png")
-	elif _g12_tick == 48:
+	elif _g12_tick == 74:
 		_g12_min_strat_dc = mini(_g12_min_strat_dc, int(tel["draw_calls_total"]))
 		_g12_strat_env_dc = mini(_g12_strat_env_dc, int(tel["draw_calls_env"]))
-	elif _g12_tick == 86:
+		_g13_gpu_strat = _g12_rig.get_gpu_frame_timings()
+	elif _g12_tick == 106:
 		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
 		var rec_dc: int = int(tel["draw_calls_total"])
 		var t_item: Dictionary = _g12_env.get("debris_rig").call("get_item", _g12_turret_id)
@@ -2018,9 +2183,27 @@ func _step_g12_vulkan_torture_frame() -> bool:
 		_assert_true(_g12_min_strat_dc <= 4 and _g12_strat_env_dc == 0, "G12-VK Torture-Frame 9/9 DCs=%d (env=%d) must be <= 4 / 0!" % [_g12_min_strat_dc, _g12_strat_env_dc])
 		_assert_true(bool(t_item.get("splashed_water", false)) or int(t_item.get("bounces", 0)) >= 1, "G12-VK 6-DOF turret must splash or bounce during torture run!")
 		_assert_true(int(tel["chatter_count"]) == 0, "G12-VK Torture-Frame chatter=%d must be 0!" % int(tel["chatter_count"]))
+
+		# Gate G13-VK: Verify real settled 5-Pass Vulkan GPU Timestamps + 9/9 Zero-Compute Sleep + Structural Scaling!
+		var peak_ms: float = float(_g13_gpu_peak.get("total_gpu_ms", 0.0))
+		var steady_ms: float = float(_g13_gpu_steady.get("total_gpu_ms", 0.0))
+		var strat_ms: float = float(_g13_gpu_strat.get("total_gpu_ms", 0.0))
+		var strat_baker: float = float(_g13_gpu_strat.get("baker_compute_ms", -1.0))
+		var strat_env: float = float(_g13_gpu_strat.get("env_compute_ms", -1.0))
+		var strat_refl: float = float(_g13_gpu_strat.get("refl_gpu_ms", -1.0))
+		_assert_true(peak_ms > 0.0 and not is_nan(peak_ms) and steady_ms > 0.0 and not is_nan(steady_ms) and strat_ms > 0.0 and not is_nan(strat_ms), "G13-VK real Vulkan GPU timestamps must be > 0 and finite (peak=%.2f, steady=%.2f, strat=%.2f)" % [peak_ms, steady_ms, strat_ms])
+		_assert_true(strat_baker == 0.0 and strat_env == 0.0 and strat_refl == 0.0, "G13-VK 9/9 Strategic Zoom must zero sleeping compute/refl GPU timers (baker=%.3f, env=%.3f, refl=%.3f)" % [strat_baker, strat_env, strat_refl])
+		_assert_true(strat_ms < steady_ms, "G13-VK 9/9 Strategic GPU time (%.2f ms) must be < Steady Combat GPU time (%.2f ms)!" % [strat_ms, steady_ms])
+
 		print("PASS G12-VK (TORTURE-FRAME): 150 units + 16 PointLights + 8/9 Refl + 80^2 Grass + 6-DOF Turret(splash=%s,bounces=%d) | PeakTurnDC=%d | SteadyDC=%d<=14 | 9/9=%d(env=%d)<=4 | RecoverDC=%d | Chatter=0" % [
 			str(t_item.get("splashed_water", false)), int(t_item.get("bounces", 0)),
 			_g12_peak_turning_dc, _g12_max_combat_dc, _g12_min_strat_dc, _g12_strat_env_dc, rec_dc
+		])
+		print("PASS G13-VK (5-PASS VULKAN GPU TIMING [%s | sw=%s]): PeakTurn=%.2fms (main=%.2f eid=%.2f refl=%.2f env=%.2f baker=%.2f) | Steady=%.2fms (main=%.2f eid=%.2f refl=%.2f env=%.2f baker=%.2f) | 9/9=%.2fms (baker=0 env=0 refl=0)" % [
+			str(_g13_gpu_steady.get("adapter_name", "?")), str(_g13_gpu_steady.get("is_software_vulkan", true)),
+			peak_ms, float(_g13_gpu_peak["main_gpu_ms"]), float(_g13_gpu_peak["eid_gpu_ms"]), float(_g13_gpu_peak["refl_gpu_ms"]), float(_g13_gpu_peak["env_compute_ms"]), float(_g13_gpu_peak["baker_compute_ms"]),
+			steady_ms, float(_g13_gpu_steady["main_gpu_ms"]), float(_g13_gpu_steady["eid_gpu_ms"]), float(_g13_gpu_steady["refl_gpu_ms"]), float(_g13_gpu_steady["env_compute_ms"]), float(_g13_gpu_steady["baker_compute_ms"]),
+			strat_ms
 		])
 		_g12_pending = false
 		_g12_rig.queue_free()

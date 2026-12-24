@@ -1,6 +1,6 @@
 # VoxelStack Path B — Godot 4.3+ Drop-In SDK Contract (`LLM_CONTRACT.md`)
 
-> **SDK Version:** `1.3.0` (`Forward+ / Mobile` RD Compute + `Compatibility` Instanced OBB fallback, `--headless` safe).
+> **SDK Version:** `1.3.1` (`Forward+ / Mobile` RD Compute + `Compatibility` Instanced OBB fallback, `--headless` safe).
 > **Scope:** Read this entire file before writing or editing any Godot 4 scene, unit, camera, terrain, or VFX script.
 
 ---
@@ -46,9 +46,10 @@
 | `"recoil_by_part"` | `Dictionary` | No | `{ part_id: { "offset_px": float } }` (bore `-Y` recoil via Gate 4.1; rapid MG linear recoil stays `100% IMPOSTOR`). |
 | `"only_part_id"` / `"hidden_parts"` | `String` / `Array` | No | Filter single detached part around its own pivot (6-DOF turret launch) or omit blown-off parts on wrecks. |
 | `"tread_phase"` / `"cutaway_z"` | `float` | No | Closed-loop rubber tread phase (`0..4`, `mat_id=5`, stays `IMPOSTOR`) / building slice cutaway (`-1` off). |
+| `"damage_level"` | `float` | No | Progressive 3D volumetric damage (`0..1`: intact -> chipped -> scorched/embers/buoyant smoke -> ruined; `0` LRU Atlas pollution, `0` extra DCs, reflected in `8/9` water). |
 
 ### Lighting Dictionary (`lighting: Dictionary`)
-`{ "sun_az_deg": 315.0, "sun_el_deg": 52.0, "sun_color": Vector3(1,0.96,0.88), "ambient_color": Vector3(0.35,0.39,0.46), "shadow_strength": 0.58, "shading_bands": 5, "point_lights": [{ "pos_vs": Vector3, "radius": 72.0, "color": Color, "intensity": 1.4 }] }` (`<= 32` dynamic lights, `0` extra DCs; `shading_bands=0` disables quantization).
+`{ "sun_az_deg": 315.0, "sun_el_deg": 52.0, "sun_color": Vector3(1,0.96,0.88), "ambient_color": Vector3(0.35,0.39,0.46), "shadow_strength": 0.58, "shading_bands": 5, "hue_shift_strength": 0.38, "point_lights": [{ "pos_vs": Vector3, "radius": 72.0, "color": Color, "intensity": 1.4 }] }` (`<= 32` dynamic lights, `0` extra DCs; `shading_bands=0` & `hue_shift_strength=0.0` restore smooth `v1.2.1` shading; `Oklab ΔL=0` ramp matches WebGL2 & Python Studio).
 
 ---
 
@@ -64,12 +65,13 @@
 - `rig.screen_to_ground_vs(screen_pos, height_fn = Callable()) -> Vector3` & `rig.world_to_screen(world_vs) -> Vector2` — Unconditional `Ray-March + 8-step Bisection` (`< 0.02` vox on cliffs).
 - `rig.pick_entity_at_screen(screen_pos, entities, min_radius_px = 16.0) -> Dictionary` & `rig.query_entities_in_rect(rect, entities) -> Array[Dictionary]`
 - `rig.run_scene_audit(entities, lighting = {}, height_fn = Callable()) -> Dictionary` — Closed-loop headless/Vulkan audit (`ok`, `issues`, `draw_calls_total`, `draw_calls_env`, `env_telemetry`, `project_settings_ok`).
-- `rig.enable_environment(cfg: Dictionary = {}) -> Node` — Single-line opt-in for `VoxelEnvironmentModule` (`{ water_level_z: 0.0, water_reflections: true, grass: true, grass_density: 0.65, grass_occludes_outline: false, particles: true }`). Exposes `env.stamp_crater(xy, r, depth)`, `env.push_emitter(dict)` (`type: 0=tread, 1=wake, 2=downwash, 3=blast`), `env.spawn_particles(burst)` (supports `asset_id` `SkinTable` sampling), `env.spawn_detached_part(spec)` (`6-DOF` wreck + Impostor settlement + tactical cover). Auto-sleeps at `9/9` zoom (`0` env DCs).
+- `rig.set_gpu_profiling(enabled: bool)` / `rig.get_gpu_frame_timings() -> Dictionary` — Real 5-pass Vulkan GPU timings (`main_gpu_ms`, `eid_gpu_ms`, `refl_gpu_ms`, `env_compute_ms`, `baker_compute_ms`, `total_gpu_ms`, `adapter_name`, `is_software_vulkan`; settle `>= 6` frames).
+- `rig.enable_environment(cfg: Dictionary = {}) -> Node` — Single-line opt-in for `VoxelEnvironmentModule` (`{ water_level_z: 0.0, water_reflections: true, grass: true, grass_density: 0.65, grass_occludes_outline: false, particles: true }`). Exposes `env.stamp_crater(xy, r, depth)`, `env.push_emitter(dict)` (`type: 0=tread, 1=wake, 2=downwash [optional "id"], 3=blast`; `1.00x` Lockstep at `20/30/60/144 Hz`), `env.spawn_particles(burst)` (`buoyant_smoke`, `emissive_spark`, `asset_id` `SkinTable`), `env.spawn_detached_part(spec)` (`1/60 s` Lockstep `6-DOF` wreck + Impostor settlement + ref-counted tactical cover). Auto-sleeps at `9/9` zoom (`0` env DCs).
 
 ### `VoxelWorldBatch3D` (`rig.batch`), `ChassisSpringODE`, & `HeightMapTerrain`
 - `batch.register_vsvox_asset(asset_id, path)` / `batch.get_asset_schema(asset_id)` — Exact `{ part_ids, socket_ids, bounding_radius, visual_center_z, min_z_bot, max_z_top }`.
 - `batch.resolve_sockets_world_vs(asset_id, entity)` / `batch.get_socket_world_vs(asset_id, entity, socket_id)` — Returns `world_pos_vs, world_dir_vs, world_quat_vs, world_pos_gd, world_dir_gd`.
-- `terrain.sample_height(wx, wy)` / `set_height_grid(...)` / `load_from_heightmap_image(...)` / `carve_river_channel(...)` / `stamp_crater(xy, r, depth)` (`< 0.1 ms` GPU `RG32F`, `0` mesh rebuilds) / `is_flooded(wx, wy)` / `get_passability_info(wx, wy, amphibious = false)`.
+- `terrain.sample_height(wx, wy)` / `set_height_grid(...)` / `load_from_heightmap_image(...)` / `carve_river_channel(...)` / `stamp_crater(xy, r, depth)` (`< 0.2 ms` GPU `RG32F`, `0` mesh rebuilds) / `register_wreck_footprint(xy, r)` / `unregister_wreck_footprint(xy, r)` / `is_flooded(wx, wy)` / `get_passability_info(wx, wy, amphibious = false)`.
 - `ode.step_physics(dt, height_fn, longitudinal_accel = 0.0)` — Closed-form exact propagator + signed `tread_phase` + `get_axle_offsets_vs()` + `quantize_steering_rad(rad)`.
 - `ode.apply_recoil_impulse(impulse_rad_s = 2.0)` / `ode.to_batch_entity(id, asset_id, team_col, use_team, selected, turret_part_id = "", gun_part_id = "")`
 
