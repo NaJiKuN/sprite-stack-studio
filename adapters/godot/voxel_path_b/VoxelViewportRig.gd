@@ -468,11 +468,18 @@ func render_frame(
 		"enable_icon_melt": bool(camera_opts.get("enable_icon_melt", true)),
 		"simulate_rd_resident": bool(camera_opts.get("simulate_rd_resident", false)),
 	}
-	var tel: Dictionary = batch.update_frame(entities, cam_dict, lighting, dt_sec)
+	var render_entities: Array = entities
+	if _env_module != null and is_instance_valid(_env_module) and _env_module.has_method("get_debris_entities"):
+		var deb: Array = _env_module.call("get_debris_entities")
+		if not deb.is_empty():
+			render_entities = entities.duplicate()
+			render_entities.append_array(deb)
+
+	var tel: Dictionary = batch.update_frame(render_entities, cam_dict, lighting, dt_sec)
 	if _env_module != null and is_instance_valid(_env_module):
 		_env_module.call("step_frame", _render_center_vs, dt_sec, float(batch.icon_melt_u))
 		_env_module.call(
-			"update_visuals", entities, lighting, tel["shadow_layout"],
+			"update_visuals", render_entities, lighting, tel["shadow_layout"],
 			_render_center_vs, cam_yaw_rad, deg_to_rad(cam_elev_deg), cam_zoom, _ortho_world_sz, DEPTH_RANGE
 		)
 		var env_dc: int = int(_env_module.call("get_active_draw_calls"))

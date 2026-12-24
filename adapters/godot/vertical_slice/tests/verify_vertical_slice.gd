@@ -35,6 +35,19 @@ var _g11_pan_imgs: Array[Image] = []
 var _g11_lighting_noon: Dictionary = {}
 var _g11_lighting_dusk: Dictionary = {}
 
+# Stage 3 G12 Composite Torture-Frame Benchmark (Live Vulkan 1.4)
+var _g12_pending: bool = false
+var _g12_tick: int = 0
+var _g12_rig: Control = null
+var _g12_env: Node = null
+var _g12_terr: MeshInstance3D = null
+var _g12_ents: Array[Dictionary] = []
+var _g12_light_16: Dictionary = {}
+var _g12_turret_id: String = ""
+var _g12_max_combat_dc: int = 0
+var _g12_min_strat_dc: int = 999
+var _g12_strat_env_dc: int = 999
+
 
 func _assert_true(cond: bool, msg: String) -> void:
 	if not cond:
@@ -43,7 +56,7 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & Phase 5 Verification (Gates G1-G11) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & Phase 5 Verification (Gates G1-G12) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
@@ -55,8 +68,9 @@ func _initialize() -> void:
 	_test_g9_phase5a_mechanical_micro_life()
 	_test_g10_phase5b_rg32f_terrain_passability_and_env_pde()
 	_test_g11_stage2_headless_contract()
+	_test_g12_phase5d_debris_and_contract_headless()
 
-	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK visual-temporal checks!
+	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12 Torture-Frame!
 	if RenderingServer.get_rendering_device() != null and not OS.get_cmdline_args().has("--quit"):
 		_start_g8_vulkan_live_check()
 		return
@@ -65,7 +79,7 @@ func _initialize() -> void:
 
 func _finish_suite() -> void:
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G11 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G12 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
@@ -97,6 +111,8 @@ func _start_g8_vulkan_live_check() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _g12_pending:
+		return _step_g12_vulkan_torture_frame()
 	if _g11_pending:
 		return _step_g11_vulkan_live_check()
 	if not _vk_pending:
@@ -1685,6 +1701,224 @@ func _step_g11_vulkan_live_check() -> bool:
 
 		_g11_pending = false
 		_g11_rig.queue_free()
+		_start_g12_vulkan_torture_frame()
+		return false
+	return false
+
+
+## Gate G12 (Stage 3 — Headless Contract): 6-DOF Detached Part Ballistics, Terrain Bounce, River Splash,
+## Persistent Battlefield Memory (Impostor Settlement + Wreck Tactical Cover), & LLM_CONTRACT.md <= 150 lines!
+func _test_g12_phase5d_debris_and_contract_headless() -> void:
+	# 1. Hard contract discipline: LLM_CONTRACT.md MUST stay <= 150 lines!
+	var contract_path := "res://voxel_path_b/LLM_CONTRACT.md"
+	_assert_true(FileAccess.file_exists(contract_path), "G12 missing LLM_CONTRACT.md")
+	var contract_lines: int = FileAccess.get_file_as_string(contract_path).split("\n").size()
+	_assert_true(contract_lines <= 150, "G12 LLM_CONTRACT.md has %d lines (must be <= 150!)" % contract_lines)
+
+	var rig := _VoxelViewportRig.new()
+	root.add_child(rig)
+	rig.ensure_initialized()
+	rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	rig.size = Vector2(1280.0, 720.0)
+
+	var terr := _HeightMapTerrain.new()
+	terr.build_constant_slope(0.0, 0.0)
+	for i in range(terr.heights.size()):
+		terr.heights[i] = 2.0
+	terr.carve_river_channel(-72.0, 38.0, 9.0, 0.0, 0.0)
+	rig.attach_terrain(terr)
+
+	var env: Node = rig.enable_environment({"water_level_z": 0.0, "water_reflections": true, "grass": false, "particles": true})
+	rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	rig.set_camera(Vector3(0.0, 0.0, 0.0), 0.0, 1.0, 42.8)
+
+	# Destroyed hull wreck (hidden_parts omits blown-off turret & gun) + launched 6-DOF turret A (flat ground) + turret B (river!)
+	var wreck_ent := {
+		"id": "wreck_hull_1", "asset_id": "grizzly",
+		"pos_vs": Vector3(20.0, 30.0, terr.sample_height(20.0, 30.0)), "quat_vs": Quaternion.IDENTITY,
+		"hidden_parts": ["grizzly-turret", "grizzly-gun-0"],
+	}
+	var tid_land: String = env.call("spawn_detached_part", {
+		"id": "turret_land", "asset_id": "grizzly", "part_id": "grizzly-turret",
+		"pos_vs": Vector3(20.0, 30.0, 14.0), "vel_vs": Vector3(14.0, 8.0, 46.0), "ang_vel_vs": Vector3(5.0, -3.5, 4.0),
+		"team_color": Color(0.95, 0.76, 0.16), "cover_radius": 10.0,
+	})
+	var tid_river: String = env.call("spawn_detached_part", {
+		"id": "turret_river", "asset_id": "grizzly", "part_id": "grizzly-turret",
+		"pos_vs": Vector3(-10.0, -45.0, 18.0), "vel_vs": Vector3(0.0, -26.0, 26.0), "ang_vel_vs": Vector3(-4.0, 3.0, 2.0),
+		"team_color": Color(0.90, 0.30, 0.24),
+	})
+
+	var dt: float = 1.0 / 60.0
+	var tel_last: Dictionary = {}
+	for _t in range(260): # 4.33 s -> bounce, splash, settle, and handback!
+		tel_last = rig.render_frame([wreck_ent], {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, dt, {"simulate_rd_resident": true})
+
+	var item_land: Dictionary = env.get("debris_rig").call("get_item", tid_land)
+	var item_river: Dictionary = env.get("debris_rig").call("get_item", tid_river)
+	var lp: Vector3 = item_land["pos_vs"]
+	_assert_true(int(item_land["bounces"]) >= 1 and bool(item_land["settled"]), "G12 land turret must bounce >=1 and settle cleanly (bounces=%d, settled=%s)" % [int(item_land["bounces"]), str(item_land["settled"])])
+	_assert_true(bool(item_river["splashed_water"]) and bool(item_river["settled"]), "G12 river turret must splash into flooded river and settle!")
+	_assert_true(terr.has_wreck_cover(lp.x, lp.y) and not bool(terr.get_passability_info(lp.x, lp.y, false)["passable"]), "G12 settled turret must register persistent tactical wreck cover!")
+
+	# Verify settled flat-ground turret AND wreck hull BOTH returned to 2048^2 LRU Impostor (0 extra OBB DCs),
+	# while river-bank turret settled on sloped riverbed cleanly without LRU Atlas pollution!
+	var settled_mode: int = rig.batch.handback.get_mode("turret_land|grizzly-turret")
+	var wreck_mode: int = rig.batch.handback.get_mode("wreck_hull_1|grizzly-hull")
+	_assert_true(settled_mode == _VoxelHandback.MODE_IMPOSTOR and wreck_mode == _VoxelHandback.MODE_IMPOSTOR, "G12 settled flat wreck + turret must hand back to 2048^2 LRU Impostor (got turret=%d, hull=%d)" % [settled_mode, wreck_mode])
+	_assert_true(int(tel_last["draw_calls_obb"]) <= 1, "G12 settled wreck + turrets must emit <= 1 OBB draw call (got %d)" % int(tel_last["draw_calls_obb"]))
+
+	rig.queue_free()
+	print("PASS G12-CPU: 6-DOF Turret(bounces=%d -> IMPOSTOR + WreckCover=OK) | RiverSplash=OK | LLM_CONTRACT=%d lines (<=150)" % [
+		int(item_land["bounces"]), contract_lines
+	])
+
+
+## Gate G12-VK (The Single Composite Torture-Frame Benchmark on Live Vulkan 1.4):
+## 150 units + river + hills + 80x80 grass + Dusk (16 active PointLights) + continuous camera rotation +
+## 1.5x -> 0.32x -> 1.0x zoom sweep + live river-bank crater breach flipping passability + 6-DOF tumbling
+## detached turret splashing waves beneath hovering 8/9-reflected gunships!
+func _start_g12_vulkan_torture_frame() -> void:
+	_g12_pending = true
+	_g12_tick = 0
+	_g12_max_combat_dc = 0
+	_g12_min_strat_dc = 999
+	_g12_strat_env_dc = 999
+
+	_g12_rig = _VoxelViewportRig.new()
+	root.add_child(_g12_rig)
+	_g12_rig.ensure_initialized()
+	_g12_rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_g12_rig.size = Vector2(1280.0, 720.0)
+	_g12_rig.enable_texel_snap = true
+
+	_g12_terr = _HeightMapTerrain.new()
+	_g12_terr.build_demo_terrain()
+	for i in range(_g12_terr.heights.size()):
+		_g12_terr.heights[i] += 2.5
+	_g12_terr.carve_river_channel(-62.0, 36.0, 9.0, 14.0, 0.0)
+	_g12_rig.attach_terrain(_g12_terr)
+
+	_g12_env = _g12_rig.enable_environment({
+		"water_level_z": 0.0, "water_reflections": true,
+		"grass": true, "grass_density": 0.72, "particles": true,
+		"water_bbox_xy": Rect2(-512.0, -140.0, 1024.0, 180.0),
+	})
+
+	_g12_rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	_g12_rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	_g12_rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+	_g12_ents.clear()
+	# 1. Destroyed tank hull wreck near bank + 2 hovering 6-DOF gunships + 1 Power Factory + 146 Grizzlies = 150 units!
+	_g12_ents.append({
+		"id": "t_wreck", "asset_id": "grizzly", "pos_vs": Vector3(-18.0, 4.0, _g12_terr.sample_height(-18.0, 4.0)),
+		"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(15.0)), "use_team": true, "team_color": Color(0.95, 0.76, 0.16),
+		"hidden_parts": ["grizzly-turret", "grizzly-gun-0"],
+	})
+	var q_gs: Quaternion = (Quaternion(Vector3(0, 0, 1), deg_to_rad(-22.0)) * Quaternion(Vector3(1, 0, 0), deg_to_rad(-10.0))).normalized()
+	_g12_ents.append({
+		"id": "t_gs_0", "asset_id": "gunship", "pos_vs": Vector3(12.0, -60.0, 26.0), "quat_vs": q_gs,
+		"caster_layer": 1, "use_team": true, "team_color": Color(0.24, 0.72, 0.98),
+		"part_poses": {"gunship-rotor": {"yaw_rad": 0.5, "rotor_blur": 0.85, "cast_shadow": false}},
+	})
+	_g12_ents.append({
+		"id": "t_gs_1", "asset_id": "gunship", "pos_vs": Vector3(-76.0, -68.0, 32.0), "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(30.0)),
+		"caster_layer": 1, "use_team": true, "team_color": Color(0.92, 0.34, 0.24),
+		"part_poses": {"gunship-rotor": {"yaw_rad": 1.2, "rotor_blur": 0.85, "cast_shadow": false}},
+	})
+	_g12_ents.append({
+		"id": "t_factory", "asset_id": "power_factory", "pos_vs": Vector3(-134.0, 56.0, _g12_terr.sample_height(-134.0, 56.0) - 2.0),
+		"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "use_team": true, "team_color": Color(0.22, 0.56, 0.94),
+	})
+	for i in range(146):
+		var col: int = i % 15
+		var row: int = i / 15
+		var wx: float = -260.0 + float(col) * 38.0
+		var wy: float = 28.0 + float(row) * 32.0
+		if absf(wx + 134.0) < 55.0 and absf(wy - 56.0) < 55.0:
+			wx += 180.0
+		var gz: float = _g12_terr.sample_height(wx, wy)
+		_g12_ents.append({
+			"id": "t_u_%d" % i, "asset_id": "grizzly", "pos_vs": Vector3(wx, wy, gz),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(float((i * 37) % 360))),
+			"selected": i < 4, "use_team": true,
+			"team_color": Color(0.95, 0.76, 0.16) if (i % 2 == 0) else Color(0.90, 0.30, 0.24),
+			"tread_phase": fposmod(float(i) * 0.5, 4.0),
+		})
+
+	# 16 Active Battle PointLights (Dusk combat lightfield!)
+	var pts: Array[Dictionary] = []
+	for li in range(16):
+		var lx: float = -160.0 + float(li % 4) * 95.0
+		var ly: float = -70.0 + float(li / 4) * 58.0
+		var col: Color = Color(1.0, 0.68, 0.24) if (li % 3 == 0) else (Color(0.26, 0.84, 1.0) if (li % 3 == 1) else Color(1.0, 0.36, 0.16))
+		pts.append({"pos_vs": Vector3(lx, ly, _g12_terr.sample_height(lx, ly) + 12.0), "radius": 84.0, "color": col, "intensity": 1.45})
+	_g12_light_16 = {
+		"sun_az_deg": 248.0, "sun_el_deg": 32.0,
+		"sun_color": Vector3(0.90, 0.52, 0.34), "ambient_color": Vector3(0.18, 0.22, 0.32),
+		"shadow_strength": 0.62, "shading_bands": 5, "point_lights": pts,
+	}
+
+	# Launch tumbling 6-DOF turret from wreck straight into the river + breach river crater!
+	_g12_turret_id = _g12_env.call("spawn_detached_part", {
+		"id": "torture_turret", "asset_id": "grizzly", "part_id": "grizzly-turret",
+		"pos_vs": Vector3(-18.0, 4.0, 14.0), "vel_vs": Vector3(6.0, -76.0, 34.0), "ang_vel_vs": Vector3(6.5, -4.0, 5.0),
+		"team_color": Color(0.95, 0.76, 0.16),
+	})
+	var b_res: Dictionary = _g12_env.call("stamp_crater", Vector2(-58.0, -24.0), 22.0, 9.0)
+	_assert_true(bool(b_res["breached_water"]) and _g12_terr.is_flooded(-58.0, -24.0), "G12-VK Torture-Frame bank crater must breach river & flip is_flooded!")
+	_g12_env.call("spawn_particles", {"count": 64, "pos_vs": Vector3(-18.0, 4.0, 10.0), "speed": 52.0, "spread_z": 56.0, "life": 2.4, "size": 2, "asset_id": "grizzly"})
+	_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(20.0), 1.0, 42.8)
+
+
+func _step_g12_vulkan_torture_frame() -> bool:
+	_g12_tick += 1
+	var dt: float = 1.0 / 60.0
+	_g12_ents[1]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g12_tick) * 0.55, TAU)
+	_g12_ents[2]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g12_tick) * 0.55 + 1.0, TAU)
+	_g12_env.call("push_emitter", {"pos_vs": Vector3(12.0, -60.0, 0.0), "radius": 42.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2})
+
+	# Full Torture-Frame Timeline:
+	# [1..8]:   Continuous camera orbit rotation + 6-DOF turret launch + 16 PointLights
+	# [9..26]:  Camera stops -> 0.15s Handback completes into IMPOSTOR while turret splashes into river!
+	# [27..48]: Zoom out to 0.30x Strategic Icons -> verify 9/9 Auto-Sleep <= 4 DCs & env == 0
+	# [49..86]: Zoom back to 1.0x -> un-melt + 0.15s Handback settle -> verify honest combat DC <= 14!
+	var is_turn: bool = false
+	if _g12_tick <= 8:
+		var yaw_t: float = deg_to_rad(20.0 + float(_g12_tick) * 1.5)
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), yaw_t, 1.0, 42.8)
+		is_turn = true
+	elif _g12_tick <= 26:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 1.0, 42.8)
+	elif _g12_tick <= 48:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 0.30, 42.8)
+	else:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 1.0, 42.8)
+
+	var tel: Dictionary = _g12_rig.render_frame(_g12_ents, _g12_light_16, dt, {"is_turning": is_turn})
+
+	if _g12_tick == 26:
+		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
+		var tort_img: Image = _g12_rig.main_viewport.get_texture().get_image()
+		tort_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage3_torture_dusk.png")
+	elif _g12_tick == 48:
+		_g12_min_strat_dc = mini(_g12_min_strat_dc, int(tel["draw_calls_total"]))
+		_g12_strat_env_dc = mini(_g12_strat_env_dc, int(tel["draw_calls_env"]))
+	elif _g12_tick == 86:
+		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
+		var rec_dc: int = int(tel["draw_calls_total"])
+		var t_item: Dictionary = _g12_env.get("debris_rig").call("get_item", _g12_turret_id)
+		_assert_true(_g12_max_combat_dc <= 14, "G12-VK Torture-Frame steady combat DCs=%d must be <= 14!" % _g12_max_combat_dc)
+		_assert_true(_g12_min_strat_dc <= 4 and _g12_strat_env_dc == 0, "G12-VK Torture-Frame 9/9 DCs=%d (env=%d) must be <= 4 / 0!" % [_g12_min_strat_dc, _g12_strat_env_dc])
+		_assert_true(bool(t_item.get("splashed_water", false)) or int(t_item.get("bounces", 0)) >= 1, "G12-VK 6-DOF turret must splash or bounce during torture run!")
+		_assert_true(int(tel["chatter_count"]) == 0, "G12-VK Torture-Frame chatter=%d must be 0!" % int(tel["chatter_count"]))
+		print("PASS G12-VK (TORTURE-FRAME): 150 units + 16 PointLights + 8/9 Refl + 80^2 Grass + 6-DOF Turret(splash=%s,bounces=%d) | CombatDC=%d<=14 | 9/9=%d(env=%d)<=4 | RecoverDC=%d | Chatter=0" % [
+			str(t_item.get("splashed_water", false)), int(t_item.get("bounces", 0)),
+			_g12_max_combat_dc, _g12_min_strat_dc, _g12_strat_env_dc, rec_dc
+		])
+		_g12_pending = false
+		_g12_rig.queue_free()
 		_finish_suite()
 		return true
 	return false

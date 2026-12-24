@@ -1081,7 +1081,8 @@ func update_water_reflections(
 	refl_cam: Dictionary,
 	lighting: Dictionary,
 	water_level_z: float,
-	water_bbox_xy: Rect2 = Rect2(-512.0, -512.0, 1024.0, 1024.0)
+	water_bbox_xy: Rect2 = Rect2(-512.0, -512.0, 1024.0, 1024.0),
+	terrain_node: Node = null
 ) -> int:
 	if icon_melt_raw >= 1.0 or water_level_z <= -900.0:
 		for rec in _obb_batches.values():
@@ -1102,7 +1103,9 @@ func update_water_reflections(
 	var cy: float = cos(cam_yaw_rad)
 	var sy: float = sin(cam_yaw_rad)
 	var cam_right_vs := Vector3(cy, -sy, 0.0)
+	var cam_horiz_f := Vector2(sy, cy)
 	var cam_to_cam_m := Vector3(sy * cos_e, cy * cos_e, -sin_e).normalized()
+	var has_flood_fn: bool = terrain_node != null and terrain_node.has_method("is_flooded")
 	var sun_az_rad: float = deg_to_rad(float(lighting.get("sun_az_deg", sun_azimuth_deg)))
 	var sun_el_rad: float = deg_to_rad(clampf(float(lighting.get("sun_el_deg", sun_elevation_deg)), 28.0, 85.0))
 	var sun_vr_az: float = sun_az_rad + cam_yaw_rad
@@ -1139,11 +1142,23 @@ func update_water_reflections(
 			var z_top_w: float = w_pos.z + (float(gsz.z) - piv.z) * can_dz * sc
 			if z_top_w <= water_level_z + 0.15:
 				continue
-			# Water-Proximity Culling: skip units far from water bbox beyond Z_max * cot(E)
-			var prox_margin: float = maxf(24.0, (z_top_w - water_level_z) * cot_e + maxf(float(gsz.x), float(gsz.y)) * sc)
-			var exp_box: Rect2 = water_bbox_xy.grow(prox_margin)
-			if not exp_box.has_point(Vector2(w_pos.x, w_pos.y)):
+			# Stage-1 Water-Proximity Culling (fast water bbox + exact O(1) projected-reflection footprint check!)
+			var part_r_xy: float = 0.5 * Vector2(float(gsz.x), float(gsz.y)).length() * sc
+			var z_mid_above: float = maxf(0.0, 0.5 * (maxf(water_level_z, w_pos.z) + z_top_w) - water_level_z)
+			var proj_w: Vector2 = Vector2(w_pos.x, w_pos.y) + cam_horiz_f * (z_mid_above * cot_e)
+			if not water_bbox_xy.grow(part_r_xy + 8.0).has_point(proj_w):
 				continue
+			if has_flood_fn:
+				var probe_r: float = maxf(10.0, part_r_xy)
+				var touches_water: bool = (
+					bool(terrain_node.call("is_flooded", proj_w.x, proj_w.y))
+					or bool(terrain_node.call("is_flooded", proj_w.x + probe_r, proj_w.y))
+					or bool(terrain_node.call("is_flooded", proj_w.x - probe_r, proj_w.y))
+					or bool(terrain_node.call("is_flooded", proj_w.x, proj_w.y + probe_r))
+					or bool(terrain_node.call("is_flooded", proj_w.x, proj_w.y - probe_r))
+				)
+				if not touches_water:
+					continue
 			# Screen-space cull mirrored point `(x, y, 2*water_z - z)` against main view
 			var mirr_pos := Vector3(w_pos.x, w_pos.y, 2.0 * water_level_z - w_pos.z)
 			var rad: float = 0.5 * Vector3(float(gsz.x), float(gsz.y), float(gsz.z) * can_dz).length() * sc

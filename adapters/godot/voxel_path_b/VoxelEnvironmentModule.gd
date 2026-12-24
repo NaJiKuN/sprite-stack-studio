@@ -16,6 +16,7 @@ extends Node
 ## - Stage 3 (Phase 5D): `VoxelDebrisRig` (`6-DOF` detached `.vsvox` parts with Persistent Battlefield Memory).
 
 const _VoxelWorldBatch3D := preload("VoxelWorldBatch3D.gd")
+const _VoxelDebrisRig := preload("VoxelDebrisRig.gd")
 
 const SURF_SIZE := 1024
 const WAVE_SIZE := 512
@@ -106,6 +107,7 @@ var _dc_particles: int = 0
 var _last_substeps: int = 0
 var _last_emitters_pushed: int = 0
 var _rng := RandomNumberGenerator.new()
+var debris_rig: RefCounted = null
 
 
 func setup(p_rig: Control, cfg: Dictionary = {}) -> void:
@@ -113,6 +115,7 @@ func setup(p_rig: Control, cfg: Dictionary = {}) -> void:
 	terrain = rig._terrain if rig != null else null
 	_rd = RenderingServer.get_rendering_device()
 	_rng.seed = 20261224
+	debris_rig = _VoxelDebrisRig.new()
 
 	if cfg.has("water_level_z"):
 		water_level_z = float(cfg["water_level_z"])
@@ -641,9 +644,23 @@ func _pack_spawns_bytes(spawns: Array[Dictionary], cursor_start: int) -> PackedB
 	return sp.data_array
 
 
+func spawn_detached_part(spec: Dictionary) -> String:
+	if debris_rig == null:
+		debris_rig = _VoxelDebrisRig.new()
+	return str(debris_rig.call("spawn_detached_part", spec))
+
+
+func get_debris_entities() -> Array[Dictionary]:
+	if debris_rig == null:
+		return []
+	return debris_rig.call("to_batch_entities")
+
+
 func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> void:
 	if rig != null and rig._terrain != null:
 		terrain = rig._terrain
+	if debris_rig != null:
+		debris_rig.call("step", dt_sec, terrain, self)
 	_env_sleeping = icon_melt_u >= 0.5
 	_sim_time_sec += maxf(0.0, dt_sec)
 	if _active_particle_ttl > 0.0:
@@ -908,7 +925,7 @@ func update_visuals(
 				"art_h": int(round(ortho_world_sz.y)),
 				"depth_range": depth_range,
 			}
-			_dc_water_refl = rig.batch.update_water_reflections(entities, refl_cam_dict, lighting, water_level_z, water_bbox_xy)
+			_dc_water_refl = rig.batch.update_water_reflections(entities, refl_cam_dict, lighting, water_level_z, water_bbox_xy, terrain)
 			water_reflection_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if _dc_water_refl > 0 else SubViewport.UPDATE_DISABLED
 		else:
 			rig.batch.update_water_reflections([], {}, lighting, -999.0)
@@ -1025,4 +1042,5 @@ func get_telemetry() -> Dictionary:
 		"dc_grass": _dc_grass,
 		"dc_particles": _dc_particles,
 		"draw_calls_env": get_active_draw_calls(),
+		"debris_count": debris_rig.items.size() if debris_rig != null else 0,
 	}
