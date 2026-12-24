@@ -28,6 +28,12 @@ uniform bool u_reversed_z = true;
 
 uniform vec3 sun_dir_vr = vec3(0.4056, 0.4056, 0.8192);
 uniform vec3 sun_color = vec3(1.0, 0.96, 0.88);
+// v1.4.2 Road Suppression (splat.b > 0.35) & RG8 Fog of War gating!
+uniform sampler2D splat_tex : filter_linear;
+uniform bool has_splat_tex = false;
+uniform sampler2D fow_tex : filter_linear;
+uniform bool fow_enabled = false;
+uniform vec4 fow_bounds = vec4(512.0, 512.0, 0.0009765625, 0.0009765625);
 uniform vec3 ambient_color = vec3(0.35, 0.39, 0.46);
 uniform float shadow_strength = 0.58;
 uniform vec2 k_throw_world = vec2(-0.55, -0.55);
@@ -162,6 +168,24 @@ void fragment() {
 
 	vec2 col_i = floor(v_world_vs.xy);
 	vec2 col_c = col_i + vec2(0.5);
+
+	// v1.4.2 Road suppression (splat.b > 0.35) & RG8 FOW shroud culling
+	if (has_splat_tex) {
+		vec2 sp_uv = clamp((col_c + terrain_grid_info.xy) / max(vec2(1.0), terrain_grid_info.xy * 2.0), vec2(0.0), vec2(1.0));
+		if (texture(splat_tex, sp_uv).b > 0.35) {
+			discard;
+		}
+	}
+	vec2 fow_rg = vec2(1.0, 1.0);
+	if (fow_enabled) {
+		vec2 f_uv = clamp((col_c + fow_bounds.xy) * fow_bounds.zw, vec2(0.0), vec2(1.0));
+		fow_rg = texture(fow_tex, f_uv).rg;
+		if (fow_rg.r < 0.25) {
+			discard;
+		}
+	}
+	bool fow_live_visible = (!fow_enabled) || (fow_rg.g > 0.75);
+
 	float h_col = sample_terrain_h(col_c);
 	float water_z = env_window_params.w;
 	if (water_z > -900.0 && h_col <= water_z + 2.0) {
@@ -179,9 +203,9 @@ void fragment() {
 		discard;
 	}
 
-	// Sample 1024^2 @ 1:1 toroidal env_surf (tank bend, helicopter downwash, crater/track mowing)
+	// Sample 1024^2 @ 1:1 toroidal env_surf (gated by fow_live_visible -> 0 hidden enemy grass bend maphack!)
 	vec2 bend = vec2(0.0);
-	if (env_surf_enabled) {
+	if (env_surf_enabled && fow_live_visible) {
 		ivec2 orig_i = ivec2(round(env_window_params.xy));
 		int sz_i = int(round(env_window_params.z));
 		ivec2 wi = ivec2(col_i);
@@ -292,6 +316,11 @@ void fragment() {
 		vec3 lit = base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light) * ao_mul;
 		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
 		float l_eff = clamp((sun_step * shadow_mul + pt_lum * 0.85) * ao_mul, 0.0, 1.0);
-		ALBEDO = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
+		vec3 g_out = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
+		if (fow_enabled) {
+			float vis_step = step(0.25 + dither_px * 0.45, fow_rg.g);
+			g_out *= mix(0.42, 1.0, vis_step);
+		}
+		ALBEDO = g_out;
 	}
 }

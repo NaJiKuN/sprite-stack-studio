@@ -45,6 +45,18 @@ uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
 
+// v1.4.2 RG8 Fog of War + O(1) BUILD_GRID + <=32 Decals on water!
+uniform sampler2D fow_tex : filter_linear;
+uniform bool fow_enabled = false;
+uniform vec4 fow_bounds = vec4(512.0, 512.0, 0.0009765625, 0.0009765625);
+uniform bool build_grid_enabled = false;
+uniform vec4 build_grid_rect = vec4(0.0, 0.0, 16.0, 1.0);
+uniform ivec2 build_grid_dims = ivec2(0, 0);
+uniform uvec4 build_grid_valid_mask = uvec4(0u);
+uniform int decal_count = 0;
+uniform vec4 decal_pos_rt[32];
+uniform vec4 decal_col_p[32];
+
 varying vec3 v_world_vs;
 
 float bayer4x4(ivec2 px) {
@@ -184,12 +196,25 @@ void fragment() {
 	} else {
 		// World-voxel-locked Bayer 4x4 eliminates screen-door dither boiling on river depth & foam during camera pan!
 		float dither_px = bayer4x4(wi);
+
+		vec2 fow_rg = vec2(1.0, 1.0);
+		bool fow_unexplored = false;
+		if (fow_enabled) {
+			vec2 f_uv = clamp((v_world_vs.xy + fow_bounds.xy) * fow_bounds.zw, vec2(0.0), vec2(1.0));
+			fow_rg = texture(fow_tex, f_uv).rg;
+			fow_unexplored = (fow_rg.r < 0.05 + dither_px * 0.45);
+		}
+		if (fow_unexplored) {
+			ALBEDO = vec3(0.02, 0.025, 0.035);
+		} else {
+		bool fow_live_visible = (!fow_enabled) || (fow_rg.g > 0.75);
+
 		float depth = max(0.0, water_z - h_terr);
 
-		// Sample live 512^2 @ 2vox wave height & gradient
+		// Sample live 512^2 @ 2vox wave height & gradient (gated by fow_live_visible -> 0 FOW ripple leak!)
 		float h_wave = 0.0;
 		vec2 grad_h = vec2(0.0);
-		if (in_inner && env_wave_enabled) {
+		if (in_inner && env_wave_enabled && fow_live_visible) {
 			ivec2 wc = ivec2((wi.x >> 1) & 511, (wi.y >> 1) & 511);
 			h_wave = texelFetch(env_wave_tex, wc, 0).r;
 			float h_r = texelFetch(env_wave_tex, ivec2((wc.x + 1) & 511, wc.y), 0).r;
@@ -268,8 +293,8 @@ void fragment() {
 		float l_eff = clamp(ndotl_q * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
 		lit = apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength);
 
-		// 8/9 Wave-Refracted Upside-Down Reflection blended AFTER water lighting (no double-darkening!)
-		if (reflections_enabled) {
+		// 8/9 Wave-Refracted Upside-Down Reflection gated by fow_live_visible -> 0 FOW enemy reflection leak!
+		if (reflections_enabled && fow_live_visible) {
 			vec2 refl_sz = vec2(max(ivec2(1), textureSize(water_reflection_tex, 0)));
 			vec2 refl_off_px = round(grad_h * 5.5); // Integer art-pixel wave refraction (0 sub-pixel blur!)
 			vec2 refl_uv = clamp(vec2(SCREEN_UV.x, 1.0 - SCREEN_UV.y) + refl_off_px / refl_sz, vec2(0.0), vec2(1.0));
@@ -280,6 +305,39 @@ void fragment() {
 				lit = mix(lit, tinted_refl, fresnel_q * refl.a);
 			}
 		}
+		if (fow_enabled) {
+			float vis_step = step(0.25 + dither_px * 0.45, fow_rg.g);
+			lit *= mix(0.42, 1.0, vis_step);
+		}
+		if (build_grid_enabled && build_grid_dims.x > 0 && build_grid_dims.y > 0) {
+			vec2 rel_bg = v_world_vs.xy - build_grid_rect.xy;
+			float csz = max(2.0, build_grid_rect.z);
+			ivec2 gc = ivec2(floor(rel_bg / csz));
+			if (gc.x >= 0 && gc.x < build_grid_dims.x && gc.y >= 0 && gc.y < build_grid_dims.y) {
+				int bit_idx = gc.y * build_grid_dims.x + gc.x;
+				if (bit_idx >= 0 && bit_idx < 128) {
+					int w_idx = bit_idx >> 5;
+					uint w_val = (w_idx == 0) ? build_grid_valid_mask.x : ((w_idx == 1) ? build_grid_valid_mask.y : ((w_idx == 2) ? build_grid_valid_mask.z : build_grid_valid_mask.w));
+					bool cell_ok = ((w_val >> uint(bit_idx & 31)) & 1u) != 0u;
+					vec2 cell_local = rel_bg - vec2(gc) * csz;
+					bool on_border = (cell_local.x < 1.2 || cell_local.y < 1.2 || cell_local.x > csz - 1.2 || cell_local.y > csz - 1.2);
+					vec3 gcol = cell_ok ? vec3(0.18, 0.94, 0.42) : vec3(0.96, 0.22, 0.18);
+					lit = mix(lit, gcol, on_border ? 0.85 : 0.28);
+				}
+			}
+		}
+		int dc = clamp(decal_count, 0, 32);
+		for (int di = 0; di < dc; di++) {
+			vec4 dpr = decal_pos_rt[di];
+			float dist = length(v_world_vs.xy - dpr.xy);
+			float r = max(2.0, dpr.z);
+			if (dist > r + 2.0) continue;
+			vec4 dcp = decal_col_p[di];
+			if (abs(dist - r) <= 1.25) {
+				lit = mix(lit, dcp.rgb, 0.82 * clamp(dcp.a, 0.0, 1.0));
+			}
+		}
 		ALBEDO = clamp(lit, 0.0, 1.0);
+		}
 	}
 }

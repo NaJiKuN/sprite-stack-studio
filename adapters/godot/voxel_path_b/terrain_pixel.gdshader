@@ -41,6 +41,30 @@ uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
 
+// v1.4.2 Multi-Biome Splatmap (has_splat_tex=false keeps legacy desert 100% bit-identical!)
+uniform sampler2D splat_tex : filter_linear;
+uniform bool has_splat_tex = false;
+uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);
+uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);
+uniform vec3 biome_c2 = vec3(0.28, 0.29, 0.31);
+uniform vec3 biome_c3 = vec3(0.44, 0.41, 0.37);
+
+// v1.4.2 Maphack-Proof 128x128 RG8 Fog of War (R=explored, G=visible <= R -> 0 bilinear explored halo!)
+uniform sampler2D fow_tex : filter_linear;
+uniform bool fow_enabled = false;
+uniform vec4 fow_bounds = vec4(512.0, 512.0, 0.0009765625, 0.0009765625); // half_w, half_d, 1/(2*hw), 1/(2*hd)
+
+// v1.4.2 O(1) 128-bit BUILD_GRID (up to 11x11 per-cell green/red coloring in ZERO loops!)
+uniform bool build_grid_enabled = false;
+uniform vec4 build_grid_rect = vec4(0.0, 0.0, 16.0, 1.0); // origin_x, origin_y, cell_vox, unused
+uniform ivec2 build_grid_dims = ivec2(0, 0);               // cols, rows
+uniform uvec4 build_grid_valid_mask = uvec4(0u);         // 128 valid/blocked cell bits
+
+// v1.4.2 <=32 Hill-Conforming 1:1 Tactical Ground Decals (0=SELECTION_RING, 1=RANGE_CIRCLE, 2=MOVE_MARKER)
+uniform int decal_count = 0;
+uniform vec4 decal_pos_rt[32];  // xy = world_vs, z = radius_vox, w = type (0,1,2)
+uniform vec4 decal_col_p[32];   // rgb = color, a = pulse/alpha
+
 varying vec3 v_world_vs;
 varying vec3 v_normal_vs;
 
@@ -183,25 +207,54 @@ void fragment() {
 		ALBEDO = vec3(0.0, float(((d13_eid >> 8) & 31) << 3) / 255.0, float(d13_eid & 255) / 255.0);
 	} else {
 		vec2 p_vox = floor(v_world_vs.xy);
+		float dither_px = bayer4x4(ivec2(p_vox));
+
+		// v1.4.2 RG8 Fog of War sample (R=explored, G=visible <= R)
+		vec2 fow_rg = vec2(1.0, 1.0);
+		bool fow_unexplored = false;
+		if (fow_enabled) {
+			vec2 f_uv = clamp((v_world_vs.xy + fow_bounds.xy) * fow_bounds.zw, vec2(0.0), vec2(1.0));
+			fow_rg = texture(fow_tex, f_uv).rg;
+			fow_unexplored = (fow_rg.r < 0.05 + dither_px * 0.45);
+		}
+		if (fow_unexplored) {
+			ALBEDO = vec3(0.02, 0.025, 0.035);
+		} else {
+		bool fow_live_visible = (!fow_enabled) || (fow_rg.g > 0.75);
+
 		vec2 f = fract(v_world_vs.xy / 64.0);
 		float grid_line = clamp(step(f.x, 0.025) + step(f.y, 0.025), 0.0, 1.0);
 		float grain = (hash21(p_vox) - 0.5) * 0.04;
 		float slope_rock = clamp(1.0 - v_normal_vs.z, 0.0, 1.0);
-		vec3 sand = vec3(0.62, 0.52, 0.37) + vec3(grain);
-		vec3 rock = vec3(0.44, 0.41, 0.37) + vec3(grain * 0.7);
-		vec3 base_col = mix(sand, rock, smoothstep(0.04, 0.22, slope_rock));
+		vec3 base_col;
+		if (has_splat_tex) {
+			vec2 sp_uv = clamp((v_world_vs.xy + terrain_grid_info.xy) / max(vec2(1.0), terrain_grid_info.xy * 2.0), vec2(0.0), vec2(1.0));
+			vec4 sw = texture(splat_tex, sp_uv);
+			float w_sum = max(1e-4, sw.r + sw.g + sw.b + sw.a);
+			sw /= w_sum;
+			vec3 biome_mix = biome_c0 * sw.r + biome_c1 * sw.g + biome_c2 * sw.b + biome_c3 * sw.a + vec3(grain * (1.0 - sw.b * 0.5));
+			base_col = mix(biome_mix, biome_c3 + vec3(grain * 0.7), smoothstep(0.08, 0.28, slope_rock) * (1.0 - sw.b * 0.6));
+			// Crisp road edge striping when B channel dominates
+			if (sw.b > 0.55) {
+				base_col = mix(base_col, base_col * 0.92, 0.25);
+			}
+		} else {
+			vec3 sand = vec3(0.62, 0.52, 0.37) + vec3(grain);
+			vec3 rock = vec3(0.44, 0.41, 0.37) + vec3(grain * 0.7);
+			base_col = mix(sand, rock, smoothstep(0.04, 0.22, slope_rock));
+		}
 		base_col = mix(base_col, base_col * 0.90, grid_line * 0.28);
 
 		// Subtle 1px wind-blown sand drift on elevated dune ridges (pixel-locked!)
-		if (env_surf_enabled && v_world_vs.z > 3.0) {
+		if (env_surf_enabled && fow_live_visible && v_world_vs.z > 3.0) {
 			vec2 wind_p = floor(p_vox - vec2(floor(env_time_sec * 10.0), floor(env_time_sec * 3.0)));
 			float w_streak = step(0.955, hash21(vec2(floor(wind_p.x * 0.25), wind_p.y)));
 			base_col = mix(base_col, base_col * 1.10, w_streak * 0.35);
 		}
 
-		// Phase 5B: 1024^2 @ 1:1 toroidal surface field (crisp 1-voxel sand tracks, crater scorch, wet shore)
+		// Phase 5B: 1024^2 @ 1:1 toroidal surface field (gated by fow_live_visible -> 0 FOW track maphack!)
 		vec3 n_surf = v_normal_vs;
-		if (env_surf_enabled) {
+		if (env_surf_enabled && fow_live_visible) {
 			ivec2 orig_i = ivec2(round(env_window_params.xy));
 			int sz_i = int(round(env_window_params.z));
 			ivec2 wi = ivec2(p_vox);
@@ -234,8 +287,6 @@ void fragment() {
 		float s_cam = sin(cam_yaw_rad);
 		vec3 n_vr = normalize(vec3(c_cam * n_surf.x - s_cam * n_surf.y, s_cam * n_surf.x + c_cam * n_surf.y, n_surf.z));
 		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
-		// World-voxel-locked Bayer 4x4 eliminates screen-door dither boiling during camera pan!
-		float dither_px = bayer4x4(ivec2(p_vox));
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
 
 		// Unified RG16F shadow mask + night-safe hill-locked Contact AO (R = (has_sun ? 1 : 0) + max_ao)
@@ -281,6 +332,69 @@ void fragment() {
 		vec3 lit = base_col * (ambient_color + sun_color * (0.45 + 0.65 * ndotl_q) * shadow_mul + pt_light) * ao_mul;
 		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
 		float l_eff = clamp((ndotl_q * shadow_mul + pt_lum * 0.85) * ao_mul, 0.0, 1.0);
-		ALBEDO = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
+		vec3 out_rgb = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
+
+		// v1.4.2 RG8 Fog of War dimming for explored-not-visible terrain (zero false halo!)
+		if (fow_enabled) {
+			float vis_step = step(0.25 + dither_px * 0.45, fow_rg.g);
+			out_rgb *= mix(0.42, 1.0, vis_step);
+		}
+
+		// v1.4.2 O(1) 128-bit BUILD_GRID (zero loops, up to 11x11 per-cell green/red hill-conforming overlay!)
+		if (build_grid_enabled && build_grid_dims.x > 0 && build_grid_dims.y > 0) {
+			vec2 rel_bg = v_world_vs.xy - build_grid_rect.xy;
+			float csz = max(2.0, build_grid_rect.z);
+			ivec2 gc = ivec2(floor(rel_bg / csz));
+			if (gc.x >= 0 && gc.x < build_grid_dims.x && gc.y >= 0 && gc.y < build_grid_dims.y) {
+				int bit_idx = gc.y * build_grid_dims.x + gc.x;
+				if (bit_idx >= 0 && bit_idx < 128) {
+					int w_idx = bit_idx >> 5;
+					uint w_val = (w_idx == 0) ? build_grid_valid_mask.x : ((w_idx == 1) ? build_grid_valid_mask.y : ((w_idx == 2) ? build_grid_valid_mask.z : build_grid_valid_mask.w));
+					bool cell_ok = ((w_val >> uint(bit_idx & 31)) & 1u) != 0u;
+					vec2 cell_local = rel_bg - vec2(gc) * csz;
+					bool on_border = (cell_local.x < 1.2 || cell_local.y < 1.2 || cell_local.x > csz - 1.2 || cell_local.y > csz - 1.2);
+					vec3 gcol = cell_ok ? vec3(0.18, 0.94, 0.42) : vec3(0.96, 0.22, 0.18);
+					float ga = on_border ? 0.85 : ((dither_px < 0.45) ? 0.34 : 0.14);
+					out_rgb = mix(out_rgb, gcol, ga);
+				}
+			}
+		}
+
+		// v1.4.2 <=32 Hill-Conforming Tactical Ground Decals (early-out at 0!)
+		int dc = clamp(decal_count, 0, 32);
+		for (int di = 0; di < dc; di++) {
+			vec4 dpr = decal_pos_rt[di];
+			float dist = length(v_world_vs.xy - dpr.xy);
+			float r = max(2.0, dpr.z);
+			if (dist > r + 2.0) continue;
+			int dtype = int(round(dpr.w));
+			vec4 dcp = decal_col_p[di];
+			float alpha_d = clamp(dcp.a, 0.0, 1.0);
+			if (dtype == 0) {
+				// SELECTION_RING (1.5 vox crisp ring)
+				if (abs(dist - r) <= 1.25) {
+					out_rgb = mix(out_rgb, dcp.rgb, 0.88 * alpha_d);
+				}
+			} else if (dtype == 1) {
+				// RANGE_CIRCLE (dashed tactical range arc)
+				if (abs(dist - r) <= 1.15) {
+					float ang_d = atan(v_world_vs.y - dpr.y, v_world_vs.x - dpr.x);
+					if (fract(ang_d * 6.366) < 0.55) {
+						out_rgb = mix(out_rgb, dcp.rgb, 0.72 * alpha_d);
+					}
+				}
+			} else {
+				// MOVE_MARKER (pulsing chevron / target cross + ring)
+				vec2 dv = abs(v_world_vs.xy - dpr.xy);
+				bool cross_hit = (min(dv.x, dv.y) <= 1.0 && max(dv.x, dv.y) <= r);
+				bool ring_hit = abs(dist - r) <= 1.2;
+				if (cross_hit || ring_hit) {
+					out_rgb = mix(out_rgb, dcp.rgb, 0.90 * alpha_d);
+				}
+			}
+		}
+
+		ALBEDO = clamp(out_rgb, 0.0, 1.0);
+		}
 	}
 }

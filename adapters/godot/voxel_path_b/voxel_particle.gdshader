@@ -25,6 +25,10 @@ uniform float hue_shift_strength = 0.0;
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
+// v1.4.2 RG8 Fog of War culling -> 0 sparks/smoke leaking above unexplored/explored fog!
+uniform sampler2D fow_tex : filter_linear;
+uniform bool fow_enabled = false;
+uniform vec4 fow_bounds = vec4(512.0, 512.0, 0.0009765625, 0.0009765625);
 
 varying vec3 v_world_vs;
 varying vec3 v_normal_vs;
@@ -138,6 +142,12 @@ void vertex() {
 void fragment() {
 	if (v_alive < 0.5) {
 		discard;
+	}
+	if (fow_enabled) {
+		vec2 f_uv = clamp((v_world_vs.xy + fow_bounds.xy) * fow_bounds.zw, vec2(0.0), vec2(1.0));
+		if (texture(fow_tex, f_uv).g < 0.5) {
+			discard;
+		}
 	}
 	if (v_emissive > 0.5) {
 		// Self-lit glowing battle ember / spark (immune to shadows & dusk dimming!)

@@ -48,6 +48,16 @@ var _clipmap_inner_half: float = 0.0
 var _height_dirty: bool = false
 var _cleaned_up: bool = false
 
+# v1.4.2 Multi-Biome RGBA8 Splatmap (`has_splat_tex = false` keeps legacy desert 100% bit-identical!)
+var _has_splat_map: bool = false
+var _splat_size: int = 128
+var _splat_img: Image = null
+var _splat_tex: ImageTexture = null
+var biome_c0: Vector3 = Vector3(0.62, 0.52, 0.37) # R: Primary ground (sand / grass / snow)
+var biome_c1: Vector3 = Vector3(0.32, 0.44, 0.24) # G: Secondary ground (meadow / tundra / dirt)
+var biome_c2: Vector3 = Vector3(0.28, 0.29, 0.31) # B: Road / pavement (B > 0.35 suppresses grass!)
+var biome_c3: Vector3 = Vector3(0.44, 0.41, 0.37) # A: Cliff / rock / accent
+
 
 func _init() -> void:
 	_rd = RenderingServer.get_rendering_device()
@@ -478,6 +488,156 @@ func flush_gpu_height_if_dirty() -> void:
 	if _height_dirty:
 		_height_dirty = false
 		_sync_gpu_height_texture()
+
+
+## ==================== v1.4.2 MULTI-BIOME SPLATMAP & TACTICAL MINIMAP ====================
+func _ensure_splat_image(res: int = 128) -> void:
+	if _splat_img != null and _splat_img.get_width() == res:
+		return
+	_splat_size = clampi(res, 64, 512)
+	_splat_img = Image.create(_splat_size, _splat_size, false, Image.FORMAT_RGBA8)
+	_splat_img.fill(Color(1.0, 0.0, 0.0, 0.0))
+	_splat_tex = ImageTexture.create_from_image(_splat_img)
+	_has_splat_map = true
+
+
+func set_biome_colors(c0: Color, c1: Color, c2: Color, c3: Color) -> void:
+	biome_c0 = Vector3(c0.r, c0.g, c0.b)
+	biome_c1 = Vector3(c1.r, c1.g, c1.b)
+	biome_c2 = Vector3(c2.r, c2.g, c2.b)
+	biome_c3 = Vector3(c3.r, c3.g, c3.b)
+	_ensure_splat_image(_splat_size)
+
+
+func set_biome_preset(preset_name: String) -> void:
+	var p := preset_name.to_lower()
+	if p == "temperate":
+		set_biome_colors(Color(0.32, 0.46, 0.24), Color(0.46, 0.42, 0.28), Color(0.30, 0.31, 0.33), Color(0.42, 0.41, 0.39))
+	elif p == "arctic":
+		set_biome_colors(Color(0.66, 0.72, 0.78), Color(0.46, 0.54, 0.62), Color(0.26, 0.29, 0.34), Color(0.34, 0.38, 0.44))
+	elif p == "urban":
+		set_biome_colors(Color(0.36, 0.37, 0.38), Color(0.28, 0.36, 0.24), Color(0.22, 0.23, 0.26), Color(0.46, 0.45, 0.42))
+	elif p == "volcanic":
+		set_biome_colors(Color(0.22, 0.20, 0.21), Color(0.32, 0.24, 0.20), Color(0.18, 0.17, 0.19), Color(0.44, 0.22, 0.14))
+	else:
+		set_biome_colors(Color(0.62, 0.52, 0.37), Color(0.34, 0.44, 0.25), Color(0.30, 0.29, 0.28), Color(0.44, 0.41, 0.37))
+
+
+func paint_biome_circle(world_xy: Vector2, radius: float, channel: int, strength: float = 1.0) -> void:
+	_ensure_splat_image(_splat_size)
+	var ch: int = clampi(channel, 0, 3)
+	var st: float = clampf(strength, 0.0, 1.0)
+	var span_w: float = maxf(1.0, world_half_w * 2.0)
+	var span_d: float = maxf(1.0, world_half_d * 2.0)
+	var cw: float = span_w / float(_splat_size)
+	var cd: float = span_d / float(_splat_size)
+	var x0: int = clampi(int(floor((world_xy.x - radius + world_half_w) / cw)), 0, _splat_size - 1)
+	var x1: int = clampi(int(ceil((world_xy.x + radius + world_half_w) / cw)), 0, _splat_size - 1)
+	var y0: int = clampi(int(floor((world_xy.y - radius + world_half_d) / cd)), 0, _splat_size - 1)
+	var y1: int = clampi(int(ceil((world_xy.y + radius + world_half_d) / cd)), 0, _splat_size - 1)
+	var inv_r: float = 1.0 / maxf(1e-4, radius)
+	for py in range(y0, y1 + 1):
+		var wy: float = (float(py) + 0.5) * cd - world_half_d
+		for px in range(x0, x1 + 1):
+			var wx: float = (float(px) + 0.5) * cw - world_half_w
+			var d: float = Vector2(wx - world_xy.x, wy - world_xy.y).length() * inv_r
+			if d >= 1.0:
+				continue
+			var w: float = st * (1.0 - d * d)
+			var cur: Color = _splat_img.get_pixel(px, py)
+			var vals := [cur.r, cur.g, cur.b, cur.a]
+			for ci in range(4):
+				if ci == ch:
+					vals[ci] = lerpf(vals[ci], 1.0, w)
+				else:
+					vals[ci] = lerpf(vals[ci], 0.0, w)
+			var sum_v: float = maxf(1e-4, vals[0] + vals[1] + vals[2] + vals[3])
+			_splat_img.set_pixel(px, py, Color(vals[0] / sum_v, vals[1] / sum_v, vals[2] / sum_v, vals[3] / sum_v))
+	_splat_tex.update(_splat_img)
+
+
+## Paint a crisp tactical road along polyline `points_vs` into channel B (2), automatically suppressing grass!
+func paint_road_polyline(points_vs: PackedVector2Array, half_width: float = 12.0, strength: float = 1.0) -> void:
+	if points_vs.size() < 2:
+		return
+	_ensure_splat_image(_splat_size)
+	var st: float = clampf(strength, 0.0, 1.0)
+	var span_w: float = maxf(1.0, world_half_w * 2.0)
+	var span_d: float = maxf(1.0, world_half_d * 2.0)
+	var cw: float = span_w / float(_splat_size)
+	var cd: float = span_d / float(_splat_size)
+	var hw2: float = half_width * half_width
+	for si in range(points_vs.size() - 1):
+		var a: Vector2 = points_vs[si]
+		var b: Vector2 = points_vs[si + 1]
+		var ab: Vector2 = b - a
+		var ab_len2: float = maxf(1e-4, ab.length_squared())
+		var min_x: float = minf(a.x, b.x) - half_width
+		var max_x: float = maxf(a.x, b.x) + half_width
+		var min_y: float = minf(a.y, b.y) - half_width
+		var max_y: float = maxf(a.y, b.y) + half_width
+		var x0: int = clampi(int(floor((min_x + world_half_w) / cw)), 0, _splat_size - 1)
+		var x1: int = clampi(int(ceil((max_x + world_half_w) / cw)), 0, _splat_size - 1)
+		var y0: int = clampi(int(floor((min_y + world_half_d) / cd)), 0, _splat_size - 1)
+		var y1: int = clampi(int(ceil((max_y + world_half_d) / cd)), 0, _splat_size - 1)
+		for py in range(y0, y1 + 1):
+			var wy: float = (float(py) + 0.5) * cd - world_half_d
+			for px in range(x0, x1 + 1):
+				var wx: float = (float(px) + 0.5) * cw - world_half_w
+				var p := Vector2(wx, wy)
+				var t_seg: float = clampf((p - a).dot(ab) / ab_len2, 0.0, 1.0)
+				var d2: float = (p - (a + ab * t_seg)).length_squared()
+				if d2 <= hw2:
+					var w: float = st * clampf(1.15 - sqrt(d2) / maxf(1.0, half_width), 0.0, 1.0)
+					var cur: Color = _splat_img.get_pixel(px, py)
+					var nr: float = lerpf(cur.r, 0.0, w)
+					var ng: float = lerpf(cur.g, 0.0, w)
+					var nb: float = lerpf(cur.b, 1.0, w)
+					var na: float = lerpf(cur.a, 0.0, w)
+					var sv: float = maxf(1e-4, nr + ng + nb + na)
+					_splat_img.set_pixel(px, py, Color(nr / sv, ng / sv, nb / sv, na / sv))
+	_splat_tex.update(_splat_img)
+
+
+func has_splat_map() -> bool:
+	return _has_splat_map and _splat_tex != null
+
+
+func get_splat_texture() -> ImageTexture:
+	return _splat_tex
+
+
+## Generate a crisp RGBA8 tactical Minimap Image directly from the live height, biome splat, road & river field!
+func generate_minimap_image(out_size: int = 128) -> Image:
+	var sz: int = clampi(out_size, 32, 512)
+	var img := Image.create(sz, sz, false, Image.FORMAT_RGBA8)
+	var span_w: float = maxf(1.0, world_half_w * 2.0)
+	var span_d: float = maxf(1.0, world_half_d * 2.0)
+	for py in range(sz):
+		# Top of minimap = +Y (north), matching RTS camera at yaw=0
+		var wy: float = (1.0 - (float(py) + 0.5) / float(sz)) * span_d - world_half_d
+		for px in range(sz):
+			var wx: float = ((float(px) + 0.5) / float(sz)) * span_w - world_half_w
+			var col: Color
+			if is_flooded(wx, wy):
+				var wd: float = clampf(get_water_depth(wx, wy) / 8.0, 0.0, 1.0)
+				col = Color(lerpf(0.24, 0.10, wd), lerpf(0.46, 0.24, wd), lerpf(0.54, 0.40, wd), 1.0)
+			else:
+				var h: float = sample_height(wx, wy)
+				var n: Vector3 = sample_normal_vs(wx, wy)
+				var shade: float = clampf(0.68 + 0.34 * n.dot(Vector3(-0.45, 0.45, 0.77)) + clampf(h * 0.004, -0.08, 0.14), 0.40, 1.15)
+				var base_v: Vector3 = biome_c0
+				if _has_splat_map and _splat_img != null:
+					var sx: int = clampi(int(floor(((wx + world_half_w) / span_w) * float(_splat_size))), 0, _splat_size - 1)
+					var sy: int = clampi(int(floor(((wy + world_half_d) / span_d) * float(_splat_size))), 0, _splat_size - 1)
+					var sw: Color = _splat_img.get_pixel(sx, sy)
+					base_v = biome_c0 * sw.r + biome_c1 * sw.g + biome_c2 * sw.b + biome_c3 * sw.a
+				else:
+					var slope_rock: float = clampf((1.0 - n.z) * 4.5, 0.0, 1.0)
+					base_v = biome_c0.lerp(biome_c3, slope_rock)
+				col = Color(clampf(base_v.x * shade, 0.0, 1.0), clampf(base_v.y * shade, 0.0, 1.0), clampf(base_v.z * shade, 0.0, 1.0), 1.0)
+			img.set_pixel(px, py, col)
+	return img
 
 
 ## Return the unified Vulkan-safe RG32F Texture2D (`Texture2DRD` when ready on Vulkan, `ImageTexture`

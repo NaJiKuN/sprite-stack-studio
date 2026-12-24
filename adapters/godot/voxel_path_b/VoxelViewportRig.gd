@@ -18,6 +18,7 @@ extends Control
 const _VoxelWorldBatch3D := preload("VoxelWorldBatch3D.gd")
 const _VoxelOutlineCompositor := preload("VoxelOutlineCompositor.gd")
 const _VoxelEnvironmentModule := preload("VoxelEnvironmentModule.gd")
+const _VoxelFogOfWar := preload("VoxelFogOfWar.gd")
 
 const CAM_DIST := 1024.0
 const CAM_NEAR := 1.0
@@ -71,6 +72,14 @@ var cam_zoom: float = 1.0
 var _shared_world: World3D = null
 var _viewport_holder: Control = null
 var _env_module: Node = null
+var _fow: RefCounted = null
+var _build_grid_enabled: bool = false
+var _build_grid_rect: Vector4 = Vector4(0.0, 0.0, 16.0, 1.0)
+var _build_grid_dims: Vector2i = Vector2i.ZERO
+var _build_grid_mask: Vector4i = Vector4i.ZERO
+var _ground_decals_pos_rt: Array[Vector4] = []
+var _ground_decals_col_p: Array[Vector4] = []
+var _ground_decal_count: int = 0
 var _terrain: MeshInstance3D = null
 var _terrain_id_mirror: MeshInstance3D = null
 var _terrain_mat: ShaderMaterial = null
@@ -284,6 +293,131 @@ func get_gpu_frame_timings() -> Dictionary:
 
 func get_environment_module() -> Node:
 	return _env_module
+
+
+## Opt-in Maphack-Proof 128x128 RG8 Fog of War (`R=explored, G=visible <= R`).
+func enable_fog_of_war(cfg: Dictionary = {}) -> RefCounted:
+	ensure_initialized()
+	if _fow == null:
+		_fow = _VoxelFogOfWar.new()
+	var hw: float = float(cfg.get("world_half_w", _terrain.get("world_half_w") if _terrain != null else 512.0))
+	var hd: float = float(cfg.get("world_half_d", _terrain.get("world_half_d") if _terrain != null else 512.0))
+	var gsz: int = int(cfg.get("grid_size", 128))
+	var fsp: float = float(cfg.get("fade_speed", 10.0))
+	_fow.call("setup", hw, hd, gsz, fsp)
+	return _fow
+
+
+func get_fog_of_war() -> RefCounted:
+	return _fow
+
+
+func _filter_fow_entities(entities: Array) -> Array:
+	if _fow == null:
+		return entities
+	var out: Array = []
+	for ent in entities:
+		var need_vis: bool = (str(ent.get("fow_team", "")).to_lower() == "enemy") or bool(ent.get("requires_fow_visibility", false))
+		if need_vis:
+			var p: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			if not bool(_fow.call("is_visible", p.x, p.y)):
+				continue
+		out.append(ent)
+	return out
+
+
+func _filter_fow_lighting(lighting: Dictionary) -> Dictionary:
+	if _fow == null or not lighting.has("point_lights"):
+		return lighting
+	var raw_l: Array = lighting.get("point_lights", [])
+	if raw_l.is_empty():
+		return lighting
+	var filt: Array = []
+	for l in raw_l:
+		if bool(l.get("fow_ignore", false)):
+			filt.append(l)
+			continue
+		var p: Vector3 = l.get("pos_vs", Vector3.ZERO)
+		if not bool(_fow.call("is_visible", p.x, p.y)):
+			continue
+		filt.append(l)
+	var out_l: Dictionary = lighting.duplicate(false)
+	out_l["point_lights"] = filt
+	return out_l
+
+
+## O(1) 128-bit BUILD_GRID overlay (up to 11x11 per-cell green/red coloring with zero shader loops!).
+func set_build_grid(origin_xy: Vector2, cols: int, rows: int, cell_vox: float, valid_mask_bits: PackedInt32Array) -> void:
+	_build_grid_enabled = cols > 0 and rows > 0
+	_build_grid_rect = Vector4(origin_xy.x, origin_xy.y, maxf(2.0, cell_vox), 1.0)
+	_build_grid_dims = Vector2i(clampi(cols, 0, 11), clampi(rows, 0, 11))
+	var w0: int = valid_mask_bits[0] if valid_mask_bits.size() > 0 else 0
+	var w1: int = valid_mask_bits[1] if valid_mask_bits.size() > 1 else 0
+	var w2: int = valid_mask_bits[2] if valid_mask_bits.size() > 2 else 0
+	var w3: int = valid_mask_bits[3] if valid_mask_bits.size() > 3 else 0
+	_build_grid_mask = Vector4i(w0, w1, w2, w3)
+
+
+func clear_build_grid() -> void:
+	_build_grid_enabled = false
+	_build_grid_dims = Vector2i.ZERO
+	_build_grid_mask = Vector4i.ZERO
+
+
+## <=32 Hill-Conforming 1:1 Tactical Ground Decals (type: 0=SELECTION_RING, 1=RANGE_CIRCLE, 2=MOVE_MARKER).
+func set_ground_decals(decals: Array) -> void:
+	var cnt: int = mini(32, decals.size())
+	_ground_decal_count = cnt
+	if _ground_decals_pos_rt.size() != 32:
+		_ground_decals_pos_rt.resize(32)
+		_ground_decals_col_p.resize(32)
+	for i in range(32):
+		if i < cnt:
+			var d: Dictionary = decals[i]
+			var xy_v = d.get("pos_xy", Vector2.ZERO)
+			var px: float = xy_v.x if (xy_v is Vector2 or xy_v is Vector3) else 0.0
+			var py: float = xy_v.y if (xy_v is Vector2 or xy_v is Vector3) else 0.0
+			var r: float = maxf(2.0, float(d.get("radius", 16.0)))
+			var t_raw = d.get("type", 0)
+			var t_i: int = 0
+			if t_raw is int:
+				t_i = clampi(int(t_raw), 0, 2)
+			else:
+				var ts := str(t_raw).to_lower()
+				if ts == "range_circle" or ts == "range": t_i = 1
+				elif ts == "move_marker" or ts == "move": t_i = 2
+			var col: Color = d.get("color", Color(0.20, 0.94, 0.44, 1.0))
+			var al: float = clampf(float(d.get("alpha", col.a)), 0.0, 1.0)
+			_ground_decals_pos_rt[i] = Vector4(px, py, r, float(t_i))
+			_ground_decals_col_p[i] = Vector4(col.r, col.g, col.b, al)
+		else:
+			_ground_decals_pos_rt[i] = Vector4.ZERO
+			_ground_decals_col_p[i] = Vector4.ZERO
+
+
+func sync_fow_to_material(mat: ShaderMaterial) -> void:
+	if mat == null:
+		return
+	var en: bool = _fow != null
+	mat.set_shader_parameter("fow_enabled", en)
+	if en:
+		mat.set_shader_parameter("fow_tex", _fow.call("get_texture"))
+		mat.set_shader_parameter("fow_bounds", _fow.call("get_bounds_vec4"))
+
+
+func sync_tactical_overlays_to_material(mat: ShaderMaterial) -> void:
+	if mat == null:
+		return
+	sync_fow_to_material(mat)
+	mat.set_shader_parameter("build_grid_enabled", _build_grid_enabled)
+	if _build_grid_enabled:
+		mat.set_shader_parameter("build_grid_rect", _build_grid_rect)
+		mat.set_shader_parameter("build_grid_dims", _build_grid_dims)
+		mat.set_shader_parameter("build_grid_valid_mask", _build_grid_mask)
+	mat.set_shader_parameter("decal_count", _ground_decal_count)
+	if _ground_decal_count > 0:
+		mat.set_shader_parameter("decal_pos_rt", _ground_decals_pos_rt)
+		mat.set_shader_parameter("decal_col_p", _ground_decals_col_p)
 
 
 ## Keep the Layer-2 Terrain EntityID mirror & GPU height texture synchronized after any `rebuild_mesh()`.
@@ -539,11 +673,15 @@ func render_frame(
 				render_entities = entities.duplicate()
 				render_entities.append_array(deb)
 
-	var tel: Dictionary = batch.update_frame(render_entities, cam_dict, lighting, dt_sec)
+	# Unified Maphack-Proof FOW filter across render, 8/9 reflections, debris & battle PointLights!
+	render_entities = _filter_fow_entities(render_entities)
+	var eff_lighting: Dictionary = _filter_fow_lighting(lighting)
+
+	var tel: Dictionary = batch.update_frame(render_entities, cam_dict, eff_lighting, dt_sec)
 	if _env_module != null and is_instance_valid(_env_module):
 		_env_module.call("step_frame", _render_center_vs, dt_sec, float(batch.icon_melt_u))
 		_env_module.call(
-			"update_visuals", render_entities, lighting, tel["shadow_layout"],
+			"update_visuals", render_entities, eff_lighting, tel["shadow_layout"],
 			_render_center_vs, cam_yaw_rad, deg_to_rad(cam_elev_deg), cam_zoom, _ortho_world_sz, DEPTH_RANGE
 		)
 		var env_dc: int = int(_env_module.call("get_active_draw_calls"))
@@ -551,7 +689,7 @@ func render_frame(
 		tel["draw_calls_total"] = int(tel["draw_calls_total"]) + env_dc
 	else:
 		tel["draw_calls_env"] = 0
-	_sync_terrain_uniforms(tel["shadow_layout"], lighting)
+	_sync_terrain_uniforms(tel["shadow_layout"], eff_lighting)
 	return tel
 
 
@@ -591,6 +729,16 @@ func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> 
 		m.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
 		m.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
 	_VoxelWorldBatch3D.sync_point_lights_to_material(_terrain_mat, lighting)
+	sync_tactical_overlays_to_material(_terrain_mat)
+	if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("has_splat_map") and bool(_terrain.call("has_splat_map")):
+		_terrain_mat.set_shader_parameter("has_splat_tex", true)
+		_terrain_mat.set_shader_parameter("splat_tex", _terrain.call("get_splat_texture"))
+		_terrain_mat.set_shader_parameter("biome_c0", _terrain.get("biome_c0"))
+		_terrain_mat.set_shader_parameter("biome_c1", _terrain.get("biome_c1"))
+		_terrain_mat.set_shader_parameter("biome_c2", _terrain.get("biome_c2"))
+		_terrain_mat.set_shader_parameter("biome_c3", _terrain.get("biome_c3"))
+	else:
+		_terrain_mat.set_shader_parameter("has_splat_tex", false)
 	if _env_module != null and is_instance_valid(_env_module):
 		_env_module.call("sync_terrain_env_uniforms", _terrain_mat)
 	else:
@@ -856,8 +1004,9 @@ func pick_entity_pixel_accurate(
 			)
 
 	var is_headless: bool = DisplayServer.get_name().to_lower() == "headless" or RenderingServer.get_rendering_device() == null
+	var vis_entities: Array = _filter_fow_entities(entities)
 	if is_headless or entity_id_viewport == null or (batch != null and float(batch.icon_melt_u) > 0.5):
-		return pick_entity_at_screen(screen_pos, entities, fallback_min_radius_px)
+		return pick_entity_at_screen(screen_pos, vis_entities, fallback_min_radius_px)
 
 	if _cached_eid_img == null:
 		var vp_tex: ViewportTexture = entity_id_viewport.get_texture()
@@ -886,8 +1035,8 @@ func pick_entity_pixel_accurate(
 	var eid_str: String = batch.get_entity_id_from_slot(slot10)
 	if eid_str.is_empty():
 		return {}
-	for ei in range(entities.size()):
-		var ent: Dictionary = entities[ei]
+	for ei in range(vis_entities.size()):
+		var ent: Dictionary = vis_entities[ei]
 		if str(ent.get("id", ei)) == eid_str:
 			return ent
 	return {}
@@ -903,6 +1052,7 @@ func pick_entity_at_screen(
 	min_radius_px: float = 16.0
 ) -> Dictionary:
 	ensure_initialized()
+	var vis_entities: Array = _filter_fow_entities(entities)
 	var dsz: Vector2 = get_display_size()
 	var wv: Vector2 = get_world_view_size()
 	var px_per_vox: float = dsz.y / maxf(1e-4, wv.y)
@@ -914,7 +1064,7 @@ func pick_entity_at_screen(
 	var best_d_cam: float = -1e20
 	var best_dist: float = 1e20
 
-	for ent in entities:
+	for ent in vis_entities:
 		var pb: Dictionary = batch.get_entity_pick_bounds_vs(ent)
 		var vc: Vector3
 		var rad_px: float
@@ -943,10 +1093,11 @@ func pick_entity_at_screen(
 ## RTS Box-Selection: returns all entities whose visual center projects inside `screen_rect`.
 func query_entities_in_rect(screen_rect: Rect2, entities: Array) -> Array[Dictionary]:
 	ensure_initialized()
+	var vis_entities: Array = _filter_fow_entities(entities)
 	var r: Rect2 = screen_rect.abs()
 	var in_icons: bool = float(batch.icon_melt_u) >= 0.5
 	var selected: Array[Dictionary] = []
-	for ent in entities:
+	for ent in vis_entities:
 		var vc: Vector3
 		if in_icons:
 			var p: Vector3 = ent.get("pos_vs", Vector3.ZERO)

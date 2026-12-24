@@ -727,10 +727,29 @@ func step_debris(dt_sec: float) -> void:
 	_debris_stepped_this_frame = true
 
 
+func _filter_fow_emitters(src: Array[Dictionary]) -> Array[Dictionary]:
+	if rig == null or not rig.has_method("get_fog_of_war"):
+		return src
+	var fow = rig.call("get_fog_of_war")
+	if fow == null:
+		return src
+	var out: Array[Dictionary] = []
+	for em in src:
+		if str(em.get("fow_team", "friendly")).to_lower() == "enemy":
+			var p: Vector3 = em.get("pos_vs", Vector3.ZERO)
+			if not bool(fow.call("is_visible", p.x, p.y)):
+				continue
+		out.append(em)
+	return out
+
+
 func get_debris_entities() -> Array[Dictionary]:
 	if debris_rig == null:
 		return []
-	return debris_rig.call("to_batch_entities")
+	var arr: Array[Dictionary] = debris_rig.call("to_batch_entities")
+	for d in arr:
+		d["requires_fow_visibility"] = true
+	return arr
 
 
 func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> void:
@@ -778,9 +797,9 @@ func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> 
 	_prev_toroidal_origin = _toroidal_origin
 	_toroidal_origin = new_orig
 
-	var cont_snap: Array[Dictionary] = _active_continuous.duplicate()
+	var cont_snap: Array[Dictionary] = _filter_fow_emitters(_active_continuous.duplicate())
 	_active_continuous.clear()
-	var imp_snap: Array[Dictionary] = _pending_impulses.duplicate()
+	var imp_snap: Array[Dictionary] = _filter_fow_emitters(_pending_impulses.duplicate())
 	_pending_impulses.clear()
 	_last_emitters_pushed = cont_snap.size() + imp_snap.size()
 	total_sim_ticks += substeps
@@ -1042,6 +1061,8 @@ func update_visuals(
 				if shd_tex != null and shd_tex.texture_rd_rid.is_valid():
 					_water_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
 				_VoxelWorldBatch3D.sync_point_lights_to_material(_water_mat, lighting)
+				if rig != null and rig.has_method("sync_tactical_overlays_to_material"):
+					rig.call("sync_tactical_overlays_to_material", _water_mat)
 
 	if water_reflection_viewport != null:
 		if show_refl:
@@ -1110,8 +1131,16 @@ func update_visuals(
 				if shd_tex != null and shd_tex.texture_rd_rid.is_valid():
 					_grass_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
 				_VoxelWorldBatch3D.sync_point_lights_to_material(_grass_mat, lighting)
+				if terrain != null and terrain.has_method("has_splat_map") and bool(terrain.call("has_splat_map")):
+					_grass_mat.set_shader_parameter("has_splat_tex", true)
+					_grass_mat.set_shader_parameter("splat_tex", terrain.call("get_splat_texture"))
+				else:
+					_grass_mat.set_shader_parameter("has_splat_tex", false)
+				if rig != null and rig.has_method("sync_fow_to_material"):
+					rig.call("sync_fow_to_material", _grass_mat)
 
-	# 3. 1-DC 2,048 GPU Voxel Cubes (ballistic debris + auto buoyant smoke & emissive sparks on damaged units!)
+	# 3. 1-DC 2,048 GPU Voxel Cubes (ballistic debris + auto buoyant smoke & emissive sparks on FOW-visible damaged units!)
+	var fow_vis_obj = rig.call("get_fog_of_war") if (rig != null and rig.has_method("get_fog_of_war")) else null
 	if particles_enabled and not _env_sleeping and _last_substeps > 0 and (_tick_idx % 4) == 0:
 		var dmg_budget: int = 6
 		for ent in entities:
@@ -1121,6 +1150,8 @@ func update_visuals(
 			if dmg_v < 0.45:
 				continue
 			var ep: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			if fow_vis_obj != null and not bool(fow_vis_obj.call("is_visible", ep.x, ep.y)):
+				continue
 			var smoke_z: float = ep.z + 10.0
 			spawn_particles({
 				"count": 1, "pos_vs": Vector3(ep.x, ep.y, smoke_z),
@@ -1157,6 +1188,8 @@ func update_visuals(
 			if shd_tex != null and shd_tex.texture_rd_rid.is_valid():
 				_particle_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
 			_VoxelWorldBatch3D.sync_point_lights_to_material(_particle_mat, lighting)
+			if rig != null and rig.has_method("sync_fow_to_material"):
+				rig.call("sync_fow_to_material", _particle_mat)
 
 
 func sync_terrain_env_uniforms(mat: ShaderMaterial) -> void:
