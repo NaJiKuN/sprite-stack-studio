@@ -469,11 +469,15 @@ func render_frame(
 		"simulate_rd_resident": bool(camera_opts.get("simulate_rd_resident", false)),
 	}
 	var render_entities: Array = entities
-	if _env_module != null and is_instance_valid(_env_module) and _env_module.has_method("get_debris_entities"):
-		var deb: Array = _env_module.call("get_debris_entities")
-		if not deb.is_empty():
-			render_entities = entities.duplicate()
-			render_entities.append_array(deb)
+	if _env_module != null and is_instance_valid(_env_module):
+		# Advance 6-DOF debris BEFORE fetching entities so tumbling parts have 0-Frame lag vs splashes & wreck_mask!
+		if _env_module.has_method("step_debris"):
+			_env_module.call("step_debris", dt_sec)
+		if _env_module.has_method("get_debris_entities"):
+			var deb: Array = _env_module.call("get_debris_entities")
+			if not deb.is_empty():
+				render_entities = entities.duplicate()
+				render_entities.append_array(deb)
 
 	var tel: Dictionary = batch.update_frame(render_entities, cam_dict, lighting, dt_sec)
 	if _env_module != null and is_instance_valid(_env_module):

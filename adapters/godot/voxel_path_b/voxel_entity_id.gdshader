@@ -28,6 +28,7 @@ varying vec2 v_uv;
 varying vec2 v_delta_screen;
 varying float v_pivot_depth;
 varying float v_z_min;
+varying flat float v_scale;
 varying float v_entity_id_norm;
 varying vec3 v_world_g;
 varying vec3 v_rot_c0;
@@ -62,6 +63,7 @@ void vertex() {
 		v_uv = INSTANCE_CUSTOM.xy + cell_uv * vec2(abs(INSTANCE_CUSTOM.z), INSTANCE_CUSTOM.w);
 		float q_w = length(MODEL_MATRIX[0].xyz);
 		float q_h = length(MODEL_MATRIX[1].xyz);
+		v_scale = max(1e-4, q_w / max(1e-4, abs(INSTANCE_CUSTOM.z) * 2048.0));
 		v_delta_screen = vec2(VERTEX.x * q_w, VERTEX.y * q_h);
 		v_entity_id_norm = COLOR.a;
 		vec3 g_orig = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
@@ -80,6 +82,7 @@ void vertex() {
 		v_inv_c0 = inv_rot[0]; v_inv_c1 = inv_rot[1]; v_inv_c2 = inv_rot[2];
 		v_entity_id_norm = INSTANCE_CUSTOM.x;
 		v_cutaway_z = INSTANCE_CUSTOM.y;
+		v_scale = 1.0;
 	}
 }
 
@@ -89,7 +92,7 @@ void fragment() {
 		vec4 t1 = texture(atlas_tex1, v_uv);
 		int h12 = ((int(round(t1.a * 255.0)) & 15) << 8) | int(round(t0.a * 255.0));
 		if (h12 == 0) discard;
-		float local_z = v_z_min + float(h12 - 1) * HEIGHT_QUANT_STEP;
+		float local_z = (v_z_min + float(h12 - 1) * HEIGHT_QUANT_STEP) * v_scale;
 		float sin_e = max(0.15, sin(elev_rad));
 		float delta_d = (local_z - v_delta_screen.y * cos(elev_rad)) / sin_e;
 		float d_cam = v_pivot_depth + delta_d;

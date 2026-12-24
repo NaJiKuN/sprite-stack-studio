@@ -120,10 +120,14 @@ void fragment() {
 
 	int micro_code = max(0, int(floor(v_inst_custom.w * 0.25 + 1e-4)));
 	float hb_ease = clamp(v_inst_custom.w - float(micro_code) * 4.0, 0.0, 1.0);
-	int tread_en = micro_code & 1;
-	int tread_ph = (micro_code >> 1) & 3;
-	int rotor_b = (micro_code >> 3) & 15;
-	int mid_z_bin = (micro_code >> 7) & 7;
+	// 9-bit exclusive layout: aux_mode(0) | aux_payload(1..6) | damage_q(7..8)
+	int aux_mode = micro_code & 1;
+	int aux_pay = (micro_code >> 1) & 63;
+	int damage_q = (micro_code >> 7) & 3;
+	int tread_en = (aux_mode == 0) ? (aux_pay & 1) : 0;
+	int tread_ph = (aux_mode == 0) ? ((aux_pay >> 1) & 3) : 0;
+	int mid_z_bin = (aux_mode == 0) ? ((aux_pay >> 3) & 7) : 0;
+	int rotor_b = (aux_mode == 1) ? (aux_pay & 15) : 0;
 	float tread_mid_z = -10.0 + float(mid_z_bin) * 3.0;
 
 	vec3 hit_back_vs = vec3(v_world_g.x, v_world_g.z, v_world_g.y);
@@ -298,7 +302,8 @@ void fragment() {
 		float streak = 0.35 + 0.65 * abs(sin(2.0 * ang));
 		float r_fade = 1.0 - smoothstep(u_rotor_sweep_radius * 0.72, u_rotor_sweep_radius, r_d);
 		float dens = blur_u * (0.18 + 0.34 * streak) * r_fade;
-		if (dither_px >= dens) {
+		float dither_disc = bayer4x4(ivec2(floor(p_disc_loc.xy)));
+		if (dither_disc >= dens) {
 			discard;
 		}
 		float d_cam_disc = dot(hit_world_disc - cam_center_vs, cam_to_cam_vs);
@@ -350,6 +355,7 @@ void fragment() {
 			float lug_mul = (lug == 0) ? 0.84 : ((lug == 2) ? 1.14 : 1.0);
 			rgb = clamp(rgb * lug_mul, 0.0, 1.0);
 		}
+		if (damage_q < 0) { rgb = vec3(0.0); }
 
 		vec3 n_world = normalize(transpose(inv_rot_vs) * n_loc);
 		float c_cam = cos(cam_yaw_rad);
@@ -380,9 +386,10 @@ void fragment() {
 			}
 		}
 
-		// AO-Safe Unified Lightfield: quantize incoming light ONLY (preserves baked Albedo * AO!)
-		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
-		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_px) : spec;
+		// AO-Safe Unified Lightfield: object-space Bayer 4x4 eliminates dither boiling during camera pan!
+		float dither_obj = bayer4x4(ivec2(floor(hit_loc_phys.xy + vec2(hit_loc_phys.z, 0.0))));
+		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_obj);
+		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_obj) : spec;
 
 		// Dynamic Battle Point Lights (<=32) rotated via exact R_z(+cam_yaw) directly into n_vr frame!
 		vec3 pt_light = vec3(0.0);
@@ -398,7 +405,7 @@ void fragment() {
 				att = att * att;
 				vec3 d_vr = vec3(c_cam * d_w.x - s_cam * d_w.y, s_cam * d_w.x + c_cam * d_w.y, d_w.z);
 				float l_dot = max(0.0, dot(n_vr, d_vr / max(1e-4, dist)));
-				float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot), shading_bands, dither_px);
+				float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot), shading_bands, dither_obj);
 				vec4 pl_ci = point_lights_col_i[li];
 				pt_light += pl_ci.rgb * (pl_ci.a * p_term);
 			}

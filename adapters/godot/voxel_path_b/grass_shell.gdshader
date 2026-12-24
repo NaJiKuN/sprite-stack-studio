@@ -65,6 +65,14 @@ float bayer4x4(ivec2 px) {
 	return (float(M[idx]) + 0.5) / 16.0;
 }
 
+float quantize_light_scalar(float v, int bands, float dither) {
+	if (bands <= 1) {
+		return v;
+	}
+	float bf = float(bands);
+	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
 float sample_terrain_h(vec2 w_xy) {
 	if (!has_height_tex) return 0.0;
 	vec2 max_f = vec2(terrain_grid_info.w - 1e-4, terrain_grid_d - 1e-4);
@@ -193,7 +201,8 @@ void fragment() {
 			}
 		}
 
-		// Shared <=32 Dynamic Battle Point Lights
+		// Shared <=32 Dynamic Battle Point Lights + World-Locked AO-Safe Lightfield Quantization (Bug #5 fix!)
+		float dither_px = bayer4x4(ivec2(col_i));
 		vec3 pt_light = vec3(0.0);
 		int plc = clamp(point_light_count, 0, 32);
 		for (int li = 0; li < plc; li++) {
@@ -204,12 +213,14 @@ void fragment() {
 			if (dist2 < rad * rad) {
 				float att = clamp(1.0 - sqrt(dist2) / rad, 0.0, 1.0);
 				att = att * att;
+				float p_term = quantize_light_scalar(att * 0.65, shading_bands, dither_px);
 				vec4 pl_ci = point_lights_col_i[li];
-				pt_light += pl_ci.rgb * (pl_ci.a * att * 0.65);
+				pt_light += pl_ci.rgb * (pl_ci.a * p_term);
 			}
 		}
 
-		float sun_step = (v_shell_k >= 3.0) ? 0.92 : ((v_shell_k >= 2.0) ? 0.78 : 0.64);
+		float sun_step_raw = (v_shell_k >= 3.0) ? 0.92 : ((v_shell_k >= 2.0) ? 0.78 : 0.64);
+		float sun_step = quantize_light_scalar(sun_step_raw, shading_bands, dither_px);
 		ALBEDO = clamp(base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light), 0.0, 1.0);
 	}
 }

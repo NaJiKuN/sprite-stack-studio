@@ -130,7 +130,8 @@ void fragment() {
 		// WaterEntityIDMirror: writes EntityID = 0 + exact water DEPTH -> occludes submerged amphibious tracks!
 		ALBEDO = vec3(0.0);
 	} else {
-		float dither_px = bayer4x4(ivec2(FRAGCOORD.xy));
+		// World-voxel-locked Bayer 4x4 eliminates screen-door dither boiling on river depth & foam during camera pan!
+		float dither_px = bayer4x4(wi);
 		float depth = max(0.0, water_z - h_terr);
 
 		// Sample live 512^2 @ 2vox wave height & gradient

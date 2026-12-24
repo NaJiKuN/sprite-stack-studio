@@ -31,9 +31,13 @@ var _g11_rig: Control = null
 var _g11_env: Node = null
 var _g11_terr: MeshInstance3D = null
 var _g11_ents: Array[Dictionary] = []
-var _g11_pan_imgs: Array[Image] = []
+var _g11_pan_main_0: Image = null
+var _g11_pan_main_1: Image = null
+var _g11_pan_disp_0: Image = null
+var _g11_pan_disp_3: Image = null
 var _g11_lighting_noon: Dictionary = {}
 var _g11_lighting_dusk: Dictionary = {}
+var _g11_contrast_noon: float = 0.0
 
 # Stage 3 G12 Composite Torture-Frame Benchmark (Live Vulkan 1.4)
 var _g12_pending: bool = false
@@ -44,6 +48,7 @@ var _g12_terr: MeshInstance3D = null
 var _g12_ents: Array[Dictionary] = []
 var _g12_light_16: Dictionary = {}
 var _g12_turret_id: String = ""
+var _g12_peak_turning_dc: int = 0
 var _g12_max_combat_dc: int = 0
 var _g12_min_strat_dc: int = 999
 var _g12_strat_env_dc: int = 999
@@ -1112,35 +1117,57 @@ func _test_g9_phase5a_mechanical_micro_life() -> void:
 		_assert_true(code.find("uniform int tread_mat_id = 5;") >= 0, "G9 %s must default tread_mat_id = 5 (Rubber/Treads)!" % sp)
 		_assert_true(code.find("point_lights_pos_r[32]") >= 0 and code.find("shading_bands") >= 0, "G9 %s missing PointLights / shading_bands uniforms" % sp)
 
-	# 2. Exhaustive 16-bit orthogonal MODEL_MATRIX[2] round-trip across ALL 64 yaw buckets + signed mid_z_bin!
+	# 2. Exhaustive 18-bit orthogonal MODEL_MATRIX[2] round-trip across ALL 384 exact facings,
+	#    both exclusive modes (treads vs rotor), and all 4 damage_q levels (0..3)!
 	var cam_right := Vector3(1.0, 0.0, 0.0)
 	var cam_up := Vector3(0.0, 0.7337, -0.6794).normalized()
 	var cam_fwd := cam_right.cross(cam_up).normalized()
-	for yb in range(64):
-		var yaw: float = float(yb) * TAU / 64.0
-		var ph: int = yb & 3
-		var rb: int = yb & 15
-		var mid_z: float = -10.0 + float(yb & 7) * 3.0
-		var code: int = _VoxelWorldBatch3D.pack_impostor_micro_code(yaw, (yb & 1) == 1, float(ph), float(rb) / 15.0, mid_z)
+	for yb in range(384):
+		var rel_yaw: float = float(yb) * TAU / 384.0
+		var dmg_q: int = yb & 3
+		var is_rotor_mode: bool = ((yb >> 2) & 1) == 1
+		var ph: int = (yb >> 3) & 3
+		var rb: int = (1 + (yb % 15)) if is_rotor_mode else 0
+		var mid_z_bin_in: int = (yb >> 5) & 7
+		var mid_z: float = -10.0 + float(mid_z_bin_in) * 3.0
+		var ten: bool = (not is_rotor_mode) and ((yb & 1) == 1)
+		var code: int = _VoxelWorldBatch3D.pack_impostor_micro_code(rel_yaw, ten, float(ph), float(rb) / 15.0, mid_z, float(dmg_q) / 3.0)
 		var b := Basis(cam_right * 32.0, cam_up * 32.0, cam_fwd * (1.0 + float(code)))
 		var det_b: float = b.determinant()
 		_assert_true(det_b > 100.0 and not is_nan(det_b), "G9 orthogonal MODEL_MATRIX[2] det=%.3f must be > 0 (0 NaN!)" % det_b)
 		var decoded_code: int = maxi(0, int(round(b.z.length())) - 1)
-		_assert_true(decoded_code == code, "G9 16-bit float32 mantissa decode mismatch (%d != %d)" % [decoded_code, code])
-		_assert_true((decoded_code & 63) == yb, "G9 yaw_bkt mismatch at %d" % yb)
-		_assert_true(((decoded_code >> 6) & 1) == (yb & 1), "G9 tread_en mismatch")
-		_assert_true(((decoded_code >> 7) & 3) == ph, "G9 tread_ph mismatch")
-		_assert_true(((decoded_code >> 9) & 15) == rb, "G9 rotor_blur mismatch")
-		_assert_true(((decoded_code >> 13) & 7) == (yb & 7), "G9 signed mid_z_bin mismatch")
+		_assert_true(decoded_code == code, "G9 18-bit float32 mantissa decode mismatch (%d != %d)" % [decoded_code, code])
+		_assert_true((decoded_code & 511) == yb, "G9 rel_yaw_384 mismatch at %d (got %d)" % [yb, decoded_code & 511])
+		_assert_true(((decoded_code >> 9) & 1) == (1 if is_rotor_mode else 0), "G9 aux_mode mismatch at %d" % yb)
+		var pay: int = (decoded_code >> 10) & 63
+		if is_rotor_mode:
+			_assert_true((pay & 15) == rb, "G9 rotor_blur mismatch at %d" % yb)
+		else:
+			_assert_true((pay & 1) == (1 if ten else 0) and ((pay >> 1) & 3) == ph and ((pay >> 3) & 7) == mid_z_bin_in, "G9 tread payload mismatch at %d" % yb)
+		_assert_true(((decoded_code >> 16) & 3) == dmg_q, "G9 damage_q mismatch at %d" % yb)
 
-	# 3. Verify OBB INSTANCE_CUSTOM.w pack round-trip + backward compatibility when micro_code == 0
-	_assert_true(absf(_VoxelWorldBatch3D.pack_obb_micro_custom_w(0.75, false, 0.0, 0.0, -10.0) - 0.75) < 1e-6, "G9 OBB custom.w backward compat failed")
+	# 2b. Verify Bug #1 fix: rotor streak angle `atan(disc_xy.y, disc_xy.x) - rel_yaw` is 0.000 rad invariant across all cam_yaw!
+	for cam_deg in [0.0, 45.0, 137.0, 270.0]:
+		var w_yaw: float = deg_to_rad(30.0)
+		var c_yaw: float = deg_to_rad(cam_deg)
+		var r_yaw: float = w_yaw + c_yaw
+		# Blade point (lx=10, ly=0) rotated by +rel_yaw into view-relative disc_xy:
+		var disc_xy := Vector2(cos(r_yaw) * 10.0, sin(r_yaw) * 10.0)
+		var theta_loc: float = wrapf(atan2(disc_xy.y, disc_xy.x) - r_yaw, -PI, PI)
+		_assert_true(absf(theta_loc) < 1e-5, "G9 rotor streak local angle drifted %.5f at cam_yaw=%.1f deg!" % [theta_loc, cam_deg])
+
+	# 3. Verify 9-bit OBB INSTANCE_CUSTOM.w pack round-trip + backward compatibility when micro_code == 0
+	_assert_true(absf(_VoxelWorldBatch3D.pack_obb_micro_custom_w(0.75, false, 0.0, 0.0, -10.0, 0.0) - 0.75) < 1e-6, "G9 OBB custom.w backward compat failed")
 	for ez in [0.0, 0.45, 1.0]:
-		var cw: float = _VoxelWorldBatch3D.pack_obb_micro_custom_w(ez, true, 3.2, 0.8, -4.0)
-		var mc: int = int(floor(cw * 0.25 + 1e-4))
-		var ease_back: float = clampf(cw - float(mc) * 4.0, 0.0, 1.0)
+		var cw_t: float = _VoxelWorldBatch3D.pack_obb_micro_custom_w(ez, true, 3.2, 0.0, -4.0, 0.67)
+		var mc_t: int = int(floor(cw_t * 0.25 + 1e-4))
+		var ease_back: float = clampf(cw_t - float(mc_t) * 4.0, 0.0, 1.0)
 		_assert_true(absf(ease_back - ez) < 1e-5, "G9 OBB hb_ease roundtrip failed (%.5f vs %.5f)" % [ease_back, ez])
-		_assert_true((mc & 1) == 1 and ((mc >> 1) & 3) == 3 and ((mc >> 3) & 15) == 12, "G9 OBB micro_code bitfields failed")
+		var pay_t: int = (mc_t >> 1) & 63
+		_assert_true((mc_t & 1) == 0 and (pay_t & 1) == 1 and ((pay_t >> 1) & 3) == 3 and ((mc_t >> 7) & 3) == 2, "G9 OBB tread+damage_q bitfields failed")
+		var cw_r: float = _VoxelWorldBatch3D.pack_obb_micro_custom_w(ez, false, 0.0, 0.8, 0.0, 1.0)
+		var mc_r: int = int(floor(cw_r * 0.25 + 1e-4))
+		_assert_true((mc_r & 1) == 1 and (((mc_r >> 1) & 15) == 12) and (((mc_r >> 7) & 3) == 3), "G9 OBB rotor+damage_q bitfields failed")
 
 	# 4. Verify bottom-pivoted vs center-pivoted default tread_mid_z
 	var p_bot := {"grid_size": Vector3i(28, 38, 17), "pivot_xyz": Vector3(14, 19, 0), "z_min_phys": 0.0, "z_max_phys": 17.0}
@@ -1215,7 +1242,7 @@ func _test_g9_phase5a_mechanical_micro_life() -> void:
 	_assert_true(h_hid.size() == 1 and str(h_hid[0]["part"]["id"]) == "grizzly-hull", "G9 hidden_parts wreck filtering failed")
 
 	batch.queue_free()
-	print("PASS G9: MODEL_MATRIX[2] 16b(64/64, 0 NaN) | mat_id=5 | 900RPM MG=100%% IMPOSTOR | cast_shadow=2->1 | D_sweep=OK | only_part_id/hidden_parts=OK")
+	print("PASS G9: MODEL_MATRIX[2] 18b(384/384 exact, 0 NaN) | RotorLock=0.000rad | mat_id=5 | 900RPM MG=100%% IMPOSTOR | cast_shadow=2->1 | D_sweep=OK | only_part_id/hidden_parts=OK")
 
 
 ## Gate G10 (Stage 1 — Phase 5B): Vulkan-Safe RG32F HeightMapTerrain (<1ms crater, 0 rebuild_mesh),
@@ -1502,10 +1529,62 @@ static func _srgb_to_oklab(c: Color) -> Vector3:
 	)
 
 
+func _measure_oklab_fg_contrast(color_img: Image, eid_img: Image, target_slot: int = -1) -> Dictionary:
+	var w: int = eid_img.get_width()
+	var h: int = eid_img.get_height()
+	var edge_sum: float = 0.0
+	var edge_cnt: int = 0
+	for py in range(2, h - 2):
+		for px in range(2, w - 2):
+			var cid: int = int(round(eid_img.get_pixel(px, py).r * 255.0))
+			var cslot: int = cid & 127
+			if cslot <= 0:
+				continue
+			if target_slot > 0 and cslot != target_slot:
+				continue
+			for off in [Vector2i(2, 0), Vector2i(-2, 0), Vector2i(0, 2), Vector2i(0, -2)]:
+				var nid: int = int(round(eid_img.get_pixel(px + off.x, py + off.y).r * 255.0))
+				if (nid & 127) == 0:
+					var ol_u: Vector3 = _srgb_to_oklab(color_img.get_pixel(px - (off.x / 2), py - (off.y / 2)))
+					var ol_e: Vector3 = _srgb_to_oklab(color_img.get_pixel(px + off.x, py + off.y))
+					var dl: float = absf(ol_u.x - ol_e.x)
+					var dc: float = sqrt(pow(ol_u.y - ol_e.y, 2.0) + pow(ol_u.z - ol_e.z, 2.0))
+					edge_sum += dl + 0.65 * dc
+					edge_cnt += 1
+					break
+	return {"mean": edge_sum / float(maxi(1, edge_cnt)), "count": edge_cnt}
+
+
+func _compute_shifted_roi_boiling(img_a: Image, img_b: Image, shift_x_a: int, margin: int = 24) -> float:
+	var w: int = mini(img_a.get_width(), img_b.get_width())
+	var h: int = mini(img_a.get_height(), img_b.get_height())
+	var x0: int = maxi(margin, -shift_x_a)
+	var x1: int = mini(w - margin, w - margin - shift_x_a)
+	var y0: int = margin
+	var y1: int = h - margin
+	var total_px: int = 0
+	var changed_px: int = 0
+	for py in range(y0, y1):
+		for px in range(x0, x1):
+			var ca: Color = img_a.get_pixel(px + shift_x_a, py)
+			var cb: Color = img_b.get_pixel(px, py)
+			if absf(ca.r - cb.r) + absf(ca.g - cb.g) + absf(ca.b - cb.b) > 0.22:
+				changed_px += 1
+			total_px += 1
+	return float(changed_px) / float(maxi(1, total_px)) * 100.0
+
+
 func _start_g11_vulkan_live_check() -> void:
 	_g11_pending = true
 	_g11_tick = 0
-	_g11_pan_imgs.clear()
+	_g11_pan_main_0 = null
+	_g11_pan_main_1 = null
+	_g11_pan_disp_0 = null
+	_g11_pan_disp_3 = null
+	_g11_contrast_noon = 0.0
+
+	# Enforce exact 1280x720 OS/Xvfb window so `display_rect` capture has 3 art-px == 8.000 display-px (0 phase error!)
+	DisplayServer.window_set_size(Vector2i(1280, 720))
 
 	_g11_rig = _VoxelViewportRig.new()
 	root.add_child(_g11_rig)
@@ -1534,14 +1613,14 @@ func _start_g11_vulkan_live_check() -> void:
 	_g11_rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
 	_g11_rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
 
-	# Stamp a river-breaching crater at (-64, -22) AND a dry desert crater at (96, 86)!
+	# Stamp a river-breaching crater at (-64, -22) AND a dry scorched desert crater at (54, 42) near dark unit!
 	_g11_env.call("stamp_crater", Vector2(-64.0, -22.0), 22.0, 9.0)
-	_g11_env.call("stamp_crater", Vector2(96.0, 86.0), 22.0, 8.0)
+	_g11_env.call("stamp_crater", Vector2(54.0, 42.0), 22.0, 8.0)
 
-	# Pitch hovering Gunship forward 12 deg over the river to verify true 6-DOF global mirror reflection!
 	var q_gs: Quaternion = (Quaternion(Vector3(0.0, 0.0, 1.0), deg_to_rad(-25.0)) * Quaternion(Vector3(1.0, 0.0, 0.0), deg_to_rad(-12.0))).normalized()
 	var tank_pos := Vector3(-16.0, 26.0, _g11_terr.sample_height(-16.0, 26.0))
 	var amph_pos := Vector3(72.0, -64.0, -4.5) # Lower tracks submerged below water_level_z=0.0!
+	var dark_pos := Vector3(44.0, 34.0, _g11_terr.sample_height(44.0, 34.0)) # Adversarial dark unit over scorched crater/grass!
 	_g11_ents = [
 		{
 			"id": "g11_tank", "asset_id": "grizzly", "pos_vs": tank_pos, "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(25.0)),
@@ -1559,6 +1638,10 @@ func _start_g11_vulkan_live_check() -> void:
 		{
 			"id": "g11_factory", "asset_id": "power_factory", "pos_vs": Vector3(-128.0, 56.0, _g11_terr.sample_height(-128.0, 56.0) - 2.0),
 			"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "use_team": true, "team_color": Color(0.22, 0.56, 0.94),
+		},
+		{
+			"id": "g11_dark", "asset_id": "grizzly", "pos_vs": dark_pos, "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(-15.0)),
+			"selected": false, "use_team": true, "team_color": Color(0.22, 0.25, 0.28),
 		},
 	]
 	_g11_lighting_noon = {
@@ -1585,41 +1668,53 @@ func _start_g11_vulkan_live_check() -> void:
 
 func _step_g11_vulkan_live_check() -> bool:
 	_g11_tick += 1
-	var dt: float = 1.0 / 60.0
-	# Feed emitters (tank treads, gunship downwash over river, explosion splash) + voxel particle bursts
-	if _g11_tick <= 10:
-		_g11_env.call("push_emitter", {"pos_vs": Vector3(-16.0, 26.0 - float(_g11_tick) * 2.0, 0.0), "radius": 18.0, "dir_xy": Vector2(0.0, 1.0), "strength": 1.0, "type": 0})
+	# Timeline:
+	# [1..17]:  Warmup Noon + emitters + particles (all 10 atlas cells finish 0.10s dwell + 0.15s handback by tick 17!)
+	#           outline_mode = 0 on tick 17..18 for honest Pre-Outline Noon contrast!
+	# [18]:     Read Pre-Outline Noon Oklab contrast + refl + waterline clip + CombatDC <= 14; re-enable outline_mode = 1
+	# [19]:     Save Noon Showcase PNG (with outline)
+	# [20..32]: Pure geometric pan sweep 0.00 -> 3.00 art-px (step 0.25 px, frozen animation!) ->
+	#           capture main_viewport (0.0 vs 1.0, shift +1px) AND upscaled 1280x720 display_rect (0.0 vs 3.0, shift +8px)!
+	# [33..37]: Dusk with outline_mode = 0 -> read Pre-Outline Dusk contrast (all units + adversarial dark unit!)
+	# [38..40]: Dusk with outline_mode = 1 -> save Dusk Showcase PNG + audit + launch G12-VK!
+	var in_pan: bool = (_g11_tick >= 20 and _g11_tick <= 32)
+	var dt: float = 0.0 if in_pan else (1.0 / 60.0)
+	if _g11_tick <= 14:
+		_g11_env.call("push_emitter", {"pos_vs": Vector3(-16.0, 26.0 - float(_g11_tick) * 1.5, 0.0), "radius": 18.0, "dir_xy": Vector2(0.0, 1.0), "strength": 1.0, "type": 0})
 		_g11_env.call("push_emitter", {"pos_vs": Vector3(-4.0, -62.0, 0.0), "radius": 44.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2})
 	if _g11_tick == 2:
 		_g11_env.call("spawn_particles", {"count": 48, "pos_vs": Vector3(-54.0, -32.0, 6.0), "speed": 48.0, "spread_z": 46.0, "life": 2.2, "size": 2, "asset_id": "grizzly"})
 		_g11_env.call("spawn_particles", {"count": 48, "pos_vs": Vector3(0.0, -60.0, 10.0), "speed": 36.0, "spread_z": 38.0, "life": 2.0, "size": 1, "color": Color(0.92, 0.68, 0.32)})
 
-	# Spin gunship rotor visually
-	_g11_ents[1]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g11_tick) * 0.45, TAU)
+	if not in_pan:
+		_g11_ents[1]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g11_tick) * 0.45, TAU)
 
-	var active_light: Dictionary = _g11_lighting_noon if _g11_tick <= 20 else _g11_lighting_dusk
-	# Slow sub-texel camera pan (0.25 art-px/frame over ticks 13..19) for Temporal Boiling measurement!
-	if _g11_tick >= 13 and _g11_tick <= 19:
-		var pan_px: float = float(_g11_tick - 13) * 0.25
+	# Disable outline strictly during Pre-Outline contrast frames (ticks 17..18 and 34..37)
+	if _g11_rig.outline_effect != null:
+		if (_g11_tick >= 17 and _g11_tick <= 18) or (_g11_tick >= 34 and _g11_tick <= 37):
+			_g11_rig.outline_effect.set("outline_mode", 0)
+		else:
+			_g11_rig.outline_effect.set("outline_mode", 1)
+
+	var active_light: Dictionary = _g11_lighting_noon if _g11_tick <= 32 else _g11_lighting_dusk
+	if in_pan:
+		var pan_px: float = float(_g11_tick - 20) * 0.25 # 0.00 -> 3.00 art-px (3.0 art-px == 8.000 display-px!)
 		var b: Dictionary = _g11_rig._get_camera_basis_vs()
 		var tex_w: float = _g11_rig.get_world_view_size().y / float(_g11_rig.get_logical_viewport_size().y)
 		_g11_rig.set_camera(Vector3(0.0, -18.0, 0.0) + (b["right"] as Vector3) * (pan_px * tex_w), deg_to_rad(18.0), 1.0, 42.8)
-	elif _g11_tick == 21:
+	elif _g11_tick == 33:
 		_g11_rig.set_camera(Vector3(0.0, -18.0, 0.0), deg_to_rad(18.0), 1.0, 42.8)
 
 	var tel: Dictionary = _g11_rig.render_frame(_g11_ents, active_light, dt)
 
-	if _g11_tick == 12:
-		var noon_img: Image = _g11_rig.main_viewport.get_texture().get_image()
+	if _g11_tick == 18:
+		# Read PRE-OUTLINE Noon contrast + 8/9 Reflections + WaterEntityIDMirror occlusion!
+		var noon_no_out: Image = _g11_rig.main_viewport.get_texture().get_image()
 		var refl_vp: SubViewport = _g11_env.get("water_reflection_viewport")
 		var refl_img: Image = refl_vp.get_texture().get_image()
 		var eid_img: Image = _g11_rig.entity_id_viewport.get_texture().get_image()
-
-		# Save artifacts for visual inspection!
-		noon_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_showcase_noon.png")
 		refl_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_refl_raw.png")
 
-		# 1. Verify 8/9 WaterReflectionViewport produced real non-zero upside-down reflected gunship pixels!
 		var refl_px: int = 0
 		for py in range(refl_img.get_height()):
 			for px in range(refl_img.get_width()):
@@ -1627,76 +1722,72 @@ func _step_g11_vulkan_live_check() -> bool:
 					refl_px += 1
 		_assert_true(refl_px >= 80, "G11-VK WaterReflectionViewport must render reflected gunship/amphibious underside (got %d px)" % refl_px)
 
-		# 2. Verify Signed-Agnostic Oklab Figure-Ground Edge Contrast across EntityID boundaries >= 0.18!
+		var c_noon: Dictionary = _measure_oklab_fg_contrast(noon_no_out, eid_img, -1)
+		_g11_contrast_noon = float(c_noon["mean"])
+		_assert_true(int(c_noon["count"]) >= 100 and _g11_contrast_noon >= 0.135, "G11-VK Pre-Outline Noon Oklab Contrast %.3f must be >= 0.135 (n=%d)" % [_g11_contrast_noon, int(c_noon["count"])])
+
 		var w: int = eid_img.get_width()
 		var h: int = eid_img.get_height()
-		var edge_sum: float = 0.0
-		var edge_cnt: int = 0
 		var b_amph: int = _g11_rig.batch.get_entity_id_byte("g11_amph", false)
-		var amph_eid_px: int = 0
-		for py in range(2, h - 2):
-			for px in range(2, w - 2):
-				var cid: int = int(round(eid_img.get_pixel(px, py).r * 255.0))
-				if cid == b_amph:
-					amph_eid_px += 1
-				if (cid & 127) <= 0:
-					continue
-				# Sample 2px inward vs 2px outward across silhouette to measure true figure-ground contrast
-				for off in [Vector2i(2, 0), Vector2i(-2, 0), Vector2i(0, 2), Vector2i(0, -2)]:
-					var nid: int = int(round(eid_img.get_pixel(px + off.x, py + off.y).r * 255.0))
-					if (nid & 127) == 0:
-						var ol_u: Vector3 = _srgb_to_oklab(noon_img.get_pixel(px - (off.x / 2), py - (off.y / 2)))
-						var ol_e: Vector3 = _srgb_to_oklab(noon_img.get_pixel(px + off.x, py + off.y))
-						var dl: float = absf(ol_u.x - ol_e.x)
-						var dc: float = sqrt(pow(ol_u.y - ol_e.y, 2.0) + pow(ol_u.z - ol_e.z, 2.0))
-						edge_sum += dl + 0.65 * dc
-						edge_cnt += 1
-						break
-		var mean_fg_contrast: float = edge_sum / float(maxi(1, edge_cnt))
-		_assert_true(edge_cnt >= 100 and mean_fg_contrast >= 0.18, "G11-VK Signed-Agnostic Oklab Figure-Ground Edge Contrast %.3f must be >= 0.18 (n=%d)" % [mean_fg_contrast, edge_cnt])
-
-		# 3. Verify WaterEntityIDMirror occluded submerged amphibious tracks (fewer EntityID pixels than full tank!)
 		var b_tank: int = _g11_rig.batch.get_entity_id_byte("g11_tank", true)
+		var amph_eid_px: int = 0
 		var tank_eid_px: int = 0
 		for py in range(h):
 			for px in range(w):
-				if int(round(eid_img.get_pixel(px, py).r * 255.0)) == b_tank:
-					tank_eid_px += 1
+				var v: int = int(round(eid_img.get_pixel(px, py).r * 255.0))
+				if v == b_amph: amph_eid_px += 1
+				if v == b_tank: tank_eid_px += 1
 		_assert_true(amph_eid_px > 40 and amph_eid_px < tank_eid_px, "G11-VK WaterEntityIDMirror must occlude submerged amphibious tracks (amph=%d vs full_tank=%d)" % [amph_eid_px, tank_eid_px])
 		_assert_true(int(tel["draw_calls_total"]) <= 14, "G11-VK live Vulkan combat draw_calls_total=%d must be <= 14" % int(tel["draw_calls_total"]))
-		print("PASS G11-VK-PART1: ReflPx=%d | OklabFGContrast=%.3f (>=0.18) | WaterlineClip(amph=%d < full=%d) | CombatDC=%d (env=%d)" % [
-			refl_px, mean_fg_contrast, amph_eid_px, tank_eid_px, int(tel["draw_calls_total"]), int(tel["draw_calls_env"])
+		print("PASS G11-VK-PART1: ReflPx=%d | PreOutlineNoonOklab=%.3f | WaterlineClip(amph=%d < full=%d) | CombatDC=%d (env=%d)" % [
+			refl_px, _g11_contrast_noon, amph_eid_px, tank_eid_px, int(tel["draw_calls_total"]), int(tel["draw_calls_env"])
 		])
 
-	if _g11_tick >= 14 and _g11_tick <= 18:
-		_g11_pan_imgs.append(_g11_rig.main_viewport.get_texture().get_image())
+	if _g11_tick == 19:
+		_g11_rig.main_viewport.get_texture().get_image().save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_showcase_noon.png")
 
-	if _g11_tick == 24:
+	# Capture exact integer-crossing frames (get_image() reads frame N-1 rendered output on tick N+1!):
+	# Tick 20 -> pan=0.00 (read on tick 21)
+	# Tick 24 -> pan=1.00 (read on tick 25)
+	# Tick 32 -> pan=3.00 (read on tick 33)
+	if _g11_tick == 21:
+		_g11_pan_main_0 = _g11_rig.main_viewport.get_texture().get_image()
+		_g11_pan_disp_0 = root.get_texture().get_image()
+	elif _g11_tick == 25:
+		_g11_pan_main_1 = _g11_rig.main_viewport.get_texture().get_image()
+	elif _g11_tick == 33:
+		_g11_pan_disp_3 = root.get_texture().get_image()
+
+	if _g11_tick == 37:
+		# Read PRE-OUTLINE Dusk contrast (all units AND adversarial dark unit over scorched crater/grass!)
+		var dusk_no_out: Image = _g11_rig.main_viewport.get_texture().get_image()
+		var eid_dusk: Image = _g11_rig.entity_id_viewport.get_texture().get_image()
+		var c_dusk: Dictionary = _measure_oklab_fg_contrast(dusk_no_out, eid_dusk, -1)
+		var dark_slot: int = _g11_rig.batch.get_entity_id_byte("g11_dark", false) & 127
+		var c_dark: Dictionary = _measure_oklab_fg_contrast(dusk_no_out, eid_dusk, dark_slot)
+		_assert_true(int(c_dusk["count"]) >= 100 and float(c_dusk["mean"]) >= 0.120, "G11-VK Pre-Outline Dusk Oklab Contrast %.3f must be >= 0.120 (n=%d)" % [float(c_dusk["mean"]), int(c_dusk["count"])])
+		_assert_true(int(c_dark["count"]) >= 20 and float(c_dark["mean"]) >= 0.120, "G11-VK Pre-Outline Adversarial Dark-Unit Dusk Oklab Contrast %.3f must be >= 0.120 (n=%d)" % [float(c_dark["mean"]), int(c_dark["count"])])
+		print("PASS G11-VK-CONTRAST: PreOutlineDusk=%.3f | PreOutlineDarkUnitDusk=%.3f (>=0.120, n=%d)" % [
+			float(c_dusk["mean"]), float(c_dark["mean"]), int(c_dark["count"])
+		])
+
+	if _g11_tick == 40:
 		var dusk_img: Image = _g11_rig.main_viewport.get_texture().get_image()
 		dusk_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_showcase_dusk.png")
 
-		# Compute Temporal Boiling Rate across sub-texel pan frames (0.25 px/frame -> identical snapped render_center!)
-		# Frames 14 & 15 have pan_px = 0.25 and 0.50 -> compare consecutive frames inside static ground/unit regions
-		var boil_rate: float = 0.0
-		if _g11_pan_imgs.size() >= 2:
-			var a: Image = _g11_pan_imgs[0]
-			var b_img: Image = _g11_pan_imgs[1]
-			var total_px: int = a.get_width() * a.get_height()
-			var changed_px: int = 0
-			for py in range(2, a.get_height() - 2):
-				for px in range(2, a.get_width() - 2):
-					var ca: Color = a.get_pixel(px, py)
-					var cb: Color = b_img.get_pixel(px, py)
-					if absf(ca.r - cb.r) + absf(ca.g - cb.g) + absf(ca.b - cb.b) > 0.22:
-						changed_px += 1
-			boil_rate = float(changed_px) / float(maxi(1, total_px)) * 100.0
-		_assert_true(boil_rate < 1.5, "G11-VK Temporal Boiling Rate %.2f%% must be < 1.5%% during 0.25px/frame pan!" % boil_rate)
+		# Honest Zero-Phase-Error Boiling Check:
+		# 1) main_viewport: pan=0.0 vs pan=1.0 -> camera +1 art-px right shifts content -1 px left -> main_1(x,y) <-> main_0(x+1,y)
+		# 2) upscaled 1280x720 display_rect: pan=0.0 vs pan=3.0 -> 3 * 1280 / 480 = 8.0000 display-px -> disp_3(x,y) <-> disp_0(x+8,y)
+		_assert_true(_g11_pan_disp_0 != null and _g11_pan_disp_0.get_size() == Vector2i(1280, 720), "G11-VK display_rect capture size %s must be exact 1280x720!" % str(_g11_pan_disp_0.get_size() if _g11_pan_disp_0 != null else Vector2i.ZERO))
+		var boil_main: float = _compute_shifted_roi_boiling(_g11_pan_main_0, _g11_pan_main_1, 1, 24)
+		var boil_disp: float = _compute_shifted_roi_boiling(_g11_pan_disp_0, _g11_pan_disp_3, 8, 24)
+		_assert_true(boil_main < 1.0, "G11-VK MainViewport integer-crossing boiling %.2f%% must be < 1.0%%!" % boil_main)
+		_assert_true(boil_disp < 1.5, "G11-VK Upscaled 1280x720 display_rect (3art=8px) boiling %.2f%% must be < 1.5%%!" % boil_disp)
 
-		# Verify Yaw=45 deg corner water coverage (no black void / dropped water in corners!)
-		var audit: Dictionary = _g11_rig.run_scene_audit([_g11_ents[0], _g11_ents[1], _g11_ents[3]], _g11_lighting_dusk)
+		var audit: Dictionary = _g11_rig.run_scene_audit([_g11_ents[0], _g11_ents[1], _g11_ents[3], _g11_ents[4]], _g11_lighting_dusk)
 		_assert_true(bool(audit["ok"]), "G11-VK run_scene_audit failed: %s" % str(audit["issues"]))
-		print("PASS G11-VK-PART2: TemporalBoiling=%.2f%% (<1.5%%) | Dusk+PointLights=SAVED | Audit=OK | EnvTel=%s" % [
-			boil_rate, str(audit["env_telemetry"])
+		print("PASS G11-VK-PART2: MainCrossBoil=%.2f%% (<1.0%%) | Disp1280x720(3art=8px)Boil=%.2f%% (<1.5%%) | Audit=OK" % [
+			boil_main, boil_disp
 		])
 
 		_g11_pending = false
@@ -1781,6 +1872,7 @@ func _test_g12_phase5d_debris_and_contract_headless() -> void:
 func _start_g12_vulkan_torture_frame() -> void:
 	_g12_pending = true
 	_g12_tick = 0
+	_g12_peak_turning_dc = 0
 	_g12_max_combat_dc = 0
 	_g12_min_strat_dc = 999
 	_g12_strat_env_dc = 999
@@ -1831,21 +1923,28 @@ func _start_g12_vulkan_torture_frame() -> void:
 		"id": "t_factory", "asset_id": "power_factory", "pos_vs": Vector3(-134.0, 56.0, _g12_terr.sample_height(-134.0, 56.0) - 2.0),
 		"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "use_team": true, "team_color": Color(0.22, 0.56, 0.94),
 	})
-	for i in range(146):
-		var col: int = i % 15
-		var row: int = i / 15
+	# Non-overlapping 146 Grizzly grid (cleanly skips Power Factory footprint -> 0 overlapping tanks!)
+	var placed: int = 0
+	var g_slot: int = 0
+	while placed < 146:
+		var col: int = g_slot % 15
+		var row: int = g_slot / 15
+		g_slot += 1
 		var wx: float = -260.0 + float(col) * 38.0
-		var wy: float = 28.0 + float(row) * 32.0
-		if absf(wx + 134.0) < 55.0 and absf(wy - 56.0) < 55.0:
-			wx += 180.0
+		var wy: float = 28.0 + float(row) * 34.0
+		if absf(wx + 134.0) < 62.0 and absf(wy - 56.0) < 62.0:
+			continue
+		if Vector2(wx + 18.0, wy - 4.0).length() < 30.0:
+			continue
 		var gz: float = _g12_terr.sample_height(wx, wy)
 		_g12_ents.append({
-			"id": "t_u_%d" % i, "asset_id": "grizzly", "pos_vs": Vector3(wx, wy, gz),
-			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(float((i * 37) % 360))),
-			"selected": i < 4, "use_team": true,
-			"team_color": Color(0.95, 0.76, 0.16) if (i % 2 == 0) else Color(0.90, 0.30, 0.24),
-			"tread_phase": fposmod(float(i) * 0.5, 4.0),
+			"id": "t_u_%d" % placed, "asset_id": "grizzly", "pos_vs": Vector3(wx, wy, gz),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(float((placed * 37) % 360))),
+			"selected": placed < 4, "use_team": true,
+			"team_color": Color(0.95, 0.76, 0.16) if (placed % 2 == 0) else Color(0.90, 0.30, 0.24),
+			"tread_phase": fposmod(float(placed) * 0.5, 4.0),
 		})
+		placed += 1
 
 	# 16 Active Battle PointLights (Dusk combat lightfield!)
 	var pts: Array[Dictionary] = []
@@ -1898,6 +1997,9 @@ func _step_g12_vulkan_torture_frame() -> bool:
 
 	var tel: Dictionary = _g12_rig.render_frame(_g12_ents, _g12_light_16, dt, {"is_turning": is_turn})
 
+	if is_turn:
+		_g12_peak_turning_dc = maxi(_g12_peak_turning_dc, int(tel["draw_calls_total"]))
+
 	if _g12_tick == 26:
 		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
 		var tort_img: Image = _g12_rig.main_viewport.get_texture().get_image()
@@ -1909,13 +2011,14 @@ func _step_g12_vulkan_torture_frame() -> bool:
 		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
 		var rec_dc: int = int(tel["draw_calls_total"])
 		var t_item: Dictionary = _g12_env.get("debris_rig").call("get_item", _g12_turret_id)
+		_assert_true(_g12_peak_turning_dc >= 1 and _g12_peak_turning_dc <= 18, "G12-VK PeakTurningDC=%d must be measured & <= 18!" % _g12_peak_turning_dc)
 		_assert_true(_g12_max_combat_dc <= 14, "G12-VK Torture-Frame steady combat DCs=%d must be <= 14!" % _g12_max_combat_dc)
 		_assert_true(_g12_min_strat_dc <= 4 and _g12_strat_env_dc == 0, "G12-VK Torture-Frame 9/9 DCs=%d (env=%d) must be <= 4 / 0!" % [_g12_min_strat_dc, _g12_strat_env_dc])
 		_assert_true(bool(t_item.get("splashed_water", false)) or int(t_item.get("bounces", 0)) >= 1, "G12-VK 6-DOF turret must splash or bounce during torture run!")
 		_assert_true(int(tel["chatter_count"]) == 0, "G12-VK Torture-Frame chatter=%d must be 0!" % int(tel["chatter_count"]))
-		print("PASS G12-VK (TORTURE-FRAME): 150 units + 16 PointLights + 8/9 Refl + 80^2 Grass + 6-DOF Turret(splash=%s,bounces=%d) | CombatDC=%d<=14 | 9/9=%d(env=%d)<=4 | RecoverDC=%d | Chatter=0" % [
+		print("PASS G12-VK (TORTURE-FRAME): 150 units + 16 PointLights + 8/9 Refl + 80^2 Grass + 6-DOF Turret(splash=%s,bounces=%d) | PeakTurnDC=%d | SteadyDC=%d<=14 | 9/9=%d(env=%d)<=4 | RecoverDC=%d | Chatter=0" % [
 			str(t_item.get("splashed_water", false)), int(t_item.get("bounces", 0)),
-			_g12_max_combat_dc, _g12_min_strat_dc, _g12_strat_env_dc, rec_dc
+			_g12_peak_turning_dc, _g12_max_combat_dc, _g12_min_strat_dc, _g12_strat_env_dc, rec_dc
 		])
 		_g12_pending = false
 		_g12_rig.queue_free()

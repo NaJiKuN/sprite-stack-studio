@@ -22,7 +22,7 @@ struct EnvEmitter {
 
 layout(std430, set = 0, binding = 3) readonly buffer EmittersBuf {
 	uint emitter_count;
-	uint _pad0;
+	uint continuous_count;
 	uint _pad1;
 	uint _pad2;
 	EnvEmitter emitters[];
@@ -32,7 +32,7 @@ layout(push_constant, std430) uniform SurfPC {
 	ivec4 orig_prev;    // xy = origin_vs (even!), zw = prev_origin_vs (even!)
 	ivec4 dims_tick;    // x = surf_sz (1024), y = tick_idx, z = grid_w-1, w = grid_d-1
 	vec4 terrain_info;  // x = half_w, y = half_d, z = inv_cell, w = water_level_z
-	vec4 flags;         // x = has_terrain (0/1), y = reset_all (0/1), z = unused, w = unused
+	vec4 flags;         // x = has_terrain (0/1), y = reset_all (0/1), z = skip_impulses (0=all, 1=continuous only), w = unused
 } pc;
 
 float sample_terrain_h(vec2 w_xy) {
@@ -148,8 +148,9 @@ void main() {
 		}
 	}
 
-	// Apply dynamic world emitters (<=256)
-	uint ecnt = min(eb.emitter_count, 256u);
+	// Apply dynamic world emitters (<=256): continuous on every 1/60s step, impulses strictly on step 0!
+	uint raw_ecnt = (pc.flags.z > 0.5) ? eb.continuous_count : eb.emitter_count;
+	uint ecnt = min(raw_ecnt, 256u);
 	vec2 bend_f = vec2(float(r_i - 128), float(g_i - 128)) / 127.0;
 	for (uint i = 0u; i < ecnt; i++) {
 		EnvEmitter em = eb.emitters[i];

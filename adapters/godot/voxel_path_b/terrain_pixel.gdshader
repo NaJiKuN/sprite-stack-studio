@@ -160,7 +160,8 @@ void fragment() {
 		float s_cam = sin(cam_yaw_rad);
 		vec3 n_vr = normalize(vec3(c_cam * n_surf.x - s_cam * n_surf.y, s_cam * n_surf.x + c_cam * n_surf.y, n_surf.z));
 		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
-		float dither_px = bayer4x4(ivec2(FRAGCOORD.xy));
+		// World-voxel-locked Bayer 4x4 eliminates screen-door dither boiling during camera pan!
+		float dither_px = bayer4x4(ivec2(p_vox));
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
 
 		// Unified RG16F shadow mask projected by +Z_w * k_throw

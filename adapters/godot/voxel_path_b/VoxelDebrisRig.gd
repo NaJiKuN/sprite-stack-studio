@@ -14,19 +14,36 @@ extends RefCounted
 
 const MAX_DEBRIS := 32
 const GRAVITY_Z := 120.0
+const FIXED_DT := 1.0 / 60.0
+const MAX_SUBSTEPS := 4
+const DRAG_STEP := 0.992
 
 var items: Array[Dictionary] = []
 var _next_seq: int = 1
+var _accum_sec: float = 0.0
+var _terrain_ref: Node = null
 
 
-func spawn_detached_part(spec: Dictionary) -> String:
+func _release_item_cover(item: Dictionary, terrain: Node = null) -> void:
+	if not bool(item.get("cover_registered", false)):
+		return
+	var t_node: Node = terrain if (terrain != null and is_instance_valid(terrain)) else _terrain_ref
+	if t_node != null and is_instance_valid(t_node) and t_node.has_method("unregister_wreck_footprint"):
+		t_node.call("unregister_wreck_footprint", item["registered_cover_xy"] as Vector2, float(item["cover_radius"]))
+	item["cover_registered"] = false
+
+
+func spawn_detached_part(spec: Dictionary, terrain: Node = null) -> String:
+	if terrain != null and is_instance_valid(terrain):
+		_terrain_ref = terrain
 	if items.size() >= MAX_DEBRIS:
-		# Evict oldest settled item first, else oldest active item
+		# Evict oldest settled item first, else oldest active item, AND release its ref-counted wreck_mask!
 		var evict_idx: int = 0
 		for i in range(items.size()):
 			if bool(items[i]["settled"]):
 				evict_idx = i
 				break
+		_release_item_cover(items[evict_idx], terrain)
 		items.remove_at(evict_idx)
 
 	var did: String = str(spec.get("id", "debris_%d" % _next_seq))
@@ -42,8 +59,11 @@ func spawn_detached_part(spec: Dictionary) -> String:
 		"scale": maxf(0.1, float(spec.get("scale", 1.0))),
 		"use_team": bool(spec.get("use_team", true)),
 		"team_color": spec.get("team_color", Color(0.55, 0.52, 0.48, 1.0)) as Color,
+		"damage_level": clampf(float(spec.get("damage_level", 0.9)), 0.0, 1.0),
 		"register_cover_on_rest": bool(spec.get("register_cover_on_rest", true)),
 		"cover_radius": maxf(2.0, float(spec.get("cover_radius", 10.0))),
+		"cover_registered": false,
+		"registered_cover_xy": Vector2.ZERO,
 		"bounces": 0,
 		"splashed_water": false,
 		"settled": false,
@@ -53,8 +73,11 @@ func spawn_detached_part(spec: Dictionary) -> String:
 	return did
 
 
-func clear() -> void:
+func clear(terrain: Node = null) -> void:
+	for it in items:
+		_release_item_cover(it, terrain)
 	items.clear()
+	_accum_sec = 0.0
 
 
 func get_item(debris_id: String) -> Dictionary:
@@ -64,11 +87,22 @@ func get_item(debris_id: String) -> Dictionary:
 	return {}
 
 
+## Lockstep-grade fixed 1/60 s integration (bit-identical landing coordinates across 20 / 30 / 60 / 144 Hz!).
 func step(dt_sec: float, terrain: Node = null, env_module: Node = null) -> void:
-	var dt: float = clampf(dt_sec, 0.0, 0.05)
-	if dt <= 0.0 or items.is_empty():
+	if terrain != null and is_instance_valid(terrain):
+		_terrain_ref = terrain
+	var dt_in: float = clampf(dt_sec, 0.0, 0.1)
+	if dt_in <= 0.0 or items.is_empty():
 		return
+	_accum_sec = minf(_accum_sec + dt_in, FIXED_DT * float(MAX_SUBSTEPS))
+	var steps: int = 0
+	while _accum_sec >= FIXED_DT - 1e-6 and steps < MAX_SUBSTEPS:
+		_accum_sec = maxf(0.0, _accum_sec - FIXED_DT)
+		_step_fixed(FIXED_DT, terrain, env_module)
+		steps += 1
 
+
+func _step_fixed(dt: float, terrain: Node, env_module: Node) -> void:
 	var has_h: bool = terrain != null and terrain.has_method("sample_height")
 	var has_n: bool = terrain != null and terrain.has_method("sample_normal_vs")
 	var has_fl: bool = terrain != null and terrain.has_method("is_flooded")
@@ -85,9 +119,9 @@ func step(dt_sec: float, terrain: Node = null, env_module: Node = null) -> void:
 		var q: Quaternion = it["quat_vs"]
 		var prev_z: float = pos.z
 
-		# 6-DOF ballistic integration
+		# 6-DOF deterministic fixed-step ballistic integration
 		vel.z -= GRAVITY_Z * dt
-		vel *= pow(0.992, dt * 60.0)
+		vel *= DRAG_STEP
 		pos += vel * dt
 
 		var w_mag: float = ang_v.length()
@@ -147,7 +181,10 @@ func step(dt_sec: float, terrain: Node = null, env_module: Node = null) -> void:
 				ang_v = Vector3.ZERO
 				it["settled"] = true
 				if bool(it["register_cover_on_rest"]) and terrain != null and terrain.has_method("register_wreck_footprint"):
-					terrain.call("register_wreck_footprint", Vector2(pos.x, pos.y), float(it["cover_radius"]))
+					var cover_xy := Vector2(pos.x, pos.y)
+					terrain.call("register_wreck_footprint", cover_xy, float(it["cover_radius"]))
+					it["cover_registered"] = true
+					it["registered_cover_xy"] = cover_xy
 
 		it["pos_vs"] = pos
 		it["vel_vs"] = vel
@@ -170,6 +207,7 @@ func to_batch_entities() -> Array[Dictionary]:
 			"scale": float(it["scale"]),
 			"use_team": bool(it["use_team"]),
 			"team_color": it["team_color"],
+			"damage_level": float(it.get("damage_level", 0.9)),
 			"caster_layer": 0,
 			"force_raymarch": not bool(it["settled"]),
 			"force_water_reflection": true,

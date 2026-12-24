@@ -40,7 +40,9 @@ varying vec4 v_pivot_z;
 varying float v_pivot_depth;
 varying vec4 v_team_rgba; // rgb = team color, a = use_team (0..1)
 varying vec2 v_quad_size;
-varying flat int v_micro_code; // 16-bit packed from orthogonal MODEL_MATRIX[2] length (0 NaN!)
+varying flat float v_scale;
+varying flat float v_inv_scale;
+varying flat int v_micro_code; // 18-bit packed from orthogonal MODEL_MATRIX[2] length (0 NaN, ~7x float32 margin!)
 
 float bayer4x4(ivec2 px) {
 	int x = px.x & 3;
@@ -85,6 +87,10 @@ void vertex() {
 	float q_w = length(MODEL_MATRIX[0].xyz);
 	float q_h = length(MODEL_MATRIX[1].xyz);
 	v_quad_size = vec2(q_w, q_h);
+	// Recover exact entity scale (1.0 at steady, 0.72 during 9/9 shrink, or custom scale != 1.0) at 0 extra bits!
+	float cell_w_px = max(1e-4, abs(INSTANCE_CUSTOM.z) * 2048.0);
+	v_scale = max(1e-4, q_w / cell_w_px);
+	v_inv_scale = 1.0 / v_scale;
 	v_micro_code = max(0, int(round(length(MODEL_MATRIX[2].xyz))) - 1);
 	v_delta_screen = vec2(VERTEX.x * q_w, VERTEX.y * q_h);
 	v_team_rgba = vec4(COLOR.rgb, use_team_f);
@@ -103,36 +109,43 @@ void fragment() {
 	int meta_b = int(round(t1.b * 255.0));
 	int h12 = ((meta_a & 15) << 8) | h_lo;
 
-	int yaw_bkt = v_micro_code & 63;
-	int tread_en = (v_micro_code >> 6) & 1;
-	int tread_ph = (v_micro_code >> 7) & 3;
-	int rotor_b = (v_micro_code >> 9) & 15;
-	int mid_z_bin = (v_micro_code >> 13) & 7;
+	// 18-bit exclusive layout: rel_yaw_384(0..8) | aux_mode(9) | aux_payload(10..15) | damage_q(16..17)
+	int yaw384 = v_micro_code & 511;
+	float rel_yaw = float(yaw384) * (6.28318530718 / 384.0);
+	int aux_mode = (v_micro_code >> 9) & 1;
+	int aux_pay = (v_micro_code >> 10) & 63;
+	int damage_q = (v_micro_code >> 16) & 3;
+	int tread_en = (aux_mode == 0) ? (aux_pay & 1) : 0;
+	int tread_ph = (aux_mode == 0) ? ((aux_pay >> 1) & 3) : 0;
+	int mid_z_bin = (aux_mode == 0) ? ((aux_pay >> 3) & 7) : 0;
+	int rotor_b = (aux_mode == 1) ? (aux_pay & 15) : 0;
 	float tread_mid_z = -10.0 + float(mid_z_bin) * 3.0;
 
 	float sin_e = max(0.15, sin(elev_rad));
 	float cos_e = cos(elev_rad);
 	float dither_px = bayer4x4(ivec2(FRAGCOORD.xy));
+	vec2 d_scr_loc = v_delta_screen * v_inv_scale;
 
 	if (h12 == 0) {
 		if (rotor_b <= 0) {
 			discard;
 		}
 		// Quantized 1:1 art-pixel Bayer 4x4 circular rotor motion-blur disc on plane local_z == 0.0
+		// Exact Bug #1 fix: ang = atan(disc_xy.y, disc_xy.x) - rel_yaw -> 0.000 deg drift at ALL cam_yaw & scale!
 		float blur_u = float(rotor_b) / 15.0;
-		float disc_dy = -v_delta_screen.y / sin_e;
-		vec2 disc_xy = vec2(v_delta_screen.x, disc_dy);
+		vec2 disc_xy = vec2(d_scr_loc.x, -d_scr_loc.y / sin_e);
 		float r_disc = length(disc_xy);
-		float r_max = max(2.0, 0.5 * v_quad_size.x - 2.0);
+		float r_max = max(2.0, 0.5 * v_quad_size.x * v_inv_scale - 2.0);
 		if (r_disc > r_max || r_disc < 1.5) {
 			discard;
 		}
-		float part_yaw = float(yaw_bkt) * (6.2831853 / 64.0);
-		float ang = atan(disc_xy.y, disc_xy.x) + part_yaw;
+		float ang = atan(disc_xy.y, disc_xy.x) - rel_yaw;
 		float streak = 0.35 + 0.65 * abs(sin(2.0 * ang));
 		float r_fade = 1.0 - smoothstep(r_max * 0.72, r_max, r_disc);
 		float dens = blur_u * (0.18 + 0.34 * streak) * r_fade;
-		if (dither_px >= dens) {
+		// Part-local quantized Bayer 4x4 prevents rotor disc dither crawling during camera pan!
+		float dither_disc = bayer4x4(ivec2(floor(disc_xy)));
+		if (dither_disc >= dens) {
 			discard;
 		}
 		float delta_d_disc = (-v_delta_screen.y * cos_e) / sin_e;
@@ -142,21 +155,32 @@ void fragment() {
 		vec3 disc_rgb = mix(vec3(0.16, 0.19, 0.23), vec3(0.42, 0.46, 0.52), streak) * (ambient_color + sun_color * 0.65);
 		ALBEDO = clamp(disc_rgb, 0.0, 1.0);
 	} else {
-		// Gate 3.1 & 3.2: Exact depth recovery + Reversed-Z aware DEPTH output
+		// Gate 3.1 & 3.2: Exact scale-consistent depth recovery (`local_z_w = local_z * v_scale`) + Reversed-Z DEPTH
 		float local_z = v_pivot_z.w + float(h12 - 1) * HEIGHT_QUANT_STEP;
-		float delta_y_cam = (local_z * cos_e - v_delta_screen.y) / sin_e;
-		float delta_d_cam = (local_z - v_delta_screen.y * cos_e) / sin_e;
+		float local_z_w = local_z * v_scale;
+		float delta_y_cam = (local_z_w * cos_e - v_delta_screen.y) / sin_e;
+		float delta_d_cam = (local_z_w - v_delta_screen.y * cos_e) / sin_e;
 		float d_cam = v_pivot_depth + delta_d_cam;
 		float u_depth = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
 		DEPTH = u_reversed_z ? (1.0 - u_depth) : u_depth;
 
-		// Exact 3D world position in VoxelStack Z-up space
+		// Exact 3D world position in VoxelStack Z-up space (scale-consistent during 9/9 Melt & scale != 1.0!)
 		float c_cam = cos(cam_yaw_rad);
 		float s_cam = sin(cam_yaw_rad);
 		vec2 cam_horiz_f = vec2(s_cam, c_cam);
 		vec3 hit_world = v_pivot_z.xyz
 			+ v_delta_screen.x * cam_right_vs
-			+ vec3(delta_y_cam * cam_horiz_f.x, delta_y_cam * cam_horiz_f.y, local_z);
+			+ vec3(delta_y_cam * cam_horiz_f.x, delta_y_cam * cam_horiz_f.y, local_z_w);
+
+		// Scale-invariant part-local 3D coordinates (matches voxel_raymarch.gdshader `hit_loc_phys` identically!)
+		float dy_loc = (local_z * cos_e - d_scr_loc.y) / sin_e;
+		float c_r = cos(rel_yaw);
+		float s_r = sin(rel_yaw);
+		vec3 hit_loc_phys = vec3(
+			c_r * d_scr_loc.x + s_r * dy_loc,
+			-s_r * d_scr_loc.x + c_r * dy_loc,
+			local_z
+		);
 
 		vec3 n_vr = decode_octahedral(t1.rg);
 		float team_w = float((meta_b >> 4) & 15) / 15.0;
@@ -171,16 +195,15 @@ void fragment() {
 			rgb = mix(rgb, clamp(v_team_rgba.rgb * shade + vec3(hi), 0.0, 1.0), team_w);
 		}
 
-		// Phase 5A: Closed-loop 4-phase pixel-locked tread lug motion on mat_id == 5 (Rubber / Treads)
+		// Phase 5A: Closed-loop 4-phase pixel-locked tread lug motion on mat_id == 5 (matches Ray-March bit-for-bit!)
 		if (tread_en != 0 && mat_id == tread_mat_id) {
-			float part_yaw = float(yaw_bkt) * (6.2831853 / 64.0);
-			vec2 part_fwd = vec2(-sin(part_yaw), cos(part_yaw)); // VoxelStack Z-up +Y forward!
-			float s_along = dot(hit_world.xy - v_pivot_z.xy, part_fwd);
-			float dir_sign = (local_z > tread_mid_z) ? 1.0 : -1.0; // Upper run +v, lower ground run -v
-			int lug = int(floor(s_along - dir_sign * float(tread_ph))) & 3;
+			float dir_sign = (hit_loc_phys.z > tread_mid_z) ? 1.0 : -1.0; // Upper run +v, lower ground run -v
+			int lug = int(floor(hit_loc_phys.y - dir_sign * float(tread_ph))) & 3;
 			float lug_mul = (lug == 0) ? 0.84 : ((lug == 2) ? 1.14 : 1.0);
 			rgb = clamp(rgb * lug_mul, 0.0, 1.0);
 		}
+		// Keep damage_q referenced cleanly for Stage 2 volumetric damage hook
+		if (damage_q < 0) { rgb = vec3(0.0); }
 
 		vec4 mat_p = material_lut[clamp(mat_id, 0, 15)];
 		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
@@ -204,9 +227,10 @@ void fragment() {
 			}
 		}
 
-		// AO-Safe Unified Lightfield: quantize incoming light ONLY (preserves continuous Albedo * Baked AO!)
-		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
-		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_px) : spec;
+		// AO-Safe Unified Lightfield: object-space Bayer 4x4 eliminates dither boiling during camera pan!
+		float dither_obj = bayer4x4(ivec2(floor(hit_loc_phys.xy + vec2(hit_loc_phys.z, 0.0))));
+		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_obj);
+		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_obj) : spec;
 
 		// Dynamic Battle Point Lights (<=32) rotated via exact R_z(+cam_yaw) directly into n_vr frame!
 		vec3 pt_light = vec3(0.0);
@@ -222,7 +246,7 @@ void fragment() {
 				att = att * att;
 				vec3 d_vr = vec3(c_cam * d_w.x - s_cam * d_w.y, s_cam * d_w.x + c_cam * d_w.y, d_w.z);
 				float l_dot = max(0.0, dot(n_vr, d_vr / max(1e-4, dist)));
-				float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot), shading_bands, dither_px);
+				float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot), shading_bands, dither_obj);
 				vec4 pl_ci = point_lights_col_i[li];
 				pt_light += pl_ci.rgb * (pl_ci.a * p_term);
 			}

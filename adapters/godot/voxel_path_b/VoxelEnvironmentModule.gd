@@ -27,7 +27,7 @@ const MAX_SPAWN_PER_FRAME := 128
 const GRASS_CELLS := 80
 const GRASS_CELL_SIZE := 8.0
 const FIXED_STEP_SEC := 1.0 / 60.0
-const MAX_SUBSTEPS := 2
+const MAX_SUBSTEPS := 3
 const WAVE_ALPHA := 0.36
 const WAVE_DAMP := 0.988
 const WAVE_SPONGE_TX := 16.0
@@ -72,7 +72,10 @@ var _emitter_ssbo: RID = RID()
 var _splash_ssbo: RID = RID()
 var _spawn_ssbo: RID = RID()
 
-var _pending_emitters: Array[Dictionary] = []
+var _pending_impulses: Array[Dictionary] = []
+var _frame_continuous: Array[Dictionary] = []
+var _active_continuous: Array[Dictionary] = []
+var _last_cont_phys_frame: int = -1
 var _pending_spawns: Array[Dictionary] = []
 var _spawn_cursor: int = 0
 var _active_particle_ttl: float = 0.0
@@ -83,6 +86,10 @@ var _sim_accum_sec: float = 0.0
 var _sim_time_sec: float = 0.0
 var _tick_idx: int = 0
 var _env_sleeping: bool = false
+var _debris_stepped_this_frame: bool = false
+var total_sim_ticks: int = 0
+var total_impulse_dispatches: int = 0
+var total_continuous_dispatches: int = 0
 
 # Stage 2 Scene Nodes (Water, 8/9 Reflections, 80x80 Grass, 1-DC GPU Particles)
 var water_reflection_viewport: SubViewport = null
@@ -494,9 +501,30 @@ func set_grass_config(enabled: bool, density: float = 0.65, wind_dir: Vector2 = 
 	grass_occludes_outline = occludes_outline
 
 
+## Push a dynamic world emitter:
+## - One-shot impulses (`type == 3`, explosions/craters): preserved across `substeps == 0` (144 Hz) and
+##   applied strictly once on `step_i == 0` (no 2x/3x doubling at 30/20 Hz!).
+## - Continuous emitters (`type in {0, 1, 2}`, treads/wakes/downwash): deduplicated per physics frame
+##   (and optional `"id"`), held across `substeps == 0`, and applied on every `1/60 s` substep -> 1.00x across 20/30/60/144 Hz!
 func push_emitter(emitter: Dictionary) -> void:
-	if _pending_emitters.size() < MAX_EMITTERS:
-		_pending_emitters.append(emitter)
+	var etype: int = int(round(float(emitter.get("type", 0))))
+	if etype == 3:
+		if _pending_impulses.size() < MAX_EMITTERS:
+			_pending_impulses.append(emitter)
+		return
+	if Engine.is_in_physics_frame():
+		var pf: int = Engine.get_physics_frames()
+		if pf != _last_cont_phys_frame:
+			_frame_continuous.clear()
+			_last_cont_phys_frame = pf
+	var eid_key: String = str(emitter.get("id", ""))
+	if not eid_key.is_empty():
+		for i in range(_frame_continuous.size()):
+			if int(round(float(_frame_continuous[i].get("type", 0)))) == etype and str(_frame_continuous[i].get("id", "")) == eid_key:
+				_frame_continuous[i] = emitter
+				return
+	if _frame_continuous.size() < MAX_EMITTERS:
+		_frame_continuous.append(emitter)
 
 
 func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: float = 1.5) -> Dictionary:
@@ -612,17 +640,32 @@ func sync_reflection_camera(
 	water_reflection_camera.far = cam_far
 
 
-func _pack_emitters_bytes(emitters: Array[Dictionary]) -> PackedByteArray:
-	var cnt: int = mini(emitters.size(), MAX_EMITTERS)
+func _pack_emitters_bytes(continuous: Array[Dictionary], impulses: Array[Dictionary]) -> PackedByteArray:
+	var cont_cnt: int = mini(continuous.size(), MAX_EMITTERS)
+	var imp_cnt: int = mini(impulses.size(), MAX_EMITTERS - cont_cnt)
+	var total_cnt: int = cont_cnt + imp_cnt
 	var sp := StreamPeerBuffer.new()
-	sp.put_u32(cnt); sp.put_u32(0); sp.put_u32(0); sp.put_u32(0)
-	for i in range(cnt):
-		var em: Dictionary = emitters[i]
+	# Header: emitter_count (total), continuous_count (step_i > 0 limit), pad, pad
+	sp.put_u32(total_cnt); sp.put_u32(cont_cnt); sp.put_u32(0); sp.put_u32(0)
+	for i in range(cont_cnt):
+		var em: Dictionary = continuous[i]
 		var p: Vector3 = em.get("pos_vs", Vector3.ZERO)
 		var r: float = maxf(1.0, float(em.get("radius", 12.0)))
 		var d: Vector2 = em.get("dir_xy", Vector2.ZERO)
 		var s: float = float(em.get("strength", 1.0))
 		var t: float = float(em.get("type", 0))
+		var htw: float = float(em.get("half_track_w", 9.0))
+		var sc: float = float(em.get("scorch", 0.9))
+		sp.put_float(p.x); sp.put_float(p.y); sp.put_float(p.z); sp.put_float(r)
+		sp.put_float(d.x); sp.put_float(d.y); sp.put_float(s); sp.put_float(t)
+		sp.put_float(htw); sp.put_float(sc); sp.put_float(1.0); sp.put_float(0.0)
+	for i in range(imp_cnt):
+		var em: Dictionary = impulses[i]
+		var p: Vector3 = em.get("pos_vs", Vector3.ZERO)
+		var r: float = maxf(1.0, float(em.get("radius", 12.0)))
+		var d: Vector2 = em.get("dir_xy", Vector2.ZERO)
+		var s: float = float(em.get("strength", 1.0))
+		var t: float = float(em.get("type", 3))
 		var htw: float = float(em.get("half_track_w", 9.0))
 		var sc: float = float(em.get("scorch", 0.9))
 		sp.put_float(p.x); sp.put_float(p.y); sp.put_float(p.z); sp.put_float(r)
@@ -647,7 +690,18 @@ func _pack_spawns_bytes(spawns: Array[Dictionary], cursor_start: int) -> PackedB
 func spawn_detached_part(spec: Dictionary) -> String:
 	if debris_rig == null:
 		debris_rig = _VoxelDebrisRig.new()
-	return str(debris_rig.call("spawn_detached_part", spec))
+	if rig != null and rig._terrain != null:
+		terrain = rig._terrain
+	return str(debris_rig.call("spawn_detached_part", spec, terrain))
+
+
+## Advance 6-DOF debris BEFORE `get_debris_entities()` so rendered tumbling parts have 0-Frame lag vs splashes/wreck_mask!
+func step_debris(dt_sec: float) -> void:
+	if rig != null and rig._terrain != null:
+		terrain = rig._terrain
+	if debris_rig != null:
+		debris_rig.call("step", dt_sec, terrain, self)
+	_debris_stepped_this_frame = true
 
 
 func get_debris_entities() -> Array[Dictionary]:
@@ -659,16 +713,19 @@ func get_debris_entities() -> Array[Dictionary]:
 func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> void:
 	if rig != null and rig._terrain != null:
 		terrain = rig._terrain
-	if debris_rig != null:
+	if not _debris_stepped_this_frame and debris_rig != null:
 		debris_rig.call("step", dt_sec, terrain, self)
+	_debris_stepped_this_frame = false
+
+	# Latch latest continuous emitter frame (safe for both _process & _physics_process callers at 20/30/60/144 Hz!)
+	if not _frame_continuous.is_empty():
+		_active_continuous = _frame_continuous.duplicate()
+		_frame_continuous.clear()
+
 	_env_sleeping = icon_melt_u >= 0.5
 	_sim_time_sec += maxf(0.0, dt_sec)
 	if _active_particle_ttl > 0.0:
 		_active_particle_ttl = maxf(0.0, _active_particle_ttl - maxf(0.0, dt_sec))
-
-	var new_orig: Vector2i = snap_even_origin(Vector2(center_vs.x, center_vs.y))
-	_prev_toroidal_origin = _toroidal_origin
-	_toroidal_origin = new_orig
 
 	_sim_accum_sec = minf(_sim_accum_sec + maxf(0.0, dt_sec), FIXED_STEP_SEC * float(MAX_SUBSTEPS))
 	var substeps: int = 0
@@ -679,19 +736,41 @@ func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> 
 		substeps = 1
 	_last_substeps = substeps
 
-	var em_snap: Array[Dictionary] = _pending_emitters.duplicate()
-	_pending_emitters.clear()
-	_last_emitters_pushed = em_snap.size()
+	if _env_sleeping:
+		_pending_impulses.clear()
+		_pending_spawns.clear()
+		_active_continuous.clear()
+		_last_emitters_pushed = 0
+		return
+
+	# CRITICAL Lockstep rule: on `substeps == 0` (e.g. 144 Hz), preserve impulses, spawns, continuous emitters,
+	# AND `_prev_toroidal_origin` intact until the next fixed `1/60 s` physics tick fires!
+	if substeps == 0:
+		_last_emitters_pushed = 0
+		return
+
+	var new_orig: Vector2i = snap_even_origin(Vector2(center_vs.x, center_vs.y))
+	_prev_toroidal_origin = _toroidal_origin
+	_toroidal_origin = new_orig
+
+	var cont_snap: Array[Dictionary] = _active_continuous.duplicate()
+	_active_continuous.clear()
+	var imp_snap: Array[Dictionary] = _pending_impulses.duplicate()
+	_pending_impulses.clear()
+	_last_emitters_pushed = cont_snap.size() + imp_snap.size()
+	total_sim_ticks += substeps
+	total_impulse_dispatches += imp_snap.size()
+	total_continuous_dispatches += cont_snap.size() * substeps
 
 	var sp_snap: Array[Dictionary] = _pending_spawns.duplicate()
 	_pending_spawns.clear()
 	var sp_cursor: int = _spawn_cursor
 	_spawn_cursor = (_spawn_cursor + sp_snap.size()) & (MAX_PARTICLES - 1)
 
-	if _env_sleeping or substeps == 0 or _rd == null or _cleaned_up:
+	if _rd == null or _cleaned_up:
 		return
 
-	var em_bytes: PackedByteArray = _pack_emitters_bytes(em_snap)
+	var em_bytes: PackedByteArray = _pack_emitters_bytes(cont_snap, imp_snap)
 	var sp_bytes: PackedByteArray = _pack_spawns_bytes(sp_snap, sp_cursor)
 	var run_parts: bool = particles_enabled and (_active_particle_ttl > 0.0 or not sp_snap.is_empty())
 	var t_info: Dictionary = terrain.get_terrain_grid_info() if (terrain != null and terrain.has_method("get_terrain_grid_info")) else {}
@@ -705,7 +784,7 @@ func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> 
 	_tick_idx += substeps
 
 	RenderingServer.call_on_render_thread(
-		_dispatch_env_rt.bind(substeps, start_tick, orig_cur, orig_prev, do_reset, em_bytes, sp_bytes, run_parts, dt_sec, t_rd, has_t, t_info, water_level_z)
+		_dispatch_env_rt.bind(substeps, start_tick, orig_cur, orig_prev, do_reset, em_bytes, sp_bytes, run_parts, t_rd, has_t, t_info, water_level_z)
 	)
 
 
@@ -718,7 +797,6 @@ func _dispatch_env_rt(
 	em_bytes: PackedByteArray,
 	sp_bytes: PackedByteArray,
 	run_parts: bool,
-	dt_sec: float,
 	t_rd: RID,
 	has_t: bool,
 	t_info: Dictionary,
@@ -742,38 +820,12 @@ func _dispatch_env_rt(
 	if sp_bytes.size() > 0:
 		_rd.buffer_update(_spawn_ssbo, 0, sp_bytes.size(), sp_bytes)
 
-	# CRITICAL: Reset SplashRingSSBO.count = 0u via 4-byte buffer_update BEFORE dispatching particles -> 0 race!
 	var zero_u32 := PackedByteArray([0, 0, 0, 0])
-	_rd.buffer_update(_splash_ssbo, 0, 4, zero_u32)
-
-	# 0. Dispatch GPU Ballistic Voxel Particles (`voxel_particles_sim.glsl`, appends water splashes via atomicAdd)
-	if run_parts and _pip_part.is_valid():
-		var up0 := RDUniform.new(); up0.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE; up0.binding = 0; up0.add_id(_nearest_sampler); up0.add_id(use_t_rd)
-		var up1 := RDUniform.new(); up1.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; up1.binding = 1; up1.add_id(_surf_rd[_surf_idx])
-		var up2 := RDUniform.new(); up2.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; up2.binding = 2; up2.add_id(_part_pos_rd)
-		var up3 := RDUniform.new(); up3.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; up3.binding = 3; up3.add_id(_part_vel_rd)
-		var up4 := RDUniform.new(); up4.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; up4.binding = 4; up4.add_id(_emitter_ssbo)
-		var up5 := RDUniform.new(); up5.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; up5.binding = 5; up5.add_id(_splash_ssbo)
-		var up6 := RDUniform.new(); up6.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; up6.binding = 6; up6.add_id(_spawn_ssbo)
-		var uset_p: RID = _rd.uniform_set_create([up0, up1, up2, up3, up4, up5, up6], _shd_part, 0)
-		if uset_p.is_valid():
-			var sp_p := StreamPeerBuffer.new()
-			sp_p.put_32(orig_cur.x); sp_p.put_32(orig_cur.y); sp_p.put_32(gw_m1); sp_p.put_32(gd_m1)
-			sp_p.put_float(hw); sp_p.put_float(hd); sp_p.put_float(inv_c); sp_p.put_float(w_level_z)
-			sp_p.put_float(clampf(dt_sec, 0.001, 0.05)); sp_p.put_float(96.0); sp_p.put_float(has_t_f); sp_p.put_float(float(SURF_SIZE))
-			var pc_p: PackedByteArray = sp_p.data_array
-			var cl_p: int = _rd.compute_list_begin()
-			_rd.compute_list_bind_compute_pipeline(cl_p, _pip_part)
-			_rd.compute_list_bind_uniform_set(cl_p, uset_p, 0)
-			_rd.compute_list_set_push_constant(cl_p, pc_p, pc_p.size())
-			_rd.compute_list_dispatch(cl_p, MAX_PARTICLES / 64, 1, 1)
-			_rd.compute_list_end()
-			if _rd.uniform_set_is_valid(uset_p):
-				_rd.free_rid(uset_p)
-
 	var gx_s: int = SURF_SIZE / 8
 	var gx_w: int = WAVE_SIZE / 8
 
+	# Deterministic 1/60 s lockstep pipeline order per substep:
+	# 1) env_surf (s_in -> s_out) -> 2) particles (reads fresh s_out, fixed 1/60s dt) -> 3) env_wave (reads fresh s_out + splashes)
 	for step_i in range(substeps):
 		var s_in: int = _surf_idx
 		var s_out: int = 1 - _surf_idx
@@ -781,8 +833,9 @@ func _dispatch_env_rt(
 		var w_out: int = 1 - _wave_idx
 		var step_prev: Vector2i = orig_prev if step_i == 0 else orig_cur
 		var step_reset: bool = do_reset and step_i == 0
+		var skip_impulses: bool = step_i > 0
 
-		# 1. Dispatch 1024^2 @ 1:1 Surface Field (`voxel_env_surf.glsl`)
+		# 1. Dispatch 1024^2 @ 1:1 Surface Field (`voxel_env_surf.glsl`, impulses on step_i == 0 only!)
 		var us0 := RDUniform.new(); us0.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE; us0.binding = 0; us0.add_id(_nearest_sampler); us0.add_id(use_t_rd)
 		var us1 := RDUniform.new(); us1.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; us1.binding = 1; us1.add_id(_surf_rd[s_in])
 		var us2 := RDUniform.new(); us2.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; us2.binding = 2; us2.add_id(_surf_rd[s_out])
@@ -793,7 +846,7 @@ func _dispatch_env_rt(
 			sp_s.put_32(orig_cur.x); sp_s.put_32(orig_cur.y); sp_s.put_32(step_prev.x); sp_s.put_32(step_prev.y)
 			sp_s.put_32(SURF_SIZE); sp_s.put_32(start_tick + step_i); sp_s.put_32(gw_m1); sp_s.put_32(gd_m1)
 			sp_s.put_float(hw); sp_s.put_float(hd); sp_s.put_float(inv_c); sp_s.put_float(w_level_z)
-			sp_s.put_float(has_t_f); sp_s.put_float(1.0 if step_reset else 0.0); sp_s.put_float(0.0); sp_s.put_float(0.0)
+			sp_s.put_float(has_t_f); sp_s.put_float(1.0 if step_reset else 0.0); sp_s.put_float(1.0 if skip_impulses else 0.0); sp_s.put_float(0.0)
 			var pc_s: PackedByteArray = sp_s.data_array
 			var cl_s: int = _rd.compute_list_begin()
 			_rd.compute_list_bind_compute_pipeline(cl_s, _pip_surf)
@@ -804,7 +857,36 @@ func _dispatch_env_rt(
 			if _rd.uniform_set_is_valid(uset_s):
 				_rd.free_rid(uset_s)
 
-		# 2. Dispatch 512^2 @ 2vox Wave PDE (`voxel_env_wave.glsl`, consumes SplashRingSSBO ONLY on substep 0!)
+		# 2. Dispatch GPU Ballistic Voxel Particles (reads FRESH s_out, fixed 1/60s dt, spawns on step_i == 0 only!)
+		var step_ran_parts: bool = false
+		if run_parts and _pip_part.is_valid():
+			_rd.buffer_update(_splash_ssbo, 0, 4, zero_u32)
+			var up0 := RDUniform.new(); up0.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE; up0.binding = 0; up0.add_id(_nearest_sampler); up0.add_id(use_t_rd)
+			var up1 := RDUniform.new(); up1.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; up1.binding = 1; up1.add_id(_surf_rd[s_out])
+			var up2 := RDUniform.new(); up2.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; up2.binding = 2; up2.add_id(_part_pos_rd)
+			var up3 := RDUniform.new(); up3.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; up3.binding = 3; up3.add_id(_part_vel_rd)
+			var up4 := RDUniform.new(); up4.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; up4.binding = 4; up4.add_id(_emitter_ssbo)
+			var up5 := RDUniform.new(); up5.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; up5.binding = 5; up5.add_id(_splash_ssbo)
+			var up6 := RDUniform.new(); up6.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; up6.binding = 6; up6.add_id(_spawn_ssbo)
+			var uset_p: RID = _rd.uniform_set_create([up0, up1, up2, up3, up4, up5, up6], _shd_part, 0)
+			if uset_p.is_valid():
+				var pflags: int = (1 if has_t_f > 0.5 else 0) | (2 if step_i == 0 else 0) | (4 if skip_impulses else 0)
+				var sp_p := StreamPeerBuffer.new()
+				sp_p.put_32(orig_cur.x); sp_p.put_32(orig_cur.y); sp_p.put_32(gw_m1); sp_p.put_32(gd_m1)
+				sp_p.put_float(hw); sp_p.put_float(hd); sp_p.put_float(inv_c); sp_p.put_float(w_level_z)
+				sp_p.put_float(FIXED_STEP_SEC); sp_p.put_float(96.0); sp_p.put_float(float(pflags)); sp_p.put_float(float(SURF_SIZE))
+				var pc_p: PackedByteArray = sp_p.data_array
+				var cl_p: int = _rd.compute_list_begin()
+				_rd.compute_list_bind_compute_pipeline(cl_p, _pip_part)
+				_rd.compute_list_bind_uniform_set(cl_p, uset_p, 0)
+				_rd.compute_list_set_push_constant(cl_p, pc_p, pc_p.size())
+				_rd.compute_list_dispatch(cl_p, MAX_PARTICLES / 64, 1, 1)
+				_rd.compute_list_end()
+				if _rd.uniform_set_is_valid(uset_p):
+					_rd.free_rid(uset_p)
+				step_ran_parts = true
+
+		# 3. Dispatch 512^2 @ 2vox Wave PDE (symmetric 2x2 neighbors, consumes fresh SplashRingSSBO, impulses on step_i == 0 only!)
 		var uw0 := RDUniform.new(); uw0.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE; uw0.binding = 0; uw0.add_id(_nearest_sampler); uw0.add_id(use_t_rd)
 		var uw1 := RDUniform.new(); uw1.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; uw1.binding = 1; uw1.add_id(_surf_rd[s_out])
 		var uw2 := RDUniform.new(); uw2.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; uw2.binding = 2; uw2.add_id(_wave_rd[w_in])
@@ -814,10 +896,10 @@ func _dispatch_env_rt(
 		var uset_w: RID = _rd.uniform_set_create([uw0, uw1, uw2, uw3, uw4, uw5], _shd_wave, 0)
 		if uset_w.is_valid():
 			var flag_bits: int = (1 if has_t_f > 0.5 else 0) | (2 if step_reset else 0)
-			var consume_sp: int = 1 if step_i == 0 else 0
+			var w_step_bits: int = (1 if step_ran_parts else 0) | (2 if skip_impulses else 0)
 			var sp_w := StreamPeerBuffer.new()
 			sp_w.put_32(orig_cur.x); sp_w.put_32(orig_cur.y); sp_w.put_32(step_prev.x); sp_w.put_32(step_prev.y)
-			sp_w.put_32(WAVE_SIZE); sp_w.put_32(consume_sp); sp_w.put_32(gw_m1); sp_w.put_32(gd_m1)
+			sp_w.put_32(WAVE_SIZE); sp_w.put_32(w_step_bits); sp_w.put_32(gw_m1); sp_w.put_32(gd_m1)
 			sp_w.put_float(hw); sp_w.put_float(hd); sp_w.put_float(inv_c); sp_w.put_float(w_level_z)
 			sp_w.put_float(WAVE_ALPHA); sp_w.put_float(WAVE_DAMP); sp_w.put_float(WAVE_SPONGE_TX); sp_w.put_float(float(flag_bits))
 			var pc_w: PackedByteArray = sp_w.data_array
