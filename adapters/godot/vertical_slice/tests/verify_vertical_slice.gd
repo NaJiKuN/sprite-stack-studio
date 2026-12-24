@@ -14,6 +14,7 @@ const _VoxelOutlineCompositor := preload("res://voxel_path_b/VoxelOutlineComposi
 const _VoxelViewportRig := preload("res://voxel_path_b/VoxelViewportRig.gd")
 const _HeightMapTerrain := preload("res://voxel_path_b/HeightMapTerrain.gd")
 const _ChassisSpringODE := preload("res://voxel_path_b/ChassisSpringODE.gd")
+const _VoxelEnvironmentModule := preload("res://voxel_path_b/VoxelEnvironmentModule.gd")
 
 var _failures: Array[String] = []
 var _vk_rig: Control = null
@@ -23,6 +24,30 @@ var _vk_pending: bool = false
 var _vk_eid_img: Image = null
 var _vk_main_on: Image = null
 
+# Stage 2 G11 Live Vulkan state machine
+var _g11_pending: bool = false
+var _g11_tick: int = 0
+var _g11_rig: Control = null
+var _g11_env: Node = null
+var _g11_terr: MeshInstance3D = null
+var _g11_ents: Array[Dictionary] = []
+var _g11_pan_imgs: Array[Image] = []
+var _g11_lighting_noon: Dictionary = {}
+var _g11_lighting_dusk: Dictionary = {}
+
+# Stage 3 G12 Composite Torture-Frame Benchmark (Live Vulkan 1.4)
+var _g12_pending: bool = false
+var _g12_tick: int = 0
+var _g12_rig: Control = null
+var _g12_env: Node = null
+var _g12_terr: MeshInstance3D = null
+var _g12_ents: Array[Dictionary] = []
+var _g12_light_16: Dictionary = {}
+var _g12_turret_id: String = ""
+var _g12_max_combat_dc: int = 0
+var _g12_min_strat_dc: int = 999
+var _g12_strat_env_dc: int = 999
+
 
 func _assert_true(cond: bool, msg: String) -> void:
 	if not cond:
@@ -31,7 +56,7 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & Drop-In SDK Verification (Gates G1-G8) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & Phase 5 Verification (Gates G1-G12) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
@@ -40,9 +65,12 @@ func _initialize() -> void:
 	_test_g6_phase4a_squat_dive_and_icon_melt()
 	_test_g7_sdk_rig_picking_sockets_and_schema()
 	_test_g8_determinism_purity_and_ai_audit()
+	_test_g9_phase5a_mechanical_micro_life()
+	_test_g10_phase5b_rg32f_terrain_passability_and_env_pde()
+	_test_g11_stage2_headless_contract()
+	_test_g12_phase5d_debris_and_contract_headless()
 
-	# On real Vulkan Forward+ (without `--quit` forced exit), run 4 live frames to verify
-	# bit-exact HDR EntityIDViewport readback & depth-directed inter-unit outline separation!
+	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12 Torture-Frame!
 	if RenderingServer.get_rendering_device() != null and not OS.get_cmdline_args().has("--quit"):
 		_start_g8_vulkan_live_check()
 		return
@@ -51,7 +79,7 @@ func _initialize() -> void:
 
 func _finish_suite() -> void:
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G8 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G12 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
@@ -83,6 +111,10 @@ func _start_g8_vulkan_live_check() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _g12_pending:
+		return _step_g12_vulkan_torture_frame()
+	if _g11_pending:
+		return _step_g11_vulkan_live_check()
 	if not _vk_pending:
 		return false
 	_vk_tick += 1
@@ -140,8 +172,8 @@ func _process(_delta: float) -> bool:
 		eid_img.get_format(), str(hist), seam_back_green, seam_total, seam_front_eaten, seam_total
 	])
 	_vk_rig.queue_free()
-	_finish_suite()
-	return true
+	_start_g11_vulkan_live_check()
+	return false
 
 
 ## Gate G1: ChassisSpringODE (18° ramp settle, 0° vs 90° Recoil Torque split <1e-4, Spring Sleep <0.45s & vel==0)
@@ -344,6 +376,9 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 		"res://voxel_path_b/voxel_entity_id.gdshader",
 		"res://voxel_path_b/voxel_strategic_icon.gdshader",
 		"res://voxel_path_b/terrain_pixel.gdshader",
+		"res://voxel_path_b/water_pixel.gdshader",
+		"res://voxel_path_b/grass_shell.gdshader",
+		"res://voxel_path_b/voxel_particle.gdshader",
 		"res://sprite_stack.gdshader",
 	]
 	for sp in gdshaders:
@@ -355,12 +390,15 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 		var plist: Array = shd.get_shader_uniform_list()
 		_assert_true(plist.size() > 0, "G4 shader parsed zero uniforms (compile fail): " + sp)
 
-	# Verify all 4 RD GLSL 450 Compute shaders exist, declare #version 450 + 8x8 workgroups + matching bindings/PC bytes
+	# Verify all 7 RD GLSL 450 Compute shaders exist, declare #version 450 + matching bindings/PC bytes
 	var rd_specs := [
-		{"path": "res://voxel_path_b/rd/voxel_bake_impostor.glsl", "bindings": 5, "pc_bytes": 80, "must_have": ["rgba8", "imageStore(u_atlas_tex0", "imageStore(u_atlas_tex1"]},
-		{"path": "res://voxel_path_b/rd/voxel_bake_shadow.glsl", "bindings": 2, "pc_bytes": 64, "must_have": ["r8", "imageStore(u_shadow_atlas"]},
-		{"path": "res://voxel_path_b/rd/voxel_shadow_compose.glsl", "bindings": 3, "pc_bytes": 32, "must_have": ["rg16f", "imageStore(u_shadow_mask", "struct ShadowQuad"]},
-		{"path": "res://voxel_path_b/rd/voxel_outline_comp.glsl", "bindings": 3, "pc_bytes": 48, "must_have": ["rgba16f", "u_depth_tex", "imageLoad(u_color_img", "imageStore(u_color_img"]},
+		{"path": "res://voxel_path_b/rd/voxel_bake_impostor.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 5, "pc_bytes": 80, "must_have": ["rgba8", "imageStore(u_atlas_tex0", "imageStore(u_atlas_tex1"]},
+		{"path": "res://voxel_path_b/rd/voxel_bake_shadow.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 2, "pc_bytes": 64, "must_have": ["r8", "imageStore(u_shadow_atlas"]},
+		{"path": "res://voxel_path_b/rd/voxel_shadow_compose.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 3, "pc_bytes": 32, "must_have": ["rg16f", "imageStore(u_shadow_mask", "struct ShadowQuad"]},
+		{"path": "res://voxel_path_b/rd/voxel_outline_comp.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 3, "pc_bytes": 48, "must_have": ["rgba16f", "u_depth_tex", "imageLoad(u_color_img", "imageStore(u_color_img"]},
+		{"path": "res://voxel_path_b/rd/voxel_env_surf.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 4, "pc_bytes": 64, "must_have": ["rgba8", "imageStore(u_surf_out", "struct EnvEmitter"]},
+		{"path": "res://voxel_path_b/rd/voxel_env_wave.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 6, "pc_bytes": 64, "must_have": ["rg16f", "imageStore(u_wave_out", "SplashRingBuf"]},
+		{"path": "res://voxel_path_b/rd/voxel_particles_sim.glsl", "ls": "local_size_x = 64, local_size_y = 1", "bindings": 7, "pc_bytes": 48, "must_have": ["rgba32f", "atomicAdd(sb.splash_count", "imageStore(u_part_pos"]},
 	]
 	var rd_dev: RenderingDevice = RenderingServer.get_rendering_device()
 	var owns_rd: bool = false
@@ -373,7 +411,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 		_assert_true(FileAccess.file_exists(path), "G4 missing RD GLSL: " + path)
 		var code: String = FileAccess.get_file_as_string(path)
 		_assert_true(code.begins_with("#version 450"), "G4 missing #version 450 in " + path)
-		_assert_true(code.find("local_size_x = 8, local_size_y = 8") >= 0, "G4 missing 8x8 local_size in " + path)
+		_assert_true(code.find(str(spec["ls"])) >= 0, "G4 missing %s in %s" % [str(spec["ls"]), path])
 		for b in range(int(spec["bindings"])):
 			_assert_true(code.find("binding = %d" % b) >= 0, "G4 missing binding=%d in %s" % [b, path])
 		for tok in spec["must_have"]:
@@ -418,7 +456,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 	_assert_true(baker != null and comp != null, "G4 headless RD guard instantiation failed")
 	if owns_rd and rd_dev != null:
 		rd_dev.free()
-	print("PASS G4: 6/6 .gdshader loaded & parsed cleanly | 4/4 RD GLSL 450 verified (Vulkan SPIR-V + Pipelines: %d/4) | PC bytes=80/64 exact" % spirv_compiled)
+	print("PASS G4: 9/9 .gdshader loaded & parsed cleanly | 7/7 RD GLSL 450 verified (Vulkan SPIR-V + Pipelines: %d/7) | PC bytes=80/64/48 exact" % spirv_compiled)
 
 
 ## Gate G5: 600-tick (10s @ 60Hz) full physical simulation of Grizzly V2 + Gunship (540°/s rotor) + Power Factory 128×128×96
@@ -1061,3 +1099,826 @@ func _test_g8_determinism_purity_and_ai_audit() -> void:
 	print("PASS G8: CrossFPS=%.7f | LazyEID=40/200(0-ov) | SnapZ=0 | PanErr=%.5f | WarnOnce=4->4 | Audit=OK" % [
 		maxf(err_20_60, err_144_60), pan_err
 	])
+
+
+## Gate G9 (Stage 1 — Phase 5A): Orthogonal MODEL_MATRIX[2] 16-bit pack (0 NaN), mat_id==5, signed z_min_phys
+## tread_mid_z (bottom & center pivots), D_sweep rotor bounds, rapid 900 RPM MG 100% IMPOSTOR, cast_shadow:false,
+## only_part_id / hidden_parts, quantized steering & 4-corner axle offsets!
+func _test_g9_phase5a_mechanical_micro_life() -> void:
+	# 1. Verify mat_id == 5 default + Phase 5A uniforms exist in both unit shaders
+	for sp in ["res://voxel_path_b/voxel_impostor.gdshader", "res://voxel_path_b/voxel_raymarch.gdshader"]:
+		var shd := ResourceLoader.load(sp) as Shader
+		var code: String = shd.code
+		_assert_true(code.find("uniform int tread_mat_id = 5;") >= 0, "G9 %s must default tread_mat_id = 5 (Rubber/Treads)!" % sp)
+		_assert_true(code.find("point_lights_pos_r[32]") >= 0 and code.find("shading_bands") >= 0, "G9 %s missing PointLights / shading_bands uniforms" % sp)
+
+	# 2. Exhaustive 16-bit orthogonal MODEL_MATRIX[2] round-trip across ALL 64 yaw buckets + signed mid_z_bin!
+	var cam_right := Vector3(1.0, 0.0, 0.0)
+	var cam_up := Vector3(0.0, 0.7337, -0.6794).normalized()
+	var cam_fwd := cam_right.cross(cam_up).normalized()
+	for yb in range(64):
+		var yaw: float = float(yb) * TAU / 64.0
+		var ph: int = yb & 3
+		var rb: int = yb & 15
+		var mid_z: float = -10.0 + float(yb & 7) * 3.0
+		var code: int = _VoxelWorldBatch3D.pack_impostor_micro_code(yaw, (yb & 1) == 1, float(ph), float(rb) / 15.0, mid_z)
+		var b := Basis(cam_right * 32.0, cam_up * 32.0, cam_fwd * (1.0 + float(code)))
+		var det_b: float = b.determinant()
+		_assert_true(det_b > 100.0 and not is_nan(det_b), "G9 orthogonal MODEL_MATRIX[2] det=%.3f must be > 0 (0 NaN!)" % det_b)
+		var decoded_code: int = maxi(0, int(round(b.z.length())) - 1)
+		_assert_true(decoded_code == code, "G9 16-bit float32 mantissa decode mismatch (%d != %d)" % [decoded_code, code])
+		_assert_true((decoded_code & 63) == yb, "G9 yaw_bkt mismatch at %d" % yb)
+		_assert_true(((decoded_code >> 6) & 1) == (yb & 1), "G9 tread_en mismatch")
+		_assert_true(((decoded_code >> 7) & 3) == ph, "G9 tread_ph mismatch")
+		_assert_true(((decoded_code >> 9) & 15) == rb, "G9 rotor_blur mismatch")
+		_assert_true(((decoded_code >> 13) & 7) == (yb & 7), "G9 signed mid_z_bin mismatch")
+
+	# 3. Verify OBB INSTANCE_CUSTOM.w pack round-trip + backward compatibility when micro_code == 0
+	_assert_true(absf(_VoxelWorldBatch3D.pack_obb_micro_custom_w(0.75, false, 0.0, 0.0, -10.0) - 0.75) < 1e-6, "G9 OBB custom.w backward compat failed")
+	for ez in [0.0, 0.45, 1.0]:
+		var cw: float = _VoxelWorldBatch3D.pack_obb_micro_custom_w(ez, true, 3.2, 0.8, -4.0)
+		var mc: int = int(floor(cw * 0.25 + 1e-4))
+		var ease_back: float = clampf(cw - float(mc) * 4.0, 0.0, 1.0)
+		_assert_true(absf(ease_back - ez) < 1e-5, "G9 OBB hb_ease roundtrip failed (%.5f vs %.5f)" % [ease_back, ez])
+		_assert_true((mc & 1) == 1 and ((mc >> 1) & 3) == 3 and ((mc >> 3) & 15) == 12, "G9 OBB micro_code bitfields failed")
+
+	# 4. Verify bottom-pivoted vs center-pivoted default tread_mid_z
+	var p_bot := {"grid_size": Vector3i(28, 38, 17), "pivot_xyz": Vector3(14, 19, 0), "z_min_phys": 0.0, "z_max_phys": 17.0}
+	var p_ctr := {"grid_size": Vector3i(28, 38, 17), "pivot_xyz": Vector3(14, 19, 8.5), "z_min_phys": -8.5, "z_max_phys": 8.5}
+	var mz_bot: float = _VoxelWorldBatch3D.compute_part_default_tread_mid_z(p_bot, 1.0)
+	var mz_ctr: float = _VoxelWorldBatch3D.compute_part_default_tread_mid_z(p_ctr, 1.0)
+	_assert_true(mz_bot > 2.0 and mz_bot < 9.0, "G9 bottom-pivoted tread_mid_z=%.2f out of range" % mz_bot)
+	_assert_true(mz_ctr < 0.0 and mz_ctr > -6.0, "G9 center-pivoted tread_mid_z=%.2f must be negative (relative to pivot!)" % mz_ctr)
+
+	# 5. Verify ChassisSpringODE signed tread_phase, quantized 3-cell steering, and ±1 vox axle offsets
+	var ode := _ChassisSpringODE.new()
+	ode.fwd_speed = 32.0
+	ode.step_physics(0.25) # +32*0.25/4 = +2.0 phase
+	_assert_true(absf(ode.tread_phase - 2.0) < 1e-4, "G9 forward tread_phase expected 2.0, got %.4f" % ode.tread_phase)
+	ode.fwd_speed = -16.0
+	ode.step_physics(0.25) # -1.0 -> 1.0 phase
+	_assert_true(absf(ode.tread_phase - 1.0) < 1e-4, "G9 reverse tread_phase expected 1.0, got %.4f" % ode.tread_phase)
+	_assert_true(absf(rad_to_deg(_ChassisSpringODE.quantize_steering_rad(deg_to_rad(18.0))) - 25.0) < 1e-4, "G9 steering +25° failed")
+	_assert_true(absf(_ChassisSpringODE.quantize_steering_rad(deg_to_rad(3.0))) < 1e-6, "G9 steering 0° deadzone failed")
+	_assert_true(absf(rad_to_deg(_ChassisSpringODE.quantize_steering_rad(deg_to_rad(-19.0))) + 25.0) < 1e-4, "G9 steering -25° failed")
+	var sl_terr := _HeightMapTerrain.new()
+	sl_terr.build_constant_slope(10.0, 12.0)
+	ode.sample_ground_targets(Callable(sl_terr, "sample_height"))
+	var ax: Dictionary = ode.get_axle_offsets_vs()
+	for ck in ["fl", "fr", "rl", "rr"]:
+		var z_off: float = (ax[ck] as Vector3).z
+		_assert_true(absf(z_off) <= 1.0 and absf(z_off - round(z_off)) < 1e-5, "G9 axle offset %s=%.2f must be integer in [-1, 1]" % [ck, z_off])
+	sl_terr.free()
+
+	# 6. Live VoxelWorldBatch3D checks: 900 RPM MG recoil = 100% IMPOSTOR, cast_shadow:false = 0 quads,
+	#    D_sweep rotor bounds + pivot center, only_part_id / hidden_parts!
+	var batch := _VoxelWorldBatch3D.new()
+	root.add_child(batch)
+	batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+
+	# Warm up Grizzly into IMPOSTOR, then fire 900 RPM (15 Hz) rapid MG pure-linear recoil for 1.0s!
+	var mg_rm_ticks: int = 0
+	for tick in range(90):
+		var rec_px: float = 1.5 if (tick >= 30 and ((tick >> 1) & 1) == 0) else 0.0
+		var ent := {
+			"id": "mg_tank", "asset_id": "grizzly", "pos_vs": Vector3.ZERO, "quat_vs": Quaternion.IDENTITY,
+			"tread_phase": fposmod(float(tick) * 0.15, 4.0),
+			"recoil_by_part": {"grizzly-gun-0": {"offset_px": rec_px}},
+		}
+		var tel: Dictionary = batch.update_frame([ent], {"art_w": 480, "art_h": 270, "simulate_rd_resident": true}, {"shading_bands": 5}, 1.0 / 60.0)
+		if tick >= 35 and int(tel["parts_impostor"]) != 3:
+			mg_rm_ticks += 1
+	_assert_true(mg_rm_ticks == 0, "G9 900 RPM MG rapid linear recoil left IMPOSTOR for %d ticks (must be 0!)" % mg_rm_ticks)
+
+	# cast_shadow: false on gunship rotor -> shadow_quads_submitted drops from 2 to 1!
+	var gs_shd_on := {"id": "gs_s", "asset_id": "gunship", "pos_vs": Vector3(0, 0, 50), "quat_vs": Quaternion.IDENTITY, "caster_layer": 1}
+	var gs_shd_off := {"id": "gs_s", "asset_id": "gunship", "pos_vs": Vector3(0, 0, 50), "quat_vs": Quaternion.IDENTITY, "caster_layer": 1, "part_poses": {"gunship-rotor": {"cast_shadow": false, "rotor_blur": 0.85}}}
+	var t_on: Dictionary = batch.update_frame([gs_shd_on], {"art_w": 480, "art_h": 270, "simulate_rd_resident": true}, {}, 1.0 / 60.0)
+	var t_off: Dictionary = batch.update_frame([gs_shd_off], {"art_w": 480, "art_h": 270, "simulate_rd_resident": true}, {}, 1.0 / 60.0)
+	_assert_true(int(t_on["shadow_quads_submitted"]) == 2 and int(t_off["shadow_quads_submitted"]) == 1, "G9 cast_shadow:false expected 2 -> 1 shadow quads, got %d -> %d" % [int(t_on["shadow_quads_submitted"]), int(t_off["shadow_quads_submitted"])])
+
+	# D_sweep pivot-centered OBB BoxMesh on thin 28x4x2 spin rotor
+	var thin_rotor := {"grid_size": Vector3i(28, 4, 2), "pivot_xyz": Vector3(14, 2, 0), "motion": {"mode": "spin", "axis": "z"}}
+	var b_thin_n: Dictionary = _VoxelWorldBatch3D.compute_impostor_bounds(thin_rotor, 1.0, PI * 0.5, deg_to_rad(42.8), false)
+	var b_thin_s: Dictionary = _VoxelWorldBatch3D.compute_impostor_bounds(thin_rotor, 1.0, PI * 0.5, deg_to_rad(42.8), true)
+	_assert_true(int(b_thin_n["cell_w"]) <= 10 and int(b_thin_s["cell_w"]) >= 32, "G9 D_sweep rotor bounds failed (normal=%d, sweep=%d)" % [int(b_thin_n["cell_w"]), int(b_thin_s["cell_w"])])
+	var gs_rot_rec: Dictionary = batch._obb_batches["gunship|1"]
+	var gs_rot_off: Vector3 = (gs_rot_rec["mat"] as ShaderMaterial).get_shader_parameter("box_center_offset_gd")
+	_assert_true(bool(gs_rot_rec["is_rotor_sweep"]) and absf(gs_rot_off.x) < 1e-5 and absf(gs_rot_off.z) < 1e-5, "G9 gunship-rotor OBB must be pivot-centered D_sweep!")
+
+	# only_part_id + hidden_parts filtering (zero attach_xyz leak on detached turret!)
+	var g_dec: Dictionary = batch._assets["grizzly"]
+	var h_only: Array[Dictionary] = _VoxelWorldBatch3D.resolve_hierarchy_6dof(g_dec, {"pos_vs": Vector3(10, 20, 30), "quat_vs": Quaternion.IDENTITY, "only_part_id": "grizzly-turret"})
+	var h_hid: Array[Dictionary] = _VoxelWorldBatch3D.resolve_hierarchy_6dof(g_dec, {"pos_vs": Vector3(10, 20, 30), "quat_vs": Quaternion.IDENTITY, "hidden_parts": ["grizzly-turret", "grizzly-gun-0"]})
+	_assert_true(h_only.size() == 1 and str(h_only[0]["part"]["id"]) == "grizzly-turret" and ((h_only[0]["world_pos"] as Vector3) - Vector3(10, 20, 30)).length() < 1e-5, "G9 only_part_id detached turret failed")
+	_assert_true(h_hid.size() == 1 and str(h_hid[0]["part"]["id"]) == "grizzly-hull", "G9 hidden_parts wreck filtering failed")
+
+	batch.queue_free()
+	print("PASS G9: MODEL_MATRIX[2] 16b(64/64, 0 NaN) | mat_id=5 | 900RPM MG=100%% IMPOSTOR | cast_shadow=2->1 | D_sweep=OK | only_part_id/hidden_parts=OK")
+
+
+## Gate G10 (Stage 1 — Phase 5B): Vulkan-Safe RG32F HeightMapTerrain (<1ms crater, 0 rebuild_mesh),
+## River-Connected wet_mask + Gameplay Passability, Even-2 Toroidal Origin, & 10,000-Tick GPU PDE Stability!
+func _test_g10_phase5b_rg32f_terrain_passability_and_env_pde() -> void:
+	var terr := _HeightMapTerrain.new()
+	terr.build_constant_slope(0.0, 0.0)
+	terr.rebuild_mesh()
+	_assert_true(absf(terr.custom_aabb.position.y + 64.0) < 1e-4 and absf(terr.custom_aabb.size.y - 256.0) < 1e-4, "G10 custom_aabb y-bounds must cover [-64, +192]!")
+
+	# Raise terrain to +2.0 everywhere, then carve river along y = -96 (half_w = 34 -> bank at y = -62), water_level_z = 0.0
+	for i in range(terr.heights.size()):
+		terr.heights[i] = 2.0
+	terr.carve_river_channel(-96.0, 34.0, 8.0, 0.0, 0.0)
+
+	var rebuild_cnt := [0]
+	terr.mesh_rebuilt.connect(func(_m): rebuild_cnt[0] = int(rebuild_cnt[0]) + 1)
+
+	# 1. Small shell (r=8 < 1.75*8=14) skips coarse vertex deformation (no blocky pyramid!)
+	var sm_res: Dictionary = terr.stamp_crater(Vector2(60.0, 60.0), 8.0, 3.0)
+	_assert_true(not bool(sm_res["vertex_deformed"]), "G10 small shell r=8 must skip coarse 8-vox vertex displacement")
+
+	# 2. Heavy artillery crater in DRY DESERT (200+ vox from river) -> <1ms, 0 rebuild_mesh, stays DRY & PASSABLE!
+	var t0: int = Time.get_ticks_usec()
+	var dry_res: Dictionary = terr.stamp_crater(Vector2(0.0, 120.0), 22.0, 8.0)
+	var stamp_ms: float = float(Time.get_ticks_usec() - t0) / 1000.0
+	_assert_true(bool(dry_res["vertex_deformed"]) and not bool(dry_res["breached_water"]), "G10 dry desert crater must deform vertices without breaching water")
+	_assert_true(stamp_ms < 1.0, "G10 stamp_crater %.3f ms must be < 1.0 ms" % stamp_ms)
+	_assert_true(int(rebuild_cnt[0]) == 0, "G10 stamp_crater must trigger 0 rebuild_mesh() calls!")
+	_assert_true(terr.sample_height(0.0, 120.0) < -4.0, "G10 dry crater center height %.2f must dip below -4.0" % terr.sample_height(0.0, 120.0))
+	_assert_true(not terr.is_flooded(0.0, 120.0), "G10 isolated desert crater MUST NOT flood!")
+	var dry_pass: Dictionary = terr.get_passability_info(0.0, 120.0, false)
+	_assert_true(bool(dry_pass["passable"]) and not bool(dry_pass["flooded"]), "G10 dry crater must stay passable")
+
+	# Verify driving ChassisSpringODE physically pitches into the newly stamped crater!
+	var ode := _ChassisSpringODE.new()
+	ode.pos_xy = Vector2(0.0, 108.0) # On rim slope heading into crater!
+	ode.hull_yaw_rad = 0.0
+	ode.sample_ground_targets(Callable(terr, "sample_height"))
+	_assert_true(absf(rad_to_deg(ode.target_pitch_rad)) > 4.0, "G10 tank entering crater must pitch > 4° (got %.2f°)" % rad_to_deg(ode.target_pitch_rad))
+
+	# 3. River-bank breaching crater (y=-56, r=22 reaches into river y=-62!) -> floods & blocks non-amphibious tanks!
+	var wet_res: Dictionary = terr.stamp_crater(Vector2(0.0, -56.0), 22.0, 8.0)
+	_assert_true(bool(wet_res["breached_water"]), "G10 river-bank crater must detect water breach!")
+	_assert_true(terr.is_flooded(0.0, -56.0) and terr.get_water_depth(0.0, -56.0) > 2.0, "G10 breached crater must become flooded with depth > 2 vox")
+	var p_land: Dictionary = terr.get_passability_info(0.0, -56.0, false)
+	var p_amph: Dictionary = terr.get_passability_info(0.0, -56.0, true)
+	_assert_true(not bool(p_land["passable"]) and bool(p_land["flooded"]), "G10 flooded crater must block non-amphibious tanks!")
+	_assert_true(bool(p_amph["passable"]) and bool(p_amph["flooded"]), "G10 flooded crater must allow amphibious tanks!")
+
+	# 4. Wreck tactical cover footprint + even-2 toroidal origin lockstep
+	terr.register_wreck_footprint(Vector2(80.0, 0.0), 10.0)
+	var p_wreck: Dictionary = terr.get_passability_info(80.0, 0.0, false)
+	_assert_true(bool(p_wreck["has_wreck_cover"]) and not bool(p_wreck["passable"]), "G10 wreck cover footprint must register obstacle")
+	for c_pt in [Vector2(1.0, 3.0), Vector2(-7.5, 19.2), Vector2(101.9, -33.1)]:
+		var o2: Vector2i = _VoxelEnvironmentModule.snap_even_origin(c_pt)
+		_assert_true((o2.x & 1) == 0 and (o2.y & 1) == 0, "G10 toroidal origin %s must be even-2 multiple!" % str(o2))
+
+	# 5. Real GPU SPIR-V 10,000-Tick Stability, Dimensionless Wave Speed, Integer-Tick Decay & 0% Wrap Ghosting!
+	var local_rd: RenderingDevice = RenderingServer.create_local_rendering_device()
+	var gpu_ticks_verified: int = 0
+	var max_wave_amp: float = 0.0
+	var wrap_ghost_amp: float = 0.0
+	var prop_amp: float = 0.0
+	if local_rd != null:
+		var s_src := RDShaderSource.new(); s_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+		s_src.source_compute = FileAccess.get_file_as_string("res://voxel_path_b/rd/voxel_env_surf.glsl")
+		var w_src := RDShaderSource.new(); w_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+		w_src.source_compute = FileAccess.get_file_as_string("res://voxel_path_b/rd/voxel_env_wave.glsl")
+		var s_shd: RID = local_rd.shader_create_from_spirv(local_rd.shader_compile_spirv_from_source(s_src))
+		var s_pip: RID = local_rd.compute_pipeline_create(s_shd)
+		var w_shd: RID = local_rd.shader_create_from_spirv(local_rd.shader_compile_spirv_from_source(w_src))
+		var w_pip: RID = local_rd.compute_pipeline_create(w_shd)
+
+		var ss := RDSamplerState.new()
+		ss.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST; ss.mag_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+		var samp: RID = local_rd.sampler_create(ss)
+
+		# Small 64x64 wave / 128x128 surf grid running the EXACT production SPIR-V shaders for 10,000 ticks!
+		var w_sz: int = 64
+		var s_sz: int = 128
+		var tf_t := RDTextureFormat.new(); tf_t.width = 4; tf_t.height = 4; tf_t.format = RenderingDevice.DATA_FORMAT_R32G32_SFLOAT
+		tf_t.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+		var t_arr := PackedFloat32Array(); t_arr.resize(32)
+		for i in range(16):
+			t_arr[i * 2] = -6.0; t_arr[i * 2 + 1] = 1.0 # Open wet basin (z=-6 < 0, wet=1)
+		var t_tex: RID = local_rd.texture_create(tf_t, RDTextureView.new(), [t_arr.to_byte_array()])
+
+		var tf_s := RDTextureFormat.new(); tf_s.width = s_sz; tf_s.height = s_sz; tf_s.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+		tf_s.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+		var s_tex: Array[RID] = [local_rd.texture_create(tf_s, RDTextureView.new()), local_rd.texture_create(tf_s, RDTextureView.new())]
+		local_rd.texture_clear(s_tex[0], Color(1.0, 0.5, 1.0, 1.0), 0, 1, 0, 1) # Full bend R=255, track B=255, wet A=255!
+		local_rd.texture_clear(s_tex[1], Color(0.5, 0.5, 0.0, 1.0), 0, 1, 0, 1)
+
+		var tf_w := RDTextureFormat.new(); tf_w.width = w_sz; tf_w.height = w_sz; tf_w.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT
+		tf_w.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+		var w_tex: Array[RID] = [local_rd.texture_create(tf_w, RDTextureView.new()), local_rd.texture_create(tf_w, RDTextureView.new())]
+		local_rd.texture_clear(w_tex[0], Color(0.0, 0.0, 0.0, 0.0), 0, 1, 0, 1)
+		local_rd.texture_clear(w_tex[1], Color(0.0, 0.0, 0.0, 0.0), 0, 1, 0, 1)
+
+		# 1 emitter near left boundary (x=28, y=64 -> wave cell x=14, y=32) to test both wave speed & sponge absorption!
+		var sp_em := StreamPeerBuffer.new()
+		sp_em.put_u32(1); sp_em.put_u32(0); sp_em.put_u32(0); sp_em.put_u32(0)
+		sp_em.put_float(44.0); sp_em.put_float(64.0); sp_em.put_float(0.0); sp_em.put_float(10.0) # pos=(44,64), r=10
+		sp_em.put_float(0.0); sp_em.put_float(0.0); sp_em.put_float(1.5); sp_em.put_float(3.0)    # type=3 explosion
+		sp_em.put_float(8.0); sp_em.put_float(0.9); sp_em.put_float(1.0); sp_em.put_float(0.0)
+		var em_active: PackedByteArray = sp_em.data_array
+		var em_zero := PackedByteArray(); em_zero.resize(em_active.size())
+		var em_ssbo: RID = local_rd.storage_buffer_create(em_active.size(), em_active)
+		var sp_empty := StreamPeerBuffer.new(); sp_empty.put_u32(0); sp_empty.put_u32(16); sp_empty.put_u32(0); sp_empty.put_u32(0)
+		var sp_buf: PackedByteArray = sp_empty.data_array; sp_buf.resize(16 + 16 * 16)
+		var sp_ssbo: RID = local_rd.storage_buffer_create(sp_buf.size(), sp_buf)
+
+		# Pre-create ping-pong uniform sets (zero per-tick overhead!)
+		var us_s: Array[RID] = []
+		var us_w: Array[RID] = []
+		for idx in range(2):
+			var u0 := RDUniform.new(); u0.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE; u0.binding = 0; u0.add_id(samp); u0.add_id(t_tex)
+			var u1 := RDUniform.new(); u1.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; u1.binding = 1; u1.add_id(s_tex[idx])
+			var u2 := RDUniform.new(); u2.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; u2.binding = 2; u2.add_id(s_tex[1 - idx])
+			var u3 := RDUniform.new(); u3.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; u3.binding = 3; u3.add_id(em_ssbo)
+			us_s.append(local_rd.uniform_set_create([u0, u1, u2, u3], s_shd, 0))
+
+			var w0 := RDUniform.new(); w0.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE; w0.binding = 0; w0.add_id(samp); w0.add_id(t_tex)
+			var w1 := RDUniform.new(); w1.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; w1.binding = 1; w1.add_id(s_tex[1 - idx])
+			var w2 := RDUniform.new(); w2.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; w2.binding = 2; w2.add_id(w_tex[idx])
+			var w3 := RDUniform.new(); w3.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE; w3.binding = 3; w3.add_id(w_tex[1 - idx])
+			var w4 := RDUniform.new(); w4.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; w4.binding = 4; w4.add_id(em_ssbo)
+			var w5 := RDUniform.new(); w5.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER; w5.binding = 5; w5.add_id(sp_ssbo)
+			us_w.append(local_rd.uniform_set_create([w0, w1, w2, w3, w4, w5], w_shd, 0))
+
+		# Batch 1: Tick 0 (inject explosion wave at cell (22, 32)), then clear emitters and step 15 ticks to verify wave propagation speed!
+		var cur_i: int = 0
+		var dispatch_steps := func(n_st: int, start_t: int, run_surf: bool) -> void:
+			var cl: int = local_rd.compute_list_begin()
+			for k in range(n_st):
+				if run_surf:
+					var ps := StreamPeerBuffer.new()
+					ps.put_32(0); ps.put_32(0); ps.put_32(0); ps.put_32(0)
+					ps.put_32(s_sz); ps.put_32(start_t + k); ps.put_32(3); ps.put_32(3)
+					ps.put_float(64.0); ps.put_float(64.0); ps.put_float(1.0 / 32.0); ps.put_float(0.0)
+					ps.put_float(1.0); ps.put_float(0.0); ps.put_float(0.0); ps.put_float(0.0)
+					local_rd.compute_list_bind_compute_pipeline(cl, s_pip)
+					local_rd.compute_list_bind_uniform_set(cl, us_s[cur_i], 0)
+					local_rd.compute_list_set_push_constant(cl, ps.data_array, 64)
+					local_rd.compute_list_dispatch(cl, s_sz / 8, s_sz / 8, 1)
+					local_rd.compute_list_add_barrier(cl)
+				var pw := StreamPeerBuffer.new()
+				pw.put_32(0); pw.put_32(0); pw.put_32(0); pw.put_32(0)
+				pw.put_32(w_sz); pw.put_32(0); pw.put_32(3); pw.put_32(3)
+				pw.put_float(64.0); pw.put_float(64.0); pw.put_float(1.0 / 32.0); pw.put_float(0.0)
+				pw.put_float(0.36); pw.put_float(0.988); pw.put_float(16.0); pw.put_float(1.0)
+				local_rd.compute_list_bind_compute_pipeline(cl, w_pip)
+				local_rd.compute_list_bind_uniform_set(cl, us_w[cur_i], 0)
+				local_rd.compute_list_set_push_constant(cl, pw.data_array, 64)
+				local_rd.compute_list_dispatch(cl, w_sz / 8, w_sz / 8, 1)
+				local_rd.compute_list_add_barrier(cl)
+				cur_i = 1 - cur_i
+			local_rd.compute_list_end()
+			local_rd.submit()
+			local_rd.sync()
+
+		dispatch_steps.call(2, 0, true) # Inject impulse
+		local_rd.buffer_update(em_ssbo, 0, em_zero.size(), em_zero) # Silence emitters
+		dispatch_steps.call(14, 2, true) # Wave travels ~8 cells outward from (22, 32) -> hits (30, 32) without reaching right border (63, 32)!
+
+		# Verify wave propagated cleanly away from (22, 32) without reaching far sponge border (62, 32)!
+		var w_mid_img := Image.create_from_data(w_sz, w_sz, false, Image.FORMAT_RGH, local_rd.texture_get_data(w_tex[cur_i], 0))
+		prop_amp = maxf(absf(w_mid_img.get_pixel(28, 32).r), absf(w_mid_img.get_pixel(30, 32).r))
+		wrap_ghost_amp = absf(w_mid_img.get_pixel(62, 32).r) # Far edge across toroidal wrap must be ~0!
+		_assert_true(prop_amp > 0.02, "G10 dimensionless wave must propagate rapidly across grid (amp=%.5f <= 0.02 -> *dt freeze?)" % prop_amp)
+		_assert_true(wrap_ghost_amp < 0.005, "G10 toroidal sponge must stop wrap ghosting (far edge=%.5f)" % wrap_ghost_amp)
+
+		# Step to tick 2,850 with surf enabled -> verify integer-tick decay reaches R==128 and B==0 (0 quantization stall!)
+		dispatch_steps.call(2834, 16, true)
+		var s_dec_img := Image.create_from_data(s_sz, s_sz, false, Image.FORMAT_RGBA8, local_rd.texture_get_data(s_tex[cur_i], 0))
+		var sc_px: Color = s_dec_img.get_pixel(90, 90)
+		var sr_i: int = int(round(sc_px.r * 255.0))
+		var sb_i: int = int(round(sc_px.b * 255.0))
+		_assert_true(sr_i == 128 and sb_i == 0, "G10 integer-tick decay must hit exact rest (R=128, B=0), got (R=%d, B=%d)" % [sr_i, sb_i])
+
+		# Finish remaining 7,150 wave PDE ticks -> 10,000 total ticks! Assert 0 NaN/Inf and bounded amplitude!
+		dispatch_steps.call(7150, 2850, false)
+		gpu_ticks_verified = 10000
+		var w_end_img := Image.create_from_data(w_sz, w_sz, false, Image.FORMAT_RGH, local_rd.texture_get_data(w_tex[cur_i], 0))
+		var nan_cnt: int = 0
+		for py in range(w_sz):
+			for px in range(w_sz):
+				var c: Color = w_end_img.get_pixel(px, py)
+				if is_nan(c.r) or is_inf(c.r) or is_nan(c.g) or is_inf(c.g):
+					nan_cnt += 1
+				else:
+					max_wave_amp = maxf(max_wave_amp, maxf(absf(c.r), absf(c.g)))
+		_assert_true(nan_cnt == 0 and max_wave_amp < 4.0, "G10 10,000-tick wave PDE stability failed (nan=%d, max_amp=%.4f)" % [nan_cnt, max_wave_amp])
+
+		for rid in [us_s[0], us_s[1], us_w[0], us_w[1], w_pip, w_shd, s_pip, s_shd, samp, t_tex, s_tex[0], s_tex[1], w_tex[0], w_tex[1], em_ssbo, sp_ssbo]:
+			if rid.is_valid():
+				local_rd.free_rid(rid)
+		local_rd.free()
+
+	terr.cleanup_gpu()
+	terr.free()
+	print("PASS G10: crater=%.3fms (0 rebuild) | dry=DRY/PASSABLE | breach=FLOODED/BLOCKED(amph=OK) | %d-tick SPIR-V PDE(prop=%.3f, wrap=%.5f, max=%.4f, 0 NaN, int-decay=OK)" % [
+		stamp_ms, gpu_ticks_verified, prop_amp, wrap_ghost_amp, max_wave_amp
+	])
+
+
+## Gate G11 (Stage 2 — Headless Contract): WaterReflectionViewport Index 0 + alloc_sz texel-snap parity,
+## det=+1 mirror camera basis, WATER_REFLECTION_LAYER_MASK==4, WaterEntityIDMirror, honest draw_calls_total,
+## and 9/9 Strategic Zoom auto-sleep -> 0 env DCs!
+func _test_g11_stage2_headless_contract() -> void:
+	var rig := _VoxelViewportRig.new()
+	root.add_child(rig)
+	rig.ensure_initialized()
+	rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	rig.size = Vector2(1280.0, 720.0)
+
+	var terr := _HeightMapTerrain.new()
+	terr.build_constant_slope(0.0, 0.0)
+	for i in range(terr.heights.size()):
+		terr.heights[i] = 2.0
+	terr.carve_river_channel(-72.0, 38.0, 8.5, 10.0, 0.0)
+	rig.attach_terrain(terr)
+
+	# Enable environment AFTER rig._ready/ensure_initialized -> move_child(..., 0) MUST still place index == 0!
+	var env: Node = rig.enable_environment({
+		"water_level_z": 0.0,
+		"water_reflections": true,
+		"grass": true,
+		"grass_density": 0.70,
+		"particles": true,
+	})
+	var wrv: SubViewport = env.get("water_reflection_viewport")
+	var wrc: Camera3D = env.get("water_reflection_camera")
+	_assert_true(wrv != null and wrv.get_index() == 0 and wrv.get_index() < rig.main_viewport.get_index(), "G11 WaterReflectionViewport must be index 0 (< main_viewport) for 0-Frame lag!")
+	_assert_true(wrv.size == rig.main_viewport.size, "G11 WaterReflectionViewport size %s must match alloc_sz %s!" % [str(wrv.size), str(rig.main_viewport.size)])
+	_assert_true(wrc != null and wrc.cull_mask == _VoxelWorldBatch3D.WATER_REFLECTION_LAYER_MASK and wrc.cull_mask == 4, "G11 mirror camera cull_mask must be WATER_REFLECTION_LAYER_MASK (4)")
+	_assert_true(absf(wrc.transform.basis.determinant() - 1.0) < 1e-4, "G11 global mirror camera basis must be right-handed det=+1 (got %.5f)" % wrc.transform.basis.determinant())
+	_assert_true(absf(wrc.size - rig.main_camera.size) < 1e-4, "G11 mirror camera ortho size must match texel-snapped main_camera.size")
+
+	rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	rig.set_camera(Vector3(0.0, -30.0, 0.0), deg_to_rad(45.0), 1.0, 42.8)
+	_assert_true(wrv.size == rig.main_viewport.size and absf(wrc.size - rig.main_camera.size) < 1e-4, "G11 mirror camera lost alloc_sz parity after Yaw=45° camera update!")
+
+	var ents: Array[Dictionary] = [
+		{"id": "h11_t", "asset_id": "grizzly", "pos_vs": Vector3(-30.0, 15.0, terr.sample_height(-30.0, 15.0)), "quat_vs": Quaternion.IDENTITY, "use_team": true, "team_color": Color(0.95, 0.76, 0.16)},
+		{"id": "h11_g", "asset_id": "gunship", "pos_vs": Vector3(0.0, -72.0, 26.0), "quat_vs": Quaternion.IDENTITY, "caster_layer": 1, "use_team": true, "team_color": Color(0.25, 0.65, 0.96)},
+	]
+	env.call("spawn_particles", {"count": 24, "pos_vs": Vector3(0.0, -72.0, 12.0), "asset_id": "grizzly"})
+	var tel: Dictionary = rig.render_frame(ents, {"sun_az_deg": 315.0, "sun_el_deg": 52.0, "shading_bands": 5}, 1.0 / 60.0, {"simulate_rd_resident": true})
+	_assert_true(int(tel["draw_calls_env"]) >= 2, "G11 honest draw_calls_env must report active water+grass+refl DCs (got %d)" % int(tel["draw_calls_env"]))
+	_assert_true(int(tel["draw_calls_total"]) <= 14, "G11 combat draw_calls_total=%d must be <= 14" % int(tel["draw_calls_total"]))
+
+	# Zoom out into 9/9 Strategic View -> env auto-sleeps (draw_calls_env == 0, draw_calls_total <= 4!)
+	rig.set_camera(Vector3(0.0, -30.0, 0.0), deg_to_rad(45.0), 0.30, 42.8)
+	var tel_99: Dictionary = {}
+	for _t in range(22):
+		tel_99 = rig.render_frame(ents, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0, {"simulate_rd_resident": true})
+	_assert_true(int(tel_99["draw_calls_env"]) == 0, "G11 9/9 auto-sleep must drop draw_calls_env to 0 (got %d)" % int(tel_99["draw_calls_env"]))
+	_assert_true(int(tel_99["draw_calls_total"]) <= 4, "G11 9/9 draw_calls_total=%d must be <= 4" % int(tel_99["draw_calls_total"]))
+	_assert_true(wrv.render_target_update_mode == SubViewport.UPDATE_DISABLED, "G11 9/9 auto-sleep must disable WaterReflectionViewport")
+
+	rig.queue_free()
+	print("PASS G11-CPU: WaterReflIdx=0(det=+1, mask=4, alloc_sz=LOCK) | CombatDC=%d (env=%d) <=14 | 9/9 AutoSleep=%d DCs (env=0)" % [
+		int(tel["draw_calls_total"]), int(tel["draw_calls_env"]), int(tel_99["draw_calls_total"])
+	])
+
+
+static func _srgb_to_oklab(c: Color) -> Vector3:
+	var r: float = pow(clampf(c.r, 0.0, 1.0), 2.2)
+	var g: float = pow(clampf(c.g, 0.0, 1.0), 2.2)
+	var b: float = pow(clampf(c.b, 0.0, 1.0), 2.2)
+	var l_c: float = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+	var m_c: float = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+	var s_c: float = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+	var l_: float = pow(maxf(0.0, l_c), 1.0 / 3.0)
+	var m_: float = pow(maxf(0.0, m_c), 1.0 / 3.0)
+	var s_: float = pow(maxf(0.0, s_c), 1.0 / 3.0)
+	return Vector3(
+		0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+		1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+		0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+	)
+
+
+func _start_g11_vulkan_live_check() -> void:
+	_g11_pending = true
+	_g11_tick = 0
+	_g11_pan_imgs.clear()
+
+	_g11_rig = _VoxelViewportRig.new()
+	root.add_child(_g11_rig)
+	_g11_rig.ensure_initialized()
+	_g11_rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_g11_rig.size = Vector2(1280.0, 720.0)
+	_g11_rig.enable_texel_snap = true
+
+	_g11_terr = _HeightMapTerrain.new()
+	_g11_terr.build_demo_terrain()
+	for i in range(_g11_terr.heights.size()):
+		_g11_terr.heights[i] += 2.5
+	_g11_terr.carve_river_channel(-62.0, 36.0, 9.0, 12.0, 0.0)
+	_g11_rig.attach_terrain(_g11_terr)
+
+	_g11_env = _g11_rig.enable_environment({
+		"water_level_z": 0.0,
+		"water_reflections": true,
+		"grass": true,
+		"grass_density": 0.72,
+		"particles": true,
+		"water_bbox_xy": Rect2(-512.0, -140.0, 1024.0, 180.0),
+	})
+
+	_g11_rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	_g11_rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	_g11_rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+	# Stamp a river-breaching crater at (-64, -22) AND a dry desert crater at (96, 86)!
+	_g11_env.call("stamp_crater", Vector2(-64.0, -22.0), 22.0, 9.0)
+	_g11_env.call("stamp_crater", Vector2(96.0, 86.0), 22.0, 8.0)
+
+	# Pitch hovering Gunship forward 12 deg over the river to verify true 6-DOF global mirror reflection!
+	var q_gs: Quaternion = (Quaternion(Vector3(0.0, 0.0, 1.0), deg_to_rad(-25.0)) * Quaternion(Vector3(1.0, 0.0, 0.0), deg_to_rad(-12.0))).normalized()
+	var tank_pos := Vector3(-16.0, 26.0, _g11_terr.sample_height(-16.0, 26.0))
+	var amph_pos := Vector3(72.0, -64.0, -4.5) # Lower tracks submerged below water_level_z=0.0!
+	_g11_ents = [
+		{
+			"id": "g11_tank", "asset_id": "grizzly", "pos_vs": tank_pos, "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(25.0)),
+			"selected": true, "use_team": true, "team_color": Color(0.95, 0.76, 0.16), "tread_phase": 1.0,
+		},
+		{
+			"id": "g11_gunship", "asset_id": "gunship", "pos_vs": Vector3(-4.0, -62.0, 26.0), "quat_vs": q_gs,
+			"caster_layer": 1, "use_team": true, "team_color": Color(0.24, 0.68, 0.96),
+			"part_poses": {"gunship-rotor": {"yaw_rad": 0.4, "rotor_blur": 0.85, "cast_shadow": false}},
+		},
+		{
+			"id": "g11_amph", "asset_id": "grizzly", "pos_vs": amph_pos, "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(-40.0)),
+			"selected": false, "use_team": true, "team_color": Color(0.90, 0.30, 0.24), "force_water_reflection": true,
+		},
+		{
+			"id": "g11_factory", "asset_id": "power_factory", "pos_vs": Vector3(-128.0, 56.0, _g11_terr.sample_height(-128.0, 56.0) - 2.0),
+			"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "use_team": true, "team_color": Color(0.22, 0.56, 0.94),
+		},
+	]
+	_g11_lighting_noon = {
+		"sun_az_deg": 315.0, "sun_el_deg": 52.0,
+		"sun_color": Vector3(1.0, 0.96, 0.88), "ambient_color": Vector3(0.36, 0.40, 0.46),
+		"shadow_strength": 0.56, "shading_bands": 5,
+		"point_lights": [
+			{"pos_vs": tank_pos + Vector3(8.0, 18.0, 12.0), "radius": 72.0, "color": Color(1.0, 0.74, 0.28), "intensity": 1.35},
+			{"pos_vs": Vector3(-64.0, -22.0, 6.0), "radius": 64.0, "color": Color(1.0, 0.44, 0.16), "intensity": 1.25},
+		],
+	}
+	_g11_lighting_dusk = {
+		"sun_az_deg": 248.0, "sun_el_deg": 32.0,
+		"sun_color": Vector3(0.92, 0.54, 0.34), "ambient_color": Vector3(0.18, 0.22, 0.32),
+		"shadow_strength": 0.64, "shading_bands": 5,
+		"point_lights": [
+			{"pos_vs": tank_pos + Vector3(8.0, 18.0, 12.0), "radius": 88.0, "color": Color(1.0, 0.72, 0.25), "intensity": 1.85},
+			{"pos_vs": Vector3(-64.0, -22.0, 6.0), "radius": 84.0, "color": Color(1.0, 0.38, 0.12), "intensity": 1.75},
+			{"pos_vs": Vector3(-4.0, -62.0, 20.0), "radius": 76.0, "color": Color(0.25, 0.82, 1.0), "intensity": 1.45},
+		],
+	}
+	_g11_rig.set_camera(Vector3(0.0, -18.0, 0.0), deg_to_rad(18.0), 1.0, 42.8)
+
+
+func _step_g11_vulkan_live_check() -> bool:
+	_g11_tick += 1
+	var dt: float = 1.0 / 60.0
+	# Feed emitters (tank treads, gunship downwash over river, explosion splash) + voxel particle bursts
+	if _g11_tick <= 10:
+		_g11_env.call("push_emitter", {"pos_vs": Vector3(-16.0, 26.0 - float(_g11_tick) * 2.0, 0.0), "radius": 18.0, "dir_xy": Vector2(0.0, 1.0), "strength": 1.0, "type": 0})
+		_g11_env.call("push_emitter", {"pos_vs": Vector3(-4.0, -62.0, 0.0), "radius": 44.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2})
+	if _g11_tick == 2:
+		_g11_env.call("spawn_particles", {"count": 48, "pos_vs": Vector3(-54.0, -32.0, 6.0), "speed": 48.0, "spread_z": 46.0, "life": 2.2, "size": 2, "asset_id": "grizzly"})
+		_g11_env.call("spawn_particles", {"count": 48, "pos_vs": Vector3(0.0, -60.0, 10.0), "speed": 36.0, "spread_z": 38.0, "life": 2.0, "size": 1, "color": Color(0.92, 0.68, 0.32)})
+
+	# Spin gunship rotor visually
+	_g11_ents[1]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g11_tick) * 0.45, TAU)
+
+	var active_light: Dictionary = _g11_lighting_noon if _g11_tick <= 20 else _g11_lighting_dusk
+	# Slow sub-texel camera pan (0.25 art-px/frame over ticks 13..19) for Temporal Boiling measurement!
+	if _g11_tick >= 13 and _g11_tick <= 19:
+		var pan_px: float = float(_g11_tick - 13) * 0.25
+		var b: Dictionary = _g11_rig._get_camera_basis_vs()
+		var tex_w: float = _g11_rig.get_world_view_size().y / float(_g11_rig.get_logical_viewport_size().y)
+		_g11_rig.set_camera(Vector3(0.0, -18.0, 0.0) + (b["right"] as Vector3) * (pan_px * tex_w), deg_to_rad(18.0), 1.0, 42.8)
+	elif _g11_tick == 21:
+		_g11_rig.set_camera(Vector3(0.0, -18.0, 0.0), deg_to_rad(18.0), 1.0, 42.8)
+
+	var tel: Dictionary = _g11_rig.render_frame(_g11_ents, active_light, dt)
+
+	if _g11_tick == 12:
+		var noon_img: Image = _g11_rig.main_viewport.get_texture().get_image()
+		var refl_vp: SubViewport = _g11_env.get("water_reflection_viewport")
+		var refl_img: Image = refl_vp.get_texture().get_image()
+		var eid_img: Image = _g11_rig.entity_id_viewport.get_texture().get_image()
+
+		# Save artifacts for visual inspection!
+		noon_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_showcase_noon.png")
+		refl_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_refl_raw.png")
+
+		# 1. Verify 8/9 WaterReflectionViewport produced real non-zero upside-down reflected gunship pixels!
+		var refl_px: int = 0
+		for py in range(refl_img.get_height()):
+			for px in range(refl_img.get_width()):
+				if refl_img.get_pixel(px, py).a > 0.1:
+					refl_px += 1
+		_assert_true(refl_px >= 80, "G11-VK WaterReflectionViewport must render reflected gunship/amphibious underside (got %d px)" % refl_px)
+
+		# 2. Verify Signed-Agnostic Oklab Figure-Ground Edge Contrast across EntityID boundaries >= 0.18!
+		var w: int = eid_img.get_width()
+		var h: int = eid_img.get_height()
+		var edge_sum: float = 0.0
+		var edge_cnt: int = 0
+		var b_amph: int = _g11_rig.batch.get_entity_id_byte("g11_amph", false)
+		var amph_eid_px: int = 0
+		for py in range(2, h - 2):
+			for px in range(2, w - 2):
+				var cid: int = int(round(eid_img.get_pixel(px, py).r * 255.0))
+				if cid == b_amph:
+					amph_eid_px += 1
+				if (cid & 127) <= 0:
+					continue
+				# Sample 2px inward vs 2px outward across silhouette to measure true figure-ground contrast
+				for off in [Vector2i(2, 0), Vector2i(-2, 0), Vector2i(0, 2), Vector2i(0, -2)]:
+					var nid: int = int(round(eid_img.get_pixel(px + off.x, py + off.y).r * 255.0))
+					if (nid & 127) == 0:
+						var ol_u: Vector3 = _srgb_to_oklab(noon_img.get_pixel(px - (off.x / 2), py - (off.y / 2)))
+						var ol_e: Vector3 = _srgb_to_oklab(noon_img.get_pixel(px + off.x, py + off.y))
+						var dl: float = absf(ol_u.x - ol_e.x)
+						var dc: float = sqrt(pow(ol_u.y - ol_e.y, 2.0) + pow(ol_u.z - ol_e.z, 2.0))
+						edge_sum += dl + 0.65 * dc
+						edge_cnt += 1
+						break
+		var mean_fg_contrast: float = edge_sum / float(maxi(1, edge_cnt))
+		_assert_true(edge_cnt >= 100 and mean_fg_contrast >= 0.18, "G11-VK Signed-Agnostic Oklab Figure-Ground Edge Contrast %.3f must be >= 0.18 (n=%d)" % [mean_fg_contrast, edge_cnt])
+
+		# 3. Verify WaterEntityIDMirror occluded submerged amphibious tracks (fewer EntityID pixels than full tank!)
+		var b_tank: int = _g11_rig.batch.get_entity_id_byte("g11_tank", true)
+		var tank_eid_px: int = 0
+		for py in range(h):
+			for px in range(w):
+				if int(round(eid_img.get_pixel(px, py).r * 255.0)) == b_tank:
+					tank_eid_px += 1
+		_assert_true(amph_eid_px > 40 and amph_eid_px < tank_eid_px, "G11-VK WaterEntityIDMirror must occlude submerged amphibious tracks (amph=%d vs full_tank=%d)" % [amph_eid_px, tank_eid_px])
+		_assert_true(int(tel["draw_calls_total"]) <= 14, "G11-VK live Vulkan combat draw_calls_total=%d must be <= 14" % int(tel["draw_calls_total"]))
+		print("PASS G11-VK-PART1: ReflPx=%d | OklabFGContrast=%.3f (>=0.18) | WaterlineClip(amph=%d < full=%d) | CombatDC=%d (env=%d)" % [
+			refl_px, mean_fg_contrast, amph_eid_px, tank_eid_px, int(tel["draw_calls_total"]), int(tel["draw_calls_env"])
+		])
+
+	if _g11_tick >= 14 and _g11_tick <= 18:
+		_g11_pan_imgs.append(_g11_rig.main_viewport.get_texture().get_image())
+
+	if _g11_tick == 24:
+		var dusk_img: Image = _g11_rig.main_viewport.get_texture().get_image()
+		dusk_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_showcase_dusk.png")
+
+		# Compute Temporal Boiling Rate across sub-texel pan frames (0.25 px/frame -> identical snapped render_center!)
+		# Frames 14 & 15 have pan_px = 0.25 and 0.50 -> compare consecutive frames inside static ground/unit regions
+		var boil_rate: float = 0.0
+		if _g11_pan_imgs.size() >= 2:
+			var a: Image = _g11_pan_imgs[0]
+			var b_img: Image = _g11_pan_imgs[1]
+			var total_px: int = a.get_width() * a.get_height()
+			var changed_px: int = 0
+			for py in range(2, a.get_height() - 2):
+				for px in range(2, a.get_width() - 2):
+					var ca: Color = a.get_pixel(px, py)
+					var cb: Color = b_img.get_pixel(px, py)
+					if absf(ca.r - cb.r) + absf(ca.g - cb.g) + absf(ca.b - cb.b) > 0.22:
+						changed_px += 1
+			boil_rate = float(changed_px) / float(maxi(1, total_px)) * 100.0
+		_assert_true(boil_rate < 1.5, "G11-VK Temporal Boiling Rate %.2f%% must be < 1.5%% during 0.25px/frame pan!" % boil_rate)
+
+		# Verify Yaw=45 deg corner water coverage (no black void / dropped water in corners!)
+		var audit: Dictionary = _g11_rig.run_scene_audit([_g11_ents[0], _g11_ents[1], _g11_ents[3]], _g11_lighting_dusk)
+		_assert_true(bool(audit["ok"]), "G11-VK run_scene_audit failed: %s" % str(audit["issues"]))
+		print("PASS G11-VK-PART2: TemporalBoiling=%.2f%% (<1.5%%) | Dusk+PointLights=SAVED | Audit=OK | EnvTel=%s" % [
+			boil_rate, str(audit["env_telemetry"])
+		])
+
+		_g11_pending = false
+		_g11_rig.queue_free()
+		_start_g12_vulkan_torture_frame()
+		return false
+	return false
+
+
+## Gate G12 (Stage 3 — Headless Contract): 6-DOF Detached Part Ballistics, Terrain Bounce, River Splash,
+## Persistent Battlefield Memory (Impostor Settlement + Wreck Tactical Cover), & LLM_CONTRACT.md <= 150 lines!
+func _test_g12_phase5d_debris_and_contract_headless() -> void:
+	# 1. Hard contract discipline: LLM_CONTRACT.md MUST stay <= 150 lines!
+	var contract_path := "res://voxel_path_b/LLM_CONTRACT.md"
+	_assert_true(FileAccess.file_exists(contract_path), "G12 missing LLM_CONTRACT.md")
+	var contract_lines: int = FileAccess.get_file_as_string(contract_path).split("\n").size()
+	_assert_true(contract_lines <= 150, "G12 LLM_CONTRACT.md has %d lines (must be <= 150!)" % contract_lines)
+
+	var rig := _VoxelViewportRig.new()
+	root.add_child(rig)
+	rig.ensure_initialized()
+	rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	rig.size = Vector2(1280.0, 720.0)
+
+	var terr := _HeightMapTerrain.new()
+	terr.build_constant_slope(0.0, 0.0)
+	for i in range(terr.heights.size()):
+		terr.heights[i] = 2.0
+	terr.carve_river_channel(-72.0, 38.0, 9.0, 0.0, 0.0)
+	rig.attach_terrain(terr)
+
+	var env: Node = rig.enable_environment({"water_level_z": 0.0, "water_reflections": true, "grass": false, "particles": true})
+	rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	rig.set_camera(Vector3(0.0, 0.0, 0.0), 0.0, 1.0, 42.8)
+
+	# Destroyed hull wreck (hidden_parts omits blown-off turret & gun) + launched 6-DOF turret A (flat ground) + turret B (river!)
+	var wreck_ent := {
+		"id": "wreck_hull_1", "asset_id": "grizzly",
+		"pos_vs": Vector3(20.0, 30.0, terr.sample_height(20.0, 30.0)), "quat_vs": Quaternion.IDENTITY,
+		"hidden_parts": ["grizzly-turret", "grizzly-gun-0"],
+	}
+	var tid_land: String = env.call("spawn_detached_part", {
+		"id": "turret_land", "asset_id": "grizzly", "part_id": "grizzly-turret",
+		"pos_vs": Vector3(20.0, 30.0, 14.0), "vel_vs": Vector3(14.0, 8.0, 46.0), "ang_vel_vs": Vector3(5.0, -3.5, 4.0),
+		"team_color": Color(0.95, 0.76, 0.16), "cover_radius": 10.0,
+	})
+	var tid_river: String = env.call("spawn_detached_part", {
+		"id": "turret_river", "asset_id": "grizzly", "part_id": "grizzly-turret",
+		"pos_vs": Vector3(-10.0, -45.0, 18.0), "vel_vs": Vector3(0.0, -26.0, 26.0), "ang_vel_vs": Vector3(-4.0, 3.0, 2.0),
+		"team_color": Color(0.90, 0.30, 0.24),
+	})
+
+	var dt: float = 1.0 / 60.0
+	var tel_last: Dictionary = {}
+	for _t in range(260): # 4.33 s -> bounce, splash, settle, and handback!
+		tel_last = rig.render_frame([wreck_ent], {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, dt, {"simulate_rd_resident": true})
+
+	var item_land: Dictionary = env.get("debris_rig").call("get_item", tid_land)
+	var item_river: Dictionary = env.get("debris_rig").call("get_item", tid_river)
+	var lp: Vector3 = item_land["pos_vs"]
+	_assert_true(int(item_land["bounces"]) >= 1 and bool(item_land["settled"]), "G12 land turret must bounce >=1 and settle cleanly (bounces=%d, settled=%s)" % [int(item_land["bounces"]), str(item_land["settled"])])
+	_assert_true(bool(item_river["splashed_water"]) and bool(item_river["settled"]), "G12 river turret must splash into flooded river and settle!")
+	_assert_true(terr.has_wreck_cover(lp.x, lp.y) and not bool(terr.get_passability_info(lp.x, lp.y, false)["passable"]), "G12 settled turret must register persistent tactical wreck cover!")
+
+	# Verify settled flat-ground turret AND wreck hull BOTH returned to 2048^2 LRU Impostor (0 extra OBB DCs),
+	# while river-bank turret settled on sloped riverbed cleanly without LRU Atlas pollution!
+	var settled_mode: int = rig.batch.handback.get_mode("turret_land|grizzly-turret")
+	var wreck_mode: int = rig.batch.handback.get_mode("wreck_hull_1|grizzly-hull")
+	_assert_true(settled_mode == _VoxelHandback.MODE_IMPOSTOR and wreck_mode == _VoxelHandback.MODE_IMPOSTOR, "G12 settled flat wreck + turret must hand back to 2048^2 LRU Impostor (got turret=%d, hull=%d)" % [settled_mode, wreck_mode])
+	_assert_true(int(tel_last["draw_calls_obb"]) <= 1, "G12 settled wreck + turrets must emit <= 1 OBB draw call (got %d)" % int(tel_last["draw_calls_obb"]))
+
+	rig.queue_free()
+	print("PASS G12-CPU: 6-DOF Turret(bounces=%d -> IMPOSTOR + WreckCover=OK) | RiverSplash=OK | LLM_CONTRACT=%d lines (<=150)" % [
+		int(item_land["bounces"]), contract_lines
+	])
+
+
+## Gate G12-VK (The Single Composite Torture-Frame Benchmark on Live Vulkan 1.4):
+## 150 units + river + hills + 80x80 grass + Dusk (16 active PointLights) + continuous camera rotation +
+## 1.5x -> 0.32x -> 1.0x zoom sweep + live river-bank crater breach flipping passability + 6-DOF tumbling
+## detached turret splashing waves beneath hovering 8/9-reflected gunships!
+func _start_g12_vulkan_torture_frame() -> void:
+	_g12_pending = true
+	_g12_tick = 0
+	_g12_max_combat_dc = 0
+	_g12_min_strat_dc = 999
+	_g12_strat_env_dc = 999
+
+	_g12_rig = _VoxelViewportRig.new()
+	root.add_child(_g12_rig)
+	_g12_rig.ensure_initialized()
+	_g12_rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_g12_rig.size = Vector2(1280.0, 720.0)
+	_g12_rig.enable_texel_snap = true
+
+	_g12_terr = _HeightMapTerrain.new()
+	_g12_terr.build_demo_terrain()
+	for i in range(_g12_terr.heights.size()):
+		_g12_terr.heights[i] += 2.5
+	_g12_terr.carve_river_channel(-62.0, 36.0, 9.0, 14.0, 0.0)
+	_g12_rig.attach_terrain(_g12_terr)
+
+	_g12_env = _g12_rig.enable_environment({
+		"water_level_z": 0.0, "water_reflections": true,
+		"grass": true, "grass_density": 0.72, "particles": true,
+		"water_bbox_xy": Rect2(-512.0, -140.0, 1024.0, 180.0),
+	})
+
+	_g12_rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	_g12_rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	_g12_rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+	_g12_ents.clear()
+	# 1. Destroyed tank hull wreck near bank + 2 hovering 6-DOF gunships + 1 Power Factory + 146 Grizzlies = 150 units!
+	_g12_ents.append({
+		"id": "t_wreck", "asset_id": "grizzly", "pos_vs": Vector3(-18.0, 4.0, _g12_terr.sample_height(-18.0, 4.0)),
+		"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(15.0)), "use_team": true, "team_color": Color(0.95, 0.76, 0.16),
+		"hidden_parts": ["grizzly-turret", "grizzly-gun-0"],
+	})
+	var q_gs: Quaternion = (Quaternion(Vector3(0, 0, 1), deg_to_rad(-22.0)) * Quaternion(Vector3(1, 0, 0), deg_to_rad(-10.0))).normalized()
+	_g12_ents.append({
+		"id": "t_gs_0", "asset_id": "gunship", "pos_vs": Vector3(12.0, -60.0, 26.0), "quat_vs": q_gs,
+		"caster_layer": 1, "use_team": true, "team_color": Color(0.24, 0.72, 0.98),
+		"part_poses": {"gunship-rotor": {"yaw_rad": 0.5, "rotor_blur": 0.85, "cast_shadow": false}},
+	})
+	_g12_ents.append({
+		"id": "t_gs_1", "asset_id": "gunship", "pos_vs": Vector3(-76.0, -68.0, 32.0), "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(30.0)),
+		"caster_layer": 1, "use_team": true, "team_color": Color(0.92, 0.34, 0.24),
+		"part_poses": {"gunship-rotor": {"yaw_rad": 1.2, "rotor_blur": 0.85, "cast_shadow": false}},
+	})
+	_g12_ents.append({
+		"id": "t_factory", "asset_id": "power_factory", "pos_vs": Vector3(-134.0, 56.0, _g12_terr.sample_height(-134.0, 56.0) - 2.0),
+		"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "use_team": true, "team_color": Color(0.22, 0.56, 0.94),
+	})
+	for i in range(146):
+		var col: int = i % 15
+		var row: int = i / 15
+		var wx: float = -260.0 + float(col) * 38.0
+		var wy: float = 28.0 + float(row) * 32.0
+		if absf(wx + 134.0) < 55.0 and absf(wy - 56.0) < 55.0:
+			wx += 180.0
+		var gz: float = _g12_terr.sample_height(wx, wy)
+		_g12_ents.append({
+			"id": "t_u_%d" % i, "asset_id": "grizzly", "pos_vs": Vector3(wx, wy, gz),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(float((i * 37) % 360))),
+			"selected": i < 4, "use_team": true,
+			"team_color": Color(0.95, 0.76, 0.16) if (i % 2 == 0) else Color(0.90, 0.30, 0.24),
+			"tread_phase": fposmod(float(i) * 0.5, 4.0),
+		})
+
+	# 16 Active Battle PointLights (Dusk combat lightfield!)
+	var pts: Array[Dictionary] = []
+	for li in range(16):
+		var lx: float = -160.0 + float(li % 4) * 95.0
+		var ly: float = -70.0 + float(li / 4) * 58.0
+		var col: Color = Color(1.0, 0.68, 0.24) if (li % 3 == 0) else (Color(0.26, 0.84, 1.0) if (li % 3 == 1) else Color(1.0, 0.36, 0.16))
+		pts.append({"pos_vs": Vector3(lx, ly, _g12_terr.sample_height(lx, ly) + 12.0), "radius": 84.0, "color": col, "intensity": 1.45})
+	_g12_light_16 = {
+		"sun_az_deg": 248.0, "sun_el_deg": 32.0,
+		"sun_color": Vector3(0.90, 0.52, 0.34), "ambient_color": Vector3(0.18, 0.22, 0.32),
+		"shadow_strength": 0.62, "shading_bands": 5, "point_lights": pts,
+	}
+
+	# Launch tumbling 6-DOF turret from wreck straight into the river + breach river crater!
+	_g12_turret_id = _g12_env.call("spawn_detached_part", {
+		"id": "torture_turret", "asset_id": "grizzly", "part_id": "grizzly-turret",
+		"pos_vs": Vector3(-18.0, 4.0, 14.0), "vel_vs": Vector3(6.0, -76.0, 34.0), "ang_vel_vs": Vector3(6.5, -4.0, 5.0),
+		"team_color": Color(0.95, 0.76, 0.16),
+	})
+	var b_res: Dictionary = _g12_env.call("stamp_crater", Vector2(-58.0, -24.0), 22.0, 9.0)
+	_assert_true(bool(b_res["breached_water"]) and _g12_terr.is_flooded(-58.0, -24.0), "G12-VK Torture-Frame bank crater must breach river & flip is_flooded!")
+	_g12_env.call("spawn_particles", {"count": 64, "pos_vs": Vector3(-18.0, 4.0, 10.0), "speed": 52.0, "spread_z": 56.0, "life": 2.4, "size": 2, "asset_id": "grizzly"})
+	_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(20.0), 1.0, 42.8)
+
+
+func _step_g12_vulkan_torture_frame() -> bool:
+	_g12_tick += 1
+	var dt: float = 1.0 / 60.0
+	_g12_ents[1]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g12_tick) * 0.55, TAU)
+	_g12_ents[2]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g12_tick) * 0.55 + 1.0, TAU)
+	_g12_env.call("push_emitter", {"pos_vs": Vector3(12.0, -60.0, 0.0), "radius": 42.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2})
+
+	# Full Torture-Frame Timeline:
+	# [1..8]:   Continuous camera orbit rotation + 6-DOF turret launch + 16 PointLights
+	# [9..26]:  Camera stops -> 0.15s Handback completes into IMPOSTOR while turret splashes into river!
+	# [27..48]: Zoom out to 0.30x Strategic Icons -> verify 9/9 Auto-Sleep <= 4 DCs & env == 0
+	# [49..86]: Zoom back to 1.0x -> un-melt + 0.15s Handback settle -> verify honest combat DC <= 14!
+	var is_turn: bool = false
+	if _g12_tick <= 8:
+		var yaw_t: float = deg_to_rad(20.0 + float(_g12_tick) * 1.5)
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), yaw_t, 1.0, 42.8)
+		is_turn = true
+	elif _g12_tick <= 26:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 1.0, 42.8)
+	elif _g12_tick <= 48:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 0.30, 42.8)
+	else:
+		_g12_rig.set_camera(Vector3(-12.0, -10.0, 0.0), deg_to_rad(32.0), 1.0, 42.8)
+
+	var tel: Dictionary = _g12_rig.render_frame(_g12_ents, _g12_light_16, dt, {"is_turning": is_turn})
+
+	if _g12_tick == 26:
+		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
+		var tort_img: Image = _g12_rig.main_viewport.get_texture().get_image()
+		tort_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage3_torture_dusk.png")
+	elif _g12_tick == 48:
+		_g12_min_strat_dc = mini(_g12_min_strat_dc, int(tel["draw_calls_total"]))
+		_g12_strat_env_dc = mini(_g12_strat_env_dc, int(tel["draw_calls_env"]))
+	elif _g12_tick == 86:
+		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
+		var rec_dc: int = int(tel["draw_calls_total"])
+		var t_item: Dictionary = _g12_env.get("debris_rig").call("get_item", _g12_turret_id)
+		_assert_true(_g12_max_combat_dc <= 14, "G12-VK Torture-Frame steady combat DCs=%d must be <= 14!" % _g12_max_combat_dc)
+		_assert_true(_g12_min_strat_dc <= 4 and _g12_strat_env_dc == 0, "G12-VK Torture-Frame 9/9 DCs=%d (env=%d) must be <= 4 / 0!" % [_g12_min_strat_dc, _g12_strat_env_dc])
+		_assert_true(bool(t_item.get("splashed_water", false)) or int(t_item.get("bounces", 0)) >= 1, "G12-VK 6-DOF turret must splash or bounce during torture run!")
+		_assert_true(int(tel["chatter_count"]) == 0, "G12-VK Torture-Frame chatter=%d must be 0!" % int(tel["chatter_count"]))
+		print("PASS G12-VK (TORTURE-FRAME): 150 units + 16 PointLights + 8/9 Refl + 80^2 Grass + 6-DOF Turret(splash=%s,bounces=%d) | CombatDC=%d<=14 | 9/9=%d(env=%d)<=4 | RecoverDC=%d | Chatter=0" % [
+			str(t_item.get("splashed_water", false)), int(t_item.get("bounces", 0)),
+			_g12_max_combat_dc, _g12_min_strat_dc, _g12_strat_env_dc, rec_dc
+		])
+		_g12_pending = false
+		_g12_rig.queue_free()
+		_finish_suite()
+		return true
+	return false

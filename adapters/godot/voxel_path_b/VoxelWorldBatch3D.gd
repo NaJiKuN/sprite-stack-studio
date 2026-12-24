@@ -17,8 +17,9 @@ extends Node3D
 
 const MAX_SHADOW_OVERSCAN_PX := 128
 const INSTANCE_STRIDE_FLOATS := 20 # 12 Transform3D + 4 Color + 4 CustomData
-const ENTITY_ID_LAYER_MASK := 2
-const MAIN_SCENE_LAYER_MASK := 1
+const MAIN_SCENE_LAYER_MASK := 1        # Visual Layer 1 (bit 0)
+const ENTITY_ID_LAYER_MASK := 2         # Visual Layer 2 (bit 1)
+const WATER_REFLECTION_LAYER_MASK := 4  # Visual Layer 3 (bit 2)
 const ENTITY_ID_MAX_SLOTS := 127
 const ENTITY_ID_SELECT_BIT := 128
 const Z_LOCAL_BIAS := -128.0 # 12-bit height covers [-128.0 .. +383.75] voxels at 0.125 step
@@ -147,31 +148,120 @@ static func quat_to_zyx_vs(q: Quaternion) -> Vector3:
 	return Vector3(yaw, pitch, roll)
 
 
-## Resolve full multi-level 6-DOF part hierarchy for an entity dict (supports `part_poses` & `recoil_by_part`).
+## Phase 5A: Signed 3-bit pivot-relative tread_mid_z encoder (`-10.0 + 3.0 * bin` covers `[-10..+11]` vox).
+static func encode_tread_mid_z_bin(mid_z_rel: float) -> int:
+	return clampi(int(round((mid_z_rel + 10.0) / 3.0)), 0, 7)
+
+
+## Auto-compute part-local tread midpoint Z from `z_min_phys` (works for BOTH bottom-pivoted & center-pivoted assets!).
+static func compute_part_default_tread_mid_z(p: Dictionary, can_dz: float) -> float:
+	var piv: Vector3 = p["pivot_xyz"]
+	var gsz: Vector3i = p["grid_size"]
+	var z_min: float = float(p.get("z_min_phys", -piv.z * can_dz))
+	var z_max: float = float(p.get("z_max_phys", (float(gsz.z) - piv.z) * can_dz))
+	return z_min + clampf(0.35 * maxf(1.0, z_max - z_min), 2.5, 9.0)
+
+
+## Phase 5A: Exact circular sweep radius around local XY pivot for spinning rotor parts.
+static func compute_part_rotor_sweep_radius(p: Dictionary) -> float:
+	var gsz: Vector3i = p["grid_size"]
+	var piv: Vector3 = p["pivot_xyz"]
+	return maxf(maxf(absf(-piv.x), absf(float(gsz.x) - piv.x)), maxf(absf(-piv.y), absf(float(gsz.y) - piv.y)))
+
+
+static func is_part_z_rotor(p: Dictionary) -> bool:
+	var mot: Dictionary = p.get("motion", {})
+	return str(mot.get("mode", "")) == "spin" and str(mot.get("axis", "z")) == "z"
+
+
+## Pack 16-bit integer into strictly orthogonal `MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(code))` (`det > 0`, 0 NaN!).
+## Layout: yaw_bkt(0..5) | tread_en(6) | tread_ph(7..8) | rotor_blur(9..12) | mid_z_signed(13..15)
+static func pack_impostor_micro_code(
+	world_yaw_rad: float,
+	tread_en: bool,
+	tread_phase: float,
+	rotor_blur: float,
+	mid_z_rel: float
+) -> int:
+	var yaw_bkt: int = int(round(fposmod(world_yaw_rad, TAU) / TAU * 64.0)) & 63
+	var ten: int = 1 if tread_en else 0
+	var tph: int = int(floor(fposmod(tread_phase, 4.0))) & 3
+	var rb: int = clampi(int(round(clampf(rotor_blur, 0.0, 1.0) * 15.0)), 0, 15)
+	var mzb: int = encode_tread_mid_z_bin(mid_z_rel)
+	return yaw_bkt | (ten << 6) | (tph << 7) | (rb << 9) | (mzb << 13)
+
+
+## Pack 10-bit OBB micro_code + hb_ease into `INSTANCE_CUSTOM.w = float(code) * 4.0 + clamp(hb_ease, 0, 1)`.
+## 100% backward-compatible when micro_code == 0 and invisible to `voxel_entity_id.gdshader`!
+static func pack_obb_micro_custom_w(
+	hb_ease: float,
+	tread_en: bool,
+	tread_phase: float,
+	rotor_blur: float,
+	mid_z_rel: float
+) -> float:
+	var ten: int = 1 if tread_en else 0
+	var tph: int = int(floor(fposmod(tread_phase, 4.0))) & 3
+	var rb: int = clampi(int(round(clampf(rotor_blur, 0.0, 1.0) * 15.0)), 0, 15)
+	var mzb: int = encode_tread_mid_z_bin(mid_z_rel)
+	var code10: int = ten | (tph << 1) | (rb << 3) | (mzb << 7)
+	return float(code10) * 4.0 + clampf(hb_ease, 0.0, 1.0)
+
+
+## Resolve full multi-level 6-DOF part hierarchy for an entity dict.
+## Supports `part_poses` (incl. `linear_offset_vs`), `recoil_by_part`, `only_part_id` (detached 6-DOF parts),
+## and `hidden_parts` (omitting blown-off parts on wrecks while keeping remaining parts anchored).
 static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> Array[Dictionary]:
 	var parts: Array = decoded.get("parts", [])
 	var n: int = parts.size()
-	var resolved: Array[Dictionary] = []
-	resolved.resize(n)
+	var full_resolved: Array[Dictionary] = []
+	full_resolved.resize(n)
 
 	var root_pos: Vector3 = entity.get("pos_vs", Vector3.ZERO)
 	var root_q: Quaternion = (entity.get("quat_vs", Quaternion.IDENTITY) as Quaternion).normalized()
 	var sc: float = maxf(0.05, float(entity.get("scale", 1.0)))
 	var part_poses: Dictionary = entity.get("part_poses", {})
 	var recoil_map: Dictionary = entity.get("recoil_by_part", {})
+	var only_part_id: String = str(entity.get("only_part_id", ""))
+	var hidden_arr: Array = entity.get("hidden_parts", [])
+	var hidden_set: Dictionary = {}
+	for hp in hidden_arr:
+		hidden_set[str(hp)] = true
 
+	var out: Array[Dictionary] = []
 	for pi in range(n):
 		var p: Dictionary = parts[pi]
 		var pid: String = str(p["id"])
-		var pidx: int = int(p.get("parent_idx", -1))
+		var pose: Dictionary = part_poses.get(pid, {})
 
+		if not only_part_id.is_empty():
+			if pid != only_part_id:
+				continue
+			# Detached single-part mode: render strictly around part's own pivot_xyz (ignore attach_xyz & parent!)
+			var q_single: Quaternion = root_q
+			if pose.has("world_quat_vs"):
+				q_single = (pose["world_quat_vs"] as Quaternion).normalized()
+			var lin_off_s: Vector3 = (pose.get("linear_offset_vs", Vector3.ZERO) as Vector3) * sc
+			var ypr_s: Vector3 = quat_to_zyx_vs(q_single)
+			out.append({
+				"part": p,
+				"part_idx": pi,
+				"pose": pose,
+				"world_pos": root_pos + lin_off_s,
+				"world_quat": q_single,
+				"world_yaw_rad": ypr_s.x,
+				"world_pitch_rad": ypr_s.y,
+				"world_roll_rad": ypr_s.z,
+			})
+			return out
+
+		var pidx: int = int(p.get("parent_idx", -1))
 		var p_pos: Vector3 = root_pos
 		var p_q: Quaternion = root_q
-		if pidx >= 0 and pidx < pi and not resolved[pidx].is_empty():
-			p_pos = resolved[pidx]["world_pos"]
-			p_q = resolved[pidx]["world_quat"]
+		if pidx >= 0 and pidx < pi and not full_resolved[pidx].is_empty():
+			p_pos = full_resolved[pidx]["world_pos"]
+			p_q = full_resolved[pidx]["world_quat"]
 
-		var pose: Dictionary = part_poses.get(pid, {})
 		var q_world: Quaternion
 		if pose.has("world_quat_vs"):
 			# Pre-stabilized world quaternion (e.g., Zero-Gimbal-Drift 80% Turret Gyro-Stabilizer!)
@@ -195,17 +285,23 @@ static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> A
 				var off_px: float = float(rec_v.get("offset_px", 0.0)) * sc
 				rec_local = Vector3(0.0, -off_px, 0.0) # -Y bore recoil in VoxelStack convention
 
-		var w_pos: Vector3 = resolve_child_world_pos_vs(p_pos, p_q, q_world, att, rec_local)
+		var lin_off: Vector3 = (pose.get("linear_offset_vs", Vector3.ZERO) as Vector3) * sc
+		var w_pos: Vector3 = resolve_child_world_pos_vs(p_pos, p_q, q_world, att, rec_local) + lin_off
 		var ypr: Vector3 = quat_to_zyx_vs(q_world)
-		resolved[pi] = {
+		var entry := {
 			"part": p,
+			"part_idx": pi,
+			"pose": pose,
 			"world_pos": w_pos,
 			"world_quat": q_world,
 			"world_yaw_rad": ypr.x,
 			"world_pitch_rad": ypr.y,
 			"world_roll_rad": ypr.z,
 		}
-	return resolved
+		full_resolved[pi] = entry
+		if not hidden_set.has(pid):
+			out.append(entry)
+	return out
 
 
 ## Gate 3.3 Asymmetric Shadow Overscan & Sunward Frustum Culling Bounds (matches WebGL2 identically).
@@ -288,16 +384,27 @@ static func push_multimesh_buffer_20f(mm: MultiMesh, count: int, buf: PackedFloa
 		RenderingServer.multimesh_set_buffer(mm.get_rid(), buf)
 
 
-static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: float, elev_rad: float) -> Dictionary:
+static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: float, elev_rad: float, use_rotor_sweep: bool = false) -> Dictionary:
 	var gsz: Vector3i = p["grid_size"]
 	var piv: Vector3 = p["pivot_xyz"]
 	var sin_e: float = sin(elev_rad)
 	var cos_e: float = cos(elev_rad)
+	var zs: Array[float] = [-piv.z * can_dz, (float(gsz.z) - piv.z) * can_dz]
+	if use_rotor_sweep:
+		var r_sweep: float = compute_part_rotor_sweep_radius(p)
+		var z_ext: float = maxf(absf(zs[0]), absf(zs[1]))
+		var half_x_r: float = ceil(r_sweep) + 2.0
+		var half_y_r: float = ceil(r_sweep * sin_e + z_ext * cos_e) + 2.0
+		return {
+			"cell_w": maxi(4, int(half_x_r * 2.0)),
+			"cell_h": maxi(4, int(half_y_r * 2.0)),
+			"center_x": half_x_r,
+			"center_y": half_y_r,
+		}
 	var cy: float = cos(rel_yaw_rad)
 	var sy: float = sin(rel_yaw_rad)
 	var xs: Array[float] = [-piv.x, float(gsz.x) - piv.x]
 	var ys: Array[float] = [-piv.y, float(gsz.y) - piv.y]
-	var zs: Array[float] = [-piv.z * can_dz, (float(gsz.z) - piv.z) * can_dz]
 	var min_x: float = 1e9; var max_x: float = -1e9
 	var min_y: float = 1e9; var max_y: float = -1e9
 	for lx in xs:
@@ -812,14 +919,21 @@ func _ensure_obb_batches(asset_id: String, decoded: Dictionary) -> void:
 		var p: Dictionary = parts[pi]
 		var gsz: Vector3i = p["grid_size"]
 		var piv: Vector3 = p["pivot_xyz"]
-		var box_offset_gd := Vector3(
-			float(gsz.x) * 0.5 - piv.x,
-			(float(gsz.z) * 0.5 - piv.z) * can_dz,
-			float(gsz.y) * 0.5 - piv.y
-		)
-
+		var is_z_rotor: bool = is_part_z_rotor(p)
+		var r_sweep: float = compute_part_rotor_sweep_radius(p) if is_z_rotor else 0.0
+		var box_offset_gd: Vector3
 		var box := BoxMesh.new()
-		box.size = Vector3(float(gsz.x), float(gsz.z) * can_dz, float(gsz.y))
+		if is_z_rotor:
+			# Pivot-centered D_sweep BoxMesh so tilted 6-DOF rotor blur discs never clip to a blade strip!
+			box_offset_gd = Vector3(0.0, (float(gsz.z) * 0.5 - piv.z) * can_dz, 0.0)
+			box.size = Vector3(2.0 * r_sweep, maxf(float(gsz.z) * can_dz, 4.0), 2.0 * r_sweep)
+		else:
+			box_offset_gd = Vector3(
+				float(gsz.x) * 0.5 - piv.x,
+				(float(gsz.z) * 0.5 - piv.z) * can_dz,
+				float(gsz.y) * 0.5 - piv.y
+			)
+			box.size = Vector3(float(gsz.x), float(gsz.z) * can_dz, float(gsz.y))
 
 		var mat := ShaderMaterial.new()
 		if _raymarch_shader != null:
@@ -836,6 +950,7 @@ func _ensure_obb_batches(asset_id: String, decoded: Dictionary) -> void:
 		mat.set_shader_parameter("canonical_dz", can_dz)
 		mat.set_shader_parameter("interior_rgb", Vector3(p["interior_rgb"].r, p["interior_rgb"].g, p["interior_rgb"].b))
 		mat.set_shader_parameter("u_reversed_z", _is_reversed_z)
+		mat.set_shader_parameter("u_rotor_sweep_radius", r_sweep)
 		if mat_lut.size() == 16:
 			mat.set_shader_parameter("material_lut", mat_lut)
 		box.material = mat
@@ -875,7 +990,226 @@ func _ensure_obb_batches(asset_id: String, decoded: Dictionary) -> void:
 			mmi_id.material_override = mat_id
 			add_child(mmi_id)
 
-		_obb_batches[key] = {"mmi": mmi, "mmi_id": mmi_id, "mm": mm, "mat": mat, "mat_id": mat_id}
+		_obb_batches[key] = {
+			"mmi": mmi, "mmi_id": mmi_id, "mm": mm, "mat": mat, "mat_id": mat_id,
+			"box": box, "is_rotor_sweep": is_z_rotor, "r_sweep": r_sweep,
+			"mmi_refl": null, "mm_refl": null, "mat_refl": null,
+			"part": p, "can_dz": can_dz, "mat_lut": mat_lut,
+		}
+
+
+## Lazy upgrade if `rotor_blur` is passed dynamically on a part not statically tagged `motion.mode == "spin"`.
+func _upgrade_obb_batch_to_rotor_sweep(key: String) -> void:
+	if not _obb_batches.has(key):
+		return
+	var rec: Dictionary = _obb_batches[key]
+	if bool(rec.get("is_rotor_sweep", false)):
+		return
+	var p: Dictionary = rec["part"]
+	var gsz: Vector3i = p["grid_size"]
+	var piv: Vector3 = p["pivot_xyz"]
+	var can_dz: float = float(rec["can_dz"])
+	var r_sweep: float = compute_part_rotor_sweep_radius(p)
+	var box_offset_gd := Vector3(0.0, (float(gsz.z) * 0.5 - piv.z) * can_dz, 0.0)
+	var box: BoxMesh = rec["box"]
+	box.size = Vector3(2.0 * r_sweep, maxf(float(gsz.z) * can_dz, 4.0), 2.0 * r_sweep)
+	(rec["mat"] as ShaderMaterial).set_shader_parameter("box_center_offset_gd", box_offset_gd)
+	(rec["mat"] as ShaderMaterial).set_shader_parameter("u_rotor_sweep_radius", r_sweep)
+	if rec["mat_id"] != null:
+		(rec["mat_id"] as ShaderMaterial).set_shader_parameter("box_center_offset_gd", box_offset_gd)
+	if rec["mat_refl"] != null:
+		(rec["mat_refl"] as ShaderMaterial).set_shader_parameter("box_center_offset_gd", box_offset_gd)
+		(rec["mat_refl"] as ShaderMaterial).set_shader_parameter("u_rotor_sweep_radius", r_sweep)
+	rec["is_rotor_sweep"] = true
+	rec["r_sweep"] = r_sweep
+
+
+func _ensure_refl_obb_batch(key: String) -> Dictionary:
+	var rec: Dictionary = _obb_batches[key]
+	if rec["mmi_refl"] != null:
+		return rec
+	var p: Dictionary = rec["part"]
+	var gsz: Vector3i = p["grid_size"]
+	var piv: Vector3 = p["pivot_xyz"]
+	var can_dz: float = float(rec["can_dz"])
+	var mat_lut: Array = rec["mat_lut"]
+	var mat_refl := ShaderMaterial.new()
+	if _raymarch_shader != null:
+		mat_refl.shader = _raymarch_shader
+	mat_refl.set_shader_parameter("grid_tex3d", p["grid_tex3d"])
+	mat_refl.set_shader_parameter("skin_tex0", p["skin_tex0"])
+	mat_refl.set_shader_parameter("skin_tex1", p["skin_tex1"])
+	mat_refl.set_shader_parameter("grid_mode", int(p["grid_mode"]))
+	mat_refl.set_shader_parameter("grid_dims", gsz)
+	mat_refl.set_shader_parameter("pivot_grid", piv)
+	mat_refl.set_shader_parameter("box_center_offset_gd", (rec["mat"] as ShaderMaterial).get_shader_parameter("box_center_offset_gd"))
+	mat_refl.set_shader_parameter("canonical_dz", can_dz)
+	mat_refl.set_shader_parameter("interior_rgb", Vector3(p["interior_rgb"].r, p["interior_rgb"].g, p["interior_rgb"].b))
+	mat_refl.set_shader_parameter("u_reversed_z", _is_reversed_z)
+	mat_refl.set_shader_parameter("u_reflection_pass", true)
+	mat_refl.set_shader_parameter("u_rotor_sweep_radius", float(rec["r_sweep"]))
+	if mat_lut.size() == 16:
+		mat_refl.set_shader_parameter("material_lut", mat_lut)
+
+	var mm_refl := MultiMesh.new()
+	mm_refl.transform_format = MultiMesh.TRANSFORM_3D
+	mm_refl.use_colors = true
+	mm_refl.use_custom_data = true
+	mm_refl.mesh = rec["box"]
+	mm_refl.custom_aabb = AABB(Vector3(-4096.0, -512.0, -4096.0), Vector3(8192.0, 1024.0, 8192.0))
+	mm_refl.instance_count = 0
+
+	var mmi_refl := MultiMeshInstance3D.new()
+	mmi_refl.name = "OBBRefl_%s" % key.replace("|", "_")
+	mmi_refl.layers = WATER_REFLECTION_LAYER_MASK
+	mmi_refl.ignore_occlusion_culling = true
+	mmi_refl.visible = false
+	mmi_refl.multimesh = mm_refl
+	mmi_refl.material_override = mat_refl
+	add_child(mmi_refl)
+	rec["mmi_refl"] = mmi_refl
+	rec["mm_refl"] = mm_refl
+	rec["mat_refl"] = mat_refl
+	return rec
+
+
+## Phase 5C (8/9 Water Reflections): Populate Layer-3 (`WATER_REFLECTION_LAYER_MASK = 4`) mirror OBBs
+## for visible `has_true_underside == 1` parts above `water_level_z` using Water-Proximity Culling!
+## Returns real active reflection Draw Call count.
+func update_water_reflections(
+	entities: Array,
+	refl_cam: Dictionary,
+	lighting: Dictionary,
+	water_level_z: float,
+	water_bbox_xy: Rect2 = Rect2(-512.0, -512.0, 1024.0, 1024.0),
+	terrain_node: Node = null
+) -> int:
+	if icon_melt_raw >= 1.0 or water_level_z <= -900.0:
+		for rec in _obb_batches.values():
+			if rec["mmi_refl"] != null:
+				(rec["mmi_refl"] as MultiMeshInstance3D).visible = false
+		return 0
+
+	var cam_center_vs: Vector3 = refl_cam.get("center_vs", Vector3.ZERO)
+	var cam_yaw_rad: float = float(refl_cam.get("yaw_rad", 0.0))
+	var elev_rad: float = float(refl_cam.get("elev_rad", deg_to_rad(camera_elevation_deg)))
+	var art_w: int = int(refl_cam.get("art_w", 480))
+	var art_h: int = int(refl_cam.get("art_h", 270))
+	var depth_range: Vector2 = refl_cam.get("depth_range", Vector2(-1536.0, 511.0))
+
+	var sin_e: float = maxf(0.15, sin(elev_rad))
+	var cos_e: float = cos(elev_rad)
+	var cot_e: float = cos_e / sin_e
+	var cy: float = cos(cam_yaw_rad)
+	var sy: float = sin(cam_yaw_rad)
+	var cam_right_vs := Vector3(cy, -sy, 0.0)
+	var cam_horiz_f := Vector2(sy, cy)
+	var cam_to_cam_m := Vector3(sy * cos_e, cy * cos_e, -sin_e).normalized()
+	var has_flood_fn: bool = terrain_node != null and terrain_node.has_method("is_flooded")
+	var sun_az_rad: float = deg_to_rad(float(lighting.get("sun_az_deg", sun_azimuth_deg)))
+	var sun_el_rad: float = deg_to_rad(clampf(float(lighting.get("sun_el_deg", sun_elevation_deg)), 28.0, 85.0))
+	var sun_vr_az: float = sun_az_rad + cam_yaw_rad
+	var sun_dir_vr := Vector3(cos(sun_el_rad) * cos(sun_vr_az), cos(sun_el_rad) * sin(sun_vr_az), sin(sun_el_rad)).normalized()
+
+	var refl_buckets: Dictionary = {}
+	var view_hw: float = float(art_w) * 0.5
+	var view_hh: float = float(art_h) * 0.5
+	var model_scale_mul: float = lerpf(1.0, 0.72, icon_melt_u) if icon_melt_u > 0.001 else 1.0
+
+	for ent in entities:
+		var aid: String = str(ent.get("asset_id", "default"))
+		if not _assets.has(aid):
+			continue
+		var decoded: Dictionary = _assets[aid]
+		if not bool(decoded.get("has_true_underside", false)) and not bool(ent.get("force_water_reflection", false)):
+			continue
+		var can_dz: float = float(decoded.get("canonical_dz", 1.0))
+		var sc: float = maxf(0.05, float(ent.get("scale", 1.0))) * model_scale_mul
+		var use_team: float = 1.0 if bool(ent.get("use_team", false)) else 0.0
+		var team_c: Color = ent.get("team_color", Color(0.18, 0.77, 0.84, 1.0))
+		var team_packed := Color(team_c.r, team_c.g, team_c.b, use_team)
+		var ent_has_tread: bool = ent.has("tread_phase")
+		var ent_tread_ph: float = float(ent.get("tread_phase", 0.0))
+
+		var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, ent)
+		for node in hier:
+			var p: Dictionary = node["part"]
+			var pi: int = int(node["part_idx"])
+			var pose: Dictionary = node["pose"]
+			var gsz: Vector3i = p["grid_size"]
+			var piv: Vector3 = p["pivot_xyz"]
+			var w_pos: Vector3 = node["world_pos"]
+			var z_top_w: float = w_pos.z + (float(gsz.z) - piv.z) * can_dz * sc
+			if z_top_w <= water_level_z + 0.15:
+				continue
+			# Stage-1 Water-Proximity Culling (fast water bbox + exact O(1) projected-reflection footprint check!)
+			var part_r_xy: float = 0.5 * Vector2(float(gsz.x), float(gsz.y)).length() * sc
+			var z_mid_above: float = maxf(0.0, 0.5 * (maxf(water_level_z, w_pos.z) + z_top_w) - water_level_z)
+			var proj_w: Vector2 = Vector2(w_pos.x, w_pos.y) + cam_horiz_f * (z_mid_above * cot_e)
+			if not water_bbox_xy.grow(part_r_xy + 8.0).has_point(proj_w):
+				continue
+			if has_flood_fn:
+				var probe_r: float = maxf(10.0, part_r_xy)
+				var touches_water: bool = (
+					bool(terrain_node.call("is_flooded", proj_w.x, proj_w.y))
+					or bool(terrain_node.call("is_flooded", proj_w.x + probe_r, proj_w.y))
+					or bool(terrain_node.call("is_flooded", proj_w.x - probe_r, proj_w.y))
+					or bool(terrain_node.call("is_flooded", proj_w.x, proj_w.y + probe_r))
+					or bool(terrain_node.call("is_flooded", proj_w.x, proj_w.y - probe_r))
+				)
+				if not touches_water:
+					continue
+			# Screen-space cull mirrored point `(x, y, 2*water_z - z)` against main view
+			var mirr_pos := Vector3(w_pos.x, w_pos.y, 2.0 * water_level_z - w_pos.z)
+			var rad: float = 0.5 * Vector3(float(gsz.x), float(gsz.y), float(gsz.z) * can_dz).length() * sc
+			var cull_m: Dictionary = _VoxelAtlasLRU.cull_part_two_stage(
+				mirr_pos, rad, rad + 8.0, rad + 8.0,
+				Vector2(cam_center_vs.x, cam_center_vs.y), cam_yaw_rad, elev_rad, view_hw, view_hh
+			)
+			if not bool(cull_m["visible"]):
+				continue
+
+			var bkey := "%s|%d" % [aid, pi]
+			if not refl_buckets.has(bkey):
+				refl_buckets[bkey] = []
+			var r_blur: float = clampf(float(pose.get("rotor_blur", 0.0)), 0.0, 1.0)
+			if r_blur > 0.01:
+				_upgrade_obb_batch_to_rotor_sweep(bkey)
+			var p_has_tread: bool = pose.has("tread_phase") or ent_has_tread
+			var p_tread_ph: float = float(pose.get("tread_phase", ent_tread_ph))
+			var mid_z_rel: float = float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz)))
+			var cw_w: float = pack_obb_micro_custom_w(1.0, p_has_tread, p_tread_ph, r_blur, mid_z_rel)
+			var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
+			var gd_basis := Basis(vsvox_to_godot_quat(node["world_quat"])).scaled(Vector3.ONE * sc)
+			refl_buckets[bkey].append({
+				"xform": Transform3D(gd_basis, gd_pos),
+				"col": team_packed,
+				"custom": Color(0.0, -1.0, 1.0, cw_w),
+			})
+
+	var dc_refl: int = 0
+	var dummy_shd := {"k_throw_world": Vector2.ZERO, "uv_xform": Vector4(0.002, 0.003, 0.5, 0.5)}
+	for bkey in _obb_batches.keys():
+		var arr: Array = refl_buckets.get(bkey, [])
+		var cnt: int = arr.size()
+		if cnt == 0:
+			if _obb_batches[bkey]["mmi_refl"] != null:
+				(_obb_batches[bkey]["mmi_refl"] as MultiMeshInstance3D).visible = false
+			continue
+		var rec: Dictionary = _ensure_refl_obb_batch(bkey)
+		var buf := PackedFloat32Array()
+		buf.resize(cnt * INSTANCE_STRIDE_FLOATS)
+		for i in range(cnt):
+			var it: Dictionary = arr[i]
+			write_instance_20f(buf, i, it["xform"], it["col"], it["custom"])
+		push_multimesh_buffer_20f(rec["mm_refl"], cnt, buf)
+		(rec["mmi_refl"] as MultiMeshInstance3D).visible = true
+		dc_refl += 1
+		var mref: ShaderMaterial = rec["mat_refl"]
+		_sync_shader_params(mref, cam_center_vs, cam_right_vs, cam_to_cam_m, cam_yaw_rad, elev_rad, depth_range, sun_dir_vr, lighting, dummy_shd)
+		mref.set_shader_parameter("u_reflection_pass", true)
+		mref.set_shader_parameter("u_water_clip_z", water_level_z)
+	return dc_refl
 
 
 ## Full Hybrid Frame Update: Frustum Culling -> LRU Impostor/Shadow -> Handback -> RD Compute -> MultiMesh Bulk Push.
@@ -1010,23 +1344,32 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		var ent_eid_byte: int = -1
 		var eid_norm: float = 0.0
 
+		var ent_has_tread: bool = ent.has("tread_phase")
+		var ent_tread_ph: float = float(ent.get("tread_phase", 0.0))
+		var ent_force_rm: bool = bool(ent.get("force_raymarch", false))
 		var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, ent)
-		for pi in range(hier.size()):
-			var node: Dictionary = hier[pi]
+		for hi in range(hier.size()):
+			var node: Dictionary = hier[hi]
 			var p: Dictionary = node["part"]
+			var pi: int = int(node["part_idx"])
+			var pose: Dictionary = node["pose"]
 			var gsz: Vector3i = p["grid_size"]
 			var w_pos: Vector3 = node["world_pos"]
-			var rad: float = 0.5 * Vector3(float(gsz.x), float(gsz.y), float(gsz.z) * can_dz).length() * sc
-			var cell_hw: float = 0.5 * (Vector2(float(gsz.x), float(gsz.y)).length() + 4.0) * sc
-			var cell_hh: float = 0.5 * (Vector2(float(gsz.x), float(gsz.y)).length() * sin_e + float(gsz.z) * can_dz * cos_e + 6.0) * sc
+			var r_blur: float = clampf(float(pose.get("rotor_blur", 0.0)), 0.0, 1.0)
+			var use_rotor_sweep: bool = r_blur > 0.01 or is_part_z_rotor(p)
+			var eff_xy_ext: float = (2.0 * compute_part_rotor_sweep_radius(p)) if use_rotor_sweep else Vector2(float(gsz.x), float(gsz.y)).length()
+			var rad: float = 0.5 * Vector3(eff_xy_ext, eff_xy_ext, float(gsz.z) * can_dz).length() * sc
+			var cell_hw: float = 0.5 * (eff_xy_ext + 4.0) * sc
+			var cell_hh: float = 0.5 * (eff_xy_ext * sin_e + float(gsz.z) * can_dz * cos_e + 6.0) * sc
 
-			# Shadow Pass sunward frustum culling + Sun-Relative R8 Shadow Atlas LRU
+			# Shadow Pass sunward frustum culling + Sun-Relative R8 Shadow Atlas LRU (respects cast_shadow: false!)
+			var casts_shd: bool = bool(pose.get("cast_shadow", ent.get("cast_shadow", true)))
 			var sun_exp: Vector2 = shadow_layout["sunward_expand"]
 			var shd_cull: Dictionary = _VoxelAtlasLRU.cull_part_two_stage(
 				w_pos, rad, cell_hw, cell_hh, Vector2(cam_center_vs.x, cam_center_vs.y),
 				cam_yaw_rad, elev_rad, view_hw, view_hh, sun_exp.x, sun_exp.x, sun_exp.y, sun_exp.y
 			)
-			if bool(shd_cull["visible"]):
+			if casts_shd and bool(shd_cull["visible"]):
 				var is_elev: bool = int(ent.get("caster_layer", p["caster_layer_default"])) == 1
 				var alt_world: float = (w_pos.z + 2.0) if is_elev else 0.0
 				var sun_rel_yaw: float = float(node["world_yaw_rad"]) - sun_az_rad
@@ -1096,18 +1439,20 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var qf: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(rel_yaw, n_facings)
 			var snapped_world_yaw: float = float(qf["snapped_rad"]) - cam_yaw_rad
 			var imp_key: String = _VoxelAtlasLRU.make_impostor_key(aid, str(p["id"]), int(qf["idx"]), elev_deg)
+			if use_rotor_sweep and not is_part_z_rotor(p):
+				imp_key += "|rs"
 
 			var cut_active: bool = (cut_z >= 0.0 and cut_z < float(gsz.z))
 			var restack_active: bool = restack_sp < 0.999
 			var tilt_mag: float = maxf(absf(float(node["world_pitch_rad"])), absf(float(node["world_roll_rad"])))
 
 			var slot = null
-			if (not force_raymarch) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= deg_to_rad(0.35)):
+			if (not force_raymarch) and (not ent_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= deg_to_rad(0.35)):
 				var existing = impostor_lru.peek(imp_key)
 				if existing != null:
 					slot = impostor_lru.acquire(imp_key, float(existing["cell_w"]), float(existing["cell_h"]))["slot"]
 				elif not suppress_new_bakes:
-					var ib: Dictionary = compute_impostor_bounds(p, can_dz, float(qf["snapped_rad"]), elev_rad)
+					var ib: Dictionary = compute_impostor_bounds(p, can_dz, float(qf["snapped_rad"]), elev_rad, use_rotor_sweep)
 					var acq: Dictionary = impostor_lru.acquire(imp_key, float(ib["cell_w"]), float(ib["cell_h"]))
 					if str(acq["status"]) == "bake_now":
 						slot = acq["slot"]
@@ -1133,12 +1478,16 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 
 			var inst_key := "%s|%s" % [ent_id_str, str(p["id"])]
 			var hb: Dictionary = handback.step(
-				inst_key, dt_sec, force_raymarch or cam_turning,
+				inst_key, dt_sec, force_raymarch or ent_force_rm or cam_turning,
 				float(node["world_yaw_rad"]), float(node["world_pitch_rad"]), float(node["world_roll_rad"]),
 				cut_active, restack_active, slot != null, snapped_world_yaw, node["world_quat"]
 			)
 			ease_sum += float(hb["ease"])
 			ease_cnt += 1
+
+			var p_has_tread: bool = pose.has("tread_phase") or ent_has_tread
+			var p_tread_ph: float = float(pose.get("tread_phase", ent_tread_ph))
+			var mid_z_rel: float = float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz)))
 
 			if int(hb["mode"]) == _VoxelHandback.MODE_IMPOSTOR and slot != null:
 				parts_impostor += 1
@@ -1149,8 +1498,9 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
 				var cw_sc: float = float(slot["cell_w"]) * sc
 				var ch_sc: float = float(slot["cell_h"]) * sc
-				# Camera-aligned screen-facing billboard basis matching orthographic projection exactly
-				var quad_basis := Basis(cam_right_gd * cw_sc, cam_up_gd * ch_sc, cam_fwd_gd)
+				# Strictly orthogonal MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(code_16bit)) -> det > 0, 0 NaN!
+				var micro_code: int = pack_impostor_micro_code(snapped_world_yaw, p_has_tread, p_tread_ph, r_blur, mid_z_rel)
+				var quad_basis := Basis(cam_right_gd * cw_sc, cam_up_gd * ch_sc, cam_fwd_gd * (1.0 + float(micro_code)))
 				var signed_uv_w: float = (float(slot["cell_w"]) * inv_p) * (1.0 if use_team > 0.5 else -1.0)
 				imp_buckets[page_id].append({
 					"xform": Transform3D(quad_basis, gd_pos),
@@ -1166,13 +1516,16 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				else:
 					parts_raymarch += 1
 				var bkey := "%s|%d" % [aid, pi]
+				if r_blur > 0.01:
+					_upgrade_obb_batch_to_rotor_sweep(bkey)
 				var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
 				var rq_vs: Quaternion = hb["render_quat_vs"]
 				var gd_basis := Basis(vsvox_to_godot_quat(rq_vs)).scaled(Vector3.ONE * sc)
+				var custom_w: float = pack_obb_micro_custom_w(float(hb["ease"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel)
 				obb_buckets[bkey].append({
 					"xform": Transform3D(gd_basis, gd_pos),
 					"col": team_packed,
-					"custom": Color(eid_norm, cut_z if cut_active else -1.0, restack_sp, float(hb["ease"])),
+					"custom": Color(eid_norm, cut_z if cut_active else -1.0, restack_sp, custom_w),
 				})
 
 	# Periodic O(active) cleanup of destroyed units in HandbackController & EntityID Slot Pool
@@ -1278,6 +1631,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		"imp_lru_hit_rate": float(imp_tel["hit_rate"]),
 		"imp_lru_bakes": int(imp_tel["bakes"]),
 		"shd_lru_bakes": int(shd_tel["bakes"]),
+		"shadow_quads_submitted": shd_quad_count,
 		"chatter_count": int(handback.total_chatter_events),
 		"eid_slots_used": _eid_slot_by_ent.size(),
 		"eid_overflow_count": int(eid_overflow_box[0]),
@@ -1287,6 +1641,43 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		"shadow_layout": shadow_layout,
 	}
 	return last_telemetry
+
+
+## Pack dynamic battle point lights (<=32) into two 32-element Vector4 arrays for .gdshader UBOs.
+static func pack_point_lights_ubo(lighting: Dictionary) -> Dictionary:
+	var raw_lights: Array = lighting.get("point_lights", [])
+	var cnt: int = mini(32, raw_lights.size())
+	var pos_r: Array[Vector4] = []
+	var col_i: Array[Vector4] = []
+	pos_r.resize(32)
+	col_i.resize(32)
+	for i in range(32):
+		if i < cnt:
+			var l: Dictionary = raw_lights[i]
+			var p: Vector3 = l.get("pos_vs", Vector3.ZERO)
+			var r: float = maxf(1.0, float(l.get("radius", 48.0)))
+			var c_raw = l.get("color", Color(1.0, 0.72, 0.32, 1.0))
+			var cr: float = c_raw.r if c_raw is Color else float(c_raw.x)
+			var cg: float = c_raw.g if c_raw is Color else float(c_raw.y)
+			var cb: float = c_raw.b if c_raw is Color else float(c_raw.z)
+			var inten: float = maxf(0.0, float(l.get("intensity", 1.2)))
+			pos_r[i] = Vector4(p.x, p.y, p.z, r)
+			col_i[i] = Vector4(cr, cg, cb, inten)
+		else:
+			pos_r[i] = Vector4.ZERO
+			col_i[i] = Vector4.ZERO
+	return {"count": cnt, "pos_r": pos_r, "col_i": col_i}
+
+
+static func sync_point_lights_to_material(mat: ShaderMaterial, lighting: Dictionary) -> void:
+	if mat == null:
+		return
+	var packed: Dictionary = pack_point_lights_ubo(lighting)
+	mat.set_shader_parameter("shading_bands", int(lighting.get("shading_bands", 0)))
+	mat.set_shader_parameter("point_light_count", int(packed["count"]))
+	if int(packed["count"]) > 0:
+		mat.set_shader_parameter("point_lights_pos_r", packed["pos_r"])
+		mat.set_shader_parameter("point_lights_col_i", packed["col_i"])
 
 
 func _sync_shader_params(
@@ -1316,6 +1707,7 @@ func _sync_shader_params(
 	mat.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
 	mat.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
 	mat.set_shader_parameter("debug_tint_mode", debug_tint_mode)
+	sync_point_lights_to_material(mat, lighting)
 
 
 func _sync_id_params(mat_id: ShaderMaterial, cam_center_vs: Vector3, cam_to_cam_vs: Vector3, elev_rad: float, depth_range: Vector2) -> void:
