@@ -17,6 +17,7 @@ extends Control
 
 const _VoxelWorldBatch3D := preload("VoxelWorldBatch3D.gd")
 const _VoxelOutlineCompositor := preload("VoxelOutlineCompositor.gd")
+const _VoxelEnvironmentModule := preload("VoxelEnvironmentModule.gd")
 
 const CAM_DIST := 512.0
 const CAM_NEAR := 1.0
@@ -67,6 +68,8 @@ var cam_elev_deg: float = 42.8
 var cam_zoom: float = 1.0
 
 var _shared_world: World3D = null
+var _viewport_holder: Control = null
+var _env_module: Node = null
 var _terrain: MeshInstance3D = null
 var _terrain_id_mirror: MeshInstance3D = null
 var _terrain_mat: ShaderMaterial = null
@@ -97,6 +100,7 @@ func ensure_initialized() -> void:
 	holder.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(holder)
+	_viewport_holder = holder
 
 	_logical_vp_sz = _compute_viewport_px_size()
 	var init_sz: Vector2i = Vector2i(_logical_vp_sz.x + 2, _logical_vp_sz.y + 2) if enable_texel_snap else _logical_vp_sz
@@ -207,11 +211,48 @@ func add_world_node(node: Node3D, layer_mask: int = 1) -> void:
 		main_viewport.add_child(node)
 
 
-## Keep the Layer-2 Terrain EntityID mirror synchronized after any `terrain.rebuild_mesh()` call.
+## Opt-in single-line activation for Phase 5 Living-World Environment (`VoxelEnvironmentModule.gd`).
+func enable_environment(cfg: Dictionary = {}) -> Node:
+	ensure_initialized()
+	if _env_module != null and is_instance_valid(_env_module):
+		_env_module.queue_free()
+	_env_module = _VoxelEnvironmentModule.new()
+	_env_module.name = "VoxelEnvironmentModule"
+	add_child(_env_module)
+	_env_module.call("setup", self, cfg)
+	_sync_cameras()
+	return _env_module
+
+
+func get_environment_module() -> Node:
+	return _env_module
+
+
+## Keep the Layer-2 Terrain EntityID mirror & GPU height texture synchronized after any `rebuild_mesh()`.
 func sync_terrain_mesh(_new_mesh: Mesh = null) -> void:
 	if _terrain != null and is_instance_valid(_terrain) and _terrain_id_mirror != null and is_instance_valid(_terrain_id_mirror):
 		_terrain_id_mirror.mesh = _terrain.mesh
 		_terrain_id_mirror.transform = _terrain.transform
+		_terrain_id_mirror.custom_aabb = _terrain.custom_aabb
+	_bind_terrain_height_tex()
+
+
+func _bind_terrain_height_tex() -> void:
+	if _terrain == null or not is_instance_valid(_terrain) or _terrain_mat == null:
+		return
+	if not _terrain.has_method("get_height_texture") or not _terrain.has_method("get_terrain_grid_info"):
+		return
+	var htex: Texture2D = _terrain.call("get_height_texture")
+	var ginfo: Dictionary = _terrain.call("get_terrain_grid_info")
+	var has_tex: bool = htex != null
+	for m in [_terrain_mat, _terrain_id_mat]:
+		if m == null:
+			continue
+		m.set_shader_parameter("has_height_tex", has_tex)
+		if has_tex:
+			m.set_shader_parameter("terrain_height_tex", htex)
+			m.set_shader_parameter("terrain_grid_info", ginfo["info_vec4"])
+			m.set_shader_parameter("terrain_grid_d", float(ginfo["grid_d_m1"]))
 
 
 ## Attach a HeightMapTerrain (or any MeshInstance3D ground mesh): applies terrain_pixel.gdshader,
@@ -252,11 +293,19 @@ func attach_terrain(terrain: MeshInstance3D) -> void:
 	_terrain_id_mirror.layers = 2
 	_terrain_id_mirror.mesh = terrain.mesh
 	_terrain_id_mirror.transform = terrain.transform
+	_terrain_id_mirror.custom_aabb = terrain.custom_aabb
 	_terrain_id_mirror.material_override = _terrain_id_mat
 	main_viewport.add_child(_terrain_id_mirror)
 	if terrain.has_signal("mesh_rebuilt") and not terrain.is_connected("mesh_rebuilt", Callable(self, "sync_terrain_mesh")):
 		terrain.connect("mesh_rebuilt", Callable(self, "sync_terrain_mesh"))
+	if terrain.has_signal("height_field_updated") and not terrain.is_connected("height_field_updated", Callable(self, "_on_terrain_height_updated")):
+		terrain.connect("height_field_updated", Callable(self, "_on_terrain_height_updated"))
+	_bind_terrain_height_tex()
 	_bind_terrain_shadow_tex()
+
+
+func _on_terrain_height_updated(_dirty_rect: Rect2i) -> void:
+	_bind_terrain_height_tex()
 
 
 func _bind_terrain_shadow_tex() -> void:
@@ -418,6 +467,13 @@ func render_frame(
 		"simulate_rd_resident": bool(camera_opts.get("simulate_rd_resident", false)),
 	}
 	var tel: Dictionary = batch.update_frame(entities, cam_dict, lighting, dt_sec)
+	if _env_module != null and is_instance_valid(_env_module):
+		_env_module.call("step_frame", _render_center_vs, dt_sec, float(batch.icon_melt_u))
+		var env_dc: int = int(_env_module.call("get_active_draw_calls"))
+		tel["draw_calls_env"] = env_dc
+		tel["draw_calls_total"] = int(tel["draw_calls_total"]) + env_dc
+	else:
+		tel["draw_calls_env"] = 0
 	_sync_terrain_uniforms(tel["shadow_layout"], lighting)
 	return tel
 
@@ -425,6 +481,7 @@ func render_frame(
 func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> void:
 	if _terrain_mat == null:
 		return
+	_bind_terrain_height_tex()
 	if _terrain_mat.get_shader_parameter("shadow_mask_tex") == null:
 		_bind_terrain_shadow_tex()
 	var b: Dictionary = _get_camera_basis_vs()
@@ -447,6 +504,11 @@ func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> 
 		m.set_shader_parameter("shadow_strength", eff_shd)
 		m.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
 		m.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
+	_VoxelWorldBatch3D.sync_point_lights_to_material(_terrain_mat, lighting)
+	if _env_module != null and is_instance_valid(_env_module):
+		_env_module.call("sync_terrain_env_uniforms", _terrain_mat)
+	else:
+		_terrain_mat.set_shader_parameter("env_surf_enabled", false)
 
 
 ## Convert screen pixel delta into exact VoxelStack XY ground pan (`ground(p + delta) - ground(p)`),

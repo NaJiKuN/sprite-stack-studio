@@ -28,6 +28,7 @@ var track_half_l: float = 16.0   # Half wheelbase along local Y (voxels)
 var stabilize_factor: float = 0.80 # 80% turret gyro stabilization
 var accel_pitch_gain: float = 0.14 # Longitudinal Squat & Dive gain (rad/s^2 per voxel/s^2)
 var max_accel_torque: float = 35.0 # Cap longitudinal pitch torque (~±5° max squat/dive)
+var wheel_radius: float = 4.0      # Effective sprocket radius for discrete 4-phase tread_phase (voxels)
 
 # Kinematic logical state in VoxelStack Z-up world coordinates
 var pos_xy: Vector2 = Vector2.ZERO
@@ -37,6 +38,8 @@ var turret_rel_yaw_rad: float = 0.0
 var gun_elev_rad: float = 0.0
 var fwd_speed: float = 0.0       # Signed longitudinal velocity along local +Y (voxels/s)
 var last_longitudinal_accel: float = 0.0
+var tread_phase: float = 0.0     # Signed wrapped [0, 4) mechanical lug phase
+var _corner_dz := {"fl": 0.0, "fr": 0.0, "rl": 0.0, "rr": 0.0}
 
 # Analytical ODE chassis tilt state (hull-local pitch around +X, roll around +Y)
 var pitch_rad: float = 0.0
@@ -74,6 +77,10 @@ func sample_ground_targets(height_fn: Callable) -> void:
 	var z_rr: float = float(height_fn.call(p_rr.x, p_rr.y))
 
 	ground_z = 0.25 * (z_fl + z_fr + z_rl + z_rr)
+	_corner_dz["fl"] = z_fl - ground_z
+	_corner_dz["fr"] = z_fr - ground_z
+	_corner_dz["rl"] = z_rl - ground_z
+	_corner_dz["rr"] = z_rr - ground_z
 	var z_front: float = 0.5 * (z_fl + z_fr)
 	var z_rear: float = 0.5 * (z_rl + z_rr)
 	var z_left: float = 0.5 * (z_fl + z_rl)
@@ -202,6 +209,31 @@ func step_physics(dt: float, height_fn: Callable = Callable(), longitudinal_acce
 	else:
 		current_recoil_px = 0.0
 
+	# Signed mechanical 4-phase tread/wheel integration (forward +v, reverse -v)
+	if absf(fwd_speed) > 1e-4 and dt > 0.0:
+		tread_phase = fposmod(tread_phase + fwd_speed * dt / maxf(0.5, wheel_radius), 4.0)
+
+
+## Quantized 4-corner axle deflection offsets (`±1` voxel along +Z) for wheeled/tracked suspension
+## that stays 100% IMPOSTOR with zero LRU Atlas pollution!
+func get_axle_offsets_vs() -> Dictionary:
+	return {
+		"fl": Vector3(0.0, 0.0, clampf(round(float(_corner_dz["fl"])), -1.0, 1.0)),
+		"fr": Vector3(0.0, 0.0, clampf(round(float(_corner_dz["fr"])), -1.0, 1.0)),
+		"rl": Vector3(0.0, 0.0, clampf(round(float(_corner_dz["rl"])), -1.0, 1.0)),
+		"rr": Vector3(0.0, 0.0, clampf(round(float(_corner_dz["rr"])), -1.0, 1.0)),
+	}
+
+
+## Quantize front-wheel steering strictly to 3 discrete LRU angles (`-25°, 0°, +25°`).
+static func quantize_steering_rad(steer_rad: float, max_angle_deg: float = 25.0) -> float:
+	var dead_rad: float = deg_to_rad(max_angle_deg * 0.35)
+	if steer_rad > dead_rad:
+		return deg_to_rad(max_angle_deg)
+	if steer_rad < -dead_rad:
+		return -deg_to_rad(max_angle_deg)
+	return 0.0
+
 
 ## Hull tilt quaternion in hull-local space (pure horizontal swing with strictly zero Z-twist!).
 ## Reduces identically to R_x(pitch) when roll==0 and R_y(roll) when pitch==0, and keeps q.z == 0
@@ -254,7 +286,7 @@ func to_batch_entity(
 	if not gun_part_id.is_empty():
 		part_poses[gun_part_id] = {"world_quat_vs": get_gun_world_quat_vs()}
 		recoil_by_part[gun_part_id] = {"offset_px": current_recoil_px}
-	return {
+	var out := {
 		"id": entity_id,
 		"asset_id": asset_id,
 		"pos_vs": Vector3(pos_xy.x, pos_xy.y, ground_z),
@@ -267,3 +299,6 @@ func to_batch_entity(
 		"part_poses": part_poses,
 		"recoil_by_part": recoil_by_part,
 	}
+	if absf(fwd_speed) > 1e-4 or tread_phase > 0.0:
+		out["tread_phase"] = tread_phase
+	return out
