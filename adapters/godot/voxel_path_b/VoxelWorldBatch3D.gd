@@ -54,6 +54,7 @@ var _obb_batches: Dictionary = {}     # "asset_id|part_idx" -> { mmi, mmi_id, mm
 var _imp_batches: Dictionary = {}     # page_id -> { mmi, mmi_id, mm, mat, mat_id }
 var _warned_keys: Dictionary = {}     # warn_key -> message (warn-once debug diagnostics)
 var _eid_slot_by_ent: Dictionary = {} # ent_id_str -> 10-bit slot (1..1023)
+var _eid_ent_by_slot: Dictionary = {} # 10-bit slot (1..1023) -> ent_id_str (O(1) reverse map for pixel picking!)
 var _eid_last_seen_t: Dictionary = {} # ent_id_str -> handback sim_time
 var _eid_next_slot: int = 1           # O(1) bump allocator (0 prefill loop!)
 var _eid_recycled_slots: Array[int] = []
@@ -807,11 +808,13 @@ func _acquire_entity_id_code11(ent_id_str: String, selected: bool, overflow_box:
 	elif not _eid_recycled_slots.is_empty():
 		slot = int(_eid_recycled_slots.pop_back())
 		_eid_slot_by_ent[ent_id_str] = slot
+		_eid_ent_by_slot[slot] = ent_id_str
 		_eid_last_seen_t[ent_id_str] = now_t
 	elif _eid_next_slot <= ENTITY_ID_MAX_SLOTS:
 		slot = _eid_next_slot
 		_eid_next_slot += 1
 		_eid_slot_by_ent[ent_id_str] = slot
+		_eid_ent_by_slot[slot] = ent_id_str
 		_eid_last_seen_t[ent_id_str] = now_t
 	else:
 		# Graceful fallback when >1,023 distinct units are simultaneously visible
@@ -830,9 +833,15 @@ func prune_entity_id_slots(max_idle_sec: float = 2.0) -> int:
 	for k in to_erase:
 		var freed_slot: int = int(_eid_slot_by_ent[k])
 		_eid_slot_by_ent.erase(k)
+		if str(_eid_ent_by_slot.get(freed_slot, "")) == str(k):
+			_eid_ent_by_slot.erase(freed_slot)
 		_eid_last_seen_t.erase(k)
 		_eid_recycled_slots.append(freed_slot)
 	return to_erase.size()
+
+
+func get_entity_id_from_slot(slot10: int) -> String:
+	return str(_eid_ent_by_slot.get(slot10, ""))
 
 
 func get_allocated_eid_count() -> int:
@@ -964,6 +973,7 @@ func reload_vsvox_asset(asset_id: String, path: String) -> Dictionary:
 	var decoded: Dictionary = _VsvoxLoader.load_vsvox(path, true, false)
 	if decoded.is_empty():
 		return {}
+	_VsvoxLoader.update_cache(path, decoded)
 	var pid_list: Array[String] = []
 	var pid_set: Dictionary = {}
 	for p in decoded.get("parts", []):
@@ -1070,12 +1080,15 @@ func reload_vsvox_asset(asset_id: String, path: String) -> Dictionary:
 
 
 ## Optional pre-warmer for animated clips (bakes requested facings ahead of barracks spawn / cutscenes).
-func prewarm_clip(asset_id: String, clip_name: String, elev_deg: float = -1.0, facings: Array = []) -> int:
+## Accepts `facings` as EITHER an `int` count (evenly strided across `n_fac`) OR an `Array` of facing indices!
+func prewarm_clip(asset_id: String, clip_name: String, elev_deg: float = -1.0, facings: Variant = []) -> int:
 	if not _assets.has(asset_id):
+		_warn_once("prewarm_asset|" + asset_id, "Unknown asset_id '%s' in prewarm_clip(). Registered assets: %s" % [asset_id, str(_assets.keys())])
 		return 0
 	var decoded: Dictionary = _assets[asset_id]
 	var cbi: Dictionary = decoded.get("clips_by_id", {})
 	if not cbi.has(clip_name):
+		_warn_once("prewarm_clip|%s|%s" % [asset_id, clip_name], "Unknown clip '%s' in prewarm_clip('%s', ...). Valid clips: %s" % [clip_name, asset_id, str(cbi.keys())])
 		return 0
 	var clip: Dictionary = cbi[clip_name]
 	var c_start: int = int(clip["start"])
@@ -1095,7 +1108,19 @@ func prewarm_clip(asset_id: String, clip_name: String, elev_deg: float = -1.0, f
 			continue
 		var gsz: Vector3i = p["grid_size"]
 		var n_fac: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5, false, false, true)
-		var f_indices: Array = facings if not facings.is_empty() else range(n_fac)
+		var f_indices: Array = []
+		if facings is int:
+			var req_cnt: int = clampi(int(facings), 1, n_fac)
+			var seen_fi: Dictionary = {}
+			for k in range(req_cnt):
+				var idx_k: int = int(round(float(k) * float(n_fac) / float(req_cnt))) % n_fac
+				if not seen_fi.has(idx_k):
+					seen_fi[idx_k] = true
+					f_indices.append(idx_k)
+		elif facings is Array and not (facings as Array).is_empty():
+			f_indices = facings
+		else:
+			f_indices = range(n_fac)
 		var use_rs: bool = is_part_z_rotor(p)
 		for lf in range(c_cnt):
 			var f_idx: int = posmod(c_start + lf, p_fc)
@@ -1223,11 +1248,64 @@ func get_entity_pick_bounds_vs(entity: Dictionary) -> Dictionary:
 	var max_z_top: float = 16.0 * sc
 	if _assets.has(aid):
 		var decoded: Dictionary = _assets[aid]
-		var bounds: Dictionary = decoded.get("_cached_bounds", _compute_asset_bounds(decoded))
-		rad = float(bounds["bounding_radius"]) * sc
-		center_z = float(bounds["visual_center_z"]) * sc
-		min_z_bot = float(bounds["min_z_bot"]) * sc
-		max_z_top = float(bounds["max_z_top"]) * sc
+		var parts: Array = decoded.get("parts", [])
+		var has_anim_part: bool = false
+		for p in parts:
+			if int(p.get("frame_count", 1)) > 1:
+				has_anim_part = true
+				break
+		if not has_anim_part:
+			var bounds: Dictionary = decoded.get("_cached_bounds", _compute_asset_bounds(decoded))
+			rad = float(bounds["bounding_radius"]) * sc
+			center_z = float(bounds["visual_center_z"]) * sc
+			min_z_bot = float(bounds["min_z_bot"]) * sc
+			max_z_top = float(bounds["max_z_top"]) * sc
+		else:
+			# Frame-aware tight pick bounds using active `frame_bounds[f]` (shrinks hitbox cleanly for prone soldiers!)
+			var can_dz: float = float(decoded.get("canonical_dz", 1.0))
+			var finfo: Dictionary = resolve_entity_frame_info(decoded, entity)
+			var ent_f: int = int(finfo["frame_idx"])
+			var part_poses: Dictionary = entity.get("part_poses", {})
+			var n_p: int = parts.size()
+			var max_rad: float = 4.0
+			var f_min_z: float = INF
+			var f_max_z: float = -INF
+			for pi in range(n_p):
+				var p: Dictionary = parts[pi]
+				var gsz: Vector3i = p["grid_size"]
+				var piv: Vector3 = p["pivot_xyz"]
+				var p_fc: int = maxi(1, int(p.get("frame_count", 1)))
+				var pose: Dictionary = part_poses.get(str(p["id"]), {})
+				var pf: int = posmod(int(pose.get("frame_idx", ent_f)), p_fc) if p_fc > 1 else 0
+				var fbs: Array = p.get("frame_bounds", [])
+				var fb: Array = fbs[pf] if (pf >= 0 and pf < fbs.size()) else [0, 0, 0, gsz.x, gsz.y, gsz.z]
+				var acc := Vector3.ZERO
+				var cur: int = pi
+				var guard: int = 0
+				while cur >= 0 and cur < n_p and guard <= n_p:
+					acc += parts[cur]["attach_xyz"] as Vector3
+					var nxt: int = int(parts[cur].get("parent_idx", -1))
+					if nxt == cur:
+						break
+					cur = nxt
+					guard += 1
+				var bx0: float = float(int(fb[0])) - piv.x
+				var bx1: float = float(int(fb[3])) - piv.x
+				var by0: float = float(int(fb[1])) - piv.y
+				var by1: float = float(int(fb[4])) - piv.y
+				var bz0: float = (float(int(fb[2])) - piv.z) * can_dz
+				var bz1: float = (float(int(fb[5])) - piv.z) * can_dz
+				var xy_r: float = Vector2(acc.x + 0.5 * (bx0 + bx1), acc.y + 0.5 * (by0 + by1)).length() + 0.5 * Vector2(bx1 - bx0, by1 - by0).length()
+				f_min_z = minf(f_min_z, acc.z + bz0)
+				f_max_z = maxf(f_max_z, acc.z + bz1)
+				max_rad = maxf(max_rad, xy_r)
+			if f_min_z > f_max_z:
+				f_min_z = 0.0; f_max_z = 16.0
+			max_rad = maxf(max_rad, maxf(1.0, f_max_z - f_min_z) * 0.55)
+			rad = max_rad * sc
+			center_z = 0.5 * (f_min_z + f_max_z) * sc
+			min_z_bot = f_min_z * sc
+			max_z_top = f_max_z * sc
 	return {
 		"visual_center_vs": Vector3(pos_vs.x, pos_vs.y, pos_vs.z + center_z),
 		"radius_vs": rad,
@@ -1431,7 +1509,7 @@ func update_water_reflections(
 	var elev_rad: float = float(refl_cam.get("elev_rad", deg_to_rad(camera_elevation_deg)))
 	var art_w: int = int(refl_cam.get("art_w", 480))
 	var art_h: int = int(refl_cam.get("art_h", 270))
-	var depth_range: Vector2 = refl_cam.get("depth_range", Vector2(-1536.0, 511.0))
+	var depth_range: Vector2 = refl_cam.get("depth_range", Vector2(-2048.0, 1023.0))
 
 	var sin_e: float = maxf(0.15, sin(elev_rad))
 	var cos_e: float = cos(elev_rad)
@@ -1771,8 +1849,9 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 
 			var cut_active: bool = (cut_z >= 0.0 and cut_z < float(gsz.z))
 			var restack_active: bool = restack_sp < 0.999
+			var part_force_rm: bool = bool(pose.get("force_raymarch", false))
 			var tilt_mag: float = maxf(absf(float(node["world_pitch_rad"])), absf(float(node["world_roll_rad"])))
-			var imp_eligible: bool = (not force_raymarch) and (not ent_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= deg_to_rad(0.35))
+			var imp_eligible: bool = (not force_raymarch) and (not ent_force_rm) and (not part_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= deg_to_rad(0.35))
 
 			if imp_eligible and impostor_lru.peek(imp_key) == null and not suppress_new_bakes:
 				if not _imp_miss_first_frame.has(imp_key):
@@ -1793,7 +1872,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				"can_dz": can_dz, "sc": sc, "use_team": use_team, "team_c": team_c, "team_packed": team_packed,
 				"ent_id_str": ent_id_str, "eid_code11": float(ent_eid_code11),
 				"cut_z": cut_z, "cut_active": cut_active, "restack_sp": restack_sp, "restack_active": restack_active,
-				"ent_force_rm": ent_force_rm, "imp_eligible": imp_eligible, "imp_key": imp_key,
+				"ent_force_rm": ent_force_rm or part_force_rm, "imp_eligible": imp_eligible, "imp_key": imp_key,
 				"qf_snapped_rad": float(qf["snapped_rad"]), "snapped_world_yaw": snapped_world_yaw,
 				"frame_idx": f_idx, "r_blur": r_blur, "use_rotor_sweep": use_rotor_sweep,
 				"p_has_tread": pose.has("tread_phase") or ent_has_tread,
@@ -2065,7 +2144,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 	var dc_imp: int = 0
 	var dc_icons: int = 0
 	# Synchronize exactly with Ortho Camera3D (cam_dist=512, near=1, far=2048) so GPUParticles3D & terrain match 1:1!
-	var depth_range: Vector2 = camera.get("depth_range", Vector2(-1536.0, 511.0))
+	var depth_range: Vector2 = camera.get("depth_range", Vector2(-2048.0, 1023.0))
 
 	for bkey in obb_buckets.keys():
 		var arr: Array = obb_buckets[bkey]

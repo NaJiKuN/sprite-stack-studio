@@ -10,7 +10,7 @@
 1. **Local Part Coordinates Around `(0, 0, 0)`:** Every op inside a part is relative to that part's pivot `(0, 0, 0)` (`+X` right, `+Y` forward, `+Z` up). Bounds expand dynamically at strict `scale = 1.0`.
 2. **Use `attach_mode: "roof_locked"` on Turrets / Cupolas:** Automatically locks `attach_xyz[2]` to the parent hull's roof so raising/lowering the hull NEVER breaks turret contact or introduces `Y–Z` drift.
 3. **Per-Part Symmetry Only:** Set `"mirror_x": true` on symmetric hulls/turrets (`base_yaw_deg == 0`), and `"mirror_x": false` on asymmetric side radars or rotated turrets (`base_yaw_deg != 0`).
-4. **Always Tag Materials (`color_tag` / `material_id`):** Assign distinct `color_tag` strings (e.g. `"armor_light"`, `"treads"`, `"gunmetal"`, `"team_stripe"`) so Linear-RGB de-lighting separates steel armor from dark rubber treads cleanly (`0` track bleaching).
+4. **Always Tag Materials (`color_tag` / `material_id`):** Assign distinct `color_tag` strings (e.g. `"armor_light"`, `"treads"`, `"gunmetal"`, `"team_stripe"`) so Linear-RGB de-lighting separates steel armor from dark rubber treads cleanly (`0` track bleaching). Exact `material_id` IDs: **`0` = Matte/Armor, `1` = Gunmetal, `2` = Painted Metal, `3` = Polished Chrome, `4` = Glass/Canopy, `5` = Rubber/Treads (animated by `tread_phase`!), `6` = Emissive**.
 5. **Define 3D `sockets[]` Upfront:** Attach `"muzzle_0"`, `"exhaust_l"`, `"headlight_l"` to the moving `parent_id` (e.g. `"gun"` for barrel recoil) so Godot 4 `resolve_sockets_world_vs()` works immediately.
 6. **Kinematic `clips[]` (`v1.4.0`):** Author volumetric infantry/mech animations declaratively via `clips[]` (`fps`, `loop`, `shadow_stride`, `frames[]` with `op_transforms` using `side: "left"|"right"` auto-split, `socket_deltas`, and parent `attach_deltas` for Hip Bobbing) — all frames pack automatically into one foot-anchored union box (`<= 30×30 px` for `32 px` infantry slab tier!).
 
@@ -44,7 +44,7 @@
       "id": "hull", "parent_id": null, "attach_xyz": [0, 0, 0], "mirror_x": true,
       "ops": [
         {"type": "chamfer_box", "min": [-11, -16, 1], "max": [11, 16, 9], "chamfer_xy": 2, "chamfer_z": 1, "color": "#c8d0d8", "color_tag": "armor"},
-        {"type": "box", "min": [8, -17, 0], "max": [13, 17, 7], "mirror_x": true, "color": "#1a1f26", "color_tag": "treads", "material_id": 3}
+        {"type": "box", "min": [8, -17, 0], "max": [13, 17, 7], "mirror_x": true, "color": "#1a1f26", "color_tag": "treads", "material_id": 5}
       ]
     },
     {

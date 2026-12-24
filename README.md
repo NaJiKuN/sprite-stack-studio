@@ -595,7 +595,7 @@ rig.batch.register_vsvox_asset("trooper", "res://vertical_slice/assets/trooper.v
 rig.batch.register_vsvox_asset("mech_walker", "res://vertical_slice/assets/mech_walker.vsvox")
 
 # Optional: pre-warm trooper walk clip across 16 facings before spawning a 300-unit wave (0 first-frame OBB spike!)
-rig.batch.prewarm_clip("trooper", "walk", cam_yaw_rad, 42.8, 16)
+rig.batch.prewarm_clip("trooper", "walk", 42.8, 16)
 
 var ents := [
 	# Infantry trooper: plays deterministic "walk" clip with Hill-Locked & Night-Safe Contact AO

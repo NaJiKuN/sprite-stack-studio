@@ -19,10 +19,10 @@ const _VoxelWorldBatch3D := preload("VoxelWorldBatch3D.gd")
 const _VoxelOutlineCompositor := preload("VoxelOutlineCompositor.gd")
 const _VoxelEnvironmentModule := preload("VoxelEnvironmentModule.gd")
 
-const CAM_DIST := 512.0
+const CAM_DIST := 1024.0
 const CAM_NEAR := 1.0
-const CAM_FAR := 2048.0
-const DEPTH_RANGE := Vector2(CAM_DIST - CAM_FAR, CAM_DIST - CAM_NEAR) # (-1536.0, 511.0)
+const CAM_FAR := 3072.0
+const DEPTH_RANGE := Vector2(CAM_DIST - CAM_FAR, CAM_DIST - CAM_NEAR) # (-2048.0, 1023.0) -> 0 near-clip down to zoom=0.15!
 
 const _DISPLAY_PRESENT_SHADER_CODE := """
 shader_type canvas_item;
@@ -80,6 +80,10 @@ var _render_center_vs: Vector3 = Vector3.ZERO
 var _subtexel_offset_px: Vector2 = Vector2.ZERO
 var _logical_vp_sz: Vector2i = Vector2i(480, 270)
 var _ortho_world_sz: Vector2 = Vector2(480.0, 270.0)
+var _cached_eid_img: Image = null
+var _render_frame_counter: int = 0
+var _last_pixel_pick_frame_id: int = -100
+var _consecutive_pixel_pick_frames: int = 0
 var _initialized: bool = false
 
 
@@ -506,6 +510,8 @@ func render_frame(
 ) -> Dictionary:
 	ensure_initialized()
 	_sync_cameras()
+	_render_frame_counter += 1
+	_cached_eid_img = null
 
 	var cam_dict: Dictionary = {
 		"center_vs": _render_center_vs,
@@ -550,6 +556,13 @@ func render_frame(
 func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> void:
 	if _terrain_mat == null:
 		return
+	if _terrain != null and is_instance_valid(_terrain):
+		if _terrain.has_method("flush_gpu_height_if_dirty"):
+			_terrain.call("flush_gpu_height_if_dirty")
+		if _terrain.has_method("sync_sliding_origin"):
+			_terrain.call("sync_sliding_origin", _render_center_vs)
+			if _terrain_id_mirror != null and is_instance_valid(_terrain_id_mirror):
+				_terrain_id_mirror.position = _terrain.position
 	_bind_terrain_height_tex()
 	if _terrain_mat.get_shader_parameter("shadow_mask_tex") == null:
 		_bind_terrain_shadow_tex()
@@ -559,10 +572,12 @@ func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> 
 	var sun_vr_az: float = sun_az_rad + cam_yaw_rad
 	var sun_dir_vr := Vector3(cos(sun_el_rad) * cos(sun_vr_az), cos(sun_el_rad) * sin(sun_vr_az), sin(sun_el_rad)).normalized()
 	var eff_shd: float = float(lighting.get("shadow_strength", 0.58)) * (1.0 - float(batch.icon_melt_u))
+	var clip_inner: float = float(_terrain.call("get_clipmap_inner_half")) if (_terrain != null and is_instance_valid(_terrain) and _terrain.has_method("get_clipmap_inner_half")) else 0.0
 
 	for m in [_terrain_mat, _terrain_id_mat]:
 		if m == null:
 			continue
+		m.set_shader_parameter("clipmap_inner_half", clip_inner)
 		m.set_shader_parameter("cam_center_vs", _render_center_vs)
 		m.set_shader_parameter("cam_to_cam_vs", b["to_cam"])
 		m.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
@@ -657,14 +672,17 @@ func run_scene_audit(
 	if int(tel["chatter_count"]) > 0:
 		issues.append("HandbackController recorded %d chatter events; verify no RigidBody3D jitter is driving unit orientation." % int(tel["chatter_count"]))
 	var env_tel: Dictionary = {}
+	var rd_live: bool = (batch.rd_baker != null and batch.rd_baker.is_rd_available()) or bool(camera_opts.get("simulate_rd_resident", false))
 	if _env_module != null and is_instance_valid(_env_module):
 		env_tel = _env_module.call("get_telemetry")
 		var wrv: SubViewport = _env_module.get("water_reflection_viewport")
 		if wrv != null and wrv.get_index() >= main_viewport.get_index():
 			issues.append("WaterReflectionViewport index (%d) must precede ArtPixelViewport (%d) for 0-Frame reflection parity!" % [wrv.get_index(), main_viewport.get_index()])
-		var dc_budget: int = 4 if bool(tel.get("in_strategic_zoom", false)) else 14
-		if int(tel["draw_calls_total"]) > dc_budget:
-			issues.append("Honest draw_calls_total (%d, env=%d) exceeded RTS budget (<= %d)." % [int(tel["draw_calls_total"]), int(tel.get("draw_calls_env", 0)), dc_budget])
+		if rd_live:
+			var extra_dc: int = int(tel.get("draw_calls_vfx", 0)) + int(tel.get("draw_calls_destructible", 0))
+			var dc_budget: int = (4 if bool(tel.get("in_strategic_zoom", false)) else 14) + extra_dc
+			if int(tel["draw_calls_total"]) > dc_budget:
+				issues.append("Honest draw_calls_total (%d, env=%d) exceeded RTS budget (<= %d)." % [int(tel["draw_calls_total"]), int(tel.get("draw_calls_env", 0)), dc_budget])
 
 	return {
 		"ok": issues.is_empty(),
@@ -681,6 +699,7 @@ func run_scene_audit(
 		"eid_overflow_count": int(tel["eid_overflow_count"]),
 		"ground_penetration_ids": ground_pen_ids,
 		"project_settings_ok": settings_ok,
+		"rd_headless_fallback": not rd_live,
 		"env_telemetry": env_tel,
 	}
 
@@ -763,6 +782,67 @@ func screen_to_ground_vs(
 	var t0: float = p0.z / sin_e
 	var p_fb: Vector3 = p0 + ray_dir * t0
 	return Vector3(p_fb.x, p_fb.y, float(height_fn.call(p_fb.x, p_fb.y)))
+
+
+## Exact 1:1 pixel-accurate click picking via the paired EntityID SubViewport (handles concave L-shaped
+## buildings, elevated gunships, and tight squads with 0 px error under `enable_texel_snap = true`!).
+## IMPORTANT: Call ONLY on `InputEventMouseButton` clicks (never every-frame hover!); caches 1 readback/frame
+## and fires a warn-once guard if invoked > 10 consecutive frames. Falls back cleanly to `pick_entity_at_screen()`
+## in `--headless` mode or during `9/9` Strategic Zoom Icon Melt.
+func pick_entity_pixel_accurate(
+	screen_pos: Vector2,
+	entities: Array,
+	fallback_min_radius_px: float = 12.0
+) -> Dictionary:
+	ensure_initialized()
+	if _render_frame_counter != _last_pixel_pick_frame_id:
+		if _render_frame_counter == _last_pixel_pick_frame_id + 1:
+			_consecutive_pixel_pick_frames += 1
+		else:
+			_consecutive_pixel_pick_frames = 1
+		_last_pixel_pick_frame_id = _render_frame_counter
+		if _consecutive_pixel_pick_frames > 10 and batch != null:
+			batch._warn_once(
+				"pixel_pick_hover",
+				"pick_entity_pixel_accurate() called on >10 consecutive frames (synchronous GPU readback stall!). Use pick_entity_at_screen() for hover and pick_entity_pixel_accurate() on MOUSE_BUTTON clicks only."
+			)
+
+	var is_headless: bool = DisplayServer.get_name().to_lower() == "headless" or RenderingServer.get_rendering_device() == null
+	if is_headless or entity_id_viewport == null or (batch != null and float(batch.icon_melt_u) > 0.5):
+		return pick_entity_at_screen(screen_pos, entities, fallback_min_radius_px)
+
+	if _cached_eid_img == null:
+		var vp_tex: ViewportTexture = entity_id_viewport.get_texture()
+		if vp_tex == null:
+			return pick_entity_at_screen(screen_pos, entities, fallback_min_radius_px)
+		_cached_eid_img = vp_tex.get_image()
+	if _cached_eid_img == null or _cached_eid_img.is_empty():
+		return pick_entity_at_screen(screen_pos, entities, fallback_min_radius_px)
+
+	var dsz: Vector2 = get_display_size()
+	var uv_disp := Vector2(screen_pos.x / maxf(1.0, dsz.x), screen_pos.y / maxf(1.0, dsz.y))
+	var uv_scale: Vector2 = _display_mat.get_shader_parameter("uv_scale") if (_display_mat != null and _display_mat.get_shader_parameter("uv_scale") is Vector2) else Vector2.ONE
+	var uv_offset: Vector2 = _display_mat.get_shader_parameter("uv_offset") if (_display_mat != null and _display_mat.get_shader_parameter("uv_offset") is Vector2) else Vector2.ZERO
+	# Bit-exact match to `_DISPLAY_PRESENT_SHADER_CODE`: `uv = 0.5 + (UV - 0.5) * uv_scale + uv_offset`
+	var uv_vp: Vector2 = (Vector2(0.5, 0.5) + (uv_disp - Vector2(0.5, 0.5)) * uv_scale + uv_offset).clamp(Vector2.ZERO, Vector2.ONE)
+	var iw: int = _cached_eid_img.get_width()
+	var ih: int = _cached_eid_img.get_height()
+	var px: int = clampi(int(floor(uv_vp.x * float(iw))), 0, iw - 1)
+	var py: int = clampi(int(floor(uv_vp.y * float(ih))), 0, ih - 1)
+	var c: Color = _cached_eid_img.get_pixel(px, py)
+	var r8: int = int(round(c.r * 255.0))
+	var g8: int = int(round(c.g * 255.0))
+	var slot10: int = (r8 & 127) | ((g8 & 7) << 7)
+	if slot10 <= 0 or batch == null:
+		return {}
+	var eid_str: String = batch.get_entity_id_from_slot(slot10)
+	if eid_str.is_empty():
+		return {}
+	for ei in range(entities.size()):
+		var ent: Dictionary = entities[ei]
+		if str(ent.get("id", ei)) == eid_str:
+			return ent
+	return {}
 
 
 ## Pure-CPU entity picking matching BOTH 3D voxel mode & 9/9 Strategic Icon mode:

@@ -13,6 +13,7 @@ uniform sampler2D terrain_height_tex : filter_nearest;
 uniform bool has_height_tex = false;
 uniform vec4 terrain_grid_info = vec4(512.0, 512.0, 0.125, 128.0); // half_w, half_d, inv_cell, grid_w-1
 uniform float terrain_grid_d = 128.0; // grid_d - 1
+uniform float clipmap_inner_half = 0.0; // >0 enables 2-Tier Clipmap outer river-chord protection strictly outside seam!
 
 uniform sampler2D env_surf_tex : filter_nearest;
 uniform bool env_surf_enabled = false;
@@ -135,6 +136,25 @@ void vertex() {
 		vec3 base_gd = (MODEL_MATRIX * vec4(local_p, 1.0)).xyz;
 		vec2 w_xy = vec2(base_gd.x, base_gd.z);
 		float h_c = sample_terrain_h(w_xy);
+		// Coarse Clipmap river-chord protection STRICTLY outside the `+-clipmap_inner_half` seam (0 seam cliff tears!)
+		if (clipmap_inner_half > 0.5 && max(abs(local_p.x), abs(local_p.z)) > clipmap_inner_half + 0.5) {
+			ivec2 g_max = ivec2(int(terrain_grid_info.w), int(terrain_grid_d));
+			ivec2 gc = clamp(ivec2(round((w_xy + terrain_grid_info.xy) * terrain_grid_info.z)), ivec2(0), g_max);
+			float min_wet_h = h_c;
+			bool any_wet = false;
+			for (int oy = -2; oy <= 2; oy += 2) {
+				for (int ox = -2; ox <= 2; ox += 2) {
+					vec2 rg = texelFetch(terrain_height_tex, clamp(gc + ivec2(ox, oy), ivec2(0), g_max), 0).rg;
+					if (rg.g > 0.5) {
+						any_wet = true;
+						min_wet_h = min(min_wet_h, rg.r);
+					}
+				}
+			}
+			if (any_wet) {
+				h_c = min(h_c, min_wet_h);
+			}
+		}
 		local_p.y = h_c;
 		float eps = 2.0;
 		float hx = (sample_terrain_h(w_xy + vec2(eps, 0.0)) - sample_terrain_h(w_xy - vec2(eps, 0.0))) / (2.0 * eps);
@@ -151,6 +171,10 @@ void vertex() {
 }
 
 void fragment() {
+	// Clip overhanging Clipmap outer skirt cleanly at exact map borders (0 phantom edge plateaus!)
+	if (has_height_tex && (abs(v_world_vs.x) > terrain_grid_info.x + 0.5 || abs(v_world_vs.y) > terrain_grid_info.y + 0.5)) {
+		discard;
+	}
 	if (entity_id_pass) {
 		// Terrain always writes EntityID = 0 so grounded units get full Z=0 contact outline!
 		ALBEDO = vec3(0.0);

@@ -269,7 +269,9 @@ func get_gun_world_quat_vs() -> Quaternion:
 
 ## Export ready-to-render entity dictionary for `VoxelWorldBatch3D.update_frame(...)`.
 ## Pass exact `turret_part_id` and `gun_part_id` from `<asset>.vsvox.json` or `batch.get_asset_schema(asset_id)`
-## (leave empty for single-part or non-turreted vehicles).
+## (leave empty for single-part or non-turreted vehicles). Optional `opts` merges gameplay keys (`scale`,
+## `damage_level`, `hidden_parts`, `contact_ao`, `hit_flash`, `stealth_dither`, `status_tint`, `fow_team`,
+## `shadow_caster_z_override`, plus extra `part_poses` / `recoil_by_part` entries without clobbering turret/gun!).
 func to_batch_entity(
 	entity_id: String,
 	asset_id: String,
@@ -277,7 +279,8 @@ func to_batch_entity(
 	use_team: bool = true,
 	selected: bool = false,
 	turret_part_id: String = "",
-	gun_part_id: String = ""
+	gun_part_id: String = "",
+	opts: Dictionary = {}
 ) -> Dictionary:
 	var part_poses: Dictionary = {}
 	var recoil_by_part: Dictionary = {}
@@ -286,19 +289,58 @@ func to_batch_entity(
 	if not gun_part_id.is_empty():
 		part_poses[gun_part_id] = {"world_quat_vs": get_gun_world_quat_vs()}
 		recoil_by_part[gun_part_id] = {"offset_px": current_recoil_px}
+	if opts.has("part_poses") and opts["part_poses"] is Dictionary:
+		for pk in (opts["part_poses"] as Dictionary).keys():
+			if part_poses.has(pk):
+				var merged_p: Dictionary = (part_poses[pk] as Dictionary).duplicate()
+				merged_p.merge(opts["part_poses"][pk], true)
+				part_poses[pk] = merged_p
+			else:
+				part_poses[pk] = opts["part_poses"][pk]
+	if opts.has("recoil_by_part") and opts["recoil_by_part"] is Dictionary:
+		for rk in (opts["recoil_by_part"] as Dictionary).keys():
+			recoil_by_part[rk] = opts["recoil_by_part"][rk]
 	var out := {
 		"id": entity_id,
 		"asset_id": asset_id,
 		"pos_vs": Vector3(pos_xy.x, pos_xy.y, ground_z),
 		"quat_vs": get_hull_world_quat_vs(),
-		"scale": 1.0,
+		"scale": float(opts.get("scale", 1.0)),
 		"use_team": use_team,
 		"team_color": team_color,
 		"selected": selected,
-		"caster_layer": 0,
+		"caster_layer": int(opts.get("caster_layer", 0)),
 		"part_poses": part_poses,
 		"recoil_by_part": recoil_by_part,
 	}
 	if absf(fwd_speed) > 1e-4 or tread_phase > 0.0:
 		out["tread_phase"] = tread_phase
+	for k in opts.keys():
+		if k == "part_poses" or k == "recoil_by_part" or k == "scale" or k == "caster_layer":
+			continue
+		out[k] = opts[k]
 	return out
+
+
+## One-line helper to push moving vehicle tread ruts / grass flattening into `VoxelEnvironmentModule`.
+func push_tread_emitter(
+	env: Node,
+	entity_id: String,
+	radius: float = 9.0,
+	strength: float = 1.0,
+	fow_team: String = "friendly"
+) -> void:
+	if env == null or not env.has_method("push_emitter"):
+		return
+	if absf(fwd_speed) < 0.5:
+		return
+	var fwd_xy := Vector2(-sin(hull_yaw_rad), cos(hull_yaw_rad))
+	env.call("push_emitter", {
+		"id": entity_id + "_tread",
+		"pos_vs": Vector3(pos_xy.x, pos_xy.y, ground_z),
+		"radius": radius,
+		"dir_xy": fwd_xy * signf(fwd_speed),
+		"strength": strength,
+		"type": 0,
+		"fow_team": fow_team,
+	})

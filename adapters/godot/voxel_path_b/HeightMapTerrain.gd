@@ -43,6 +43,9 @@ var _rd_state: Dictionary = {
 var _height_tex_wrapper: Texture2DRD = null
 var _height_img_tex: ImageTexture = null
 var _mesh_grid_sig: Vector3 = Vector3.ZERO
+var _clipmap_mode: bool = false
+var _clipmap_inner_half: float = 0.0
+var _height_dirty: bool = false
 var _cleaned_up: bool = false
 
 
@@ -318,7 +321,11 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 					queue.append(Vector2i(nx, ny))
 
 	var dirty := Rect2i(ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
-	_sync_gpu_height_texture()
+	if _clipmap_mode:
+		# Coalesce multi-crater artillery salvos on large maps (513x513 = 2.1 MB) to <= 1 GPU upload/frame!
+		_height_dirty = true
+	else:
+		_sync_gpu_height_texture()
 	height_field_updated.emit(dirty)
 	return {"vertex_deformed": true, "breached_water": breached_water, "dirty_rect": dirty}
 
@@ -447,9 +454,37 @@ func get_terrain_grid_info() -> Dictionary:
 	}
 
 
+func is_clipmap_mode() -> bool:
+	return _clipmap_mode
+
+
+func get_clipmap_inner_half() -> float:
+	return _clipmap_inner_half if _clipmap_mode else 0.0
+
+
+## Snap 2-Tier Concentric Clipmap origin around `_render_center_vs.xy` in integer `4 * cell_size` steps
+## (`0` vertex swimming, `100%` of close/mid view sits inside the 161x161 high-res inner ring!).
+func sync_sliding_origin(render_center_vs: Vector3) -> void:
+	if not _clipmap_mode:
+		position = Vector3.ZERO
+		return
+	var snap_step: float = maxf(1.0, 4.0 * cell_size)
+	var sx: float = round(render_center_vs.x / snap_step) * snap_step
+	var sy: float = round(render_center_vs.y / snap_step) * snap_step
+	position = Vector3(sx, 0.0, sy)
+
+
+func flush_gpu_height_if_dirty() -> void:
+	if _height_dirty:
+		_height_dirty = false
+		_sync_gpu_height_texture()
+
+
 ## Return the unified Vulkan-safe RG32F Texture2D (`Texture2DRD` when ready on Vulkan, `ImageTexture`
 ## on Frame 1 or `--headless` / `Compatibility` -> guaranteed valid, ZERO invalid-RID Vulkan errors!).
 func get_height_texture() -> Texture2D:
+	if _height_dirty:
+		flush_gpu_height_if_dirty()
 	if _rd != null and bool(_rd_state.get("ready", false)) and _height_tex_wrapper != null and _height_tex_wrapper.texture_rd_rid.is_valid():
 		return _height_tex_wrapper
 	if _height_img_tex == null and not heights.is_empty():
@@ -548,62 +583,194 @@ static func _upload_height_rd_rt(rd: RenderingDevice, state: Dictionary, w: int,
 		state["ready"] = true
 
 
-## Build ONE static flat indexed ArrayMesh with explicit `custom_aabb` (`y ∈ [-64, +192]`) so GPU
-## vertex displacement in `terrain_pixel.gdshader` never frustum-culls hills, and sync GPU RG32F.
+## Build a 2-Tier Concentric Clipmap `ArrayMesh` (1 DC, 66,912 constant water-tight triangles!):
+## - Inner ring: 161x161 @ `cell_size` (`1280x1280` @ 8 vox -> covers 100% of gameplay view down to 9/9 onset!)
+## - Outer ring: 97x97 @ `4 * cell_size` (`3072x3072` @ 32 vox -> >2482^2 required at zoom=0.25, yaw=45 deg!)
+## - Seam at `+-80 * cell_size`: explicit 4:1 triangle fans sharing all 3 intermediate inner vertices (0 T-junctions!).
+func _build_clipmap_mesh() -> ArrayMesh:
+	const IN_HALF_CELLS := 80 # 161x161 vertices, 160x160 quads
+	const IN_VERTS_SIDE := IN_HALF_CELLS * 2 + 1 # 161
+	const OUT_HALF_CELLS := 48 # 97x97 coarse grid, 96x96 coarse quads
+	const OUT_HOLE_HALF := 20 # 40x40 coarse cells == 160x160 fine cells!
+	const OUT_VERTS_SIDE := OUT_HALF_CELLS * 2 + 1 # 97
+	var s: float = cell_size
+	var S: float = 4.0 * cell_size
+	_clipmap_inner_half = float(IN_HALF_CELLS) * s
+
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var indices := PackedInt32Array()
+
+	# 1. Inner 161x161 vertices: index(ix, iz) for ix, iz in [-80..+80]
+	var in_count: int = IN_VERTS_SIDE * IN_VERTS_SIDE
+	verts.resize(in_count)
+	norms.resize(in_count)
+	uvs.resize(in_count)
+	for iz in range(IN_VERTS_SIDE):
+		var lz: float = float(iz - IN_HALF_CELLS) * s
+		for ix in range(IN_VERTS_SIDE):
+			var lx: float = float(ix - IN_HALF_CELLS) * s
+			var idx: int = iz * IN_VERTS_SIDE + ix
+			verts[idx] = Vector3(lx, 0.0, lz)
+			norms[idx] = Vector3(0.0, 1.0, 0.0)
+			uvs[idx] = Vector2(float(ix) / float(IN_VERTS_SIDE - 1), float(iz) / float(IN_VERTS_SIDE - 1))
+
+	# 2. Outer 97x97 coarse vertices: reuse inner vertex indices on the `+-20` perimeter so seam shares exact verts!
+	var out_vidx := PackedInt32Array()
+	out_vidx.resize(OUT_VERTS_SIDE * OUT_VERTS_SIDE)
+	out_vidx.fill(-1)
+	for oz in range(OUT_VERTS_SIDE):
+		var cz: int = oz - OUT_HALF_CELLS
+		for ox in range(OUT_VERTS_SIDE):
+			var cx: int = ox - OUT_HALF_CELLS
+			var oi: int = oz * OUT_VERTS_SIDE + ox
+			if absi(cx) < OUT_HOLE_HALF and absi(cz) < OUT_HOLE_HALF:
+				continue # Strict interior of inner grid
+			if absi(cx) <= OUT_HOLE_HALF and absi(cz) <= OUT_HOLE_HALF:
+				# Exact perimeter of inner grid -> share inner vertex directly!
+				var ix_in: int = cx * 4 + IN_HALF_CELLS
+				var iz_in: int = cz * 4 + IN_HALF_CELLS
+				out_vidx[oi] = iz_in * IN_VERTS_SIDE + ix_in
+			else:
+				var vi: int = verts.size()
+				verts.append(Vector3(float(cx) * S, 0.0, float(cz) * S))
+				norms.append(Vector3(0.0, 1.0, 0.0))
+				uvs.append(Vector2(float(ox) / float(OUT_VERTS_SIDE - 1), float(oz) / float(OUT_VERTS_SIDE - 1)))
+				out_vidx[oi] = vi
+
+	# 3. Inner 160x160 quads (51,200 triangles)
+	for iz in range(IN_VERTS_SIDE - 1):
+		var r0: int = iz * IN_VERTS_SIDE
+		var r1: int = (iz + 1) * IN_VERTS_SIDE
+		for ix in range(IN_VERTS_SIDE - 1):
+			var i00: int = r0 + ix
+			var i10: int = r0 + ix + 1
+			var i01: int = r1 + ix
+			var i11: int = r1 + ix + 1
+			indices.append_array([i00, i10, i11, i00, i11, i01])
+
+	# 4. Outer coarse quads + explicit 4:1 seam fans along cx == -21/+20 and cz == -21/+20
+	for oz in range(OUT_VERTS_SIDE - 1):
+		var cz: int = oz - OUT_HALF_CELLS # quad covers [cz .. cz+1]
+		for ox in range(OUT_VERTS_SIDE - 1):
+			var cx: int = ox - OUT_HALF_CELLS # quad covers [cx .. cx+1]
+			if cx >= -OUT_HOLE_HALF and cx < OUT_HOLE_HALF and cz >= -OUT_HOLE_HALF and cz < OUT_HOLE_HALF:
+				continue # Covered by inner 160x160 grid
+
+			var o00: int = out_vidx[oz * OUT_VERTS_SIDE + ox]
+			var o10: int = out_vidx[oz * OUT_VERTS_SIDE + ox + 1]
+			var o01: int = out_vidx[(oz + 1) * OUT_VERTS_SIDE + ox]
+			var o11: int = out_vidx[(oz + 1) * OUT_VERTS_SIDE + ox + 1]
+
+			if cz == OUT_HOLE_HALF and cx >= -OUT_HOLE_HALF and cx < OUT_HOLE_HALF:
+				# North seam (z_in = +20*S, z_out = +21*S): 5 shared inner verts along south edge -> 5 CCW tris
+				var iz_n: int = IN_VERTS_SIDE - 1
+				var ix0_n: int = cx * 4 + IN_HALF_CELLS
+				var v0: int = iz_n * IN_VERTS_SIDE + ix0_n
+				var v1: int = v0 + 1; var v2: int = v0 + 2; var v3: int = v0 + 3; var v4: int = v0 + 4
+				indices.append_array([v0, v1, o01, v1, v2, o01, v2, o11, o01, v2, v3, o11, v3, v4, o11])
+			elif cz == -OUT_HOLE_HALF - 1 and cx >= -OUT_HOLE_HALF and cx < OUT_HOLE_HALF:
+				# South seam (z_out = -21*S, z_in = -20*S): 5 shared inner verts along north edge -> 5 CCW tris
+				var ix0_s: int = cx * 4 + IN_HALF_CELLS
+				var v0: int = ix0_s
+				var v1: int = v0 + 1; var v2: int = v0 + 2; var v3: int = v0 + 3; var v4: int = v0 + 4
+				indices.append_array([o00, o10, v2, o00, v2, v1, o00, v1, v0, o10, v4, v3, o10, v3, v2])
+			elif cx == OUT_HOLE_HALF and cz >= -OUT_HOLE_HALF and cz < OUT_HOLE_HALF:
+				# East seam (x_in = +20*S, x_out = +21*S): 5 shared inner verts along west edge -> 5 CCW tris
+				var ix_e: int = IN_VERTS_SIDE - 1
+				var iz0_e: int = cz * 4 + IN_HALF_CELLS
+				var v0: int = iz0_e * IN_VERTS_SIDE + ix_e
+				var v1: int = v0 + IN_VERTS_SIDE; var v2: int = v1 + IN_VERTS_SIDE
+				var v3: int = v2 + IN_VERTS_SIDE; var v4: int = v3 + IN_VERTS_SIDE
+				indices.append_array([v0, o10, v1, v1, o10, v2, v2, o10, o11, v2, o11, v3, v3, o11, v4])
+			elif cx == -OUT_HOLE_HALF - 1 and cz >= -OUT_HOLE_HALF and cz < OUT_HOLE_HALF:
+				# West seam (x_out = -21*S, x_in = -20*S): 5 shared inner verts along east edge -> 5 CCW tris
+				var iz0_w: int = cz * 4 + IN_HALF_CELLS
+				var v0: int = iz0_w * IN_VERTS_SIDE
+				var v1: int = v0 + IN_VERTS_SIDE; var v2: int = v1 + IN_VERTS_SIDE
+				var v3: int = v2 + IN_VERTS_SIDE; var v4: int = v3 + IN_VERTS_SIDE
+				indices.append_array([o00, v0, v1, o00, v1, v2, o00, v2, o01, o01, v2, v3, o01, v3, v4])
+			else:
+				indices.append_array([o00, o10, o11, o00, o11, o01])
+
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = norms
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return am
+
+
+## Build ONE static flat indexed ArrayMesh (or automatic 4:1 Stitched 2-Tier Clipmap for maps >160x160!)
+## with explicit `custom_aabb` (`y ∈ [-64, +192]`) so GPU vertex displacement never frustum-culls hills.
 func rebuild_mesh() -> void:
 	if heights.is_empty():
 		return
+	var use_clipmap: bool = (grid_w > 160 or grid_d > 160)
+	_clipmap_mode = use_clipmap
 	var sig := Vector3(float(grid_w), float(grid_d), cell_size)
 	if mesh == null or _mesh_grid_sig != sig:
 		_mesh_grid_sig = sig
-		var n_verts: int = grid_w * grid_d
-		var verts := PackedVector3Array()
-		var norms := PackedVector3Array()
-		var uvs := PackedVector2Array()
-		verts.resize(n_verts)
-		norms.resize(n_verts)
-		uvs.resize(n_verts)
-		var inv_wm1: float = 1.0 / float(maxi(1, grid_w - 1))
-		var inv_dm1: float = 1.0 / float(maxi(1, grid_d - 1))
-		for iy in range(grid_d):
-			var wy: float = float(iy) * cell_size - world_half_d
-			var v_uv: float = float(iy) * inv_dm1
-			for ix in range(grid_w):
-				var wx: float = float(ix) * cell_size - world_half_w
-				var idx: int = iy * grid_w + ix
-				verts[idx] = Vector3(wx, 0.0, wy)
-				norms[idx] = Vector3(0.0, 1.0, 0.0)
-				uvs[idx] = Vector2(float(ix) * inv_wm1, v_uv)
+		if use_clipmap:
+			mesh = _build_clipmap_mesh()
+		else:
+			_clipmap_inner_half = 0.0
+			position = Vector3.ZERO
+			var n_verts: int = grid_w * grid_d
+			var verts := PackedVector3Array()
+			var norms := PackedVector3Array()
+			var uvs := PackedVector2Array()
+			verts.resize(n_verts)
+			norms.resize(n_verts)
+			uvs.resize(n_verts)
+			var inv_wm1: float = 1.0 / float(maxi(1, grid_w - 1))
+			var inv_dm1: float = 1.0 / float(maxi(1, grid_d - 1))
+			for iy in range(grid_d):
+				var wy: float = float(iy) * cell_size - world_half_d
+				var v_uv: float = float(iy) * inv_dm1
+				for ix in range(grid_w):
+					var wx: float = float(ix) * cell_size - world_half_w
+					var idx: int = iy * grid_w + ix
+					verts[idx] = Vector3(wx, 0.0, wy)
+					norms[idx] = Vector3(0.0, 1.0, 0.0)
+					uvs[idx] = Vector2(float(ix) * inv_wm1, v_uv)
 
-		var quads: int = (grid_w - 1) * (grid_d - 1)
-		var indices := PackedInt32Array()
-		indices.resize(quads * 6)
-		var k: int = 0
-		for iy in range(grid_d - 1):
-			var row0: int = iy * grid_w
-			var row1: int = (iy + 1) * grid_w
-			for ix in range(grid_w - 1):
-				var i00: int = row0 + ix
-				var i10: int = row0 + ix + 1
-				var i01: int = row1 + ix
-				var i11: int = row1 + ix + 1
-				indices[k + 0] = i00; indices[k + 1] = i10; indices[k + 2] = i11
-				indices[k + 3] = i00; indices[k + 4] = i11; indices[k + 5] = i01
-				k += 6
+			var quads: int = (grid_w - 1) * (grid_d - 1)
+			var indices := PackedInt32Array()
+			indices.resize(quads * 6)
+			var k: int = 0
+			for iy in range(grid_d - 1):
+				var row0: int = iy * grid_w
+				var row1: int = (iy + 1) * grid_w
+				for ix in range(grid_w - 1):
+					var i00: int = row0 + ix
+					var i10: int = row0 + ix + 1
+					var i01: int = row1 + ix
+					var i11: int = row1 + ix + 1
+					indices[k + 0] = i00; indices[k + 1] = i10; indices[k + 2] = i11
+					indices[k + 3] = i00; indices[k + 4] = i11; indices[k + 5] = i01
+					k += 6
 
-		var arrays: Array = []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = verts
-		arrays[Mesh.ARRAY_NORMAL] = norms
-		arrays[Mesh.ARRAY_TEX_UV] = uvs
-		arrays[Mesh.ARRAY_INDEX] = indices
-		var am := ArrayMesh.new()
-		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		mesh = am
+			var arrays: Array = []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = verts
+			arrays[Mesh.ARRAY_NORMAL] = norms
+			arrays[Mesh.ARRAY_TEX_UV] = uvs
+			arrays[Mesh.ARRAY_INDEX] = indices
+			var am := ArrayMesh.new()
+			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			mesh = am
 
+	var aabb_hw: float = maxf(world_half_w, 2048.0)
+	var aabb_hd: float = maxf(world_half_d, 2048.0)
 	custom_aabb = AABB(
-		Vector3(-world_half_w, -64.0, -world_half_d),
-		Vector3(world_half_w * 2.0, 256.0, world_half_d * 2.0)
+		Vector3(-aabb_hw, -64.0, -aabb_hd),
+		Vector3(aabb_hw * 2.0, 256.0, aabb_hd * 2.0)
 	)
+	_height_dirty = false
 	_sync_gpu_height_texture()
 	mesh_rebuilt.emit(mesh)

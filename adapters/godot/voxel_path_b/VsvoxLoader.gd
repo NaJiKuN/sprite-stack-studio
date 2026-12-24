@@ -39,6 +39,11 @@ static func clear_cache() -> void:
 	_cache.clear()
 
 
+static func update_cache(path: String, decoded: Dictionary) -> void:
+	if not path.is_empty() and not decoded.is_empty():
+		_cache[path] = decoded
+
+
 static func _read_str(sp: StreamPeerBuffer) -> String:
 	var ln: int = sp.get_u16()
 	if ln <= 0:

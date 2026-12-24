@@ -144,6 +144,11 @@ func setup(p_rig: Control, cfg: Dictionary = {}) -> void:
 	particles_enabled = bool(cfg.get("particles", true))
 	if cfg.has("water_bbox_xy"):
 		water_bbox_xy = cfg["water_bbox_xy"]
+	elif terrain != null:
+		var hw_t: float = float(terrain.get("world_half_w"))
+		var hd_t: float = float(terrain.get("world_half_d"))
+		if hw_t > 1.0 and hd_t > 1.0:
+			water_bbox_xy = Rect2(-hw_t, -hd_t, hw_t * 2.0, hd_t * 2.0)
 
 	if terrain != null and water_enabled and terrain.has_method("set_water_level"):
 		if absf(float(terrain.get("water_level_z")) - water_level_z) > 1e-4:
@@ -240,7 +245,7 @@ func _ensure_scene_nodes(base_dir: String) -> void:
 		_grass_mat.shader = g_shd
 		_grass_mat.set_shader_parameter("entity_id_pass", false)
 		_grass_mat.set_shader_parameter("u_reversed_z", rev_z)
-		_grass_mat.set_shader_parameter("depth_range", Vector2(-1536.0, 511.0))
+		_grass_mat.set_shader_parameter("depth_range", Vector2(-2048.0, 1023.0))
 
 		var g_mm := MultiMesh.new()
 		g_mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -264,7 +269,7 @@ func _ensure_scene_nodes(base_dir: String) -> void:
 		_grass_id_mat.shader = g_shd
 		_grass_id_mat.set_shader_parameter("entity_id_pass", true)
 		_grass_id_mat.set_shader_parameter("u_reversed_z", rev_z)
-		_grass_id_mat.set_shader_parameter("depth_range", Vector2(-1536.0, 511.0))
+		_grass_id_mat.set_shader_parameter("depth_range", Vector2(-2048.0, 1023.0))
 		grass_id_mirror = MultiMeshInstance3D.new()
 		grass_id_mirror.name = "VoxelGrassEntityIDMirror"
 		grass_id_mirror.layers = _VoxelWorldBatch3D.ENTITY_ID_LAYER_MASK
