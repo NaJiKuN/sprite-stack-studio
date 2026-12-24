@@ -92,6 +92,14 @@ void vertex() {
 }
 
 void fragment() {
+	int code11 = clamp(int(round(v_entity_id_raw)), 0, 2047);
+	int slot10 = code11 & 1023;
+	// Blueprints (1022/1023) NEVER write EntityID or occlude clicking units underneath!
+	// Friendly stealth units write solid slot10 -> 100% pixel-clickable over factories; outline filtered in compositor!
+	if (slot10 >= 1022) {
+		discard;
+	}
+	float u_depth_out = 1.0;
 	if (is_impostor) {
 		vec4 t0 = texture(atlas_tex0, v_uv);
 		vec4 t1 = texture(atlas_tex1, v_uv);
@@ -101,8 +109,8 @@ void fragment() {
 		float sin_e = max(0.15, sin(elev_rad));
 		float delta_d = (local_z - v_delta_screen.y * cos(elev_rad)) / sin_e;
 		float d_cam = v_pivot_depth + delta_d;
-		float u_depth = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
-		DEPTH = u_reversed_z ? (1.0 - u_depth) : u_depth;
+		u_depth_out = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
+		DEPTH = u_reversed_z ? (1.0 - u_depth_out) : u_depth_out;
 	} else {
 		mat3 rot_vs = mat3(v_rot_c0, v_rot_c1, v_rot_c2);
 		mat3 inv_rot = mat3(v_inv_c0, v_inv_c1, v_inv_c2);
@@ -202,15 +210,16 @@ void fragment() {
 		vec3 hit_loc_phys = vec3(pos_g.x - pivot_grid.x, pos_g.y - pivot_grid.y, (pos_g.z - pivot_grid.z) * canonical_dz);
 		vec3 hit_world_vs = v_part_origin_vs + rot_vs * hit_loc_phys;
 		float d_cam = dot(hit_world_vs - cam_center_vs, cam_to_cam_vs);
-		float u_depth = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
-		DEPTH = u_reversed_z ? (1.0 - u_depth) : u_depth;
+		u_depth_out = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
+		DEPTH = u_reversed_z ? (1.0 - u_depth_out) : u_depth_out;
 	}
-	int code11 = clamp(int(round(v_entity_id_raw)), 0, 2047);
-	int slot10 = code11 & 1023;
 	int sel = (code11 >> 10) & 1;
+	int d13 = clamp(int(round(u_depth_out * 8190.0)) + 1, 1, 8191);
+	int g_byte = ((slot10 >> 7) & 7) | (((d13 >> 8) & 31) << 3);
+	int b_byte = d13 & 255;
 	ALBEDO = vec3(
 		float((slot10 & 127) | (sel << 7)) / 255.0,
-		float((slot10 >> 7) & 7) / 255.0,
-		0.0
+		float(g_byte) / 255.0,
+		float(b_byte) / 255.0
 	);
 }

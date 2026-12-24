@@ -2687,7 +2687,7 @@ func _step_g14_vulkan_live_check() -> bool:
 				for px in range(w):
 					var c: Color = eid_obb.get_pixel(px, py)
 					var r8: int = int(round(c.r * 255.0))
-					var g8: int = int(round(c.g * 255.0))
+					var g8: int = int(round(c.g * 255.0)) & 7 # Lower 3 bits = slot_hi (upper 5 bits + B = 13-bit depth guard!)
 					if r8 == 244 and g8 == 3: # Exact 10-bit slot 500 + select bit 7 = (116|128, 3)!
 						p500_cnt += 1
 						p500_ymin = mini(p500_ymin, py); p500_ymax = maxi(p500_ymax, py)

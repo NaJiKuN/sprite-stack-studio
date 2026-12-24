@@ -20,7 +20,9 @@ const INSTANCE_STRIDE_FLOATS := 20 # 12 Transform3D + 4 Color + 4 CustomData
 const MAIN_SCENE_LAYER_MASK := 1        # Visual Layer 1 (bit 0)
 const ENTITY_ID_LAYER_MASK := 2         # Visual Layer 2 (bit 1)
 const WATER_REFLECTION_LAYER_MASK := 4  # Visual Layer 3 (bit 2)
-const ENTITY_ID_MAX_SLOTS := 1023       # 10-bit fp16-safe slots [1..1023]
+const ENTITY_ID_MAX_SLOTS := 1021       # 10-bit fp16-safe slots [1..1021]; 1022=bp_valid, 1023=bp_invalid
+const ENTITY_ID_BLUEPRINT_VALID_SLOT := 1022
+const ENTITY_ID_BLUEPRINT_INVALID_SLOT := 1023
 const ENTITY_ID_SELECT_BIT := 1024      # bit 10 -> total code in [0..2047] (0 ULP in fp16 & fp32!)
 const Z_LOCAL_BIAS := -128.0 # 12-bit height covers [-128.0 .. +383.75] voxels at 0.125 step
 
@@ -61,6 +63,11 @@ var _eid_recycled_slots: Array[int] = []
 var _imp_miss_first_frame: Dictionary = {} # imp_key -> first-seen frame idx (2 FIFO anti-starvation!)
 var _frame_counter: int = 0
 var _prune_accum_sec: float = 0.0
+var _fx_time_sec: float = 0.0
+var _entity_fx_img: Image = null
+var _entity_fx_tex: ImageTexture = null
+var _entity_fx_dirty: bool = false
+var _entity_fx_written_slots: Dictionary = {} # slot10 -> true (cleared lazily to 0 when FX ends!)
 
 var _raymarch_shader: Shader = null
 var _impostor_shader: Shader = null
@@ -90,6 +97,95 @@ func _init() -> void:
 	handback = _VoxelHandback.new()
 	_eid_next_slot = 1
 	_eid_recycled_slots.clear()
+	_init_entity_fx_texture()
+
+
+func _init_entity_fx_texture() -> void:
+	if _entity_fx_img != null:
+		return
+	# Forward-compatible 1024x2 RGBA8 (8 KB, strictly linear — NEVER source_color!):
+	# Row 0: R = hit_flash, G = stealth_dither, B = (pattern_mode4 | intensity4<<4), A = flags (bit0 = hologram_scanline)
+	# Row 1: RGB = linear status_tint_rgb, A = wipe_z_progress (v1.5.0 forward-compatible!)
+	_entity_fx_img = Image.create(1024, 2, false, Image.FORMAT_RGBA8)
+	_entity_fx_img.fill(Color(0.0, 0.0, 0.0, 0.0))
+	var bp_b: float = float(1 | (12 << 4)) / 255.0
+	var bp_a: float = 1.0 / 255.0
+	_entity_fx_img.set_pixel(ENTITY_ID_BLUEPRINT_VALID_SLOT, 0, Color(0.0, 0.0, bp_b, bp_a))
+	_entity_fx_img.set_pixel(ENTITY_ID_BLUEPRINT_VALID_SLOT, 1, Color(0.18, 0.96, 0.45, 0.0))
+	_entity_fx_img.set_pixel(ENTITY_ID_BLUEPRINT_INVALID_SLOT, 0, Color(0.0, 0.0, bp_b, bp_a))
+	_entity_fx_img.set_pixel(ENTITY_ID_BLUEPRINT_INVALID_SLOT, 1, Color(0.98, 0.24, 0.20, 0.0))
+	_entity_fx_tex = ImageTexture.create_from_image(_entity_fx_img)
+	_entity_fx_dirty = false
+
+
+func get_entity_fx_texture() -> Texture2D:
+	if _entity_fx_tex == null:
+		_init_entity_fx_texture()
+	return _entity_fx_tex
+
+
+static func _resolve_status_fx(ent: Dictionary) -> Dictionary:
+	var mode: int = int(ent.get("fx_pattern", 0))
+	var inten: float = clampf(float(ent.get("status_intensity", 0.0)), 0.0, 1.0)
+	var col := Color(0.0, 0.0, 0.0, 0.0)
+	if ent.has("status_tint"):
+		var raw = ent["status_tint"]
+		if raw is Color:
+			col = raw as Color
+			if mode == 0: mode = 2
+			if inten <= 0.001: inten = 0.65
+		else:
+			var s := str(raw).to_lower()
+			if s == "cryo" or s == "frost":
+				mode = 2; col = Color(0.32, 0.78, 1.0, 1.0); if inten <= 0.001: inten = 0.72
+			elif s == "shield":
+				mode = 3; col = Color(0.24, 0.88, 1.0, 1.0); if inten <= 0.001: inten = 0.68
+			elif s == "poison" or s == "acid":
+				mode = 4; col = Color(0.32, 0.94, 0.26, 1.0); if inten <= 0.001: inten = 0.68
+			elif s == "emp":
+				mode = 5; col = Color(0.54, 0.68, 1.0, 1.0); if inten <= 0.001: inten = 0.75
+			elif s == "overcharge" or s == "rage":
+				mode = 6; col = Color(1.0, 0.48, 0.16, 1.0); if inten <= 0.001: inten = 0.75
+	return {"mode": clampi(mode, 0, 15), "inten": inten, "col": col}
+
+
+func _write_entity_fx_for_slot(slot10: int, ent: Dictionary) -> void:
+	if slot10 <= 0 or slot10 >= ENTITY_ID_BLUEPRINT_VALID_SLOT:
+		return
+	if _entity_fx_img == null:
+		_init_entity_fx_texture()
+	var hf: float = clampf(float(ent.get("hit_flash", 0.0)), 0.0, 1.0)
+	var st: float = clampf(float(ent.get("stealth_dither", 0.0)), 0.0, 1.0)
+	var st_fx: Dictionary = _resolve_status_fx(ent)
+	var pat_m: int = int(st_fx["mode"])
+	var pat_i: int = int(round(float(st_fx["inten"]) * 15.0))
+	var wipe_z: float = clampf(float(ent.get("fx_wipe_z", 0.0)), 0.0, 1.0)
+	var has_fx: bool = (hf > 0.004) or (st > 0.004) or (pat_m > 0 and pat_i > 0) or (wipe_z > 0.004)
+	if has_fx:
+		var flags_b: int = 1 if pat_m == 1 else 0
+		var b_byte: int = (pat_m & 15) | ((pat_i & 15) << 4)
+		var c0 := Color(hf, st, float(b_byte) / 255.0, float(flags_b) / 255.0)
+		var tc: Color = st_fx["col"]
+		var c1 := Color(tc.r, tc.g, tc.b, wipe_z)
+		_entity_fx_img.set_pixel(slot10, 0, c0)
+		_entity_fx_img.set_pixel(slot10, 1, c1)
+		_entity_fx_written_slots[slot10] = true
+		_entity_fx_dirty = true
+	elif _entity_fx_written_slots.has(slot10):
+		_entity_fx_img.set_pixel(slot10, 0, Color(0.0, 0.0, 0.0, 0.0))
+		_entity_fx_img.set_pixel(slot10, 1, Color(0.0, 0.0, 0.0, 0.0))
+		_entity_fx_written_slots.erase(slot10)
+		_entity_fx_dirty = true
+
+
+func _flush_entity_fx_tex() -> void:
+	if not _entity_fx_dirty or _entity_fx_img == null:
+		return
+	if _entity_fx_tex == null:
+		_entity_fx_tex = ImageTexture.create_from_image(_entity_fx_img)
+	else:
+		_entity_fx_tex.update(_entity_fx_img)
+	_entity_fx_dirty = false
 
 
 func _ready() -> void:
@@ -1534,6 +1630,8 @@ func update_water_reflections(
 		var aid: String = str(ent.get("asset_id", "default"))
 		if not _assets.has(aid):
 			continue
+		if not str(ent.get("blueprint_mode", "")).is_empty():
+			continue
 		var decoded: Dictionary = _assets[aid]
 		if not bool(decoded.get("has_true_underside", false)) and not bool(ent.get("force_water_reflection", false)):
 			continue
@@ -1544,6 +1642,8 @@ func update_water_reflections(
 		var team_packed := Color(team_c.r, team_c.g, team_c.b, use_team)
 		var ent_has_tread: bool = ent.has("tread_phase")
 		var ent_tread_ph: float = float(ent.get("tread_phase", 0.0))
+		var ent_id_r: String = str(ent.get("id", aid))
+		var refl_code11: int = -1
 
 		var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, ent)
 		for node in hier:
@@ -1583,6 +1683,12 @@ func update_water_reflections(
 			if not bool(cull_m["visible"]):
 				continue
 
+			# Ensure even off-screen hovering entities get valid slot10 + FX inside 8/9 water reflections!
+			if refl_code11 < 0:
+				var ov_r: Array = [0]
+				refl_code11 = _acquire_entity_id_code11(ent_id_r, bool(ent.get("selected", false)), ov_r)
+				_write_entity_fx_for_slot(refl_code11 & 1023, ent)
+
 			var bkey := "%s|%d" % [aid, pi]
 			if not refl_buckets.has(bkey):
 				refl_buckets[bkey] = []
@@ -1603,8 +1709,10 @@ func update_water_reflections(
 			refl_buckets[bkey].append({
 				"xform": Transform3D(gd_basis, gd_pos),
 				"col": team_packed,
-				"custom": Color(0.0, -1.0, 1.0, cw_w),
+				"custom": Color(float(refl_code11), -1.0, 1.0, cw_w),
 			})
+
+	_flush_entity_fx_tex()
 
 	var dc_refl: int = 0
 	var dummy_shd := {"k_throw_world": Vector2.ZERO, "uv_xform": Vector4(0.002, 0.003, 0.5, 0.5)}
@@ -1638,6 +1746,7 @@ func update_water_reflections(
 func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_sec: float) -> Dictionary:
 	var t0_usec: int = Time.get_ticks_usec()
 	_frame_counter += 1
+	_fx_time_sec += maxf(0.0, dt_sec)
 	impostor_lru.begin_frame()
 	shadow_lru.begin_frame()
 	handback.advance_clock(dt_sec)
@@ -1782,6 +1891,9 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		var ent_tread_ph: float = float(ent.get("tread_phase", 0.0))
 		var ent_force_rm: bool = bool(ent.get("force_raymarch", false))
 		var ent_dmg: float = clampf(float(ent.get("damage_level", 0.0)), 0.0, 1.0)
+		var bp_mode: String = str(ent.get("blueprint_mode", "")).to_lower()
+		var is_blueprint: bool = (bp_mode == "valid" or bp_mode == "invalid")
+		var ent_stealth: float = clampf(float(ent.get("stealth_dither", 0.0)), 0.0, 1.0)
 		var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, ent)
 		for hi in range(hier.size()):
 			var node: Dictionary = hier[hi]
@@ -1800,8 +1912,8 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var cell_hw: float = 0.5 * (eff_xy_ext + 4.0) * sc
 			var cell_hh: float = 0.5 * (eff_xy_ext * sin_e + float(gsz.z) * can_dz * cos_e + 6.0) * sc
 
-			# Shadow Pass sunward frustum culling + Sun-Relative R8 Shadow Atlas LRU (respects cast_shadow: false!)
-			var casts_shd: bool = bool(pose.get("cast_shadow", ent.get("cast_shadow", true)))
+			# Shadow Pass sunward frustum culling + Sun-Relative R8 Shadow Atlas LRU (skip blueprints & deeply cloaked!)
+			var casts_shd: bool = (not is_blueprint) and (ent_stealth <= 0.5) and bool(pose.get("cast_shadow", ent.get("cast_shadow", true)))
 			var shd_cull: Dictionary = _VoxelAtlasLRU.cull_part_two_stage(
 				w_pos, rad, cell_hw, cell_hh, Vector2(cam_center_vs.x, cam_center_vs.y),
 				cam_yaw_rad, elev_rad, view_hw, view_hh, sun_exp.x, sun_exp.x, sun_exp.y, sun_exp.y
@@ -1837,7 +1949,11 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			parts_visible += 1
 			ent_visible_any = true
 			if ent_eid_code11 < 0:
-				ent_eid_code11 = _acquire_entity_id_code11(ent_id_str, is_selected, eid_overflow_box)
+				if is_blueprint:
+					ent_eid_code11 = ENTITY_ID_BLUEPRINT_VALID_SLOT if bp_mode == "valid" else ENTITY_ID_BLUEPRINT_INVALID_SLOT
+				else:
+					ent_eid_code11 = _acquire_entity_id_code11(ent_id_str, is_selected, eid_overflow_box)
+					_write_entity_fx_for_slot(ent_eid_code11 & 1023, ent)
 
 			var n_facings: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5 * sc, is_static, false, p_fc > 1)
 			var rel_yaw: float = float(node["world_yaw_rad"]) + cam_yaw_rad
@@ -1881,8 +1997,8 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				"p_dmg": clampf(float(pose.get("damage_level", ent_dmg)), 0.0, 1.0),
 			})
 
-		# v1.4.0 Hill-Locked Ground Contact AO (1 unrotated quad per visible grounded entity; 0 self-shadow acne!)
-		if ent_visible_any and not hier.is_empty():
+		# v1.4.0 Hill-Locked Ground Contact AO (skip blueprints & deeply cloaked units!)
+		if ent_visible_any and not is_blueprint and ent_stealth <= 0.5 and not hier.is_empty():
 			var root_n: Dictionary = hier[0]
 			var root_p: Dictionary = root_n["part"]
 			var is_elev_ent: bool = int(ent.get("caster_layer", root_p["caster_layer_default"])) == 1
@@ -2138,6 +2254,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			)
 		rd_baker.flush_render_thread()
 
+	_flush_entity_fx_tex()
 	# Bulk push all MultiMesh buffers via RenderingServer.multimesh_set_buffer (20 floats/inst, Trap #3!)
 	var t_pack0: int = Time.get_ticks_usec()
 	var dc_obb: int = 0
@@ -2302,6 +2419,10 @@ func _sync_shader_params(
 	mat.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
 	mat.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
 	mat.set_shader_parameter("debug_tint_mode", debug_tint_mode)
+	mat.set_shader_parameter("fx_time_sec", _fx_time_sec)
+	if _entity_fx_tex != null:
+		mat.set_shader_parameter("has_entity_fx_tex", true)
+		mat.set_shader_parameter("entity_fx_tex", _entity_fx_tex)
 	sync_point_lights_to_material(mat, lighting)
 
 

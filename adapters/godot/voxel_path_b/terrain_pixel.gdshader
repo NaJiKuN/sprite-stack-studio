@@ -176,8 +176,11 @@ void fragment() {
 		discard;
 	}
 	if (entity_id_pass) {
-		// Terrain always writes EntityID = 0 so grounded units get full Z=0 contact outline!
-		ALBEDO = vec3(0.0);
+		// Terrain writes EntityID = 0 + 13-bit normalized depth in (G[3..7], B[0..7]) for foreground Blueprint/Particle outline guard!
+		float d_cam_eid = dot(v_world_vs - cam_center_vs, cam_to_cam_vs);
+		float u_d_eid = clamp((depth_range.y - d_cam_eid) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
+		int d13_eid = clamp(int(round(u_d_eid * 8190.0)) + 1, 1, 8191);
+		ALBEDO = vec3(0.0, float(((d13_eid >> 8) & 31) << 3) / 255.0, float(d13_eid & 255) / 255.0);
 	} else {
 		vec2 p_vox = floor(v_world_vs.xy);
 		vec2 f = fract(v_world_vs.xy / 64.0);

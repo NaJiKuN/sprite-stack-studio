@@ -17,16 +17,20 @@ extends CompositorEffect
 @export var select_color: Color = Color(0.20, 0.94, 0.44, 0.95)
 
 var entity_id_texture: ViewportTexture = null
+var entity_fx_texture: Texture2D = null
 
 var _rd: RenderingDevice = null
 var _shader_rid: RID = RID()
 var _pipeline_rid: RID = RID()
 var _sampler_rid: RID = RID()
+var _dummy_fx_rd: RID = RID()
 var _initialized: bool = false
 
 
 func _init() -> void:
-	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT
+	# POST_OPAQUE: all 7 world shaders (terrain, water, grass, impostors, OBB, particles) are Opaque,
+	# while transparent VFX & strategic icons render AFTER outlines with full opaque DEPTH testing!
+	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_OPAQUE
 	_rd = RenderingServer.get_rendering_device()
 	if _rd != null:
 		RenderingServer.call_on_render_thread(_init_compute)
@@ -34,10 +38,11 @@ func _init() -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE and _rd != null:
-		var rids: Array[RID] = [_pipeline_rid, _shader_rid, _sampler_rid]
+		var rids: Array[RID] = [_pipeline_rid, _shader_rid, _sampler_rid, _dummy_fx_rd]
 		_shader_rid = RID()
 		_pipeline_rid = RID()
 		_sampler_rid = RID()
+		_dummy_fx_rd = RID()
 		# Static Callable avoids capturing dying `self` inside NOTIFICATION_PREDELETE!
 		RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, rids))
 
@@ -73,11 +78,18 @@ func _init_compute() -> void:
 	ss.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
 	ss.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
 	_sampler_rid = _rd.sampler_create(ss)
+
+	var dtf := RDTextureFormat.new()
+	dtf.width = 1
+	dtf.height = 1
+	dtf.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+	dtf.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+	_dummy_fx_rd = _rd.texture_create(dtf, RDTextureView.new(), [PackedByteArray([0, 0, 0, 0])])
 	_initialized = true
 
 
 func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) -> void:
-	if p_effect_callback_type != EFFECT_CALLBACK_TYPE_POST_TRANSPARENT:
+	if p_effect_callback_type != EFFECT_CALLBACK_TYPE_POST_OPAQUE:
 		return
 	if _rd == null or not _initialized or not _pipeline_rid.is_valid() or outline_mode <= 0:
 		return
@@ -86,6 +98,13 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 	var eid_rd: RID = RenderingServer.texture_get_rd_texture(entity_id_texture.get_rid())
 	if not eid_rd.is_valid():
+		return
+	var fx_rd: RID = _dummy_fx_rd
+	if entity_fx_texture != null:
+		var cand_fx: RID = RenderingServer.texture_get_rd_texture(entity_fx_texture.get_rid())
+		if cand_fx.is_valid():
+			fx_rd = cand_fx
+	if not fx_rd.is_valid():
 		return
 
 	var buffers: RenderSceneBuffersRD = p_render_data.get_render_scene_buffers() as RenderSceneBuffersRD
@@ -121,7 +140,13 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		u2.add_id(_sampler_rid)
 		u2.add_id(depth_img)
 
-		var uset: RID = _rd.uniform_set_create([u0, u1, u2], _shader_rid, 0)
+		var u3 := RDUniform.new()
+		u3.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+		u3.binding = 3
+		u3.add_id(_sampler_rid)
+		u3.add_id(fx_rd)
+
+		var uset: RID = _rd.uniform_set_create([u0, u1, u2, u3], _shader_rid, 0)
 
 		var sp := StreamPeerBuffer.new()
 		sp.put_32(sz.x); sp.put_32(sz.y); sp.put_32(outline_mode); sp.put_32(is_rev_z)

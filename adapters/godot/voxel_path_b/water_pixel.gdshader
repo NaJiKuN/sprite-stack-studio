@@ -27,6 +27,8 @@ uniform bool reflections_enabled = false;
 uniform sampler2D shadow_mask_tex : filter_nearest;
 
 uniform vec3 cam_center_vs = vec3(0.0);
+uniform vec3 cam_to_cam_vs = vec3(0.0, 0.7337, 0.6794);
+uniform vec2 depth_range = vec2(-2048.0, 1023.0);
 uniform float cam_yaw_rad = 0.0;
 uniform float elev_rad = 0.747;
 uniform vec3 sun_dir_vr = vec3(0.4056, 0.4056, 0.8192);
@@ -174,8 +176,11 @@ void fragment() {
 	}
 
 	if (entity_id_pass) {
-		// WaterEntityIDMirror: writes EntityID = 0 + exact water DEPTH -> occludes submerged amphibious tracks!
-		ALBEDO = vec3(0.0);
+		// WaterEntityIDMirror: writes EntityID = 0 + 13-bit depth in (G[3..7], B[0..7])!
+		float d_cam_w = dot(vec3(v_world_vs.xy, water_z) - cam_center_vs, cam_to_cam_vs);
+		float u_d_w = clamp((depth_range.y - d_cam_w) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
+		int d13_w = clamp(int(round(u_d_w * 8190.0)) + 1, 1, 8191);
+		ALBEDO = vec3(0.0, float(((d13_w >> 8) & 31) << 3) / 255.0, float(d13_w & 255) / 255.0);
 	} else {
 		// World-voxel-locked Bayer 4x4 eliminates screen-door dither boiling on river depth & foam during camera pan!
 		float dither_px = bayer4x4(wi);

@@ -34,6 +34,10 @@ uniform float hue_shift_strength = 0.0; // 0 = v1.3.0 compat, 0.35-0.45 = Linear
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32]; // xyz = world_vs, w = radius_vs
 uniform vec4 point_lights_col_i[32]; // rgb = color, a = intensity
+// 1024x2 RGBA8 Linear Gameplay FX LUT (STRICTLY NO source_color! 0 extra DCs, 0 LRU pollution!)
+uniform sampler2D entity_fx_tex : filter_nearest;
+uniform bool has_entity_fx_tex = false;
+uniform float fx_time_sec = 0.0;
 
 varying vec2 v_uv;
 varying vec2 v_delta_screen;
@@ -44,6 +48,7 @@ varying vec2 v_quad_size;
 varying flat float v_scale;
 varying flat float v_inv_scale;
 varying flat int v_micro_code; // 18-bit packed from orthogonal MODEL_MATRIX[2] length (0 NaN, ~7x float32 margin!)
+varying flat int v_slot10;
 
 float bayer4x4(ivec2 px) {
 	int x = px.x & 3;
@@ -181,6 +186,7 @@ void vertex() {
 	v_micro_code = max(0, int(round(length(MODEL_MATRIX[2].xyz))) - 1);
 	v_delta_screen = vec2(VERTEX.x * q_w, VERTEX.y * q_h);
 	v_team_rgba = vec4(COLOR.rgb, use_team_f);
+	v_slot10 = clamp(int(round(COLOR.a)), 0, 2047) & 1023;
 	vec3 g_origin = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 vs_origin = vec3(g_origin.x, g_origin.z, g_origin.y);
 	v_pivot_z = vec4(vs_origin, Z_LOCAL_BIAS);
@@ -316,6 +322,24 @@ void fragment() {
 
 		// AO-Safe Unified Lightfield: object-space Bayer 4x4 eliminates dither boiling during camera pan!
 		float dither_obj = bayer4x4(ivec2(floor(hit_loc_phys.xy + vec2(hit_loc_phys.z, 0.0))));
+
+		// v1.4.2 Gameplay FX LUT (hit_flash / stealth_dither / status_tint / blueprint hologram)
+		vec4 fx0 = vec4(0.0);
+		vec4 fx1 = vec4(0.0);
+		if (has_entity_fx_tex && v_slot10 > 0) {
+			fx0 = texelFetch(entity_fx_tex, ivec2(v_slot10, 0), 0);
+			fx1 = texelFetch(entity_fx_tex, ivec2(v_slot10, 1), 0);
+			if (fx0.g > 0.02 && dither_obj < fx0.g) {
+				discard;
+			}
+			int fx_flags = int(round(fx0.a * 255.0));
+			if ((v_slot10 >= 1022 || (fx_flags & 1) != 0)) {
+				int scan_bit = int(floor(hit_loc_phys.z * 1.5 + fx_time_sec * 5.0)) & 1;
+				if (scan_bit == 0 && dither_obj < 0.62) {
+					discard;
+				}
+			}
+		}
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_obj);
 		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_obj) : spec;
 
@@ -345,6 +369,29 @@ void fragment() {
 		float l_eff = clamp(ndotl_q * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
 		lit = apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength);
 		vec3 final_rgb = clamp(mix(lit, rgb + rgb * (0.42 * em_w), em_w), 0.0, 1.0);
+		if (has_entity_fx_tex && v_slot10 > 0) {
+			int fx_b = int(round(fx0.b * 255.0));
+			int fx_mode = fx_b & 15;
+			float fx_int = float((fx_b >> 4) & 15) / 15.0;
+			int fx_flags = int(round(fx0.a * 255.0));
+			if (v_slot10 >= 1022 || (fx_flags & 1) != 0) {
+				float rim_l = 0.45 + 0.55 * clamp(1.0 - abs(n_vr.z), 0.0, 1.0);
+				final_rgb = clamp(fx1.rgb * (0.65 + 0.50 * rim_l), 0.0, 1.0);
+			} else if (fx_mode > 0 && fx_int > 0.01) {
+				float pat_w = fx_int * 0.52;
+				if (fx_mode == 5) {
+					float gl_s = step(0.5, fract(hit_loc_phys.z * 0.35 + fx_time_sec * 7.0));
+					pat_w *= (0.55 + 0.45 * gl_s);
+				}
+				final_rgb = clamp(mix(final_rgb, fx1.rgb * (0.55 + 0.55 * l_eff) + fx1.rgb * 0.22, pat_w), 0.0, 1.0);
+			}
+			if (fx0.g > 0.02) {
+				final_rgb = clamp(mix(final_rgb, vec3(0.42, 0.76, 0.96), fx0.g * 0.32), 0.0, 1.0);
+			}
+			if (fx0.r > 0.02) {
+				final_rgb = clamp(mix(final_rgb, vec3(1.0, 0.96, 0.88), fx0.r * 0.88), 0.0, 1.0);
+			}
+		}
 		if (debug_tint_mode > 0) {
 			final_rgb = mix(final_rgb, vec3(0.95, 0.65, 0.18), 0.28); // Amber = Baked Impostor
 		}

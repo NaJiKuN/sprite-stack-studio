@@ -194,6 +194,8 @@ func ensure_initialized() -> void:
 	batch.name = "VoxelWorldBatch3D"
 	batch.camera_elevation_deg = cam_elev_deg
 	main_viewport.add_child(batch)
+	if outline_effect != null:
+		outline_effect.set("entity_fx_texture", batch.get_entity_fx_texture())
 	_sync_cameras()
 
 
@@ -715,6 +717,52 @@ func world_to_screen(world_vs: Vector3) -> Vector2:
 	var ndc_x: float = sx / maxf(1e-4, wv.x * 0.5)
 	var ndc_y: float = sy_up / maxf(1e-4, wv.y * 0.5)
 	return Vector2((ndc_x * 0.5 + 0.5) * dsz.x, (-ndc_y * 0.5 + 0.5) * dsz.y)
+
+
+## Texel-Snapped HUD Screen Anchor Rect (`< 0.5` display-px lock during diagonal sub-texel pans!).
+## Projects the entity's tight active-frame bounds into ArtPixelViewport coordinates relative to `_render_center_vs`,
+## snaps the anchor to integer art-pixels, and applies the exact inverse of `_display_mat`'s `uv_scale + uv_offset`.
+func get_entity_hud_rect_px(entity: Dictionary, snap_to_art_grid: bool = true) -> Rect2:
+	ensure_initialized()
+	var dsz: Vector2 = get_display_size()
+	var b: Dictionary = _get_camera_basis_vs()
+	var pb: Dictionary = batch.get_entity_pick_bounds_vs(entity) if batch != null else {
+		"visual_center_vs": entity.get("pos_vs", Vector3.ZERO),
+		"radius_vs": 16.0, "min_z_bot_vs": 0.0, "max_z_top_vs": 16.0,
+	}
+	var p_vs: Vector3 = entity.get("pos_vs", Vector3.ZERO)
+	var rad: float = float(pb["radius_vs"])
+	var top_vs := Vector3(p_vs.x, p_vs.y, p_vs.z + float(pb["max_z_top_vs"]))
+	var bot_vs := Vector3(p_vs.x, p_vs.y, p_vs.z + float(pb["min_z_bot_vs"]))
+
+	var alloc_sz: Vector2 = Vector2(main_viewport.size) if (main_viewport != null and main_viewport.size.x > 0) else Vector2(_logical_vp_sz)
+	var ortho_sz: Vector2 = _ortho_world_sz if (_ortho_world_sz.x > 1.0 and _ortho_world_sz.y > 1.0) else get_world_view_size()
+	var uv_scale: Vector2 = _display_mat.get_shader_parameter("uv_scale") if (_display_mat != null and _display_mat.get_shader_parameter("uv_scale") is Vector2) else Vector2.ONE
+	var uv_offset: Vector2 = _display_mat.get_shader_parameter("uv_offset") if (_display_mat != null and _display_mat.get_shader_parameter("uv_offset") is Vector2) else Vector2.ZERO
+
+	# Project into SubViewport pixel space relative to snapped `_render_center_vs`
+	var rel_top: Vector3 = top_vs - _render_center_vs
+	var rel_bot: Vector3 = bot_vs - _render_center_vs
+	var vp_cx: float = (rel_top.dot(b["right"]) / maxf(1e-4, ortho_sz.x) + 0.5) * alloc_sz.x
+	var vp_top_y: float = (-rel_top.dot(b["up"]) / maxf(1e-4, ortho_sz.y) + 0.5) * alloc_sz.y
+	var vp_bot_y: float = (-rel_bot.dot(b["up"]) / maxf(1e-4, ortho_sz.y) + 0.5) * alloc_sz.y
+	var vp_hw: float = (rad / maxf(1e-4, ortho_sz.x)) * alloc_sz.x
+	if snap_to_art_grid and enable_texel_snap:
+		vp_cx = round(vp_cx)
+		vp_top_y = round(vp_top_y)
+		vp_bot_y = round(vp_bot_y)
+		vp_hw = maxf(4.0, round(vp_hw))
+
+	# Exact inverse of `_DISPLAY_PRESENT_SHADER_CODE`: `uv_disp = 0.5 + (uv_vp - 0.5 - uv_offset) / uv_scale`
+	var uv_x0: float = 0.5 + ((vp_cx - vp_hw) / maxf(1.0, alloc_sz.x) - 0.5 - uv_offset.x) / maxf(1e-4, uv_scale.x)
+	var uv_x1: float = 0.5 + ((vp_cx + vp_hw) / maxf(1.0, alloc_sz.x) - 0.5 - uv_offset.x) / maxf(1e-4, uv_scale.x)
+	var uv_y0: float = 0.5 + (vp_top_y / maxf(1.0, alloc_sz.y) - 0.5 - uv_offset.y) / maxf(1e-4, uv_scale.y)
+	var uv_y1: float = 0.5 + (vp_bot_y / maxf(1.0, alloc_sz.y) - 0.5 - uv_offset.y) / maxf(1e-4, uv_scale.y)
+	var sx0: float = uv_x0 * dsz.x
+	var sx1: float = uv_x1 * dsz.x
+	var sy0: float = minf(uv_y0, uv_y1) * dsz.y
+	var sy1: float = maxf(uv_y0, uv_y1) * dsz.y
+	return Rect2(sx0, sy0, maxf(8.0, sx1 - sx0), maxf(8.0, sy1 - sy0))
 
 
 ## Exact 3D orthographic pick onto HeightMap terrain using 1D Ray-March + 8-step Bisection!

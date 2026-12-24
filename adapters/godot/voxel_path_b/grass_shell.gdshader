@@ -238,7 +238,8 @@ void fragment() {
 	DEPTH = u_reversed_z ? (1.0 - u_depth) : u_depth;
 
 	if (entity_id_pass) {
-		ALBEDO = vec3(0.0);
+		int d13_g = clamp(int(round(u_depth * 8190.0)) + 1, 1, 8191);
+		ALBEDO = vec3(0.0, float(((d13_g >> 8) & 31) << 3) / 255.0, float(d13_g & 255) / 255.0);
 	} else {
 		// 3-step palette-quantized meadow greens (+12% subtle warm-ochre reed tufts) within L_env in [0.22..0.52]
 		vec3 col_root = dry_reed_tuft ? vec3(0.26, 0.25, 0.16) : vec3(0.19, 0.29, 0.16);
