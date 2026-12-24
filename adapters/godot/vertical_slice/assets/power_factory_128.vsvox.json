@@ -10,6 +10,9 @@
   "canonical_dz": 1.0,
   "has_precomputed_df": true,
   "has_true_underside": false,
+  "has_ext_chunks": false,
+  "has_socket_deltas": false,
+  "has_attach_deltas": false,
   "part_ids": [
     "power-factory-main"
   ],
@@ -34,9 +37,13 @@
       ],
       "grid_mode": "RG8",
       "skin_count": 45139,
+      "total_skin_count": 45139,
+      "frame_count": 1,
       "caster_layer_default": 0
     }
   ],
   "socket_ids": [],
-  "sockets": []
+  "sockets": [],
+  "clip_ids": [],
+  "clips": []
 }

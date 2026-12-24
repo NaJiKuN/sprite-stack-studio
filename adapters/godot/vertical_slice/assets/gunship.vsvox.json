@@ -10,6 +10,9 @@
   "canonical_dz": 1.0,
   "has_precomputed_df": true,
   "has_true_underside": true,
+  "has_ext_chunks": false,
+  "has_socket_deltas": false,
+  "has_attach_deltas": false,
   "part_ids": [
     "gunship-hull",
     "gunship-rotor"
@@ -35,6 +38,8 @@
       ],
       "grid_mode": "RG8",
       "skin_count": 950,
+      "total_skin_count": 950,
+      "frame_count": 1,
       "caster_layer_default": 1
     },
     {
@@ -57,6 +62,8 @@
       ],
       "grid_mode": "RG8",
       "skin_count": 140,
+      "total_skin_count": 140,
+      "frame_count": 1,
       "caster_layer_default": 1
     }
   ],
@@ -77,5 +84,7 @@
       "kind": "muzzle",
       "fire_group": "rockets"
     }
-  ]
+  ],
+  "clip_ids": [],
+  "clips": []
 }

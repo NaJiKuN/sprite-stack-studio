@@ -1065,6 +1065,7 @@ def _run_refine_ref(argv: list[str]) -> int:
     from engine import splitter as engine_splitter
     from engine import types as engine_types
     from engine import vox_importer as engine_vox
+    from engine import slice_importer as engine_slices
     from engine import vsvox as engine_vsvox
 
     parser = _build_refine_ref_parser()
@@ -1317,12 +1318,102 @@ def _run_refine_ref(argv: list[str]) -> int:
     return 0
 
 
+def _run_import_slices(argv: list[str]) -> int:
+    from engine import slice_importer as engine_slices
+    from engine import vsvox as engine_vsvox
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py import-slices",
+        description="Compile Path A metadata.json, raw Aseprite/Pixelorama PNG slice strip/grid, or named clips dir -> .vsvox (+ TLV ANIM).",
+    )
+    parser.add_argument("input", help="Path A folder/metadata.json, raw PNG strip/sheet, or named clips directory (idle.png, walk.png, ...)")
+    parser.add_argument("--out", required=True, help="Output directory for <asset_id>.vsvox and <asset_id>.vsvox.json")
+    parser.add_argument("--asset-id", default=None, help="Output asset id (defaults to input stem)")
+    parser.add_argument("--part-id", default="base_hull", help="Part id for raw PNG/clips imports")
+    parser.add_argument("--slice-size", default=None, help="Explicit WxH slice size (e.g. 16x16; auto-inferred if omitted)")
+    parser.add_argument("--frames", type=int, default=None, help="Number of animation frames in a raw PNG sheet")
+    parser.add_argument("--z-order", choices=["bottom-to-top", "top-to-bottom"], default="bottom-to-top", help="Slice Z stacking order")
+    parser.add_argument("--clips-json", default=None, help="Optional JSON file defining clips array")
+    parser.add_argument("--sockets-json", default=None, help="Optional JSON file defining sockets + optional socket_deltas")
+    parser.add_argument("--ao-strength", type=float, default=None, help="3D AO strength (default: 0.0 for Path A metadata, 0.25 for raw PNG)")
+    parser.add_argument("--normal-sigma", type=float, default=0.85, help="SDF normal smoothing sigma (default 0.85 thin-limb safe)")
+    parser.add_argument("--canonical-dz", type=float, default=1.0, help="Physical Z height per slice")
+    parser.add_argument("--elev", type=float, default=42.8, help="Default camera elevation deg")
+    parser.add_argument("--precompute-df", choices=["on", "off", "auto"], default="on", help="Precompute Chebyshev L-inf DF + Grid3D")
+    parser.add_argument("--watch", action="store_true", help="Watch input PNGs/JSON and hot-rebuild .vsvox in ~15-30 ms on save")
+    args = parser.parse_args(argv)
+
+    src = Path(args.input)
+    if not src.exists():
+        print(f"Error: input path does not exist: {src}", file=sys.stderr)
+        return 1
+
+    asset_id = _sanitize_id(args.asset_id or (src.parent.name if src.name.lower() == "metadata.json" else src.stem))
+    slice_sz = None
+    if args.slice_size:
+        toks = str(args.slice_size).lower().replace("×", "x").split("x")
+        if len(toks) != 2:
+            print(f"Error: invalid --slice-size '{args.slice_size}' (expected WxH)", file=sys.stderr)
+            return 1
+        slice_sz = (int(toks[0]), int(toks[1]))
+
+    clips_arg = None
+    if args.clips_json:
+        raw_c = json.loads(Path(args.clips_json).read_text(encoding="utf-8"))
+        clips_arg = raw_c.get("clips", raw_c) if isinstance(raw_c, dict) else list(raw_c)
+
+    sockets_arg = None
+    socket_deltas_arg = None
+    if args.sockets_json:
+        raw_s = json.loads(Path(args.sockets_json).read_text(encoding="utf-8"))
+        if isinstance(raw_s, dict):
+            sockets_arg = raw_s.get("sockets")
+            socket_deltas_arg = raw_s.get("socket_deltas")
+        elif isinstance(raw_s, list):
+            sockets_arg = raw_s
+
+    kw = dict(
+        part_id=str(args.part_id),
+        slice_size=slice_sz,
+        frames=args.frames,
+        z_order=str(args.z_order),
+        clips=clips_arg,
+        sockets=sockets_arg,
+        socket_deltas=socket_deltas_arg,
+        ao_strength=args.ao_strength,
+        normal_sigma=float(args.normal_sigma),
+        canonical_dz=float(args.canonical_dz),
+        default_elev_deg=float(args.elev),
+        precompute_df=str(args.precompute_df),
+    )
+
+    if args.watch:
+        engine_slices.watch_and_import_slices(src, Path(args.out), asset_id, **kw)
+        return 0
+
+    t0 = time.perf_counter()
+    payload, info = engine_slices.import_slices_to_vsvox(src, asset_id=asset_id, **kw)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", payload)
+    man = engine_vsvox.write_vsvox_manifest(vs_path, payload)
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[import-slices] {asset_id} ({info['mode']}) -> {vs_path} "
+        f"({len(payload):,} B, {len(man['part_ids'])} parts, {info['frames']} frames, "
+        f"clips={man.get('clip_ids', [])}, {ms:.1f} ms)"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "import-3d":
         return _run_import_3d(raw_argv[1:])
     if raw_argv and raw_argv[0] == "import-vox":
         return _run_import_vox(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "import-slices":
+        return _run_import_slices(raw_argv[1:])
     if raw_argv and raw_argv[0] == "install-sdk":
         return _run_install_sdk(raw_argv[1:])
     if raw_argv and raw_argv[0] == "build-csg":
@@ -1361,6 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
         "\nSubcommands:\n"
         "  build-csg   <spec.json>    --out <dir> [--ref ref.png --fit --project-colors]\n"
         "  refine-ref  <model>        --ref <ref.png> --out <dir> [--split auto|parts.json|none]\n"
+        "  import-slices <dir|png>    --out <dir> [--slice-size WxH] [--frames F] [--watch]\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
         "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean]"

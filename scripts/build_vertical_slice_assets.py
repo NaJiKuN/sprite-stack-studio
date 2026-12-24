@@ -10,15 +10,19 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from engine.csg_voxel import compile_csg_spec, compiled_csg_to_vsvox_bytes
 from engine.maps import compute_sdf_normals
-from engine.vsvox import VsvoxPartData, encode_vsvox, write_vsvox_manifest
+from engine.slice_importer import import_slices_to_vsvox
+from engine.vsvox import VsvoxPartData, decode_vsvox, encode_vsvox, write_vsvox_manifest
 
 
 def _camo_grizzly(x: int, y: int, z: int, base_rgb: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -429,12 +433,238 @@ def build_power_factory_128() -> bytes:
         has_true_underside=False,
     )
     # Enforce strict RG8 surface budget (<= 58,000 skin voxels, >= 7,279 headroom below 65,279 RG8 cap!)
-    from engine.vsvox import decode_vsvox
     dec = decode_vsvox(out_bytes)
     p0 = dec["parts"][0]
     skin_n = int(p0["skin_count"])
     assert p0["grid_mode"] == 0 and skin_n <= 58000, f"power_factory_128 exceeded RG8 budget: mode={p0['grid_mode']} skin_count={skin_n}"
     return out_bytes
+
+
+def _write_clip_slice_sheets(
+    out_dir: Path,
+    clip_name: str,
+    color_frames: list[np.ndarray],
+    team_frames: list[np.ndarray],
+    em_frames: list[np.ndarray],
+) -> None:
+    """Export `(Z, D, W, 4)` frames as a real Aseprite/Pixelorama 2D row=frame, col=Z PNG sheet."""
+    nf = len(color_frames)
+    Z, D, W, _ = color_frames[0].shape
+    for suf, flist in [("", color_frames), ("_team", team_frames), ("_emissive", em_frames)]:
+        sheet = np.zeros((nf * D, Z * W, 4), dtype=np.uint8)
+        for fi, arr in enumerate(flist):
+            for zi in range(Z):
+                sheet[fi * D : (fi + 1) * D, zi * W : (zi + 1) * W, :] = arr[zi]
+        Image.fromarray(sheet, mode="RGBA").save(out_dir / f"{clip_name}{suf}.png")
+
+
+def build_trooper_v14() -> bytes:
+    """Build RTS-scale Rifle Trooper (`trooper.vsvox`, 16 frames: idle/walk/fire/die) by generating
+    real raw 2D PNG slice sheets and compiling them end-to-end through `import_slices_to_vsvox()`.
+
+    Tight RTS scale (standing ~10x12x15, prone die ~10x15x4) guarantees 100% of all 16 frames
+    fit cleanly inside the 32 px Impostor Slab Tier (`<= 30x30 px` at every yaw angle!).
+    """
+    W, D, Z = 16, 18, 16
+    cx, cy = W // 2, D // 2
+
+    def _paint_box(col: np.ndarray, tm: np.ndarray, em: np.ndarray, x0: int, x1: int, y0: int, y1: int, z0: int, z1: int, rgb: tuple[int, int, int], t_a: int = 0, e_rgb: tuple[int, int, int] | None = None) -> None:
+        xa, xb = max(0, x0), min(W, x1)
+        ya, yb = max(0, y0), min(D, y1)
+        za, zb = max(0, z0), min(Z, z1)
+        if xa >= xb or ya >= yb or za >= zb:
+            return
+        col[za:zb, ya:yb, xa:xb, :3] = rgb
+        col[za:zb, ya:yb, xa:xb, 3] = 255
+        if t_a > 0:
+            tm[za:zb, ya:yb, xa:xb, :3] = 255
+            tm[za:zb, ya:yb, xa:xb, 3] = t_a
+        if e_rgb is not None:
+            em[za:zb, ya:yb, xa:xb, :3] = e_rgb
+            em[za:zb, ya:yb, xa:xb, 3] = 255
+
+    def _make_standing_pose(leg_l_dy: int, leg_r_dy: int, bob_z: int, arm_raise: int, muzzle_flash: bool, recoil_dy: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        col = np.zeros((Z, D, W, 4), dtype=np.uint8)
+        tm = np.zeros((Z, D, W, 4), dtype=np.uint8)
+        em = np.zeros((Z, D, W, 4), dtype=np.uint8)
+        # Boots + armored legs (anti-phase stride)
+        _paint_box(col, tm, em, cx - 3, cx - 1, cy - 1 + leg_l_dy, cy + 2 + leg_l_dy, 0, 2, (38, 42, 48))
+        _paint_box(col, tm, em, cx - 3, cx - 1, cy - 1 + leg_l_dy, cy + 1 + leg_l_dy, 2, 6 + bob_z, (78, 88, 100))
+        _paint_box(col, tm, em, cx + 1, cx + 3, cy - 1 + leg_r_dy, cy + 2 + leg_r_dy, 0, 2, (38, 42, 48))
+        _paint_box(col, tm, em, cx + 1, cx + 3, cy - 1 + leg_r_dy, cy + 1 + leg_r_dy, 2, 6 + bob_z, (78, 88, 100))
+        # Armored torso + backpack + faction-colored chest/shoulders
+        _paint_box(col, tm, em, cx - 3, cx + 3, cy - 2, cy + 2, 6 + bob_z, 11 + bob_z, (132, 144, 158))
+        _paint_box(col, tm, em, cx - 2, cx + 2, cy - 3, cy - 1, 7 + bob_z, 11 + bob_z, (74, 82, 92))
+        _paint_box(col, tm, em, cx - 4, cx - 2, cy - 1, cy + 2, 8 + bob_z, 11 + bob_z, (190, 200, 212), t_a=235)
+        _paint_box(col, tm, em, cx + 2, cx + 4, cy - 1, cy + 2, 8 + bob_z, 11 + bob_z, (190, 200, 212), t_a=235)
+        # Helmet + glowing cyan visor
+        _paint_box(col, tm, em, cx - 2, cx + 2, cy - 2, cy + 2, 11 + bob_z, 15 + bob_z, (176, 188, 202), t_a=180)
+        _paint_box(col, tm, em, cx - 1, cx + 1, cy + 1, cy + 2, 12 + bob_z, 14 + bob_z, (70, 232, 255), e_rgb=(70, 232, 255))
+        # Pulse rifle held forward along +Y (recoil_dy shifts barrel back on fire frames!)
+        rz = 8 + bob_z + arm_raise
+        _paint_box(col, tm, em, cx + 1, cx + 3, cy + 1 + recoil_dy, cy + 6 + recoil_dy, rz, rz + 2, (46, 52, 60))
+        if muzzle_flash:
+            _paint_box(col, tm, em, cx + 1, cx + 3, cy + 6 + recoil_dy, cy + 7 + recoil_dy, rz, rz + 2, (255, 204, 88), e_rgb=(255, 192, 64))
+        return col, tm, em
+
+    def _make_die_pose(stage: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        col = np.zeros((Z, D, W, 4), dtype=np.uint8)
+        tm = np.zeros((Z, D, W, 4), dtype=np.uint8)
+        em = np.zeros((Z, D, W, 4), dtype=np.uint8)
+        if stage == 0:
+            return _make_standing_pose(0, -1, 0, 1, False, -1)
+        if stage == 1:
+            _paint_box(col, tm, em, cx - 3, cx + 3, cy - 3, cy + 2, 0, 4, (68, 76, 86))
+            _paint_box(col, tm, em, cx - 3, cx + 3, cy - 4, cy + 1, 4, 8, (132, 144, 158), t_a=190)
+            _paint_box(col, tm, em, cx - 2, cx + 2, cy - 5, cy - 1, 7, 11, (168, 178, 190), t_a=170)
+            return col, tm, em
+        if stage == 2:
+            _paint_box(col, tm, em, cx - 3, cx + 3, cy - 6, cy + 3, 0, 4, (112, 122, 134), t_a=180)
+            _paint_box(col, tm, em, cx - 2, cx + 2, cy - 7, cy - 3, 2, 6, (160, 170, 182), t_a=170)
+            return col, tm, em
+        # Stage 3: flat prone corpse (`10x14x4`)
+        _paint_box(col, tm, em, cx - 3, cx - 1, cy + 1, cy + 6, 0, 3, (52, 58, 66))
+        _paint_box(col, tm, em, cx + 1, cx + 3, cy + 1, cy + 6, 0, 3, (52, 58, 66))
+        _paint_box(col, tm, em, cx - 3, cx + 3, cy - 4, cy + 2, 0, 4, (124, 134, 146), t_a=210)
+        _paint_box(col, tm, em, cx - 2, cx + 2, cy - 8, cy - 4, 0, 4, (158, 168, 180), t_a=170)
+        _paint_box(col, tm, em, cx + 3, cx + 5, cy - 2, cy + 4, 0, 2, (46, 52, 60))
+        return col, tm, em
+
+    idle_f = [_make_standing_pose(0, 0, 0, 0, False), _make_standing_pose(0, 0, 1, 0, False)]
+    walk_f = [
+        _make_standing_pose(+2, -2, 0, 0, False),
+        _make_standing_pose(+1, -1, 1, 0, False),
+        _make_standing_pose(0, 0, 1, 0, False),
+        _make_standing_pose(-2, +2, 0, 0, False),
+        _make_standing_pose(-1, +1, 1, 0, False),
+        _make_standing_pose(0, 0, 1, 0, False),
+    ]
+    fire_f = [
+        _make_standing_pose(1, -1, 0, 1, False, 0),
+        _make_standing_pose(1, -1, 0, 1, True, -1),
+        _make_standing_pose(1, -1, 0, 1, True, -2),
+        _make_standing_pose(1, -1, 0, 0, False, -1),
+    ]
+    die_f = [_make_die_pose(s) for s in range(4)]
+
+    sockets = [
+        {
+            "id": "muzzle_0",
+            "parent_id": "trooper-body",
+            "kind": "muzzle",
+            "fire_group": "rifle",
+            "local_offset_px": [2.0, 6.0],
+            "local_z_px": 9.0,
+            "yaw_deg": 0.0,
+            "color": "#ffbb44",
+        }
+    ]
+    socket_deltas = [
+        {"socket_idx": 0, "frame_idx": 8, "delta_offset_px": [0.0, 0.0], "delta_z_px": 1.0, "delta_yaw_deg": 0.0},
+        {"socket_idx": 0, "frame_idx": 9, "delta_offset_px": [0.0, -1.0], "delta_z_px": 1.0, "delta_yaw_deg": 0.0},
+        {"socket_idx": 0, "frame_idx": 10, "delta_offset_px": [0.0, -2.0], "delta_z_px": 1.0, "delta_yaw_deg": 0.0},
+        {"socket_idx": 0, "frame_idx": 15, "delta_offset_px": [2.0, -2.0], "delta_z_px": -8.0, "delta_yaw_deg": 0.0},
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="vsvox_trooper_slices_") as td:
+        tdir = Path(td)
+        for cname, flist in [("idle", idle_f), ("walk", walk_f), ("fire", fire_f), ("die", die_f)]:
+            _write_clip_slice_sheets(
+                tdir,
+                cname,
+                [f[0] for f in flist],
+                [f[1] for f in flist],
+                [f[2] for f in flist],
+            )
+        payload, _info = import_slices_to_vsvox(
+            tdir,
+            asset_id="trooper",
+            part_id="trooper-body",
+            slice_size=(W, D),
+            z_order="bottom-to-top",
+            sockets=sockets,
+            socket_deltas=socket_deltas,
+            ao_strength=0.22,
+            normal_sigma=0.85,
+            canonical_dz=1.0,
+            default_elev_deg=42.8,
+            precompute_df="on",
+            has_true_underside=True,
+        )
+    return payload
+
+
+def build_mech_walker_v14() -> bytes:
+    """Build 3-part hybrid Bipedal Mech Walker (`mech_walker.vsvox`) via `vscsg/1 + clips`:
+    - `mech-legs`: 6-frame anti-phase walking stride (`leg_l` / `leg_r`) + Hip Bobbing Attach Deltas
+    - `mech-torso`: static 360-degree rotating cockpit hull (factorized animation!)
+    - `mech-gun-0`: Gate 4.1 recoiling autocannon pod + `muzzle_0` socket.
+    """
+    spec = {
+        "schema": "vscsg/1",
+        "asset_id": "mech_walker",
+        "canonical_dz": 1.0,
+        "default_elev_deg": 42.8,
+        "parts": [
+            {
+                "id": "mech-legs",
+                "parent_id": None,
+                "attach_xyz": [0.0, 0.0, 0.0],
+                "mirror_x": True,
+                "ops": [
+                    {"type": "chamfer_box", "min": [-5, -4, 9], "max": [5, 4, 13], "chamfer_xy": 1, "chamfer_z": 1, "color": "#586472", "material_id": 1},
+                    {"type": "box", "min": [3, -2, 2], "max": [7, 2, 11], "mirror_x": True, "bone": "leg", "bone_pivot": [5, 0, 10], "color": "#808e9c", "material_id": 1, "team": 0.45},
+                    {"type": "chamfer_box", "min": [2, -3, 0], "max": [8, 4, 3], "mirror_x": True, "bone": "leg", "bone_pivot": [5, 0, 10], "chamfer_xy": 1, "color": "#343b44", "material_id": 5},
+                ],
+            },
+            {
+                "id": "mech-torso",
+                "parent_id": "mech-legs",
+                "attach_xyz": [0.0, 0.0, 12.5],
+                "attach_mode": "free",
+                "mirror_x": True,
+                "ops": [
+                    {"type": "chamfer_box", "min": [-7, -7, 0], "max": [7, 8, 10], "chamfer_xy": 2, "chamfer_z": 2, "color": "#9aa8b8", "material_id": 1},
+                    {"type": "chamfer_box", "min": [5, -5, 3], "max": [9, 5, 9], "mirror_x": True, "chamfer_xy": 1, "color": "#d4dee8", "team": 0.92, "material_id": 1},
+                    {"type": "box", "min": [-4, 6, 4], "max": [4, 9, 8], "color": "#44e2ff", "emissive": 0.95, "material_id": 4},
+                    {"type": "box", "min": [-4, -9, 2], "max": [4, -6, 8], "color": "#3c444e", "material_id": 2},
+                ],
+            },
+            {
+                "id": "mech-gun-0",
+                "parent_id": "mech-torso",
+                "attach_xyz": [9.0, 2.0, 5.0],
+                "mirror_x": False,
+                "recoil": {"enabled": True, "distance_px": 4.0, "duration_ms": 160, "fire_mode": "simultaneous", "rpm": 140},
+                "ops": [
+                    {"type": "box", "min": [-2, -2, -2], "max": [2, 4, 2], "color": "#4c5662", "material_id": 2},
+                    {"type": "tube", "p0": [0, 3, 0], "p1": [0, 13, 0], "radius": 1.35, "color": "#2f363e", "material_id": 2},
+                ],
+            },
+        ],
+        "sockets": [
+            {"id": "muzzle_0", "parent_id": "mech-gun-0", "kind": "muzzle", "fire_group": "main", "local_offset_px": [0.0, 13.0], "local_z_px": 0.0, "color": "#ffaa33"},
+        ],
+        "clips": [
+            {
+                "id": "walk",
+                "part_id": "mech-legs",
+                "fps": 10.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "frames": [
+                    {"hip_bob_z": 0.0, "bones": {"leg_l": {"rot_x": 0.0}, "leg_r": {"rot_x": 0.0}}},
+                    {"hip_bob_z": 1.0, "bones": {"leg_l": {"rot_x": 22.0}, "leg_r": {"rot_x": -22.0}}},
+                    {"hip_bob_z": 2.0, "bones": {"leg_l": {"rot_x": 28.0}, "leg_r": {"rot_x": -28.0}}},
+                    {"hip_bob_z": 1.0, "bones": {"leg_l": {"rot_x": 0.0}, "leg_r": {"rot_x": 0.0}}},
+                    {"hip_bob_z": 0.0, "bones": {"leg_l": {"rot_x": -22.0}, "leg_r": {"rot_x": 22.0}}},
+                    {"hip_bob_z": 1.0, "bones": {"leg_l": {"rot_x": -28.0}, "leg_r": {"rot_x": 28.0}}},
+                ],
+            }
+        ],
+    }
+    bundle = compile_csg_spec(spec, drop_floating=True, strict=True)
+    return compiled_csg_to_vsvox_bytes(bundle, ao_strength=0.30, normal_sigma=0.90, precompute_df="on", has_true_underside=True)
 
 
 def main() -> None:
@@ -445,6 +675,8 @@ def main() -> None:
         ("grizzly_v2.vsvox", build_grizzly_v2),
         ("gunship.vsvox", build_gunship),
         ("power_factory_128.vsvox", build_power_factory_128),
+        ("trooper.vsvox", build_trooper_v14),
+        ("mech_walker.vsvox", build_mech_walker_v14),
     ]:
         data = fn()
         target = out_dir / fname
@@ -452,7 +684,7 @@ def main() -> None:
         man = write_vsvox_manifest(target, data)
         print(
             f"Wrote {target.relative_to(REPO_ROOT)} ({len(data) / 1024.0:.2f} KB) "
-            f"| parts={man['part_ids']} sockets={man['socket_ids']}"
+            f"| parts={man['part_ids']} clips={man.get('clip_ids', [])} sockets={man['socket_ids']}"
         )
 
 

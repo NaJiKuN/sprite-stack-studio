@@ -1,0 +1,119 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "mech_walker.vsvox",
+  "bytes": 26186,
+  "canonical_size": [
+    20,
+    24,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "has_ext_chunks": true,
+  "has_socket_deltas": false,
+  "has_attach_deltas": true,
+  "part_ids": [
+    "mech-legs",
+    "mech-torso",
+    "mech-gun-0"
+  ],
+  "parts": [
+    {
+      "id": "mech-legs",
+      "parent_id": null,
+      "grid_size": [
+        16,
+        17,
+        16
+      ],
+      "pivot_xyz": [
+        8.0,
+        8.0,
+        1.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 552,
+      "total_skin_count": 3212,
+      "frame_count": 6,
+      "caster_layer_default": 0
+    },
+    {
+      "id": "mech-torso",
+      "parent_id": "mech-legs",
+      "grid_size": [
+        18,
+        18,
+        10
+      ],
+      "pivot_xyz": [
+        9.0,
+        9.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        12.5
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 862,
+      "total_skin_count": 862,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    },
+    {
+      "id": "mech-gun-0",
+      "parent_id": "mech-torso",
+      "grid_size": [
+        4,
+        15,
+        4
+      ],
+      "pivot_xyz": [
+        2.0,
+        2.0,
+        2.0
+      ],
+      "attach_xyz": [
+        9.0,
+        2.0,
+        5.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 112,
+      "total_skin_count": 112,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "mech-gun-0",
+      "kind": "muzzle",
+      "fire_group": "main"
+    }
+  ],
+  "clip_ids": [
+    "walk"
+  ],
+  "clips": [
+    {
+      "id": "walk",
+      "start": 0,
+      "count": 6,
+      "fps": 10.0,
+      "loop": true,
+      "shadow_stride": 2
+    }
+  ]
+}
