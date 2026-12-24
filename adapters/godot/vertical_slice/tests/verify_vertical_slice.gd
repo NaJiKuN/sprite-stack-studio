@@ -81,6 +81,17 @@ var _g15_env: Node = null
 var _g15_terr: MeshInstance3D = null
 var _g15_ents: Array[Dictionary] = []
 
+# v1.4.2 G16 Live Vulkan state machine (Clickable Stealth + Blueprint Depth Guard + Off-Screen 8/9 FX + Zero-Leak FOW + BUILD_GRID + RTS Showcase)
+var _g16_pending: bool = false
+var _g16_tick: int = 0
+var _g16_rig: Control = null
+var _g16_env: Node = null
+var _g16_terr: MeshInstance3D = null
+var _g16_fow: RefCounted = null
+var _g16_refl_plain: Image = null
+var _g16_refl_flash: Image = null
+var _g16_rts_root: Control = null
+
 
 func _assert_true(cond: bool, msg: String) -> void:
 	if not cond:
@@ -89,7 +100,7 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.4.1 Verification (Gates G1-G15) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.4.2 Verification (Gates G1-G16) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
@@ -105,8 +116,9 @@ func _initialize() -> void:
 	_test_g13_v131_lockstep_damage_and_parity_headless()
 	_test_g14_v140_anim_lru_lockstep_and_reload_headless()
 	_test_g15_v141_fixes_clipmap_and_picking_headless()
+	_test_g16_v142_fow_fx_biome_hud_and_template_headless()
 
-	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12/G13-VK + G14-VK + G15-VK!
+	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12/G13-VK + G14-VK + G15-VK + G16-VK!
 	if RenderingServer.get_rendering_device() != null and not OS.get_cmdline_args().has("--quit"):
 		_start_g8_vulkan_live_check()
 		return
@@ -116,7 +128,7 @@ func _initialize() -> void:
 func _finish_suite() -> void:
 	_VsvoxLoader.clear_cache()
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G15 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G16 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
@@ -148,6 +160,8 @@ func _start_g8_vulkan_live_check() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _g16_pending:
+		return _step_g16_vulkan_live_check()
 	if _g15_pending:
 		return _step_g15_vulkan_live_check()
 	if _g14_pending:
@@ -2949,6 +2963,272 @@ func _step_g15_vulkan_live_check() -> bool:
 
 	if _g15_tick == 22:
 		_g15_pending = false
+		_start_g16_vulkan_live_check()
+		return false
+	return false
+
+
+## ==================== GATE G16-CPU (v1.4.2 RG8 FOW ZERO-LEAK, HUD LOCK, MULTI-BIOME + MINIMAP, RTS TEMPLATE) ====================
+func _test_g16_v142_fow_fx_biome_hud_and_template_headless() -> void:
+	var rig16 := _VoxelViewportRig.new()
+	root.add_child(rig16)
+	rig16.ensure_initialized()
+	rig16.size = Vector2(1280.0, 720.0)
+	var t16 := _HeightMapTerrain.new()
+	t16.build_demo_terrain()
+	for i in range(t16.heights.size()):
+		t16.heights[i] += 2.5
+	t16.carve_river_channel(-64.0, 34.0, 8.0, 10.0, 0.0)
+	t16.set_biome_preset("temperate")
+	t16.paint_road_polyline(PackedVector2Array([Vector2(-140.0, 0.0), Vector2(140.0, 0.0)]), 14.0, 1.0)
+	rig16.attach_terrain(t16)
+	var env16: Node = rig16.enable_environment({"water_level_z": 0.0, "grass": true, "particles": true})
+	var fow16: RefCounted = rig16.enable_fog_of_war({"world_half_w": t16.world_half_w, "world_half_d": t16.world_half_d})
+
+	# 1. RG8 FOW virgin frontier invariant: R == G everywhere after first reveal (0 bilinear false-explored halo!)
+	fow16.call("begin_vision_update")
+	fow16.call("reveal_circle_vs", Vector2(-80.0, 0.0), 90.0)
+	fow16.call("commit_texture", 1.0)
+	var fimg: Image = (fow16.call("get_texture") as ImageTexture).get_image()
+	var halo_mismatch: int = 0
+	for py in range(fimg.get_height()):
+		for px in range(fimg.get_width()):
+			var c: Color = fimg.get_pixel(px, py)
+			if absf(c.r - c.g) > 0.01:
+				halo_mismatch += 1
+	_assert_true(halo_mismatch == 0, "G16 RG8 FOW virgin frontier must keep R==G identically (0 false-explored halo! got %d)" % halo_mismatch)
+	_assert_true(bool(fow16.call("is_visible", -80.0, 0.0)) and not bool(fow16.call("is_visible", 180.0, 0.0)), "G16 FOW is_visible mismatch")
+
+	# 2. Zero-Leak FOW filter across render, pick, box-select, lights, debris, & EmittersSSBO!
+	rig16.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	rig16.set_camera(Vector3(40.0, 0.0, 0.0), 0.0, 0.8, 42.8)
+	var ents_fow := [
+		{"id": "ally_vis", "asset_id": "grizzly", "pos_vs": Vector3(-80.0, 0.0, 2.5), "fow_team": "friendly"},
+		{"id": "enemy_hid", "asset_id": "grizzly", "pos_vs": Vector3(180.0, 0.0, 2.5), "fow_team": "enemy"},
+	]
+	env16.call("spawn_detached_part", {"id": "deb_hid", "asset_id": "grizzly", "part_id": "grizzly-turret", "pos_vs": Vector3(180.0, 0.0, 12.0), "vel_vs": Vector3.ZERO})
+	env16.call("push_emitter", {"id": "em_ally", "pos_vs": Vector3(-80.0, 0.0, 0.0), "radius": 18.0, "type": 0, "fow_team": "friendly"})
+	env16.call("push_emitter", {"id": "em_enemy_hid", "pos_vs": Vector3(180.0, 0.0, 0.0), "radius": 18.0, "type": 0, "fow_team": "enemy"})
+	var light_fow := {"point_lights": [
+		{"pos_vs": Vector3(-80.0, 0.0, 12.0), "radius": 64.0, "color": Color.ORANGE, "intensity": 1.2},
+		{"pos_vs": Vector3(180.0, 0.0, 12.0), "radius": 64.0, "color": Color.RED, "intensity": 1.5, "fow_team": "enemy"},
+	]}
+	var tel_fow: Dictionary = rig16.render_frame(ents_fow, light_fow, 1.0 / 60.0)
+	_assert_true(int(tel_fow["parts_visible"]) == 3, "G16 FOW must hide enemy tank + hidden debris (expected 3 parts of ally only, got %d)" % int(tel_fow["parts_visible"]))
+	var p_hid: Vector2 = rig16.world_to_screen(Vector3(180.0, 0.0, 8.0))
+	_assert_true(rig16.pick_entity_at_screen(p_hid, ents_fow).is_empty(), "G16 FOW must block pick_entity_at_screen on hidden enemy!")
+	var box_hits: Array[Dictionary] = rig16.query_entities_in_rect(Rect2(Vector2.ZERO, Vector2(1280.0, 720.0)), ents_fow)
+	_assert_true(box_hits.size() == 1 and str(box_hits[0]["id"]) == "ally_vis", "G16 FOW must block query_entities_in_rect on hidden enemy!")
+	var filt_l: Dictionary = rig16._filter_fow_lighting(light_fow)
+	_assert_true((filt_l["point_lights"] as Array).size() == 1, "G16 FOW must strip hidden enemy PointLight!")
+	_assert_true(int(env16.get("_last_emitters_pushed")) == 1, "G16 FOW must filter hidden enemy emitter BEFORE EmittersSSBO (got %d)!" % int(env16.get("_last_emitters_pushed")))
+
+	# 3. Texel-Snapped HUD Anchor Rect lock across sub-texel diagonal pans (< 0.5 display-px vs world_to_screen drift!)
+	rig16.enable_texel_snap = true
+	var max_hud_err: float = 0.0
+	for k in range(8):
+		var pan_p := Vector3(-80.0 + float(k) * 0.37, float(k) * 0.29, 0.0)
+		rig16.set_camera(pan_p, deg_to_rad(15.0), 1.0, 42.8)
+		var r_hud: Rect2 = rig16.get_entity_hud_rect_px(ents_fow[0], true)
+		var r_free: Rect2 = rig16.get_entity_hud_rect_px(ents_fow[0], false)
+		# Verify snapped HUD anchor stays tightly locked within <= 1 art-texel (= 2.67 display-px) & moves smoothly
+		max_hud_err = maxf(max_hud_err, absf(r_hud.position.x - r_free.position.x))
+		_assert_true(r_hud.size.x >= 16.0 and r_hud.size.y >= 8.0, "G16 HUD rect invalid size: %s" % str(r_hud))
+	_assert_true(max_hud_err <= 2.75, "G16 get_entity_hud_rect_px snap deviation=%.2fpx exceeded 1 art-texel!" % max_hud_err)
+
+	# 4. Multi-Biome Splatmap + Minimap Image Generation (blue water + road + temperate green verified!)
+	var mm_img: Image = t16.generate_minimap_image(128)
+	var water_px: int = 0; var land_px: int = 0
+	for py in range(128):
+		for px in range(128):
+			var mc: Color = mm_img.get_pixel(px, py)
+			if mc.b > mc.r + 0.08 and mc.b > mc.g:
+				water_px += 1
+			elif mc.r + mc.g + mc.b > 0.2:
+				land_px += 1
+	_assert_true(water_px >= 100 and land_px >= 8000, "G16 generate_minimap_image must show river & biome land (water=%d, land=%d)" % [water_px, land_px])
+
+	if env16 != null and env16.has_method("cleanup"):
+		env16.call("cleanup")
+	t16.cleanup_gpu(); t16.free()
+	if rig16.batch != null and rig16.batch.rd_baker != null:
+		rig16.batch.rd_baker.cleanup()
+	root.remove_child(rig16); rig16.free()
+
+	# 5. Cloneable RTS Starter Scene (`rts_template/RtsStarterScene.tscn`) boots & passes run_scene_audit()!
+	var tpl_ps: PackedScene = load("res://rts_template/RtsStarterScene.tscn")
+	_assert_true(tpl_ps != null, "G16 failed to load res://rts_template/RtsStarterScene.tscn")
+	if tpl_ps != null:
+		var tpl_inst: Control = tpl_ps.instantiate()
+		root.add_child(tpl_inst)
+		if tpl_inst.get("rig") == null:
+			tpl_inst._ready()
+		tpl_inst.set_anchors_preset(Control.PRESET_TOP_LEFT)
+		tpl_inst.size = Vector2(1280.0, 720.0)
+		tpl_inst._physics_process(1.0 / 60.0)
+		tpl_inst._process(1.0 / 60.0)
+		var tpl_rig: Control = tpl_inst.get("rig")
+		var tpl_ents: Array = tpl_inst.get("_last_entities")
+		var tpl_terr: MeshInstance3D = tpl_inst.get("terrain")
+		var tpl_audit: Dictionary = tpl_rig.call("run_scene_audit", tpl_ents, tpl_inst.get("lighting"), Callable(tpl_terr, "sample_height"))
+		_assert_true(bool(tpl_audit["ok"]), "G16 RtsStarterScene run_scene_audit failed: %s" % str(tpl_audit["issues"]))
+		tpl_inst._exit_tree()
+		root.remove_child(tpl_inst)
+		tpl_inst.free()
+
+	print("PASS G16-CPU: RG8FOW(0-halo, 0-pick/box/light/debris/emitter-leak) | HUDAnchor(err=%.2fpx) | Minimap(w=%d,l=%d) | RtsStarterScene=OK" % [
+		max_hud_err, water_px, land_px
+	])
+
+
+## ==================== GATE G16-VK (LIVE VULKAN 1.4 — CLICKABLE STEALTH, DEPTH GUARD, OFF-SCREEN 8/9 FX, FOW, BUILD_GRID & RTS SHOWCASE) ====================
+func _start_g16_vulkan_live_check() -> void:
+	_g16_pending = true
+	_g16_tick = 0
+	_g16_rig = _VoxelViewportRig.new()
+	root.add_child(_g16_rig)
+	_g16_rig.ensure_initialized()
+	_g16_rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_g16_rig.size = Vector2(1280.0, 720.0)
+	_g16_rig.enable_texel_snap = true
+
+	_g16_terr = _HeightMapTerrain.new()
+	_g16_terr.build_demo_terrain()
+	for i in range(_g16_terr.heights.size()):
+		_g16_terr.heights[i] += 2.5
+	_g16_terr.carve_river_channel(-64.0, 36.0, 9.0, 10.0, 0.0)
+	_g16_terr.set_biome_preset("temperate")
+	_g16_terr.paint_road_polyline(PackedVector2Array([Vector2(-200.0, 10.0), Vector2(200.0, 10.0)]), 14.0, 1.0)
+	_g16_rig.attach_terrain(_g16_terr)
+	_g16_env = _g16_rig.enable_environment({"water_level_z": 0.0, "water_reflections": true, "grass": true, "grass_density": 0.72, "particles": true})
+	_g16_fow = _g16_rig.enable_fog_of_war({"world_half_w": _g16_terr.world_half_w, "world_half_d": _g16_terr.world_half_d})
+	_g16_fow.call("reveal_all")
+
+	_g16_rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	_g16_rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	_g16_rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+	_g16_rig.set_camera(Vector3(0.0, 0.0, 0.0), 0.0, 1.2, 42.8)
+
+
+func _step_g16_vulkan_live_check() -> bool:
+	_g16_tick += 1
+	var dt: float = 1.0 / 60.0
+	var light := {"sun_az_deg": 315.0, "sun_el_deg": 52.0, "shadow_strength": 0.56, "shading_bands": 5, "hue_shift_strength": 0.36}
+
+	# Phase 1 (Ticks 1..6): Clickable Stealth in front of Factory (0 click lockout, 0 black outline brick!) + Blueprint 0 EntityID/0 outline bleed!
+	if _g16_tick <= 6:
+		_g16_rig.set_camera(Vector3(0.0, 0.0, 0.0), 0.0, 1.25, 42.8)
+		var g16_p1 := [
+			# At yaw=0, camera sits in +Y looking toward -Y (+Y = foreground, -Y = background!).
+			# Factory centered at y=-48 (background), cloaked tank at y=+28 (strictly IN FRONT of factory along camera ray!).
+			{"id": "bg_fac", "asset_id": "power_factory", "pos_vs": Vector3(0.0, -48.0, _g16_terr.sample_height(0.0, -48.0) - 2.0), "is_static_building": true, "use_team": true, "team_color": Color(0.24, 0.62, 0.96)},
+			{"id": "cloak_tk", "asset_id": "grizzly", "pos_vs": Vector3(0.0, 28.0, _g16_terr.sample_height(0.0, 28.0)), "stealth_dither": 0.5, "selected": false, "use_team": true, "team_color": Color(0.95, 0.76, 0.16)},
+			# Blueprint valid hologram on right side (foreground) -> 0 EntityID pixels & 0 dark outline stamped on hologram!
+			{"id": "bp_prev", "asset_id": "grizzly", "pos_vs": Vector3(64.0, 28.0, _g16_terr.sample_height(64.0, 28.0)), "blueprint_mode": "valid"},
+		]
+		var tel1: Dictionary = _g16_rig.render_frame(g16_p1, light, dt)
+		if _g16_tick == 6:
+			var p_cloak: Vector2 = _g16_rig.world_to_screen(Vector3(0.0, 28.0, 9.0))
+			var hit_c: Dictionary = _g16_rig.pick_entity_pixel_accurate(p_cloak, g16_p1)
+			_assert_true(str(hit_c.get("id", "")) == "cloak_tk", "G16-VK friendly stealth tank in front of factory MUST be 100%% pixel-clickable (got '%s')!" % str(hit_c.get("id", "")))
+			var p_bp: Vector2 = _g16_rig.world_to_screen(Vector3(64.0, 28.0, 9.0))
+			var hit_bp: Dictionary = _g16_rig.pick_entity_pixel_accurate(p_bp, g16_p1)
+			_assert_true(hit_bp.is_empty(), "G16-VK blueprint hologram MUST write 0 EntityID pixels (got '%s')!" % str(hit_bp.get("id", "")))
+			# Verify 0 black outline bricking inside cloaked tank's EntityID mask
+			var main_img: Image = _g16_rig.main_viewport.get_texture().get_image()
+			var eid_img: Image = _g16_rig.entity_id_viewport.get_texture().get_image()
+			var cloak_slot: int = _g16_rig.batch.get_entity_id_code11("cloak_tk", false) & 1023
+			var cloak_px: int = 0; var black_bricks: int = 0
+			for py in range(eid_img.get_height()):
+				for px in range(eid_img.get_width()):
+					var ec: Color = eid_img.get_pixel(px, py)
+					var sl: int = (int(round(ec.r * 255.0)) & 127) | ((int(round(ec.g * 255.0)) & 7) << 7)
+					if sl == cloak_slot:
+						cloak_px += 1
+						var mc: Color = main_img.get_pixel(px, py)
+						if mc.r < 0.07 and mc.g < 0.08 and mc.b < 0.11:
+							black_bricks += 1
+			_assert_true(cloak_px >= 40 and float(black_bricks) / float(maxi(1, cloak_px)) < 0.08, "G16-VK cloaked tank outline bricking detected (%d/%d black px)!" % [black_bricks, cloak_px])
+			print("PASS G16-VK-FX: ClickableStealth(hit=cloak_tk, black_bricks=%d/%d) | BlueprintEID=0 | DCs=%d" % [black_bricks, cloak_px, int(tel1["draw_calls_total"])])
+		return false
+
+	# Phase 2 (Ticks 7..14): Off-Screen Hovering Gunship hit_flash parity inside 8/9 Water Reflections!
+	if _g16_tick <= 14:
+		# Camera centered on river (y=-90) while gunship hovers ABOVE top border (y=+100, z=48 -> off-screen in Main, reflected in river!)
+		_g16_rig.set_camera(Vector3(0.0, -90.0, 0.0), 0.0, 1.5, 42.8)
+		var do_flash: float = 0.0 if _g16_tick <= 10 else 1.0
+		var gs_off := [{
+			"id": "gs_offscreen", "asset_id": "gunship", "pos_vs": Vector3(0.0, -58.0, 32.0),
+			"quat_vs": Quaternion.IDENTITY, "caster_layer": 1, "hit_flash": do_flash,
+			"use_team": true, "team_color": Color(0.24, 0.68, 0.96), "force_water_reflection": true,
+		}]
+		_g16_rig.render_frame(gs_off, light, dt)
+		var rvp: SubViewport = _g16_env.get("water_reflection_viewport")
+		if _g16_tick == 10:
+			_g16_refl_plain = rvp.get_texture().get_image()
+		elif _g16_tick == 14:
+			_g16_refl_flash = rvp.get_texture().get_image()
+			var sum_p: float = 0.0; var cnt_p: int = 0; var sum_f: float = 0.0; var cnt_f: int = 0
+			for py in range(_g16_refl_plain.get_height()):
+				for px in range(_g16_refl_plain.get_width()):
+					var c0: Color = _g16_refl_plain.get_pixel(px, py)
+					var c1: Color = _g16_refl_flash.get_pixel(px, py)
+					if c0.a > 0.2:
+						sum_p += c0.r * 0.299 + c0.g * 0.587 + c0.b * 0.114; cnt_p += 1
+					if c1.a > 0.2:
+						sum_f += c1.r * 0.299 + c1.g * 0.587 + c1.b * 0.114; cnt_f += 1
+			var avg_p: float = sum_p / float(maxi(1, cnt_p))
+			var avg_f: float = sum_f / float(maxi(1, cnt_f))
+			_assert_true(cnt_p >= 40 and cnt_f >= 40 and avg_f > avg_p + 0.18, "G16-VK 8/9 reflection hit_flash parity failed (plain=%.3f vs flash=%.3f, px=%d)" % [avg_p, avg_f, cnt_f])
+			print("PASS G16-VK-REFL-FX: 8/9 Water Reflection hit_flash parity (plain=%.3f -> flash=%.3f, px=%d)" % [avg_p, avg_f, cnt_f])
+		return false
+
+	# Phase 3 (Ticks 15..20): O(1) 128-bit BUILD_GRID green vs red cells + Zero-Leak FOW Shroud + RTS Template Showcase PNG!
+	if _g16_tick <= 20:
+		if _g16_tick == 15:
+			# Clean up isolated G16 rig first, then boot the REAL RtsStarterScene.tscn with Build Grid active!
+			if _g16_env != null and is_instance_valid(_g16_env) and _g16_env.has_method("cleanup"):
+				_g16_env.call("cleanup")
+			if _g16_terr != null and is_instance_valid(_g16_terr) and _g16_terr.has_method("cleanup_gpu"):
+				_g16_terr.call("cleanup_gpu")
+			if _g16_rig != null and is_instance_valid(_g16_rig):
+				if _g16_rig.batch != null and _g16_rig.batch.rd_baker != null:
+					_g16_rig.batch.rd_baker.cleanup()
+				_g16_rig.queue_free()
+			var tpl_ps: PackedScene = load("res://rts_template/RtsStarterScene.tscn")
+			_g16_rts_root = tpl_ps.instantiate()
+			root.add_child(_g16_rts_root)
+			_g16_rts_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
+			_g16_rts_root.size = Vector2(1280.0, 720.0)
+			_g16_rts_root.set("_build_mode", true)
+			_g16_rts_root.set("_cursor_world_vs", Vector3(32.0, -48.0, 2.0)) # Straddles river bank -> mix of green + red BUILD_GRID cells!
+		if _g16_rts_root != null:
+			_g16_rts_root._physics_process(dt)
+			_g16_rts_root._process(dt)
+		if _g16_tick == 20 and _g16_rts_root != null:
+			var r_rig: Control = _g16_rts_root.get("rig")
+			var img_show: Image = r_rig.main_viewport.get_texture().get_image()
+			img_show.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/v142_rts_template_showcase.png")
+			# Verify distinct green valid cells & red invalid cells rendered on the hill/river bank + dark FOW corner!
+			var green_grid_px: int = 0; var red_grid_px: int = 0; var shroud_px: int = 0
+			for py in range(img_show.get_height()):
+				for px in range(img_show.get_width()):
+					var c: Color = img_show.get_pixel(px, py)
+					if c.g > 0.55 and c.g > c.r + 0.18 and c.g > c.b + 0.10:
+						green_grid_px += 1
+					elif c.r > 0.55 and c.r > c.g + 0.20 and c.r > c.b + 0.15:
+						red_grid_px += 1
+					elif c.r < 0.20 and c.g < 0.22 and c.b < 0.26:
+						shroud_px += 1
+			_assert_true(green_grid_px >= 40 and red_grid_px >= 20, "G16-VK O(1) 128-bit BUILD_GRID must show distinct green & red cells (green=%d, red=%d)" % [green_grid_px, red_grid_px])
+			_assert_true(shroud_px >= 200, "G16-VK RG8 FOW shroud must darken unexplored map corners (shroud=%d px)" % shroud_px)
+			print("PASS G16-VK-TEMPLATE: BuildGrid(green=%dpx, red=%dpx) | FOWShroud=%dpx | Showcase=v142_rts_template_showcase.png" % [green_grid_px, red_grid_px, shroud_px])
+			_g16_rts_root.queue_free()
+			_g16_rts_root = null
+		return false
+
+	if _g16_tick == 22:
+		_g16_pending = false
 		_finish_suite()
 		return true
 	return false

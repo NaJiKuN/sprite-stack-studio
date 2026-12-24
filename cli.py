@@ -806,6 +806,11 @@ def _build_install_sdk_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Remove stale SDK files in --out before copying fresh files",
     )
+    p.add_argument(
+        "--with-template",
+        action="store_true",
+        help="Also install the cloneable RTS starter template (rts_template/ + starter .vsvox assets + project.godot if missing) into the parent game project root",
+    )
     return p
 
 
@@ -847,6 +852,42 @@ def _run_install_sdk(argv: list[str]) -> int:
         json.dumps(studio_cli_meta, indent=2) + "\n", encoding="utf-8"
     )
     copied.append("STUDIO_CLI.json")
+
+    if bool(getattr(args, "with_template", False)):
+        game_root = out_dir.parent.parent if out_dir.parent.name == "addons" else out_dir.parent
+        tpl_src = STUDIO_ROOT / "adapters" / "godot" / "rts_template"
+        tpl_dst = game_root / "rts_template"
+        if tpl_src.is_dir():
+            tpl_dst.mkdir(parents=True, exist_ok=True)
+            for tf in sorted(tpl_src.iterdir()):
+                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn"}:
+                    shutil.copy2(tf, tpl_dst / tf.name)
+                    copied.append(f"../rts_template/{tf.name}")
+        assets_src = STUDIO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
+        assets_dst = game_root / "assets"
+        if assets_src.is_dir():
+            assets_dst.mkdir(parents=True, exist_ok=True)
+            for af in sorted(assets_src.iterdir()):
+                if af.is_file() and (af.name.endswith(".vsvox") or af.name.endswith(".vsvox.json")):
+                    dst_a = assets_dst / af.name
+                    if not dst_a.exists():
+                        shutil.copy2(af, dst_a)
+                        copied.append(f"../assets/{af.name}")
+        proj_file = game_root / "project.godot"
+        if not proj_file.exists():
+            proj_file.write_text(
+                'config_version=5\n\n'
+                '[application]\n'
+                'config/name="VoxelStackRTS"\n'
+                'run/main_scene="res://rts_template/RtsStarterScene.tscn"\n\n'
+                '[rendering]\n'
+                'renderer/rendering_method="forward_plus"\n'
+                'textures/canvas_textures/default_texture_filter=0\n'
+                'anti_aliasing/quality/msaa_3d=0\n'
+                'anti_aliasing/quality/screen_space_aa=0\n',
+                encoding="utf-8",
+            )
+            copied.append("../project.godot")
 
     rel_hint = out_dir.name
     if out_dir.parent.name == "addons":

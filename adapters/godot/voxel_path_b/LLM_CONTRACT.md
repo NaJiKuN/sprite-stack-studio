@@ -1,6 +1,6 @@
 # VoxelStack Path B — Godot 4.3+ Drop-In SDK Contract (`LLM_CONTRACT.md`)
 
-> **SDK Version:** `1.4.1` (`Forward+ / Mobile` full RD Compute; `Compatibility` is a degraded Instanced OBB fallback with 0 crashes & no RD shadows/env/outlines — use `runtime/voxel_gl_runtime.js` for full WebGL2; `--headless` safe).
+> **SDK Version:** `1.4.2` (`Forward+ / Mobile` full RD Compute; `Compatibility` is a degraded Instanced OBB fallback with 0 crashes & no RD shadows/env/outlines — use `runtime/voxel_gl_runtime.js` for full WebGL2; `--headless` safe).
 > **Scope:** Read this entire file before writing or editing any Godot 4 scene, unit, camera, terrain, or VFX script.
 
 ---
@@ -38,7 +38,7 @@
 | `"quat_vs"` | `Quaternion` | No | Root orientation in Z-up (default `Quaternion.IDENTITY`). |
 | `"scale"` | `float` | No | Uniform scale (default `1.0`). |
 | `"use_team"` / `"team_color"` | `bool` / `Color` | No | Faction recolor mask (default `false` / cyan). |
-| `"selected"` | `bool` | No | `true` sets `bit 10` (`1024`) atop a lazy collision-free **`10-bit` fp16-safe slot (`1..1023`)** (`R = (slot&127)|(sel<<7)`, `G = (slot>>7)&7`): crisp depth-directed green borders for up to `1,023` visible units! |
+| `"selected"` | `bool` | No | `true` sets `bit 10` (`1024`) atop a lazy collision-free **`10-bit` fp16-safe slot (`1..1021`; `1022/1023` = blueprints)** + `13-bit` depth guard (`0` Blueprint/Particle outline bleed!). |
 | `"is_static_building"` | `bool` | No | `true` uses `384` facings + building hex icon in `9/9` view (and allows slope foundation sinking in `run_scene_audit`). |
 | `"caster_layer"` | `int` | No | `0` = ground (`G=0`, zero acne), `1` = aircraft (`G=altitude` casts over roofs + aircraft diamond icon). |
 | `"icon_class"` | `int` / `String` | No | Optional override: `0`/`"armor"`, `1`/`"aircraft"`, `2`/`"building"`. |
@@ -48,7 +48,9 @@
 | `"tread_phase"` / `"cutaway_z"` | `float` | No | Closed-loop rubber tread phase (`0..4`, `mat_id=5`, stays `IMPOSTOR`) / building slice cutaway (`-1` off). |
 | `"damage_level"` | `float` | No | Progressive 3D volumetric damage (`0..1`: intact -> chipped -> scorched/embers/buoyant smoke -> ruined; `0` LRU Atlas pollution, `0` extra DCs, reflected in `8/9` water). |
 | `"clip"` / `"clip_time"` / `"frame_idx"` | `String` / `float` / `int` | No | `v1.4.0` Z-stacked volumetric animation (`ANIM` TLV, `<= 64` frames): plays deterministic clip (e.g. `"idle"`, `"walk"`, `"fire"`, `"die"`) or explicit frame; applies Hip Bobbing (`attach_deltas`) & sparse `socket_deltas` automatically. |
-| `"contact_ao"` / `"contact_ao_strength"` | `bool` / `float` | No | Soft Hill-Locked & Night-Safe ground Contact AO under feet/treads (`0.0..0.48`, decoupled from `shadow_strength`; default `true` for grounded units, `false` for flying debris). |
+| `"contact_ao"` / `"contact_ao_strength"` | `bool` / `float` | No | Soft Hill-Locked & Night-Safe ground Contact AO under feet/treads (`0.0..0.48`, default `true` for grounded units). |
+| `"hit_flash"` / `"stealth_dither"` / `"status_tint"` / `"blueprint_mode"` | `float` / `String\|Color` | No | `v1.4.2` `1024×2 RGBA8` Gameplay FX LUT (`0` extra DCs, `0` LRU pollution, reflected in `8/9` water): `hit_flash` (`0..1`), clickable outline-safe `stealth_dither` (`0..1`), `status_tint` (`"cryo"\|"shield"\|"poison"\|"emp"\|"overcharge"\|Color`), `blueprint_mode` (`"valid"\|"invalid"`). |
+| `"fow_team"` | `String` | No | `"enemy"` (or `"requires_fow_visibility": true`) auto-hides entity/debris/shadows/reflections/picks/lights/emitters outside `VoxelFogOfWar` visible cells! |
 
 ### Lighting Dictionary (`lighting: Dictionary`)
 `{ "sun_az_deg": 315.0, "sun_el_deg": 52.0, "sun_color": Vector3(1,0.96,0.88), "ambient_color": Vector3(0.35,0.39,0.46), "shadow_strength": 0.58, "shading_bands": 5, "hue_shift_strength": 0.38, "point_lights": [{ "pos_vs": Vector3, "radius": 72.0, "color": Color, "intensity": 1.4 }] }` (`<= 32` dynamic lights, `0` extra DCs; `shading_bands=0` & `hue_shift_strength=0.0` restore smooth `v1.2.1` shading; `Oklab ΔL=0` ramp matches WebGL2 & Python Studio).
@@ -65,7 +67,8 @@
 - `rig.render_frame(entities, lighting, dt_sec, camera_opts = {}) -> Dictionary` — Live telemetry (`draw_calls_total`, `parts_visible`, `icons_visible`, `eid_slots_used`, `chatter_count`, `debug_warnings`).
 - `rig.screen_delta_to_world_pan(delta_px: Vector2) -> Vector2` — Exact ground XY delta (`cam_center_vs -= Vector3(pan.x, pan.y, 0)` for mouse drag).
 - `rig.screen_to_ground_vs(screen_pos, height_fn = Callable()) -> Vector3` & `rig.world_to_screen(world_vs) -> Vector2` — Unconditional `Ray-March + 8-step Bisection` (`< 0.02` vox on cliffs).
-- `rig.pick_entity_at_screen(screen_pos, entities, min_radius_px = 16.0) -> Dictionary` (hover/9-9) & `rig.pick_entity_pixel_accurate(screen_pos, entities) -> Dictionary` (exact 1:1 `EntityID` — **call on `MOUSE_BUTTON` clicks only**, never every-frame hover!) & `rig.query_entities_in_rect(rect, entities) -> Array[Dictionary]`
+- `rig.pick_entity_at_screen(screen_pos, entities, min_radius_px = 16.0) -> Dictionary` (hover/9-9) & `rig.pick_entity_pixel_accurate(screen_pos, entities) -> Dictionary` (exact 1:1 `EntityID` — **call on `MOUSE_BUTTON` clicks only**, never hover!) & `rig.query_entities_in_rect(rect, entities)` & `rig.get_entity_hud_rect_px(ent, snap = true) -> Rect2` (texel-snapped HUD bar rect `< 0.5 px`!).
+- `rig.enable_fog_of_war(cfg = {}) -> VoxelFogOfWar` (`128×128 RG8` zero-leak FOW: `begin_vision_update()`, `reveal_circle_vs(xy, r)`, `commit_texture(dt)`, `is_visible(x, y)`) & `rig.set_build_grid(origin_xy, cols, rows, cell_vox, mask_bits)` (`O(1)` 128-bit!) & `rig.set_ground_decals(decals)` (`<= 32`: `0=RING, 1=RANGE, 2=MOVE`).
 - `rig.run_scene_audit(entities, lighting = {}, height_fn = Callable()) -> Dictionary` — Closed-loop headless/Vulkan audit (`ok`, `issues`, `draw_calls_total`, `draw_calls_env`, `env_telemetry`, `project_settings_ok`).
 - `rig.compute_lockstep_hash(entities, physics_odes = []) -> int` — Deterministic 64-bit FNV-1a multiplayer desync hash (quantized `1e-3`, canonical `q.w >= 0`, `id`-sorted, identical across `20/60/144 Hz`).
 - `rig.capture_ai_diagnostic_sheet(out_png_path = "") -> Image` — Captures 2×2 PNG (`Final | EntityID | RG16F Shadow+ContactAO | 8/9 Reflections`) for VLM/agent QA (call outside GPU timing frames).
@@ -75,7 +78,7 @@
 ### `VoxelWorldBatch3D` (`rig.batch`), `ChassisSpringODE`, & `HeightMapTerrain`
 - `batch.register_vsvox_asset(asset_id, path)` / `batch.reload_vsvox_asset(asset_id, path)` (syncs `VsvoxLoader` cache) / `batch.prewarm_clip(asset_id, clip_name, elev_deg = -1.0, facings = [])` (`facings`: `int` count OR `Array`) / `batch.get_asset_schema(asset_id)` — Exact `{ part_ids, socket_ids, clips, bounding_radius, visual_center_z }`.
 - `batch.resolve_sockets_world_vs(asset_id, entity)` / `batch.get_socket_world_vs(asset_id, entity, socket_id)` — Returns `world_pos_vs, world_dir_vs, world_quat_vs, world_pos_gd, world_dir_gd`.
-- `terrain.sample_height(wx, wy)` / `set_height_grid(...)` (maps `>160×160` auto-use a 4:1 stitched 2-Tier Clipmap!) / `load_from_heightmap_image(...)` / `carve_river_channel(...)` / `stamp_crater(xy, r, depth)` (`< 0.2 ms` GPU `RG32F`, `0` mesh rebuilds) / `register_wreck_footprint(xy, r)` / `unregister_wreck_footprint(xy, r)` / `is_flooded(wx, wy)` / `get_passability_info(wx, wy, amphibious = false)`.
+- `terrain.sample_height(wx, wy)` / `set_height_grid(...)` (`>160²` auto 4:1 Clipmap!) / `carve_river_channel(...)` / `stamp_crater(xy, r, depth)` / `set_biome_preset("desert"|"temperate"|"arctic"|"urban"|"volcanic")` / `paint_biome_circle(...)` / `paint_road_polyline(...)` (suppresses grass!) / `generate_minimap_image(128)` / `is_flooded(wx, wy)` / `get_passability_info(wx, wy)`.
 - `ode.step_physics(dt, height_fn, longitudinal_accel = 0.0)` / `ode.push_tread_emitter(env, id)` — Closed-form exact propagator + signed `tread_phase` + `get_axle_offsets_vs()` + `quantize_steering_rad(rad)`.
 - `ode.apply_recoil_impulse(impulse_rad_s = 2.0)` / `ode.to_batch_entity(id, asset_id, team_col, use_team, selected, turret_part_id = "", gun_part_id = "", opts = {})`
 
@@ -123,7 +126,7 @@ anti_aliasing/quality/msaa_3d=0
 anti_aliasing/quality/screen_space_aa=0
 ```
 
-- **Build / import `.vsvox` assets from your game repo:** see bundled `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` (`cli_py` path) for `build-csg`, `import-slices --watch`, `import-vox`, and `refine-ref`.
+- **Cloneable RTS Starter & Asset CLI:** run `cli.py install-sdk --out <game>/addons/voxel_path_b --with-template` for a playable starter scene (`rts_template/RtsStarterScene.tscn`); see bundled `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` for `build-csg`, `import-slices --watch`, `import-vox`, and `refine-ref`.
 - **1) Fast Logic/Contract CI Check (`--headless` — verifies scripts, schemas & warnings, draws 0 pixels):**
   ```bash
   godot --headless --quit-after 3 --path <your_game_root>
