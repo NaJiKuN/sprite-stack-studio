@@ -440,6 +440,8 @@ func _sync_cameras() -> void:
 	main_camera.size = _ortho_world_sz.y
 	entity_id_camera.transform = xf
 	entity_id_camera.size = _ortho_world_sz.y
+	if _env_module != null and is_instance_valid(_env_module) and _env_module.has_method("sync_reflection_camera"):
+		_env_module.call("sync_reflection_camera", alloc_sz, _ortho_world_sz.y, _render_center_vs, cam_yaw_rad, float(b["elev_rad"]), CAM_DIST, CAM_NEAR, CAM_FAR)
 
 
 ## Single-call frame update: resizes aspect-matched SubViewports, syncs texel-snapped cameras & terrain
@@ -469,6 +471,10 @@ func render_frame(
 	var tel: Dictionary = batch.update_frame(entities, cam_dict, lighting, dt_sec)
 	if _env_module != null and is_instance_valid(_env_module):
 		_env_module.call("step_frame", _render_center_vs, dt_sec, float(batch.icon_melt_u))
+		_env_module.call(
+			"update_visuals", entities, lighting, tel["shadow_layout"],
+			_render_center_vs, cam_yaw_rad, deg_to_rad(cam_elev_deg), cam_zoom, _ortho_world_sz, DEPTH_RANGE
+		)
 		var env_dc: int = int(_env_module.call("get_active_draw_calls"))
 		tel["draw_calls_env"] = env_dc
 		tel["draw_calls_total"] = int(tel["draw_calls_total"]) + env_dc
@@ -587,6 +593,15 @@ func run_scene_audit(
 		issues.append("EntityID 7-bit slot pool overflowed (%d visible units > 127); zoom out to 9/9 Strategic Icons or reduce visible cluster density." % int(tel["eid_overflow_count"]))
 	if int(tel["chatter_count"]) > 0:
 		issues.append("HandbackController recorded %d chatter events; verify no RigidBody3D jitter is driving unit orientation." % int(tel["chatter_count"]))
+	var env_tel: Dictionary = {}
+	if _env_module != null and is_instance_valid(_env_module):
+		env_tel = _env_module.call("get_telemetry")
+		var wrv: SubViewport = _env_module.get("water_reflection_viewport")
+		if wrv != null and wrv.get_index() >= main_viewport.get_index():
+			issues.append("WaterReflectionViewport index (%d) must precede ArtPixelViewport (%d) for 0-Frame reflection parity!" % [wrv.get_index(), main_viewport.get_index()])
+		var dc_budget: int = 4 if bool(tel.get("in_strategic_zoom", false)) else 14
+		if int(tel["draw_calls_total"]) > dc_budget:
+			issues.append("Honest draw_calls_total (%d, env=%d) exceeded RTS budget (<= %d)." % [int(tel["draw_calls_total"]), int(tel.get("draw_calls_env", 0)), dc_budget])
 
 	return {
 		"ok": issues.is_empty(),
@@ -597,11 +612,13 @@ func run_scene_audit(
 		"icons_visible": int(tel["icons_visible"]),
 		"screen_coverage_ratio": cov_ratio,
 		"draw_calls_total": int(tel["draw_calls_total"]),
+		"draw_calls_env": int(tel.get("draw_calls_env", 0)),
 		"chatter_count": int(tel["chatter_count"]),
 		"eid_slots_used": int(tel["eid_slots_used"]),
 		"eid_overflow_count": int(tel["eid_overflow_count"]),
 		"ground_penetration_ids": ground_pen_ids,
 		"project_settings_ok": settings_ok,
+		"env_telemetry": env_tel,
 	}
 
 

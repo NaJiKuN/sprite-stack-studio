@@ -1,0 +1,229 @@
+shader_type spatial;
+render_mode unshaded, depth_draw_always, cull_back;
+
+// VoxelStack Studio v1.3 -- Strictly Opaque 1:1 Pixel-Voxel Water Shader & Layer-2 WaterEntityIDMirror
+// - ZERO alpha blending (stays in Forward+ Depth Prepass; analytical shallow-seabed tint inside shader!).
+// - Exact 1:1 bank edge via manual bilinear `sample_terrain_h(floor(p) + 0.5) < water_level_z` gated by
+//   1:1 `env_surf.a` wet_mask inside the 960x960 domain, falling back to `terrain_rg.g` outside (0 Yaw=45 deg loss!).
+// - Palette-quantized 4-band depth absorption + Bayer 4x4 transitions + 1px animated shoreline foam.
+// - Wave-refracted 8/9 upside-down reflection (`(SCREEN_UV.x, 1.0 - SCREEN_UV.y) + round(grad_h * amp) * px`)
+//   + RG16F shadows + <=32 Dynamic Battle Point Lights.
+// - Layer-2 `entity_id_pass = true` writes `EntityID = 0` + exact water DEPTH -> 0 underwater ghost outline!
+
+uniform sampler2D terrain_height_tex : filter_nearest;
+uniform bool has_height_tex = false;
+uniform vec4 terrain_grid_info = vec4(512.0, 512.0, 0.125, 128.0);
+uniform float terrain_grid_d = 128.0;
+
+uniform sampler2D env_surf_tex : filter_nearest;
+uniform bool env_surf_enabled = false;
+uniform sampler2D env_wave_tex : filter_nearest;
+uniform bool env_wave_enabled = false;
+uniform vec4 env_window_params = vec4(-512.0, -512.0, 1024.0, 0.0); // origin_x, origin_y, size_vox, water_level_z
+uniform float env_time_sec = 0.0;
+
+uniform sampler2D water_reflection_tex : filter_nearest;
+uniform bool reflections_enabled = false;
+uniform sampler2D shadow_mask_tex : filter_nearest;
+
+uniform vec3 cam_center_vs = vec3(0.0);
+uniform float cam_yaw_rad = 0.0;
+uniform float elev_rad = 0.747;
+uniform vec3 sun_dir_vr = vec3(0.4056, 0.4056, 0.8192);
+uniform vec3 sun_color = vec3(1.0, 0.96, 0.88);
+uniform vec3 ambient_color = vec3(0.35, 0.39, 0.46);
+uniform float shadow_strength = 0.58;
+uniform vec2 k_throw_world = vec2(-0.55, -0.55);
+uniform vec4 shadow_uv_xform = vec4(0.002, 0.003, 0.5, 0.5);
+uniform bool entity_id_pass = false;
+
+uniform int shading_bands = 5;
+uniform int point_light_count = 0;
+uniform vec4 point_lights_pos_r[32];
+uniform vec4 point_lights_col_i[32];
+
+varying vec3 v_world_vs;
+
+float bayer4x4(ivec2 px) {
+	int idx = ((px.y & 3) << 2) | (px.x & 3);
+	const int M[16] = int[16](
+		0, 8, 2, 10,
+		12, 4, 14, 6,
+		3, 11, 1, 9,
+		15, 7, 13, 5
+	);
+	return (float(M[idx]) + 0.5) / 16.0;
+}
+
+float quantize_light_scalar(float v, int bands, float dither) {
+	if (bands <= 1) return v;
+	float bf = float(bands);
+	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+float sample_terrain_h(vec2 w_xy) {
+	if (!has_height_tex) return -6.0;
+	vec2 max_f = vec2(terrain_grid_info.w - 1e-4, terrain_grid_d - 1e-4);
+	vec2 f = clamp((w_xy + terrain_grid_info.xy) * terrain_grid_info.z, vec2(0.0), max_f);
+	ivec2 i0 = ivec2(floor(f));
+	ivec2 i1 = min(i0 + ivec2(1), ivec2(int(terrain_grid_info.w), int(terrain_grid_d)));
+	vec2 t = f - vec2(i0);
+	float h00 = texelFetch(terrain_height_tex, i0, 0).r;
+	float h10 = texelFetch(terrain_height_tex, ivec2(i1.x, i0.y), 0).r;
+	float h01 = texelFetch(terrain_height_tex, ivec2(i0.x, i1.y), 0).r;
+	float h11 = texelFetch(terrain_height_tex, i1, 0).r;
+	return mix(mix(h00, h10, t.x), mix(h01, h11, t.x), t.y);
+}
+
+float sample_terrain_wet_basin(vec2 w_xy) {
+	if (!has_height_tex) return 1.0;
+	vec2 f = clamp((w_xy + terrain_grid_info.xy) * terrain_grid_info.z, vec2(0.0), vec2(terrain_grid_info.w, terrain_grid_d));
+	return texelFetch(terrain_height_tex, ivec2(round(f)), 0).g;
+}
+
+void vertex() {
+	vec3 wp_gd = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	v_world_vs = vec3(wp_gd.x, wp_gd.z, wp_gd.y);
+}
+
+void fragment() {
+	float water_z = env_window_params.w;
+	vec2 p_vox = floor(v_world_vs.xy) + vec2(0.5);
+	float h_terr = sample_terrain_h(p_vox);
+	if (h_terr >= water_z - 0.05) {
+		discard;
+	}
+
+	ivec2 orig_i = ivec2(round(env_window_params.xy));
+	int sz_i = int(round(env_window_params.z));
+	ivec2 wi = ivec2(floor(v_world_vs.xy));
+	// Usable inner 960x960 domain (inside 16-texel = 32-vox sponge border); outer falls back to full-map terrain_rg.g!
+	bool in_inner = env_surf_enabled
+		&& (wi.x >= orig_i.x + 32 && wi.x < orig_i.x + sz_i - 32
+		&& wi.y >= orig_i.y + 32 && wi.y < orig_i.y + sz_i - 32);
+
+	bool is_wet = false;
+	if (in_inner) {
+		ivec2 tc = ivec2(wi.x & 1023, wi.y & 1023);
+		float a_c = texelFetch(env_surf_tex, tc, 0).a;
+		if (a_c >= 0.5) {
+			is_wet = true;
+		} else {
+			// Check 4-neighbors at exact 1:1 bank boundary so shoreline never staircases on 2x2 cells!
+			float a_n = max(
+				max(texelFetch(env_surf_tex, ivec2((wi.x + 1) & 1023, wi.y & 1023), 0).a,
+					texelFetch(env_surf_tex, ivec2((wi.x - 1) & 1023, wi.y & 1023), 0).a),
+				max(texelFetch(env_surf_tex, ivec2(wi.x & 1023, (wi.y + 1) & 1023), 0).a,
+					texelFetch(env_surf_tex, ivec2(wi.x & 1023, (wi.y - 1) & 1023), 0).a)
+			);
+			is_wet = (a_n >= 0.5) && (sample_terrain_wet_basin(p_vox) > 0.5);
+		}
+	} else {
+		is_wet = sample_terrain_wet_basin(p_vox) > 0.5;
+	}
+
+	if (!is_wet) {
+		discard;
+	}
+
+	if (entity_id_pass) {
+		// WaterEntityIDMirror: writes EntityID = 0 + exact water DEPTH -> occludes submerged amphibious tracks!
+		ALBEDO = vec3(0.0);
+	} else {
+		float dither_px = bayer4x4(ivec2(FRAGCOORD.xy));
+		float depth = max(0.0, water_z - h_terr);
+
+		// Sample live 512^2 @ 2vox wave height & gradient
+		float h_wave = 0.0;
+		vec2 grad_h = vec2(0.0);
+		if (in_inner && env_wave_enabled) {
+			ivec2 wc = ivec2((wi.x >> 1) & 511, (wi.y >> 1) & 511);
+			h_wave = texelFetch(env_wave_tex, wc, 0).r;
+			float h_r = texelFetch(env_wave_tex, ivec2((wc.x + 1) & 511, wc.y), 0).r;
+			float h_u = texelFetch(env_wave_tex, ivec2(wc.x, (wc.y + 1) & 511), 0).r;
+			grad_h = vec2(h_r - h_wave, h_u - h_wave);
+		}
+		// Subtle pixel-quantized ambient ripple so calm rivers read alive without smooth 3D noise
+		float amb_rip = sin(floor(p_vox.x * 0.5) * 0.55 + env_time_sec * 2.1) * cos(floor(p_vox.y * 0.5) * 0.45 - env_time_sec * 1.4);
+		grad_h += vec2(amb_rip * 0.06, -amb_rip * 0.04);
+
+		// Palette-quantized 4-band depth absorption (restrained tactical L_env in [0.22..0.52], zero smooth 3D gradients!)
+		float d_norm = clamp(depth / 7.5 + h_wave * 0.08, 0.0, 1.0);
+		float d_step = floor(d_norm * 3.0 + (dither_px - 0.5) * 0.55);
+		vec3 col_shallow = vec3(0.32, 0.48, 0.46); // Analytical sandy-teal shallow seabed blend
+		vec3 col_mid1 = vec3(0.20, 0.39, 0.44);
+		vec3 col_mid2 = vec3(0.14, 0.30, 0.38);
+		vec3 col_deep = vec3(0.10, 0.22, 0.32);
+		vec3 base_col = (d_step < 0.5) ? col_shallow : ((d_step < 1.5) ? col_mid1 : ((d_step < 2.5) ? col_mid2 : col_deep));
+
+		// Crisp 1px animated shoreline foam & wave crest glint
+		float foam_w = 1.65 + 0.45 * sin(env_time_sec * 2.8 + p_vox.x * 0.32 + p_vox.y * 0.27);
+		bool is_foam = (depth < foam_w) && (dither_px < 0.72 || depth < 0.85);
+		if (is_foam || abs(h_wave) > 0.75) {
+			base_col = mix(base_col, vec3(0.56, 0.65, 0.68), is_foam ? 0.68 : 0.45);
+		}
+
+		// Unified lighting: perturbed water normal + RG16F shadows + stepped specular glint + <=32 PointLights
+		float c_cam = cos(cam_yaw_rad);
+		float s_cam = sin(cam_yaw_rad);
+		float sin_e = max(0.15, sin(elev_rad));
+		vec3 n_w = normalize(vec3(-grad_h.x * 0.55, -grad_h.y * 0.55, 1.0));
+		vec3 n_vr = normalize(vec3(c_cam * n_w.x - s_cam * n_w.y, s_cam * n_w.x + c_cam * n_w.y, n_w.z));
+		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
+		vec3 view_vr = normalize(vec3(0.0, cos(elev_rad), sin_e));
+		vec3 half_v = normalize(sun_dir_vr + view_vr);
+		float spec_raw = pow(max(0.0, dot(n_vr, half_v)), 28.0) * 0.65;
+		float spec_q = step(0.28, spec_raw) * 0.24; // Crisp pixel-art water glint!
+
+		float shadow_mul = 1.0;
+		if (shadow_strength > 0.001) {
+			vec2 g_proj = v_world_vs.xy + water_z * k_throw_world;
+			vec2 rel_g = g_proj - cam_center_vs.xy;
+			float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
+			float ryg = rel_g.x * s_cam + rel_g.y * c_cam;
+			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
+			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
+				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
+				if (sh.r > 0.5 && (sh.g < 0.5 || water_z < sh.g - 1.0)) {
+					shadow_mul = 1.0 - shadow_strength;
+				}
+			}
+		}
+
+		float ndotl_q = quantize_light_scalar(ndotl, max(3, shading_bands), dither_px);
+		vec3 pt_light = vec3(0.0);
+		int plc = clamp(point_light_count, 0, 32);
+		for (int li = 0; li < plc; li++) {
+			vec4 pl_pr = point_lights_pos_r[li];
+			vec3 d_w = pl_pr.xyz - vec3(v_world_vs.xy, water_z);
+			float dist2 = dot(d_w, d_w);
+			float rad = max(1.0, pl_pr.w);
+			if (dist2 < rad * rad) {
+				float dist = sqrt(dist2);
+				float att = clamp(1.0 - dist / rad, 0.0, 1.0);
+				att = att * att;
+				vec3 d_vr = vec3(c_cam * d_w.x - s_cam * d_w.y, s_cam * d_w.x + c_cam * d_w.y, d_w.z);
+				float l_dot = max(0.0, dot(n_vr, d_vr / max(1e-4, dist)));
+				float p_term = quantize_light_scalar(att * (0.30 + 0.70 * l_dot), max(3, shading_bands), dither_px);
+				vec4 pl_ci = point_lights_col_i[li];
+				pt_light += pl_ci.rgb * (pl_ci.a * p_term * 0.85);
+			}
+		}
+
+		vec3 lit = base_col * (ambient_color + sun_color * (0.48 + 0.58 * ndotl_q) * shadow_mul + pt_light) + sun_color * (spec_q * shadow_mul);
+
+		// 8/9 Wave-Refracted Upside-Down Reflection blended AFTER water lighting (no double-darkening!)
+		if (reflections_enabled) {
+			vec2 refl_sz = vec2(max(ivec2(1), textureSize(water_reflection_tex, 0)));
+			vec2 refl_off_px = round(grad_h * 5.5); // Integer art-pixel wave refraction (0 sub-pixel blur!)
+			vec2 refl_uv = clamp(vec2(SCREEN_UV.x, 1.0 - SCREEN_UV.y) + refl_off_px / refl_sz, vec2(0.0), vec2(1.0));
+			vec4 refl = texture(water_reflection_tex, refl_uv);
+			if (refl.a > 0.05) {
+				float fresnel_q = (d_step >= 1.5) ? 0.64 : 0.52;
+				vec3 tinted_refl = mix(refl.rgb, refl.rgb * vec3(0.80, 0.92, 0.98), 0.28);
+				lit = mix(lit, tinted_refl, fresnel_q * refl.a);
+			}
+		}
+		ALBEDO = clamp(lit, 0.0, 1.0);
+	}
+}

@@ -404,7 +404,7 @@ void fragment() {
 			}
 		}
 
-		vec3 refl_bounce = u_reflection_pass ? (max(0.0, -n_world.z) * vec3(0.18, 0.28, 0.34)) : vec3(0.0);
+		vec3 refl_bounce = u_reflection_pass ? (max(0.0, -n_world.z) * vec3(0.28, 0.38, 0.46) + vec3(0.08, 0.12, 0.16)) : vec3(0.0);
 		vec3 lit = rgb * (ambient_color + refl_bounce + (sun_color * (0.38 + 0.82 * ndotl_q) + vec3(spec_q * 0.45)) * shadow_mul + pt_light);
 		vec3 final_rgb = clamp(mix(lit, rgb + rgb * (0.42 * em_w), em_w), 0.0, 1.0);
 		if (debug_tint_mode > 0 && !u_reflection_pass) {
