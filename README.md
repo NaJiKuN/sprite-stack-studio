@@ -2,14 +2,14 @@
 
 A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` PNG Sprite-Stacking + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK**, a **WebGL2 Reference Runtime**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction Pipeline (`vscsg/1`)**.
 
-Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`) or compact binary **`.vsvox` v1** voxel volumes (`Path B`) with exact Chebyshev $L_\infty$ distance fields, `2×RGBA8` View-Relative LRU Impostors, `6-DOF` articulated ray-marching, unified sun-relative surface-voxel shadows, depth-directed `EntityID` pixel outlines, ground-plane texel-snapped camera presentation, and `9/9` Strategic Zoom Icon Melt.
+Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`) or compact binary **`.vsvox` v1** voxel volumes (`Path B`) with exact Chebyshev $L_\infty$ distance fields, `2×RGBA8` View-Relative LRU Impostors, `6-DOF` articulated ray-marching, unified sun-relative surface-voxel shadows, depth-directed `EntityID` pixel outlines, ground-plane texel-snapped camera presentation, **`8/9` upside-down water reflections**, **living battlefield GPU waves/craters/grass/particles/debris**, **Linear `Oklab ΔL=0` hue-shifted pixel-art lighting**, **4-stage volumetric damage**, **`9/9` Strategic Zoom Icon Melt**, and **5-pass Vulkan GPU timestamps**.
 
 ---
 
 ## Table of Contents
 
 - [Dual-Mode Architecture Overview](#dual-mode-architecture-overview)
-- [Release Milestones (`v1.0` → Latest)](#release-milestones-v10--latest)
+- [Release Milestones (`v1.0` → `v1.3.1`)](#release-milestones-v10--v131)
 - [Quick Start](#quick-start)
 - [Complete Feature Catalog & Examples](#complete-feature-catalog--examples)
   - [1. Classic 4-View Orthographic Baking (`Path A` + `Path B` Dual Export)](#1-classic-4-view-orthographic-baking-path-a--path-b-dual-export)
@@ -21,7 +21,10 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
   - [7. HeightMap Terrain, Unified Shadows, Depth-Directed Outlines, Camera & RTS Picking](#7-heightmap-terrain-unified-shadows-depth-directed-outlines-camera--rts-picking)
   - [8. Strategic Zoom Icon Melt (`9/9` — Godot 4 & WebGL2)](#8-strategic-zoom-icon-melt-99--godot-4--webgl2)
   - [9. WebGL2 Path B Reference Runtime & FastAPI REST API](#9-webgl2-path-b-reference-runtime--fastapi-rest-api)
-- [Live Studio Visual Showcase](#live-studio-visual-showcase)
+  - [10. Living Battlefield (`VoxelEnvironmentModule`, `8/9` Water Reflections, Waves, Grass, Particles & `6-DOF` Debris)](#10-living-battlefield-voxelenvironmentmodule-89-water-reflections-waves-grass-particles--6-dof-debris)
+  - [11. Pixel-Art Craft (`Oklab ΔL=0` Lighting, `32` PointLights, Volumetric Damage & 5-Pass Vulkan GPU Profiling)](#11-pixel-art-craft-oklab-δl0-lighting-32-pointlights-volumetric-damage--5-pass-vulkan-gpu-profiling)
+  - [12. Practical Per-Model Cookbook (Grizzly Tank, Assault Gunship, Power Factory 128 & WebGL2 Models)](#12-practical-per-model-cookbook-grizzly-tank-assault-gunship-power-factory-128--webgl2-models)
+- [Live Studio & Vulkan `v1.3.1` Visual Showcase](#live-studio--vulkan-v131-visual-showcase)
 - [Verification & Automated Test Matrix](#verification--automated-test-matrix)
 - [Directory Structure](#directory-structure)
 - [Versioning Policy](#versioning-policy)
@@ -32,17 +35,18 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
 
 | Feature | **Path A — Sprite-Stacking** (`SpriteStack2D` / Canvas2D) | **Path B — `.vsvox` Hybrid Voxel Engine** (`Godot 4.3+ RD Compute` & `WebGL2`) |
 | :--- | :--- | :--- |
-| **Asset Format** | `metadata.json` v3.0 + `C·N·E·T` PNG slice atlases | Binary `.vsvox` v1 (`RG8/RGBA8` `Grid3D` + `SkinTable` + `df_zlib/grid_zlib`) + anti-hallucination `<asset>.vsvox.json` manifest |
+| **Asset Format** | `metadata.json` v3.0 + `C·N·E·T` PNG slice atlases | Binary `.vsvox` v1 (`RG8/RGBA8` `Grid3D` + `SkinTable` + `df_zlib/grid_zlib`, **0 bytes changed through `v1.3.1`**) + anti-hallucination `<asset>.vsvox.json` manifest |
 | **Primary Runtime** | `runtime/sprite_stack_runtime.js`, `adapters/godot/SpriteStack2D.gd` | `adapters/godot/voxel_path_b/` (Drop-In SDK), `runtime/voxel_gl_runtime.js` (WebGL2) |
-| **Rendering Architecture** | Stacked 2D slice layers + lazy angle cache | **Bucketed `2048²` LRU Impostor Atlas** (`1` instanced draw/page) + **Strict Single-Axis 3D DDA + Exact $L_\infty$ Jump** (`1` instanced OBB draw/part type) |
-| **Articulation & Physics** | Z-yaw + pre-baked X/Y frames | Full **6-DOF Quaternion Hierarchy** (`hull -> turret -> gun`), Gate 4.1 barrel recoil, **Closed-Form Exact `ChassisSpringODE`** (`20 / 60 / 144 Hz` cross-FPS determinism, `Squat & Dive`, monotonic Lyapunov `Spring Sleep`, `80%` Zero-Gimbal Gyro-Stabilizer) |
-| **Shadows, Outlines & Pixel Purity** | Directional projected ground shadow | **Sun-Relative `R8` Surface-Voxel Shadow Atlas** (`0%` camera-turn invalidation) → unified `RG16F/RG8` MAX shadow mask (`+Z_w·k_throw`), **0-Frame Linear HDR `7-bit Slot + 1-bit Select` Depth-Directed Outlines** (crisp borders inside multi-selected squads, `0` front-unit eating), & **Ground-Plane Texel-Snapped Camera + Sharp-Bilinear AA** (`0%` pixel/shadow swim) |
-| **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) → **`0` voxel parts drawn, `150–400` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes)** |
-| **AI-Native SDK & Large Loads (`V8`)** | Instant PNG decode | `128×128×96` RG8 micro-greebled building (`45,139 <= 58K` skin) loads in **`< 6 ms`** via C++ `zlib` (zero `GDExtension`), `127`-line **`LLM_CONTRACT.md`**, warn-once self-repairing diagnostics, **`get_gpu_frame_timings()`**, & closed-loop **`rig.run_scene_audit()`** |
+| **Rendering Architecture** | Stacked 2D slice layers + lazy angle cache | **Bucketed `2048²` LRU Impostor Atlas** (`1` instanced draw/page, `18-bit` orthogonal `MODEL_MATRIX[2]` with `9-bit rel_yaw_384` `0.0000°` exact error) + **Strict Single-Axis 3D DDA + Exact $L_\infty$ Jump** (`1` instanced OBB draw/part type) |
+| **Articulation & Physics** | Z-yaw + pre-baked X/Y frames | Full **6-DOF Quaternion Hierarchy** (`hull -> turret -> gun`), Gate 4.1 barrel recoil, **Closed-Form Exact `ChassisSpringODE`** (`20 / 60 / 144 Hz` cross-FPS determinism, `Squat & Dive`, monotonic Lyapunov `Spring Sleep`, `80%` Zero-Gimbal Gyro-Stabilizer), closed-loop rubber treads (`mat_id=5`), & `540°/s` camera-locked rotor blur (`100% IMPOSTOR`) |
+| **Living Battlefield (`v1.3.0+`)** | — | **`8/9` real upside-down water reflections** (`det=+1`, `0-Frame` lag), `1024² @ 1:1 RGBA8` toroidal treads/craters/grass-bend, `512² @ 2vox RG16F` Velocity-Verlet waves (`ALPHA=0.36`, Sponge Border), `O(1)` brick-staggered `8×8` clustered grass (`1 DC`), `2,048` `19-bit` GPU voxel particles (`buoyant_smoke` & `emissive_spark`, `1 DC`), `0.2 ms` GPU craters + river-breach passability, & `1/60 s` Lockstep `6-DOF` detached turrets (`VoxelDebrisRig`, ref-counted `wreck_mask` cover) |
+| **Lighting, Shadows & Pixel Craft** | Directional projected ground shadow | **Linear `Oklab ΔL=0` Hue-Shifted Ramp** (bit-exact `< 1e-4` across Godot 4, WebGL2 & Python), up to **`32` dynamic PointLights** (`0` extra DCs), **4-stage fragment volumetric damage** (`0%` LRU Atlas pollution, reflected in `8/9` water), world/object-locked `bayer4x4` (**`0.05%` boiling**), **Sun-Relative `R8` Surface-Voxel Shadows** (`RG16F` MAX mask + conservative screen AABB early-reject), & **0-Frame HDR `7-bit Slot + 1-bit Select` Depth-Directed Outlines** |
+| **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) → **`0` voxel parts drawn, `150–400` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes, `0` env compute/refl DCs)** |
+| **AI-Native SDK, Profiling & Large Loads (`V8`)** | Instant PNG decode | `128×128×96` RG8 micro-greebled building (`45,139 <= 58K` skin) loads in **`< 6 ms`** via C++ `zlib` (zero `GDExtension`), `127`-line **`LLM_CONTRACT.md`**, warn-once self-repairing diagnostics, **`get_gpu_frame_timings()`** (5-pass Vulkan timestamps), & closed-loop **`rig.run_scene_audit()`** |
 
 ---
 
-## Release Milestones (`v1.0` → Latest)
+## Release Milestones (`v1.0` → `v1.3.1`)
 
 | Release / Commit | Key Capabilities Delivered |
 | :--- | :--- |
@@ -77,7 +81,7 @@ python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean
 # Interactive project
 godot --path adapters/godot
 
-# Automated verification suite G1–G8 (headless) or live Vulkan (G1–G8 + G8-VK)
+# Automated verification suite G1–G13 (headless) or live Vulkan (G1–G13 + G8/G11/G12/G13-VK)
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 ```
 
@@ -279,7 +283,7 @@ var factory_ent := {
 
 ### 5. Godot 4.3+ Drop-In AI-Native SDK (`install-sdk`, `VoxelViewportRig`, RD Compute)
 
-Install the self-contained SDK (`0` hardcoded `res://` paths — works on `Forward+ / Mobile` with GLSL 450 `RenderingDevice` Compute shaders, `Compatibility` fallback, and `--headless`) and give AI coding agents the `123`-line [LLM_CONTRACT.md](adapters/godot/voxel_path_b/LLM_CONTRACT.md).
+Install the self-contained SDK (`0` hardcoded `res://` paths — works on `Forward+ / Mobile` with GLSL 450 `RenderingDevice` Compute shaders, `Compatibility` fallback, and `--headless`) and give AI coding agents the `127`-line [LLM_CONTRACT.md](adapters/godot/voxel_path_b/LLM_CONTRACT.md).
 
 **Example — Install, wire `AGENTS.md`, and run headless CI self-audit:**
 ```bash
@@ -447,9 +451,242 @@ curl -X POST http://127.0.0.1:8765/api/export \
 
 ---
 
-## Live Studio Visual Showcase
+### 10. Living Battlefield (`VoxelEnvironmentModule`, `8/9` Water Reflections, Waves, Grass, Particles & `6-DOF` Debris)
+
+Opt in with **one line** (`rig.enable_environment(...)`) without touching `.vsvox` or bloating the core SDK:
+- **`8/9` Real Upside-Down Water Reflections (`WaterReflectionViewport`, `det = +1`, `0-Frame` lag):** ray-marches the true underside (aircraft bellies, landing skids, damaged hulls) into Layer 4, clipped cleanly at the waterline and auto-culled when no water is on screen.
+- **Dual-Resolution Toroidal GPU Compute Fields (`1/60 s` Lockstep across `20 / 30 / 60 / 144 Hz`):**
+  - `env_surf` (`1024² @ 1:1 RGBA8_UNORM`): crisp `1`-voxel tank treads, crater scorch marks, and radial grass-bend memory with deterministic integer counter decay.
+  - `env_wave` (`512² @ 2 vox RG16F`): Velocity-Verlet shallow-water PDE (`ALPHA = 0.36`, Sponge Border, zero wrap-around ghosting) driven by wakes, rotor downwash, artillery blasts, and GPU particle river splashes.
+- **`0.2 ms` GPU Crater Deformation & River-Breach Flood Passability:** `env.stamp_crater()` updates `HeightMapTerrain`'s `RG32F` GPU texture in `< 0.25 ms` with **zero mesh rebuilds**, automatically flooding breached river banks and updating `terrain.is_flooded()` / `terrain.get_passability_info(x, y, amphibious)`.
+- **Brick-Staggered `8×8` Clustered Grass (`1 DC`, `O(1)`):** 4 height shells of `3–5 px` organic tufts + `12%` warm-ochre reed tufts + calm negative space, bending under blasts and helicopter downwash.
+- **`2,048` `19-bit` GPU Voxel Particles (`1 DC`) & `6-DOF` Detached Wreck Debris (`VoxelDebrisRig`):** ballistic voxel debris (sampling `.vsvox` `SkinTable` colors), rising `buoyant_smoke` (`+14 vox/s²`), self-lit `emissive_spark` sparks, and lockstep `6-DOF` tumbling turrets that splash into rivers, settle back into `IMPOSTOR` mode, and register/unregister ref-counted tactical cover in `terrain.wreck_mask`.
+- **`9/9` Auto-Sleep:** automatically pauses all environment compute & water reflection passes at strategic zoom (`0` env DCs, `0.00 ms` compute).
+
+**Example — Enabling the full Living Battlefield in Godot 4:**
+```gdscript
+# 1. Carve a river channel before enabling the environment
+terrain.carve_river_channel(-62.0, 36.0, 9.0, 14.0, 0.0) # river_y, half_width, depth, meander, water_z
+rig.attach_terrain(terrain)
+
+# 2. Single-line opt-in for water reflections, waves, clustered grass, particles & 6-DOF debris
+var env := rig.enable_environment({
+	"water_level_z": 0.0,
+	"water_reflections": true,
+	"grass": true,
+	"grass_density": 0.72,
+	"particles": true,
+	"water_bbox_xy": Rect2(-512.0, -140.0, 1024.0, 180.0),
+})
+
+# 3. Real-time artillery crater breaching a river bank (< 0.25 ms, 0 mesh rebuilds!)
+var breach: Dictionary = env.stamp_crater(Vector2(-58.0, -24.0), 22.0, 9.0)
+if breach["breached_water"]:
+	var pass_tank: Dictionary = terrain.get_passability_info(-58.0, -24.0, false) # BLOCKED (flooded)
+	var pass_amph: Dictionary = terrain.get_passability_info(-58.0, -24.0, true)  # PASSABLE (amphibious)
+	print("Flooded=", terrain.is_flooded(-58.0, -24.0), " tank=", pass_tank, " amph=", pass_amph)
+
+# 4. Push continuous emitters (deduplicated 1.00x across 20/30/60/144 Hz via stable "id")
+#    type: 0=tread, 1=wake, 2=downwash, 3=one-shot blast
+env.push_emitter({"id": "gs_0", "pos_vs": Vector3(12, -60, 0), "radius": 42.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2})
+
+# 5. Spawn voxel debris, buoyant smoke, and self-lit sparks
+env.spawn_particles({"count": 32, "pos_vs": Vector3(-18, 4, 10), "speed": 48.0, "spread_z": 52.0, "life": 2.2, "size": 2, "asset_id": "grizzly"})
+env.spawn_particles({"count": 6,  "pos_vs": Vector3(-18, 4, 12), "speed": 4.0,  "spread_z": 12.0, "life": 1.8, "size": 2, "buoyant_smoke": true, "color": Color(0.18, 0.18, 0.20)})
+env.spawn_particles({"count": 8,  "pos_vs": Vector3(-18, 4, 11), "speed": 18.0, "spread_z": 28.0, "life": 0.6, "size": 1, "emissive_spark": true, "color": Color(1.0, 0.55, 0.15)})
+```
+
+---
+
+### 11. Pixel-Art Craft (`Oklab ΔL=0` Lighting, `32` PointLights, Volumetric Damage & 5-Pass Vulkan GPU Profiling)
+
+- **Linear-Space `Oklab ΔL=0` Hue-Shifted Ramp (`hue_shift_strength` & `shading_bands`):** shifts shadowed surfaces toward cool indigo and sunlit peaks toward warm gold while preserving exact perceptual lightness (`ΔL == 0.0`, `0 NaN` at extreme colors), boosting pre-outline unit/terrain contrast by **`+34.8%` at Noon (`0.141 → 0.190`)** and **`+46.0%` at Dusk (`0.126 → 0.184`)**, with bit-exact parity (`< 1e-4`) across **Godot 4**, **WebGL2**, and **Python Studio**.
+- **World/Object-Locked `bayer4x4` Dithering:** eliminates screen-door crawling during sub-pixel/integer pans (`MainCrossBoil = 0.05%`, `1280×720` non-integer boil `= 0.04%`).
+- **Up to `32` Dynamic Battle `point_lights` (`0` Extra DCs):** single-pass muzzle flashes, explosions, and reactor glow across units, terrain, water, grass, and particles.
+- **4-Stage Progressive 3D Volumetric Damage (`damage_level: 0.0..1.0`):** fragment-space `2×2×2` part-local chipping, scorching, and glowing embers across both Impostors and OBBs (and `8/9` water reflections) with **`0` LRU Atlas pollution**, **`0` extra DCs**, **`0` outline breakage**, and automatic rising buoyant smoke + sparks when `damage_level >= 0.45`.
+- **5-Pass Real Vulkan GPU Timestamps (`get_gpu_frame_timings()`):** measure `main_gpu_ms`, `eid_gpu_ms`, `refl_gpu_ms`, `env_compute_ms`, `baker_compute_ms`, and `total_gpu_ms` directly from Godot's `RenderingServer` + `RenderingDevice`.
+
+**Example — Dusk Battle Lightfield + 5-Pass Vulkan GPU Profiler (GDScript):**
+```gdscript
+var dusk_lighting := {
+	"sun_az_deg": 248.0,
+	"sun_el_deg": 32.0,
+	"sun_color": Vector3(0.90, 0.52, 0.34),
+	"ambient_color": Vector3(0.18, 0.22, 0.32),
+	"shadow_strength": 0.62,
+	"shading_bands": 5,         # 0 restores smooth v1.2.1 shading
+	"hue_shift_strength": 0.38, # Oklab ΔL=0 cool-shadow / warm-highlight ramp
+	"point_lights": [
+		{"pos_vs": Vector3(-18.0, 4.0, 14.0),  "radius": 84.0, "color": Color(1.0, 0.55, 0.18), "intensity": 1.5},
+		{"pos_vs": Vector3(-134.0, 56.0, 32.0), "radius": 90.0, "color": Color(0.26, 0.84, 1.0), "intensity": 1.4},
+	],
+}
+
+# Enable real 5-pass Vulkan GPU timestamps (let >= 6 frames settle before reading)
+rig.set_gpu_profiling(true)
+# ... after rendering >= 6 frames ...
+var gpu: Dictionary = rig.get_gpu_frame_timings()
+print("GPU [%s | sw=%s]: total=%.2fms (main=%.2f eid=%.2f refl=%.2f env=%.2f baker=%.2f)" % [
+	gpu["adapter_name"], str(gpu["is_software_vulkan"]), gpu["total_gpu_ms"],
+	gpu["main_gpu_ms"], gpu["eid_gpu_ms"], gpu["refl_gpu_ms"], gpu["env_compute_ms"], gpu["baker_compute_ms"],
+])
+```
+
+---
+
+### 12. Practical Per-Model Cookbook (Grizzly Tank, Assault Gunship, Power Factory 128 & WebGL2 Models)
+
+All three reference `.vsvox` models live in `adapters/godot/vertical_slice/assets/` alongside their `.vsvox.json` manifests and can be regenerated deterministically at any time:
+
+```bash
+python3 scripts/build_vertical_slice_assets.py
+```
+
+| Shipped Model (`.vsvox`) | Size & Format | Exact `part_ids` (`W×D×Z`, Skin Voxels) | Exact `socket_ids` | Signature Capabilities Demonstrated |
+| :--- | :---: | :--- | :--- | :--- |
+| **`grizzly_v2.vsvox`** (Heavy Battle Tank) | `17.4 KB` · `RG8` · `has_true_underside: true` | `grizzly-hull` (`28×38×17`, `2,847`), `grizzly-turret` (`18×22×16`, `713`), `grizzly-gun-0` (`3×17×4`, `138`) | `muzzle_0`, `headlight_l`, `headlight_r` | `ChassisSpringODE` (`Squat & Dive` + `80%` Gyro), Gate 4.1 recoil, `mat_id=5` animated treads, `4-stage` volumetric damage, `6-DOF` flying turret blow-off + ref-counted wreck cover |
+| **`gunship.vsvox`** (Assault Helicopter) | `8.9 KB` · `RG8` · `has_true_underside: true` | `gunship-hull` (`24×36×13`, `950`), `gunship-rotor` (`30×30×3`, `140`) | `wing_l`, `wing_r` | `caster_layer: 1` elevated shadows over roofs, `540°/s` camera-locked `rotor_blur` (`100% IMPOSTOR`), `6-DOF` banking pitch/roll, `8/9` real underside reflection (belly + skids), & river downwash ripples |
+| **`power_factory_128.vsvox`** (Micro-Greebled Building) | `224.3 KB` · `RG8` · Gate V8 `< 6 ms` | `power-factory-main` (`128×128×96`, **`45,139 <= 58K`** skin + baked 3D AO) | `[]` | `is_static_building: true` (`384` facings + hex icon), hazard chevrons & twin cyan plasma towers, live `cutaway_z` interior slice, `restack_spacing` build anim, & `damage_level` structural burn |
+| **WebGL2 Procedural Trio** (`"tank"`, `"gunship"`, `"powerplant"`) | Runtime JS (`vsvox_loader.js`) | `tank` (3 parts), `gunship` (`gunship_body` + `gunship_rotor`), `powerplant` (`powerplant_base`) | `muzzle_0` / `nav_light` | Instant zero-asset browser sandbox with `Oklab ΔL=0` parity, `9/9` icon melt, & `150`-unit stress benchmark |
+
+#### Practical Example A — Heavy Battle Tank (`grizzly_v2.vsvox`): Driving, Treads, Cannon Recoil, Volumetric Damage & Turret Blow-Off
+```gdscript
+rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+var ode := preload("res://addons/voxel_path_b/ChassisSpringODE.gd").new()
+
+# 1. Active combat tank with closed-loop treads, turret aim, recoil, and mid-stage damage
+ode.step_physics(delta, Callable(terrain, "sample_height"), -38.0) # braking -> Dive
+var tank_ent: Dictionary = ode.to_batch_entity(
+	"tank_alpha", "grizzly", Color(0.95, 0.76, 0.16), true, true,
+	"grizzly-turret", "grizzly-gun-0"
+)
+tank_ent["tread_phase"] = fposmod(ode.tread_phase, 4.0)            # animates mat_id=5 rubber tracks in IMPOSTOR mode
+tank_ent["recoil_by_part"] = {"grizzly-gun-0": {"offset_px": 3.5}} # Gate 4.1 bore-axis recoil
+tank_ent["damage_level"] = 0.67                                    # charred armor + embers + auto buoyant smoke/sparks
+
+# Query live muzzle & headlights in world space for VFX/PointLights
+var muzzle: Dictionary = rig.batch.get_socket_world_vs("grizzly", tank_ent, "muzzle_0")
+if not muzzle.is_empty():
+	spawn_shell(muzzle["world_pos_gd"], muzzle["world_dir_gd"])
+
+# 2. On lethal hit: convert hull into a burning wreck + launch its detached turret in 6-DOF!
+var wreck_ent := {
+	"id": "tank_alpha", "asset_id": "grizzly",
+	"pos_vs": tank_ent["pos_vs"], "quat_vs": tank_ent["quat_vs"],
+	"use_team": true, "team_color": Color(0.95, 0.76, 0.16),
+	"damage_level": 1.0,
+	"hidden_parts": ["grizzly-turret", "grizzly-gun-0"], # leave only the scorched hull on ground
+}
+env.spawn_detached_part({
+	"id": "tank_alpha_turret_debris", "asset_id": "grizzly", "part_id": "grizzly-turret",
+	"pos_vs": (tank_ent["pos_vs"] as Vector3) + Vector3(0.0, 0.0, 12.0),
+	"vel_vs": Vector3(14.0, -48.0, 42.0), "ang_vel_vs": Vector3(6.2, -3.8, 4.5),
+	"team_color": Color(0.95, 0.76, 0.16),
+})
+```
+
+#### Practical Example B — Assault Gunship (`gunship.vsvox`): Banking Flight, Camera-Locked Rotor Blur, Roof Shadows, `8/9` Reflection & Downwash
+```gdscript
+rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+
+var rotor_yaw: float = fposmod(elapsed_sec * deg_to_rad(540.0), TAU)
+var q_bank: Quaternion = (
+	Quaternion(Vector3(0, 0, 1), deg_to_rad(-22.0)) # heading yaw
+	* Quaternion(Vector3(1, 0, 0), deg_to_rad(-10.0)) # nose-down forward pitch
+).normalized()
+
+var gunship_ent := {
+	"id": "gunship_01",
+	"asset_id": "gunship",
+	"pos_vs": Vector3(12.0, -60.0, 26.0), # hovering 26 voxels above the river
+	"quat_vs": q_bank,
+	"caster_layer": 1,                    # elevated caster: writes G=altitude to darken roofs below + aircraft icon in 9/9
+	"use_team": true,
+	"team_color": Color(0.24, 0.72, 0.98),
+	"part_poses": {
+		"gunship-rotor": {
+			"yaw_rad": rotor_yaw,         # Pure-Yaw exemption -> stays 100% IMPOSTOR even at 540°/s!
+			"rotor_blur": 0.85,           # camera-yaw-locked motion streaks
+			"cast_shadow": false,         # avoid noisy spinning-blade shadow flicker
+		}
+	},
+}
+
+# Push downwash ripples onto the river & grass beneath the gunship (1.00x Lockstep across 20/30/60/144 Hz)
+env.push_emitter({
+	"id": "gunship_01_wash", "pos_vs": Vector3(12.0, -60.0, 0.0),
+	"radius": 42.0, "dir_xy": Vector2.ZERO, "strength": 1.2, "type": 2,
+})
+
+# Fire twin wing rockets from exact .vsvox sockets (`wing_l` and `wing_r`)
+for sock_id in ["wing_l", "wing_r"]:
+	var pod: Dictionary = rig.batch.get_socket_world_vs("gunship", gunship_ent, sock_id)
+	if not pod.is_empty():
+		spawn_rocket(pod["world_pos_gd"], pod["world_dir_gd"])
+```
+
+#### Practical Example C — Micro-Greebled Power Factory (`power_factory_128.vsvox`): `384` Facings, Live `Z`-Cutaway, Construction Re-Stack & Damage
+```gdscript
+rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+var fx: float = -134.0
+var fy: float = 56.0
+var factory_ent := {
+	"id": "hq_power_01",
+	"asset_id": "power_factory",
+	"pos_vs": Vector3(fx, fy, terrain.sample_height(fx, fy) - 2.0), # slight foundation embed on slopes
+	"quat_vs": Quaternion.IDENTITY,
+	"is_static_building": true,   # 384 facings (0.9375° step) + building hex icon in 9/9 view
+	"use_team": true,
+	"team_color": Color(0.22, 0.56, 0.94),
+	"cutaway_z": -1.0,            # set e.g. 42.0 to slice the roof & expose interior_rgb (v == 0)
+	"restack_spacing": 1.0,       # animate 0.35 -> 1.0 during construction or collapse
+	"damage_level": 0.33,         # 0.0 intact -> 0.33 chipped -> 0.67 charred+smoke -> 1.0 ruined
+}
+```
+
+#### Practical Example D — WebGL2 Multi-Model Scene (`"tank"`, `"gunship"`, `"powerplant"`) with `v1.3.1` `Oklab ΔL=0` Lighting
+```js
+import { createProceduralVsvoxAsset } from "./runtime/vsvox_loader.js";
+import { VoxelGLRenderer } from "./runtime/voxel_gl_runtime.js";
+
+const renderer = new VoxelGLRenderer(document.getElementById("gl-canvas"), { shaderBaseUrl: "./runtime/shaders" });
+await renderer.init();
+
+renderer.registerAsset("tank", createProceduralVsvoxAsset("tank"));
+renderer.registerAsset("gunship", createProceduralVsvoxAsset("gunship"));
+renderer.registerAsset("powerplant", createProceduralVsvoxAsset("powerplant"));
+
+const entities = [
+  { id: "t_0",  assetId: "tank",       x: -24, y: 12,  z: 0,  yawRad: 0.78, useTeam: true, teamRgb: [0.95, 0.76, 0.16], selected: true },
+  { id: "gs_0", assetId: "gunship",    x: 18,  y: -14, z: 32, yawRad: -0.4, useTeam: true, teamRgb: [0.24, 0.72, 0.98], casterLayer: 1 },
+  { id: "pp_0", assetId: "powerplant", x: -72, y: -18, z: 0,  yawRad: 0.0,  useTeam: true, teamRgb: [0.22, 0.56, 0.94], isStaticBuilding: true },
+];
+
+renderer.renderFrame({
+  entities,
+  camera: { centerX: 0, centerY: 0, yawRad: 0.35, elevRad: (42.8 * Math.PI) / 180, pixelScale: 2, isTurning: false },
+  lighting: { sunAzDeg: 248, sunElevDeg: 32, sunColor: [0.90, 0.52, 0.34], ambientColor: [0.18, 0.22, 0.32], shadowStrength: 0.62, hueShiftStrength: 0.38 },
+  options: { outlineMode: 1, bloomStrength: 0.45, shadows: true },
+  dtSec: 0.016,
+});
+```
+
+---
+
+## Live Studio & Vulkan `v1.3.1` Visual Showcase
 
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/v131_battlefield_noon.png" alt="v1.3.1 Live Vulkan 1.4 Noon Showcase — Clustered Grass, Oklab Lighting, 8/9 Reflections & Micro-Greebled Factory" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.3.1</code> Noon</strong> — Micro-Greebled <code>RG8</code> Factory, <code>8×8</code> Clustered Grass, <code>8/9</code> Gunship Reflection, Amphibious Waterline Clip &amp; <code>Oklab ΔL=0</code> Contrast (<code>0.190</code>)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/v131_battlefield_dusk_damage.png" alt="v1.3.1 Live Vulkan 1.4 Dusk Torture Frame — 150 Units, 16 PointLights, Volumetric Damage, Smoke & 12 Draw Calls" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.3.1</code> Dusk Torture Frame</strong> — <code>150</code> Units, <code>16</code> PointLights, <code>4-Stage</code> Volumetric Damage + Buoyant Smoke, <code>6-DOF</code> Flying Turret Splash &amp; <code>12</code> Draw Calls</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/media/demo_turntable_modes.gif" alt="360° Sprite-Stack Turntable, PBR Maps and Exploded Z-Slices" width="100%" /><br />
