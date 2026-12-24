@@ -1633,7 +1633,7 @@ func _start_g11_vulkan_live_check() -> void:
 		},
 		{
 			"id": "g11_amph", "asset_id": "grizzly", "pos_vs": amph_pos, "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(-40.0)),
-			"selected": false, "use_team": true, "team_color": Color(0.90, 0.30, 0.24), "force_water_reflection": true,
+			"selected": false, "use_team": true, "team_color": Color(0.90, 0.30, 0.24), "damage_level": 0.67, "force_water_reflection": true,
 		},
 		{
 			"id": "g11_factory", "asset_id": "power_factory", "pos_vs": Vector3(-128.0, 56.0, _g11_terr.sample_height(-128.0, 56.0) - 2.0),
@@ -1641,13 +1641,13 @@ func _start_g11_vulkan_live_check() -> void:
 		},
 		{
 			"id": "g11_dark", "asset_id": "grizzly", "pos_vs": dark_pos, "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(-15.0)),
-			"selected": false, "use_team": true, "team_color": Color(0.22, 0.25, 0.28),
+			"selected": false, "use_team": true, "team_color": Color(0.22, 0.25, 0.28), "damage_level": 0.33,
 		},
 	]
 	_g11_lighting_noon = {
 		"sun_az_deg": 315.0, "sun_el_deg": 52.0,
 		"sun_color": Vector3(1.0, 0.96, 0.88), "ambient_color": Vector3(0.36, 0.40, 0.46),
-		"shadow_strength": 0.56, "shading_bands": 5,
+		"shadow_strength": 0.56, "shading_bands": 5, "hue_shift_strength": 0.38,
 		"point_lights": [
 			{"pos_vs": tank_pos + Vector3(8.0, 18.0, 12.0), "radius": 72.0, "color": Color(1.0, 0.74, 0.28), "intensity": 1.35},
 			{"pos_vs": Vector3(-64.0, -22.0, 6.0), "radius": 64.0, "color": Color(1.0, 0.44, 0.16), "intensity": 1.25},
@@ -1656,7 +1656,7 @@ func _start_g11_vulkan_live_check() -> void:
 	_g11_lighting_dusk = {
 		"sun_az_deg": 248.0, "sun_el_deg": 32.0,
 		"sun_color": Vector3(0.92, 0.54, 0.34), "ambient_color": Vector3(0.18, 0.22, 0.32),
-		"shadow_strength": 0.64, "shading_bands": 5,
+		"shadow_strength": 0.64, "shading_bands": 5, "hue_shift_strength": 0.38,
 		"point_lights": [
 			{"pos_vs": tank_pos + Vector3(8.0, 18.0, 12.0), "radius": 88.0, "color": Color(1.0, 0.72, 0.25), "intensity": 1.85},
 			{"pos_vs": Vector3(-64.0, -22.0, 6.0), "radius": 84.0, "color": Color(1.0, 0.38, 0.12), "intensity": 1.75},
@@ -1724,7 +1724,7 @@ func _step_g11_vulkan_live_check() -> bool:
 
 		var c_noon: Dictionary = _measure_oklab_fg_contrast(noon_no_out, eid_img, -1)
 		_g11_contrast_noon = float(c_noon["mean"])
-		_assert_true(int(c_noon["count"]) >= 100 and _g11_contrast_noon >= 0.135, "G11-VK Pre-Outline Noon Oklab Contrast %.3f must be >= 0.135 (n=%d)" % [_g11_contrast_noon, int(c_noon["count"])])
+		_assert_true(int(c_noon["count"]) >= 100 and _g11_contrast_noon >= 0.16, "G11-VK Pre-Outline Noon Oklab Contrast %.3f must be >= 0.16 (n=%d)" % [_g11_contrast_noon, int(c_noon["count"])])
 
 		var w: int = eid_img.get_width()
 		var h: int = eid_img.get_height()
@@ -1744,7 +1744,7 @@ func _step_g11_vulkan_live_check() -> bool:
 		])
 
 	if _g11_tick == 19:
-		_g11_rig.main_viewport.get_texture().get_image().save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage2_showcase_noon.png")
+		_g11_rig.main_viewport.get_texture().get_image().save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase6_craft_noon.png")
 
 	# Capture exact integer-crossing frames (get_image() reads frame N-1 rendered output on tick N+1!):
 	# Tick 20 -> pan=0.00 (read on tick 21)
@@ -1765,9 +1765,9 @@ func _step_g11_vulkan_live_check() -> bool:
 		var c_dusk: Dictionary = _measure_oklab_fg_contrast(dusk_no_out, eid_dusk, -1)
 		var dark_slot: int = _g11_rig.batch.get_entity_id_byte("g11_dark", false) & 127
 		var c_dark: Dictionary = _measure_oklab_fg_contrast(dusk_no_out, eid_dusk, dark_slot)
-		_assert_true(int(c_dusk["count"]) >= 100 and float(c_dusk["mean"]) >= 0.120, "G11-VK Pre-Outline Dusk Oklab Contrast %.3f must be >= 0.120 (n=%d)" % [float(c_dusk["mean"]), int(c_dusk["count"])])
-		_assert_true(int(c_dark["count"]) >= 20 and float(c_dark["mean"]) >= 0.120, "G11-VK Pre-Outline Adversarial Dark-Unit Dusk Oklab Contrast %.3f must be >= 0.120 (n=%d)" % [float(c_dark["mean"]), int(c_dark["count"])])
-		print("PASS G11-VK-CONTRAST: PreOutlineDusk=%.3f | PreOutlineDarkUnitDusk=%.3f (>=0.120, n=%d)" % [
+		_assert_true(int(c_dusk["count"]) >= 100 and float(c_dusk["mean"]) >= 0.14, "G11-VK Pre-Outline Dusk Oklab Contrast %.3f must be >= 0.14 (n=%d)" % [float(c_dusk["mean"]), int(c_dusk["count"])])
+		_assert_true(int(c_dark["count"]) >= 20 and float(c_dark["mean"]) >= 0.12, "G11-VK Pre-Outline Adversarial Dark-Unit Dusk Oklab Contrast %.3f must be >= 0.12 (n=%d)" % [float(c_dark["mean"]), int(c_dark["count"])])
+		print("PASS G11-VK-CONTRAST: PreOutlineDusk=%.3f (>=0.14) | PreOutlineDarkUnitDusk=%.3f (>=0.12, n=%d)" % [
 			float(c_dusk["mean"]), float(c_dark["mean"]), int(c_dark["count"])
 		])
 
@@ -1906,7 +1906,7 @@ func _start_g12_vulkan_torture_frame() -> void:
 	_g12_ents.append({
 		"id": "t_wreck", "asset_id": "grizzly", "pos_vs": Vector3(-18.0, 4.0, _g12_terr.sample_height(-18.0, 4.0)),
 		"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(15.0)), "use_team": true, "team_color": Color(0.95, 0.76, 0.16),
-		"hidden_parts": ["grizzly-turret", "grizzly-gun-0"],
+		"damage_level": 1.0, "hidden_parts": ["grizzly-turret", "grizzly-gun-0"],
 	})
 	var q_gs: Quaternion = (Quaternion(Vector3(0, 0, 1), deg_to_rad(-22.0)) * Quaternion(Vector3(1, 0, 0), deg_to_rad(-10.0))).normalized()
 	_g12_ents.append({
@@ -1937,12 +1937,14 @@ func _start_g12_vulkan_torture_frame() -> void:
 		if Vector2(wx + 18.0, wy - 4.0).length() < 30.0:
 			continue
 		var gz: float = _g12_terr.sample_height(wx, wy)
+		var dmg_prog: float = [0.0, 0.33, 0.67, 1.0][placed % 4] if placed < 8 else (0.33 if (placed % 7 == 0) else 0.0)
 		_g12_ents.append({
 			"id": "t_u_%d" % placed, "asset_id": "grizzly", "pos_vs": Vector3(wx, wy, gz),
 			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(float((placed * 37) % 360))),
 			"selected": placed < 4, "use_team": true,
 			"team_color": Color(0.95, 0.76, 0.16) if (placed % 2 == 0) else Color(0.90, 0.30, 0.24),
 			"tread_phase": fposmod(float(placed) * 0.5, 4.0),
+			"damage_level": dmg_prog,
 		})
 		placed += 1
 
@@ -1956,7 +1958,7 @@ func _start_g12_vulkan_torture_frame() -> void:
 	_g12_light_16 = {
 		"sun_az_deg": 248.0, "sun_el_deg": 32.0,
 		"sun_color": Vector3(0.90, 0.52, 0.34), "ambient_color": Vector3(0.18, 0.22, 0.32),
-		"shadow_strength": 0.62, "shading_bands": 5, "point_lights": pts,
+		"shadow_strength": 0.62, "shading_bands": 5, "hue_shift_strength": 0.38, "point_lights": pts,
 	}
 
 	# Launch tumbling 6-DOF turret from wreck straight into the river + breach river crater!
@@ -2003,7 +2005,7 @@ func _step_g12_vulkan_torture_frame() -> bool:
 	if _g12_tick == 26:
 		_g12_max_combat_dc = maxi(_g12_max_combat_dc, int(tel["draw_calls_total"]))
 		var tort_img: Image = _g12_rig.main_viewport.get_texture().get_image()
-		tort_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase5_stage3_torture_dusk.png")
+		tort_img.save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/phase6_craft_dusk_damage.png")
 	elif _g12_tick == 48:
 		_g12_min_strat_dc = mini(_g12_min_strat_dc, int(tel["draw_calls_total"]))
 		_g12_strat_env_dc = mini(_g12_strat_env_dc, int(tel["draw_calls_env"]))

@@ -30,6 +30,7 @@ uniform vec4 material_lut[16];
 uniform int debug_tint_mode = 0; // 1 = Tiberian Worlds Amber Impostor tint
 uniform int tread_mat_id = 5;    // Verified in engine/materials.py: 5 = Rubber / Treads
 uniform int shading_bands = 0;   // 0 = smooth (v1.2.1 default), >1 = AO-safe quantized lightfield
+uniform float hue_shift_strength = 0.0; // 0 = v1.3.0 compat, 0.35-0.45 = Linear Oklab ΔL=0 pixel-art ramp!
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32]; // xyz = world_vs, w = radius_vs
 uniform vec4 point_lights_col_i[32]; // rgb = color, a = intensity
@@ -73,6 +74,92 @@ vec3 decode_octahedral(vec2 enc) {
 		f += (-z) * (-s);
 	}
 	return normalize(vec3(f, z));
+}
+
+// Forward+ Linear-RGB Oklab Hue-Shifted Ramp (Delta_L == 0.0000, strict max(0.0) Vulkan NaN guards!)
+vec3 linear_rgb_to_oklab(vec3 c) {
+	vec3 cl = max(vec3(0.0), c);
+	float l_c = 0.4122214708 * cl.r + 0.5363325363 * cl.g + 0.0514459929 * cl.b;
+	float m_c = 0.2119034982 * cl.r + 0.6806995451 * cl.g + 0.1073969566 * cl.b;
+	float s_c = 0.0883024619 * cl.r + 0.2817188376 * cl.g + 0.6299787005 * cl.b;
+	float l_ = pow(max(0.0, l_c), 0.3333333333);
+	float m_ = pow(max(0.0, m_c), 0.3333333333);
+	float s_ = pow(max(0.0, s_c), 0.3333333333);
+	return vec3(
+		0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+		1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+		0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+	);
+}
+
+vec3 oklab_to_linear_rgb(vec3 ok) {
+	float l_ = ok.x + 0.3963377774 * ok.y + 0.2158037573 * ok.z;
+	float m_ = ok.x - 0.1055613458 * ok.y - 0.0638541728 * ok.z;
+	float s_ = ok.x - 0.0894841775 * ok.y - 1.2914855480 * ok.z;
+	float l = l_ * l_ * l_;
+	float m = m_ * m_ * m_;
+	float s = s_ * s_ * s_;
+	return max(vec3(0.0), vec3(
+		+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+		-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+		-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+	));
+}
+
+vec3 apply_oklab_hue_shift_linear(vec3 lin_rgb, float l_eff, float strength) {
+	if (strength <= 0.001) {
+		return lin_rgb;
+	}
+	vec3 ok = linear_rgb_to_oklab(lin_rgb);
+	float L = clamp(ok.x, 0.0, 1.0);
+	float env = 4.0 * L * (1.0 - L);
+	float s = clamp(strength, 0.0, 1.0);
+	float le = clamp(l_eff, 0.0, 1.0);
+	float sh_w = pow(max(0.0, 1.0 - le), 1.4);
+	float hi_w = smoothstep(0.55, 1.0, le);
+	ok.y += (s * env) * (0.012 * hi_w - 0.008 * sh_w);
+	ok.z += (s * env) * (0.032 * hi_w - 0.036 * sh_w);
+	ok.yz *= (1.0 + 0.12 * s * (4.0 * le * (1.0 - le)));
+	return clamp(oklab_to_linear_rgb(ok), 0.0, 1.0);
+}
+
+float hash31_dmg(vec3 p) {
+	p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+	p += dot(p, p.yxz + 33.33);
+	return fract((p.x + p.y) * p.z);
+}
+
+// Unified 3D object-space progressive volumetric damage (2x2x2 local blocks, 0 discard, 0 DEPTH edit -> 0 Handback Pop!)
+void apply_volumetric_damage(vec3 hit_loc_phys, int damage_q, inout vec3 rgb, inout vec3 n_vr, inout float em_w) {
+	if (damage_q <= 0) {
+		return;
+	}
+	vec3 c2 = floor(hit_loc_phys * 0.5);
+	vec3 c4 = floor(hit_loc_phys * 0.25);
+	float h_macro = hash31_dmg(c4 + vec3(11.0, 7.0, 3.0));
+	float h_micro = hash31_dmg(c2 + vec3(3.0, 17.0, 29.0));
+	float field = 0.62 * h_macro + 0.38 * h_micro;
+	float dmg_u = float(damage_q) / 3.0;
+	float scorch_thr = mix(0.28, 0.68, dmg_u);
+	if (field < scorch_thr) {
+		float cavity_thr = (damage_q >= 2) ? mix(0.16, 0.38, (dmg_u - 0.5) * 2.0) : 0.0;
+		if (damage_q >= 2 && field < cavity_thr) {
+			rgb = mix(rgb * 0.22, vec3(0.08, 0.07, 0.065), 0.78);
+			vec3 dent_n = normalize(vec3(h_micro - 0.5, h_macro - 0.5, -0.35));
+			n_vr = normalize(mix(n_vr, dent_n, 0.55));
+			if (h_micro > ((damage_q == 3) ? 0.56 : 0.74)) {
+				rgb = vec3(1.0, 0.42, 0.10);
+				em_w = max(em_w, (damage_q == 3) ? 0.92 : 0.78);
+			}
+		} else {
+			float ch_w = clamp((scorch_thr - field) / max(0.08, scorch_thr), 0.0, 1.0);
+			vec3 soot = (damage_q == 1) ? vec3(0.20, 0.21, 0.23) : vec3(0.14, 0.12, 0.11);
+			rgb = mix(rgb, soot, ch_w * mix(0.42, 0.82, dmg_u));
+		}
+	}
+	if (damage_q == 3 && em_w < 0.25) {
+		rgb *= 0.76;
+	}
 }
 
 void vertex() {
@@ -202,8 +289,8 @@ void fragment() {
 			float lug_mul = (lug == 0) ? 0.84 : ((lug == 2) ? 1.14 : 1.0);
 			rgb = clamp(rgb * lug_mul, 0.0, 1.0);
 		}
-		// Keep damage_q referenced cleanly for Stage 2 volumetric damage hook
-		if (damage_q < 0) { rgb = vec3(0.0); }
+		// Progressive 3D Volumetric Damage (0 LRU Atlas pollution, 0 discard, 0 DEPTH edit -> exact EntityID & Handback parity!)
+		apply_volumetric_damage(hit_loc_phys, damage_q, rgb, n_vr, em_w);
 
 		vec4 mat_p = material_lut[clamp(mat_id, 0, 15)];
 		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
@@ -253,6 +340,10 @@ void fragment() {
 		}
 
 		vec3 lit = rgb * (ambient_color + (sun_color * (0.38 + 0.82 * ndotl_q) + vec3(spec_q * 0.45)) * shadow_mul + pt_light);
+		// Linear Oklab Hue-Shifted Ramp (PointLights-aware l_eff, strictly BEFORE em_w & debug_tint_mode!)
+		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
+		float l_eff = clamp(ndotl_q * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
+		lit = apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength);
 		vec3 final_rgb = clamp(mix(lit, rgb + rgb * (0.42 * em_w), em_w), 0.0, 1.0);
 		if (debug_tint_mode > 0) {
 			final_rgb = mix(final_rgb, vec3(0.95, 0.65, 0.18), 0.28); // Amber = Baked Impostor

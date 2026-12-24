@@ -102,9 +102,21 @@ void main() {
 	vec3 vel = v0.xyz;
 	float life = p0.w - dt;
 
-	// Gravity + light air drag
-	vel.z -= pc.sim_params.y * dt;
-	vel *= pow(0.985, dt * 60.0);
+	// Decode 19-bit particle flags: bit 17 = buoyant_smoke (+14 vox/s^2 upward, skips splashes/bounce!), bit 18 = emissive_spark
+	int p_bits = max(0, int(round(v0.w)));
+	bool is_smoke = ((p_bits >> 17) & 1) != 0;
+	bool is_spark = ((p_bits >> 18) & 1) != 0;
+
+	if (is_smoke) {
+		// Rising buoyant battle smoke / ash (drifts gently with wind, never drops like a brick!)
+		vel.z += 14.0 * dt;
+		vel.xy += vec2(5.5, 2.0) * dt;
+		vel *= pow(0.965, dt * 60.0);
+	} else {
+		float eff_grav = is_spark ? 42.0 : pc.sim_params.y;
+		vel.z -= eff_grav * dt;
+		vel *= pow(0.985, dt * 60.0);
+	}
 
 	// Helicopter radial downwash & blast push from EmittersSSBO (impulses on step 0 only!)
 	uint raw_ecnt = skip_impulses ? eb.continuous_count : eb.emitter_count;
@@ -128,9 +140,9 @@ void main() {
 	pos += vel * dt;
 
 	// Exact wet-water splash detection (Bug #3 fix: require BOTH terrain below water AND wet a_c >= 0.99!
-	// Dry damp shoreline / scorched craters have a_i <= 240 (0.941) & h_t >= water_z -> zero false splashes!)
+	// Buoyant smoke rises cleanly above rivers without triggering false water splashes!)
 	float water_z = pc.terrain_info.w;
-	if (water_z > -900.0 && prev_z >= water_z && pos.z < water_z) {
+	if (!is_smoke && water_z > -900.0 && prev_z >= water_z && pos.z < water_z) {
 		int ssz = int(round(pc.sim_params.w));
 		ivec2 wi = ivec2(floor(pos.xy));
 		bool in_win = (wi.x >= pc.orig_dims.x && wi.x < pc.orig_dims.x + ssz
@@ -151,8 +163,8 @@ void main() {
 		}
 	}
 
-	// Exact terrain height bounce (restitution + friction)
-	if (life > 0.0) {
+	// Exact terrain height bounce (restitution + friction; buoyant smoke rises unimpeded!)
+	if (life > 0.0 && !is_smoke) {
 		float h_g = sample_terrain_h(pos.xy, has_terr);
 		if (pos.z < h_g + 0.5) {
 			pos.z = h_g + 0.5;

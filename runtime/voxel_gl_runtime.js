@@ -379,6 +379,63 @@ export function resolveEntityIconClass(entity) {
 }
 
 /**
+ * Exact luminance-preserving Oklab (a, b) Hue-Shifted Ramp in Linear RGB (Delta_L == 0.0000).
+ * Matches Godot 4 Forward+ (6 .gdshader files), WebGL2 shaders, and Python `engine/maps.py` bit-for-bit!
+ */
+export function srgbToLinearIec(c) {
+  const cl = Math.max(0, Math.min(1, c));
+  return cl <= 0.04045 ? cl / 12.92 : Math.pow(Math.max(0, (cl + 0.055) / 1.055), 2.4);
+}
+
+export function linearToSrgbIec(c) {
+  const cl = Math.max(0, c);
+  const out = cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1.0 / 2.4) - 0.055;
+  return Math.max(0, Math.min(1, out));
+}
+
+export function applyOklabHueShiftLinear(linRgb, lEff, strength) {
+  const s = Math.max(0, Math.min(1, Number(strength) || 0));
+  if (s <= 0.001) return [Math.max(0, Math.min(1, linRgb[0])), Math.max(0, Math.min(1, linRgb[1])), Math.max(0, Math.min(1, linRgb[2]))];
+  const r = Math.max(0, linRgb[0]), g = Math.max(0, linRgb[1]), b = Math.max(0, linRgb[2]);
+  const lc = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+  const mc = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+  const sc = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+  const l_ = Math.cbrt(Math.max(0, lc));
+  const m_ = Math.cbrt(Math.max(0, mc));
+  const s_ = Math.cbrt(Math.max(0, sc));
+  const okL = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+  let okA = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+  let okB = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+  const Lc = Math.max(0, Math.min(1, okL));
+  const env = 4.0 * Lc * (1.0 - Lc);
+  const le = Math.max(0, Math.min(1, Number(lEff) || 0));
+  const shW = Math.pow(Math.max(0, 1.0 - le), 1.4);
+  const tHi = Math.max(0, Math.min(1, (le - 0.55) / 0.45));
+  const hiW = tHi * tHi * (3.0 - 2.0 * tHi);
+  okA += (s * env) * (0.012 * hiW - 0.008 * shW);
+  okB += (s * env) * (0.032 * hiW - 0.036 * shW);
+  const midBoost = 1.0 + 0.12 * s * (4.0 * le * (1.0 - le));
+  okA *= midBoost;
+  okB *= midBoost;
+  const lo = okL + 0.3963377774 * okA + 0.2158037573 * okB;
+  const mo = okL - 0.1055613458 * okA - 0.0638541728 * okB;
+  const so = okL - 0.0894841775 * okA - 1.2914855480 * okB;
+  const l3 = lo * lo * lo, m3 = mo * mo * mo, s3 = so * so * so;
+  return [
+    Math.max(0, Math.min(1, +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3)),
+    Math.max(0, Math.min(1, -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3)),
+    Math.max(0, Math.min(1, -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3)),
+  ];
+}
+
+export function applyOklabHueShiftSrgb(srgb, lEff, strength) {
+  if ((Number(strength) || 0) <= 0.001) return [srgb[0], srgb[1], srgb[2]];
+  const lin = [srgbToLinearIec(srgb[0]), srgbToLinearIec(srgb[1]), srgbToLinearIec(srgb[2])];
+  const out = applyOklabHueShiftLinear(lin, lEff, strength);
+  return [linearToSrgbIec(out[0]), linearToSrgbIec(out[1]), linearToSrgbIec(out[2])];
+}
+
+/**
  * Pure-CPU 9/9 Strategic Zoom Icon Melt controller (Node-testable, exact Godot 4 parity):
  * - Hysteresis: enter strategic icons when zoom <= 0.42, exit when zoom >= 0.48
  * - 0.32 s smoothstep melt (`meltU`)
@@ -1225,6 +1282,7 @@ export class VoxelGLRenderer {
     }
     gl.uniform1i(gl.getUniformLocation(prog, "uUseOklabLut"), state.useOklabLut ? 1 : 0);
     gl.uniform1i(gl.getUniformLocation(prog, "uDebugTintMode"), state.debugTintMode | 0);
+    gl.uniform1f(gl.getUniformLocation(prog, "uHueShiftStrength"), Number(state.hueShiftStrength ?? 0.0));
   }
 
   /**
@@ -1610,6 +1668,7 @@ export class VoxelGLRenderer {
       pointLightColInt,
       useOklabLut: Boolean(opts.paletteLock && this._oklabKey),
       debugTintMode: opts.debugTint ? 1 : 0,
+      hueShiftStrength: Math.max(0, Math.min(1, Number(lighting.hueShiftStrength ?? 0.0))),
     };
 
     // --- PASS 1: Unified RG8 (or dual-guarded RG16F) Max-Height Shadow Mask ---

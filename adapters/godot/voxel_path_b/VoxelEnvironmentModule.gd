@@ -542,16 +542,20 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 	return res
 
 
-static func pack_rgb565_size(col: Color, vox_size: int = 1) -> float:
+## Pack 19-bit particle attributes (0 ULP exact in float32):
+## RGB565(0..15) | vox_size_2(16) | buoyant_smoke(17) | emissive_spark(18).
+static func pack_rgb565_size(col: Color, vox_size: int = 1, buoyant_smoke: bool = false, emissive_spark: bool = false) -> float:
 	var r5: int = clampi(int(round(clampf(col.r, 0.0, 1.0) * 31.0)), 0, 31)
 	var g6: int = clampi(int(round(clampf(col.g, 0.0, 1.0) * 63.0)), 0, 63)
 	var b5: int = clampi(int(round(clampf(col.b, 0.0, 1.0) * 31.0)), 0, 31)
 	var szb: int = 1 if vox_size >= 2 else 0
-	return float(r5 | (g6 << 5) | (b5 << 11) | (szb << 16))
+	var smk: int = 1 if buoyant_smoke else 0
+	var spk: int = 1 if emissive_spark else 0
+	return float(r5 | (g6 << 5) | (b5 << 11) | (szb << 16) | (smk << 17) | (spk << 18))
 
 
-## Spawn a burst of GPU ballistic voxel cubes (`count`, `pos_vs`, `speed`, `spread_z`, `life`, `size`,
-## `color`, or `asset_id` to sample authentic colors straight from the unit's `.vsvox` SkinTable!).
+## Spawn a burst of GPU voxel particles (ballistic debris, `buoyant_smoke: true` rising smoke, or
+## `emissive_spark: true` self-lit battle sparks; optional `asset_id` samples authentic `.vsvox` SkinTable colors!).
 func spawn_particles(burst: Dictionary) -> void:
 	if not particles_enabled:
 		return
@@ -562,6 +566,8 @@ func spawn_particles(burst: Dictionary) -> void:
 	var spread_z: float = float(burst.get("spread_z", 36.0))
 	var life: float = clampf(float(burst.get("life", 1.8)), 0.1, 8.0)
 	var vox_sz: int = int(burst.get("size", 1))
+	var is_smoke: bool = bool(burst.get("buoyant_smoke", false))
+	var is_spark: bool = bool(burst.get("emissive_spark", false))
 	var base_col: Color = burst.get("color", Color(0.82, 0.68, 0.44, 1.0))
 
 	# Optional SkinTable color sampling directly from registered .vsvox asset!
@@ -593,7 +599,7 @@ func spawn_particles(burst: Dictionary) -> void:
 			"pos": pos,
 			"life": life * _rng.randf_range(0.75, 1.15),
 			"vel": vel,
-			"packed_cs": pack_rgb565_size(col, vox_sz),
+			"packed_cs": pack_rgb565_size(col, vox_sz, is_smoke, is_spark),
 		})
 	_active_particle_ttl = maxf(_active_particle_ttl, life + 0.5)
 
@@ -1062,7 +1068,31 @@ func update_visuals(
 					_grass_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
 				_VoxelWorldBatch3D.sync_point_lights_to_material(_grass_mat, lighting)
 
-	# 3. 1-DC 2,048 GPU Ballistic Voxel Cubes (only draws when particles are alive & not in 9/9 zoom!)
+	# 3. 1-DC 2,048 GPU Voxel Cubes (ballistic debris + auto buoyant smoke & emissive sparks on damaged units!)
+	if particles_enabled and not _env_sleeping and _last_substeps > 0 and (_tick_idx % 4) == 0:
+		var dmg_budget: int = 6
+		for ent in entities:
+			if dmg_budget <= 0:
+				break
+			var dmg_v: float = float(ent.get("damage_level", 0.0))
+			if dmg_v < 0.45:
+				continue
+			var ep: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			var smoke_z: float = ep.z + 10.0
+			spawn_particles({
+				"count": 1, "pos_vs": Vector3(ep.x, ep.y, smoke_z),
+				"speed": 4.0, "spread_z": 12.0, "life": 1.6, "size": 2,
+				"buoyant_smoke": true,
+				"color": Color(0.16, 0.16, 0.18, 1.0) if dmg_v >= 0.75 else Color(0.28, 0.28, 0.30, 1.0),
+			})
+			if dmg_v >= 0.65:
+				spawn_particles({
+					"count": 1, "pos_vs": Vector3(ep.x, ep.y, smoke_z - 1.0),
+					"speed": 14.0, "spread_z": 24.0, "life": 0.65, "size": 1,
+					"emissive_spark": true, "color": Color(1.0, 0.52, 0.14, 1.0),
+				})
+			dmg_budget -= 1
+
 	var show_parts: bool = particles_enabled and ready and not _env_sleeping and _active_particle_ttl > 0.0
 	_dc_particles = 0
 	if particle_mmi != null:

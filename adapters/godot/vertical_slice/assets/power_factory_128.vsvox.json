@@ -1,7 +1,7 @@
 {
   "schema": "vsvox-manifest/1",
   "file": "power_factory_128.vsvox",
-  "bytes": 134269,
+  "bytes": 224265,
   "canonical_size": [
     128,
     128,
@@ -33,7 +33,7 @@
         0.0
       ],
       "grid_mode": "RG8",
-      "skin_count": 39220,
+      "skin_count": 45139,
       "caster_layer_default": 0
     }
   ],

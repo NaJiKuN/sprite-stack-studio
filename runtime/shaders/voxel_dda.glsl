@@ -459,6 +459,58 @@ uniform vec4 uPointLightPosRad[32]; // xyz = View-Relative pos, w = radius
 uniform vec4 uPointLightColInt[32]; // rgb = color, w = intensity
 uniform bool uUseOklabLut;
 uniform int uDebugTintMode; // 0 = off, 1 = Tiberian Worlds tint (Cyan RM / Yellow Slew / Amber Impostor)
+uniform float uHueShiftStrength;
+
+vec3 srgbToLinearIec(vec3 c) {
+    vec3 cl = clamp(c, 0.0, 1.0);
+    vec3 lo = cl / 12.92;
+    vec3 hi = pow(max(vec3(0.0), (cl + 0.055) / 1.055), vec3(2.4));
+    return mix(hi, lo, step(cl, vec3(0.04045)));
+}
+
+vec3 linearToSrgbIec(vec3 c) {
+    vec3 cl = max(vec3(0.0), c);
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - 0.055;
+    return clamp(mix(hi, lo, step(cl, vec3(0.0031308))), 0.0, 1.0);
+}
+
+vec3 applyOklabHueShiftSrgb(vec3 srgb, float lEff, float strength) {
+    if (strength <= 0.001) return srgb;
+    vec3 cl = srgbToLinearIec(srgb);
+    float lc = 0.4122214708 * cl.r + 0.5363325363 * cl.g + 0.0514459929 * cl.b;
+    float mc = 0.2119034982 * cl.r + 0.6806995451 * cl.g + 0.1073969566 * cl.b;
+    float sc = 0.0883024619 * cl.r + 0.2817188376 * cl.g + 0.6299787005 * cl.b;
+    float l_ = pow(max(0.0, lc), 0.3333333333);
+    float m_ = pow(max(0.0, mc), 0.3333333333);
+    float s_ = pow(max(0.0, sc), 0.3333333333);
+    vec3 ok = vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+    float L = clamp(ok.x, 0.0, 1.0);
+    float env = 4.0 * L * (1.0 - L);
+    float s = clamp(strength, 0.0, 1.0);
+    float le = clamp(lEff, 0.0, 1.0);
+    float shW = pow(max(0.0, 1.0 - le), 1.4);
+    float hiW = smoothstep(0.55, 1.0, le);
+    ok.y += (s * env) * (0.012 * hiW - 0.008 * shW);
+    ok.z += (s * env) * (0.032 * hiW - 0.036 * shW);
+    ok.yz *= (1.0 + 0.12 * s * (4.0 * le * (1.0 - le)));
+    float lo = ok.x + 0.3963377774 * ok.y + 0.2158037573 * ok.z;
+    float mo = ok.x - 0.1055613458 * ok.y - 0.0638541728 * ok.z;
+    float so = ok.x - 0.0894841775 * ok.y - 1.2914855480 * ok.z;
+    float l3 = lo * lo * lo;
+    float m3 = mo * mo * mo;
+    float s3 = so * so * so;
+    vec3 linOut = max(vec3(0.0), vec3(
+        +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+        -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+        -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+    ));
+    return linearToSrgbIec(linOut);
+}
 
 void main() {
     // Exact art-pixel center ray (bit-exact match with Bake Impostor pass!)
@@ -560,6 +612,7 @@ void main() {
     // View-Relative Socket Point Lights (up to 32)
     vec3 relHit = hitWorld - uCamCenter;
     vec3 hitVR = vec3(cCam * relHit.x - sCam * relHit.y, sCam * relHit.x + cCam * relHit.y, relHit.z);
+    vec3 ptAccum = vec3(0.0);
     for (int i = 0; i < 32; i++) {
         if (i >= uPointLightCount) break;
         vec3 toL = uPointLightPosRad[i].xyz - hitVR;
@@ -569,9 +622,16 @@ void main() {
             float atten = 1.0 - (dist / rad);
             atten *= atten;
             float pNdotL = max(0.15, dot(nVR, toL / max(1e-4, dist)));
-            lit += rgb * uPointLightColInt[i].rgb * (uPointLightColInt[i].w * atten * pNdotL);
+            vec3 plC = uPointLightColInt[i].rgb * (uPointLightColInt[i].w * atten * pNdotL);
+            ptAccum += plC;
+            lit += rgb * plC;
         }
     }
+
+    // sRGB-wrapped Oklab Hue-Shifted Ramp matching Godot 4 Forward+ post-OETF output!
+    float ptLum = dot(ptAccum, vec3(0.299, 0.587, 0.114));
+    float lEff = clamp(ndotl * shadowMul + ptLum * 0.85, 0.0, 1.0);
+    lit = applyOklabHueShiftSrgb(clamp(lit, 0.0, 1.0), lEff, uHueShiftStrength);
 
     // Gate emissive exemption from directional/AO darkening
     vec3 finalRgb = mix(lit, rgb + rgb * (0.42 * emW), emW);
