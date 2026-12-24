@@ -20,6 +20,12 @@ export const FLAG_HAS_OFFLINE_IMPOSTOR = 1 << 2;
 export const FLAG_HAS_PRECOMPUTED_DF = 1 << 3;
 export const FLAG_HAS_TRUE_UNDERSIDE = 1 << 4;
 export const FLAG_HAS_PRECOMPUTED_GRID = 1 << 5;
+export const FLAG_HAS_EXT_CHUNKS = 1 << 6;
+
+export const CHUNK_CRITICAL = 1 << 0;
+export const ANIM_CHUNK_TAG = "ANIM";
+export const MAX_ANIM_FRAMES = 64;
+export const MAX_STACKED_Z = 2048;
 
 const MOTION_MODES = ["static", "spin", "sweep"];
 const MOTION_AXES = ["z", "x", "y"];
@@ -194,20 +200,16 @@ export function computeChebyshevDfTwoPass(occFlat, W, D, Z, maxDist = 255) {
 }
 
 /**
- * Build RG8 or RGBA8 Grid3D + 1024-wide SkinTable 2×RGBA8 typed arrays for a decoded part.
+ * Build single-frame RG8 or RGBA8 Grid3D bytes with an optional skinIndexOffset (for Z-stacked ANIM frames).
  */
-export function buildPartGpuBuffers(part) {
-  const [W, D, Z] = part.gridSize;
+export function buildFrameGridData(occ, dfU8, W, D, Z, gridMode, skinIndexOffset = 0) {
   const total = W * D * Z;
   const strideZ = D * W;
   const strideY = W;
-  const occ = part.occ;
-  const gridMode = part.gridMode;
   const dfCap = gridMode === 0 ? 255 : 254;
-  const df = part.dfU8 || computeChebyshevDfTwoPass(occ, W, D, Z, dfCap);
-
+  const df = dfU8 || computeChebyshevDfTwoPass(occ, W, D, Z, dfCap);
   const gridData = new Uint8Array(total * (gridMode === 0 ? 2 : 4));
-  let skinIdx = 0;
+  let skinIdx = skinIndexOffset | 0;
 
   for (let z = 0; z < Z; z++) {
     const zOff = z * strideZ;
@@ -216,7 +218,6 @@ export function buildPartGpuBuffers(part) {
       for (let x = 0; x < W; x++) {
         const idx = yOff + x;
         if (!occ[idx]) {
-          // Air cell -> store Chebyshev L∞ distance >= 1
           const dVal = Math.max(1, Math.min(dfCap, df[idx]));
           if (gridMode === 0) {
             gridData[idx * 2] = dVal;
@@ -226,7 +227,6 @@ export function buildPartGpuBuffers(part) {
           }
           continue;
         }
-        // Check 6-connected skin test (matches Python extract_skin_mask exact C-order)
         const isSkin =
           z === 0 || z === Z - 1 ||
           y === 0 || y === D - 1 ||
@@ -249,40 +249,59 @@ export function buildPartGpuBuffers(part) {
           }
           skinIdx++;
         }
-        // Solid interior stays 0 (all zeros)
       }
     }
   }
+  return { gridData, df, verifiedSkinCount: skinIdx - (skinIndexOffset | 0) };
+}
 
-  // Pack SkinTable 2×RGBA8 at fixed width 1024
-  const skinCount = part.skinCount;
+/**
+ * Pack combined SkinTable 2×RGBA8 at fixed width 1024.
+ */
+function _packSkinTableTextures(skinCount, src0Rgb, src1Rgba) {
   const rows = Math.max(1, Math.ceil(Math.max(1, skinCount) / SKIN_TABLE_WIDTH));
   const skinTex0 = new Uint8Array(SKIN_TABLE_WIDTH * rows * 4);
   const skinTex1 = new Uint8Array(SKIN_TABLE_WIDTH * rows * 4);
-  const src0 = part.skinTex0Rgb;
-  const src1 = part.skinTex1Rgba;
   for (let i = 0; i < skinCount; i++) {
     const o4 = i * 4;
     const o3 = i * 3;
-    skinTex0[o4] = src0[o3];
-    skinTex0[o4 + 1] = src0[o3 + 1];
-    skinTex0[o4 + 2] = src0[o3 + 2];
+    skinTex0[o4] = src0Rgb[o3];
+    skinTex0[o4 + 1] = src0Rgb[o3 + 1];
+    skinTex0[o4 + 2] = src0Rgb[o3 + 2];
     skinTex0[o4 + 3] = 255;
-    skinTex1[o4] = src1[o4];
-    skinTex1[o4 + 1] = src1[o4 + 1];
-    skinTex1[o4 + 2] = src1[o4 + 2];
-    skinTex1[o4 + 3] = src1[o4 + 3];
+    skinTex1[o4] = src1Rgba[o4];
+    skinTex1[o4 + 1] = src1Rgba[o4 + 1];
+    skinTex1[o4 + 2] = src1Rgba[o4 + 2];
+    skinTex1[o4 + 3] = src1Rgba[o4 + 3];
   }
+  return { skinTableWidth: SKIN_TABLE_WIDTH, skinTableHeight: rows, skinTex0, skinTex1 };
+}
 
+/**
+ * Build RG8 or RGBA8 Grid3D + 1024-wide SkinTable 2×RGBA8 typed arrays for a decoded part.
+ */
+export function buildPartGpuBuffers(part) {
+  const [W, D, Z] = part.gridSize;
+  const { gridData, df, verifiedSkinCount } = buildFrameGridData(
+    part.occ,
+    part.dfU8,
+    W,
+    D,
+    Z,
+    part.gridMode,
+    0
+  );
+  const st = _packSkinTableTextures(part.skinCount, part.skinTex0Rgb, part.skinTex1Rgba);
   return {
     gridData,
-    gridMode,
+    gridMode: part.gridMode,
+    sliceCount: Z,
     df,
-    skinTableWidth: SKIN_TABLE_WIDTH,
-    skinTableHeight: rows,
-    skinTex0,
-    skinTex1,
-    verifiedSkinCount: skinIdx,
+    skinTableWidth: st.skinTableWidth,
+    skinTableHeight: st.skinTableHeight,
+    skinTex0: st.skinTex0,
+    skinTex1: st.skinTex1,
+    verifiedSkinCount,
   };
 }
 
@@ -317,6 +336,9 @@ export async function decodeVsvox(input, options = {}) {
   const partsOffset = dv.getUint32(30, true);
   const socketsOffset = dv.getUint32(34, true);
   const paletteOffset = dv.getUint32(38, true);
+  const extOffset = dv.getUint32(42, true);
+  const extCount = dv.getUint16(46, true);
+  const hasPreGrid = Boolean(flags & FLAG_HAS_PRECOMPUTED_GRID);
 
   // Read 16×4 float32 MaterialLUT (256 bytes)
   const materialLut = new Float32Array(64);
@@ -475,35 +497,29 @@ export async function decodeVsvox(input, options = {}) {
       occ,
       dfU8,
       skinCount,
+      totalSkinCount: skinCount,
+      frameCount: 1,
+      sliceCount: Z,
+      frameBounds: [[0, 0, 0, W, D, Z]],
       skinTex0Rgb,
       skinTex1Rgba,
       hasPrecomputedDf: dfLen > 0,
+      _preGridData: preGridData,
       gpu: null,
     };
 
     if (buildGpu) {
       if (preGridData) {
-        const rows = Math.max(1, Math.ceil(Math.max(1, skinCount) / SKIN_TABLE_WIDTH));
-        const skinTex0 = new Uint8Array(SKIN_TABLE_WIDTH * rows * 4);
-        const skinTex1 = new Uint8Array(SKIN_TABLE_WIDTH * rows * 4);
-        for (let k = 0; k < skinCount; k++) {
-          skinTex0[k * 4] = skinTex0Rgb[k * 3];
-          skinTex0[k * 4 + 1] = skinTex0Rgb[k * 3 + 1];
-          skinTex0[k * 4 + 2] = skinTex0Rgb[k * 3 + 2];
-          skinTex0[k * 4 + 3] = 255;
-          skinTex1[k * 4] = skinTex1Rgba[k * 4];
-          skinTex1[k * 4 + 1] = skinTex1Rgba[k * 4 + 1];
-          skinTex1[k * 4 + 2] = skinTex1Rgba[k * 4 + 2];
-          skinTex1[k * 4 + 3] = skinTex1Rgba[k * 4 + 3];
-        }
+        const st = _packSkinTableTextures(skinCount, skinTex0Rgb, skinTex1Rgba);
         partObj.gpu = {
           gridData: preGridData,
           gridMode,
+          sliceCount: Z,
           df: dfU8,
-          skinTableWidth: SKIN_TABLE_WIDTH,
-          skinTableHeight: rows,
-          skinTex0,
-          skinTex1,
+          skinTableWidth: st.skinTableWidth,
+          skinTableHeight: st.skinTableHeight,
+          skinTex0: st.skinTex0,
+          skinTex1: st.skinTex1,
           verifiedSkinCount: skinCount,
         };
       } else {
@@ -513,6 +529,184 @@ export async function decodeVsvox(input, options = {}) {
     parts.push(partObj);
   }
 
+  // v1.4.0 TLV Extension Chunks (VSVX v1 + TLV): backward-compatible!
+  const clips = [];
+  const clipsById = {};
+  const socketDeltas = [];
+  const socketDeltaMap = new Map();
+  const attachDeltas = [];
+  const attachDeltaMap = new Map();
+  const unknownAdvisoryChunks = [];
+
+  if ((flags & FLAG_HAS_EXT_CHUNKS) && extOffset > 0 && extCount > 0) {
+    off = extOffset;
+    for (let ci = 0; ci < extCount; ci++) {
+      if (off + 12 > bytes.byteLength) {
+        throw new Error(`Truncated TLV chunk header #${ci}`);
+      }
+      const chunkTag = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+      off += 4;
+      const chunkFlags = dv.getUint32(off, true); off += 4;
+      const chunkSize = dv.getUint32(off, true); off += 4;
+      const chunkEnd = off + chunkSize;
+      if (chunkEnd > bytes.byteLength) {
+        throw new Error(`Truncated TLV chunk '${chunkTag}' (${chunkSize} B)`);
+      }
+
+      if (chunkTag === ANIM_CHUNK_TAG) {
+        const animVer = dv.getUint8(off); off += 1;
+        if (animVer !== 1) {
+          throw new Error(`Unsupported ANIM chunk version: ${animVer}`);
+        }
+        const animParts = dv.getUint16(off, true); off += 2;
+        const clipCnt = dv.getUint16(off, true); off += 2;
+        const sdeltaCnt = dv.getUint16(off, true); off += 2;
+        const adeltaCnt = dv.getUint16(off, true); off += 2;
+        if (animParts !== partCount) {
+          throw new Error(`ANIM part_count mismatch (${animParts} != ${partCount})`);
+        }
+
+        for (let pi = 0; pi < animParts; pi++) {
+          const p = parts[pi];
+          const [W, D, Z] = p.gridSize;
+          const totalVox = W * D * Z;
+          const chBytes = p.gridMode === 0 ? 2 : 4;
+          const fc = Math.max(1, dv.getUint16(off, true)); off += 2;
+          if (fc > MAX_ANIM_FRAMES || Z * fc > MAX_STACKED_Z) {
+            throw new Error(`ANIM part '${p.id}' exceeds limits (frames=${fc}, Z*F=${Z * fc})`);
+          }
+          const fbounds = [];
+          for (let fi = 0; fi < fc; fi++) {
+            const x0 = dv.getUint16(off, true); off += 2;
+            const y0 = dv.getUint16(off, true); off += 2;
+            const z0 = dv.getUint16(off, true); off += 2;
+            const x1 = dv.getUint16(off, true); off += 2;
+            const y1 = dv.getUint16(off, true); off += 2;
+            const z1 = dv.getUint16(off, true); off += 2;
+            fbounds.push([x0, y0, z0, x1, y1, z1]);
+          }
+          p.frameCount = fc;
+          p.frameBounds = fbounds;
+          p.sliceCount = Z * fc;
+
+          if (fc > 1) {
+            const gridChunks = buildGpu ? [p.gpu.gridData] : [];
+            const s0Chunks = [p.skinTex0Rgb];
+            const s1Chunks = [p.skinTex1Rgba];
+            let skinCursor = p.skinCount;
+
+            for (let ef = 1; ef < fc; ef++) {
+              const foLen = dv.getUint32(off, true); off += 4;
+              const foSlice = bytes.subarray(off, off + foLen); off += foLen;
+              const fdLen = dv.getUint32(off, true); off += 4;
+              const fdSlice = bytes.subarray(off, off + fdLen); off += fdLen;
+              const fsc = dv.getUint32(off, true); off += 4;
+              const fs0Len = dv.getUint32(off, true); off += 4;
+              const fs1Len = dv.getUint32(off, true); off += 4;
+              const fs0Slice = bytes.subarray(off, off + fs0Len); off += fs0Len;
+              const fs1Slice = bytes.subarray(off, off + fs1Len); off += fs1Len;
+              let fgSlice = null;
+              if (hasPreGrid) {
+                const fgLen = dv.getUint32(off, true); off += 4;
+                fgSlice = bytes.subarray(off, off + fgLen); off += fgLen;
+              }
+
+              if (buildGpu) {
+                let fGrid;
+                if (fgSlice && fgSlice.byteLength > 0) {
+                  fGrid = await inflateZlib(fgSlice);
+                } else {
+                  const occBits = await inflateZlib(foSlice);
+                  const fOcc = new Uint8Array(totalVox);
+                  for (let k = 0; k < totalVox; k++) {
+                    fOcc[k] = (occBits[k >> 3] >> (k & 7)) & 1;
+                  }
+                  const fDf = fdSlice.byteLength > 0 ? await inflateZlib(fdSlice) : null;
+                  fGrid = buildFrameGridData(fOcc, fDf, W, D, Z, p.gridMode, skinCursor).gridData;
+                }
+                gridChunks.push(fGrid);
+              }
+              if (fsc > 0) {
+                s0Chunks.push(await inflateZlib(fs0Slice));
+                s1Chunks.push(await inflateZlib(fs1Slice));
+              }
+              skinCursor += fsc;
+            }
+
+            p.totalSkinCount = skinCursor;
+            if (buildGpu) {
+              const stackedGrid = new Uint8Array(totalVox * chBytes * fc);
+              for (let fi = 0; fi < gridChunks.length; fi++) {
+                stackedGrid.set(gridChunks[fi], fi * totalVox * chBytes);
+              }
+              const stackedS0 = new Uint8Array(skinCursor * 3);
+              let pos0 = 0;
+              for (const c0 of s0Chunks) { stackedS0.set(c0, pos0); pos0 += c0.byteLength; }
+              const stackedS1 = new Uint8Array(skinCursor * 4);
+              let pos1 = 0;
+              for (const c1 of s1Chunks) { stackedS1.set(c1, pos1); pos1 += c1.byteLength; }
+              const st = _packSkinTableTextures(skinCursor, stackedS0, stackedS1);
+              p.gpu = {
+                gridData: stackedGrid,
+                gridMode: p.gridMode,
+                sliceCount: Z * fc,
+                df: p.dfU8,
+                skinTableWidth: st.skinTableWidth,
+                skinTableHeight: st.skinTableHeight,
+                skinTex0: st.skinTex0,
+                skinTex1: st.skinTex1,
+                verifiedSkinCount: skinCursor,
+              };
+            }
+          }
+        }
+
+        for (let k = 0; k < clipCnt; k++) {
+          const cid = readStr();
+          const cStart = dv.getUint16(off, true); off += 2;
+          const cCnt = dv.getUint16(off, true); off += 2;
+          const cFps = dv.getFloat32(off, true); off += 4;
+          const cLoop = dv.getUint8(off) !== 0; off += 1;
+          const cStride = Math.max(1, dv.getUint8(off)); off += 1;
+          const item = { id: cid, start: cStart, count: cCnt, fps: cFps, loop: cLoop, shadowStride: cStride };
+          clips.push(item);
+          clipsById[cid] = item;
+        }
+
+        for (let k = 0; k < sdeltaCnt; k++) {
+          const sIdx = dv.getUint16(off, true); off += 2;
+          const fIdx = dv.getUint16(off, true); off += 2;
+          const dox = dv.getFloat32(off, true); off += 4;
+          const doy = dv.getFloat32(off, true); off += 4;
+          const dz = dv.getFloat32(off, true); off += 4;
+          const dyaw = dv.getFloat32(off, true); off += 4;
+          const item = { socketIdx: sIdx, frameIdx: fIdx, deltaOffsetPx: [dox, doy], deltaZPx: dz, deltaYawDeg: dyaw };
+          socketDeltas.push(item);
+          socketDeltaMap.set((sIdx << 16) | fIdx, item);
+        }
+
+        for (let k = 0; k < adeltaCnt; k++) {
+          const pIdx = dv.getUint16(off, true); off += 2;
+          const pfIdx = dv.getUint16(off, true); off += 2;
+          const dx = dv.getFloat32(off, true); off += 4;
+          const dy = dv.getFloat32(off, true); off += 4;
+          const dz = dv.getFloat32(off, true); off += 4;
+          const item = { partIdx: pIdx, parentFrameIdx: pfIdx, deltaXYZ: [dx, dy, dz] };
+          attachDeltas.push(item);
+          attachDeltaMap.set((pIdx << 16) | pfIdx, item);
+        }
+      } else {
+        if ((chunkFlags & CHUNK_CRITICAL) !== 0) {
+          throw new Error(`Unsupported CRITICAL TLV chunk '${chunkTag}' (flags=0x${chunkFlags.toString(16)})`);
+        }
+        unknownAdvisoryChunks.push(chunkTag);
+      }
+      off = chunkEnd;
+    }
+  }
+
+  for (const p of parts) delete p._preGridData;
+
   return {
     version,
     flags,
@@ -520,6 +714,7 @@ export async function decodeVsvox(input, options = {}) {
     hasOfflineImpostor: Boolean(flags & FLAG_HAS_OFFLINE_IMPOSTOR),
     hasPrecomputedDf: Boolean(flags & FLAG_HAS_PRECOMPUTED_DF),
     hasTrueUnderside: Boolean(flags & FLAG_HAS_TRUE_UNDERSIDE),
+    hasExtChunks: Boolean(flags & FLAG_HAS_EXT_CHUNKS),
     canonicalSize,
     canonicalDz,
     defaultElevDeg,
@@ -527,6 +722,40 @@ export async function decodeVsvox(input, options = {}) {
     paletteRgb,
     sockets,
     parts,
+    clips,
+    clipsById,
+    socketDeltas,
+    socketDeltaMap,
+    attachDeltas,
+    attachDeltaMap,
+    unknownAdvisoryChunks,
+  };
+}
+
+/**
+ * Deterministic Lockstep clip-frame resolver (bit-identical to Python & Godot 4!).
+ */
+export function resolveClipFrame(decoded, clipName, clipTime) {
+  const cbi = decoded?.clipsById || {};
+  let clip = clipName ? cbi[clipName] : null;
+  if (!clip) {
+    const all = decoded?.clips || [];
+    if (all.length > 0) clip = all[0];
+    else return { frameIdx: 0, shadowFrameIdx: 0, shadowStride: 1, clipId: "" };
+  }
+  const start = Number(clip.start) | 0;
+  const cnt = Math.max(1, Number(clip.count) | 0);
+  const fps = Math.max(0.001, Number(clip.fps ?? 8.0));
+  const loop = clip.loop !== false;
+  const stride = Math.max(1, Number(clip.shadowStride ?? 1) | 0);
+  const rawStep = Math.floor(Math.max(0, Number(clipTime) || 0) * fps + 1e-6);
+  const localIdx = loop ? (((rawStep % cnt) + cnt) % cnt) : Math.min(cnt - 1, rawStep);
+  const shadowLocal = Math.floor(localIdx / stride) * stride;
+  return {
+    frameIdx: start + localIdx,
+    shadowFrameIdx: start + shadowLocal,
+    shadowStride: stride,
+    clipId: String(clip.id || ""),
   };
 }
 
@@ -539,6 +768,7 @@ export function uploadVsvoxToWebGL2(gl, asset) {
   const uploadedParts = asset.parts.map((part) => {
     const buf = part.gpu || buildPartGpuBuffers(part);
     const [W, D, Z] = part.gridSize;
+    const sliceCount = buf.sliceCount || part.sliceCount || (Z * (part.frameCount || 1));
 
     const gridTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_3D, gridTex);
@@ -548,9 +778,9 @@ export function uploadVsvoxToWebGL2(gl, asset) {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
     if (buf.gridMode === 0) {
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RG8, W, D, Z, 0, gl.RG, gl.UNSIGNED_BYTE, buf.gridData);
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RG8, W, D, sliceCount, 0, gl.RG, gl.UNSIGNED_BYTE, buf.gridData);
     } else {
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, W, D, Z, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf.gridData);
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, W, D, sliceCount, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf.gridData);
     }
 
     const mkSkin2D = (data) => {

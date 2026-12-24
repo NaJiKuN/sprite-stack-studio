@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -276,6 +277,43 @@ class TestV14AnimAndSlices(unittest.TestCase):
         bob_by_f = {d["parent_frame_idx"]: d["delta_xyz"][2] for d in mw_dec["attach_deltas"] if d["part_idx"] == 1}
         self.assertNotIn(0, bob_by_f)
         self.assertAlmostEqual(bob_by_f.get(2, 0.0), 2.0, places=4)
+
+    def test_api_import_slices_endpoint(self) -> None:
+        """Verify POST /api/import-slices accepts raw PNG strips & named clips -> serves live .vsvox via /api/vsvox/{token}."""
+        from fastapi.testclient import TestClient
+        import server as studio_server
+
+        client = TestClient(studio_server.app)
+        # Build a 2-frame x 6-slice 8x8 PNG grid in memory
+        img = Image.new("RGBA", (8 * 6, 8 * 2), (0, 0, 0, 0))
+        px = img.load()
+        for f in range(2):
+            for z in range(6):
+                for y in range(2, 6):
+                    for x in range(2 + f, 5 + f):
+                        px[z * 8 + x, f * 8 + y] = (180, 120, 60, 255)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        r = client.post(
+            "/api/import-slices",
+            files=[("files", ("walk.png", png_bytes, "image/png"))],
+            data={"asset_id": "test_runner", "slice_w": "8", "slice_h": "8", "frames": "2"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["asset_id"], "test_runner")
+        self.assertEqual(len(body["clips"]), 1)
+        self.assertEqual(body["clips"][0]["id"], "walk")
+        self.assertEqual(body["clips"][0]["count"], 2)
+
+        r_bin = client.get(body["vsvox_url"])
+        self.assertEqual(r_bin.status_code, 200)
+        dec = decode_vsvox(r_bin.content)
+        self.assertEqual(dec["parts"][0]["frame_count"], 2)
+        self.assertEqual(dec["clips"][0]["id"], "walk")
 
 
 if __name__ == "__main__":

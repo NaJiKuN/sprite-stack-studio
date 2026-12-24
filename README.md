@@ -1,15 +1,15 @@
-# VoxelStack Studio v1.3.1
+# VoxelStack Studio v1.4.0
 
-A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` PNG Sprite-Stacking + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK**, a **WebGL2 Reference Runtime**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction Pipeline (`vscsg/1`)**.
+A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` PNG Sprite-Stacking + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK**, a **WebGL2 Reference Runtime**, **Z-Stacked Volumetric Character/Mech Animations (`VSVX v1 + TLV ANIM`)**, **2D Slice / Aseprite Live Import (`import-slices --watch`)**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction Pipeline (`vscsg/1`)**.
 
-Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`) or compact binary **`.vsvox` v1** voxel volumes (`Path B`) with exact Chebyshev $L_\infty$ distance fields, `2×RGBA8` View-Relative LRU Impostors, `6-DOF` articulated ray-marching, unified sun-relative surface-voxel shadows, depth-directed `EntityID` pixel outlines, ground-plane texel-snapped camera presentation, **`8/9` upside-down water reflections**, **living battlefield GPU waves/craters/grass/particles/debris**, **Linear `Oklab ΔL=0` hue-shifted pixel-art lighting**, **4-stage volumetric damage**, **`9/9` Strategic Zoom Icon Melt**, and **5-pass Vulkan GPU timestamps**.
+Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **2D Sprite-Stacking slice strips / Aseprite clip folders** (`import-slices`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`) or compact binary **`.vsvox` (`VSVX v1 + TLV`)** voxel volumes (`Path B`) with exact Chebyshev $L_\infty$ distance fields, `2×RGBA8` View-Relative Bucketed LRU Impostors (`32 / 64 / 96 / 128 / 192 / 256 px` with Atomic Super-Block Recycling), `6-DOF` articulated ray-marching, **`16×16` Shared-Memory Tile-Binned Shadows + Night-Safe & Hill-Locked Contact AO**, **`10-bit` fp16-safe (`1..1,023` units) Depth-Directed `EntityID` Outlines**, ground-plane texel-snapped camera presentation, **`8/9` upside-down animated water reflections**, **living battlefield GPU waves/craters/grass/particles/debris**, **Linear `Oklab ΔL=0` hue-shifted pixel-art lighting**, **4-stage volumetric damage**, **`9/9` Strategic Zoom Icon Melt**, **64-bit Lockstep Desync Hashing**, **`2×2` AI Diagnostic Sheet Capture**, and **5-pass Vulkan GPU timestamps**.
 
 ---
 
 ## Table of Contents
 
 - [Dual-Mode Architecture Overview](#dual-mode-architecture-overview)
-- [Release Milestones (`v1.0` → `v1.3.1`)](#release-milestones-v10--v131)
+- [Release Milestones (`v1.0` → `v1.4.0`)](#release-milestones-v10--v140)
 - [Quick Start](#quick-start)
 - [Complete Feature Catalog & Examples](#complete-feature-catalog--examples)
   - [1. Classic 4-View Orthographic Baking (`Path A` + `Path B` Dual Export)](#1-classic-4-view-orthographic-baking-path-a--path-b-dual-export)
@@ -23,8 +23,9 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
   - [9. WebGL2 Path B Reference Runtime & FastAPI REST API](#9-webgl2-path-b-reference-runtime--fastapi-rest-api)
   - [10. Living Battlefield (`VoxelEnvironmentModule`, `8/9` Water Reflections, Waves, Grass, Particles & `6-DOF` Debris)](#10-living-battlefield-voxelenvironmentmodule-89-water-reflections-waves-grass-particles--6-dof-debris)
   - [11. Pixel-Art Craft (`Oklab ΔL=0` Lighting, `32` PointLights, Volumetric Damage & 5-Pass Vulkan GPU Profiling)](#11-pixel-art-craft-oklab-δl0-lighting-32-pointlights-volumetric-damage--5-pass-vulkan-gpu-profiling)
-  - [12. Practical Per-Model Cookbook (Grizzly Tank, Assault Gunship, Power Factory 128 & WebGL2 Models)](#12-practical-per-model-cookbook-grizzly-tank-assault-gunship-power-factory-128--webgl2-models)
-- [Live Studio & Vulkan `v1.3.1` Visual Showcase](#live-studio--vulkan-v131-visual-showcase)
+  - [12. Volumetric Animations, 2D Slice / Aseprite Bridge & `462`-Unit Swarm Scaling (`v1.4.0`)](#12-volumetric-animations-2d-slice--aseprite-bridge--462-unit-swarm-scaling-v140)
+  - [13. Practical Per-Model Cookbook (Trooper, Mech Walker, Grizzly Tank, Assault Gunship, Power Factory 128 & WebGL2)](#13-practical-per-model-cookbook-trooper-mech-walker-grizzly-tank-assault-gunship-power-factory-128--webgl2)
+- [Live Studio & Vulkan `v1.4.0` Visual Showcase](#live-studio--vulkan-v140-visual-showcase)
 - [Verification & Automated Test Matrix](#verification--automated-test-matrix)
 - [Directory Structure](#directory-structure)
 - [Versioning Policy](#versioning-policy)
@@ -35,18 +36,18 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
 
 | Feature | **Path A — Sprite-Stacking** (`SpriteStack2D` / Canvas2D) | **Path B — `.vsvox` Hybrid Voxel Engine** (`Godot 4.3+ RD Compute` & `WebGL2`) |
 | :--- | :--- | :--- |
-| **Asset Format** | `metadata.json` v3.0 + `C·N·E·T` PNG slice atlases | Binary `.vsvox` v1 (`RG8/RGBA8` `Grid3D` + `SkinTable` + `df_zlib/grid_zlib`, **0 bytes changed through `v1.3.1`**) + anti-hallucination `<asset>.vsvox.json` manifest |
+| **Asset Format** | `metadata.json` v3.0 + `C·N·E·T` PNG slice atlases (also compiles straight into Path B via `import-slices`!) | Binary `.vsvox` **`VSVX v1 + TLV`** (`RG8/RGBA8` `Grid3D` + `SkinTable` + optional Z-stacked `"ANIM"` TLV chunk with `CHUNK_CRITICAL / ADVISORY`, **100% backward-compatible with `v1.0–v1.3.1`**) + `<asset>.vsvox.json` manifest |
 | **Primary Runtime** | `runtime/sprite_stack_runtime.js`, `adapters/godot/SpriteStack2D.gd` | `adapters/godot/voxel_path_b/` (Drop-In SDK), `runtime/voxel_gl_runtime.js` (WebGL2) |
-| **Rendering Architecture** | Stacked 2D slice layers + lazy angle cache | **Bucketed `2048²` LRU Impostor Atlas** (`1` instanced draw/page, `18-bit` orthogonal `MODEL_MATRIX[2]` with `9-bit rel_yaw_384` `0.0000°` exact error) + **Strict Single-Axis 3D DDA + Exact $L_\infty$ Jump** (`1` instanced OBB draw/part type) |
-| **Articulation & Physics** | Z-yaw + pre-baked X/Y frames | Full **6-DOF Quaternion Hierarchy** (`hull -> turret -> gun`), Gate 4.1 barrel recoil, **Closed-Form Exact `ChassisSpringODE`** (`20 / 60 / 144 Hz` cross-FPS determinism, `Squat & Dive`, monotonic Lyapunov `Spring Sleep`, `80%` Zero-Gimbal Gyro-Stabilizer), closed-loop rubber treads (`mat_id=5`), & `540°/s` camera-locked rotor blur (`100% IMPOSTOR`) |
-| **Living Battlefield (`v1.3.0+`)** | — | **`8/9` real upside-down water reflections** (`det=+1`, `0-Frame` lag), `1024² @ 1:1 RGBA8` toroidal treads/craters/grass-bend, `512² @ 2vox RG16F` Velocity-Verlet waves (`ALPHA=0.36`, Sponge Border), `O(1)` brick-staggered `8×8` clustered grass (`1 DC`), `2,048` `19-bit` GPU voxel particles (`buoyant_smoke` & `emissive_spark`, `1 DC`), `0.2 ms` GPU craters + river-breach passability, & `1/60 s` Lockstep `6-DOF` detached turrets (`VoxelDebrisRig`, ref-counted `wreck_mask` cover) |
-| **Lighting, Shadows & Pixel Craft** | Directional projected ground shadow | **Linear `Oklab ΔL=0` Hue-Shifted Ramp** (bit-exact `< 1e-4` across Godot 4, WebGL2 & Python), up to **`32` dynamic PointLights** (`0` extra DCs), **4-stage fragment volumetric damage** (`0%` LRU Atlas pollution, reflected in `8/9` water), world/object-locked `bayer4x4` (**`0.05%` boiling**), **Sun-Relative `R8` Surface-Voxel Shadows** (`RG16F` MAX mask + conservative screen AABB early-reject), & **0-Frame HDR `7-bit Slot + 1-bit Select` Depth-Directed Outlines** |
-| **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) → **`0` voxel parts drawn, `150–400` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes, `0` env compute/refl DCs)** |
-| **AI-Native SDK, Profiling & Large Loads (`V8`)** | Instant PNG decode | `128×128×96` RG8 micro-greebled building (`45,139 <= 58K` skin) loads in **`< 6 ms`** via C++ `zlib` (zero `GDExtension`), `127`-line **`LLM_CONTRACT.md`**, warn-once self-repairing diagnostics, **`get_gpu_frame_timings()`** (5-pass Vulkan timestamps), & closed-loop **`rig.run_scene_audit()`** |
+| **Rendering Architecture** | Stacked 2D slice layers + lazy angle cache | **Bucketed `2048²` LRU Impostor Atlas** (`32/64/96/128/192/256 px` tiers with **Atomic Super-Block Recycling** & **Age-Boosted Fanout**, `1` instanced draw/page, `18-bit` orthogonal `MODEL_MATRIX[2]` with `9-bit rel_yaw_384`) + **Strict Single-Axis 3D DDA + Exact $L_\infty$ Jump** (`1` instanced OBB draw/part type, `15-bit` `frame_idx6` in `INSTANCE_CUSTOM.w`) |
+| **Articulation, Animation & Physics** | Z-yaw + pre-baked X/Y frames | Full **6-DOF Quaternion Hierarchy** (`hull -> turret -> gun`) + **Z-Stacked Volumetric `ANIM` Clips** (`<= 64` frames, `Hip Bobbing` attach deltas, sparse `socket_deltas`, `prewarm_clip()`, live `--watch` + `reload_vsvox_asset()`), Gate 4.1 recoil, **Closed-Form Exact `ChassisSpringODE`** (`20/60/144 Hz`), closed-loop rubber treads (`mat_id=5`), & `540°/s` rotor blur (`100% IMPOSTOR`) |
+| **Living Battlefield (`v1.3.0+`)** | — | **`8/9` real upside-down animated water reflections** (`det=+1`, `0-Frame` lag), `1024² @ 1:1 RGBA8` toroidal treads/craters/grass-bend, `512² @ 2vox RG16F` Velocity-Verlet waves (`ALPHA=0.36`, Sponge Border), `O(1)` brick-staggered `8×8` clustered grass (`1 DC`), `2,048` `19-bit` GPU voxel particles (`1 DC`), `0.2 ms` GPU craters + river-breach passability, & `1/60 s` Lockstep `6-DOF` detached turrets (`VoxelDebrisRig`, ref-counted `wreck_mask` cover) |
+| **Lighting, Shadows & Pixel Craft** | Directional projected ground shadow | **Linear `Oklab ΔL=0` Hue-Shifted Ramp** (`< 1e-4` parity across Godot 4, WebGL2 & Python), up to **`32` dynamic PointLights** (`0` extra DCs), **4-stage fragment volumetric damage** (`0%` LRU pollution), world/object-locked `bayer4x4` (**`0.05%` boiling**), **`16×16` Shared-Memory Tile-Binned Shadows + Night-Safe/Hill-Locked Contact AO**, & **0-Frame HDR `10-bit` fp16-safe (`1..1,023` units) Depth-Directed Outlines** |
+| **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) → **`0` voxel parts drawn, `150–462+` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes, `0` env compute/refl DCs)** |
+| **AI-Native SDK, Lockstep & Profiling** | Instant PNG decode | `128×128×96` RG8 building loads in **`< 6 ms`**, `trooper`/`mech_walker` load in **`~1 ms`**, `131`-line **`LLM_CONTRACT.md`**, `compute_lockstep_hash()` (`64-bit` FNV-1a across `20/60/144 Hz`), `capture_ai_diagnostic_sheet()` (`2×2` VLM QA PNG), `get_gpu_frame_timings()`, & `rig.run_scene_audit()` |
 
 ---
 
-## Release Milestones (`v1.0` → `v1.3.1`)
+## Release Milestones (`v1.0` → `v1.4.0`)
 
 | Release / Commit | Key Capabilities Delivered |
 | :--- | :--- |
@@ -56,7 +57,8 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **M
 | **`v1.2.1` (`1481e90`)** | AI-native Drop-In SDK (`cli.py install-sdk`, `LLM_CONTRACT.md`), `VoxelViewportRig` (`0-Frame` linear HDR `EntityID`, ground-plane texel-snapped camera + Sharp-Bilinear AA, `Ray-March + 8-step Bisection` terrain pick, `run_scene_audit()`), lazy `7-bit` Slot + `1-bit` Select depth-directed outlines, closed-form cross-FPS `ChassisSpringODE`, `get_asset_schema()`, `resolve_sockets_world_vs()`, and warn-once diagnostics (`G7–G8` + `G8-VK`). |
 | **Post-`v1.2.1` (`c455821`)** | Pure NumPy+Pillow **`vscsg/1` Parametric CSG DSL** & **Closed-Loop 360° Inverse Reconstruction** (`cli.py build-csg`, `cli.py refine-ref`, `docs/AI_MODEL_BUILDER_CONTRACT.md`), solid-hull `direct_contact` roof-inpaint fix in `engine/splitter.py`, and lazy shader initialization fix in `VoxelWorldBatch3D.gd` for assets registered before `_ready()`. |
 | **`v1.3.0` (`edeae30`)** | Phase 5 Living Battlefield (`VoxelEnvironmentModule` + `VoxelDebrisRig`): `1024² @ 1:1 RGBA8` toroidal treads/craters/grass-bend, `512² @ 2vox RG16F` Velocity-Verlet water waves (`ALPHA=0.36`, Sponge Border), `8/9` upside-down underside water reflections (`det=+1`, `0-Frame` lag), `80×80` 4-shell grass (`1 DC`), `2,048` GPU ballistic voxel particles (`1 DC`), `0.2 ms` GPU craters + river-breach flood passability, `6-DOF` flying turrets (`only_part_id` / `hidden_parts`), `16` battle PointLights, and `9/9` auto-sleep (`G9–G12`). |
-| **`v1.3.1`** | Phase 6 Hardening, Pixel-Art Craft & Telemetry: `18-bit` orthogonal `MODEL_MATRIX[2]` (`9-bit rel_yaw_384` exact `0.0000°` error, rotor camera-lock, `scale`-invariant damage/treads), world/object-locked `bayer4x4` (`0.05%` boiling), cross-FPS `20/30/60/144 Hz` Lockstep determinism for `VoxelEnvironmentModule` & `VoxelDebrisRig`, saturating ref-counted `wreck_mask`, brick-staggered `8×8` clustered grass, Linear-space **Oklab `ΔL=0` Hue-Shifted Lighting** (bit-exact parity across Godot 4, WebGL2 & Python), `4-stage` fragment volumetric damage (`0%` LRU Atlas pollution, reflected in `8/9` water) + `19-bit` buoyant smoke/sparks, micro-greebled `RG8` `power_factory_128` (`45,139 <= 58K`), shadow AABB early-reject, and 5-pass Vulkan GPU timestamps (`get_gpu_frame_timings()`, `G13-CPU` + `G13-VK`). |
+| **`v1.3.1` (`27a27f5`)** | Phase 6 Hardening, Pixel-Art Craft & Telemetry: `18-bit` orthogonal `MODEL_MATRIX[2]` (`9-bit rel_yaw_384` exact `0.0000°` error, rotor camera-lock, `scale`-invariant damage/treads), world/object-locked `bayer4x4` (`0.05%` boiling), cross-FPS `20/30/60/144 Hz` Lockstep determinism for `VoxelEnvironmentModule` & `VoxelDebrisRig`, saturating ref-counted `wreck_mask`, brick-staggered `8×8` clustered grass, Linear-space **Oklab `ΔL=0` Hue-Shifted Lighting** (bit-exact parity across Godot 4, WebGL2 & Python), `4-stage` fragment volumetric damage (`0%` LRU Atlas pollution, reflected in `8/9` water) + `19-bit` buoyant smoke/sparks, micro-greebled `RG8` `power_factory_128` (`45,139 <= 58K`), shadow AABB early-reject, and 5-pass Vulkan GPU timestamps (`get_gpu_frame_timings()`, `G13-CPU` + `G13-VK`). |
+| **`v1.4.0`** | **Unified Engine Core (`Path A → Path B` 2D-Slice Compiler) + Z-Stacked Volumetric Animation (`VSVX v1 + TLV ANIM`) + `462`-Unit Swarm Scaling:** backward-compatible `VSVX v1 + TLV` (`ext_offset/ext_count`, `CHUNK_CRITICAL` reject / `ADVISORY` skip, single Z-stacked `Texture3D(W, D, Z*F)` + `SkinTable`), `cli.py import-slices` (Modes A/B/C + `--watch` live Aseprite hot-reload) & `POST /api/import-slices`, `vscsg/1 + clips` (anti-phase `side-split`, `Hip Bobbing` attach deltas, sparse `socket_deltas`), `trooper.vsvox` (`16` frames / `4` clips, `100%` in `32 px` Slab Tier) & `mech_walker.vsvox` (`3`-part factorized walker), **Atomic Super-Block Recycling**, **Age-Boosted Fanout** + `budget_defer_only` instant snap (`0` chatter), **`16×16` Shared-Memory Tile-Binned Shadows + Night-Safe/Hill-Locked Contact AO** (`~10 ms` for `1,087` quads on llvmpipe!), **`10-bit` fp16-safe EntityID (`1..1,023` units)** + zero ghost OBB outline on prone frame `15`, animated `8/9` water reflections, `reload_vsvox_asset()` + `prewarm_clip()`, `64-bit` `compute_lockstep_hash()`, `capture_ai_diagnostic_sheet()` (`2×2` PNG), full WebGL2 + Studio clip playback parity, and FIFO render-thread RD cleanup (`0` leaked RIDs, `G14-CPU` + `G14-VK`). |
 
 ---
 
@@ -81,7 +83,7 @@ python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean
 # Interactive project
 godot --path adapters/godot
 
-# Automated verification suite G1–G13 (headless) or live Vulkan (G1–G13 + G8/G11/G12/G13-VK)
+# Automated verification suite G1–G14 (headless) or live Vulkan (G1–G14 + G8/G11/G12/G13/G14-VK)
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 ```
 
@@ -534,20 +536,93 @@ print("GPU [%s | sw=%s]: total=%.2fms (main=%.2f eid=%.2f refl=%.2f env=%.2f bak
 
 ---
 
-### 12. Practical Per-Model Cookbook (Grizzly Tank, Assault Gunship, Power Factory 128 & WebGL2 Models)
+### 12. Volumetric Animations, 2D Slice / Aseprite Bridge & `462`-Unit Swarm Scaling (`v1.4.0`)
 
-All three reference `.vsvox` models live in `adapters/godot/vertical_slice/assets/` alongside their `.vsvox.json` manifests and can be regenerated deterministically at any time:
+`v1.4.0` unites classic **2D Sprite-Stacking authoring** with **Path B's full 3D GPU core** — zero duplicate 2D engine, 100% binary backward compatibility with `v1.0–v1.3.1`:
+
+- **2D Slice / Aseprite → `.vsvox` Live Compiler (`cli.py import-slices` & `POST /api/import-slices`):**
+  - **Mode A:** Existing Path A `metadata.json` + `C·N·E·T` PNG bundle → instant Path B `.vsvox`.
+  - **Mode B:** Raw 2D slice strip or frame-by-slice PNG grid (with optional `_normal / _emissive / _team` sidecars) → `.vsvox` with foot-anchored union bounds & exact $L_\infty$ DF.
+  - **Mode C:** Folder of named clip PNGs (`idle.png`, `walk.png`, `fire.png`, `die.png`) → single Z-stacked `VSVX v1 + TLV ANIM` `.vsvox` (`<= 64` frames, `Z * F <= 2048`).
+  - **`--watch` Live Hot-Reload:** watches the folder/file and atomically rebuilds `.vsvox` on every Aseprite/Pixelorama save (`batch.reload_vsvox_asset()` swaps textures cleanly across all 3 OBB materials & invalidates LRU slots).
+- **`32 px` Infantry Slab Tier + Atomic Super-Block Recycling + Age-Boosted Fanout:**
+  - Tight per-frame centering packs **100% of `trooper.vsvox` (`16` frames × `16` facings)** into the `32 px` tier (`<= 30×30 px` usable = `4,096` cells per `2048²` page = **`4×` infantry capacity!**).
+  - Empty `Super-Blocks` (`used == 0`) recycle atomically between tiers (`0` fragmentation), and `2 FIFO + 6 Top-Fanout` scheduling + `budget_defer_only` instant snap eliminates army-spawn OBB spikes and chatter.
+- **`16×16` Shared-Memory Tile-Binned Shadows + Night-Safe & Hill-Locked Contact AO:**
+  - `voxel_shadow_compose.glsl` bins up to `512` shadow/AO quads per `16×16` screen tile in `shared` memory (`1,087` quads in **`~10.25 ms`** on software llvmpipe!) and packs `R = (has_sun ? 1.0 : 0.0) + contact_ao`, keeping soft grounded Contact AO visible even at **Night (`shadow_strength == 0.0`)** and on **raised plateaus (`Z = +12`)** with **`0%` unit self-shadow acne**.
+- **`10-bit` fp16-Safe `EntityID` (`1..1,023` Visible Units) + Zero Ghost OBB Outline:**
+  - Packs `slot10` (`1..1,023`) + `select` (`bit 10`) in `[0..2047]` (`0 ULP` error even on Mobile `fp16`), split across `R` and `G` channels, while decoding `frame_idx6` inside `voxel_entity_id.gdshader` and `8/9` water reflections so prone soldiers and walking mechs have exact real-time silhouettes everywhere.
+- **Lockstep Desync Hash & `2×2` AI Diagnostic Sheet:**
+  - `rig.compute_lockstep_hash(entities, odes)` returns a deterministic `64-bit` FNV-1a multiplayer hash (`20 / 60 / 144 Hz` identical, `(-q == q)` sign-invariant, entity-order-invariant).
+  - `rig.capture_ai_diagnostic_sheet("diag.png")` exports a single `2×2` PNG (`Final | EntityID | RG16F Shadow+ContactAO | 8/9 Reflections`) for VLM/agent inspection.
+
+**Example — CLI 2D Slice import (`--watch`) & REST `/api/import-slices`:**
+```bash
+# Mode C: compile named Aseprite clip PNGs (idle.png, walk.png, fire.png, die.png) + watch for live edits
+python3 cli.py import-slices ./my_trooper_slices \
+  --out ../my_rts_game/assets \
+  --asset-id shock_trooper \
+  --slice-size 16x16 \
+  --watch
+
+# REST API: upload PNG strip/clips or ZIP directly into live Path B WebGL2 Studio preview
+curl -F "files=@walk.png" -F "asset_id=shock_trooper" -F "slice_w=16" -F "slice_h=16" -F "frames=6" \
+  http://127.0.0.1:8765/api/import-slices
+```
+
+---
+
+### 13. Practical Per-Model Cookbook (Trooper, Mech Walker, Grizzly Tank, Assault Gunship, Power Factory 128 & WebGL2)
+
+All **five** reference `.vsvox` models live in `adapters/godot/vertical_slice/assets/` alongside their `.vsvox.json` manifests and can be regenerated deterministically at any time:
 
 ```bash
 python3 scripts/build_vertical_slice_assets.py
 ```
 
-| Shipped Model (`.vsvox`) | Size & Format | Exact `part_ids` (`W×D×Z`, Skin Voxels) | Exact `socket_ids` | Signature Capabilities Demonstrated |
+| Shipped Model (`.vsvox`) | Size & Format | Exact `part_ids` (`W×D×Z`, Frames) | Exact `socket_ids` / `clips` | Signature Capabilities Demonstrated |
 | :--- | :---: | :--- | :--- | :--- |
-| **`grizzly_v2.vsvox`** (Heavy Battle Tank) | `17.4 KB` · `RG8` · `has_true_underside: true` | `grizzly-hull` (`28×38×17`, `2,847`), `grizzly-turret` (`18×22×16`, `713`), `grizzly-gun-0` (`3×17×4`, `138`) | `muzzle_0`, `headlight_l`, `headlight_r` | `ChassisSpringODE` (`Squat & Dive` + `80%` Gyro), Gate 4.1 recoil, `mat_id=5` animated treads, `4-stage` volumetric damage, `6-DOF` flying turret blow-off + ref-counted wreck cover |
-| **`gunship.vsvox`** (Assault Helicopter) | `8.9 KB` · `RG8` · `has_true_underside: true` | `gunship-hull` (`24×36×13`, `950`), `gunship-rotor` (`30×30×3`, `140`) | `wing_l`, `wing_r` | `caster_layer: 1` elevated shadows over roofs, `540°/s` camera-locked `rotor_blur` (`100% IMPOSTOR`), `6-DOF` banking pitch/roll, `8/9` real underside reflection (belly + skids), & river downwash ripples |
-| **`power_factory_128.vsvox`** (Micro-Greebled Building) | `224.3 KB` · `RG8` · Gate V8 `< 6 ms` | `power-factory-main` (`128×128×96`, **`45,139 <= 58K`** skin + baked 3D AO) | `[]` | `is_static_building: true` (`384` facings + hex icon), hazard chevrons & twin cyan plasma towers, live `cutaway_z` interior slice, `restack_spacing` build anim, & `damage_level` structural burn |
-| **WebGL2 Procedural Trio** (`"tank"`, `"gunship"`, `"powerplant"`) | Runtime JS (`vsvox_loader.js`) | `tank` (3 parts), `gunship` (`gunship_body` + `gunship_rotor`), `powerplant` (`powerplant_base`) | `muzzle_0` / `nav_light` | Instant zero-asset browser sandbox with `Oklab ΔL=0` parity, `9/9` icon melt, & `150`-unit stress benchmark |
+| **`trooper.vsvox`** (`v1.4.0` Infantry Squad) | `9.2 KB` · `RG8` · `VSVX v1 + TLV ANIM` | `trooper-body` (`18×20×17`, **`16` frames**, `100%` `32 px` Slab Tier) | `muzzle_0` (sparse deltas) · `idle / walk / fire / die` | `300`-trooper swarm in **`8` total DCs**, `10-bit` EntityID (`1..1,023`), zero ghost OBB outline on prone `die` frame `15`, Night-Safe Contact AO, & `prewarm_clip()` |
+| **`mech_walker.vsvox`** (`v1.4.0` Factorized Mech) | `15.0 KB` · `RG8` · `VSVX v1 + TLV ANIM` | `mech-legs` (`6` anti-phase stride frames), `mech-torso` (`1` frame), `mech-gun-0` (`1` frame) | `muzzle_0` · `walk` (`6` frames) | Factorized animated legs + independent `360°` aiming torso + **`Hip Bobbing`** (`+2.0` vox `attach_deltas`) + animated `8/9` water reflections |
+| **`grizzly_v2.vsvox`** (Heavy Battle Tank) | `17.4 KB` · `RG8` · `has_true_underside: true` | `grizzly-hull` (`28×38×17`), `grizzly-turret` (`18×22×16`), `grizzly-gun-0` (`3×17×4`) | `muzzle_0`, `headlight_l`, `headlight_r` | `ChassisSpringODE` (`Squat & Dive` + `80%` Gyro), Gate 4.1 recoil, `mat_id=5` animated treads, `4-stage` volumetric damage, `6-DOF` flying turret + ref-counted wreck cover |
+| **`gunship.vsvox`** (Assault Helicopter) | `8.9 KB` · `RG8` · `has_true_underside: true` | `gunship-hull` (`24×36×13`), `gunship-rotor` (`30×30×3`) | `wing_l`, `wing_r` | `caster_layer: 1` elevated roof shadows, `540°/s` camera-locked `rotor_blur` (`100% IMPOSTOR`), `6-DOF` banking, `8/9` underside reflection, & river downwash ripples |
+| **`power_factory_128.vsvox`** (Micro-Greebled Building) | `224.3 KB` · `RG8` · Gate V8 `< 6 ms` | `power-factory-main` (`128×128×96`, **`45,139 <= 58K`** skin + 3D AO) | `[]` | `is_static_building: true` (`384` facings + hex icon), live `cutaway_z`, `restack_spacing` build anim, & `damage_level` structural burn |
+| **WebGL2 Procedural Trio** (`"tank"`, `"gunship"`, `"powerplant"`) | Runtime JS (`vsvox_loader.js`) | `tank` (3 parts), `gunship` (2 parts), `powerplant` (1 part) | `muzzle_0` / `nav_light` | Zero-asset browser sandbox + full WebGL2 `TLV ANIM` / `32 px` LRU / Clip Playback Studio parity |
+
+#### Practical Example 0 — Volumetric Infantry (`trooper.vsvox`) & Factorized Mech Walker (`mech_walker.vsvox`) (`v1.4.0`)
+```gdscript
+rig.batch.register_vsvox_asset("trooper", "res://vertical_slice/assets/trooper.vsvox")
+rig.batch.register_vsvox_asset("mech_walker", "res://vertical_slice/assets/mech_walker.vsvox")
+
+# Optional: pre-warm trooper walk clip across 16 facings before spawning a 300-unit wave (0 first-frame OBB spike!)
+rig.batch.prewarm_clip("trooper", "walk", cam_yaw_rad, 42.8, 16)
+
+var ents := [
+	# Infantry trooper: plays deterministic "walk" clip with Hill-Locked & Night-Safe Contact AO
+	{
+		"id": "inf_001", "asset_id": "trooper",
+		"pos_vs": Vector3(-36.0, 22.0, terrain.sample_height(-36.0, 22.0)),
+		"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(30.0)),
+		"clip": "walk", "clip_time": elapsed_sec,
+		"contact_ao": true, "contact_ao_strength": 0.42,
+		"use_team": true, "team_color": Color(0.95, 0.76, 0.16),
+	},
+	# Factorized Mech Walker: 6-frame animated legs drive automatic Hip Bobbing on the rigid 360° aiming torso!
+	{
+		"id": "mech_001", "asset_id": "mech_walker",
+		"pos_vs": Vector3(14.0, -28.0, terrain.sample_height(14.0, -28.0)),
+		"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(-20.0)),
+		"clip": "walk", "clip_time": elapsed_sec,
+		"part_poses": {"mech-torso": {"yaw_rad": aim_yaw_rad}}, # Independent 360° torso tracking!
+		"use_team": true, "team_color": Color(0.24, 0.72, 0.98),
+	},
+]
+rig.render_frame(ents, dusk_lighting, delta)
+
+# Multiplayer Lockstep desync check & VLM/Agent 2x2 QA Sheet
+var desync_hash: int = rig.compute_lockstep_hash(ents, [tank_ode])
+rig.capture_ai_diagnostic_sheet("user://qa_2x2_sheet.png")
+```
 
 #### Practical Example A — Heavy Battle Tank (`grizzly_v2.vsvox`): Driving, Treads, Cannon Recoil, Volumetric Damage & Turret Blow-Off
 ```gdscript
@@ -674,17 +749,27 @@ renderer.renderFrame({
 
 ---
 
-## Live Studio & Vulkan `v1.3.1` Visual Showcase
+## Live Studio & Vulkan `v1.4.0` Visual Showcase
 
 <table>
   <tr>
     <td align="center" width="50%">
+      <img src="docs/media/v14_infantry_mech_showcase.png" alt="v1.4.0 Live Vulkan 1.4 462-Unit Swarm Showcase — 300 Troopers, 12 Mech Walkers, 150 Vehicles, Contact AO & 8 Draw Calls" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.4.0</code> 462-Unit Swarm</strong> — <code>300</code> Animated Troopers (<code>32 px</code> Tier), <code>12</code> Mech Walkers (<code>Hip Bobbing</code>), <code>150</code> Vehicles, <code>16×16</code> Tile-Binned Shadows + Contact AO &amp; <strong><code>8</code> Draw Calls</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/v14_ai_diagnostic_sheet.png" alt="v1.4.0 2x2 AI Diagnostic Sheet — Final, 10-bit EntityID, RG16F Shadow+ContactAO, and 8/9 Reflections" width="100%" /><br />
+      <sub><strong><code>rig.capture_ai_diagnostic_sheet()</code> (2×2 QA PNG)</strong> — Final Composite · <code>10-bit</code> fp16-Safe EntityID · <code>RG16F</code> Sun+ContactAO Mask · <code>8/9</code> Animated Reflections</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <img src="docs/media/v131_battlefield_noon.png" alt="v1.3.1 Live Vulkan 1.4 Noon Showcase — Clustered Grass, Oklab Lighting, 8/9 Reflections & Micro-Greebled Factory" width="100%" /><br />
-      <sub><strong>Godot 4.4.1 Vulkan <code>v1.3.1</code> Noon</strong> — Micro-Greebled <code>RG8</code> Factory, <code>8×8</code> Clustered Grass, <code>8/9</code> Gunship Reflection, Amphibious Waterline Clip &amp; <code>Oklab ΔL=0</code> Contrast (<code>0.190</code>)</sub>
+      <sub><strong>Godot 4.4.1 Vulkan Noon</strong> — Micro-Greebled <code>RG8</code> Factory, <code>8×8</code> Clustered Grass, <code>8/9</code> Gunship Reflection, Amphibious Waterline Clip &amp; <code>Oklab ΔL=0</code> Contrast (<code>0.190</code>)</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/media/v131_battlefield_dusk_damage.png" alt="v1.3.1 Live Vulkan 1.4 Dusk Torture Frame — 150 Units, 16 PointLights, Volumetric Damage, Smoke & 12 Draw Calls" width="100%" /><br />
-      <sub><strong>Godot 4.4.1 Vulkan <code>v1.3.1</code> Dusk Torture Frame</strong> — <code>150</code> Units, <code>16</code> PointLights, <code>4-Stage</code> Volumetric Damage + Buoyant Smoke, <code>6-DOF</code> Flying Turret Splash &amp; <code>12</code> Draw Calls</sub>
+      <sub><strong>Godot 4.4.1 Vulkan Dusk Torture Frame</strong> — <code>150</code> Units, <code>16</code> PointLights, <code>4-Stage</code> Volumetric Damage + Buoyant Smoke, <code>6-DOF</code> Flying Turret Splash &amp; <code>12</code> Draw Calls</sub>
     </td>
   </tr>
   <tr>
@@ -711,19 +796,19 @@ renderer.renderFrame({
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Python suites: .vsvox codec/DF/CLI/SDK/Oklab-parity + vscsg/1 inverse reconstruction (15 tests)
-python3 -m unittest tests/test_vsvox_contract.py tests/test_inverse_reconstruct.py -v
+# 1. Python suites: .vsvox codec/DF/CLI/SDK/Oklab + vscsg/1 inverse + v1.4.0 TLV ANIM/slices/API (20 tests)
+python3 -m unittest discover -s tests -p "test_*.py" -v
 
-# 2. Node.js WebGL2 math, LRU, Handback, 6-DOF Recoil, Shadows, Culling, 9/9 Icons & Oklab parity (8 tests)
+# 2. Node.js WebGL2 math, LRU, Handback, 6-DOF Recoil, Shadows, 9/9 Icons, Oklab & v1.4.0 TLV ANIM/32px/SB parity (9 tests)
 node --test tests/test_runtime_gl_math.mjs
 
 # 3. JS syntax validation across all runtime & frontend modules
 for f in runtime/*.js frontend/*.js; do node --check "$f" || exit 1; done
 
-# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Gates G1–G13 (headless)
+# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Gates G1–G14 (headless)
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
-# 5. Godot 4.4.1 Live Vulkan Forward+ Gates G1–G13 + G8/G11/G12/G13-VK (5-pass GPU timing, boiling, Oklab contrast & torture frame)
+# 5. Godot 4.4.1 Live Vulkan Forward+ Gates G1–G14 + G8/G11/G12/G13/G14-VK (462 units, 16x16 tiles, 10-bit EID, Contact AO & 0 leaked RIDs)
 xvfb-run -a env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json GODOT_SILENCE_ROOT_WARNING=1 \
   godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 ```
@@ -734,14 +819,15 @@ xvfb-run -a env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json GODOT_SILE
 
 ```text
 sprite_stack_studio/
-├── VERSION                                 # Single source of truth (1.3.1)
-├── cli.py                                  # Headless CLI: 4-view, import-vox, import-3d, install-sdk, build-csg, refine-ref
-├── server.py                               # FastAPI studio backend & REST API (/api/vsvox, upload, export, batch, projects)
+├── VERSION                                 # Single source of truth (1.4.0)
+├── cli.py                                  # Headless CLI: 4-view, import-vox, import-3d, import-slices (--watch), install-sdk, build-csg, refine-ref
+├── server.py                               # FastAPI studio backend & REST API (/api/vsvox, /api/import-slices, upload, export, batch, projects)
 ├── engine/
-│   ├── vsvox.py                            # Binary .vsvox v1 codec + build_vsvox_manifest (.vsvox.json)
+│   ├── vsvox.py                            # Binary .vsvox (VSVX v1 + TLV ANIM) codec + build_vsvox_manifest (.vsvox.json)
+│   ├── slice_importer.py                   # Unified Path A / Aseprite / PNG strip -> .vsvox compiler (Modes A/B/C + --watch)
 │   ├── distance_field.py                   # Exact 3D Chebyshev L∞ distance field (0 error vs brute force)
 │   ├── materials.py                        # 16-entry MaterialLUT + octahedral 8+8-bit normal encoding
-│   ├── csg_voxel.py                        # vscsg/1 parametric CSG compiler, validator, 8 primitives & .vsvox encoder
+│   ├── csg_voxel.py                        # vscsg/1 parametric CSG + kinematic clips[] compiler, validator & .vsvox encoder
 │   ├── inverse_ref.py                      # Grid-Phase scale, thin-safe outline strip, OBB 3D DDA, fitting, de-lighting & critic sheet
 │   ├── splitter.py                         # Articulated part splitting + solid-hull direct_contact roof inpainting
 │   ├── pipeline.py, vox_importer.py, ...   # 4-view, MagicaVoxel .vox, and 3D .glb voxelization pipelines
@@ -758,17 +844,17 @@ sprite_stack_studio/
 │   ├── README_GODOT4.md                    # Bilingual (EN/AR) Godot 4 Path A & Path B integration guide
 │   ├── SpriteStack2D.gd, sprite_stack.gdshader # Path A 2D sprite-stack adapter
 │   ├── voxel_path_b/                       # Self-contained Drop-In Godot 4.3+ Path B SDK!
-│   │   ├── LLM_CONTRACT.md                 # Concise (127 lines) LLM-ready SDK spec & hard invariants
-│   │   ├── VoxelViewportRig.gd             # 0-Frame HDR EntityID + Texel-Snapped Sharp-Bilinear + Picking + GPU Timing + Audit
-│   │   ├── VoxelWorldBatch3D.gd            # Hybrid Impostor/OBB/Icon + 18-bit MODEL_MATRIX[2] + Lazy 7-bit EntityID + Sockets
+│   │   ├── LLM_CONTRACT.md                 # Concise (131 lines) LLM-ready SDK spec & hard invariants
+│   │   ├── VoxelViewportRig.gd             # 0-Frame HDR EntityID + Texel-Snapped Sharp-Bilinear + Lockstep Hash + 2x2 QA Sheet + GPU Timing
+│   │   ├── VoxelWorldBatch3D.gd            # Hybrid Impostor/OBB/Icon + 18-bit MODEL_MATRIX[2] + 10-bit EntityID + Clips/HipBob/Prewarm/Reload
 │   │   ├── VoxelEnvironmentModule.gd       # Optional Living Battlefield: Water 8/9 Refl, Waves, 8x8 Grass, GPU Particles & Lockstep
 │   │   ├── VoxelDebrisRig.gd               # Lockstep 6-DOF Detached Turrets + Ref-Counted Wreck Cover + River Splashes
-│   │   ├── VoxelRDComputeBaker.gd + rd/    # 7 GLSL 450 Compute Shaders (Impostor, Shadow, Compose, EnvSurf/Wave, Particles, Outline)
-│   │   ├── VoxelOutlineCompositor.gd       # 1-DC Depth-Directed EntityID CompositorEffect (0 front-unit eating)
+│   │   ├── VoxelRDComputeBaker.gd + rd/    # 7 GLSL 450 Compute Shaders (Impostor, Shadow, 16x16 Tile Compose+ContactAO, Env, Particles, Outline)
+│   │   ├── VoxelOutlineCompositor.gd       # 1-DC Depth-Directed 10-bit EntityID CompositorEffect (0 front-unit eating)
 │   │   ├── VoxelAtlasLRU.gd, VoxelHandbackController.gd, VsvoxLoader.gd
 │   │   ├── HeightMapTerrain.gd, terrain_pixel.gdshader, ChassisSpringODE.gd
 │   │   └── *.gdshader                      # Impostor, Ray-March, EntityID, Strategic Icon, Water, Grass, Particle shaders
-│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + assets/ + Gates G1–G13 tests
+│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + 5 .vsvox assets + Gates G1–G14 tests
 ├── scripts/build_vertical_slice_assets.py  # Reproducible generator for Vertical Slice .vsvox assets
 ├── docs/
 │   ├── AI_MODEL_BUILDER_CONTRACT.md        # Concise (85 lines) LLM contract for vscsg/1 + build-csg / refine-ref

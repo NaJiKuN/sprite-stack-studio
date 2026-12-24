@@ -54,6 +54,11 @@ export class VoxelPathBStudioController {
       autoOrbit: false,
       flyGunship: false,
       teamPreset: 0, // 0=off, 1=cyan, 2=red, 3=gold
+      activeClip: "",
+      clipPlaying: true,
+      clipTime: 0,
+      manualFrameIdx: null,
+      maxFrames: 1,
     };
     this._activeDec = null;
 
@@ -145,6 +150,21 @@ export class VoxelPathBStudioController {
         <div style="display:flex;gap:4px;">
           <button id="pb-btn-fire" type="button" style="flex:1;background:#7c2d12;border:1px solid #ea580c;color:#ffedd5;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Fire 6-DOF Recoil</button>
           <button id="pb-btn-gunship" type="button" style="flex:1;background:#1e3a5f;border:1px solid #38bdf8;color:#e0f2fe;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">+ Fly Gunship</button>
+        </div>
+        <div style="display:flex;gap:4px;">
+          <button id="pb-btn-import-slices" type="button" style="flex:1;background:#312e81;border:1px solid #818cf8;color:#e0e7ff;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Import 2D Slices → .vsvox</button>
+          <input id="pb-input-slices" type="file" multiple accept=".png,.zip,image/png,application/zip" style="display:none;" />
+        </div>
+        <div id="pb-anim-bar" hidden style="border-top:1px solid #2b3442;padding-top:6px;display:flex;flex-direction:column;gap:4px;">
+          <div style="display:flex;align-items:center;gap:4px;">
+            <select id="pb-clip-sel" style="flex:1;background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10.5px;"></select>
+            <button id="pb-clip-play" type="button" style="background:#1e293b;border:1px solid #3b4656;color:#e2e8f0;border-radius:4px;padding:2px 7px;font-size:10px;cursor:pointer;">Pause</button>
+          </div>
+          <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span>Frame</span>
+            <input id="pb-clip-frame" type="range" min="0" max="0" step="1" value="0" style="flex:1;" />
+            <span id="pb-clip-frame-v" style="min-width:34px;text-align:right;">0/1</span>
+          </label>
         </div>
       </div>
     `;
@@ -238,6 +258,42 @@ export class VoxelPathBStudioController {
       e.target.style.borderColor = this.state.flyGunship ? "#2ee86c" : "#38bdf8";
     });
     q("pb-btn-snap").addEventListener("click", () => this.downloadOfflineSnapshot());
+    q("pb-btn-import-slices").addEventListener("click", () => {
+      const inp = q("pb-input-slices");
+      if (inp) { inp.value = ""; inp.click(); }
+    });
+    q("pb-input-slices").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length === 0) return;
+      const fd = new FormData();
+      for (const f of files) fd.append("files", f, f.name);
+      try {
+        const res = await fetch("/api/import-slices", { method: "POST", body: fd });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        if (data.vsvox_url) await this.setVsvoxUrl(data.vsvox_url);
+      } catch (err) {
+        console.warn("2D Slice import failed:", err);
+      }
+    });
+    q("pb-clip-sel").addEventListener("change", (e) => {
+      this.state.activeClip = e.target.value;
+      this.state.clipTime = 0;
+      this.state.manualFrameIdx = null;
+    });
+    q("pb-clip-play").addEventListener("click", (e) => {
+      this.state.clipPlaying = !this.state.clipPlaying;
+      if (this.state.clipPlaying) this.state.manualFrameIdx = null;
+      e.target.textContent = this.state.clipPlaying ? "Pause" : "Play";
+    });
+    q("pb-clip-frame").addEventListener("input", (e) => {
+      this.state.clipPlaying = false;
+      this.state.manualFrameIdx = Number(e.target.value);
+      const pbBtn = q("pb-clip-play");
+      if (pbBtn) pbBtn.textContent = "Play";
+      const fv = q("pb-clip-frame-v");
+      if (fv) fv.textContent = `${this.state.manualFrameIdx}/${this.state.maxFrames}`;
+    });
   }
 
   async ensureInit() {
@@ -262,11 +318,54 @@ export class VoxelPathBStudioController {
       const maxZ = Math.max(...dec.parts.map((p) => p.gridSize[2]), 16);
       const cutInput = this.rootEl.querySelector("#pb-cutz");
       if (cutInput) cutInput.max = String(maxZ);
+      this._syncClipBar(dec);
     } catch (err) {
       console.warn("Path B .vsvox load fallback:", err);
       this.assetId = "demo_tank";
       this._activeDec = null;
+      this._syncClipBar(null);
     }
+  }
+
+  _syncClipBar(dec) {
+    const bar = this.rootEl.querySelector("#pb-anim-bar");
+    const sel = this.rootEl.querySelector("#pb-clip-sel");
+    const slider = this.rootEl.querySelector("#pb-clip-frame");
+    const fv = this.rootEl.querySelector("#pb-clip-frame-v");
+    const clips = dec?.clips || [];
+    const maxF = dec ? Math.max(1, ...dec.parts.map((p) => p.frameCount || 1)) : 1;
+    this.state.maxFrames = maxF;
+    this.state.clipTime = 0;
+    this.state.manualFrameIdx = null;
+    this.state.clipPlaying = true;
+    const pbBtn = this.rootEl.querySelector("#pb-clip-play");
+    if (pbBtn) pbBtn.textContent = "Pause";
+
+    if (!bar) return;
+    if (clips.length === 0 && maxF <= 1) {
+      bar.hidden = true;
+      bar.style.display = "none";
+      this.state.activeClip = "";
+      return;
+    }
+    bar.hidden = false;
+    bar.style.display = "flex";
+    if (sel) {
+      sel.innerHTML = "";
+      const list = clips.length > 0 ? clips : [{ id: "all", start: 0, count: maxF, fps: 8 }];
+      for (const c of list) {
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = `${c.id} (${c.count}f · ${Math.round(c.fps || 8)}fps)`;
+        sel.appendChild(opt);
+      }
+      this.state.activeClip = list[0].id;
+    }
+    if (slider) {
+      slider.max = String(Math.max(0, maxF - 1));
+      slider.value = "0";
+    }
+    if (fv) fv.textContent = `0/${maxF}`;
   }
 
   async setActive(enabled) {
@@ -306,6 +405,9 @@ export class VoxelPathBStudioController {
     }
 
     this._animT += dt;
+    if (this.state.clipPlaying && this.state.maxFrames > 1) {
+      this.state.clipTime += dt;
+    }
     if (this.state.autoOrbit) this.state.camYawRad += dt * 0.55;
 
     let effPitchDeg = this.state.slopePitchDeg;
@@ -363,6 +465,11 @@ export class VoxelPathBStudioController {
         restackSpacing: this.state.restackSpacing,
         muzzleFlash: this.state.muzzleFlash,
         recoilByPart,
+        ...(this.state.maxFrames > 1
+          ? (this.state.manualFrameIdx !== null
+              ? { frameIdx: this.state.manualFrameIdx }
+              : { clip: this.state.activeClip, clipTime: this.state.clipTime })
+          : {}),
       },
     ];
 
@@ -438,7 +545,7 @@ export class VoxelPathBStudioController {
           mapEl.appendChild(cell);
         }
       }
-      const colors = { 0: "#1e293b", 64: "#0ea5e9", 96: "#10b981", 128: "#f59e0b", 192: "#f97316", 256: "#ef4444" };
+      const colors = { 0: "#1e293b", 32: "#a855f7", 64: "#0ea5e9", 96: "#10b981", 128: "#f59e0b", 192: "#f97316", 256: "#ef4444" };
       for (let i = 0; i < 16; i++) {
         const tier = sbs[i] || 0;
         const c = mapEl.children[i];

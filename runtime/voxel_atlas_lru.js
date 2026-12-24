@@ -18,7 +18,7 @@ export const SUPER_BLOCKS_PER_AXIS = ATLAS_PAGE_SIZE / SUPER_BLOCK_SIZE; // 4
 export const SUPER_BLOCKS_PER_PAGE = SUPER_BLOCKS_PER_AXIS * SUPER_BLOCKS_PER_AXIS; // 16
 export const TILE_GUTTER_PX = 1;
 
-export const SLAB_TIERS = Object.freeze([64, 96, 128, 192, 256]);
+export const SLAB_TIERS = Object.freeze([32, 64, 96, 128, 192, 256]);
 
 /**
  * Select the smallest fixed-tile slab tier that fits `(cellW + gutter, cellH + gutter)`.
@@ -51,7 +51,10 @@ export function quantizeFacingRad(relYawRad, facingCount = 48) {
  * Compute adaptive facing count from part bounding pixel radius (Phase 1.3):
  * `N = clamp(ceil(2π * R_px / 1.5), 32, 384)` or explicit tier (`48` moving / `384` static).
  */
-export function resolveFacingCount(partRadiusPx, isStaticBuilding = false, adaptive = false) {
+export function resolveFacingCount(partRadiusPx, isStaticBuilding = false, adaptive = false, isAnimated = false) {
+  if (isAnimated && !isStaticBuilding) {
+    return partRadiusPx <= 14.0 ? 16 : 24;
+  }
   if (!adaptive) return isStaticBuilding ? 384 : 48;
   const raw = Math.ceil((Math.PI * 2 * Math.max(4, partRadiusPx)) / 1.5);
   return Math.max(32, Math.min(384, raw));
@@ -162,6 +165,7 @@ export class BucketedAtlasLRU {
       culledStage2: 0,
       pagesAllocated: 0,
       superBlocksAllocated: 0,
+      superBlocksRecycled: 0,
     };
   }
 
@@ -186,17 +190,23 @@ export class BucketedAtlasLRU {
   /**
    * Build View-Relative Impostor cache key (independent of absolute camera yaw ψ!).
    */
-  static makeImpostorKey(assetId, partId, relFacingIdx, elevDeg) {
+  static makeImpostorKey(assetId, partId, relFacingIdx, elevDeg, stateId = 0) {
     const elevBucket = Math.round(elevDeg * 2); // 0.5 deg quantization
-    return `imp|${assetId}|${partId}|${relFacingIdx}|${elevBucket}`;
+    const st = stateId | 0;
+    return st === 0
+      ? `imp|${assetId}|${partId}|${relFacingIdx}|${elevBucket}`
+      : `imp|${assetId}|${partId}|${relFacingIdx}|${elevBucket}|f${st}`;
   }
 
   /**
    * Build Sun-Relative Shadow cache key (independent of absolute camera yaw ψ!).
    */
-  static makeShadowKey(assetId, partId, sunRelFacingIdx, sunElevDeg) {
+  static makeShadowKey(assetId, partId, sunRelFacingIdx, sunElevDeg, stateId = 0) {
     const elevBucket = Math.round(sunElevDeg); // 1 deg quantization
-    return `shd|${assetId}|${partId}|${sunRelFacingIdx}|${elevBucket}`;
+    const st = stateId | 0;
+    return st === 0
+      ? `shd|${assetId}|${partId}|${sunRelFacingIdx}|${elevBucket}`
+      : `shd|${assetId}|${partId}|${sunRelFacingIdx}|${elevBucket}|f${st}`;
   }
 
   _touchLRU(tierObj, node) {
@@ -238,17 +248,47 @@ export class BucketedAtlasLRU {
     if (!targetPage && this.pages.length < this.maxPages) {
       const pageId = this.pages.length;
       const gpuHandle = this._onCreatePage ? this._onCreatePage(pageId, ATLAS_PAGE_SIZE) : null;
-      const superBlocks = Array.from({ length: SUPER_BLOCKS_PER_PAGE }, () => ({ tier: 0 }));
+      const superBlocks = Array.from({ length: SUPER_BLOCKS_PER_PAGE }, () => ({ tier: 0, used: 0 }));
       targetPage = { id: pageId, gpuHandle, superBlocks };
       this.pages.push(targetPage);
       sbIndex = 0;
       this.stats.pagesAllocated = this.pages.length;
     }
 
+    // 3. v1.4.0 Atomic Super-Block Recycling: reclaim any completely empty (used === 0) SB from another tier!
+    let recycled = false;
+    if (!targetPage) {
+      for (let p = 0; p < this.pages.length; p++) {
+        const sbs = this.pages[p].superBlocks;
+        for (let s = 0; s < SUPER_BLOCKS_PER_PAGE; s++) {
+          if (sbs[s].tier !== 0 && sbs[s].tier !== tier && sbs[s].used === 0) {
+            const oldTier = sbs[s].tier;
+            const oldTierObj = this._tiers.get(oldTier);
+            if (oldTierObj) {
+              const before = oldTierObj.free.length;
+              oldTierObj.free = oldTierObj.free.filter(
+                (sl) => sl.pageId !== this.pages[p].id || sl.superBlockIdx !== s
+              );
+              const removed = before - oldTierObj.free.length;
+              oldTierObj.capacity = Math.max(0, oldTierObj.capacity - removed);
+            }
+            sbs[s].tier = 0;
+            targetPage = this.pages[p];
+            sbIndex = s;
+            recycled = true;
+            break;
+          }
+        }
+        if (targetPage) break;
+      }
+    }
+
     if (!targetPage || sbIndex < 0) return false;
 
     targetPage.superBlocks[sbIndex].tier = tier;
-    this.stats.superBlocksAllocated += 1;
+    targetPage.superBlocks[sbIndex].used = 0;
+    if (recycled) this.stats.superBlocksRecycled += 1;
+    else this.stats.superBlocksAllocated += 1;
 
     const sbCol = sbIndex % SUPER_BLOCKS_PER_AXIS;
     const sbRow = (sbIndex / SUPER_BLOCKS_PER_AXIS) | 0;
@@ -314,9 +354,11 @@ export class BucketedAtlasLRU {
     if (tierObj.free.length > 0) {
       slot = tierObj.free.pop();
       tierObj.count += 1;
+      this.pages[slot.pageId].superBlocks[slot.superBlockIdx].used += 1;
     } else if (this._allocateSuperBlockForTier(tier)) {
       slot = tierObj.free.pop();
       tierObj.count += 1;
+      this.pages[slot.pageId].superBlocks[slot.superBlockIdx].used += 1;
     } else if (tierObj.tail) {
       // O(1) LRU eviction inside the exact same tier -> 0% fragmentation!
       slot = tierObj.tail;
@@ -365,6 +407,29 @@ export class BucketedAtlasLRU {
     };
   }
 
+  invalidateKey(key) {
+    const slot = this._byKey.get(key);
+    if (!slot) return false;
+    const tierObj = this._tiers.get(slot.tier);
+    if (tierObj) {
+      this._unlinkLRU(tierObj, slot);
+      tierObj.free.push(slot);
+      tierObj.count = Math.max(0, tierObj.count - 1);
+    }
+    const sb = this.pages[slot.pageId]?.superBlocks?.[slot.superBlockIdx];
+    if (sb) sb.used = Math.max(0, sb.used - 1);
+    slot.key = null;
+    this._byKey.delete(key);
+    return true;
+  }
+
+  invalidatePart(assetId, partId) {
+    return (
+      this.invalidatePrefix(`imp|${assetId}|${partId}|`) +
+      this.invalidatePrefix(`shd|${assetId}|${partId}|`)
+    );
+  }
+
   invalidatePrefix(prefix) {
     let removed = 0;
     for (const [key, slot] of Array.from(this._byKey.entries())) {
@@ -375,6 +440,8 @@ export class BucketedAtlasLRU {
         tierObj.free.push(slot);
         tierObj.count = Math.max(0, tierObj.count - 1);
       }
+      const sb = this.pages[slot.pageId]?.superBlocks?.[slot.superBlockIdx];
+      if (sb) sb.used = Math.max(0, sb.used - 1);
       slot.key = null;
       this._byKey.delete(key);
       removed += 1;

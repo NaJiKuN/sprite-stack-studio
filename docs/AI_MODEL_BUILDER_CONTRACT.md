@@ -1,6 +1,6 @@
 # VoxelStack Studio — AI Model Builder Contract (`vscsg/1` + Inverse Ref)
 
-> **Goal:** Turn a single reference image into a **360°-consistent, 6-DOF articulated `.vsvox` + `.vsvox.json` + `.vscsg.json`** asset in `<= 2` VLM loops + `< 500 ms` NumPy parametric fitting.
+> **Goal:** Turn a single reference image, 2D slice strip, or procedural `vscsg/1` rig into a **360°-consistent, 6-DOF articulated (and optionally animated `TLV ANIM`) `.vsvox` + `.vsvox.json` + `.vscsg.json`** asset in `<= 2` VLM loops + `< 500 ms` NumPy parametric fitting.
 > **Division of Labor:** YOU author **semantic topology, hierarchy, and sockets** (`vscsg/1` JSON). Let **`cli.py build-csg --fit`** snap exact voxel dimensions numerically — NEVER try to count pixels manually or emit raw voxel arrays!
 
 ---
@@ -12,6 +12,7 @@
 3. **Per-Part Symmetry Only:** Set `"mirror_x": true` on symmetric hulls/turrets (`base_yaw_deg == 0`), and `"mirror_x": false` on asymmetric side radars or rotated turrets (`base_yaw_deg != 0`).
 4. **Always Tag Materials (`color_tag` / `material_id`):** Assign distinct `color_tag` strings (e.g. `"armor_light"`, `"treads"`, `"gunmetal"`, `"team_stripe"`) so Linear-RGB de-lighting separates steel armor from dark rubber treads cleanly (`0` track bleaching).
 5. **Define 3D `sockets[]` Upfront:** Attach `"muzzle_0"`, `"exhaust_l"`, `"headlight_l"` to the moving `parent_id` (e.g. `"gun"` for barrel recoil) so Godot 4 `resolve_sockets_world_vs()` works immediately.
+6. **Kinematic `clips[]` (`v1.4.0`):** Author volumetric infantry/mech animations declaratively via `clips[]` (`fps`, `loop`, `shadow_stride`, `frames[]` with `op_transforms` using `side: "left"|"right"` auto-split, `socket_deltas`, and parent `attach_deltas` for Hip Bobbing) — all frames pack automatically into one foot-anchored union box (`<= 30×30 px` for `32 px` infantry slab tier!).
 
 ---
 
@@ -77,9 +78,14 @@
    - Check `pass_gate` (`IoU >= 0.94` ortho / `>= 0.88` perspective, `floating_components == 0`).
    - Check Panel 4 (`360°: 0°/90°/180°/TOP`) to confirm zero cardboard overfit or distorted rear/side geometry.
    - If `pass_gate == false`, use `part_deltas` (`bbox_gap_px` + `horizontal_xy_fix` / `vertical_z_fix`) to refine topology once and re-run `--fit`.
-3. **Organic / `.glb` / `.vox` Path (Alternative):**
+3. **2D Sprite-Stacking Slices / Aseprite Live Authoring (`v1.4.0`):**
+   ```bash
+   python3 cli.py import-slices ./trooper_slices_dir --out ./out --watch
+   ```
+   *(Accepts Mode A Path A `metadata.json` bundles, Mode B raw PNG strips/grids with optional `_normal/_emissive/_team` sidecars, or Mode C named clip folders `idle.png / walk.png / fire.png / die.png` -> emits `VSVX v1 + TLV ANIM` `.vsvox` + `.vsvox.json` with `0` Path A duplication!)*
+4. **Organic / `.glb` / `.vox` Path (Alternative):**
    ```bash
    python3 cli.py refine-ref mesh.glb --ref ref.png --out ./out --mirror-x --split auto
    ```
    *(Supply `--split parts.json` for non-standard articulated hierarchies; `splitter.py` runs AFTER de-lighting to keep under-turret roofs spotless.)*
-4. **Verify Live Drop-In Readiness:** Load `<id>.vsvox` inside `VoxelViewportRig` and confirm `godot --headless --quit-after 3` reports `run_scene_audit()["ok"] == true` with `0` warnings.
+5. **Verify Live Drop-In Readiness:** Load `<id>.vsvox` inside `VoxelViewportRig` and confirm `godot --headless --quit-after 3` reports `run_scene_audit()["ok"] == true` with `0` warnings (or inspect `rig.capture_ai_diagnostic_sheet("diag.png")`).
