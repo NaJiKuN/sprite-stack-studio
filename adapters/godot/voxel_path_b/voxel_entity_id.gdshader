@@ -29,7 +29,8 @@ varying vec2 v_delta_screen;
 varying float v_pivot_depth;
 varying float v_z_min;
 varying flat float v_scale;
-varying float v_entity_id_norm;
+varying flat float v_entity_id_raw;
+varying flat int v_frame_z_offset;
 varying vec3 v_world_g;
 varying vec3 v_rot_c0;
 varying vec3 v_rot_c1;
@@ -41,7 +42,7 @@ varying vec3 v_part_origin_vs;
 varying float v_cutaway_z;
 
 ivec2 decode_grid_cell(ivec3 c) {
-	vec4 g = texelFetch(grid_tex3d, c, 0);
+	vec4 g = texelFetch(grid_tex3d, ivec3(c.x, c.y, c.z + v_frame_z_offset), 0);
 	int r = int(round(g.r * 255.0));
 	if (grid_mode == 0) {
 		int v16 = r | (int(round(g.g * 255.0)) << 8);
@@ -55,9 +56,9 @@ ivec2 decode_grid_cell(ivec3 c) {
 }
 
 void vertex() {
-	// Packed 20-float MultiMesh convention:
-	// - Impostor: INSTANCE_CUSTOM = (uv_min_x, uv_min_y, uv_w, uv_h), COLOR.a encodes packed entityId / 255.0
-	// - OBB:      INSTANCE_CUSTOM = (entity_id_norm, cutaway_z, restack_spacing, ease)
+	// Packed 20-float MultiMesh convention (v1.4.0):
+	// - Impostor: INSTANCE_CUSTOM = (uv_min_x, uv_min_y, ±uv_w, uv_h), COLOR.a = raw 11-bit code (slot10 | sel<<10 in 0..2047)
+	// - OBB:      INSTANCE_CUSTOM = (code11_raw, cutaway_z, restack_spacing, (code9 | frame_idx6<<9)*4 + hb_ease)
 	if (is_impostor) {
 		vec2 cell_uv = vec2(UV.x, 1.0 - UV.y);
 		v_uv = INSTANCE_CUSTOM.xy + cell_uv * vec2(abs(INSTANCE_CUSTOM.z), INSTANCE_CUSTOM.w);
@@ -65,7 +66,8 @@ void vertex() {
 		float q_h = length(MODEL_MATRIX[1].xyz);
 		v_scale = max(1e-4, q_w / max(1e-4, abs(INSTANCE_CUSTOM.z) * 2048.0));
 		v_delta_screen = vec2(VERTEX.x * q_w, VERTEX.y * q_h);
-		v_entity_id_norm = COLOR.a;
+		v_entity_id_raw = COLOR.a;
+		v_frame_z_offset = 0;
 		vec3 g_orig = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 		vec3 vs_orig = vec3(g_orig.x, g_orig.z, g_orig.y);
 		v_pivot_depth = dot(vs_orig - cam_center_vs, cam_to_cam_vs);
@@ -80,7 +82,10 @@ void vertex() {
 		mat3 inv_rot = inverse(rot_vs);
 		v_rot_c0 = rot_vs[0]; v_rot_c1 = rot_vs[1]; v_rot_c2 = rot_vs[2];
 		v_inv_c0 = inv_rot[0]; v_inv_c1 = inv_rot[1]; v_inv_c2 = inv_rot[2];
-		v_entity_id_norm = INSTANCE_CUSTOM.x;
+		v_entity_id_raw = INSTANCE_CUSTOM.x;
+		int micro15 = max(0, int(floor(INSTANCE_CUSTOM.w * 0.25 + 1e-4)));
+		int frame_idx6 = (micro15 >> 9) & 63;
+		v_frame_z_offset = frame_idx6 * grid_dims.z;
 		v_cutaway_z = INSTANCE_CUSTOM.y;
 		v_scale = 1.0;
 	}
@@ -200,5 +205,12 @@ void fragment() {
 		float u_depth = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
 		DEPTH = u_reversed_z ? (1.0 - u_depth) : u_depth;
 	}
-	ALBEDO = vec3(v_entity_id_norm, 0.0, 0.0);
+	int code11 = clamp(int(round(v_entity_id_raw)), 0, 2047);
+	int slot10 = code11 & 1023;
+	int sel = (code11 >> 10) & 1;
+	ALBEDO = vec3(
+		float((slot10 & 127) | (sel << 7)) / 255.0,
+		float((slot10 >> 7) & 7) / 255.0,
+		0.0
+	);
 }

@@ -20,8 +20,8 @@ const INSTANCE_STRIDE_FLOATS := 20 # 12 Transform3D + 4 Color + 4 CustomData
 const MAIN_SCENE_LAYER_MASK := 1        # Visual Layer 1 (bit 0)
 const ENTITY_ID_LAYER_MASK := 2         # Visual Layer 2 (bit 1)
 const WATER_REFLECTION_LAYER_MASK := 4  # Visual Layer 3 (bit 2)
-const ENTITY_ID_MAX_SLOTS := 127
-const ENTITY_ID_SELECT_BIT := 128
+const ENTITY_ID_MAX_SLOTS := 1023       # 10-bit fp16-safe slots [1..1023]
+const ENTITY_ID_SELECT_BIT := 1024      # bit 10 -> total code in [0..2047] (0 ULP in fp16 & fp32!)
 const Z_LOCAL_BIAS := -128.0 # 12-bit height covers [-128.0 .. +383.75] voxels at 0.125 step
 
 # Phase 4A: 9/9 Strategic Zoom Icon Melt contract (shared bit-for-bit with WebGL2 runtime!)
@@ -53,9 +53,12 @@ var _assets: Dictionary = {}          # asset_id -> decoded Vsvox dict
 var _obb_batches: Dictionary = {}     # "asset_id|part_idx" -> { mmi, mmi_id, mm, mat, mat_id }
 var _imp_batches: Dictionary = {}     # page_id -> { mmi, mmi_id, mm, mat, mat_id }
 var _warned_keys: Dictionary = {}     # warn_key -> message (warn-once debug diagnostics)
-var _eid_slot_by_ent: Dictionary = {} # ent_id_str -> 7-bit slot (1..127)
+var _eid_slot_by_ent: Dictionary = {} # ent_id_str -> 10-bit slot (1..1023)
 var _eid_last_seen_t: Dictionary = {} # ent_id_str -> handback sim_time
-var _eid_free_slots: Array[int] = []  # deterministic free-list stack (pops 1..127)
+var _eid_next_slot: int = 1           # O(1) bump allocator (0 prefill loop!)
+var _eid_recycled_slots: Array[int] = []
+var _imp_miss_first_frame: Dictionary = {} # imp_key -> first-seen frame idx (2 FIFO anti-starvation!)
+var _frame_counter: int = 0
 var _prune_accum_sec: float = 0.0
 
 var _raymarch_shader: Shader = null
@@ -84,9 +87,8 @@ func _init() -> void:
 	impostor_lru = _VoxelAtlasLRU.new(4, 8, 1.5, Callable(self, "_on_create_impostor_page"))
 	shadow_lru = _VoxelAtlasLRU.new(1, 16, 1.0)
 	handback = _VoxelHandback.new()
-	_eid_free_slots.resize(ENTITY_ID_MAX_SLOTS)
-	for s in range(ENTITY_ID_MAX_SLOTS):
-		_eid_free_slots[s] = ENTITY_ID_MAX_SLOTS - s # pop_back() hands out 1, 2, 3...
+	_eid_next_slot = 1
+	_eid_recycled_slots.clear()
 
 
 func _ready() -> void:
@@ -101,6 +103,11 @@ func _ready() -> void:
 
 func _exit_tree() -> void:
 	if rd_baker != null:
+		rd_baker.cleanup()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE and rd_baker != null:
 		rd_baker.cleanup()
 
 
@@ -206,15 +213,16 @@ static func pack_impostor_micro_code(
 	return yaw384 | (aux_mode << 9) | (aux_pay << 10) | (dmg_q << 16)
 
 
-## Pack 9-bit OBB micro_code + hb_ease into `INSTANCE_CUSTOM.w = float(code9) * 4.0 + clamp(hb_ease, 0, 1)`.
-## Layout: aux_mode(0) | aux_payload(1..6) | damage_q(7..8) -> max 2,045 (0 ULP in float32, backward-compat at code == 0!).
+## Pack 15-bit OBB micro_code + hb_ease into `INSTANCE_CUSTOM.w = float(code15) * 4.0 + clamp(hb_ease, 0, 1)`.
+## Layout: aux_mode(0) | aux_payload(1..6) | damage_q(7..8) | frame_idx6(9..14) -> max 131,069 (0 ULP in float32!).
 static func pack_obb_micro_custom_w(
 	hb_ease: float,
 	tread_en: bool,
 	tread_phase: float,
 	rotor_blur: float,
 	mid_z_rel: float,
-	damage_level: float = 0.0
+	damage_level: float = 0.0,
+	frame_idx: int = 0
 ) -> float:
 	var rb: int = clampi(int(round(clampf(rotor_blur, 0.0, 1.0) * 15.0)), 0, 15)
 	var aux_mode: int = 1 if rb > 0 else 0
@@ -227,13 +235,26 @@ static func pack_obb_micro_custom_w(
 		var mzb: int = encode_tread_mid_z_bin(mid_z_rel)
 		aux_pay = ten | (tph << 1) | (mzb << 3)
 	var dmg_q: int = clampi(int(round(clampf(damage_level, 0.0, 1.0) * 3.0)), 0, 3)
-	var code9: int = aux_mode | (aux_pay << 1) | (dmg_q << 7)
-	return float(code9) * 4.0 + clampf(hb_ease, 0.0, 1.0)
+	var f6: int = frame_idx & 63
+	var code15: int = aux_mode | (aux_pay << 1) | (dmg_q << 7) | (f6 << 9)
+	return float(code15) * 4.0 + clampf(hb_ease, 0.0, 1.0)
+
+
+## Deterministic Lockstep frame resolver for an entity dict (supports clip+clip_time OR explicit frame_idx).
+static func resolve_entity_frame_info(decoded: Dictionary, entity: Dictionary) -> Dictionary:
+	if entity.has("frame_idx"):
+		var fi: int = int(entity["frame_idx"])
+		var sfi: int = int(entity.get("shadow_frame_idx", fi))
+		return {"frame_idx": fi, "shadow_frame_idx": sfi, "shadow_stride": 1, "clip_id": str(entity.get("clip", ""))}
+	var clips_arr: Array = decoded.get("clips", [])
+	if entity.has("clip") or not clips_arr.is_empty():
+		return _VsvoxLoader.resolve_clip_frame(decoded, str(entity.get("clip", "")), float(entity.get("clip_time", 0.0)))
+	return {"frame_idx": 0, "shadow_frame_idx": 0, "shadow_stride": 1, "clip_id": ""}
 
 
 ## Resolve full multi-level 6-DOF part hierarchy for an entity dict.
-## Supports `part_poses` (incl. `linear_offset_vs`), `recoil_by_part`, `only_part_id` (detached 6-DOF parts),
-## and `hidden_parts` (omitting blown-off parts on wrecks while keeping remaining parts anchored).
+## Supports `part_poses` (incl. `linear_offset_vs` & per-part `frame_idx`), `recoil_by_part`, `only_part_id`,
+## `hidden_parts`, and v1.4.0 `Sparse Attach Deltas` (`Hip Bobbing`) with safe `posmod` clamping against `--watch`.
 static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> Array[Dictionary]:
 	var parts: Array = decoded.get("parts", [])
 	var n: int = parts.size()
@@ -251,11 +272,19 @@ static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> A
 	for hp in hidden_arr:
 		hidden_set[str(hp)] = true
 
+	var finfo: Dictionary = resolve_entity_frame_info(decoded, entity)
+	var ent_f: int = int(finfo["frame_idx"])
+	var ent_sf: int = int(finfo["shadow_frame_idx"])
+	var ad_map: Dictionary = decoded.get("attach_delta_map", {})
+
 	var out: Array[Dictionary] = []
 	for pi in range(n):
 		var p: Dictionary = parts[pi]
 		var pid: String = str(p["id"])
 		var pose: Dictionary = part_poses.get(pid, {})
+		var p_fc: int = maxi(1, int(p.get("frame_count", 1)))
+		var p_frame: int = posmod(int(pose.get("frame_idx", ent_f)), p_fc) if p_fc > 1 else 0
+		var p_sframe: int = posmod(int(pose.get("shadow_frame_idx", ent_sf)), p_fc) if p_fc > 1 else 0
 
 		if not only_part_id.is_empty():
 			if pid != only_part_id:
@@ -270,6 +299,8 @@ static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> A
 				"part": p,
 				"part_idx": pi,
 				"pose": pose,
+				"frame_idx": p_frame,
+				"shadow_frame_idx": p_sframe,
 				"world_pos": root_pos + lin_off_s,
 				"world_quat": q_single,
 				"world_yaw_rad": ypr_s.x,
@@ -281,9 +312,11 @@ static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> A
 		var pidx: int = int(p.get("parent_idx", -1))
 		var p_pos: Vector3 = root_pos
 		var p_q: Quaternion = root_q
+		var parent_frame: int = 0
 		if pidx >= 0 and pidx < pi and not full_resolved[pidx].is_empty():
 			p_pos = full_resolved[pidx]["world_pos"]
 			p_q = full_resolved[pidx]["world_quat"]
+			parent_frame = int(full_resolved[pidx]["frame_idx"])
 
 		var q_world: Quaternion
 		if pose.has("world_quat_vs"):
@@ -299,6 +332,12 @@ static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> A
 			q_world = (p_q * q_loc).normalized()
 
 		var att: Vector3 = (p["attach_xyz"] as Vector3) * sc
+		# v1.4.0 Hip Bobbing: apply sparse per-parent-frame attach delta in parent local space!
+		if pidx >= 0 and parent_frame > 0 and not ad_map.is_empty():
+			var ad_key: int = (pi << 16) | parent_frame
+			if ad_map.has(ad_key):
+				att += (ad_map[ad_key]["delta_xyz"] as Vector3) * sc
+
 		var rec_local := Vector3.ZERO
 		if recoil_map.has(pid):
 			var rec_v = recoil_map[pid]
@@ -315,6 +354,8 @@ static func resolve_hierarchy_6dof(decoded: Dictionary, entity: Dictionary) -> A
 			"part": p,
 			"part_idx": pi,
 			"pose": pose,
+			"frame_idx": p_frame,
+			"shadow_frame_idx": p_sframe,
 			"world_pos": w_pos,
 			"world_quat": q_world,
 			"world_yaw_rad": ypr.x,
@@ -407,15 +448,42 @@ static func push_multimesh_buffer_20f(mm: MultiMesh, count: int, buf: PackedFloa
 		RenderingServer.multimesh_set_buffer(mm.get_rid(), buf)
 
 
-static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: float, elev_rad: float, use_rotor_sweep: bool = false) -> Dictionary:
+## Compute strict integer local centering offset `c_loc = floor(center(frame_bounds[f]) - pivot)`
+## so small/animated parts (trooper, gun barrels) pack 100% into the 32 px slab tier with 0.0000 DEPTH drift!
+## Forced to Vector3.ZERO for spinning rotors so the rotor_blur disc never shifts off its shaft.
+static func compute_part_frame_c_loc(p: Dictionary, can_dz: float, frame_idx: int = 0, use_rotor_sweep: bool = false) -> Vector3:
+	if use_rotor_sweep:
+		return Vector3.ZERO
+	var gsz: Vector3i = p["grid_size"]
+	var piv: Vector3 = p["pivot_xyz"]
+	var fbounds: Array = p.get("frame_bounds", [])
+	var fb: Array = [0, 0, 0, gsz.x, gsz.y, gsz.z]
+	if frame_idx >= 0 and frame_idx < fbounds.size():
+		fb = fbounds[frame_idx]
+	var cx: float = 0.5 * float(int(fb[0]) + int(fb[3]))
+	var cy: float = 0.5 * float(int(fb[1]) + int(fb[4]))
+	var cz: float = 0.5 * float(int(fb[2]) + int(fb[5])) * can_dz
+	return Vector3(floor(cx - piv.x), floor(cy - piv.y), floor(cz - piv.z * can_dz))
+
+
+static func build_part_frame_c_loc_array(p: Dictionary, can_dz: float, use_rotor_sweep: bool = false) -> Array[Vector3]:
+	var arr: Array[Vector3] = []
+	arr.resize(64)
+	var fc: int = mini(64, maxi(1, int(p.get("frame_count", 1))))
+	for f in range(64):
+		arr[f] = compute_part_frame_c_loc(p, can_dz, f, use_rotor_sweep) if f < fc else Vector3.ZERO
+	return arr
+
+
+static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: float, elev_rad: float, use_rotor_sweep: bool = false, frame_idx: int = 0) -> Dictionary:
 	var gsz: Vector3i = p["grid_size"]
 	var piv: Vector3 = p["pivot_xyz"]
 	var sin_e: float = sin(elev_rad)
 	var cos_e: float = cos(elev_rad)
-	var zs: Array[float] = [-piv.z * can_dz, (float(gsz.z) - piv.z) * can_dz]
 	if use_rotor_sweep:
+		var zs_r: Array[float] = [-piv.z * can_dz, (float(gsz.z) - piv.z) * can_dz]
 		var r_sweep: float = compute_part_rotor_sweep_radius(p)
-		var z_ext: float = maxf(absf(zs[0]), absf(zs[1]))
+		var z_ext: float = maxf(absf(zs_r[0]), absf(zs_r[1]))
 		var half_x_r: float = ceil(r_sweep) + 2.0
 		var half_y_r: float = ceil(r_sweep * sin_e + z_ext * cos_e) + 2.0
 		return {
@@ -423,11 +491,18 @@ static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: f
 			"cell_h": maxi(4, int(half_y_r * 2.0)),
 			"center_x": half_x_r,
 			"center_y": half_y_r,
+			"c_loc": Vector3.ZERO,
 		}
+	var fbounds: Array = p.get("frame_bounds", [])
+	var fb: Array = [0, 0, 0, gsz.x, gsz.y, gsz.z]
+	if frame_idx >= 0 and frame_idx < fbounds.size():
+		fb = fbounds[frame_idx]
+	var c_loc: Vector3 = compute_part_frame_c_loc(p, can_dz, frame_idx, false)
 	var cy: float = cos(rel_yaw_rad)
 	var sy: float = sin(rel_yaw_rad)
-	var xs: Array[float] = [-piv.x, float(gsz.x) - piv.x]
-	var ys: Array[float] = [-piv.y, float(gsz.y) - piv.y]
+	var xs: Array[float] = [float(int(fb[0])) - piv.x - c_loc.x, float(int(fb[3])) - piv.x - c_loc.x]
+	var ys: Array[float] = [float(int(fb[1])) - piv.y - c_loc.y, float(int(fb[4])) - piv.y - c_loc.y]
+	var zs: Array[float] = [(float(int(fb[2])) - piv.z) * can_dz - c_loc.z, (float(int(fb[5])) - piv.z) * can_dz - c_loc.z]
 	var min_x: float = 1e9; var max_x: float = -1e9
 	var min_y: float = 1e9; var max_y: float = -1e9
 	for lx in xs:
@@ -441,8 +516,6 @@ static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: f
 				if sx > max_x: max_x = sx
 				if sy_p < min_y: min_y = sy_p
 				if sy_p > max_y: max_y = sy_p
-	# Symmetric pivot-centered cell guarantees quad origin == part world pivot identically
-	# while fitting standard RTS parts (incl. off-center barrels) inside the same slab tier.
 	var half_x: float = ceil(maxf(absf(min_x), absf(max_x))) + 2.0
 	var half_y: float = ceil(maxf(absf(min_y), absf(max_y))) + 2.0
 	var cw: int = maxi(4, int(half_x * 2.0))
@@ -452,19 +525,24 @@ static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: f
 		"cell_h": ch,
 		"center_x": half_x,
 		"center_y": half_y,
+		"c_loc": c_loc,
 	}
 
 
-static func compute_sun_shadow_bounds(p: Dictionary, can_dz: float, sun_rel_yaw_rad: float, sun_elev_rad: float) -> Dictionary:
+static func compute_sun_shadow_bounds(p: Dictionary, can_dz: float, sun_rel_yaw_rad: float, sun_elev_rad: float, frame_idx: int = 0) -> Dictionary:
 	var gsz: Vector3i = p["grid_size"]
 	var piv: Vector3 = p["pivot_xyz"]
+	var fbounds: Array = p.get("frame_bounds", [])
+	var fb: Array = [0, 0, 0, gsz.x, gsz.y, gsz.z]
+	if frame_idx >= 0 and frame_idx < fbounds.size():
+		fb = fbounds[frame_idx]
 	var el: float = clampf(sun_elev_rad, deg_to_rad(28.0), deg_to_rad(85.0))
 	var cot_el: float = cos(el) / sin(el)
 	var cy: float = cos(sun_rel_yaw_rad)
 	var sy: float = sin(sun_rel_yaw_rad)
-	var xs: Array[float] = [-piv.x, float(gsz.x) - piv.x]
-	var ys: Array[float] = [-piv.y, float(gsz.y) - piv.y]
-	var zs: Array[float] = [-piv.z * can_dz, (float(gsz.z) - piv.z) * can_dz]
+	var xs: Array[float] = [float(int(fb[0])) - piv.x, float(int(fb[3])) - piv.x]
+	var ys: Array[float] = [float(int(fb[1])) - piv.y, float(int(fb[4])) - piv.y]
+	var zs: Array[float] = [(float(int(fb[2])) - piv.z) * can_dz, (float(int(fb[5])) - piv.z) * can_dz]
 	var min_u: float = 1e9; var max_u: float = -1e9
 	var min_v: float = 1e9; var max_v: float = -1e9
 	for lx in xs:
@@ -702,20 +780,25 @@ func _validate_entity_part_keys(aid: String, decoded: Dictionary, ent: Dictionar
 			_warn_once("recoil_part|%s|%s" % [aid, ks], "Unknown part_id '%s' in recoil_by_part for asset '%s'. Valid part_ids: %s" % [ks, aid, valid_str])
 
 
-## Lazy collision-free 7-bit Slot Free-List (1..127) + 1-bit Select (bit 7 = 128).
-## Only called AFTER at least one part of the entity passes Frustum Culling!
-func _acquire_entity_id_byte(ent_id_str: String, selected: bool, overflow_box: Array) -> int:
+## Lazy collision-free 10-bit fp16-safe Slot Pool (1..1023) + 1-bit Select (bit 10 = 1024).
+## O(1) bump + recycle stack (0 prefill loop); ONLY called AFTER a part passes Frustum Culling!
+func _acquire_entity_id_code11(ent_id_str: String, selected: bool, overflow_box: Array) -> int:
 	var now_t: float = float(handback.get_sim_time())
 	var slot: int
 	if _eid_slot_by_ent.has(ent_id_str):
 		slot = int(_eid_slot_by_ent[ent_id_str])
 		_eid_last_seen_t[ent_id_str] = now_t
-	elif not _eid_free_slots.is_empty():
-		slot = int(_eid_free_slots.pop_back())
+	elif not _eid_recycled_slots.is_empty():
+		slot = int(_eid_recycled_slots.pop_back())
+		_eid_slot_by_ent[ent_id_str] = slot
+		_eid_last_seen_t[ent_id_str] = now_t
+	elif _eid_next_slot <= ENTITY_ID_MAX_SLOTS:
+		slot = _eid_next_slot
+		_eid_next_slot += 1
 		_eid_slot_by_ent[ent_id_str] = slot
 		_eid_last_seen_t[ent_id_str] = now_t
 	else:
-		# Graceful fallback when >127 distinct units are simultaneously visible (non-owned slot)
+		# Graceful fallback when >1,023 distinct units are simultaneously visible
 		slot = (absi(ent_id_str.hash()) % ENTITY_ID_MAX_SLOTS) + 1
 		overflow_box[0] = int(overflow_box[0]) + 1
 	return slot | (ENTITY_ID_SELECT_BIT if selected else 0)
@@ -732,7 +815,7 @@ func prune_entity_id_slots(max_idle_sec: float = 2.0) -> int:
 		var freed_slot: int = int(_eid_slot_by_ent[k])
 		_eid_slot_by_ent.erase(k)
 		_eid_last_seen_t.erase(k)
-		_eid_free_slots.append(freed_slot)
+		_eid_recycled_slots.append(freed_slot)
 	return to_erase.size()
 
 
@@ -740,10 +823,18 @@ func get_allocated_eid_count() -> int:
 	return _eid_slot_by_ent.size()
 
 
-func get_entity_id_byte(ent_id_str: String, selected: bool = false) -> int:
+func get_entity_id_code11(ent_id_str: String, selected: bool = false) -> int:
 	if not _eid_slot_by_ent.has(ent_id_str):
 		return 0
 	return int(_eid_slot_by_ent[ent_id_str]) | (ENTITY_ID_SELECT_BIT if selected else 0)
+
+
+## Backward-compatible R-channel byte accessor (identical to G8-VK for slots 1..127!).
+func get_entity_id_byte(ent_id_str: String, selected: bool = false) -> int:
+	if not _eid_slot_by_ent.has(ent_id_str):
+		return 0
+	var slot10: int = int(_eid_slot_by_ent[ent_id_str])
+	return (slot10 & 127) | (128 if selected else 0)
 
 
 ## Exact cumulative multi-level hierarchy bounds (`hull -> turret -> tall radar` + centered `piv.z > 0`).
@@ -815,6 +906,7 @@ func get_asset_schema(asset_id: String) -> Dictionary:
 			"grid_size": p["grid_size"],
 			"pivot_xyz": p["pivot_xyz"],
 			"attach_xyz": p["attach_xyz"],
+			"frame_count": int(p.get("frame_count", 1)),
 			"grid_mode": "RGBA8" if int(p.get("grid_mode", 0)) == 1 else "RG8",
 			"caster_layer_default": int(p.get("caster_layer_default", 0)),
 		})
@@ -828,6 +920,9 @@ func get_asset_schema(asset_id: String) -> Dictionary:
 			"kind": str(s["kind"]),
 			"fire_group": str(s["fire_group"]),
 		})
+	var clip_ids: Array[String] = []
+	for c in decoded.get("clips", []):
+		clip_ids.append(str(c["id"]))
 	return {
 		"asset_id": asset_id,
 		"canonical_size": decoded.get("canonical_size", Vector3i.ZERO),
@@ -841,7 +936,192 @@ func get_asset_schema(asset_id: String) -> Dictionary:
 		"parts": parts_info,
 		"socket_ids": socket_ids,
 		"sockets": sockets_info,
+		"clip_ids": clip_ids,
+		"clips": decoded.get("clips", []),
 	}
+
+
+## Live Hot-Reload for `--watch` 2D-to-3D authoring: bypasses VsvoxLoader cache, invalidates LRU pages,
+## clears matching Handback states, and updates ALL THREE OBB materials (`mat`, `mat_id`, `mat_refl`),
+## `box.size`, `frame_c_loc`, and `_cached_bounds` with zero stale textures or OOB crashes!
+func reload_vsvox_asset(asset_id: String, path: String) -> Dictionary:
+	var decoded: Dictionary = _VsvoxLoader.load_vsvox(path, true, false)
+	if decoded.is_empty():
+		return {}
+	var pid_list: Array[String] = []
+	var pid_set: Dictionary = {}
+	for p in decoded.get("parts", []):
+		var pid: String = str(p["id"])
+		pid_list.append(pid)
+		pid_set[pid] = true
+	decoded["_part_ids"] = pid_list
+	decoded["_part_id_set"] = pid_set
+	decoded["_cached_bounds"] = _compute_asset_bounds(decoded)
+	_assets[asset_id] = decoded
+
+	impostor_lru.invalidate_prefix("imp|%s|" % asset_id)
+	shadow_lru.invalidate_prefix("shd|%s|" % asset_id)
+	# Clear pending miss trackers & handback states for reloaded parts
+	var to_drop_miss: Array = []
+	var imp_pref := "imp|%s|" % asset_id
+	for mk in _imp_miss_first_frame.keys():
+		if str(mk).begins_with(imp_pref):
+			to_drop_miss.append(mk)
+	for mk in to_drop_miss:
+		_imp_miss_first_frame.erase(mk)
+	for pid in pid_list:
+		handback.erase_prefix("|" + pid)
+
+	var parts: Array = decoded.get("parts", [])
+	var can_dz: float = float(decoded.get("canonical_dz", 1.0))
+	var mat_lut: Array = decoded.get("material_lut", [])
+
+	# Remove extra OBB batches if reloaded asset has fewer parts
+	var prefix_b := "%s|" % asset_id
+	var stale_keys: Array[String] = []
+	for bk in _obb_batches.keys():
+		if str(bk).begins_with(prefix_b):
+			var p_str: String = str(bk).substr(prefix_b.length())
+			if int(p_str) >= parts.size():
+				stale_keys.append(str(bk))
+	for sk in stale_keys:
+		var old_rec: Dictionary = _obb_batches[sk]
+		for nk in ["mmi", "mmi_id", "mmi_refl"]:
+			if old_rec.get(nk, null) != null and is_instance_valid(old_rec[nk]):
+				(old_rec[nk] as Node).queue_free()
+		_obb_batches.erase(sk)
+
+	# Refresh all existing OBB batches across ALL THREE materials (`mat`, `mat_id`, `mat_refl`)
+	for pi in range(parts.size()):
+		var bkey := "%s|%d" % [asset_id, pi]
+		if not _obb_batches.has(bkey):
+			continue
+		var rec: Dictionary = _obb_batches[bkey]
+		var p: Dictionary = parts[pi]
+		var gsz: Vector3i = p["grid_size"]
+		var piv: Vector3 = p["pivot_xyz"]
+		var is_z_rotor: bool = is_part_z_rotor(p) or bool(rec.get("is_rotor_sweep", false))
+		var r_sweep: float = compute_part_rotor_sweep_radius(p) if is_z_rotor else 0.0
+		var box_offset_gd: Vector3
+		var box: BoxMesh = rec["box"]
+		if is_z_rotor:
+			box_offset_gd = Vector3(0.0, (float(gsz.z) * 0.5 - piv.z) * can_dz, 0.0)
+			box.size = Vector3(2.0 * r_sweep, maxf(float(gsz.z) * can_dz, 4.0), 2.0 * r_sweep)
+		else:
+			box_offset_gd = Vector3(
+				float(gsz.x) * 0.5 - piv.x,
+				(float(gsz.z) * 0.5 - piv.z) * can_dz,
+				float(gsz.y) * 0.5 - piv.y
+			)
+			box.size = Vector3(float(gsz.x), float(gsz.z) * can_dz, float(gsz.y))
+		var fc_arr: Array[Vector3] = build_part_frame_c_loc_array(p, can_dz, is_z_rotor)
+		var intr_v := Vector3(p["interior_rgb"].r, p["interior_rgb"].g, p["interior_rgb"].b)
+
+		for mkey in ["mat", "mat_refl"]:
+			var sm: ShaderMaterial = rec.get(mkey, null)
+			if sm == null:
+				continue
+			sm.set_shader_parameter("grid_tex3d", p["grid_tex3d"])
+			sm.set_shader_parameter("skin_tex0", p["skin_tex0"])
+			sm.set_shader_parameter("skin_tex1", p["skin_tex1"])
+			sm.set_shader_parameter("grid_mode", int(p["grid_mode"]))
+			sm.set_shader_parameter("grid_dims", gsz)
+			sm.set_shader_parameter("pivot_grid", piv)
+			sm.set_shader_parameter("box_center_offset_gd", box_offset_gd)
+			sm.set_shader_parameter("canonical_dz", can_dz)
+			sm.set_shader_parameter("interior_rgb", intr_v)
+			sm.set_shader_parameter("u_rotor_sweep_radius", r_sweep)
+			sm.set_shader_parameter("frame_c_loc", fc_arr)
+			if mat_lut.size() == 16:
+				sm.set_shader_parameter("material_lut", mat_lut)
+		var sm_id: ShaderMaterial = rec.get("mat_id", null)
+		if sm_id != null:
+			sm_id.set_shader_parameter("grid_tex3d", p["grid_tex3d"])
+			sm_id.set_shader_parameter("grid_mode", int(p["grid_mode"]))
+			sm_id.set_shader_parameter("grid_dims", gsz)
+			sm_id.set_shader_parameter("pivot_grid", piv)
+			sm_id.set_shader_parameter("box_center_offset_gd", box_offset_gd)
+			sm_id.set_shader_parameter("canonical_dz", can_dz)
+
+		rec["part"] = p
+		rec["can_dz"] = can_dz
+		rec["mat_lut"] = mat_lut
+		rec["is_rotor_sweep"] = is_z_rotor
+		rec["r_sweep"] = r_sweep
+
+	_ensure_obb_batches(asset_id, decoded)
+	return decoded
+
+
+## Optional pre-warmer for animated clips (bakes requested facings ahead of barracks spawn / cutscenes).
+func prewarm_clip(asset_id: String, clip_name: String, elev_deg: float = -1.0, facings: Array = []) -> int:
+	if not _assets.has(asset_id):
+		return 0
+	var decoded: Dictionary = _assets[asset_id]
+	var cbi: Dictionary = decoded.get("clips_by_id", {})
+	if not cbi.has(clip_name):
+		return 0
+	var clip: Dictionary = cbi[clip_name]
+	var c_start: int = int(clip["start"])
+	var c_cnt: int = maxi(1, int(clip["count"]))
+	var use_elev_deg: float = elev_deg if elev_deg > 0.0 else camera_elevation_deg
+	var elev_rad: float = deg_to_rad(use_elev_deg)
+	var can_dz: float = float(decoded.get("canonical_dz", 1.0))
+	var old_cap: int = impostor_lru.max_bake_cells_per_frame
+	var old_ms: float = impostor_lru.max_bake_ms_per_frame
+	impostor_lru.max_bake_cells_per_frame = 2048
+	impostor_lru.max_bake_ms_per_frame = 1000.0
+	impostor_lru.begin_frame()
+	var baked: int = 0
+	for p in decoded.get("parts", []):
+		var p_fc: int = maxi(1, int(p.get("frame_count", 1)))
+		if p_fc <= 1:
+			continue
+		var gsz: Vector3i = p["grid_size"]
+		var n_fac: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5, false, false, true)
+		var f_indices: Array = facings if not facings.is_empty() else range(n_fac)
+		var use_rs: bool = is_part_z_rotor(p)
+		for lf in range(c_cnt):
+			var f_idx: int = posmod(c_start + lf, p_fc)
+			for fi_v in f_indices:
+				var f_yaw_idx: int = posmod(int(fi_v), n_fac)
+				var snapped_rad: float = float(f_yaw_idx) * (TAU / float(n_fac))
+				var imp_key: String = _VoxelAtlasLRU.make_impostor_key(asset_id, str(p["id"]), f_yaw_idx, use_elev_deg, f_idx)
+				if impostor_lru.peek(imp_key) != null:
+					continue
+				var ib: Dictionary = compute_impostor_bounds(p, can_dz, snapped_rad, elev_rad, use_rs, f_idx)
+				var acq: Dictionary = impostor_lru.acquire(imp_key, float(ib["cell_w"]), float(ib["cell_h"]))
+				if str(acq["status"]) == "bake_now":
+					var slot: Dictionary = acq["slot"]
+					var c_loc: Vector3 = ib["c_loc"]
+					slot["center_offset_x"] = float(ib["center_x"])
+					slot["center_offset_y"] = float(ib["center_y"])
+					slot["z_min_phys"] = Z_LOCAL_BIAS
+					slot["c_loc"] = c_loc
+					impostor_lru.record_bake_duration(0.05)
+					baked += 1
+					if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
+						var piv_bake: Vector3 = (p["pivot_xyz"] as Vector3) + Vector3(c_loc.x, c_loc.y, c_loc.z / maxf(1e-4, can_dz))
+						var page_h: Dictionary = impostor_lru.pages[int(slot["page_id"])]["gpu_handle"]
+						rd_baker.queue_impostor_bake({
+							"page": page_h,
+							"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
+							"skin0_rid": (p["skin_tex0"] as Texture2D).get_rid(),
+							"skin1_rid": (p["skin_tex1"] as Texture2D).get_rid(),
+							"grid_size": gsz, "grid_mode": int(p["grid_mode"]),
+							"frame_z_offset": f_idx * gsz.z,
+							"pivot_xyz": piv_bake, "canonical_dz": can_dz,
+							"slot_x": int(slot["x"]), "slot_y": int(slot["y"]),
+							"cell_w": int(slot["cell_w"]), "cell_h": int(slot["cell_h"]),
+							"center_x": float(ib["center_x"]), "center_y": float(ib["center_y"]),
+							"z_min_local": float(slot["z_min_phys"]),
+							"elev_rad": elev_rad, "rel_yaw_rad": snapped_rad,
+						})
+	if rd_baker != null and rd_baker.is_rd_available() and baked > 0:
+		rd_baker.flush_render_thread()
+	impostor_lru.max_bake_cells_per_frame = old_cap
+	impostor_lru.max_bake_ms_per_frame = old_ms
+	return baked
 
 
 ## Resolve all 3D sockets for `entity` in exact 6-DOF + Gate 4.1 recoil space!
@@ -860,8 +1140,11 @@ func resolve_sockets_world_vs(asset_id: String, entity: Dictionary) -> Array[Dic
 	var by_id: Dictionary = {}
 	for h in hier:
 		by_id[str(h["part"]["id"])] = h
+	var sd_map: Dictionary = decoded.get("socket_delta_map", {})
+	var sockets_arr: Array = decoded.get("sockets", [])
 	var out: Array[Dictionary] = []
-	for s in decoded.get("sockets", []):
+	for si in range(sockets_arr.size()):
+		var s: Dictionary = sockets_arr[si]
 		var pid: String = str(s.get("parent_id", ""))
 		var pnode: Dictionary
 		if by_id.has(pid):
@@ -872,10 +1155,20 @@ func resolve_sockets_world_vs(asset_id: String, entity: Dictionary) -> Array[Dic
 			pnode = hier[0]
 		var p_pos: Vector3 = pnode["world_pos"]
 		var p_q: Quaternion = pnode["world_quat"]
+		var p_frame: int = int(pnode.get("frame_idx", 0))
 		var loff_xy: Vector2 = s.get("local_offset_px", Vector2.ZERO)
-		var loff := Vector3(loff_xy.x, loff_xy.y, float(s.get("local_z_px", 0.0))) * sc
+		var lz_px: float = float(s.get("local_z_px", 0.0))
+		var syaw_deg: float = float(s.get("yaw_deg", 0.0))
+		if not sd_map.is_empty():
+			var sdk: int = (si << 16) | p_frame
+			if sd_map.has(sdk):
+				var sd: Dictionary = sd_map[sdk]
+				loff_xy += sd["delta_offset_px"] as Vector2
+				lz_px += float(sd["delta_z_px"])
+				syaw_deg += float(sd["delta_yaw_deg"])
+		var loff := Vector3(loff_xy.x, loff_xy.y, lz_px) * sc
 		var w_pos: Vector3 = p_pos + (p_q * loff)
-		var q_s_loc := Quaternion(Vector3(0.0, 0.0, 1.0), deg_to_rad(float(s.get("yaw_deg", 0.0))))
+		var q_s_loc := Quaternion(Vector3(0.0, 0.0, 1.0), deg_to_rad(syaw_deg))
 		var w_q: Quaternion = (p_q * q_s_loc).normalized()
 		var w_dir: Vector3 = (w_q * Vector3(0.0, 1.0, 0.0)).normalized()
 		out.append({
@@ -974,6 +1267,7 @@ func _ensure_obb_batches(asset_id: String, decoded: Dictionary) -> void:
 		mat.set_shader_parameter("interior_rgb", Vector3(p["interior_rgb"].r, p["interior_rgb"].g, p["interior_rgb"].b))
 		mat.set_shader_parameter("u_reversed_z", _is_reversed_z)
 		mat.set_shader_parameter("u_rotor_sweep_radius", r_sweep)
+		mat.set_shader_parameter("frame_c_loc", build_part_frame_c_loc_array(p, can_dz, is_z_rotor))
 		if mat_lut.size() == 16:
 			mat.set_shader_parameter("material_lut", mat_lut)
 		box.material = mat
@@ -1038,11 +1332,13 @@ func _upgrade_obb_batch_to_rotor_sweep(key: String) -> void:
 	box.size = Vector3(2.0 * r_sweep, maxf(float(gsz.z) * can_dz, 4.0), 2.0 * r_sweep)
 	(rec["mat"] as ShaderMaterial).set_shader_parameter("box_center_offset_gd", box_offset_gd)
 	(rec["mat"] as ShaderMaterial).set_shader_parameter("u_rotor_sweep_radius", r_sweep)
+	(rec["mat"] as ShaderMaterial).set_shader_parameter("frame_c_loc", build_part_frame_c_loc_array(p, can_dz, true))
 	if rec["mat_id"] != null:
 		(rec["mat_id"] as ShaderMaterial).set_shader_parameter("box_center_offset_gd", box_offset_gd)
 	if rec["mat_refl"] != null:
 		(rec["mat_refl"] as ShaderMaterial).set_shader_parameter("box_center_offset_gd", box_offset_gd)
 		(rec["mat_refl"] as ShaderMaterial).set_shader_parameter("u_rotor_sweep_radius", r_sweep)
+		(rec["mat_refl"] as ShaderMaterial).set_shader_parameter("frame_c_loc", build_part_frame_c_loc_array(p, can_dz, true))
 	rec["is_rotor_sweep"] = true
 	rec["r_sweep"] = r_sweep
 
@@ -1071,6 +1367,7 @@ func _ensure_refl_obb_batch(key: String) -> Dictionary:
 	mat_refl.set_shader_parameter("u_reversed_z", _is_reversed_z)
 	mat_refl.set_shader_parameter("u_reflection_pass", true)
 	mat_refl.set_shader_parameter("u_rotor_sweep_radius", float(rec["r_sweep"]))
+	mat_refl.set_shader_parameter("frame_c_loc", build_part_frame_c_loc_array(p, can_dz, bool(rec.get("is_rotor_sweep", false))))
 	if mat_lut.size() == 16:
 		mat_refl.set_shader_parameter("material_lut", mat_lut)
 
@@ -1196,14 +1493,17 @@ func update_water_reflections(
 			if not refl_buckets.has(bkey):
 				refl_buckets[bkey] = []
 			var r_blur: float = clampf(float(pose.get("rotor_blur", 0.0)), 0.0, 1.0)
+			var use_rs_r: bool = r_blur > 0.01 or is_part_z_rotor(p)
 			if r_blur > 0.01:
 				_upgrade_obb_batch_to_rotor_sweep(bkey)
+			var f_idx_r: int = int(node.get("frame_idx", 0))
+			var c_loc_r: Vector3 = compute_part_frame_c_loc(p, can_dz, f_idx_r, use_rs_r)
 			var p_has_tread: bool = pose.has("tread_phase") or ent_has_tread
 			var p_tread_ph: float = float(pose.get("tread_phase", ent_tread_ph))
-			var mid_z_rel: float = float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz)))
+			var mid_z_rel: float = float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz))) - c_loc_r.z
 			var ent_dmg_r: float = clampf(float(ent.get("damage_level", 0.0)), 0.0, 1.0)
 			var p_dmg_r: float = clampf(float(pose.get("damage_level", ent_dmg_r)), 0.0, 1.0)
-			var cw_w: float = pack_obb_micro_custom_w(1.0, p_has_tread, p_tread_ph, r_blur, mid_z_rel, p_dmg_r)
+			var cw_w: float = pack_obb_micro_custom_w(1.0, p_has_tread, p_tread_ph, r_blur, mid_z_rel, p_dmg_r, f_idx_r)
 			var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
 			var gd_basis := Basis(vsvox_to_godot_quat(node["world_quat"])).scaled(Vector3.ONE * sc)
 			refl_buckets[bkey].append({
@@ -1237,9 +1537,13 @@ func update_water_reflections(
 	return dc_refl
 
 
-## Full Hybrid Frame Update: Frustum Culling -> LRU Impostor/Shadow -> Handback -> RD Compute -> MultiMesh Bulk Push.
+## Full Hybrid Frame Update (v1.4.0 3-Pass):
+## Pass 1: Frustum Culling + Hill-Locked Ground Contact AO + Missing-Key Fanout Aggregation
+## Pass 2: Age-Boosted Fanout Baking (2 FIFO Anti-Starvation + 6 Top-Fanout)
+## Pass 3: Handback + 10-bit fp16-safe EntityID + Bulk 20-Float MultiMesh Push
 func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_sec: float) -> Dictionary:
 	var t0_usec: int = Time.get_ticks_usec()
+	_frame_counter += 1
 	impostor_lru.begin_frame()
 	shadow_lru.begin_frame()
 	handback.advance_clock(dt_sec)
@@ -1304,6 +1608,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 	var icon_instances: Array[Dictionary] = []
 	var shd_quad_floats := PackedFloat32Array()
 	var shd_quad_count: int = 0
+	var contact_ao_count: int = 0
 
 	var parts_visible: int = 0
 	var parts_impostor: int = 0
@@ -1315,6 +1620,16 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 	var ease_cnt: int = 0
 	var eid_overflow_box: Array = [0]
 
+	# Pass 1 accumulators: visible parts & fanout-aggregated missing bake keys
+	var vis_parts: Array[Dictionary] = []
+	var missing_imp_map: Dictionary = {} # imp_key -> candidate dict
+	var shd_emit_list: Array[Dictionary] = []
+	var missing_shd_map: Dictionary = {} # shd_key -> candidate dict
+	var kt: Vector2 = shadow_layout["k_throw_world"]
+	var sun_exp: Vector2 = shadow_layout["sunward_expand"]
+	var inv_p: float = 1.0 / float(_VoxelAtlasLRU.ATLAS_PAGE_SIZE)
+
+	# ==================== PASS 1: COLLECT, CULL & AGGREGATE FANOUT ====================
 	for ei in range(entities.size()):
 		var ent: Dictionary = entities[ei]
 		var aid: String = str(ent.get("asset_id", "default"))
@@ -1366,12 +1681,13 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		var cut_z: float = float(ent.get("cutaway_z", -1.0))
 		var restack_sp: float = float(ent.get("restack_spacing", 1.0))
 		var ent_id_str: String = str(ent.get("id", ei))
-		var ent_eid_byte: int = -1
-		var eid_norm: float = 0.0
+		var ent_eid_code11: int = -1
+		var ent_visible_any: bool = false
 
 		var ent_has_tread: bool = ent.has("tread_phase")
 		var ent_tread_ph: float = float(ent.get("tread_phase", 0.0))
 		var ent_force_rm: bool = bool(ent.get("force_raymarch", false))
+		var ent_dmg: float = clampf(float(ent.get("damage_level", 0.0)), 0.0, 1.0)
 		var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, ent)
 		for hi in range(hier.size()):
 			var node: Dictionary = hier[hi]
@@ -1380,6 +1696,9 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var pose: Dictionary = node["pose"]
 			var gsz: Vector3i = p["grid_size"]
 			var w_pos: Vector3 = node["world_pos"]
+			var f_idx: int = int(node.get("frame_idx", 0))
+			var sf_idx: int = int(node.get("shadow_frame_idx", f_idx))
+			var p_fc: int = maxi(1, int(p.get("frame_count", 1)))
 			var r_blur: float = clampf(float(pose.get("rotor_blur", 0.0)), 0.0, 1.0)
 			var use_rotor_sweep: bool = r_blur > 0.01 or is_part_z_rotor(p)
 			var eff_xy_ext: float = (2.0 * compute_part_rotor_sweep_radius(p)) if use_rotor_sweep else Vector2(float(gsz.x), float(gsz.y)).length()
@@ -1389,7 +1708,6 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 
 			# Shadow Pass sunward frustum culling + Sun-Relative R8 Shadow Atlas LRU (respects cast_shadow: false!)
 			var casts_shd: bool = bool(pose.get("cast_shadow", ent.get("cast_shadow", true)))
-			var sun_exp: Vector2 = shadow_layout["sunward_expand"]
 			var shd_cull: Dictionary = _VoxelAtlasLRU.cull_part_two_stage(
 				w_pos, rad, cell_hw, cell_hh, Vector2(cam_center_vs.x, cam_center_vs.y),
 				cam_yaw_rad, elev_rad, view_hw, view_hh, sun_exp.x, sun_exp.x, sun_exp.y, sun_exp.y
@@ -1398,52 +1716,20 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				var is_elev: bool = int(ent.get("caster_layer", p["caster_layer_default"])) == 1
 				var alt_world: float = (w_pos.z + 2.0) if is_elev else 0.0
 				var sun_rel_yaw: float = float(node["world_yaw_rad"]) - sun_az_rad
-				var q_shd: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(sun_rel_yaw, 96 if is_static else 48)
-				var shd_key: String = _VoxelAtlasLRU.make_shadow_key(aid, str(p["id"]), int(q_shd["idx"]), sun_el)
-				var shd_slot = shadow_lru.peek(shd_key)
-				if shd_slot == null and not suppress_new_bakes:
-					var sb: Dictionary = compute_sun_shadow_bounds(p, can_dz, float(q_shd["snapped_rad"]), sun_el_rad)
-					var acq_s: Dictionary = shadow_lru.acquire(shd_key, float(sb["cell_w"]), float(sb["cell_h"]))
-					if str(acq_s["status"]) == "bake_now":
-						shd_slot = acq_s["slot"]
-						shd_slot["shd_offset_u"] = float(sb["offset_u"])
-						shd_slot["shd_offset_v"] = float(sb["offset_v"])
-						shadow_lru.record_bake_duration(0.05)
-						if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
-							rd_baker.queue_shadow_bake({
-								"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
-								"grid_size": gsz, "grid_mode": int(p["grid_mode"]),
-								"pivot_xyz": p["pivot_xyz"], "canonical_dz": can_dz,
-								"slot_x": int(shd_slot["x"]), "slot_y": int(shd_slot["y"]),
-								"cell_w": int(shd_slot["cell_w"]), "cell_h": int(shd_slot["cell_h"]),
-								"center_x": float(shd_slot["cell_w"]) * 0.5 - float(sb["offset_u"]),
-								"center_y": float(shd_slot["cell_h"]) * 0.5 - float(sb["offset_v"]),
-								"sun_rel_yaw_rad": float(q_shd["snapped_rad"]),
-								"sun_elev_rad": sun_el_rad,
-							})
-				elif shd_slot != null:
-					shadow_lru.acquire(shd_key, float(shd_slot["cell_w"]), float(shd_slot["cell_h"]))
-
-				var kt: Vector2 = shadow_layout["k_throw_world"]
-				var gp_x: float = w_pos.x + w_pos.z * kt.x
-				var gp_y: float = w_pos.y + w_pos.z * kt.y
-				if shd_slot != null:
-					var ou: float = float(shd_slot["shd_offset_u"]) * sc
-					var ov: float = float(shd_slot["shd_offset_v"]) * sc
-					var wx: float = gp_x + cos(sun_az_rad) * ou - sin(sun_az_rad) * ov
-					var wy: float = gp_y + sin(sun_az_rad) * ou + cos(sun_az_rad) * ov
-					var dxg: float = wx - cam_center_vs.x
-					var dyg: float = wy - cam_center_vs.y
-					var sx_g: float = dxg * cy - dyg * sy
-					var sy_g: float = -(dxg * sy + dyg * cy) * sin_e
-					var inv_p: float = 1.0 / float(_VoxelAtlasLRU.ATLAS_PAGE_SIZE)
-					shd_quad_floats.append_array([
-						sx_g, sy_g, float(shd_slot["cell_w"]) * 0.5 * sc, float(shd_slot["cell_h"]) * 0.5 * sc,
-						float(shd_slot["x"]) * inv_p, float(shd_slot["y"]) * inv_p,
-						float(shd_slot["cell_w"]) * inv_p, float(shd_slot["cell_h"]) * inv_p,
-						alt_world, sun_az_rad + cam_yaw_rad, 1.0 / sin_e, 0.0
-					])
-					shd_quad_count += 1
+				var shd_n_fac: int = 96 if is_static else (16 if p_fc > 1 else 48)
+				var q_shd: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(sun_rel_yaw, shd_n_fac)
+				var shd_key: String = _VoxelAtlasLRU.make_shadow_key(aid, str(p["id"]), int(q_shd["idx"]), sun_el, sf_idx)
+				if shadow_lru.peek(shd_key) == null and not suppress_new_bakes:
+					if missing_shd_map.has(shd_key):
+						missing_shd_map[shd_key]["fanout"] = int(missing_shd_map[shd_key]["fanout"]) + 1
+					else:
+						missing_shd_map[shd_key] = {
+							"key": shd_key, "fanout": 1, "part": p, "can_dz": can_dz, "gsz": gsz,
+							"snapped_rad": float(q_shd["snapped_rad"]), "sf_idx": sf_idx,
+						}
+				shd_emit_list.append({
+					"shd_key": shd_key, "w_pos": w_pos, "sc": sc, "alt_world": alt_world,
+				})
 
 			# Main Viewport Two-Stage Frustum Culling BEFORE Impostor LRU lookup
 			var cull: Dictionary = _VoxelAtlasLRU.cull_part_two_stage(
@@ -1455,106 +1741,290 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				else: culled_s2 += 1
 				continue
 			parts_visible += 1
-			if ent_eid_byte < 0:
-				ent_eid_byte = _acquire_entity_id_byte(ent_id_str, is_selected, eid_overflow_box)
-				eid_norm = float(ent_eid_byte) / 255.0
+			ent_visible_any = true
+			if ent_eid_code11 < 0:
+				ent_eid_code11 = _acquire_entity_id_code11(ent_id_str, is_selected, eid_overflow_box)
 
-			var n_facings: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5 * sc, is_static)
+			var n_facings: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5 * sc, is_static, false, p_fc > 1)
 			var rel_yaw: float = float(node["world_yaw_rad"]) + cam_yaw_rad
 			var qf: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(rel_yaw, n_facings)
 			var snapped_world_yaw: float = float(qf["snapped_rad"]) - cam_yaw_rad
-			var imp_key: String = _VoxelAtlasLRU.make_impostor_key(aid, str(p["id"]), int(qf["idx"]), elev_deg)
+			var imp_key: String = _VoxelAtlasLRU.make_impostor_key(aid, str(p["id"]), int(qf["idx"]), elev_deg, f_idx)
 			if use_rotor_sweep and not is_part_z_rotor(p):
 				imp_key += "|rs"
 
 			var cut_active: bool = (cut_z >= 0.0 and cut_z < float(gsz.z))
 			var restack_active: bool = restack_sp < 0.999
 			var tilt_mag: float = maxf(absf(float(node["world_pitch_rad"])), absf(float(node["world_roll_rad"])))
+			var imp_eligible: bool = (not force_raymarch) and (not ent_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= deg_to_rad(0.35))
 
-			var slot = null
-			if (not force_raymarch) and (not ent_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= deg_to_rad(0.35)):
-				var existing = impostor_lru.peek(imp_key)
-				if existing != null:
-					slot = impostor_lru.acquire(imp_key, float(existing["cell_w"]), float(existing["cell_h"]))["slot"]
-				elif not suppress_new_bakes:
-					var ib: Dictionary = compute_impostor_bounds(p, can_dz, float(qf["snapped_rad"]), elev_rad, use_rotor_sweep)
-					var acq: Dictionary = impostor_lru.acquire(imp_key, float(ib["cell_w"]), float(ib["cell_h"]))
-					if str(acq["status"]) == "bake_now":
-						slot = acq["slot"]
-						slot["center_offset_x"] = float(ib["center_x"])
-						slot["center_offset_y"] = float(ib["center_y"])
-						slot["z_min_phys"] = Z_LOCAL_BIAS
-						impostor_lru.record_bake_duration(0.12)
-						if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
-							var page_h: Dictionary = impostor_lru.pages[int(slot["page_id"])]["gpu_handle"]
-							rd_baker.queue_impostor_bake({
-								"page": page_h,
-								"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
-								"skin0_rid": (p["skin_tex0"] as Texture2D).get_rid(),
-								"skin1_rid": (p["skin_tex1"] as Texture2D).get_rid(),
-								"grid_size": gsz, "grid_mode": int(p["grid_mode"]),
-								"pivot_xyz": p["pivot_xyz"], "canonical_dz": can_dz,
-								"slot_x": int(slot["x"]), "slot_y": int(slot["y"]),
-								"cell_w": int(slot["cell_w"]), "cell_h": int(slot["cell_h"]),
-								"center_x": float(ib["center_x"]), "center_y": float(ib["center_y"]),
-								"z_min_local": float(slot["z_min_phys"]),
-								"elev_rad": elev_rad, "rel_yaw_rad": float(qf["snapped_rad"]),
-							})
-
-			var inst_key := "%s|%s" % [ent_id_str, str(p["id"])]
-			var hb: Dictionary = handback.step(
-				inst_key, dt_sec, force_raymarch or ent_force_rm or cam_turning,
-				float(node["world_yaw_rad"]), float(node["world_pitch_rad"]), float(node["world_roll_rad"]),
-				cut_active, restack_active, slot != null, snapped_world_yaw, node["world_quat"]
-			)
-			ease_sum += float(hb["ease"])
-			ease_cnt += 1
-
-			var p_has_tread: bool = pose.has("tread_phase") or ent_has_tread
-			var p_tread_ph: float = float(pose.get("tread_phase", ent_tread_ph))
-			var mid_z_rel: float = float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz)))
-			var ent_dmg: float = clampf(float(ent.get("damage_level", 0.0)), 0.0, 1.0)
-			var p_dmg: float = clampf(float(pose.get("damage_level", ent_dmg)), 0.0, 1.0)
-
-			if int(hb["mode"]) == _VoxelHandback.MODE_IMPOSTOR and slot != null:
-				parts_impostor += 1
-				var page_id: int = int(slot["page_id"])
-				if not imp_buckets.has(page_id):
-					imp_buckets[page_id] = []
-				var inv_p: float = 1.0 / float(_VoxelAtlasLRU.ATLAS_PAGE_SIZE)
-				var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
-				var cw_sc: float = float(slot["cell_w"]) * sc
-				var ch_sc: float = float(slot["cell_h"]) * sc
-				# Strictly orthogonal MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(code_18bit)) -> det > 0, 0 NaN!
-				# Uses snapped rel_yaw directly (384 exact steps -> 0.0000 deg error for 32/48/64/128/192/384 facings!)
-				var micro_code: int = pack_impostor_micro_code(float(qf["snapped_rad"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel, p_dmg)
-				var quad_basis := Basis(cam_right_gd * cw_sc, cam_up_gd * ch_sc, cam_fwd_gd * (1.0 + float(micro_code)))
-				var signed_uv_w: float = (float(slot["cell_w"]) * inv_p) * (1.0 if use_team > 0.5 else -1.0)
-				imp_buckets[page_id].append({
-					"xform": Transform3D(quad_basis, gd_pos),
-					"col": Color(team_c.r, team_c.g, team_c.b, eid_norm),
-					"custom": Color(
-						float(slot["x"]) * inv_p, float(slot["y"]) * inv_p,
-						signed_uv_w, float(slot["cell_h"]) * inv_p
-					),
-				})
-			else:
-				if int(hb["mode"]) == _VoxelHandback.MODE_HANDBACK_SLEW:
-					parts_slew += 1
+			if imp_eligible and impostor_lru.peek(imp_key) == null and not suppress_new_bakes:
+				if not _imp_miss_first_frame.has(imp_key):
+					_imp_miss_first_frame[imp_key] = _frame_counter
+				if missing_imp_map.has(imp_key):
+					missing_imp_map[imp_key]["fanout"] = int(missing_imp_map[imp_key]["fanout"]) + 1
 				else:
-					parts_raymarch += 1
-				var bkey := "%s|%d" % [aid, pi]
-				if r_blur > 0.01:
-					_upgrade_obb_batch_to_rotor_sweep(bkey)
-				var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
-				var rq_vs: Quaternion = hb["render_quat_vs"]
-				var gd_basis := Basis(vsvox_to_godot_quat(rq_vs)).scaled(Vector3.ONE * sc)
-				var custom_w: float = pack_obb_micro_custom_w(float(hb["ease"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel, p_dmg)
-				obb_buckets[bkey].append({
-					"xform": Transform3D(gd_basis, gd_pos),
-					"col": team_packed,
-					"custom": Color(eid_norm, cut_z if cut_active else -1.0, restack_sp, custom_w),
-				})
+					missing_imp_map[imp_key] = {
+						"key": imp_key, "fanout": 1,
+						"first_frame": int(_imp_miss_first_frame[imp_key]),
+						"part": p, "can_dz": can_dz, "gsz": gsz,
+						"snapped_rad": float(qf["snapped_rad"]),
+						"use_rotor_sweep": use_rotor_sweep, "frame_idx": f_idx,
+					}
+
+			vis_parts.append({
+				"aid": aid, "pi": pi, "p": p, "pose": pose, "node": node,
+				"can_dz": can_dz, "sc": sc, "use_team": use_team, "team_c": team_c, "team_packed": team_packed,
+				"ent_id_str": ent_id_str, "eid_code11": float(ent_eid_code11),
+				"cut_z": cut_z, "cut_active": cut_active, "restack_sp": restack_sp, "restack_active": restack_active,
+				"ent_force_rm": ent_force_rm, "imp_eligible": imp_eligible, "imp_key": imp_key,
+				"qf_snapped_rad": float(qf["snapped_rad"]), "snapped_world_yaw": snapped_world_yaw,
+				"frame_idx": f_idx, "r_blur": r_blur, "use_rotor_sweep": use_rotor_sweep,
+				"p_has_tread": pose.has("tread_phase") or ent_has_tread,
+				"p_tread_ph": float(pose.get("tread_phase", ent_tread_ph)),
+				"mid_z_rel": float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz))),
+				"p_dmg": clampf(float(pose.get("damage_level", ent_dmg)), 0.0, 1.0),
+			})
+
+		# v1.4.0 Hill-Locked Ground Contact AO (1 unrotated quad per visible grounded entity; 0 self-shadow acne!)
+		if ent_visible_any and not hier.is_empty():
+			var root_n: Dictionary = hier[0]
+			var root_p: Dictionary = root_n["part"]
+			var is_elev_ent: bool = int(ent.get("caster_layer", root_p["caster_layer_default"])) == 1
+			var want_ao: bool = bool(ent.get("contact_ao", not is_elev_ent))
+			if want_ao and not is_elev_ent:
+				var rp_pos: Vector3 = root_n["world_pos"]
+				var rf_idx: int = int(root_n.get("frame_idx", 0))
+				var rgsz: Vector3i = root_p["grid_size"]
+				var rfb_arr: Array = root_p.get("frame_bounds", [])
+				var rfb: Array = rfb_arr[rf_idx] if (rf_idx >= 0 and rf_idx < rfb_arr.size()) else [0, 0, 0, rgsz.x, rgsz.y, rgsz.z]
+				var fp_w: float = float(maxi(2, int(rfb[3]) - int(rfb[0])))
+				var fp_d: float = float(maxi(2, int(rfb[4]) - int(rfb[1])))
+				var rx_ao: float = clampf(0.48 * minf(fp_w, fp_d), 5.0, 42.0) * sc
+				var ry_ao: float = maxf(3.2, rx_ao * sin_e)
+				var ao_str: float = clampf(float(ent.get("contact_ao_strength", 0.28 if (is_static or fp_w >= 18.0) else 0.36)), 0.0, 0.48)
+				var gp_ao_x: float = rp_pos.x + rp_pos.z * kt.x
+				var gp_ao_y: float = rp_pos.y + rp_pos.z * kt.y
+				var dx_ao: float = gp_ao_x - cam_center_vs.x
+				var dy_ao: float = gp_ao_y - cam_center_vs.y
+				var sx_ao: float = dx_ao * cy - dy_ao * sy
+				var sy_ao: float = -(dx_ao * sy + dy_ao * cy) * sin_e
+				shd_quad_floats.append_array([
+					sx_ao, sy_ao, rx_ao, ry_ao,
+					-1.0, 0.0, -1.0, 0.0,
+					0.0, 0.0, 1.0 / sin_e, ao_str
+				])
+				shd_quad_count += 1
+				contact_ao_count += 1
+
+	# ==================== PASS 2: AGE-BOOSTED FANOUT BAKING (2 FIFO + 6 TOP-FANOUT) ====================
+	if not missing_shd_map.is_empty() and shadow_lru.has_bake_budget():
+		var shd_cands: Array = missing_shd_map.values()
+		shd_cands.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["fanout"]) > int(b["fanout"]))
+		for cand in shd_cands:
+			if not shadow_lru.has_bake_budget():
+				break
+			var p: Dictionary = cand["part"]
+			var gsz: Vector3i = cand["gsz"]
+			var cdz: float = float(cand["can_dz"])
+			var s_rad: float = float(cand["snapped_rad"])
+			var sf_i: int = int(cand["sf_idx"])
+			var sb: Dictionary = compute_sun_shadow_bounds(p, cdz, s_rad, sun_el_rad, sf_i)
+			var acq_s: Dictionary = shadow_lru.acquire(str(cand["key"]), float(sb["cell_w"]), float(sb["cell_h"]))
+			if str(acq_s["status"]) == "bake_now":
+				var ss: Dictionary = acq_s["slot"]
+				ss["shd_offset_u"] = float(sb["offset_u"])
+				ss["shd_offset_v"] = float(sb["offset_v"])
+				shadow_lru.record_bake_duration(0.05)
+				if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
+					rd_baker.queue_shadow_bake({
+						"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
+						"grid_size": gsz, "grid_mode": int(p["grid_mode"]),
+						"frame_z_offset": sf_i * gsz.z,
+						"pivot_xyz": p["pivot_xyz"], "canonical_dz": cdz,
+						"slot_x": int(ss["x"]), "slot_y": int(ss["y"]),
+						"cell_w": int(ss["cell_w"]), "cell_h": int(ss["cell_h"]),
+						"center_x": float(ss["cell_w"]) * 0.5 - float(sb["offset_u"]),
+						"center_y": float(ss["cell_h"]) * 0.5 - float(sb["offset_v"]),
+						"sun_rel_yaw_rad": s_rad,
+						"sun_elev_rad": sun_el_rad,
+					})
+
+	# Emit all shadow quads now that Pass 2 shadow bakes are resident!
+	for se in shd_emit_list:
+		var sk: String = str(se["shd_key"])
+		var shd_slot = shadow_lru.peek(sk)
+		if shd_slot == null:
+			continue
+		shadow_lru.acquire(sk, float(shd_slot["cell_w"]), float(shd_slot["cell_h"]))
+		var wp: Vector3 = se["w_pos"]
+		var sc_s: float = float(se["sc"])
+		var gp_x: float = wp.x + wp.z * kt.x
+		var gp_y: float = wp.y + wp.z * kt.y
+		var ou: float = float(shd_slot["shd_offset_u"]) * sc_s
+		var ov: float = float(shd_slot["shd_offset_v"]) * sc_s
+		var wx: float = gp_x + cos(sun_az_rad) * ou - sin(sun_az_rad) * ov
+		var wy: float = gp_y + sin(sun_az_rad) * ou + cos(sun_az_rad) * ov
+		var dxg: float = wx - cam_center_vs.x
+		var dyg: float = wy - cam_center_vs.y
+		var sx_g: float = dxg * cy - dyg * sy
+		var sy_g: float = -(dxg * sy + dyg * cy) * sin_e
+		shd_quad_floats.append_array([
+			sx_g, sy_g, float(shd_slot["cell_w"]) * 0.5 * sc_s, float(shd_slot["cell_h"]) * 0.5 * sc_s,
+			float(shd_slot["x"]) * inv_p, float(shd_slot["y"]) * inv_p,
+			float(shd_slot["cell_w"]) * inv_p, float(shd_slot["cell_h"]) * inv_p,
+			float(se["alt_world"]), sun_az_rad + cam_yaw_rad, 1.0 / sin_e, 0.0
+		])
+		shd_quad_count += 1
+
+	# Pass 2 Impostor Baking: Reserve 2 oldest FIFO slots (0 starvation for fanout==1 heroes) + remaining Top-Fanout!
+	if not missing_imp_map.is_empty() and impostor_lru.has_bake_budget():
+		var cands: Array = missing_imp_map.values()
+		var fifo_sorted: Array = cands.duplicate()
+		fifo_sorted.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+			var fa: int = int(a["first_frame"]); var fb: int = int(b["first_frame"])
+			if fa != fb: return fa < fb
+			return int(a["fanout"]) > int(b["fanout"])
+		)
+		var ordered_bakes: Array = []
+		var picked_keys: Dictionary = {}
+		var fifo_quota: int = mini(2, mini(fifo_sorted.size(), impostor_lru.max_bake_cells_per_frame))
+		for fi in range(fifo_quota):
+			var c_f: Dictionary = fifo_sorted[fi]
+			ordered_bakes.append(c_f)
+			picked_keys[str(c_f["key"])] = true
+		var fan_rem: Array = []
+		for c_r in cands:
+			if not picked_keys.has(str(c_r["key"])):
+				fan_rem.append(c_r)
+		var fc_now: int = _frame_counter
+		fan_rem.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+			var sa: int = int(a["fanout"]) + maxi(0, fc_now - int(a["first_frame"])) * 16
+			var sb: int = int(b["fanout"]) + maxi(0, fc_now - int(b["first_frame"])) * 16
+			return sa > sb
+		)
+		ordered_bakes.append_array(fan_rem)
+
+		for cand in ordered_bakes:
+			if not impostor_lru.has_bake_budget():
+				break
+			var ik: String = str(cand["key"])
+			var p: Dictionary = cand["part"]
+			var gsz: Vector3i = cand["gsz"]
+			var cdz: float = float(cand["can_dz"])
+			var s_rad: float = float(cand["snapped_rad"])
+			var use_rs: bool = bool(cand["use_rotor_sweep"])
+			var f_i: int = int(cand["frame_idx"])
+			var ib: Dictionary = compute_impostor_bounds(p, cdz, s_rad, elev_rad, use_rs, f_i)
+			var acq: Dictionary = impostor_lru.acquire(ik, float(ib["cell_w"]), float(ib["cell_h"]))
+			if str(acq["status"]) == "bake_now":
+				var sl: Dictionary = acq["slot"]
+				var c_loc: Vector3 = ib["c_loc"]
+				sl["center_offset_x"] = float(ib["center_x"])
+				sl["center_offset_y"] = float(ib["center_y"])
+				sl["z_min_phys"] = Z_LOCAL_BIAS
+				sl["c_loc"] = c_loc
+				impostor_lru.record_bake_duration(0.12)
+				_imp_miss_first_frame.erase(ik)
+				if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
+					var piv_bake: Vector3 = (p["pivot_xyz"] as Vector3) + Vector3(c_loc.x, c_loc.y, c_loc.z / maxf(1e-4, cdz))
+					var page_h: Dictionary = impostor_lru.pages[int(sl["page_id"])]["gpu_handle"]
+					rd_baker.queue_impostor_bake({
+						"page": page_h,
+						"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
+						"skin0_rid": (p["skin_tex0"] as Texture2D).get_rid(),
+						"skin1_rid": (p["skin_tex1"] as Texture2D).get_rid(),
+						"grid_size": gsz, "grid_mode": int(p["grid_mode"]),
+						"frame_z_offset": f_i * gsz.z,
+						"pivot_xyz": piv_bake, "canonical_dz": cdz,
+						"slot_x": int(sl["x"]), "slot_y": int(sl["y"]),
+						"cell_w": int(sl["cell_w"]), "cell_h": int(sl["cell_h"]),
+						"center_x": float(ib["center_x"]), "center_y": float(ib["center_y"]),
+						"z_min_local": float(sl["z_min_phys"]),
+						"elev_rad": elev_rad, "rel_yaw_rad": s_rad,
+					})
+
+	# Prune stale keys from _imp_miss_first_frame that are no longer requested
+	if not _imp_miss_first_frame.is_empty():
+		var stale_m: Array = []
+		for mk in _imp_miss_first_frame.keys():
+			if not missing_imp_map.has(mk):
+				stale_m.append(mk)
+		for mk in stale_m:
+			_imp_miss_first_frame.erase(mk)
+
+	# ==================== PASS 3: HANDBACK & BULK EMIT ====================
+	for vp in vis_parts:
+		var p: Dictionary = vp["p"]
+		var node: Dictionary = vp["node"]
+		var w_pos: Vector3 = node["world_pos"]
+		var sc: float = float(vp["sc"])
+		var imp_key: String = str(vp["imp_key"])
+		var slot = null
+		if bool(vp["imp_eligible"]):
+			var ex = impostor_lru.peek(imp_key)
+			if ex != null:
+				slot = impostor_lru.acquire(imp_key, float(ex["cell_w"]), float(ex["cell_h"]))["slot"]
+
+		var inst_key := "%s|%s" % [str(vp["ent_id_str"]), str(p["id"])]
+		var snapped_world_yaw: float = float(vp["snapped_world_yaw"])
+		var hb: Dictionary = handback.step(
+			inst_key, dt_sec, force_raymarch or bool(vp["ent_force_rm"]) or cam_turning,
+			float(node["world_yaw_rad"]), float(node["world_pitch_rad"]), float(node["world_roll_rad"]),
+			bool(vp["cut_active"]), bool(vp["restack_active"]), slot != null, snapped_world_yaw, node["world_quat"]
+		)
+		ease_sum += float(hb["ease"])
+		ease_cnt += 1
+
+		var f_idx: int = int(vp["frame_idx"])
+		var r_blur: float = float(vp["r_blur"])
+		var p_has_tread: bool = bool(vp["p_has_tread"])
+		var p_tread_ph: float = float(vp["p_tread_ph"])
+		var mid_z_rel: float = float(vp["mid_z_rel"])
+		var p_dmg: float = float(vp["p_dmg"])
+		var eid_raw: float = float(vp["eid_code11"])
+		var c_loc: Vector3 = (slot.get("c_loc", Vector3.ZERO) as Vector3) if slot != null else compute_part_frame_c_loc(p, float(vp["can_dz"]), f_idx, bool(vp["use_rotor_sweep"]))
+
+		if int(hb["mode"]) == _VoxelHandback.MODE_IMPOSTOR and slot != null:
+			parts_impostor += 1
+			var page_id: int = int(slot["page_id"])
+			if not imp_buckets.has(page_id):
+				imp_buckets[page_id] = []
+			var c_sn: float = cos(snapped_world_yaw)
+			var s_sn: float = sin(snapped_world_yaw)
+			var c_world := Vector3(c_sn * c_loc.x - s_sn * c_loc.y, s_sn * c_loc.x + c_sn * c_loc.y, c_loc.z) * sc
+			var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos + c_world)
+			var cw_sc: float = float(slot["cell_w"]) * sc
+			var ch_sc: float = float(slot["cell_h"]) * sc
+			var micro_code: int = pack_impostor_micro_code(float(vp["qf_snapped_rad"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel - c_loc.z, p_dmg)
+			var quad_basis := Basis(cam_right_gd * cw_sc, cam_up_gd * ch_sc, cam_fwd_gd * (1.0 + float(micro_code)))
+			var signed_uv_w: float = (float(slot["cell_w"]) * inv_p) * (1.0 if float(vp["use_team"]) > 0.5 else -1.0)
+			var team_c: Color = vp["team_c"]
+			imp_buckets[page_id].append({
+				"xform": Transform3D(quad_basis, gd_pos),
+				"col": Color(team_c.r, team_c.g, team_c.b, eid_raw),
+				"custom": Color(
+					float(slot["x"]) * inv_p, float(slot["y"]) * inv_p,
+					signed_uv_w, float(slot["cell_h"]) * inv_p
+				),
+			})
+		else:
+			if int(hb["mode"]) == _VoxelHandback.MODE_HANDBACK_SLEW:
+				parts_slew += 1
+			else:
+				parts_raymarch += 1
+			var bkey := "%s|%d" % [str(vp["aid"]), int(vp["pi"])]
+			if r_blur > 0.01:
+				_upgrade_obb_batch_to_rotor_sweep(bkey)
+			var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
+			var rq_vs: Quaternion = hb["render_quat_vs"]
+			var gd_basis := Basis(vsvox_to_godot_quat(rq_vs)).scaled(Vector3.ONE * sc)
+			var custom_w: float = pack_obb_micro_custom_w(float(hb["ease"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel - c_loc.z, p_dmg, f_idx)
+			obb_buckets[bkey].append({
+				"xform": Transform3D(gd_basis, gd_pos),
+				"col": vp["team_packed"],
+				"custom": Color(eid_raw, float(vp["cut_z"]) if bool(vp["cut_active"]) else -1.0, float(vp["restack_sp"]), custom_w),
+			})
 
 	# Periodic O(active) cleanup of destroyed units in HandbackController & EntityID Slot Pool
 	if not skip_models:
@@ -1660,6 +2130,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		"imp_lru_bakes": int(imp_tel["bakes"]),
 		"shd_lru_bakes": int(shd_tel["bakes"]),
 		"shadow_quads_submitted": shd_quad_count,
+		"contact_ao_quads_submitted": contact_ao_count,
 		"chatter_count": int(handback.total_chatter_events),
 		"eid_slots_used": _eid_slot_by_ent.size(),
 		"eid_overflow_count": int(eid_overflow_box[0]),

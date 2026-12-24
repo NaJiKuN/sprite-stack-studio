@@ -250,7 +250,8 @@ void fragment() {
 		float s_cam = sin(cam_yaw_rad);
 		float sin_e = max(0.15, sin(elev_rad));
 		float shadow_mul = 1.0;
-		if (shadow_strength > 0.001) {
+		float contact_ao = 0.0;
+		{
 			vec2 g_proj = blade_world.xy + blade_world.z * k_throw_world;
 			vec2 rel_g = g_proj - cam_center_vs.xy;
 			float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
@@ -258,11 +259,14 @@ void fragment() {
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
 				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r > 0.5 && (sh.g < 0.5 || blade_world.z < sh.g - 1.0)) {
+				bool sun_bit = (sh.r >= 0.75);
+				if (sun_bit && shadow_strength > 0.001 && (sh.g < 0.5 || blade_world.z < sh.g - 1.0)) {
 					shadow_mul = 1.0 - shadow_strength;
 				}
+				contact_ao = clamp(sh.r - (sun_bit ? 1.0 : 0.0), 0.0, 0.48);
 			}
 		}
+		float ao_mul = 1.0 - contact_ao;
 
 		// Shared <=32 Dynamic Battle Point Lights + World-Locked AO-Safe Lightfield Quantization (Bug #5 fix!)
 		float dither_px = bayer4x4(ivec2(col_i));
@@ -284,9 +288,9 @@ void fragment() {
 
 		float sun_step_raw = (v_shell_k >= 3.0) ? 0.92 : ((v_shell_k >= 2.0) ? 0.78 : 0.64);
 		float sun_step = quantize_light_scalar(sun_step_raw, shading_bands, dither_px);
-		vec3 lit = base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light);
+		vec3 lit = base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light) * ao_mul;
 		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
-		float l_eff = clamp(sun_step * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
+		float l_eff = clamp((sun_step * shadow_mul + pt_lum * 0.85) * ao_mul, 0.0, 1.0);
 		ALBEDO = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
 	}
 }

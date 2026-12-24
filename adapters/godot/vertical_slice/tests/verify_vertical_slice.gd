@@ -56,6 +56,23 @@ var _g13_gpu_peak: Dictionary = {}
 var _g13_gpu_steady: Dictionary = {}
 var _g13_gpu_strat: Dictionary = {}
 
+# v1.4.0 G14 Live Vulkan state machine (462 units + isolated sub-checks)
+var _g14_pending: bool = false
+var _g14_tick: int = 0
+var _g14_rig: Control = null
+var _g14_env: Node = null
+var _g14_terr: MeshInstance3D = null
+var _g14_ents_462: Array[Dictionary] = []
+var _g14_light_dusk: Dictionary = {}
+var _g14_steady_dc: int = 0
+var _g14_baker_ms: float = 0.0
+var _g14_night_ao_img: Image = null
+var _g14_night_noao_img: Image = null
+var _g14_night_eid_img: Image = null
+var _g14_refl_f0: Image = null
+var _g14_refl_f3: Image = null
+var _g14_slot500_id: String = ""
+
 
 func _assert_true(cond: bool, msg: String) -> void:
 	if not cond:
@@ -64,7 +81,7 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.3.1 Verification (Gates G1-G13) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.4.0 Verification (Gates G1-G14) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
@@ -78,8 +95,9 @@ func _initialize() -> void:
 	_test_g11_stage2_headless_contract()
 	_test_g12_phase5d_debris_and_contract_headless()
 	_test_g13_v131_lockstep_damage_and_parity_headless()
+	_test_g14_v140_anim_lru_lockstep_and_reload_headless()
 
-	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12/G13-VK!
+	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK + G11-VK + G12/G13-VK + G14-VK!
 	if RenderingServer.get_rendering_device() != null and not OS.get_cmdline_args().has("--quit"):
 		_start_g8_vulkan_live_check()
 		return
@@ -87,8 +105,9 @@ func _initialize() -> void:
 
 
 func _finish_suite() -> void:
+	_VsvoxLoader.clear_cache()
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G13 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G14 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
@@ -120,6 +139,8 @@ func _start_g8_vulkan_live_check() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _g14_pending:
+		return _step_g14_vulkan_live_check()
 	if _g12_pending:
 		return _step_g12_vulkan_torture_frame()
 	if _g11_pending:
@@ -403,7 +424,7 @@ func _test_g4_shaders_and_rd_glsl_contract() -> void:
 	var rd_specs := [
 		{"path": "res://voxel_path_b/rd/voxel_bake_impostor.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 5, "pc_bytes": 80, "must_have": ["rgba8", "imageStore(u_atlas_tex0", "imageStore(u_atlas_tex1"]},
 		{"path": "res://voxel_path_b/rd/voxel_bake_shadow.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 2, "pc_bytes": 64, "must_have": ["r8", "imageStore(u_shadow_atlas"]},
-		{"path": "res://voxel_path_b/rd/voxel_shadow_compose.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 3, "pc_bytes": 32, "must_have": ["rg16f", "imageStore(u_shadow_mask", "struct ShadowQuad"]},
+		{"path": "res://voxel_path_b/rd/voxel_shadow_compose.glsl", "ls": "local_size_x = 16, local_size_y = 16", "bindings": 3, "pc_bytes": 32, "must_have": ["rg16f", "imageStore(u_shadow_mask", "struct ShadowQuad", "s_quads[512]"]},
 		{"path": "res://voxel_path_b/rd/voxel_outline_comp.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 3, "pc_bytes": 48, "must_have": ["rgba16f", "u_depth_tex", "imageLoad(u_color_img", "imageStore(u_color_img"]},
 		{"path": "res://voxel_path_b/rd/voxel_env_surf.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 4, "pc_bytes": 64, "must_have": ["rgba8", "imageStore(u_surf_out", "struct EnvEmitter"]},
 		{"path": "res://voxel_path_b/rd/voxel_env_wave.glsl", "ls": "local_size_x = 8, local_size_y = 8", "bindings": 6, "pc_bytes": 64, "must_have": ["rg16f", "imageStore(u_wave_out", "SplashRingBuf"]},
@@ -2207,6 +2228,493 @@ func _step_g12_vulkan_torture_frame() -> bool:
 		])
 		_g12_pending = false
 		_g12_rig.queue_free()
+		_start_g14_vulkan_live_check()
+		return false
+	return false
+
+
+## ==================== GATE G14-CPU (v1.4.0 HEADLESS CONTRACT) ====================
+func _test_g14_v140_anim_lru_lockstep_and_reload_headless() -> void:
+	const _Debris := preload("res://voxel_path_b/VoxelDebrisRig.gd")
+
+	# 1. Load trooper.vsvox & mech_walker.vsvox (< 4 ms each) + CHUNK_CRITICAL reject / ADVISORY skip
+	var t0: int = Time.get_ticks_usec()
+	var tr_dec: Dictionary = _VsvoxLoader.load_vsvox("res://vertical_slice/assets/trooper.vsvox", false, false)
+	var tr_ms: float = float(Time.get_ticks_usec() - t0) / 1000.0
+	var t1: int = Time.get_ticks_usec()
+	var mw_dec: Dictionary = _VsvoxLoader.load_vsvox("res://vertical_slice/assets/mech_walker.vsvox", false, false)
+	var mw_ms: float = float(Time.get_ticks_usec() - t1) / 1000.0
+
+	_assert_true(not tr_dec.is_empty() and tr_ms < 4.0, "G14 trooper.vsvox load failed or too slow (%.2fms >= 4ms)" % tr_ms)
+	_assert_true(not mw_dec.is_empty() and mw_ms < 4.0, "G14 mech_walker.vsvox load failed or too slow (%.2fms >= 4ms)" % mw_ms)
+	var tr_p0: Dictionary = tr_dec["parts"][0]
+	_assert_true(int(tr_p0["frame_count"]) == 16 and (tr_dec["clips"] as Array).size() == 4, "G14 trooper must have 16 frames & 4 clips")
+	_assert_true((tr_p0["frame_bounds"] as Array).size() == 16, "G14 trooper must store 16 tight frame_bounds")
+	_assert_true((mw_dec["parts"] as Array).size() == 3 and int(mw_dec["parts"][0]["frame_count"]) == 6 and (mw_dec["attach_deltas"] as Array).size() > 0, "G14 mech_walker must have 3 parts, 6 leg frames, & Hip Bobbing attach_deltas")
+
+	# Test CHUNK_CRITICAL strict reject vs ADVISORY safe skip by appending a synthetic TLV chunk
+	var raw_tr: PackedByteArray = FileAccess.get_file_as_bytes("res://vertical_slice/assets/trooper.vsvox")
+	var adv_bytes: PackedByteArray = raw_tr.duplicate()
+	var old_cnt: int = adv_bytes.decode_u16(46)
+	adv_bytes.encode_u16(46, old_cnt + 1)
+	var sp_adv := StreamPeerBuffer.new(); sp_adv.big_endian = false
+	sp_adv.put_data("FAKE".to_ascii_buffer()); sp_adv.put_u32(0); sp_adv.put_u32(4); sp_adv.put_u32(0x12345678)
+	adv_bytes.append_array(sp_adv.data_array)
+	var dec_adv: Dictionary = _VsvoxLoader.decode_vsvox_bytes(adv_bytes, false)
+	_assert_true(not dec_adv.is_empty() and (dec_adv.get("unknown_advisory_chunks", []) as Array).has("FAKE"), "G14 unknown ADVISORY TLV chunk must be skipped cleanly")
+
+	var crit_bytes: PackedByteArray = raw_tr.duplicate()
+	crit_bytes.encode_u16(46, old_cnt + 1)
+	var sp_crit := StreamPeerBuffer.new(); sp_crit.big_endian = false
+	sp_crit.put_data("BRCK".to_ascii_buffer()); sp_crit.put_u32(_VsvoxLoader.CHUNK_CRITICAL); sp_crit.put_u32(4); sp_crit.put_u32(0xCAFEBABE)
+	crit_bytes.append_array(sp_crit.data_array)
+	var dec_crit: Dictionary = _VsvoxLoader.decode_vsvox_bytes(crit_bytes, false)
+	_assert_true(dec_crit.is_empty(), "G14 unknown CHUNK_CRITICAL TLV chunk MUST be rejected!")
+
+	# 2. Prove 100% 32 px Slab Tier Occupancy in impostor_lru for ALL 16 frames x 16 facings of trooper.vsvox!
+	var max_imp_dim: int = 0
+	var max_shd_dusk_dim: int = 0
+	for f in range(16):
+		for fi in range(16):
+			var yaw: float = float(fi) * (TAU / 16.0)
+			var ib: Dictionary = _VoxelWorldBatch3D.compute_impostor_bounds(tr_p0, 1.0, yaw, deg_to_rad(42.8), false, f)
+			var cw: int = int(ib["cell_w"]); var ch: int = int(ib["cell_h"])
+			max_imp_dim = maxi(max_imp_dim, maxi(cw, ch))
+			_assert_true(_VoxelAtlasLRU.select_slab_tier(float(cw), float(ch)) == 32, "G14 trooper f=%d yaw_i=%d (%dx%d) MUST fit 32 px Slab Tier!" % [f, fi, cw, ch])
+			var sb: Dictionary = _VoxelWorldBatch3D.compute_sun_shadow_bounds(tr_p0, 1.0, yaw, deg_to_rad(32.0), f)
+			max_shd_dusk_dim = maxi(max_shd_dusk_dim, maxi(int(sb["cell_w"]), int(sb["cell_h"])))
+	_assert_true(_VoxelAtlasLRU.select_slab_tier(float(max_shd_dusk_dim), float(max_shd_dusk_dim)) <= 64, "G14 trooper dusk 32 deg shadow (%d px) must fit <= 64 px tier" % max_shd_dusk_dim)
+
+	# 3. Atomic Super-Block Recycling (0 stale free entries, exact capacity, 0 overlap)
+	var lru_r := _VoxelAtlasLRU.new(1, 512, 100.0)
+	lru_r.begin_frame()
+	var sb0_keys: Array[String] = []
+	for i in range(64): # 16 Super-Blocks x 4 slots (tier 256) = full 1 page!
+		var k := "imp|big|p|%d|86" % i
+		var res: Dictionary = lru_r.acquire(k, 220.0, 220.0)
+		_assert_true(str(res["status"]) == "bake_now", "G14 SB fill failed at %d" % i)
+		if int(res["slot"]["sb_idx"]) == 0:
+			sb0_keys.append(k)
+	_assert_true(sb0_keys.size() == 4, "G14 SB0 tier 256 must hold 4 slots")
+	for k in sb0_keys:
+		_assert_true(lru_r.invalidate_key(k), "G14 invalidate_key failed for %s" % k)
+	var rec_acq: Dictionary = lru_r.acquire("imp|tr|b|0|86", 26.0, 28.0)
+	var tel_r: Dictionary = lru_r.get_telemetry()
+	_assert_true(str(rec_acq["status"]) == "bake_now" and int(rec_acq["slot"]["tier"]) == 32 and int(tel_r["super_blocks_recycled"]) == 1, "G14 SB recycling must convert empty 256 SB to 32 px tier (got %s)" % str(tel_r))
+	_assert_true(int(tel_r["tier_occupancy"][256]["capacity"]) == 60 and int(tel_r["tier_occupancy"][32]["capacity"]) == 256, "G14 recycled SB capacities mismatch: %s" % str(tel_r["tier_occupancy"]))
+
+	# 4. Age-Boosted Fanout Priority (300 troopers + 1 unique hero -> >=120 troopers frame 1 + hero baked <=2 frames, 0 chatter!)
+	var b_fan := _VoxelWorldBatch3D.new()
+	root.add_child(b_fan)
+	b_fan.register_vsvox_asset("trooper", "res://vertical_slice/assets/trooper.vsvox")
+	b_fan.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	b_fan.register_vsvox_asset("mech_walker", "res://vertical_slice/assets/mech_walker.vsvox")
+	var swarm_ents: Array[Dictionary] = []
+	for ti in range(300):
+		var tx: float = -180.0 + float(ti % 25) * 15.0
+		var ty: float = -90.0 + float(ti / 25) * 15.0
+		swarm_ents.append({
+			"id": "tr_%d" % ti, "asset_id": "trooper", "pos_vs": Vector3(tx, ty, 0.0),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), float(ti % 4) * (TAU / 16.0)),
+			"clip": "walk", "clip_time": float((ti / 4) % 2) * 0.1, # 8 distinct (facing,frame) keys -> ~37 fanout each!
+		})
+	swarm_ents.append({
+		"id": "hero_tank", "asset_id": "grizzly", "pos_vs": Vector3(0.0, 0.0, 0.0),
+		"quat_vs": Quaternion.IDENTITY, "use_team": true,
+	})
+	var tel_f1: Dictionary = b_fan.update_frame(swarm_ents, {"art_w": 640, "art_h": 360, "simulate_rd_resident": true}, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0)
+	var tel_f2: Dictionary = b_fan.update_frame(swarm_ents, {"art_w": 640, "art_h": 360, "simulate_rd_resident": true}, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0)
+	var hero_m0: int = b_fan.handback.get_mode("hero_tank|grizzly-hull")
+	var hero_m1: int = b_fan.handback.get_mode("hero_tank|grizzly-turret")
+	var hero_m2: int = b_fan.handback.get_mode("hero_tank|grizzly-gun-0")
+	_assert_true(int(tel_f1["parts_impostor"]) >= 120, "G14 Frame 1 Fanout must convert >=120 troopers to IMPOSTOR (got %d)" % int(tel_f1["parts_impostor"]))
+	_assert_true(hero_m0 == _VoxelHandback.MODE_IMPOSTOR and hero_m1 == _VoxelHandback.MODE_IMPOSTOR and hero_m2 == _VoxelHandback.MODE_IMPOSTOR, "G14 fanout=1 unique hero must bake within <=2 frames (modes=%d,%d,%d)" % [hero_m0, hero_m1, hero_m2])
+	_assert_true(int(tel_f2["chatter_count"]) == 0, "G14 budget_defer_only recovery must produce 0 chatter (got %d)" % int(tel_f2["chatter_count"]))
+
+	# 5. 10-bit fp16-safe EntityID: 500 visible units -> 0 overflow & 500 unique slots in [1..1023]!
+	var ents_500: Array[Dictionary] = []
+	for i in range(500):
+		ents_500.append({"id": "e500_%d" % i, "asset_id": "trooper", "pos_vs": Vector3(-220.0 + float(i % 25) * 18.0, -140.0 + float(i / 25) * 14.0, 0.0), "quat_vs": Quaternion.IDENTITY, "selected": (i == 499)})
+	var b_500 := _VoxelWorldBatch3D.new()
+	root.add_child(b_500)
+	b_500.register_vsvox_asset("trooper", "res://vertical_slice/assets/trooper.vsvox")
+	var tel_500: Dictionary = b_500.update_frame(ents_500, {"art_w": 800, "art_h": 500, "simulate_rd_resident": true}, {"sun_az_deg": 315.0, "sun_el_deg": 52.0}, 1.0 / 60.0)
+	var seen_slots: Dictionary = {}
+	for i in range(500):
+		var c11: int = b_500.get_entity_id_code11("e500_%d" % i, i == 499)
+		var sl: int = c11 & 1023
+		_assert_true(sl >= 1 and sl <= 1023 and not seen_slots.has(sl), "G14 10-bit EntityID collision/invalid slot=%d at %d" % [sl, i])
+		seen_slots[sl] = true
+	_assert_true(int(tel_500["eid_overflow_count"]) == 0 and seen_slots.size() == 500, "G14 500 visible units must have 0 EntityID overflow (got %d)" % int(tel_500["eid_overflow_count"]))
+	root.remove_child(b_500); b_500.free()
+
+	# 6. Hip Bobbing (Sparse Attach Deltas) + Sparse Socket Deltas + Flying Debris contact_ao == false
+	var torso_zs: Array[float] = []
+	for f in range(6):
+		var mh: Array[Dictionary] = _VoxelWorldBatch3D.resolve_hierarchy_6dof(mw_dec, {"id": "m0", "asset_id": "mech_walker", "pos_vs": Vector3.ZERO, "quat_vs": Quaternion.IDENTITY, "frame_idx": f})
+		torso_zs.append(float((mh[1]["world_pos"] as Vector3).z))
+	var z_bob_span: float = torso_zs.max() - torso_zs.min()
+	_assert_true(z_bob_span >= 0.8 and absf(torso_zs[0] - float((mw_dec["parts"][1]["attach_xyz"] as Vector3).z)) < 1e-4, "G14 mech_walker Hip Bobbing span=%.3f must be >=0.8 with frame0 delta==0" % z_bob_span)
+	var s_fire: Dictionary = b_fan.get_socket_world_vs("trooper", {"id": "t_s", "asset_id": "trooper", "pos_vs": Vector3.ZERO, "quat_vs": Quaternion.IDENTITY, "clip": "fire", "clip_time": 0.05}, "muzzle_0")
+	var s_die: Dictionary = b_fan.get_socket_world_vs("trooper", {"id": "t_s", "asset_id": "trooper", "pos_vs": Vector3.ZERO, "quat_vs": Quaternion.IDENTITY, "clip": "die", "clip_time": 1.0}, "muzzle_0")
+	_assert_true(not s_fire.is_empty() and not s_die.is_empty() and float((s_die["world_pos_vs"] as Vector3).z) < float((s_fire["world_pos_vs"] as Vector3).z) - 3.0, "G14 trooper sparse socket delta must lower muzzle_0 when prone")
+
+	var dr_ao := _Debris.new()
+	dr_ao.spawn_detached_part({"id": "fly_t", "asset_id": "grizzly", "part_id": "grizzly-turret", "pos_vs": Vector3(0, 0, 20), "vel_vs": Vector3(0, 0, 30)}, null)
+	var fly_ents: Array[Dictionary] = dr_ao.to_batch_entities()
+	_assert_true(fly_ents.size() == 1 and not bool(fly_ents[0].get("contact_ao", true)), "G14 flying debris must set contact_ao=false!")
+	for _s in range(180):
+		dr_ao.step(1.0 / 60.0, null, null)
+	var rest_ents: Array[Dictionary] = dr_ao.to_batch_entities()
+	_assert_true(bool(rest_ents[0].get("contact_ao", false)), "G14 settled debris must flip contact_ao=true!")
+
+	# 7. reload_vsvox_asset() updates ALL 3 OBB materials & clamps frame_idx safely when frame_count shrinks (16 -> 1)
+	b_fan._ensure_refl_obb_batch("trooper|0")
+	var old_tex = (b_fan._obb_batches["trooper|0"]["mat"] as ShaderMaterial).get_shader_parameter("grid_tex3d")
+	b_fan.reload_vsvox_asset("trooper", "res://vertical_slice/assets/grizzly_v2.vsvox") # Shrinks frames 16->1, parts 1->3!
+	var new_tex = (b_fan._obb_batches["trooper|0"]["mat"] as ShaderMaterial).get_shader_parameter("grid_tex3d")
+	var new_tex_id = (b_fan._obb_batches["trooper|0"]["mat_id"] as ShaderMaterial).get_shader_parameter("grid_tex3d")
+	var new_tex_rf = (b_fan._obb_batches["trooper|0"]["mat_refl"] as ShaderMaterial).get_shader_parameter("grid_tex3d")
+	_assert_true(new_tex != old_tex and new_tex == new_tex_id and new_tex == new_tex_rf, "G14 reload_vsvox_asset must refresh all 3 OBB materials identically!")
+	var safe_h: Array[Dictionary] = _VoxelWorldBatch3D.resolve_hierarchy_6dof(b_fan._assets["trooper"], {"id": "shrunk", "asset_id": "trooper", "frame_idx": 15, "pos_vs": Vector3.ZERO, "quat_vs": Quaternion.IDENTITY})
+	_assert_true(int(safe_h[0]["frame_idx"]) == 0, "G14 posmod clamp must safely clamp frame_idx 15 -> 0 after --watch frame shrink!")
+	root.remove_child(b_fan); b_fan.free()
+
+	# 8. compute_lockstep_hash(): exact 64-bit parity across 20/60/144 Hz + (-q == q) + shuffled entity array!
+	var hashes: Array[int] = []
+	for hz in [20, 60, 144]:
+		var rig_ls := _VoxelViewportRig.new()
+		root.add_child(rig_ls)
+		rig_ls.ensure_initialized()
+		rig_ls.batch.register_vsvox_asset("trooper", "res://vertical_slice/assets/trooper.vsvox")
+		var t_ls := _HeightMapTerrain.new(); t_ls.build_constant_slope(6.0, -3.0)
+		var ode := _ChassisSpringODE.new()
+		ode.apply_recoil_impulse(1.8)
+		var dt_h: float = 1.0 / float(hz)
+		var sim_t: float = 0.0
+		for _f in range(hz): # exactly 1.0 s
+			ode.step_physics(dt_h, Callable(t_ls, "sample_height"))
+			sim_t += dt_h
+		var q_test: Quaternion = Quaternion(Vector3(0, 0, 1), 0.75).normalized()
+		var q_use: Quaternion = (-q_test) if hz == 144 else q_test # Flip quaternion sign at 144 Hz!
+		var e_a := {"id": "unit_alpha", "asset_id": "trooper", "pos_vs": Vector3(12.345, -8.125, 0.0), "quat_vs": q_use, "clip": "walk", "clip_time": sim_t}
+		var e_b := {"id": "unit_beta", "asset_id": "trooper", "pos_vs": Vector3(-5.0, 22.5, 0.0), "quat_vs": Quaternion.IDENTITY, "clip": "fire", "clip_time": sim_t}
+		var arr_ls: Array = [e_b, e_a] if hz == 20 else [e_a, e_b] # Shuffled order at 20 Hz!
+		hashes.append(rig_ls.compute_lockstep_hash(arr_ls, [ode]))
+		t_ls.cleanup_gpu(); t_ls.free()
+		root.remove_child(rig_ls); rig_ls.free()
+	_assert_true(hashes[0] == hashes[1] and hashes[1] == hashes[2], "G14 compute_lockstep_hash must match 20/60/144Hz + (-q==q) + order-invariance (%s)" % str(hashes))
+
+	print("PASS G14-CPU: Load(tr=%.2fms,mw=%.2fms<4ms) | TLV(Crit=REJ,Adv=SKIP) | 32pxTier=100%%(max=%dpx) | SBRecycle=OK | FanoutF1=%d(Hero<=2f,Chatter=0) | 10bEID=500/0-ov | HipBob=%.2fvox | Reload3Mat=OK | LockstepHash(20/60/144)=MATCH" % [
+		tr_ms, mw_ms, max_imp_dim, int(tel_f1["parts_impostor"]), z_bob_span
+	])
+
+
+## ==================== GATE G14-VK (LIVE VULKAN 1.4.318 — 462 UNITS + ISOLATED SUB-CHECKS) ====================
+func _start_g14_vulkan_live_check() -> void:
+	_g14_pending = true
+	_g14_tick = 0
+	_g14_steady_dc = 0
+	_g14_baker_ms = 0.0
+
+	_g14_rig = _VoxelViewportRig.new()
+	root.add_child(_g14_rig)
+	_g14_rig.ensure_initialized()
+	_g14_rig.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_g14_rig.size = Vector2(1280.0, 720.0)
+	_g14_rig.enable_texel_snap = true
+
+	_g14_terr = _HeightMapTerrain.new()
+	_g14_terr.build_constant_slope(0.0, 0.0)
+	# Tactical terrain: flat plains (z=+2.5), flat raised tactical plateau on north-east ridge (z=+12.0), river on south (y=-72)!
+	for gy in range(_g14_terr.grid_d):
+		for gx in range(_g14_terr.grid_w):
+			var wx: float = float(gx) * _g14_terr.cell_size - _g14_terr.world_half_w
+			var wy: float = float(gy) * _g14_terr.cell_size - _g14_terr.world_half_d
+			var h_val: float = 2.5
+			if wx > 20.0 and wy > 24.0:
+				var sx: float = clampf((wx - 20.0) / 36.0, 0.0, 1.0)
+				var sy: float = clampf((wy - 24.0) / 36.0, 0.0, 1.0)
+				h_val = 2.5 + 9.5 * (sx * sx * (3.0 - 2.0 * sx)) * (sy * sy * (3.0 - 2.0 * sy))
+			_g14_terr.heights[gy * _g14_terr.grid_w + gx] = h_val
+	_g14_terr.carve_river_channel(-72.0, 34.0, 9.0, 10.0, 0.0)
+	_g14_rig.attach_terrain(_g14_terr)
+
+	_g14_env = _g14_rig.enable_environment({
+		"water_level_z": 0.0, "water_reflections": true,
+		"grass": true, "grass_density": 0.68, "particles": true,
+		"water_bbox_xy": Rect2(-512.0, -140.0, 1024.0, 180.0),
+	})
+
+	_g14_rig.batch.register_vsvox_asset("trooper", "res://vertical_slice/assets/trooper.vsvox")
+	_g14_rig.batch.register_vsvox_asset("mech_walker", "res://vertical_slice/assets/mech_walker.vsvox")
+	_g14_rig.batch.register_vsvox_asset("grizzly", "res://vertical_slice/assets/grizzly_v2.vsvox")
+	_g14_rig.batch.register_vsvox_asset("gunship", "res://vertical_slice/assets/gunship.vsvox")
+	_g14_rig.batch.register_vsvox_asset("power_factory", "res://vertical_slice/assets/power_factory_128.vsvox")
+
+	_g14_ents_462.clear()
+	# 1) 300 Troopers (idle / walk / fire / die) deployed in clean tactical squads near the river & plain (skipping factory footprint!)
+	var clips_cycle := ["walk", "walk", "fire", "idle", "die"]
+	var tr_placed: int = 0
+	var tr_slot: int = 0
+	while tr_placed < 300:
+		var col: int = tr_slot % 32
+		var row: int = tr_slot / 32
+		tr_slot += 1
+		var wx: float = -248.0 + float(col) * 16.0 + (4.0 if (row % 2 == 1) else 0.0)
+		var wy: float = -42.0 + float(row) * 12.0
+		if absf(wx + 130.0) < 58.0 and absf(wy - 92.0) < 56.0:
+			continue
+		if wx > 46.0 and wy > 50.0 and wx < 180.0 and wy < 140.0:
+			continue
+		var gz: float = _g14_terr.sample_height(wx, wy)
+		var cid: String = clips_cycle[tr_placed % clips_cycle.size()]
+		var team_gold: bool = (wx < -12.0)
+		_g14_ents_462.append({
+			"id": "v14_tr_%d" % tr_placed, "asset_id": "trooper", "pos_vs": Vector3(wx, wy, gz),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(float(((tr_placed % 4) * 45) - 45))),
+			"clip": cid, "clip_time": float(tr_placed % 6) * 0.12,
+			"selected": tr_placed < 6, "use_team": true,
+			"team_color": Color(0.95, 0.76, 0.16) if team_gold else Color(0.24, 0.68, 0.96),
+		})
+		tr_placed += 1
+
+	# 2) 12 Hybrid Mech Walkers on the flat north-east tactical plateau (Hip Bobbing + independent torso yaw!)
+	for mi in range(12):
+		var wx: float = 64.0 + float(mi % 4) * 28.0
+		var wy: float = 68.0 + float(mi / 4) * 26.0
+		var gz: float = _g14_terr.sample_height(wx, wy)
+		_g14_ents_462.append({
+			"id": "v14_mw_%d" % mi, "asset_id": "mech_walker", "pos_vs": Vector3(wx, wy, gz),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(-22.5)),
+			"clip": "walk", "clip_time": float(mi % 6) * 0.10,
+			"selected": mi < 2, "use_team": true,
+			"team_color": Color(0.92, 0.30, 0.24) if (mi % 2 == 0) else Color(0.24, 0.78, 0.96),
+			"part_poses": {"mech-torso": {"yaw_rad": deg_to_rad(float((mi % 3) * 25 - 25))}},
+		})
+
+	# 3) 150 Vehicles & Factory (1 Power Factory + 2 Hovering Gunships + 147 Grizzly Tanks) -> TOTAL = 462 UNITS!
+	_g14_ents_462.append({
+		"id": "v14_factory", "asset_id": "power_factory", "pos_vs": Vector3(-130.0, 92.0, _g14_terr.sample_height(-130.0, 92.0) - 2.0),
+		"quat_vs": Quaternion.IDENTITY, "is_static_building": true, "use_team": true, "team_color": Color(0.22, 0.56, 0.94),
+	})
+	_g14_ents_462.append({
+		"id": "v14_gs_0", "asset_id": "gunship", "pos_vs": Vector3(-18.0, -72.0, 26.0),
+		"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(-20.0)), "caster_layer": 1,
+		"use_team": true, "team_color": Color(0.24, 0.72, 0.98),
+		"part_poses": {"gunship-rotor": {"yaw_rad": 0.4, "rotor_blur": 0.85, "cast_shadow": false}},
+	})
+	_g14_ents_462.append({
+		"id": "v14_gs_1", "asset_id": "gunship", "pos_vs": Vector3(72.0, -76.0, 30.0),
+		"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(30.0)), "caster_layer": 1,
+		"use_team": true, "team_color": Color(0.95, 0.76, 0.16),
+		"part_poses": {"gunship-rotor": {"yaw_rad": 1.1, "rotor_blur": 0.85, "cast_shadow": false}},
+	})
+	for gi in range(147):
+		var wx: float = -340.0 + float(gi % 21) * 34.0
+		var wy: float = 148.0 + float(gi / 21) * 32.0
+		if gi < 6:
+			# Frontline escort tanks visible right alongside troopers & mechs (clear of Power Factory!)
+			wx = -52.0 + float(gi % 3) * 38.0
+			wy = 86.0 if gi < 3 else 122.0
+		var gz: float = _g14_terr.sample_height(wx, wy)
+		_g14_ents_462.append({
+			"id": "v14_gr_%d" % gi, "asset_id": "grizzly", "pos_vs": Vector3(wx, wy, gz),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(float((gi % 4) * 45))),
+			"use_team": true, "team_color": Color(0.95, 0.76, 0.16) if (gi % 2 == 0) else Color(0.90, 0.30, 0.24),
+			"tread_phase": fposmod(float(gi) * 0.5, 4.0),
+		})
+
+	var pts: Array[Dictionary] = []
+	for li in range(16):
+		var lx: float = -180.0 + float(li % 4) * 115.0
+		var ly: float = -60.0 + float(li / 4) * 58.0
+		var col: Color = Color(1.0, 0.72, 0.28) if (li % 3 == 0) else (Color(0.28, 0.84, 1.0) if (li % 3 == 1) else Color(1.0, 0.42, 0.18))
+		pts.append({"pos_vs": Vector3(lx, ly, _g14_terr.sample_height(lx, ly) + 12.0), "radius": 88.0, "color": col, "intensity": 1.35})
+	_g14_light_dusk = {
+		"sun_az_deg": 248.0, "sun_el_deg": 32.0,
+		"sun_color": Vector3(0.92, 0.58, 0.38), "ambient_color": Vector3(0.22, 0.26, 0.36),
+		"shadow_strength": 0.58, "shading_bands": 5, "hue_shift_strength": 0.38, "point_lights": pts,
+	}
+
+	_g14_rig.set_camera(Vector3(0.0, 10.0, 0.0), deg_to_rad(15.0), 1.0, 42.8)
+	_g14_rig.set_gpu_profiling(true)
+
+
+func _step_g14_vulkan_live_check() -> bool:
+	_g14_tick += 1
+	var dt: float = 1.0 / 60.0
+
+	# Timeline:
+	# [1..42]:  462-Unit Live Combat Warmup -> Read Vulkan 5-pass timings at tick 41 (BEFORE any readback!) -> Save Showcase + AI Sheet at tick 42!
+	# [43..48]: Isolated Night-Safe + Hill-Locked Contact AO (shadow_strength == 0.0, Z=+12 plateau) + 0% Self-Shadow Acne!
+	# [49..54]: Isolated Zero Ghost OBB Outline on Prone die frame 15 (is_turning=true) + 10-bit slot 500 readback (R=244, G=3)!
+	# [55..62]: Isolated Animated mech_walker 15-bit frame_idx in 8/9 Water Reflections (frame 0 vs frame 3)!
+	if _g14_tick <= 42:
+		# Hold clip_time steady after tick 20 so LRU reaches 100% steady-state (0 bakes, 0 thrashing) for honest benchmark!
+		if _g14_tick <= 20:
+			for i in range(300):
+				_g14_ents_462[i]["clip_time"] = float(_g14_ents_462[i]["clip_time"]) + dt
+			for mi in range(12):
+				_g14_ents_462[300 + mi]["clip_time"] = float(_g14_ents_462[300 + mi]["clip_time"]) + dt
+		_g14_ents_462[313]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g14_tick) * 0.45, TAU)
+		_g14_ents_462[314]["part_poses"]["gunship-rotor"]["yaw_rad"] = fposmod(float(_g14_tick) * 0.45 + 1.0, TAU)
+		_g14_env.call("push_emitter", {"id": "v14_gs0", "pos_vs": Vector3(-18.0, -72.0, 0.0), "radius": 40.0, "dir_xy": Vector2.ZERO, "strength": 1.1, "type": 2})
+
+		var tel: Dictionary = _g14_rig.render_frame(_g14_ents_462, _g14_light_dusk, dt)
+		if _g14_tick == 41:
+			var gpu_t: Dictionary = _g14_rig.get_gpu_frame_timings()
+			_g14_steady_dc = int(tel["draw_calls_total"])
+			_g14_baker_ms = float(gpu_t["baker_compute_ms"])
+			var shd_evict: int = int(_g14_rig.batch.shadow_lru.stats["evictions"])
+			var imp_tier32_used: int = int(_g14_rig.batch.impostor_lru.get_telemetry()["tier_occupancy"][32]["used"])
+			_assert_true(_g14_steady_dc <= 14, "G14-VK 462-unit SteadyDC=%d must be <= 14! (imp=%d obb=%d env=%d)" % [_g14_steady_dc, int(tel["draw_calls_impostor"]), int(tel["draw_calls_obb"]), int(tel["draw_calls_env"])])
+			_assert_true(shd_evict == 0, "G14-VK shadow_lru evictions=%d must be 0 (0 shadow thrashing!)" % shd_evict)
+			_assert_true(int(tel["chatter_count"]) == 0, "G14-VK chatter_count=%d must be 0!" % int(tel["chatter_count"]))
+			_assert_true(int(tel["eid_overflow_count"]) == 0, "G14-VK 10-bit EntityID overflow=%d must be 0!" % int(tel["eid_overflow_count"]))
+			_assert_true(imp_tier32_used > 0, "G14-VK 32 px Slab Tier must actively host trooper cells (used=%d)" % imp_tier32_used)
+			_assert_true(_g14_baker_ms < 35.0, "G14-VK 16x16 Tile-Binned baker_compute_ms=%.2fms must be < 35ms!" % _g14_baker_ms)
+			print("PASS G14-VK-462: SteadyDC=%d<=14 (imp=%d obb=%d env=%d) | 32pxCells=%d | ShdQuads=%d (AO=%d) | ShdEvict=0 | Chatter=0 | EID_Ov=0 | BakerTile16=%.2fms (<35ms)" % [
+				_g14_steady_dc, int(tel["draw_calls_impostor"]), int(tel["draw_calls_obb"]), int(tel["draw_calls_env"]),
+				imp_tier32_used, int(tel["shadow_quads_submitted"]), int(tel["contact_ao_quads_submitted"]), _g14_baker_ms
+			])
+		elif _g14_tick == 42:
+			_g14_rig.main_viewport.get_texture().get_image().save_png("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/v14_infantry_mech_showcase.png")
+			var sheet_img: Image = _g14_rig.capture_ai_diagnostic_sheet("/root/.gemini/antigravity-cli/brain/26d93867-c93b-4827-92b7-2da76232736d/v14_ai_diagnostic_sheet.png")
+			_assert_true(sheet_img != null and sheet_img.get_width() > 900, "G14-VK AI 2x2 Diagnostic Sheet capture failed!")
+			_g14_rig.set_gpu_profiling(false)
+		return false
+
+	# Sub-Check 1 (Ticks 43..48): Night-Safe & Hill-Locked Contact AO (shadow_strength == 0.0, Z = +12 plateau) + 0% Self-Shadow Acne!
+	if _g14_tick <= 48:
+		var night_light := {
+			"sun_az_deg": 248.0, "sun_el_deg": 32.0,
+			"sun_color": Vector3(0.0, 0.0, 0.0), "ambient_color": Vector3(0.55, 0.58, 0.65),
+			"shadow_strength": 0.0, "shading_bands": 0, "hue_shift_strength": 0.38,
+		}
+		var ridge_pos := Vector3(110.0, 100.0, _g14_terr.sample_height(110.0, 100.0))
+		_g14_rig.set_camera(Vector3(110.0, 100.0, 0.0), 0.0, 1.5, 42.8)
+		var want_ao: bool = (_g14_tick <= 45)
+		var ao_ent := [{
+			"id": "v14_night_tr", "asset_id": "trooper", "pos_vs": ridge_pos, "quat_vs": Quaternion.IDENTITY,
+			"clip": "idle", "clip_time": 0.0, "contact_ao": want_ao, "contact_ao_strength": 0.42,
+			"use_team": true, "team_color": Color(0.95, 0.76, 0.16),
+		}]
+		if _g14_rig.outline_effect != null:
+			_g14_rig.outline_effect.set("outline_mode", 0)
+		_g14_rig.render_frame(ao_ent, night_light, dt)
+		if _g14_tick == 45:
+			_g14_night_ao_img = _g14_rig.main_viewport.get_texture().get_image()
+			_g14_night_eid_img = _g14_rig.entity_id_viewport.get_texture().get_image()
+		elif _g14_tick == 48:
+			_g14_night_noao_img = _g14_rig.main_viewport.get_texture().get_image()
+			var w: int = _g14_night_ao_img.get_width(); var h: int = _g14_night_ao_img.get_height()
+			var ground_dark_px: int = 0; var ground_max_drop: float = 0.0; var unit_max_diff: float = 0.0
+			for py in range(h):
+				for px in range(w):
+					var eid_r: int = int(round(_g14_night_eid_img.get_pixel(px, py).r * 255.0))
+					var c_ao: Color = _g14_night_ao_img.get_pixel(px, py)
+					var c_no: Color = _g14_night_noao_img.get_pixel(px, py)
+					var l_ao: float = c_ao.r * 0.299 + c_ao.g * 0.587 + c_ao.b * 0.114
+					var l_no: float = c_no.r * 0.299 + c_no.g * 0.587 + c_no.b * 0.114
+					if (eid_r & 127) > 0:
+						unit_max_diff = maxf(unit_max_diff, absf(l_no - l_ao))
+					else:
+						var drop: float = l_no - l_ao
+						if drop > 0.03:
+							ground_dark_px += 1
+							ground_max_drop = maxf(ground_max_drop, drop)
+			_assert_true(ground_dark_px >= 12 and ground_max_drop >= 0.06, "G14-VK Night Hill-Locked Contact AO must darken terrain under feet at shadow_strength==0 (px=%d, max_drop=%.3f)" % [ground_dark_px, ground_max_drop])
+			_assert_true(unit_max_diff < 0.005, "G14-VK Contact AO caused Self-Shadow Acne on trooper legs (unit_diff=%.4f >= 0.005)!" % unit_max_diff)
+			print("PASS G14-VK-AO: Night+Hill(Z=%.1f, shd_str=0.0) ContactAO(px=%d, drop=%.3f) | UnitSelfAcne=%.5f (0%%)" % [
+				ridge_pos.z, ground_dark_px, ground_max_drop, unit_max_diff
+			])
+		return false
+
+	# Sub-Check 2 (Ticks 49..54): Zero Ghost OBB Outline on Prone die frame 15 + 10-bit slot 500 readback (R=244, G=3)!
+	if _g14_tick <= 54:
+		if _g14_tick == 49:
+			# Force next allocated EntityID slot to be EXACTLY 500!
+			_g14_rig.batch._eid_slot_by_ent.clear()
+			_g14_rig.batch._eid_last_seen_t.clear()
+			_g14_rig.batch._eid_recycled_slots.clear()
+			_g14_rig.batch._eid_next_slot = 500
+			_g14_slot500_id = "v14_slot500_prone"
+		if _g14_rig.outline_effect != null:
+			_g14_rig.outline_effect.set("outline_mode", 1)
+		_g14_rig.set_camera(Vector3(0.0, 10.0, 0.0), 0.0, 1.5, 42.8)
+		var g_z: float = _g14_terr.sample_height(0.0, 10.0)
+		var obb_ents := [
+			# Rotated 90 deg sideways so prone height projects strictly along Z (flat ~7px vs standing ~13px!)
+			{"id": _g14_slot500_id, "asset_id": "trooper", "pos_vs": Vector3(-24.0, 10.0, g_z), "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(90.0)), "clip": "die", "frame_idx": 15, "selected": true, "use_team": true, "team_color": Color(0.95, 0.76, 0.16)},
+			{"id": "v14_slot501_stand", "asset_id": "trooper", "pos_vs": Vector3(24.0, 10.0, g_z), "quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(90.0)), "clip": "idle", "frame_idx": 0, "selected": false, "use_team": true, "team_color": Color(0.24, 0.68, 0.96)},
+		]
+		_g14_rig.render_frame(obb_ents, _g14_light_dusk, dt, {"is_turning": true})
+		if _g14_tick == 54:
+			var eid_obb: Image = _g14_rig.entity_id_viewport.get_texture().get_image()
+			var w: int = eid_obb.get_width(); var h: int = eid_obb.get_height()
+			var p500_cnt: int = 0; var p500_ymin: int = h; var p500_ymax: int = -1
+			var p501_cnt: int = 0; var p501_ymin: int = h; var p501_ymax: int = -1
+			for py in range(h):
+				for px in range(w):
+					var c: Color = eid_obb.get_pixel(px, py)
+					var r8: int = int(round(c.r * 255.0))
+					var g8: int = int(round(c.g * 255.0))
+					if r8 == 244 and g8 == 3: # Exact 10-bit slot 500 + select bit 7 = (116|128, 3)!
+						p500_cnt += 1
+						p500_ymin = mini(p500_ymin, py); p500_ymax = maxi(p500_ymax, py)
+					elif r8 == 117 and g8 == 3: # Exact 10-bit slot 501 unselected = (117, 3)!
+						p501_cnt += 1
+						p501_ymin = mini(p501_ymin, py); p501_ymax = maxi(p501_ymax, py)
+			var h_prone: int = (p500_ymax - p500_ymin + 1) if p500_cnt > 0 else 0
+			var h_stand: int = (p501_ymax - p501_ymin + 1) if p501_cnt > 0 else 0
+			_assert_true(p500_cnt >= 25 and p501_cnt >= 25, "G14-VK 10-bit EntityID Vulkan readback failed (slot500[R=244,G=3]=%d px, slot501[R=117,G=3]=%d px)" % [p500_cnt, p501_cnt])
+			_assert_true(h_prone > 0 and h_stand > 0 and float(h_prone) <= float(h_stand) * 0.78, "G14-VK OBB EntityID ghost outline detected on prone frame 15! (prone_h=%dpx vs stand_h=%dpx)" % [h_prone, h_stand])
+			print("PASS G14-VK-EID: 10-bit Slot500(R=244,G=3,px=%d) & Slot501(R=117,G=3,px=%d) | ProneOBB_H=%dpx <= 0.78*StandOBB_H(%dpx) [0 Ghost Outline!]" % [
+				p500_cnt, p501_cnt, h_prone, h_stand
+			])
+		return false
+
+	# Sub-Check 3 (Ticks 55..62): Animated mech_walker 15-bit frame_idx live inside 8/9 Water Reflections!
+	if _g14_tick <= 62:
+		_g14_rig.set_camera(Vector3(0.0, -56.0, 0.0), 0.0, 1.4, 42.8)
+		var f_show: int = 0 if _g14_tick <= 58 else 3
+		var mw_refl_ents := [{
+			"id": "v14_mw_river", "asset_id": "mech_walker", "pos_vs": Vector3(0.0, -72.0, 1.5),
+			"quat_vs": Quaternion(Vector3(0, 0, 1), deg_to_rad(30.0)),
+			"frame_idx": f_show, "use_team": true, "team_color": Color(0.95, 0.76, 0.16),
+			"force_water_reflection": true,
+		}]
+		_g14_rig.render_frame(mw_refl_ents, _g14_light_dusk, dt)
+		var refl_vp: SubViewport = _g14_env.get("water_reflection_viewport")
+		if _g14_tick == 58:
+			_g14_refl_f0 = refl_vp.get_texture().get_image()
+		elif _g14_tick == 62:
+			_g14_refl_f3 = refl_vp.get_texture().get_image()
+			var w: int = _g14_refl_f0.get_width(); var h: int = _g14_refl_f0.get_height()
+			var px0: int = 0; var px3: int = 0; var diff_px: int = 0
+			for py in range(h):
+				for px in range(w):
+					var c0: Color = _g14_refl_f0.get_pixel(px, py)
+					var c3: Color = _g14_refl_f3.get_pixel(px, py)
+					if c0.a > 0.1: px0 += 1
+					if c3.a > 0.1: px3 += 1
+					if absf(c0.a - c3.a) > 0.5 or (c0.a > 0.1 and c3.a > 0.1 and (absf(c0.r - c3.r) + absf(c0.g - c3.g) + absf(c0.b - c3.b) > 0.18)):
+						diff_px += 1
+			_assert_true(px0 >= 40 and px3 >= 40 and diff_px >= 6, "G14-VK 8/9 Water Reflection must animate mech_walker 15-bit frame_idx live (px0=%d, px3=%d, diff=%d)" % [px0, px3, diff_px])
+			print("PASS G14-VK-REFL: MechWalker 8/9 Animated Reflection(f0=%dpx, f3=%dpx, diff=%dpx >= 6)" % [px0, px3, diff_px])
+			# Explicitly free Vulkan RD textures/pipelines & give render thread 1 sync tick before quit() -> 0 leaked RIDs!
+			if _g14_env != null and is_instance_valid(_g14_env) and _g14_env.has_method("cleanup"):
+				_g14_env.call("cleanup")
+			if _g14_terr != null and is_instance_valid(_g14_terr) and _g14_terr.has_method("cleanup_gpu"):
+				_g14_terr.call("cleanup_gpu")
+			if _g14_rig != null and is_instance_valid(_g14_rig):
+				if _g14_rig.batch != null and _g14_rig.batch.rd_baker != null:
+					_g14_rig.batch.rd_baker.cleanup()
+				_g14_rig.queue_free()
+			return false
+	if _g14_tick == 64:
+		_g14_pending = false
 		_finish_suite()
 		return true
 	return false

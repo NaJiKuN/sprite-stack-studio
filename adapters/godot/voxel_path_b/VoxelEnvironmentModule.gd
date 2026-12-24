@@ -340,6 +340,9 @@ func _notification(what: int) -> void:
 		cleanup()
 
 
+var _rd_owned_rids: Array[RID] = []
+
+
 func cleanup() -> void:
 	if _cleaned_up:
 		return
@@ -349,18 +352,14 @@ func cleanup() -> void:
 		if w != null:
 			(w as Texture2DRD).texture_rd_rid = RID()
 	if _rd != null:
-		var rids: Array[RID] = [
-			_pip_surf, _shd_surf, _pip_wave, _shd_wave, _pip_part, _shd_part, _nearest_sampler,
-			_surf_rd[0], _surf_rd[1], _wave_rd[0], _wave_rd[1],
-			_part_pos_rd, _part_vel_rd,
-			_emitter_ssbo, _splash_ssbo, _spawn_ssbo, _fallback_terr_rd,
-		]
+		# Pass the live `_rd_owned_rids` array reference so FIFO render-thread cleanup frees
+		# every RID created by `_init_rd_resources`, even if `cleanup()` runs before init finishes!
 		_pip_surf = RID(); _shd_surf = RID(); _pip_wave = RID(); _shd_wave = RID()
 		_pip_part = RID(); _shd_part = RID(); _nearest_sampler = RID()
 		_part_pos_rd = RID(); _part_vel_rd = RID()
 		_emitter_ssbo = RID(); _splash_ssbo = RID(); _spawn_ssbo = RID(); _fallback_terr_rd = RID()
 		_surf_rd = [RID(), RID()]; _wave_rd = [RID(), RID()]
-		RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, rids))
+		RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, _rd_owned_rids))
 
 
 static func _free_rids_rt(rd: RenderingDevice, rids: Array[RID]) -> void:
@@ -369,6 +368,7 @@ static func _free_rids_rt(rd: RenderingDevice, rids: Array[RID]) -> void:
 	for r in rids:
 		if r.is_valid():
 			rd.free_rid(r)
+	rids.clear()
 
 
 func _compile_compute_rt(path: String) -> Array:
@@ -472,6 +472,12 @@ func _init_rd_resources(rd_dir: String) -> void:
 
 	var spawn_buf := PackedByteArray(); spawn_buf.resize(16 + MAX_SPAWN_PER_FRAME * 32)
 	_spawn_ssbo = _rd.storage_buffer_create(spawn_buf.size(), spawn_buf)
+	_rd_owned_rids.append_array([
+		_pip_surf, _shd_surf, _pip_wave, _shd_wave, _pip_part, _shd_part, _nearest_sampler,
+		_surf_rd[0], _surf_rd[1], _wave_rd[0], _wave_rd[1],
+		_part_pos_rd, _part_vel_rd,
+		_emitter_ssbo, _splash_ssbo, _spawn_ssbo, _fallback_terr_rd,
+	])
 	_rd_ready = true
 
 

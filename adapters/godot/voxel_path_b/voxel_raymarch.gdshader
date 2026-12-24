@@ -36,6 +36,7 @@ uniform int tread_mat_id = 5;    // Verified in engine/materials.py: 5 = Rubber 
 uniform bool u_reflection_pass = false;
 uniform float u_water_clip_z = -999.0;
 uniform float u_rotor_sweep_radius = 0.0;
+uniform vec3 frame_c_loc[64];
 uniform int shading_bands = 0;   // 0 = smooth (v1.2.1 default), >1 = AO-safe quantized lightfield
 uniform float hue_shift_strength = 0.0; // 0 = v1.3.0 compat, 0.35-0.45 = Linear Oklab ΔL=0 pixel-art ramp!
 uniform int point_light_count = 0;
@@ -51,7 +52,9 @@ varying vec3 v_inv_c1;
 varying vec3 v_inv_c2;
 varying vec3 v_part_origin_vs;
 varying vec4 v_team_rgba;   // rgb = team_rgb, a = use_team
-varying vec4 v_inst_custom; // x = entity_id_norm, y = cutaway_z, z = restack_spacing, w = micro_code*4 + hb_ease
+varying vec4 v_inst_custom; // x = code11_raw, y = cutaway_z, z = restack_spacing, w = (code9|frame6<<9)*4 + hb_ease
+varying flat int v_frame_idx;
+varying flat int v_frame_z_offset;
 
 float bayer4x4(ivec2 px) {
 	int x = px.x & 3;
@@ -170,7 +173,7 @@ void apply_volumetric_damage(vec3 hit_loc_phys, int damage_q, inout vec3 rgb, in
 }
 
 ivec2 decode_grid_cell(ivec3 c) {
-	vec4 g = texelFetch(grid_tex3d, c, 0);
+	vec4 g = texelFetch(grid_tex3d, ivec3(c.x, c.y, c.z + v_frame_z_offset), 0);
 	int r = int(round(g.r * 255.0));
 	if (grid_mode == 0) {
 		int g8 = int(round(g.g * 255.0));
@@ -198,15 +201,19 @@ void vertex() {
 	v_inv_c0 = inv_rot_vs[0]; v_inv_c1 = inv_rot_vs[1]; v_inv_c2 = inv_rot_vs[2];
 	v_team_rgba = COLOR;
 	v_inst_custom = INSTANCE_CUSTOM;
+	int micro15_v = max(0, int(floor(INSTANCE_CUSTOM.w * 0.25 + 1e-4)));
+	v_frame_idx = (micro15_v >> 9) & 63;
+	v_frame_z_offset = v_frame_idx * grid_dims.z;
 }
 
 void fragment() {
 	mat3 rot_vs = mat3(v_rot_c0, v_rot_c1, v_rot_c2);
 	mat3 inv_rot_vs = mat3(v_inv_c0, v_inv_c1, v_inv_c2);
 
-	int micro_code = max(0, int(floor(v_inst_custom.w * 0.25 + 1e-4)));
-	float hb_ease = clamp(v_inst_custom.w - float(micro_code) * 4.0, 0.0, 1.0);
-	// 9-bit exclusive layout: aux_mode(0) | aux_payload(1..6) | damage_q(7..8)
+	int micro15 = max(0, int(floor(v_inst_custom.w * 0.25 + 1e-4)));
+	float hb_ease = clamp(v_inst_custom.w - float(micro15) * 4.0, 0.0, 1.0);
+	// 15-bit layout: aux_mode(0) | aux_payload(1..6) | damage_q(7..8) | frame_idx6(9..14)
+	int micro_code = micro15 & 511;
 	int aux_mode = micro_code & 1;
 	int aux_pay = (micro_code >> 1) & 63;
 	int damage_q = (micro_code >> 7) & 3;
@@ -434,10 +441,13 @@ void fragment() {
 			rgb = mix(rgb, clamp(v_team_rgba.rgb * shade + vec3(hi), 0.0, 1.0), team_w);
 		}
 
+		// Unified centered part-local coordinates matching Impostor bit-for-bit across all 64 frames!
+		vec3 hit_loc_c = hit_loc_phys - frame_c_loc[clamp(v_frame_idx, 0, 63)];
+
 		// Phase 5A: Closed-loop 4-phase tread lug shading matching Impostor bit-for-bit on mat_id == 5!
 		if (tread_en != 0 && mat_id == tread_mat_id) {
-			float dir_sign = (hit_loc_phys.z > tread_mid_z) ? 1.0 : -1.0;
-			int lug = int(floor(hit_loc_phys.y - dir_sign * float(tread_ph))) & 3;
+			float dir_sign = (hit_loc_c.z > tread_mid_z) ? 1.0 : -1.0;
+			int lug = int(floor(hit_loc_c.y - dir_sign * float(tread_ph))) & 3;
 			float lug_mul = (lug == 0) ? 0.84 : ((lug == 2) ? 1.14 : 1.0);
 			rgb = clamp(rgb * lug_mul, 0.0, 1.0);
 		}
@@ -448,7 +458,7 @@ void fragment() {
 		vec3 n_vr = normalize(vec3(c_cam * n_world.x - s_cam * n_world.y, s_cam * n_world.x + c_cam * n_world.y, n_world.z));
 
 		// Unified 3D Volumetric Damage (matches voxel_impostor.gdshader bit-for-bit incl. 8/9 Water Reflections!)
-		apply_volumetric_damage(hit_loc_phys, damage_q, rgb, n_vr, em_w);
+		apply_volumetric_damage(hit_loc_c, damage_q, rgb, n_vr, em_w);
 
 		vec4 mat_p = material_lut[clamp(mat_id, 0, 15)];
 		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
@@ -458,7 +468,7 @@ void fragment() {
 		vec3 half_v = normalize(sun_dir_vr + view_vr);
 		float spec = pow(max(0.0, dot(n_vr, half_v)), mix(64.0, 6.0, mat_p.x)) * mat_p.y * step(0.01, ndotl);
 
-		// Gate 3.3: Unified RG16F Shadow Mask (+Z_w * k_throw coplanarity)
+		// Gate 3.3: Unified RG16F Shadow Mask (+Z_w * k_throw coplanarity; sh.r >= 0.75 ignores ground Contact AO!)
 		float shadow_mul = 1.0;
 		if (!u_reflection_pass && shadow_strength > 0.001 && hit_world_vs.z > 0.25) {
 			vec2 g_proj = hit_world_vs.xy + hit_world_vs.z * k_throw_world;
@@ -468,14 +478,14 @@ void fragment() {
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
 				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r > 0.5 && sh.g > 0.5 && hit_world_vs.z < sh.g - 1.25) {
+				if (sh.r >= 0.75 && sh.g > 0.5 && hit_world_vs.z < sh.g - 1.25) {
 					shadow_mul = 1.0 - shadow_strength * (1.0 - em_w);
 				}
 			}
 		}
 
 		// AO-Safe Unified Lightfield: object-space Bayer 4x4 eliminates dither boiling during camera pan!
-		float dither_obj = bayer4x4(ivec2(floor(hit_loc_phys.xy + vec2(hit_loc_phys.z, 0.0))));
+		float dither_obj = bayer4x4(ivec2(floor(hit_loc_c.xy + vec2(hit_loc_c.z, 0.0))));
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_obj);
 		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_obj) : spec;
 

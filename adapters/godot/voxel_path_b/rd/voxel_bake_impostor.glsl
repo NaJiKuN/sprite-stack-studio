@@ -16,8 +16,8 @@ layout(set = 0, binding = 4, rgba8) uniform writeonly image2D u_atlas_tex1;
 
 layout(push_constant, std430) uniform BakeParams {
 	ivec4 slot_rect;     // xy = slot pixel origin inside 2048^2 page, zw = cellW, cellH
-	ivec4 grid_info;     // xyz = W, D, Z, w = grid_mode (0=RG8, 1=RGBA8)
-	vec4 pivot_dz;       // xyz = pivot_grid, w = canonical_dz
+	ivec4 grid_info;     // xyz = W, D, Z, w = grid_mode (bit 0) | (frame_z_offset << 1)
+	vec4 pivot_dz;       // xyz = pivot_bake_grid, w = canonical_dz
 	vec4 cell_center_z;  // xy = cell_center_px, z = z_min_local, w = elev_rad
 	vec4 angle_pad;      // x = rel_yaw_rad, yzw = unused
 } pc;
@@ -42,8 +42,8 @@ vec2 encode_octahedral(vec3 n) {
 	return clamp(p * 0.5 + 0.5, 0.0, 1.0);
 }
 
-ivec2 decode_grid_cell(ivec3 c, int grid_mode) {
-	vec4 g = texelFetch(u_grid3d, c, 0);
+ivec2 decode_grid_cell(ivec3 c, int grid_mode, int frame_z_offset) {
+	vec4 g = texelFetch(u_grid3d, ivec3(c.x, c.y, c.z + frame_z_offset), 0);
 	int r = int(round(g.r * 255.0));
 	if (grid_mode == 0) {
 		int g8 = int(round(g.g * 255.0));
@@ -92,7 +92,8 @@ void main() {
 	vec3 o_g = vec3(o_loc.x, o_loc.y, o_loc.z * inv_dz) + pc.pivot_dz.xyz;
 	vec3 d = normalize(vec3(d_loc.x, d_loc.y, d_loc.z * inv_dz));
 	ivec3 dims = pc.grid_info.xyz;
-	int grid_mode = pc.grid_info.w;
+	int grid_mode = pc.grid_info.w & 1;
+	int frame_z_offset = pc.grid_info.w >> 1;
 
 	vec3 inv_d = vec3(
 		abs(d.x) > 1e-7 ? 1.0 / d.x : 1e20,
@@ -158,7 +159,7 @@ void main() {
 	int skin_idx = -1;
 	for (int iter = 0; iter < 384; iter++) {
 		if (c.x < 0 || c.x >= dims.x || c.y < 0 || c.y >= dims.y || c.z < 0 || c.z >= dims.z) break;
-		ivec2 cell = decode_grid_cell(c, grid_mode);
+		ivec2 cell = decode_grid_cell(c, grid_mode, frame_z_offset);
 		if (cell.x == 2) { hit = true; skin_idx = cell.y; break; }
 		if (cell.x == 0) { break; }
 

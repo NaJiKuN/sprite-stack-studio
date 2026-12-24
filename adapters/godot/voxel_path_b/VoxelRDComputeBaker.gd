@@ -40,6 +40,7 @@ var _shadow_quad_ssbo: RID = RID()
 var _shadow_quad_cap: int = 0
 var _deferred_free_rids: Array[RID] = []
 var _cleaned_up: bool = false
+var _rt_owned_rids: Dictionary = {"fixed": [], "shadow_mask": RID(), "shadow_ssbo": RID(), "pages": [], "deferred": []}
 
 var _pending_impostor_jobs: Array[Dictionary] = []
 var _pending_shadow_jobs: Array[Dictionary] = []
@@ -146,6 +147,10 @@ func _init_on_render_thread(shader_dir: String) -> void:
 	# Pre-create initial valid RG16F Shadow Mask so Texture2DRD is NEVER invalid on Frame 1!
 	_ensure_shadow_mask_rt(512, 320)
 	_rd.texture_clear(_shadow_mask_rd, Color(0.0, 0.0, 0.0, 0.0), 0, 1, 0, 1)
+	_rt_owned_rids["fixed"] = [
+		_pip_bake_imp, _shd_bake_imp, _pip_bake_shd, _shd_bake_shd,
+		_pip_compose_shd, _shd_compose_shd, _nearest_sampler, _shadow_atlas_rd,
+	]
 
 
 ## Allocate a new 2048^2 2×RGBA8 Impostor Atlas page backed by Texture2DRD.
@@ -157,6 +162,7 @@ func create_impostor_page() -> Dictionary:
 		"tex1": Texture2DRD.new(),
 	}
 	_impostor_pages.append(page)
+	_rt_owned_rids["pages"] = _impostor_pages
 	if is_rd_available():
 		RenderingServer.call_on_render_thread(_alloc_impostor_page_rt.bind(page))
 	return page
@@ -336,8 +342,8 @@ func _execute_batch_rt(imp_jobs: Array[Dictionary], shd_jobs: Array[Dictionary],
 		sp.put_float(uvx.x); sp.put_float(uvx.y); sp.put_float(uvx.z); sp.put_float(uvx.w)
 		var pc_bytes: PackedByteArray = sp.data_array
 
-		var gx: int = int(ceil(float(sw) / 8.0))
-		var gy: int = int(ceil(float(sh) / 8.0))
+		var gx: int = int(ceil(float(sw) / 16.0))
+		var gy: int = int(ceil(float(sh) / 16.0))
 		var cl: int = _rd.compute_list_begin()
 		_rd.compute_list_bind_compute_pipeline(cl, _pip_compose_shd)
 		_rd.compute_list_bind_uniform_set(cl, uset, 0)
@@ -367,6 +373,7 @@ func _ensure_shadow_mask_rt(sw: int, sh: int) -> void:
 		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 	)
 	_shadow_mask_rd = _rd.texture_create(tf, RDTextureView.new())
+	_rt_owned_rids["shadow_mask"] = _shadow_mask_rd
 	_shadow_mask_w = sw
 	_shadow_mask_h = sh
 	if _shadow_mask_wrapper == null:
@@ -375,6 +382,7 @@ func _ensure_shadow_mask_rt(sw: int, sh: int) -> void:
 	_shadow_mask_wrapper.texture_rd_rid = _shadow_mask_rd
 	if old_rd.is_valid():
 		_deferred_free_rids.append(old_rd)
+		_rt_owned_rids["deferred"] = _deferred_free_rids
 
 
 func _ensure_shadow_ssbo_rt(byte_data: PackedByteArray) -> void:
@@ -387,6 +395,7 @@ func _ensure_shadow_ssbo_rt(byte_data: PackedByteArray) -> void:
 	var init_buf := PackedByteArray()
 	init_buf.resize(cap)
 	_shadow_quad_ssbo = _rd.storage_buffer_create(cap, init_buf)
+	_rt_owned_rids["shadow_ssbo"] = _shadow_quad_ssbo
 	_shadow_quad_cap = cap
 	_rd.buffer_update(_shadow_quad_ssbo, 0, byte_data.size(), byte_data)
 
@@ -395,8 +404,9 @@ static func _pack_impostor_pc(job: Dictionary) -> PackedByteArray:
 	var sp := StreamPeerBuffer.new()
 	var gs: Vector3i = job["grid_size"]
 	var piv: Vector3 = job["pivot_xyz"]
+	var mode_z: int = (int(job["grid_mode"]) & 1) | (int(job.get("frame_z_offset", 0)) << 1)
 	sp.put_32(int(job["slot_x"])); sp.put_32(int(job["slot_y"])); sp.put_32(int(job["cell_w"])); sp.put_32(int(job["cell_h"]))
-	sp.put_32(gs.x); sp.put_32(gs.y); sp.put_32(gs.z); sp.put_32(int(job["grid_mode"]))
+	sp.put_32(gs.x); sp.put_32(gs.y); sp.put_32(gs.z); sp.put_32(mode_z)
 	sp.put_float(piv.x); sp.put_float(piv.y); sp.put_float(piv.z); sp.put_float(float(job["canonical_dz"]))
 	sp.put_float(float(job["center_x"])); sp.put_float(float(job["center_y"])); sp.put_float(float(job["z_min_local"])); sp.put_float(float(job["elev_rad"]))
 	sp.put_float(float(job["rel_yaw_rad"])); sp.put_float(0.0); sp.put_float(0.0); sp.put_float(0.0)
@@ -407,11 +417,44 @@ static func _pack_shadow_bake_pc(job: Dictionary) -> PackedByteArray:
 	var sp := StreamPeerBuffer.new()
 	var gs: Vector3i = job["grid_size"]
 	var piv: Vector3 = job["pivot_xyz"]
+	var mode_z: int = (int(job["grid_mode"]) & 1) | (int(job.get("frame_z_offset", 0)) << 1)
 	sp.put_32(int(job["slot_x"])); sp.put_32(int(job["slot_y"])); sp.put_32(int(job["cell_w"])); sp.put_32(int(job["cell_h"]))
-	sp.put_32(gs.x); sp.put_32(gs.y); sp.put_32(gs.z); sp.put_32(int(job["grid_mode"]))
+	sp.put_32(gs.x); sp.put_32(gs.y); sp.put_32(gs.z); sp.put_32(mode_z)
 	sp.put_float(piv.x); sp.put_float(piv.y); sp.put_float(piv.z); sp.put_float(float(job["canonical_dz"]))
 	sp.put_float(float(job["center_x"])); sp.put_float(float(job["center_y"])); sp.put_float(float(job["sun_rel_yaw_rad"])); sp.put_float(float(job["sun_elev_rad"]))
 	return sp.data_array
+
+
+## Safe diagnostic readback of the RG16F Shadow+ContactAO mask (call strictly OUTSIDE GPU benchmark frames!).
+func read_shadow_mask_diagnostic_sync() -> Image:
+	if not is_rd_available() or _cleaned_up:
+		return null
+	var box := {"bytes": PackedByteArray(), "w": 0, "h": 0}
+	RenderingServer.call_on_render_thread(_read_shadow_mask_rt.bind(box))
+	# Ensure render thread executes the readback before returning
+	RenderingServer.force_sync()
+	var raw: PackedByteArray = box["bytes"]
+	var w: int = int(box["w"])
+	var h: int = int(box["h"])
+	if w <= 0 or h <= 0 or raw.size() < w * h * 4:
+		return null
+	return Image.create_from_data(w, h, false, Image.FORMAT_RGH, raw)
+
+
+func _read_shadow_mask_rt(box: Dictionary) -> void:
+	if _rd == null or _cleaned_up or not _shadow_mask_rd.is_valid() or not _rd.texture_is_valid(_shadow_mask_rd):
+		return
+	box["w"] = _shadow_mask_w
+	box["h"] = _shadow_mask_h
+	box["bytes"] = _rd.texture_get_data(_shadow_mask_rd, 0)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE and _rd != null and not _cleaned_up:
+		_cleaned_up = true
+		_rt_owned_rids["pages"] = _impostor_pages
+		_rt_owned_rids["deferred"] = _deferred_free_rids
+		RenderingServer.call_on_render_thread(_free_owned_state_rt.bind(_rd, _rt_owned_rids))
 
 
 func cleanup() -> void:
@@ -425,31 +468,49 @@ func cleanup() -> void:
 		_shadow_mask_wrapper.texture_rd_rid = RID()
 	if _shadow_atlas_wrapper != null:
 		_shadow_atlas_wrapper.texture_rd_rid = RID()
-	var rids: Array[RID] = [
-		_pip_bake_imp, _shd_bake_imp, _pip_bake_shd, _shd_bake_shd,
-		_pip_compose_shd, _shd_compose_shd, _nearest_sampler,
-		_shadow_atlas_rd, _shadow_mask_rd, _shadow_quad_ssbo,
-	]
-	for old_r in _deferred_free_rids:
-		rids.append(old_r)
-	_deferred_free_rids.clear()
 	for page in _impostor_pages:
 		(page["tex0"] as Texture2DRD).texture_rd_rid = RID()
 		(page["tex1"] as Texture2DRD).texture_rd_rid = RID()
-		rids.append(page["tex0_rd"])
-		rids.append(page["tex1_rd"])
+	_rt_owned_rids["pages"] = _impostor_pages
+	_rt_owned_rids["deferred"] = _deferred_free_rids
 	_pip_bake_imp = RID(); _shd_bake_imp = RID()
 	_pip_bake_shd = RID(); _shd_bake_shd = RID()
 	_pip_compose_shd = RID(); _shd_compose_shd = RID()
 	_nearest_sampler = RID(); _shadow_atlas_rd = RID()
 	_shadow_mask_rd = RID(); _shadow_quad_ssbo = RID()
-	_impostor_pages.clear()
-	RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, rids))
+	# Static FIFO render-thread cleanup: safe even when triggered from NOTIFICATION_PREDELETE!
+	RenderingServer.call_on_render_thread(_free_owned_state_rt.bind(_rd, _rt_owned_rids))
 
 
-static func _free_rids_rt(rd: RenderingDevice, rids: Array[RID]) -> void:
+static func _free_owned_state_rt(rd: RenderingDevice, state: Dictionary) -> void:
 	if rd == null:
 		return
+	var rids: Array[RID] = []
+	for r in (state.get("fixed", []) as Array):
+		if r is RID:
+			rids.append(r as RID)
+	var sm = state.get("shadow_mask", RID())
+	if sm is RID:
+		rids.append(sm as RID)
+	var ss = state.get("shadow_ssbo", RID())
+	if ss is RID:
+		rids.append(ss as RID)
+	for old_r in (state.get("deferred", []) as Array):
+		if old_r is RID:
+			rids.append(old_r as RID)
+	for page in (state.get("pages", []) as Array):
+		if page is Dictionary:
+			var t0 = page.get("tex0_rd", RID())
+			var t1 = page.get("tex1_rd", RID())
+			if t0 is RID: rids.append(t0 as RID)
+			if t1 is RID: rids.append(t1 as RID)
+			page["tex0_rd"] = RID()
+			page["tex1_rd"] = RID()
+	state["fixed"] = []
+	state["shadow_mask"] = RID()
+	state["shadow_ssbo"] = RID()
+	(state.get("deferred", []) as Array).clear()
+	(state.get("pages", []) as Array).clear()
 	for rid in rids:
 		if rid.is_valid():
 			rd.free_rid(rid)

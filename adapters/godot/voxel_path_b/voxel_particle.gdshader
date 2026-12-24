@@ -160,7 +160,7 @@ void fragment() {
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
 				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r > 0.5 && sh.g > 0.5 && v_world_vs.z < sh.g - 1.0) {
+				if (sh.r >= 0.75 && sh.g > 0.5 && v_world_vs.z < sh.g - 1.0) {
 					shadow_mul = 1.0 - shadow_strength;
 				}
 			}

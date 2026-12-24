@@ -653,7 +653,7 @@ func run_scene_audit(
 	if entities.size() > 0 and int(tel["parts_visible"]) == 0 and int(tel["icons_visible"]) == 0:
 		issues.append("All %d entities are off-screen or unregistered (parts_visible=0, icons_visible=0); check rig.set_camera() center_vs and asset_id." % entities.size())
 	if int(tel["eid_overflow_count"]) > 0:
-		issues.append("EntityID 7-bit slot pool overflowed (%d visible units > 127); zoom out to 9/9 Strategic Icons or reduce visible cluster density." % int(tel["eid_overflow_count"]))
+		issues.append("EntityID 10-bit slot pool overflowed (%d visible units > 1023); zoom out to 9/9 Strategic Icons or reduce visible cluster density." % int(tel["eid_overflow_count"]))
 	if int(tel["chatter_count"]) > 0:
 		issues.append("HandbackController recorded %d chatter events; verify no RigidBody3D jitter is driving unit orientation." % int(tel["chatter_count"]))
 	var env_tel: Dictionary = {}
@@ -828,3 +828,193 @@ func query_entities_in_rect(screen_rect: Rect2, entities: Array) -> Array[Dictio
 		if r.has_point(world_to_screen(vc)):
 			selected.append(ent)
 	return selected
+
+
+## ==================== v1.4.0 DETERMINISTIC LOCKSTEP & AI DIAGNOSTIC TOOLS ====================
+
+static func _fnv1a_i64(h: int, v: int) -> int:
+	return (h ^ v) * 1099511628211
+
+
+static func _fnv1a_qfloat(h: int, f: float) -> int:
+	return _fnv1a_i64(h, int(round(f * 1000.0)))
+
+
+static func _fnv1a_str(h: int, s: String) -> int:
+	var b: PackedByteArray = s.to_utf8_buffer()
+	var acc: int = h
+	for i in range(b.size()):
+		acc = (acc ^ int(b[i])) * 1099511628211
+	return _fnv1a_i64(acc, b.size())
+
+
+static func _canonical_quat(q_in: Quaternion) -> Quaternion:
+	var q: Quaternion = q_in.normalized()
+	if q.w < -1e-6:
+		return -q
+	if absf(q.w) <= 1e-6:
+		if q.z < -1e-6:
+			return -q
+		if absf(q.z) <= 1e-6:
+			if q.y < -1e-6:
+				return -q
+			if absf(q.y) <= 1e-6 and q.x < 0.0:
+				return -q
+	return q
+
+
+## 64-bit FNV-1a Lockstep simulation hash (quantized floats, canonicalized quaternion signs q == -q,
+## and id-sorted entities + ODEs + 6-DOF debris -> 100% bit-identical across 20 / 30 / 60 / 144 Hz!).
+func compute_lockstep_hash(entities: Array = [], extra_odes: Array = []) -> int:
+	var h: int = -3750763034362895579 # 0xcbf29ce484222325 signed 64-bit FNV offset basis
+	var sorted_ents: Array = []
+	for ei in range(entities.size()):
+		var ent: Dictionary = entities[ei]
+		sorted_ents.append({"k": str(ent.get("id", ei)), "e": ent})
+	sorted_ents.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return str(a["k"]) < str(b["k"]))
+
+	h = _fnv1a_i64(h, sorted_ents.size())
+	for item in sorted_ents:
+		var ent: Dictionary = item["e"]
+		var aid: String = str(ent.get("asset_id", "default"))
+		h = _fnv1a_str(h, str(item["k"]))
+		h = _fnv1a_str(h, aid)
+		var pos: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+		h = _fnv1a_qfloat(h, pos.x); h = _fnv1a_qfloat(h, pos.y); h = _fnv1a_qfloat(h, pos.z)
+		var q: Quaternion = _canonical_quat(ent.get("quat_vs", Quaternion.IDENTITY) as Quaternion)
+		h = _fnv1a_qfloat(h, q.x); h = _fnv1a_qfloat(h, q.y); h = _fnv1a_qfloat(h, q.z); h = _fnv1a_qfloat(h, q.w)
+		h = _fnv1a_qfloat(h, float(ent.get("scale", 1.0)))
+		h = _fnv1a_qfloat(h, float(ent.get("damage_level", 0.0)))
+		var f_idx: int = int(ent.get("frame_idx", 0))
+		if batch != null and batch._assets.has(aid):
+			var finfo: Dictionary = _VoxelWorldBatch3D.resolve_entity_frame_info(batch._assets[aid], ent)
+			f_idx = int(finfo["frame_idx"])
+		h = _fnv1a_i64(h, f_idx)
+
+	# Hash extra ChassisSpringODE states (analytical closed-form invariance!)
+	h = _fnv1a_i64(h, extra_odes.size())
+	for ode in extra_odes:
+		if ode == null:
+			continue
+		h = _fnv1a_qfloat(h, float(ode.pitch_rad))
+		h = _fnv1a_qfloat(h, float(ode.roll_rad))
+		h = _fnv1a_qfloat(h, float(ode.pitch_vel))
+		h = _fnv1a_qfloat(h, float(ode.roll_vel))
+		h = _fnv1a_qfloat(h, float(ode.ground_z))
+		h = _fnv1a_qfloat(h, float(ode.hull_yaw_rad))
+		h = _fnv1a_qfloat(h, float(ode.turret_rel_yaw_rad))
+		h = _fnv1a_qfloat(h, float(ode.tread_phase))
+		h = _fnv1a_qfloat(h, float(ode.current_recoil_px))
+		h = _fnv1a_i64(h, 1 if bool(ode.is_sleeping) else 0)
+
+	# Hash active 6-DOF VoxelDebrisRig items if environment module is attached
+	if _env_module != null and is_instance_valid(_env_module):
+		var dr = _env_module.get("debris_rig")
+		if dr != null and dr.get("items") != null:
+			var d_items: Array = (dr.get("items") as Array).duplicate()
+			d_items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return str(a.get("id", "")) < str(b.get("id", "")))
+			h = _fnv1a_i64(h, d_items.size())
+			for dit in d_items:
+				h = _fnv1a_str(h, str(dit.get("id", "")))
+				var dp: Vector3 = dit.get("pos_vs", Vector3.ZERO)
+				h = _fnv1a_qfloat(h, dp.x); h = _fnv1a_qfloat(h, dp.y); h = _fnv1a_qfloat(h, dp.z)
+				var dq: Quaternion = _canonical_quat(dit.get("quat_vs", Quaternion.IDENTITY) as Quaternion)
+				h = _fnv1a_qfloat(h, dq.x); h = _fnv1a_qfloat(h, dq.y); h = _fnv1a_qfloat(h, dq.z); h = _fnv1a_qfloat(h, dq.w)
+				h = _fnv1a_i64(h, 1 if bool(dit.get("settled", false)) else 0)
+	return h
+
+
+## Capture a 2x2 VLM-readable AI Diagnostic Sheet (strictly call OUTSIDE GPU benchmark timing frames!):
+## [ Top-Left: Main Scene  | Top-Right: False-Color 10-bit EntityID + Selection ]
+## [ Bot-Left: False-Color RG16F Shadow + Contact AO + Alt | Bot-Right: 8/9 Water Reflection ]
+func capture_ai_diagnostic_sheet(save_path: String = "") -> Image:
+	ensure_initialized()
+	if main_viewport == null:
+		return null
+	var main_img: Image = main_viewport.get_texture().get_image()
+	if main_img == null:
+		return null
+	main_img.convert(Image.FORMAT_RGBA8)
+	var w: int = main_img.get_width()
+	var h: int = main_img.get_height()
+
+	# Panel 2 (Top-Right): False-Color 10-bit EntityID + Selection Halo
+	var eid_vis := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	eid_vis.fill(Color(0.07, 0.08, 0.11, 1.0))
+	if entity_id_viewport != null:
+		var raw_eid: Image = entity_id_viewport.get_texture().get_image()
+		if raw_eid != null:
+			var ew: int = mini(w, raw_eid.get_width())
+			var eh: int = mini(h, raw_eid.get_height())
+			for y in range(eh):
+				for x in range(ew):
+					var px: Color = raw_eid.get_pixel(x, y)
+					var r8: int = int(round(px.r * 255.0))
+					var g8: int = int(round(px.g * 255.0))
+					var slot10: int = (r8 & 127) | ((g8 & 7) << 7)
+					var sel: bool = (r8 & 128) != 0
+					if slot10 > 0:
+						var hue: float = fposmod(float(slot10) * 0.6180339887, 1.0)
+						var c_id: Color = Color.from_hsv(hue, 0.78, 0.92, 1.0)
+						if sel:
+							c_id = c_id.lerp(Color(0.25, 1.0, 0.35, 1.0), 0.58)
+						eid_vis.set_pixel(x, y, c_id)
+
+	# Panel 3 (Bottom-Left): False-Color RG16F Shadow + Contact AO + Elevated Alt
+	var shd_vis := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	shd_vis.fill(Color(0.07, 0.09, 0.12, 1.0))
+	if batch != null and batch.rd_baker != null and batch.rd_baker.has_method("read_shadow_mask_diagnostic_sync"):
+		var raw_shd: Image = batch.rd_baker.call("read_shadow_mask_diagnostic_sync")
+		if raw_shd != null:
+			var sw: int = raw_shd.get_width()
+			var sh: int = raw_shd.get_height()
+			for y in range(h):
+				var sy_s: int = clampi(int(float(h - 1 - y) / float(maxi(1, h)) * float(sh)), 0, sh - 1)
+				for x in range(w):
+					var sx_s: int = clampi(int(float(x) / float(maxi(1, w)) * float(sw)), 0, sw - 1)
+					var rg: Color = raw_shd.get_pixel(sx_s, sy_s)
+					var r_v: float = rg.r
+					var g_v: float = rg.g
+					var has_sun: bool = r_v >= 0.75
+					var ao_v: float = clampf(r_v - (1.0 if has_sun else 0.0), 0.0, 0.48)
+					var ao_n: float = clampf(ao_v / 0.48, 0.0, 1.0)
+					var col := Color(0.07, 0.09, 0.12, 1.0)
+					if has_sun:
+						if g_v >= 0.5:
+							col = Color(1.0, 0.76, 0.18, 1.0) # Amber = elevated aircraft shadow
+						else:
+							col = Color(0.16, 0.40, 0.88, 1.0) # Royal blue = ground sun shadow
+						if ao_n > 0.02:
+							col = col.lerp(Color(0.18, 0.92, 0.96, 1.0), ao_n * 0.65)
+					elif ao_n > 0.02:
+						col = Color(0.14 + 0.78 * ao_n, 0.10 + 0.12 * ao_n, 0.24 + 0.68 * ao_n, 1.0) # Magenta = Contact AO
+					shd_vis.set_pixel(x, y, col)
+
+	# Panel 4 (Bottom-Right): 8/9 Upside-Down Water Reflection Pass
+	var refl_vis := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	refl_vis.fill(Color(0.05, 0.10, 0.15, 1.0))
+	if _env_module != null and is_instance_valid(_env_module):
+		var wrv: SubViewport = _env_module.get("water_reflection_viewport")
+		if wrv != null:
+			var r_img: Image = wrv.get_texture().get_image()
+			if r_img != null:
+				r_img.convert(Image.FORMAT_RGBA8)
+				if r_img.get_width() != w or r_img.get_height() != h:
+					r_img.resize(w, h, Image.INTERPOLATE_NEAREST)
+				refl_vis = r_img
+
+	var gap: int = 2
+	var out := Image.create(w * 2 + gap, h * 2 + gap, false, Image.FORMAT_RGBA8)
+	out.fill(Color(0.03, 0.04, 0.06, 1.0))
+	out.blit_rect(main_img, Rect2i(0, 0, w, h), Vector2i(0, 0))
+	out.blit_rect(eid_vis, Rect2i(0, 0, w, h), Vector2i(w + gap, 0))
+	out.blit_rect(shd_vis, Rect2i(0, 0, w, h), Vector2i(0, h + gap))
+	# Composite transparent 8/9 reflection pass over an opaque dark-water panel so VLM/PNG viewers read it cleanly!
+	var refl_bg := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	refl_bg.fill(Color(0.05, 0.10, 0.16, 1.0))
+	refl_bg.blend_rect(refl_vis, Rect2i(0, 0, w, h), Vector2i(0, 0))
+	out.blit_rect(refl_bg, Rect2i(0, 0, w, h), Vector2i(w + gap, h + gap))
+
+	if not save_path.is_empty():
+		out.save_png(save_path)
+	return out

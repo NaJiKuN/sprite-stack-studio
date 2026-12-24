@@ -31,13 +31,17 @@ var world_half_w: float = 512.0
 var world_half_d: float = 512.0
 
 var _rd: RenderingDevice = null
-var _height_tex_rd: RID = RID()
+var _rd_state: Dictionary = {
+	"cleaned_up": false,
+	"ready": false,
+	"tex_rd": RID(),
+	"w": 0,
+	"d": 0,
+	"deferred": [],
+	"wrapper": null,
+}
 var _height_tex_wrapper: Texture2DRD = null
-var _height_tex_ready: bool = false
-var _rd_w: int = 0
-var _rd_d: int = 0
 var _height_img_tex: ImageTexture = null
-var _deferred_free_rids: Array[RID] = []
 var _mesh_grid_sig: Vector3 = Vector3.ZERO
 var _cleaned_up: bool = false
 
@@ -66,27 +70,28 @@ func cleanup_gpu() -> void:
 	if _cleaned_up or _rd == null:
 		return
 	_cleaned_up = true
-	_height_tex_ready = false
+	_rd_state["cleaned_up"] = true
+	_rd_state["ready"] = false
 	if _height_tex_wrapper != null:
 		_height_tex_wrapper.texture_rd_rid = RID()
-	var rids: Array[RID] = []
-	if _height_tex_rd.is_valid():
-		rids.append(_height_tex_rd)
-		_height_tex_rd = RID()
-	for r in _deferred_free_rids:
-		if r.is_valid():
-			rids.append(r)
-	_deferred_free_rids.clear()
-	if not rids.is_empty():
-		RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, rids))
+	_rd_state["wrapper"] = null
+	# Free strictly on the FIFO render thread using the shared state Dictionary (survives immediate Node.free()!)
+	RenderingServer.call_on_render_thread(_cleanup_gpu_rt.bind(_rd, _rd_state))
 
 
-static func _free_rids_rt(rd: RenderingDevice, rids: Array[RID]) -> void:
+static func _cleanup_gpu_rt(rd: RenderingDevice, state: Dictionary) -> void:
 	if rd == null:
 		return
-	for r in rids:
-		if r.is_valid():
-			rd.free_rid(r)
+	var cur: RID = state.get("tex_rd", RID())
+	if cur.is_valid():
+		rd.free_rid(cur)
+	state["tex_rd"] = RID()
+	var def_arr: Array = state.get("deferred", [])
+	for r in def_arr:
+		if (r is RID) and (r as RID).is_valid():
+			rd.free_rid(r as RID)
+	def_arr.clear()
+	state["ready"] = false
 
 
 func _reset_auxiliary_masks() -> void:
@@ -445,7 +450,7 @@ func get_terrain_grid_info() -> Dictionary:
 ## Return the unified Vulkan-safe RG32F Texture2D (`Texture2DRD` when ready on Vulkan, `ImageTexture`
 ## on Frame 1 or `--headless` / `Compatibility` -> guaranteed valid, ZERO invalid-RID Vulkan errors!).
 func get_height_texture() -> Texture2D:
-	if _rd != null and _height_tex_ready and _height_tex_wrapper != null and _height_tex_wrapper.texture_rd_rid.is_valid():
+	if _rd != null and bool(_rd_state.get("ready", false)) and _height_tex_wrapper != null and _height_tex_wrapper.texture_rd_rid.is_valid():
 		return _height_tex_wrapper
 	if _height_img_tex == null and not heights.is_empty():
 		_update_cpu_image_texture()
@@ -453,8 +458,10 @@ func get_height_texture() -> Texture2D:
 
 
 func get_height_rd_rid() -> RID:
-	if _rd != null and _height_tex_ready and _height_tex_rd.is_valid():
-		return _height_tex_rd
+	if _rd != null and bool(_rd_state.get("ready", false)):
+		var r: RID = _rd_state.get("tex_rd", RID())
+		if r.is_valid():
+			return r
 	return RID()
 
 
@@ -496,23 +503,26 @@ func _sync_gpu_height_texture() -> void:
 		return
 	if _height_tex_wrapper == null:
 		_height_tex_wrapper = Texture2DRD.new()
-	if _height_img_tex == null and not _height_tex_ready:
+	_rd_state["wrapper"] = _height_tex_wrapper
+	if _height_img_tex == null and not bool(_rd_state.get("ready", false)):
 		_update_cpu_image_texture()
 	var bytes_snapshot: PackedByteArray = _pack_rg32f_bytes()
-	RenderingServer.call_on_render_thread(_upload_height_rd_rt.bind(grid_w, grid_d, bytes_snapshot))
+	RenderingServer.call_on_render_thread(_upload_height_rd_rt.bind(_rd, _rd_state, grid_w, grid_d, bytes_snapshot))
 
 
-func _upload_height_rd_rt(w: int, d: int, bytes: PackedByteArray) -> void:
-	if _rd == null or _cleaned_up:
+static func _upload_height_rd_rt(rd: RenderingDevice, state: Dictionary, w: int, d: int, bytes: PackedByteArray) -> void:
+	if rd == null or bool(state.get("cleaned_up", false)):
 		return
-	if not _deferred_free_rids.is_empty():
-		for old_r in _deferred_free_rids:
-			if old_r.is_valid() and _rd.texture_is_valid(old_r):
-				_rd.free_rid(old_r)
-		_deferred_free_rids.clear()
+	var def_arr: Array = state.get("deferred", [])
+	if not def_arr.is_empty():
+		for old_r in def_arr:
+			if (old_r is RID) and (old_r as RID).is_valid() and rd.texture_is_valid(old_r as RID):
+				rd.free_rid(old_r as RID)
+		def_arr.clear()
 
-	if (not _height_tex_rd.is_valid()) or _rd_w != w or _rd_d != d:
-		var old_rd: RID = _height_tex_rd
+	var cur_rd: RID = state.get("tex_rd", RID())
+	if (not cur_rd.is_valid()) or int(state.get("w", 0)) != w or int(state.get("d", 0)) != d:
+		var old_rd: RID = cur_rd
 		var tf := RDTextureFormat.new()
 		tf.width = w
 		tf.height = d
@@ -523,18 +533,19 @@ func _upload_height_rd_rt(w: int, d: int, bytes: PackedByteArray) -> void:
 			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 		)
-		_height_tex_rd = _rd.texture_create(tf, RDTextureView.new(), [bytes])
-		_rd_w = w
-		_rd_d = d
-		if _height_tex_wrapper == null:
-			_height_tex_wrapper = Texture2DRD.new()
-		_height_tex_wrapper.texture_rd_rid = _height_tex_rd
-		_height_tex_ready = true
+		cur_rd = rd.texture_create(tf, RDTextureView.new(), [bytes])
+		state["tex_rd"] = cur_rd
+		state["w"] = w
+		state["d"] = d
+		var wrap = state.get("wrapper", null)
+		if wrap != null:
+			(wrap as Texture2DRD).texture_rd_rid = cur_rd
+		state["ready"] = true
 		if old_rd.is_valid():
-			_deferred_free_rids.append(old_rd)
+			def_arr.append(old_rd)
 	else:
-		_rd.texture_update(_height_tex_rd, 0, bytes)
-		_height_tex_ready = true
+		rd.texture_update(cur_rd, 0, bytes)
+		state["ready"] = true
 
 
 ## Build ONE static flat indexed ArrayMesh with explicit `custom_aabb` (`y ∈ [-64, +192]`) so GPU
