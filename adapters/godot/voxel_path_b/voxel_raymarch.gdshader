@@ -40,6 +40,10 @@ uniform vec3 frame_c_loc[64];
 uniform int shading_bands = 0;   // 0 = smooth (v1.2.1 default), >1 = AO-safe quantized lightfield
 uniform float hue_shift_strength = 0.0; // 0 = v1.3.0 compat, 0.35-0.45 = Linear Oklab ΔL=0 pixel-art ramp!
 uniform int point_light_count = 0;
+uniform int hero_shadow_count = 0;
+uniform bool has_hero_blocker = false;
+uniform sampler2D hero_blocker_tex : filter_nearest;
+uniform vec4 hero_blocker_params = vec4(-384.0, -384.0, 0.33333333, 256.0);
 uniform vec4 point_lights_pos_r[32]; // xyz = world_vs, w = radius_vs
 uniform vec4 point_lights_col_i[32]; // rgb = color, a = intensity
 // 1024x2 RGBA8 Linear Gameplay FX LUT (STRICTLY NO source_color! Shared with Impostor & 8/9 Water Reflections!)
@@ -79,6 +83,47 @@ float quantize_light_scalar(float v, int bands, float dither) {
 	}
 	float bf = float(bands);
 	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+// v1.4.3 True 2D Amanatides-Woo DDA over L2-hot 256x256 R16F blocker (max_steps=32, 3.3-vox norm bias, step>0)
+float trace_hero_point_shadow(vec3 hit_world, vec3 n_world, vec3 light_pos) {
+	float n_xy_len = length(n_world.xy);
+	vec2 bias_xy = (n_xy_len > 0.15) ? (n_world.xy / n_xy_len) * 3.3 : vec2(0.0);
+	vec3 p0 = vec3(hit_world.xy + bias_xy, hit_world.z + 1.5);
+	vec3 seg = light_pos - p0;
+	float inv_cell = hero_blocker_params.z;
+	int grid_n = int(round(hero_blocker_params.w));
+	vec2 g0 = (p0.xy - hero_blocker_params.xy) * inv_cell;
+	vec2 g1 = (light_pos.xy - hero_blocker_params.xy) * inv_cell;
+	vec2 dg = g1 - g0;
+	if (dot(dg, dg) < 0.25) {
+		return 1.0;
+	}
+	ivec2 cell = ivec2(floor(g0));
+	ivec2 end_cell = ivec2(floor(g1));
+	ivec2 step_dir = ivec2(dg.x >= 0.0 ? 1 : -1, dg.y >= 0.0 ? 1 : -1);
+	vec2 inv_dg = vec2(abs(dg.x) > 1e-6 ? 1.0 / dg.x : 1e20, abs(dg.y) > 1e-6 ? 1.0 / dg.y : 1e20);
+	vec2 next_b = vec2(step_dir.x > 0 ? float(cell.x + 1) : float(cell.x), step_dir.y > 0 ? float(cell.y + 1) : float(cell.y));
+	vec2 t_max = vec2(abs(dg.x) > 1e-6 ? (next_b.x - g0.x) * inv_dg.x : 1e20, abs(dg.y) > 1e-6 ? (next_b.y - g0.y) * inv_dg.y : 1e20);
+	vec2 t_delta = vec2(abs(dg.x) > 1e-6 ? abs(inv_dg.x) : 1e20, abs(dg.y) > 1e-6 ? abs(inv_dg.y) : 1e20);
+	float t_cur = 0.0;
+	for (int step_i = 0; step_i < 32; step_i++) {
+		if (t_max.x < t_max.y) {
+			t_cur = t_max.x; t_max.x += t_delta.x; cell.x += step_dir.x;
+		} else {
+			t_cur = t_max.y; t_max.y += t_delta.y; cell.y += step_dir.y;
+		}
+		if (t_cur >= 0.999 || cell == end_cell || cell.x < 0 || cell.x >= grid_n || cell.y < 0 || cell.y >= grid_n) {
+			break;
+		}
+		float t_mid = 0.5 * (t_cur + min(1.0, min(t_max.x, t_max.y)));
+		float ray_z = p0.z + seg.z * t_mid;
+		float blk_h = texelFetch(hero_blocker_tex, cell, 0).r;
+		if (blk_h > ray_z + 0.5) {
+			return 0.0;
+		}
+	}
+	return 1.0;
 }
 
 vec3 decode_octahedral(vec2 enc) {
@@ -534,9 +579,11 @@ void fragment() {
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_obj);
 		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_obj) : spec;
 
-		// Dynamic Battle Point Lights (<=32) rotated via exact R_z(+cam_yaw) directly into n_vr frame!
+		// Dynamic Battle Point Lights (<=32) + 2D Amanatides-Woo DDA Hero PointLights (<=8 scene, <=4/px!)
 		vec3 pt_light = vec3(0.0);
 		int plc = clamp(point_light_count, 0, 32);
+		int hsc = clamp(hero_shadow_count, 0, plc);
+		int hero_dda_used = 0;
 		for (int li = 0; li < plc; li++) {
 			vec4 pl_pr = point_lights_pos_r[li];
 			vec3 d_w = pl_pr.xyz - hit_world_vs;
@@ -544,13 +591,24 @@ void fragment() {
 			float rad = max(1.0, pl_pr.w);
 			if (dist2 < rad * rad) {
 				float dist = sqrt(dist2);
-				float att = clamp(1.0 - dist / rad, 0.0, 1.0);
-				att = att * att;
 				vec3 d_vr = vec3(c_cam * d_w.x - s_cam * d_w.y, s_cam * d_w.x + c_cam * d_w.y, d_w.z);
 				float l_dot = max(0.0, dot(n_vr, d_vr / max(1e-4, dist)));
-				float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot), shading_bands, dither_obj);
-				vec4 pl_ci = point_lights_col_i[li];
-				pt_light += pl_ci.rgb * (pl_ci.a * p_term);
+				float h_vis = 1.0;
+				if (!u_reflection_pass && li < hsc && has_hero_blocker) {
+					if (l_dot <= 0.01) {
+						h_vis = 0.0;
+					} else if (hero_dda_used < 4) {
+						h_vis = trace_hero_point_shadow(hit_world_vs, n_world, pl_pr.xyz);
+						hero_dda_used += 1;
+					}
+				}
+				if (h_vis > 0.01) {
+					float att = clamp(1.0 - dist / rad, 0.0, 1.0);
+					att = att * att;
+					float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot) * h_vis, shading_bands, dither_obj);
+					vec4 pl_ci = point_lights_col_i[li];
+					pt_light += pl_ci.rgb * (pl_ci.a * p_term);
+				}
 			}
 		}
 

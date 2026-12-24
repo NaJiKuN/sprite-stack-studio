@@ -2431,16 +2431,29 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 
 
 ## Pack dynamic battle point lights (<=32) into two 32-element Vector4 arrays for .gdshader UBOs.
+## v1.4.3: Packs `"hero_shadow": true` lights FIRST (`0..hero_shadow_count-1`, capped <= 8) so surface
+## shaders run 2D Amanatides-Woo DDA only on `li < hero_shadow_count` (and <= 4 overlapping lights/px)!
 static func pack_point_lights_ubo(lighting: Dictionary) -> Dictionary:
 	var raw_lights: Array = lighting.get("point_lights", [])
-	var cnt: int = mini(32, raw_lights.size())
+	var hero_list: Array = []
+	var plain_list: Array = []
+	for l in raw_lights:
+		if bool(l.get("hero_shadow", false)) and hero_list.size() < 8:
+			hero_list.append(l)
+		else:
+			plain_list.append(l)
+	var ordered: Array = []
+	ordered.append_array(hero_list)
+	ordered.append_array(plain_list)
+	var cnt: int = mini(32, ordered.size())
+	var hero_cnt: int = mini(cnt, hero_list.size())
 	var pos_r: Array[Vector4] = []
 	var col_i: Array[Vector4] = []
 	pos_r.resize(32)
 	col_i.resize(32)
 	for i in range(32):
 		if i < cnt:
-			var l: Dictionary = raw_lights[i]
+			var l: Dictionary = ordered[i]
 			var p: Vector3 = l.get("pos_vs", Vector3.ZERO)
 			var r: float = maxf(1.0, float(l.get("radius", 48.0)))
 			var c_raw = l.get("color", Color(1.0, 0.72, 0.32, 1.0))
@@ -2453,19 +2466,28 @@ static func pack_point_lights_ubo(lighting: Dictionary) -> Dictionary:
 		else:
 			pos_r[i] = Vector4.ZERO
 			col_i[i] = Vector4.ZERO
-	return {"count": cnt, "pos_r": pos_r, "col_i": col_i}
+	return {"count": cnt, "hero_shadow_count": hero_cnt, "pos_r": pos_r, "col_i": col_i}
 
 
 static func sync_point_lights_to_material(mat: ShaderMaterial, lighting: Dictionary) -> void:
 	if mat == null:
 		return
 	var packed: Dictionary = pack_point_lights_ubo(lighting)
+	var h_cnt: int = int(packed["hero_shadow_count"])
 	mat.set_shader_parameter("shading_bands", int(lighting.get("shading_bands", 0)))
 	mat.set_shader_parameter("hue_shift_strength", clampf(float(lighting.get("hue_shift_strength", 0.0)), 0.0, 1.0))
 	mat.set_shader_parameter("point_light_count", int(packed["count"]))
+	mat.set_shader_parameter("hero_shadow_count", h_cnt)
 	if int(packed["count"]) > 0:
 		mat.set_shader_parameter("point_lights_pos_r", packed["pos_r"])
 		mat.set_shader_parameter("point_lights_col_i", packed["col_i"])
+	var b_tex = lighting.get("_hero_blocker_tex", null)
+	if h_cnt > 0 and b_tex != null:
+		mat.set_shader_parameter("has_hero_blocker", true)
+		mat.set_shader_parameter("hero_blocker_tex", b_tex)
+		mat.set_shader_parameter("hero_blocker_params", lighting.get("_hero_blocker_params", Vector4(-384.0, -384.0, 1.0 / 3.0, 256.0)))
+	else:
+		mat.set_shader_parameter("has_hero_blocker", false)
 
 
 func _sync_shader_params(

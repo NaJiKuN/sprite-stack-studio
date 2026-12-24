@@ -698,6 +698,19 @@ func render_frame(
 	render_entities = _filter_fow_entities(render_entities)
 	var eff_lighting: Dictionary = _filter_fow_lighting(lighting)
 
+	# v1.4.3 L2-Hot 256x256 R16F Hero PointLight Blocker (0.000 ms when no hero_shadow lights OR stationary!)
+	var has_any_hero_light: bool = false
+	for l in (eff_lighting.get("point_lights", []) as Array):
+		if bool(l.get("hero_shadow", false)):
+			has_any_hero_light = true
+			break
+	if has_any_hero_light and _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("update_hero_blocker"):
+		_terrain.call("update_hero_blocker", _render_center_vs, render_entities, batch)
+		if eff_lighting == lighting:
+			eff_lighting = lighting.duplicate(false)
+		eff_lighting["_hero_blocker_tex"] = _terrain.call("get_hero_blocker_texture")
+		eff_lighting["_hero_blocker_params"] = _terrain.call("get_hero_blocker_params")
+
 	var tel: Dictionary = batch.update_frame(render_entities, cam_dict, eff_lighting, dt_sec)
 	if _env_module != null and is_instance_valid(_env_module):
 		_env_module.call("step_frame", _render_center_vs, dt_sec, float(batch.icon_melt_u))

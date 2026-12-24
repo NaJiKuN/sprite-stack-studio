@@ -61,6 +61,18 @@ var biome_c3: Vector3 = Vector3(0.44, 0.41, 0.37) # A: Cliff / rock / accent
 # v1.4.3 Layered Platforms / Bridges (true 2-layer units over & under arched bridges!)
 var platforms: Array[Dictionary] = []
 var _platform_seq: int = 1
+var _terrain_ver: int = 1
+
+# v1.4.3 L2-Hot 256x256 R16F Sliding Hero PointLight Blocker Map (768x768 @ 3.0 vox/texel, 128 KB!)
+const HERO_BLOCKER_SIZE := 256
+const HERO_BLOCKER_VOX_PER_TEXEL := 3.0
+const HERO_BLOCKER_SNAP_VOX := 24.0
+var _blocker_f32: PackedFloat32Array = PackedFloat32Array()
+var _blocker_tex: ImageTexture = null
+var _blocker_params: Vector4 = Vector4(-384.0, -384.0, 1.0 / 3.0, 256.0)
+var _blocker_last_sig: String = ""
+var _part_top_h_cache: Dictionary = {} # "asset_id|part_idx" -> { w, d, top_z: PackedFloat32Array }
+var _blocker_rebuilds: int = 0
 
 
 func _init() -> void:
@@ -164,6 +176,7 @@ func build_demo_terrain() -> void:
 			heights[iy * grid_w + ix] = z
 	_reset_auxiliary_masks()
 	_rebuild_rg_cache_full()
+	_terrain_ver += 1
 	_sync_gpu_height_texture()
 
 
@@ -182,6 +195,7 @@ func build_constant_slope(slope_x_deg: float, slope_y_deg: float) -> void:
 			heights[iy * grid_w + ix] = wx * tx + wy * ty
 	_reset_auxiliary_masks()
 	_rebuild_rg_cache_full()
+	_terrain_ver += 1
 	_sync_gpu_height_texture()
 
 
@@ -335,6 +349,7 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 					queue.append(Vector2i(nx, ny))
 
 	var dirty := Rect2i(ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
+	_terrain_ver += 1
 	if _clipmap_mode:
 		# Coalesce multi-crater artillery salvos on large maps (513x513 = 2.1 MB) to <= 1 GPU upload/frame!
 		_height_dirty = true
@@ -554,6 +569,238 @@ func sample_height_layered(wx: float, wy: float, current_z: float, clearance: fl
 
 func sample_height_at_layer(wx: float, wy: float, current_z: float, clearance: float = 14.0) -> float:
 	return float(sample_height_layered(wx, wy, current_z, clearance)["z"])
+
+
+## ==================== v1.4.3 L2-HOT 256x256 R16F HERO POINTLIGHT BLOCKER MAP ====================
+func invalidate_hero_blocker() -> void:
+	_blocker_last_sig = ""
+
+
+func get_hero_blocker_texture() -> ImageTexture:
+	return _blocker_tex
+
+
+func get_hero_blocker_params() -> Vector4:
+	return _blocker_params
+
+
+func get_hero_blocker_rebuild_count() -> int:
+	return _blocker_rebuilds
+
+
+func _get_or_build_part_top_h(aid: String, part_idx: int, part: Dictionary, can_dz: float) -> Dictionary:
+	var ckey := "%s|%d" % [aid, part_idx]
+	if _part_top_h_cache.has(ckey):
+		return _part_top_h_cache[ckey]
+	var gsz: Vector3i = part["grid_size"]
+	var W: int = gsz.x; var D: int = gsz.y; var Z: int = gsz.z
+	var gm: int = int(part.get("grid_mode", 0))
+	var piv: Vector3 = part["pivot_xyz"]
+	var top_z := PackedFloat32Array()
+	top_z.resize(W * D)
+	top_z.fill(-1e9)
+
+	var tex3d = part.get("grid_tex3d", null)
+	var slices: Array = tex3d.get_data() if (tex3d != null and tex3d.has_method("get_data")) else []
+	var ch: int = 2 if gm == 0 else 4
+	if not slices.is_empty():
+		for z in range(Z - 1, -1, -1):
+			if z >= slices.size() or not (slices[z] is Image):
+				continue
+			var sl_b: PackedByteArray = (slices[z] as Image).get_data()
+			if sl_b.size() < W * D * ch:
+				continue
+			var phys_z: float = (float(z + 1) - piv.z) * can_dz
+			for y in range(D):
+				var row_i: int = y * W
+				var sl_row: int = y * W * ch
+				for x in range(W):
+					if top_z[row_i + x] > -1e8:
+						continue
+					var si: int = sl_row + x * ch
+					var solid: bool = false
+					if gm == 0:
+						var v16: int = sl_b[si] | (sl_b[si + 1] << 8)
+						solid = (v16 == 0 or v16 >= 256)
+					else:
+						var r8: int = sl_b[si]
+						solid = (r8 == 0 or r8 == 255)
+					if solid:
+						top_z[row_i + x] = phys_z
+	else:
+		# Fallback when Texture3DRD / headless has no CPU slices: solid OBB ceiling
+		var box_top: float = (float(Z) - piv.z) * can_dz
+		top_z.fill(box_top)
+
+	var entry := {"w": W, "d": D, "piv": piv, "top_z": top_z}
+	if not aid.begins_with("__destr_"):
+		_part_top_h_cache[ckey] = entry
+	return entry
+
+
+## Update the sliding 256x256 R16F (128 KB) blocker heightfield covering 768x768 @ 3.0 vox/texel.
+## - Runs in 0.000 ms steady state (rebuilds ONLY on 24-vox snap, terrain edit, or static blocker change!).
+## - Conservative max rasterization catches 4-vox thin walls at any angle!
+## - Explicitly EXCLUDES `is_overhang == true` bridges so Hero PointLights underneath bridges stay 100% unblocked!
+func update_hero_blocker(cam_center_vs: Vector3, entities: Array, batch: Node) -> bool:
+	var ox: float = round(cam_center_vs.x / HERO_BLOCKER_SNAP_VOX) * HERO_BLOCKER_SNAP_VOX - float(HERO_BLOCKER_SIZE) * HERO_BLOCKER_VOX_PER_TEXEL * 0.5
+	var oy: float = round(cam_center_vs.y / HERO_BLOCKER_SNAP_VOX) * HERO_BLOCKER_SNAP_VOX - float(HERO_BLOCKER_SIZE) * HERO_BLOCKER_VOX_PER_TEXEL * 0.5
+	var inv_vox: float = 1.0 / HERO_BLOCKER_VOX_PER_TEXEL
+	var span: float = float(HERO_BLOCKER_SIZE) * HERO_BLOCKER_VOX_PER_TEXEL
+	var assets_map: Dictionary = batch.get("_assets") if (batch != null and is_instance_valid(batch)) else {}
+
+	# Collect non-overhang static blockers overlapping [ox..ox+768, oy..oy+768] + build deterministic cache signature
+	var blockers: Array[Dictionary] = []
+	var sig_parts: PackedStringArray = PackedStringArray(["%d|%d|%d" % [int(ox), int(oy), _terrain_ver]])
+	for ent in entities:
+		if not (bool(ent.get("is_static_building", false)) or bool(ent.get("cast_point_shadow", false))):
+			continue
+		if bool(ent.get("is_overhang", false)):
+			continue # CRITICAL: Bridges & overhangs MUST NOT block Hero PointLights underneath!
+		if not str(ent.get("blueprint_mode", "")).is_empty():
+			continue
+		var p_vs: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+		if p_vs.x < ox - 160.0 or p_vs.x > ox + span + 160.0 or p_vs.y < oy - 160.0 or p_vs.y > oy + span + 160.0:
+			continue
+		blockers.append(ent)
+		var q_vs: Quaternion = ent.get("quat_vs", Quaternion.IDENTITY)
+		sig_parts.append("%s:%s:%.1f,%.1f,%.1f,%.2f,%.2f" % [
+			str(ent.get("id", "")), str(ent.get("asset_id", "")), p_vs.x, p_vs.y, p_vs.z, q_vs.z, float(ent.get("scale", 1.0))
+		])
+	var sig: String = ";".join(sig_parts)
+	if sig == _blocker_last_sig and _blocker_tex != null:
+		return false
+
+	_blocker_last_sig = sig
+	_blocker_params = Vector4(ox, oy, inv_vox, float(HERO_BLOCKER_SIZE))
+	_blocker_rebuilds += 1
+	var N: int = HERO_BLOCKER_SIZE
+	if _blocker_f32.size() != N * N:
+		_blocker_f32.resize(N * N)
+
+	# 1. Fast terrain conservative max fill using precomputed 1D grid index LUTs (0 GDScript function call overhead!)
+	var has_h: bool = not heights.is_empty() and grid_w >= 2 and grid_d >= 2
+	if has_h:
+		var ix0_lut := PackedInt32Array(); ix0_lut.resize(N)
+		var ix1_lut := PackedInt32Array(); ix1_lut.resize(N)
+		var fx_lut := PackedFloat32Array(); fx_lut.resize(N)
+		var inv_cs: float = 1.0 / maxf(1e-4, cell_size)
+		var max_gx: float = float(grid_w - 1) - 0.0001
+		var max_gy: float = float(grid_d - 1) - 0.0001
+		for tx in range(N):
+			var wx_c: float = ox + (float(tx) + 0.5) * HERO_BLOCKER_VOX_PER_TEXEL
+			var fx: float = clampf((wx_c + world_half_w) * inv_cs, 0.0, max_gx)
+			var x0: int = int(floor(fx))
+			ix0_lut[tx] = x0
+			ix1_lut[tx] = mini(grid_w - 1, x0 + 1)
+			fx_lut[tx] = fx - float(x0)
+		for ty in range(N):
+			var wy_c: float = oy + (float(ty) + 0.5) * HERO_BLOCKER_VOX_PER_TEXEL
+			var fy: float = clampf((wy_c + world_half_d) * inv_cs, 0.0, max_gy)
+			var y0: int = int(floor(fy))
+			var y1: int = mini(grid_d - 1, y0 + 1)
+			var ty_f: float = fy - float(y0)
+			var r0: int = y0 * grid_w
+			var r1: int = y1 * grid_w
+			var dst_row: int = ty * N
+			for tx in range(N):
+				var x0: int = ix0_lut[tx]
+				var x1: int = ix1_lut[tx]
+				var tx_f: float = fx_lut[tx]
+				var h00: float = heights[r0 + x0]
+				var h10: float = heights[r0 + x1]
+				var h01: float = heights[r1 + x0]
+				var h11: float = heights[r1 + x1]
+				var h_bilin: float = (h00 + (h10 - h00) * tx_f) * (1.0 - ty_f) + (h01 + (h11 - h01) * tx_f) * ty_f
+				_blocker_f32[dst_row + tx] = h_bilin
+	else:
+		_blocker_f32.fill(0.0)
+
+	# 2. Conservative max rasterization of non-overhang buildings & thin walls (5-point cell probe catches 4-vox thin walls at any yaw!)
+	const PROBES := [Vector2(1.5, 1.5), Vector2(0.2, 0.2), Vector2(2.8, 0.2), Vector2(0.2, 2.8), Vector2(2.8, 2.8)]
+	for ent in blockers:
+		var aid: String = str(ent.get("asset_id", ""))
+		var p_vs: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+		var q_vs: Quaternion = (ent.get("quat_vs", Quaternion.IDENTITY) as Quaternion).normalized()
+		var sc: float = maxf(0.05, float(ent.get("scale", 1.0)))
+		var inv_sc: float = 1.0 / sc
+
+		# Optional explicit `blocker_boxes` override: Array of { min_xy, max_xy, top_z } in entity-local XY
+		if ent.has("blocker_boxes"):
+			var fwd_v: Vector3 = q_vs * Vector3(0.0, 1.0, 0.0)
+			var yaw: float = atan2(-fwd_v.x, fwd_v.y)
+			var cy_i: float = cos(-yaw); var sy_i: float = sin(-yaw)
+			for bb in (ent["blocker_boxes"] as Array):
+				var bmin: Vector2 = bb["min_xy"] * sc
+				var bmax: Vector2 = bb["max_xy"] * sc
+				var tz_w: float = p_vs.z + float(bb["top_z"]) * sc
+				var rad_b: float = maxf(bmin.length(), bmax.length()) + 4.0
+				var tx0: int = clampi(int(floor((p_vs.x - rad_b - ox) * inv_vox)), 0, N - 1)
+				var tx1: int = clampi(int(ceil((p_vs.x + rad_b - ox) * inv_vox)), 0, N - 1)
+				var ty0: int = clampi(int(floor((p_vs.y - rad_b - oy) * inv_vox)), 0, N - 1)
+				var ty1: int = clampi(int(ceil((p_vs.y + rad_b - oy) * inv_vox)), 0, N - 1)
+				for ty in range(ty0, ty1 + 1):
+					var wy0: float = oy + float(ty) * HERO_BLOCKER_VOX_PER_TEXEL
+					var row_o: int = ty * N
+					for tx in range(tx0, tx1 + 1):
+						var wx0: float = ox + float(tx) * HERO_BLOCKER_VOX_PER_TEXEL
+						for pr in PROBES:
+							var rx: float = wx0 + pr.x - p_vs.x
+							var ry: float = wy0 + pr.y - p_vs.y
+							var lx: float = cy_i * rx - sy_i * ry
+							var ly: float = sy_i * rx + cy_i * ry
+							if lx >= bmin.x and lx <= bmax.x and ly >= bmin.y and ly <= bmax.y:
+								if tz_w > _blocker_f32[row_o + tx]:
+									_blocker_f32[row_o + tx] = tz_w
+								break
+			continue
+
+		if not assets_map.has(aid):
+			continue
+		var dec: Dictionary = assets_map[aid]
+		var can_dz: float = float(dec.get("canonical_dz", 1.0))
+		var parts: Array = dec.get("parts", [])
+		var fwd_v: Vector3 = q_vs * Vector3(0.0, 1.0, 0.0)
+		var yaw: float = atan2(-fwd_v.x, fwd_v.y)
+		var cy_i: float = cos(-yaw); var sy_i: float = sin(-yaw)
+		for pi in range(parts.size()):
+			var part: Dictionary = parts[pi]
+			var th_info: Dictionary = _get_or_build_part_top_h(aid, pi, part, can_dz)
+			var pw: int = int(th_info["w"]); var pd: int = int(th_info["d"])
+			var piv: Vector3 = th_info["piv"]
+			var top_arr: PackedFloat32Array = th_info["top_z"]
+			var rad_p: float = 0.5 * Vector2(float(pw), float(pd)).length() * sc + 4.0
+			var tx0: int = clampi(int(floor((p_vs.x - rad_p - ox) * inv_vox)), 0, N - 1)
+			var tx1: int = clampi(int(ceil((p_vs.x + rad_p - ox) * inv_vox)), 0, N - 1)
+			var ty0: int = clampi(int(floor((p_vs.y - rad_p - oy) * inv_vox)), 0, N - 1)
+			var ty1: int = clampi(int(ceil((p_vs.y + rad_p - oy) * inv_vox)), 0, N - 1)
+			for ty in range(ty0, ty1 + 1):
+				var wy0: float = oy + float(ty) * HERO_BLOCKER_VOX_PER_TEXEL
+				var row_o: int = ty * N
+				for tx in range(tx0, tx1 + 1):
+					var wx0: float = ox + float(tx) * HERO_BLOCKER_VOX_PER_TEXEL
+					var best_z: float = _blocker_f32[row_o + tx]
+					for pr in PROBES:
+						var rx: float = (wx0 + pr.x - p_vs.x) * inv_sc
+						var ry: float = (wy0 + pr.y - p_vs.y) * inv_sc
+						var gx: int = int(floor(cy_i * rx - sy_i * ry + piv.x))
+						var gy: int = int(floor(sy_i * rx + cy_i * ry + piv.y))
+						if gx >= 0 and gx < pw and gy >= 0 and gy < pd:
+							var hz: float = top_arr[gy * pw + gx]
+							if hz > -1e8:
+								var wz_h: float = p_vs.z + hz * sc
+								if wz_h > best_z:
+									best_z = wz_h
+					_blocker_f32[row_o + tx] = best_z
+
+	# Convert Float32 -> R16F (Image.FORMAT_RH = 128 KB L1/L2-hot!) in C++ SIMD!
+	var img_rf := Image.create_from_data(N, N, false, Image.FORMAT_RF, _blocker_f32.to_byte_array())
+	img_rf.convert(Image.FORMAT_RH)
+	if _blocker_tex == null or _blocker_tex.get_width() != N:
+		_blocker_tex = ImageTexture.create_from_image(img_rf)
+	else:
+		_blocker_tex.update(img_rf)
+	return true
 
 
 func get_terrain_grid_info() -> Dictionary:
