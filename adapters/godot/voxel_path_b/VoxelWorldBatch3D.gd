@@ -778,6 +778,22 @@ func _validate_entity_part_keys(aid: String, decoded: Dictionary, ent: Dictionar
 		var ks: String = str(k)
 		if not pset.has(ks):
 			_warn_once("recoil_part|%s|%s" % [aid, ks], "Unknown part_id '%s' in recoil_by_part for asset '%s'. Valid part_ids: %s" % [ks, aid, valid_str])
+	var only_pid: String = str(ent.get("only_part_id", ""))
+	if not only_pid.is_empty() and not pset.has(only_pid):
+		_warn_once("only_part|%s|%s" % [aid, only_pid], "Unknown only_part_id '%s' for asset '%s' (renders invisible!). Valid part_ids: %s" % [only_pid, aid, valid_str])
+	var hidden_arr: Array = ent.get("hidden_parts", [])
+	for hp in hidden_arr:
+		var hps: String = str(hp)
+		if not hps.is_empty() and not pset.has(hps):
+			_warn_once("hidden_part|%s|%s" % [aid, hps], "Unknown part_id '%s' in hidden_parts for asset '%s'. Valid part_ids: %s" % [hps, aid, valid_str])
+	if ent.has("clip"):
+		var cname: String = str(ent.get("clip", ""))
+		if not cname.is_empty():
+			var cbi: Dictionary = decoded.get("clips_by_id", {})
+			if not cbi.has(cname):
+				var valid_clips: Array = cbi.keys()
+				var fb_label: String = ("'" + str(valid_clips[0]) + "'") if not valid_clips.is_empty() else "frame 0"
+				_warn_once("clip|%s|%s" % [aid, cname], "Unknown clip '%s' for asset '%s' (falling back to %s). Valid clips: %s" % [cname, aid, fb_label, str(valid_clips)])
 
 
 ## Lazy collision-free 10-bit fp16-safe Slot Pool (1..1023) + 1-bit Select (bit 10 = 1024).

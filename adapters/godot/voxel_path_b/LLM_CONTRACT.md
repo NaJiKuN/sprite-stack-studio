@@ -123,9 +123,13 @@ anti_aliasing/quality/msaa_3d=0
 anti_aliasing/quality/screen_space_aa=0
 ```
 
-- **Convert `.vox` / 2D Slices → `.vsvox` + `.vsvox.json`:** `python3 cli.py import-vox unit.vox --out <game>/assets --preset armor` or `python3 cli.py import-slices ./slices_dir --out <game>/assets --watch` (live Aseprite hot-reload).
-- **Verify compilation + 3 live frames (`_physics_process` & `render_frame`) headlessly:**
+- **Build / import `.vsvox` assets from your game repo:** see bundled `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` (`cli_py` path) for `build-csg`, `import-slices --watch`, `import-vox`, and `refine-ref`.
+- **1) Fast Logic/Contract CI Check (`--headless` — verifies scripts, schemas & warnings, draws 0 pixels):**
   ```bash
   godot --headless --quit-after 3 --path <your_game_root>
   ```
-  **Note:** Godot exits `0` even on `push_warning`! Confirm **0 `SCRIPT ERROR`**, **0 `SHADER ERROR`**, **0 `[VoxelWorldBatch3D]` warnings**, and `rig.run_scene_audit(...)["ok"] == true`.
+- **2) Visual Vulkan QA (renders real frames + `rig.capture_ai_diagnostic_sheet("user://qa_2x2.png")` even without a display/GPU via `xvfb + llvmpipe`):**
+  ```bash
+  xvfb-run -a -s "-screen 0 1280x720x24" godot --rendering-driver vulkan --audio-driver Dummy --path <your_game_root>
+  ```
+  **Note:** Godot exits `0` even on `push_warning`! Confirm **0 `SCRIPT ERROR`**, **0 `SHADER ERROR`**, **0 `[VoxelWorldBatch3D]` warnings** (checks `asset_id`, `id`, `part_poses`, `recoil_by_part`, `only_part_id`, `hidden_parts`, `clip`, `sockets`), and `rig.run_scene_audit(...)["ok"] == true`.

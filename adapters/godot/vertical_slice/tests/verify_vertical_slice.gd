@@ -2368,6 +2368,20 @@ func _test_g14_v140_anim_lru_lockstep_and_reload_headless() -> void:
 	var rest_ents: Array[Dictionary] = dr_ao.to_batch_entities()
 	_assert_true(bool(rest_ents[0].get("contact_ao", false)), "G14 settled debris must flip contact_ao=true!")
 
+	# 7b. v1.4.0 Warn-Once coverage for unknown `clip`, `only_part_id`, and `hidden_parts` (3 -> 3, 0 spam!)
+	b_fan.clear_debug_warnings()
+	var bad_v14: Array[Dictionary] = [
+		{"id": "w_clip", "asset_id": "trooper", "pos_vs": Vector3.ZERO, "clip": "run_typo"},
+		{"id": "w_only", "asset_id": "mech_walker", "pos_vs": Vector3.ZERO, "only_part_id": "ghost_part"},
+		{"id": "w_hid", "asset_id": "mech_walker", "pos_vs": Vector3.ZERO, "hidden_parts": ["ghost_hidden"]},
+	]
+	b_fan.update_frame(bad_v14, {"art_w": 320, "art_h": 180, "simulate_rd_resident": true}, {}, 1.0 / 60.0)
+	var v14_w1: int = b_fan.get_debug_warning_count()
+	b_fan.update_frame(bad_v14, {"art_w": 320, "art_h": 180, "simulate_rd_resident": true}, {}, 1.0 / 60.0)
+	var v14_w2: int = b_fan.get_debug_warning_count()
+	_assert_true(v14_w1 == 3 and v14_w2 == 3, "G14 v1.4.0 warn-once (clip/only_part_id/hidden_parts) expected 3->3, got %d->%d" % [v14_w1, v14_w2])
+	b_fan.clear_debug_warnings()
+
 	# 7. reload_vsvox_asset() updates ALL 3 OBB materials & clamps frame_idx safely when frame_count shrinks (16 -> 1)
 	b_fan._ensure_refl_obb_batch("trooper|0")
 	var old_tex = (b_fan._obb_batches["trooper|0"]["mat"] as ShaderMaterial).get_shader_parameter("grid_tex3d")

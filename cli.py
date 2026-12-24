@@ -833,15 +833,31 @@ def _run_install_sdk(argv: list[str]) -> int:
             shutil.copy2(pf, dst)
             copied.append(str(rel).replace("\\", "/"))
 
+    # Also bundle AI_MODEL_BUILDER_CONTRACT.md + STUDIO_CLI.json so LLMs inside the game repo can author new .vsvox assets!
+    builder_doc = STUDIO_ROOT / "docs" / "AI_MODEL_BUILDER_CONTRACT.md"
+    if builder_doc.is_file():
+        shutil.copy2(builder_doc, out_dir / "AI_MODEL_BUILDER_CONTRACT.md")
+        copied.append("AI_MODEL_BUILDER_CONTRACT.md")
+    studio_cli_meta = {
+        "sdk_version": APP_VERSION,
+        "studio_root": str(STUDIO_ROOT),
+        "cli_py": str(STUDIO_ROOT / "cli.py"),
+    }
+    (out_dir / "STUDIO_CLI.json").write_text(
+        json.dumps(studio_cli_meta, indent=2) + "\n", encoding="utf-8"
+    )
+    copied.append("STUDIO_CLI.json")
+
     rel_hint = out_dir.name
     if out_dir.parent.name == "addons":
         rel_hint = f"addons/{out_dir.name}"
     print(f"[install-sdk] Installed VoxelStack Path B SDK v{APP_VERSION} ({len(copied)} files) -> {out_dir}")
     for f in copied:
         print(f"  + {f}")
-    print("\n--- Paste these 2 lines into your game repository's root AGENTS.md / CLAUDE.md ---")
+    print("\n--- Paste these 3 lines into your game repository's root AGENTS.md / CLAUDE.md ---")
     print(f"- Voxel rendering & physics use the VoxelStack Path B Drop-In SDK at `{rel_hint}/`.")
     print(f"- ALWAYS read `{rel_hint}/LLM_CONTRACT.md` BEFORE editing any scene, camera, unit, or shader.")
+    print(f"- To build/import new `.vsvox` models, read `{rel_hint}/AI_MODEL_BUILDER_CONTRACT.md` and run `python3 {STUDIO_ROOT / 'cli.py'} ...` (path saved in `{rel_hint}/STUDIO_CLI.json`).")
     print("----------------------------------------------------------------------------------")
     return 0
 

@@ -532,6 +532,8 @@ class TestVsvoxContract(unittest.TestCase):
             self.assertEqual(r_sdk.returncode, 0, f"install-sdk failed:\n{r_sdk.stdout}\n{r_sdk.stderr}")
             for req in (
                 "LLM_CONTRACT.md",
+                "AI_MODEL_BUILDER_CONTRACT.md",
+                "STUDIO_CLI.json",
                 "VoxelViewportRig.gd",
                 "VoxelWorldBatch3D.gd",
                 "HeightMapTerrain.gd",
@@ -542,6 +544,8 @@ class TestVsvoxContract(unittest.TestCase):
                 "rd/voxel_outline_comp.glsl",
             ):
                 self.assertTrue((sdk_out / req).is_file(), f"Missing installed SDK file: {req}")
+            cli_meta = json.loads((sdk_out / "STUDIO_CLI.json").read_text(encoding="utf-8"))
+            self.assertEqual(Path(cli_meta["cli_py"]).resolve(), (repo_root / "cli.py").resolve())
             # Zero hardcoded `res://` paths inside any installed SDK script/shader!
             for pf in sdk_out.rglob("*"):
                 if pf.is_file() and pf.suffix in (".gd", ".gdshader", ".glsl"):
