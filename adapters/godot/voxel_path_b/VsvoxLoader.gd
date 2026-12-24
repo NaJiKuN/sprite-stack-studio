@@ -81,7 +81,7 @@ static func load_vsvox(path: String, create_gpu_textures: bool = true, use_cache
 	return parsed
 
 
-static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool = true) -> Dictionary:
+static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool = true, keep_raw_grid: bool = false) -> Dictionary:
 	if bytes.size() < 64:
 		return {}
 
@@ -460,6 +460,11 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 
 			sp.seek(chunk_end)
 
+	# Optional raw grid retention for Copy-on-First-Carve & Blocker heightmap extraction (0 GPU readback stall & headless-safe!)
+	if keep_raw_grid:
+		for pi in range(part_count):
+			parts[pi]["raw_grid_bytes"] = raw_parts[pi]["grid_bytes"]
+
 	# Build final Z-Stacked Single ImageTexture3D (W x D x (Z*F)) + Single SkinTable per part
 	if create_gpu_textures:
 		for pi in range(part_count):
@@ -613,3 +618,23 @@ static func _build_grid_fallback(
 						out[o4 + 3] = (skin_idx >> 16) & 0xFF
 					skin_idx += 1
 	return out
+
+
+## Extract raw uncompressed Grid3D bytes for `part_idx` directly from `.vsvox` on disk (zero GPU readback stall,
+## identical on Vulkan Forward+ & `--headless`!). Called ONLY lazily on first carve or static blocker build.
+static func extract_part_raw_grid(source_path: String, part_idx: int) -> Dictionary:
+	if source_path.is_empty() or not FileAccess.file_exists(source_path):
+		return {}
+	var bytes: PackedByteArray = FileAccess.get_file_as_bytes(source_path)
+	if bytes.size() < 64:
+		return {}
+	var dec: Dictionary = decode_vsvox_bytes(bytes, false, true)
+	var parts: Array = dec.get("parts", [])
+	if part_idx < 0 or part_idx >= parts.size():
+		return {}
+	var p: Dictionary = parts[part_idx]
+	return {
+		"grid_size": p["grid_size"],
+		"grid_mode": int(p["grid_mode"]),
+		"grid_bytes": p.get("raw_grid_bytes", PackedByteArray()),
+	}

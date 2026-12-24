@@ -28,6 +28,7 @@
 | `polygon_extrude` | `points_2d:[[u,v],...]`, `t0`, `t1` | `axis` (`x/y/z`) | Side-profile fuselages & hull silhouettes |
 | `sphere` / `ellipsoid` | `center`, `radius` (scalar or `[rx,ry,rz]`) | — | Radar domes, rounded canopies |
 | `voxel_list` | `voxels:[[x,y,z],...]` | `mirror_x` | `1 px` antennas, headlights, rivets |
+| `kitbash_*` (`v1.4.3`) | `kitbash_treads`, `kitbash_turret_octa`, `kitbash_rotor_blades`, `kitbash_biped_rig`, `kitbash_radar_dish`, `kitbash_factory_bay` | `mirror_x`, `color`, `team` | Deterministic RTS sub-assemblies (`kitbash_treads` auto-sets `material_id: 5`!) |
 
 ---
 
@@ -88,4 +89,4 @@
    python3 cli.py refine-ref mesh.glb --ref ref.png --out ./out --mirror-x --split auto
    ```
    *(Supply `--split parts.json` for non-standard articulated hierarchies; `splitter.py` runs AFTER de-lighting to keep under-turret roofs spotless.)*
-5. **Verify Live Drop-In Readiness:** Load `<id>.vsvox` inside `VoxelViewportRig` and confirm `godot --headless --quit-after 3` reports `run_scene_audit()["ok"] == true` with `0` warnings (or inspect `rig.capture_ai_diagnostic_sheet("diag.png")`).
+5. **Verify Live Drop-In Readiness:** Run `python3 cli.py validate-asset <id>.vsvox --role infantry|vehicle|aircraft|building` (JSON budget/26-conn/socket QA gate), then load `<id>.vsvox` inside `VoxelViewportRig` and confirm `godot --headless --quit-after 3` reports `run_scene_audit()["ok"] == true` with `0` warnings (or inspect `rig.capture_ai_diagnostic_sheet("diag.png")`).

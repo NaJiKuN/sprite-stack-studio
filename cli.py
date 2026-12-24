@@ -1463,6 +1463,140 @@ def _run_import_slices(argv: list[str]) -> int:
     return 0
 
 
+def _run_validate_asset(argv: list[str]) -> int:
+    """Automated QA gate (`cli.py validate-asset <file.vsvox> [--role infantry|vehicle|aircraft|building]`)."""
+    import numpy as np
+    from engine import csg_voxel as engine_csg
+    from engine import vsvox as engine_vsvox
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py validate-asset",
+        description="Validate a .vsvox asset's GPU budgets, 32px slab fit, 26-conn floating voxels, sockets, and role invariants.",
+    )
+    parser.add_argument("vsvox_file", help="Path to .vsvox binary file")
+    parser.add_argument(
+        "--role",
+        choices=["infantry", "vehicle", "aircraft", "building", "any"],
+        default="any",
+        help="Optional RTS unit role budget profile",
+    )
+    parser.add_argument("--json", action="store_true", help="Output compact machine-readable JSON only")
+    args = parser.parse_args(argv)
+
+    p = Path(args.vsvox_file).expanduser().resolve()
+    if not p.is_file():
+        err = {"ok": False, "file": str(p), "errors": [f"File not found: {p}"], "warnings": []}
+        print(json.dumps(err, indent=2))
+        return 1
+
+    t0 = time.perf_counter()
+    raw = p.read_bytes()
+    dec = engine_vsvox.decode_vsvox(raw, build_gpu_grids=True)
+    decode_ms = (time.perf_counter() - t0) * 1000.0
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    role = str(args.role).lower()
+    parts = dec.get("parts") or []
+    part_ids = [str(pt.get("id", pt.get("part_id", ""))) for pt in parts]
+    part_id_set = set(part_ids)
+    sockets = dec.get("sockets") or []
+
+    if not parts:
+        errors.append("Asset contains 0 parts.")
+
+    total_skin = 0
+    max_dim = 0
+    floating_total = 0
+    has_rgba8 = False
+    caster_layers: set[int] = set()
+    parts_report: list[dict[str, Any]] = []
+
+    for pt in parts:
+        pid = str(pt.get("id", pt.get("part_id", "")))
+        occ = np.asarray(pt["occ"], dtype=bool)
+        Z, D, W = occ.shape
+        max_dim = max(max_dim, W, D, Z)
+        sc = int(pt.get("total_skin_count", pt.get("skin_count", 0)))
+        total_skin += sc
+        gm = int(pt.get("grid_mode", 0))
+        if gm == 1:
+            has_rgba8 = True
+        cl = int(pt.get("caster_layer_default", 0))
+        caster_layers.add(cl)
+        fc = int(pt.get("frame_count", 1))
+        # 26-connected floating voxel check on frame 0
+        _, n_cc = engine_csg.label_connected_components_3d(occ, connectivity=26)
+        flt = max(0, n_cc - 1)
+        floating_total += flt
+        if flt > 0:
+            warnings.append(f"Part '{pid}' has {flt} disconnected 26-connected component(s) on frame 0.")
+        parts_report.append(
+            {
+                "id": pid,
+                "dims": [W, D, Z],
+                "frames": fc,
+                "skin_count": sc,
+                "grid_mode": "RGBA8" if gm == 1 else "RG8",
+                "caster_layer": cl,
+                "floating_components": flt,
+            }
+        )
+
+    # Socket parent check
+    for s in sockets:
+        sid = str(s.get("id", ""))
+        spid = str(s.get("parent_id", ""))
+        if spid and spid not in part_id_set:
+            errors.append(f"Socket '{sid}' references missing parent_id '{spid}' (valid: {part_ids}).")
+
+    if not bool(dec.get("has_precomputed_df", False)):
+        warnings.append("Asset was encoded without precomputed Chebyshev L-inf DF (re-encode with --precompute-df on).")
+
+    # Role-specific budget checks
+    if role == "infantry":
+        if max_dim > 28:
+            errors.append(f"Infantry max_dim={max_dim} exceeds 28 vox (breaks 32 px Slab Tier 4x capacity!).")
+        if total_skin > 8000:
+            warnings.append(f"Infantry total_skin={total_skin} is high for 32px slab infantry (<=8000 recommended).")
+    elif role == "vehicle":
+        if max_dim > 64:
+            errors.append(f"Vehicle max_dim={max_dim} exceeds 64 vox budget.")
+        if total_skin > 24000:
+            warnings.append(f"Vehicle total_skin={total_skin} exceeds 24,000 recommended budget.")
+    elif role == "aircraft":
+        if 1 not in caster_layers:
+            errors.append("Aircraft role requires at least one part with caster_layer_default == 1.")
+        if not bool(dec.get("has_true_underside", False)):
+            warnings.append("Aircraft lacks has_true_underside=True (won't reflect in 8/9 water reflections!).")
+    elif role == "building":
+        if total_skin > 58000:
+            errors.append(f"Building total_skin={total_skin} exceeds RG8 58,000 skin budget (promotes to 2x VRAM RGBA8).")
+        if has_rgba8:
+            warnings.append("Building uses RGBA8 Grid3D instead of compact RG8.")
+
+    report = {
+        "ok": len(errors) == 0,
+        "file": str(p),
+        "role": role,
+        "bytes": len(raw),
+        "decode_ms": round(decode_ms, 2),
+        "part_count": len(parts),
+        "socket_count": len(sockets),
+        "clip_ids": [str(c.get("id", "")) for c in (dec.get("clips") or [])],
+        "max_dim": max_dim,
+        "total_skin_count": total_skin,
+        "has_true_underside": bool(dec.get("has_true_underside", False)),
+        "has_precomputed_df": bool(dec.get("has_precomputed_df", False)),
+        "floating_components": floating_total,
+        "parts": parts_report,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "import-3d":
@@ -1477,6 +1611,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_build_csg(raw_argv[1:])
     if raw_argv and raw_argv[0] == "refine-ref":
         return _run_refine_ref(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "validate-asset":
+        return _run_validate_asset(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)

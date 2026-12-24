@@ -1,6 +1,6 @@
 # VoxelStack Path B — Godot 4.3+ Drop-In SDK Contract (`LLM_CONTRACT.md`)
 
-> **SDK Version:** `1.4.2` (`Forward+ / Mobile` full RD Compute; `Compatibility` is a degraded Instanced OBB fallback with 0 crashes & no RD shadows/env/outlines — use `runtime/voxel_gl_runtime.js` for full WebGL2; `--headless` safe).
+> **SDK Version:** `1.4.3` (`Forward+ / Mobile` full RD Compute; `Compatibility` is a degraded Instanced OBB fallback with 0 crashes & no RD shadows/env/outlines — use `runtime/voxel_gl_runtime.js` for full WebGL2; `--headless` safe).
 > **Scope:** Read this entire file before writing or editing any Godot 4 scene, unit, camera, terrain, or VFX script.
 
 ---
@@ -51,9 +51,10 @@
 | `"contact_ao"` / `"contact_ao_strength"` | `bool` / `float` | No | Soft Hill-Locked & Night-Safe ground Contact AO under feet/treads (`0.0..0.48`, default `true` for grounded units). |
 | `"hit_flash"` / `"stealth_dither"` / `"status_tint"` / `"blueprint_mode"` | `float` / `String\|Color` | No | `v1.4.2` `1024×2 RGBA8` Gameplay FX LUT (`0` extra DCs, `0` LRU pollution, reflected in `8/9` water): `hit_flash` (`0..1`), clickable outline-safe `stealth_dither` (`0..1`), `status_tint` (`"cryo"\|"shield"\|"poison"\|"emp"\|"overcharge"\|Color`), `blueprint_mode` (`"valid"\|"invalid"`). |
 | `"fow_team"` | `String` | No | `"enemy"` (or `"requires_fow_visibility": true`) auto-hides entity/debris/shadows/reflections/picks/lights/emitters outside `VoxelFogOfWar` visible cells! |
+| `"destructible"` / `"is_overhang"` / `"shadow_caster_z_override"` | `bool` / `float` | No | `v1.4.3`: `"destructible": true` shares `asset_id` (`0` extra DCs) until `rig.carve_entity_sphere()`; bridges set `"is_overhang": true` + `"shadow_caster_z_override": 24.0` (casts sun shadow onto units below while leaving under-bridge Hero PointLights unblocked!). |
 
 ### Lighting Dictionary (`lighting: Dictionary`)
-`{ "sun_az_deg": 315.0, "sun_el_deg": 52.0, "sun_color": Vector3(1,0.96,0.88), "ambient_color": Vector3(0.35,0.39,0.46), "shadow_strength": 0.58, "shading_bands": 5, "hue_shift_strength": 0.38, "point_lights": [{ "pos_vs": Vector3, "radius": 72.0, "color": Color, "intensity": 1.4 }] }` (`<= 32` dynamic lights, `0` extra DCs; `shading_bands=0` & `hue_shift_strength=0.0` restore smooth `v1.2.1` shading; `Oklab ΔL=0` ramp matches WebGL2 & Python Studio).
+`{ "sun_az_deg": 315.0, "sun_el_deg": 52.0, "sun_color": Vector3(1,0.96,0.88), "ambient_color": Vector3(0.35,0.39,0.46), "shadow_strength": 0.58, "shading_bands": 5, "hue_shift_strength": 0.38, "point_lights": [{ "pos_vs": Vector3, "radius": 72.0, "color": Color, "intensity": 1.4, "hero_shadow": false }] }` (`<= 32` dynamic lights, `<= 8` `"hero_shadow": true` 2D-DDA shadowed lights via `256² R16F` blocker, `<= 4`/px, `0` extra DCs; `shading_bands=0` & `hue_shift_strength=0.0` restore smooth `v1.2.1` shading).
 
 ---
 
@@ -69,6 +70,7 @@
 - `rig.screen_to_ground_vs(screen_pos, height_fn = Callable()) -> Vector3` & `rig.world_to_screen(world_vs) -> Vector2` — Unconditional `Ray-March + 8-step Bisection` (`< 0.02` vox on cliffs).
 - `rig.pick_entity_at_screen(screen_pos, entities, min_radius_px = 16.0) -> Dictionary` (hover/9-9) & `rig.pick_entity_pixel_accurate(screen_pos, entities) -> Dictionary` (exact 1:1 `EntityID` — **call on `MOUSE_BUTTON` clicks only**, never hover!) & `rig.query_entities_in_rect(rect, entities)` & `rig.get_entity_hud_rect_px(ent, snap = true) -> Rect2` (texel-snapped HUD bar rect `< 0.5 px`!).
 - `rig.enable_fog_of_war(cfg = {}) -> VoxelFogOfWar` (`128×128 RG8` zero-leak FOW: `begin_vision_update()`, `reveal_circle_vs(xy, r)`, `commit_texture(dt)`, `is_visible(x, y)`) & `rig.set_build_grid(origin_xy, cols, rows, cell_vox, mask_bits)` (`O(1)` 128-bit!) & `rig.set_ground_decals(decals)` (`<= 32`: `0=RING, 1=RANGE, 2=MOVE`).
+- `rig.carve_entity_sphere(ent, world_pos_vs, radius_vox, opts = {}) -> Dictionary` — `v1.4.3` Copy-on-First-Carve separable `RGBA8` destruction (`0` extra DCs until carved, pre-bake GPU sync, `Brick-Graph BFS` collapse -> `VoxelDebrisRig`, auto-invalidates `imp` & `shd`!).
 - `rig.run_scene_audit(entities, lighting = {}, height_fn = Callable()) -> Dictionary` — Closed-loop headless/Vulkan audit (`ok`, `issues`, `draw_calls_total`, `draw_calls_env`, `env_telemetry`, `project_settings_ok`).
 - `rig.compute_lockstep_hash(entities, physics_odes = []) -> int` — Deterministic 64-bit FNV-1a multiplayer desync hash (quantized `1e-3`, canonical `q.w >= 0`, `id`-sorted, identical across `20/60/144 Hz`).
 - `rig.capture_ai_diagnostic_sheet(out_png_path = "") -> Image` — Captures 2×2 PNG (`Final | EntityID | RG16F Shadow+ContactAO | 8/9 Reflections`) for VLM/agent QA (call outside GPU timing frames).
@@ -78,7 +80,7 @@
 ### `VoxelWorldBatch3D` (`rig.batch`), `ChassisSpringODE`, & `HeightMapTerrain`
 - `batch.register_vsvox_asset(asset_id, path)` / `batch.reload_vsvox_asset(asset_id, path)` (syncs `VsvoxLoader` cache) / `batch.prewarm_clip(asset_id, clip_name, elev_deg = -1.0, facings = [])` (`facings`: `int` count OR `Array`) / `batch.get_asset_schema(asset_id)` — Exact `{ part_ids, socket_ids, clips, bounding_radius, visual_center_z }`.
 - `batch.resolve_sockets_world_vs(asset_id, entity)` / `batch.get_socket_world_vs(asset_id, entity, socket_id)` — Returns `world_pos_vs, world_dir_vs, world_quat_vs, world_pos_gd, world_dir_gd`.
-- `terrain.sample_height(wx, wy)` / `set_height_grid(...)` (`>160²` auto 4:1 Clipmap!) / `carve_river_channel(...)` / `stamp_crater(xy, r, depth)` / `set_biome_preset("desert"|"temperate"|"arctic"|"urban"|"volcanic")` / `paint_biome_circle(...)` / `paint_road_polyline(...)` (suppresses grass!) / `generate_minimap_image(128)` / `is_flooded(wx, wy)` / `get_passability_info(wx, wy)`.
+- `terrain.sample_height(wx, wy)` / `add_platform(spec)` / `sample_height_layered(wx, wy, cur_z, clearance = 14.0)` / `set_height_grid(...)` (`>160²` auto 4:1 Clipmap!) / `carve_river_channel(...)` / `stamp_crater(xy, r, depth)` / `set_biome_preset("desert"|"temperate"|"arctic"|"urban"|"volcanic")` / `paint_road_polyline(...)` / `generate_minimap_image(128)` / `is_flooded(wx, wy)` / `get_passability_info(wx, wy, amph, slope, cur_z)`.
 - `ode.step_physics(dt, height_fn, longitudinal_accel = 0.0)` / `ode.push_tread_emitter(env, id)` — Closed-form exact propagator + signed `tread_phase` + `get_axle_offsets_vs()` + `quantize_steering_rad(rad)`.
 - `ode.apply_recoil_impulse(impulse_rad_s = 2.0)` / `ode.to_batch_entity(id, asset_id, team_col, use_team, selected, turret_part_id = "", gun_part_id = "", opts = {})`
 
@@ -126,7 +128,7 @@ anti_aliasing/quality/msaa_3d=0
 anti_aliasing/quality/screen_space_aa=0
 ```
 
-- **Cloneable RTS Starter & Asset CLI:** run `cli.py install-sdk --out <game>/addons/voxel_path_b --with-template` for a playable starter scene (`rts_template/RtsStarterScene.tscn`); see bundled `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` for `build-csg`, `import-slices --watch`, `import-vox`, and `refine-ref`.
+- **Cloneable RTS Starter & Asset CLI:** run `cli.py install-sdk --out <game>/addons/voxel_path_b --with-template` for a playable starter scene (`rts_template/RtsStarterScene.tscn`); see bundled `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` for `build-csg` (`kitbash_*` macros), `validate-asset --role <role>`, `import-slices --watch`, `import-vox`, and `refine-ref`.
 - **1) Fast Logic/Contract CI Check (`--headless` — verifies scripts, schemas & warnings, draws 0 pixels):**
   ```bash
   godot --headless --quit-after 3 --path <your_game_root>

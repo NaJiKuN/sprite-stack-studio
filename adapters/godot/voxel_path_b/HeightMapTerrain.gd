@@ -67,6 +67,7 @@ var _terrain_ver: int = 1
 const HERO_BLOCKER_SIZE := 256
 const HERO_BLOCKER_VOX_PER_TEXEL := 3.0
 const HERO_BLOCKER_SNAP_VOX := 24.0
+const _VsvoxLoaderH := preload("VsvoxLoader.gd")
 var _blocker_f32: PackedFloat32Array = PackedFloat32Array()
 var _blocker_tex: ImageTexture = null
 var _blocker_params: Vector4 = Vector4(-384.0, -384.0, 1.0 / 3.0, 256.0)
@@ -588,7 +589,7 @@ func get_hero_blocker_rebuild_count() -> int:
 	return _blocker_rebuilds
 
 
-func _get_or_build_part_top_h(aid: String, part_idx: int, part: Dictionary, can_dz: float) -> Dictionary:
+func _get_or_build_part_top_h(aid: String, part_idx: int, part: Dictionary, can_dz: float, source_path: String = "") -> Dictionary:
 	var ckey := "%s|%d" % [aid, part_idx]
 	if _part_top_h_cache.has(ckey):
 		return _part_top_h_cache[ckey]
@@ -600,30 +601,46 @@ func _get_or_build_part_top_h(aid: String, part_idx: int, part: Dictionary, can_
 	top_z.resize(W * D)
 	top_z.fill(-1e9)
 
-	var tex3d = part.get("grid_tex3d", null)
-	var slices: Array = tex3d.get_data() if (tex3d != null and tex3d.has_method("get_data")) else []
+	var raw_bytes := PackedByteArray()
 	var ch: int = 2 if gm == 0 else 4
-	if not slices.is_empty():
+	if not source_path.is_empty():
+		var raw_info: Dictionary = _VsvoxLoaderH.extract_part_raw_grid(source_path, part_idx)
+		if not raw_info.is_empty():
+			raw_bytes = raw_info["grid_bytes"]
+			gm = int(raw_info["grid_mode"])
+			ch = 2 if gm == 0 else 4
+	var use_raw: bool = raw_bytes.size() >= W * D * Z * ch
+	var slices: Array = []
+	if not use_raw:
+		var tex3d = part.get("grid_tex3d", null)
+		slices = tex3d.get_data() if (tex3d != null and tex3d.has_method("get_data")) else []
+
+	if use_raw or not slices.is_empty():
 		for z in range(Z - 1, -1, -1):
-			if z >= slices.size() or not (slices[z] is Image):
-				continue
-			var sl_b: PackedByteArray = (slices[z] as Image).get_data()
-			if sl_b.size() < W * D * ch:
-				continue
+			var sl_b := PackedByteArray()
+			if not use_raw:
+				if z >= slices.size() or not (slices[z] is Image):
+					continue
+				sl_b = (slices[z] as Image).get_data()
+				if sl_b.size() < W * D * ch:
+					continue
 			var phys_z: float = (float(z + 1) - piv.z) * can_dz
+			var z_base: int = z * W * D
 			for y in range(D):
 				var row_i: int = y * W
-				var sl_row: int = y * W * ch
+				var sl_row: int = ((z_base + row_i) if use_raw else row_i) * ch
 				for x in range(W):
 					if top_z[row_i + x] > -1e8:
 						continue
 					var si: int = sl_row + x * ch
 					var solid: bool = false
 					if gm == 0:
-						var v16: int = sl_b[si] | (sl_b[si + 1] << 8)
+						var r8: int = raw_bytes[si] if use_raw else sl_b[si]
+						var g8: int = raw_bytes[si + 1] if use_raw else sl_b[si + 1]
+						var v16: int = r8 | (g8 << 8)
 						solid = (v16 == 0 or v16 >= 256)
 					else:
-						var r8: int = sl_b[si]
+						var r8: int = raw_bytes[si] if use_raw else sl_b[si]
 						solid = (r8 == 0 or r8 == 255)
 					if solid:
 						top_z[row_i + x] = phys_z
@@ -765,7 +782,7 @@ func update_hero_blocker(cam_center_vs: Vector3, entities: Array, batch: Node) -
 		var cy_i: float = cos(-yaw); var sy_i: float = sin(-yaw)
 		for pi in range(parts.size()):
 			var part: Dictionary = parts[pi]
-			var th_info: Dictionary = _get_or_build_part_top_h(aid, pi, part, can_dz)
+			var th_info: Dictionary = _get_or_build_part_top_h(aid, pi, part, can_dz, str(dec.get("source_path", "")))
 			var pw: int = int(th_info["w"]); var pd: int = int(th_info["d"])
 			var piv: Vector3 = th_info["piv"]
 			var top_arr: PackedFloat32Array = th_info["top_z"]

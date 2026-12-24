@@ -344,7 +344,9 @@ func _ensure_destr_tex3d_rt(st: Dictionary) -> RID:
 		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 	)
-	var data_arr: Array[PackedByteArray] = [init_b] if init_b.size() == dims.x * dims.y * dims.z * 4 else []
+	var data_arr: Array[PackedByteArray] = []
+	if init_b.size() == dims.x * dims.y * dims.z * 4:
+		data_arr.append(init_b)
 	cur = _rd.texture_create(tf, RDTextureView.new(), data_arr)
 	st["tex3d_rd"] = cur
 	st["pending_init_bytes"] = PackedByteArray()

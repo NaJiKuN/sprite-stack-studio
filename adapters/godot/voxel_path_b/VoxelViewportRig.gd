@@ -836,7 +836,7 @@ func run_scene_audit(
 		var pb: Dictionary = batch.get_entity_pick_bounds_vs(ent)
 		if screen_rect.has_point(world_to_screen(pb["visual_center_vs"])):
 			on_screen_cnt += 1
-		if ground_fn.is_valid() and int(ent.get("caster_layer", 0)) == 0:
+		if ground_fn.is_valid() and int(ent.get("caster_layer", 0)) == 0 and not bool(ent.get("is_overhang", false)):
 			var p_vs: Vector3 = ent.get("pos_vs", Vector3.ZERO)
 			var gz: float = float(ground_fn.call(p_vs.x, p_vs.y))
 			if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("sample_height_layered"):

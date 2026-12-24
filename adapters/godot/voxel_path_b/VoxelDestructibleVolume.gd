@@ -16,6 +16,7 @@ extends RefCounted
 
 const BRICK_DIM := 8
 const MAX_SUBBOX_DIM := 32
+const _VsvoxLoader := preload("VsvoxLoader.gd")
 
 var _rig: Node = null
 var _batch: Node = null
@@ -76,12 +77,13 @@ func clear() -> void:
 
 ## Convert any part's RG8 or RGBA8 ImageTexture3D into Vulkan-Core mandatory RGBA8 bytes (air r <= 254, NEVER 255!)
 ## AND populate 64 B/brick (8x8x8) CPU occupancy bitmasks simultaneously.
-static func _extract_rgba8_and_bricks(part: Dictionary) -> Dictionary:
+static func _extract_rgba8_and_bricks(part: Dictionary, source_path: String = "", part_idx: int = 0) -> Dictionary:
 	var dims: Vector3i = part["grid_size"]
 	var W: int = dims.x
 	var D: int = dims.y
 	var Z: int = dims.z
 	var gm: int = int(part.get("grid_mode", 0))
+	var ch: int = 2 if gm == 0 else 4
 	var total_vox: int = W * D * Z
 	var rgba8 := PackedByteArray()
 	rgba8.resize(total_vox * 4)
@@ -97,39 +99,50 @@ static func _extract_rgba8_and_bricks(part: Dictionary) -> Dictionary:
 	brick_counts.resize(brick_count)
 	brick_counts.fill(0)
 
-	var tex3d = part.get("grid_tex3d", null)
-	var slices: Array = tex3d.get_data() if (tex3d != null and tex3d.has_method("get_data")) else []
+	# Prefer zero-stall CPU decode from source `.vsvox` (works identically on Vulkan & `--headless`!)
+	var raw_bytes := PackedByteArray()
+	if not source_path.is_empty():
+		var raw_info: Dictionary = _VsvoxLoader.extract_part_raw_grid(source_path, part_idx)
+		if not raw_info.is_empty():
+			raw_bytes = raw_info["grid_bytes"]
+			gm = int(raw_info["grid_mode"])
+			ch = 2 if gm == 0 else 4
+	var slices: Array = []
+	if raw_bytes.size() < total_vox * ch:
+		var tex3d = part.get("grid_tex3d", null)
+		slices = tex3d.get_data() if (tex3d != null and tex3d.has_method("get_data")) else []
+
+	var use_raw: bool = raw_bytes.size() >= total_vox * ch
 	var solid_total: int = 0
 	var stride_y: int = W
 	var stride_z: int = W * D
 
 	for z in range(Z):
 		var sl_bytes := PackedByteArray()
-		if z < slices.size() and slices[z] is Image:
+		var has_sl: bool = use_raw
+		if not use_raw and z < slices.size() and slices[z] is Image:
 			sl_bytes = (slices[z] as Image).get_data()
-		var ch: int = 2 if gm == 0 else 4
-		var has_sl: bool = sl_bytes.size() >= W * D * ch
+			has_sl = sl_bytes.size() >= W * D * ch
 		var bzi: int = z >> 3
 		var lz: int = z & 7
 		for y in range(D):
 			var byi: int = y >> 3
 			var ly: int = y & 7
 			var row_off_vox: int = z * stride_z + y * stride_y
-			var sl_row_off: int = y * W * ch
+			var sl_row_off: int = (row_off_vox if use_raw else (y * W)) * ch
 			for x in range(W):
 				var o4: int = (row_off_vox + x) * 4
 				var is_solid: bool = false
 				if has_sl:
 					var si: int = sl_row_off + x * ch
 					if gm == 0:
-						var r8: int = sl_bytes[si]
-						var g8: int = sl_bytes[si + 1]
+						var r8: int = raw_bytes[si] if use_raw else sl_bytes[si]
+						var g8: int = raw_bytes[si + 1] if use_raw else sl_bytes[si + 1]
 						var v16: int = r8 | (g8 << 8)
 						if v16 == 0:
 							rgba8[o4] = 0; rgba8[o4 + 1] = 0; rgba8[o4 + 2] = 0; rgba8[o4 + 3] = 0
 							is_solid = true
 						elif v16 <= 255:
-							# Air distance strictly clamped <= 254 (255 is Surface Skin sentinel in RGBA8!)
 							rgba8[o4] = mini(254, maxi(1, v16))
 							rgba8[o4 + 1] = 0; rgba8[o4 + 2] = 0; rgba8[o4 + 3] = 0
 						else:
@@ -140,15 +153,15 @@ static func _extract_rgba8_and_bricks(part: Dictionary) -> Dictionary:
 							rgba8[o4 + 3] = (sidx >> 16) & 255
 							is_solid = true
 					else:
-						var r8: int = sl_bytes[si]
+						var r8: int = raw_bytes[si] if use_raw else sl_bytes[si]
 						if r8 == 0:
 							rgba8[o4] = 0; rgba8[o4 + 1] = 0; rgba8[o4 + 2] = 0; rgba8[o4 + 3] = 0
 							is_solid = true
 						elif r8 == 255:
 							rgba8[o4] = 255
-							rgba8[o4 + 1] = sl_bytes[si + 1]
-							rgba8[o4 + 2] = sl_bytes[si + 2]
-							rgba8[o4 + 3] = sl_bytes[si + 3]
+							rgba8[o4 + 1] = raw_bytes[si + 1] if use_raw else sl_bytes[si + 1]
+							rgba8[o4 + 2] = raw_bytes[si + 2] if use_raw else sl_bytes[si + 2]
+							rgba8[o4 + 3] = raw_bytes[si + 3] if use_raw else sl_bytes[si + 3]
 							is_solid = true
 						else:
 							rgba8[o4] = mini(254, maxi(1, r8))
@@ -192,7 +205,7 @@ func _ensure_cloned(entity: Dictionary, opts: Dictionary) -> Dictionary:
 		return {}
 	var p: Dictionary = parts[part_idx]
 	var dims: Vector3i = p["grid_size"]
-	var ext: Dictionary = _extract_rgba8_and_bricks(p)
+	var ext: Dictionary = _extract_rgba8_and_bricks(p, str(base_dec.get("source_path", "")), part_idx)
 	var rgba8: PackedByteArray = ext["rgba8"]
 
 	var inst_id: String = "__destr_%s" % ent_id
@@ -477,7 +490,9 @@ func _run_brick_graph_bfs_and_detach(st: Dictionary, entity: Dictionary, opts: D
 			if visited[ni] == 0 and counts[ni] > 0 and _bricks_face_connected(bits, cur, ni, 2, -1):
 				visited[ni] = 1; queue.append(ni)
 
-	# Group unvisited non-empty bricks into connected detached islands
+	var bfs_ms: float = float(Time.get_ticks_usec() - t0_usec) / 1000.0
+
+	# Group unvisited non-empty bricks into connected detached islands & greedily merge runs along X/Y/Z!
 	var detached_bricks: int = 0
 	var detached_islands: int = 0
 	var sub_boxes_erased: int = 0
@@ -499,7 +514,7 @@ func _run_brick_graph_bfs_and_detach(st: Dictionary, entity: Dictionary, opts: D
 		var imin := Vector3i(dims.x, dims.y, dims.z)
 		var imax := Vector3i(0, 0, 0)
 		var isl_vox: int = 0
-		var isl_bricks: Array[Vector3i] = []
+		var isl_set: Dictionary = {}
 
 		while ih < isl_q.size():
 			var cbi: int = isl_q[ih]
@@ -508,7 +523,7 @@ func _run_brick_graph_bfs_and_detach(st: Dictionary, entity: Dictionary, opts: D
 			var c_r: int = cbi - c_z * bw_bd
 			var c_y: int = c_r / bw
 			var c_x: int = c_r - c_y * bw
-			isl_bricks.append(Vector3i(c_x, c_y, c_z))
+			isl_set[Vector3i(c_x, c_y, c_z)] = true
 			isl_vox += counts[cbi]
 			detached_bricks += 1
 			imin.x = mini(imin.x, c_x * BRICK_DIM)
@@ -535,19 +550,36 @@ func _run_brick_graph_bfs_and_detach(st: Dictionary, entity: Dictionary, opts: D
 						visited[nbi] = 2
 						isl_q.append(nbi)
 
-		# Erase each detached brick cleanly on GPU (exact per-brick AABB erase -> never clips surviving neighbor bricks!)
-		for bcoord in isl_bricks:
-			var bx0: int = bcoord.x * BRICK_DIM
-			var by0: int = bcoord.y * BRICK_DIM
-			var bz0: int = bcoord.z * BRICK_DIM
-			var bx1: int = mini(dims.x, bx0 + BRICK_DIM)
-			var by1: int = mini(dims.y, by0 + BRICK_DIM)
-			var bz1: int = mini(dims.z, bz0 + BRICK_DIM)
+		# Fast check: if NO surviving solid brick lies inside [imin..imax), erase entire island AABB in <= 32^3 chunks!
+		var has_survivor_inside: bool = false
+		var bx_lo: int = imin.x / BRICK_DIM; var bx_hi: int = (imax.x + BRICK_DIM - 1) / BRICK_DIM
+		var by_lo: int = imin.y / BRICK_DIM; var by_hi: int = (imax.y + BRICK_DIM - 1) / BRICK_DIM
+		var bz_lo: int = imin.z / BRICK_DIM; var bz_hi: int = (imax.z + BRICK_DIM - 1) / BRICK_DIM
+		for cz in range(bz_lo, bz_hi):
+			for cy in range(by_lo, by_hi):
+				for cx in range(bx_lo, bx_hi):
+					if counts[cx + bw * (cy + bd * cz)] > 0:
+						has_survivor_inside = true
+						break
+				if has_survivor_inside: break
+			if has_survivor_inside: break
+
+		if not has_survivor_inside:
 			sub_boxes_erased += _dispatch_chunked_carve(
-				st, Vector3i(bx0, by0, bz0), Vector3i(bx1, by1, bz1), 1,
-				Vector4(float(bx0), float(by0), float(bz0), 0.0),
-				Vector4(float(bx1), float(by1), float(bz1), 0.0)
+				st, imin, imax, 1,
+				Vector4(float(imin.x), float(imin.y), float(imin.z), 0.0),
+				Vector4(float(imax.x), float(imax.y), float(imax.z), 0.0)
 			)
+		else:
+			for bcoord in isl_set.keys():
+				var bc: Vector3i = bcoord
+				var bx0: int = bc.x * BRICK_DIM; var by0: int = bc.y * BRICK_DIM; var bz0: int = bc.z * BRICK_DIM
+				var bx1: int = mini(dims.x, bx0 + BRICK_DIM); var by1: int = mini(dims.y, by0 + BRICK_DIM); var bz1: int = mini(dims.z, bz0 + BRICK_DIM)
+				sub_boxes_erased += _dispatch_chunked_carve(
+					st, Vector3i(bx0, by0, bz0), Vector3i(bx1, by1, bz1), 1,
+					Vector4(float(bx0), float(by0), float(bz0), 0.0),
+					Vector4(float(bx1), float(by1), float(bz1), 0.0)
+				)
 
 		# Spawn tumbling 6-DOF debris piece into VoxelDebrisRig + voxel rubble burst!
 		var ic_g := Vector3(float(imin.x + imax.x) * 0.5, float(imin.y + imax.y) * 0.5, float(imin.z + imax.z) * 0.5)
@@ -591,7 +623,6 @@ func _run_brick_graph_bfs_and_detach(st: Dictionary, entity: Dictionary, opts: D
 					"color": Color(0.44, 0.42, 0.39, 1.0),
 				})
 
-	var bfs_ms: float = float(Time.get_ticks_usec() - t0_usec) / 1000.0
 	return {
 		"detached_bricks": detached_bricks,
 		"detached_islands": detached_islands,

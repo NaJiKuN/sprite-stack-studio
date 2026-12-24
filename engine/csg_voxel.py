@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from .kitbash import KITBASH_MACRO_TYPES, expand_kitbash_macros
 from .maps import compute_sdf_normals, compute_voxel_ao
 from .materials import classify_material_ids
 from .palette import parse_hex_palette, snap_rgb_pts_oklab
@@ -193,6 +194,7 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
 
     if not isinstance(spec, dict):
         return {"ok": False, "errors": ["CSG spec root must be a JSON object."], "warnings": []}
+    spec = expand_kitbash_macros(spec)
 
     parts = spec.get("parts")
     if not isinstance(parts, list) or len(parts) == 0:
@@ -1222,6 +1224,7 @@ def compile_csg_spec(
     strict: bool = True,
 ) -> dict[str, Any]:
     """Validate and compile a complete `vscsg/1` specification (+ optional parametric `clips`)."""
+    spec = expand_kitbash_macros(spec)
     val = csg_validate(spec)
     if strict and not val["ok"]:
         raise ValueError("Invalid CSG spec:\n  - " + "\n  - ".join(val["errors"]))
