@@ -275,41 +275,141 @@ def build_gunship() -> bytes:
 
 
 def build_power_factory_128() -> bytes:
-    """128x128x96 RG8 industrial power factory (<=65,279 skin voxels -> RG8 default, Gate V8 <10 ms!)."""
+    """128x128x96 Micro-Greebled RG8 Industrial Power Factory (strictly <= 58,000 skin voxels, baked 3D Voxel AO, Gate V8 <10 ms!)."""
+    from engine.maps import compute_voxel_ao
     W, D, Z = 128, 128, 96
     occ = np.zeros((Z, D, W), dtype=bool)
     rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
     team = np.zeros((Z, D, W), dtype=np.float32)
     emis = np.zeros((Z, D, W), dtype=np.float32)
-    mat = np.full((Z, D, W), 6, dtype=np.uint8) # Concrete
+    mat = np.full((Z, D, W), 6, dtype=np.uint8)  # Concrete default
 
-    # Main fortified concrete base (solid interior -> compact RG8 skin count ~48K!)
-    occ[0:48, 22:106, 22:106] = True
-    rgb[0:48, 22:106, 22:106] = (128, 134, 144)
-    # Upper stepped industrial deck
-    occ[48:66, 30:98, 30:98] = True
-    rgb[48:66, 30:98, 30:98] = (156, 162, 174)
-    # Team color banner around upper perimeter
-    team[54:62, 30:98, 30:98] = 0.92
-    rgb[54:62, 30:98, 30:98] = (218, 172, 46)
-    mat[54:62, 30:98, 30:98] = 1
-    # Twin plasma cooling towers + glowing cyan reactor cores
+    def fill(x0, x1, y0, y1, z0, z1, col, m=6, t=0.0, e=0.0):
+        occ[z0:z1, y0:y1, x0:x1] = True
+        rgb[z0:z1, y0:y1, x0:x1] = col
+        mat[z0:z1, y0:y1, x0:x1] = m
+        team[z0:z1, y0:y1, x0:x1] = t
+        emis[z0:z1, y0:y1, x0:x1] = e
+
+    def carve(x0, x1, y0, y1, z0, z1):
+        occ[z0:z1, y0:y1, x0:x1] = False
+        team[z0:z1, y0:y1, x0:x1] = 0.0
+        emis[z0:z1, y0:y1, x0:x1] = 0.0
+
+    # 1. Stepped fortified foundation plinth (dark steel skirt + beveled concrete apron)
+    fill(18, 110, 18, 110, 0, 8, (54, 58, 66), m=2)
+    fill(20, 108, 20, 108, 8, 16, (92, 98, 108), m=6)
+    # 2. Main armored factory core (solid interior -> compact RG8 skin count!)
+    fill(24, 104, 24, 104, 16, 48, (132, 140, 152), m=6)
+
+    # 3. Heavy corner armor buttresses (4 stepped diagonal bastions)
+    for bx in (20, 96):
+        for by in (20, 96):
+            fill(bx, bx + 12, by, by + 12, 8, 34, (78, 86, 98), m=2)
+            fill(bx + 2, bx + 10, by + 2, by + 10, 34, 46, (108, 116, 128), m=1)
+            fill(bx + 3, bx + 9, by + 3, by + 9, 44, 48, (216, 174, 48), m=1, t=0.90)
+
+    # 4. External vertical steel pilasters & dark horizontal panel seams around all 4 walls
+    for px in range(34, 96, 14):
+        fill(px, px + 5, 22, 25, 16, 48, (72, 80, 92), m=2)
+        fill(px, px + 5, 103, 106, 16, 48, (72, 80, 92), m=2)
+        fill(22, 25, px, px + 5, 16, 48, (72, 80, 92), m=2)
+        fill(103, 106, px, px + 5, 16, 48, (72, 80, 92), m=2)
+    # Dark armor belt band & crisp roof trim
+    rgb[28:31, 24:104, 24:104] = (64, 70, 80)
+    mat[28:31, 24:104, 24:104] = 2
+    rgb[45:48, 24:104, 24:104] = (182, 190, 204)
+    mat[45:48, 24:104, 24:104] = 1
+
+    # 5. Recessed front (+Y) armored intake bay framed by yellow/black hazard stripes!
+    carve(46, 82, 98, 106, 8, 34)
+    fill(46, 82, 94, 98, 8, 34, (32, 36, 44), m=12) # Recessed bay gate
+    # Horizontal roller shutter ribs painted onto gate
+    for gz in range(12, 32, 4):
+        rgb[gz:gz + 2, 94:98, 48:80] = (54, 60, 72)
+    # Crisp yellow/black hazard apron & lintel framing bay (mat=14 painted markings)
+    for hx in range(44, 84, 4):
+        c_haz = (232, 186, 36) if ((hx // 4) % 2 == 0) else (28, 30, 34)
+        fill(hx, min(84, hx + 4), 102, 108, 8, 12, c_haz, m=14)
+        fill(hx, min(84, hx + 4), 101, 106, 34, 38, c_haz, m=14)
+    # Glowing bay status lamps
+    fill(44, 47, 103, 106, 31, 34, (255, 168, 48), m=15, e=0.92)
+    fill(81, 84, 103, 106, 31, 34, (255, 168, 48), m=15, e=0.92)
+
+    # 6. Recessed side louver grilles & flush chunky 4-vox chrome/steel manifold pipes
+    for sy in (42, 66):
+        carve(23, 26, sy, sy + 16, 20, 38)
+        fill(24, 26, sy, sy + 16, 20, 38, (36, 42, 50), m=12)
+        for lz in range(22, 37, 4):
+            rgb[lz:lz + 2, sy:sy + 16, 24:26] = (86, 94, 106)
+        carve(102, 105, sy, sy + 16, 20, 38)
+        fill(102, 104, sy, sy + 16, 20, 38, (36, 42, 50), m=12)
+        for lz in range(22, 37, 4):
+            rgb[lz:lz + 2, sy:sy + 16, 102:104] = (86, 94, 106)
+
+    # Chunky 4-vox side power conduits fused to upper deck (solid-backed -> low skin count!)
+    for cx in (26, 98):
+        fill(cx, cx + 4, 38, 86, 48, 54, (156, 168, 184), m=3) # Polished chrome conduits
+        for ry in range(42, 84, 12):
+            fill(cx - 1, cx + 5, ry, ry + 3, 47, 55, (58, 64, 74), m=2) # Dark steel pipe collars
+
+    # 7. Stepped Upper Industrial Deck + Team-Colored Armored Shroud + Roof Transformer Fins
+    fill(30, 98, 30, 98, 48, 64, (148, 156, 168), m=1)
+    fill(32, 96, 32, 96, 54, 62, (220, 174, 46), m=1, t=0.92) # Crisp faction color band
+    rgb[52:54, 30:98, 30:98] = (54, 60, 70)
+    mat[52:54, 30:98, 30:98] = 2
+    # Roof radiator transformer blocks along front upper deck
+    for fx in range(38, 90, 10):
+        fill(fx, fx + 6, 78, 92, 64, 72, (74, 82, 94), m=2)
+        rgb[70:72, 78:92, fx:fx + 6] = (144, 154, 168)
+
+    # 8. Twin Octagonal Ribbed Plasma Cooling Towers + Glowing Slotted Containment Cores + Connecting Bridge
+    yy, xx = np.mgrid[0:D, 0:W]
     for cx in (46, 82):
-        occ[66:90, 44:76, cx - 12:cx + 12] = True
-        rgb[66:90, 44:76, cx - 12:cx + 12] = (104, 112, 126)
-        mat[66:90, 44:76, cx - 12:cx + 12] = 2
-        occ[84:94, 52:68, cx - 6:cx + 6] = True
-        rgb[84:94, 52:68, cx - 6:cx + 6] = (72, 232, 255)
-        emis[84:94, 52:68, cx - 6:cx + 6] = 0.95
-        mat[84:94, 52:68, cx - 6:cx + 6] = 15
+        cy = 52
+        dx = np.abs(xx - cx)
+        dy = np.abs(yy - cy)
+        # Octagonal cross-section (max(dx, dy) <= 13 and dx + dy <= 19)
+        oct_outer = (np.maximum(dx, dy) <= 13) & ((dx + dy) <= 19)
+        oct_core = (np.maximum(dx, dy) <= 9) & ((dx + dy) <= 13)
+        for z_i in range(64, 88):
+            occ[z_i, oct_outer] = True
+            is_ring = (z_i in (65, 66, 73, 74, 81, 82, 86, 87))
+            rgb[z_i, oct_outer] = (62, 68, 80) if is_ring else (112, 122, 136)
+            mat[z_i, oct_outer] = 2 if is_ring else 1
+            if z_i in (68, 69, 70, 71):
+                team[z_i, oct_outer] = 0.88
+                rgb[z_i, oct_outer] = (224, 178, 48)
+        # Glowing cyan plasma reactor windows on 4 cardinal faces + bright crown turbine!
+        for z_i in range(75, 85):
+            win_x = oct_outer & (dx <= 3) & (dy >= 9)
+            win_y = oct_outer & (dy <= 3) & (dx >= 9)
+            win_m = win_x | win_y
+            rgb[z_i, win_m] = (72, 232, 255)
+            emis[z_i, win_m] = 0.95
+            mat[z_i, win_m] = 15
+        for z_i in range(88, 93):
+            occ[z_i, oct_core] = True
+            rgb[z_i, oct_core] = (86, 240, 255)
+            emis[z_i, oct_core] = 0.96
+            mat[z_i, oct_core] = 15
 
-    # Fast analytical normals for 128x128x96 (box faces + smooth SDF)
-    nrm = compute_sdf_normals(occ, sigma=1.2, canonical_dz=1.0)
+    # Solid steel bridge linking twin cooling towers + glowing status beacon mast
+    fill(56, 72, 48, 56, 70, 76, (76, 84, 96), m=2)
+    fill(62, 66, 36, 40, 64, 86, (66, 74, 84), m=3)
+    fill(61, 67, 35, 41, 86, 90, (255, 86, 52), m=15, e=0.95)
+
+    # Bake real SDF normals + real 3D Voxel AO (emissive-protected!) so every rib, louver & buttress pops!
+    nrm = compute_sdf_normals(occ, sigma=1.0, canonical_dz=1.0)
+    ao = compute_voxel_ao(occ, radius=2, normals=nrm)
+    eff_ao = 1.0 - (1.0 - emis) * 0.44 * (1.0 - ao)
+    rgb_ao = np.clip(np.round(rgb.astype(np.float32) * eff_ao[..., None]), 0, 255).astype(np.uint8)
+
     part = VsvoxPartData(
         part_id="power-factory-main",
         parent_idx=-1,
         occ=occ,
-        albedo_ao_rgb=rgb,
+        albedo_ao_rgb=rgb_ao,
         normals=nrm,
         team_mask=team,
         emissive_mask=emis,
@@ -320,7 +420,7 @@ def build_power_factory_128() -> bytes:
         z_max_phys=96.0,
         caster_layer_default=0,
     )
-    return encode_vsvox(
+    out_bytes = encode_vsvox(
         parts=[part],
         canonical_size=(W, D, Z),
         canonical_dz=1.0,
@@ -328,6 +428,13 @@ def build_power_factory_128() -> bytes:
         precompute_df="on",
         has_true_underside=False,
     )
+    # Enforce strict RG8 surface budget (<= 58,000 skin voxels, >= 7,279 headroom below 65,279 RG8 cap!)
+    from engine.vsvox import decode_vsvox
+    dec = decode_vsvox(out_bytes)
+    p0 = dec["parts"][0]
+    skin_n = int(p0["skin_count"])
+    assert p0["grid_mode"] == 0 and skin_n <= 58000, f"power_factory_128 exceeded RG8 budget: mode={p0['grid_mode']} skin_count={skin_n}"
+    return out_bytes
 
 
 def main() -> None:

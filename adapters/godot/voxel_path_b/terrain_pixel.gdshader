@@ -35,6 +35,7 @@ uniform vec4 shadow_uv_xform = vec4(0.002, 0.003, 0.5, 0.5);
 uniform bool entity_id_pass = false;
 
 uniform int shading_bands = 0;
+uniform float hue_shift_strength = 0.0;
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
@@ -65,6 +66,52 @@ float hash21(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
 	p += dot(p, p + 45.32);
 	return fract(p.x * p.y);
+}
+
+vec3 linear_rgb_to_oklab(vec3 c) {
+	vec3 cl = max(vec3(0.0), c);
+	float l_c = 0.4122214708 * cl.r + 0.5363325363 * cl.g + 0.0514459929 * cl.b;
+	float m_c = 0.2119034982 * cl.r + 0.6806995451 * cl.g + 0.1073969566 * cl.b;
+	float s_c = 0.0883024619 * cl.r + 0.2817188376 * cl.g + 0.6299787005 * cl.b;
+	float l_ = pow(max(0.0, l_c), 0.3333333333);
+	float m_ = pow(max(0.0, m_c), 0.3333333333);
+	float s_ = pow(max(0.0, s_c), 0.3333333333);
+	return vec3(
+		0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+		1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+		0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+	);
+}
+
+vec3 oklab_to_linear_rgb(vec3 ok) {
+	float l_ = ok.x + 0.3963377774 * ok.y + 0.2158037573 * ok.z;
+	float m_ = ok.x - 0.1055613458 * ok.y - 0.0638541728 * ok.z;
+	float s_ = ok.x - 0.0894841775 * ok.y - 1.2914855480 * ok.z;
+	float l = l_ * l_ * l_;
+	float m = m_ * m_ * m_;
+	float s = s_ * s_ * s_;
+	return max(vec3(0.0), vec3(
+		+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+		-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+		-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+	));
+}
+
+vec3 apply_oklab_hue_shift_linear(vec3 lin_rgb, float l_eff, float strength) {
+	if (strength <= 0.001) {
+		return lin_rgb;
+	}
+	vec3 ok = linear_rgb_to_oklab(lin_rgb);
+	float L = clamp(ok.x, 0.0, 1.0);
+	float env = 4.0 * L * (1.0 - L);
+	float s = clamp(strength, 0.0, 1.0);
+	float le = clamp(l_eff, 0.0, 1.0);
+	float sh_w = pow(max(0.0, 1.0 - le), 1.4);
+	float hi_w = smoothstep(0.55, 1.0, le);
+	ok.y += (s * env) * (0.012 * hi_w - 0.008 * sh_w);
+	ok.z += (s * env) * (0.032 * hi_w - 0.036 * sh_w);
+	ok.yz *= (1.0 + 0.12 * s * (4.0 * le * (1.0 - le)));
+	return clamp(oklab_to_linear_rgb(ok), 0.0, 1.0);
 }
 
 // Vulkan-compliant manual 4-tap bilinear R interpolation matching HeightMapTerrain.sample_height() bit-for-bit!
@@ -160,7 +207,8 @@ void fragment() {
 		float s_cam = sin(cam_yaw_rad);
 		vec3 n_vr = normalize(vec3(c_cam * n_surf.x - s_cam * n_surf.y, s_cam * n_surf.x + c_cam * n_surf.y, n_surf.z));
 		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
-		float dither_px = bayer4x4(ivec2(FRAGCOORD.xy));
+		// World-voxel-locked Bayer 4x4 eliminates screen-door dither boiling during camera pan!
+		float dither_px = bayer4x4(ivec2(p_vox));
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
 
 		// Unified RG16F shadow mask projected by +Z_w * k_throw
@@ -199,6 +247,9 @@ void fragment() {
 			}
 		}
 
-		ALBEDO = clamp(base_col * (ambient_color + sun_color * (0.45 + 0.65 * ndotl_q) * shadow_mul + pt_light), 0.0, 1.0);
+		vec3 lit = base_col * (ambient_color + sun_color * (0.45 + 0.65 * ndotl_q) * shadow_mul + pt_light);
+		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
+		float l_eff = clamp(ndotl_q * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
+		ALBEDO = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
 	}
 }

@@ -41,6 +41,7 @@ uniform float patch_half_size = 320.0;
 uniform bool entity_id_pass = false;
 
 uniform int shading_bands = 5;
+uniform float hue_shift_strength = 0.0;
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
@@ -63,6 +64,60 @@ float bayer4x4(ivec2 px) {
 		15, 7, 13, 5
 	);
 	return (float(M[idx]) + 0.5) / 16.0;
+}
+
+float quantize_light_scalar(float v, int bands, float dither) {
+	if (bands <= 1) {
+		return v;
+	}
+	float bf = float(bands);
+	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+vec3 linear_rgb_to_oklab(vec3 c) {
+	vec3 cl = max(vec3(0.0), c);
+	float l_c = 0.4122214708 * cl.r + 0.5363325363 * cl.g + 0.0514459929 * cl.b;
+	float m_c = 0.2119034982 * cl.r + 0.6806995451 * cl.g + 0.1073969566 * cl.b;
+	float s_c = 0.0883024619 * cl.r + 0.2817188376 * cl.g + 0.6299787005 * cl.b;
+	float l_ = pow(max(0.0, l_c), 0.3333333333);
+	float m_ = pow(max(0.0, m_c), 0.3333333333);
+	float s_ = pow(max(0.0, s_c), 0.3333333333);
+	return vec3(
+		0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+		1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+		0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+	);
+}
+
+vec3 oklab_to_linear_rgb(vec3 ok) {
+	float l_ = ok.x + 0.3963377774 * ok.y + 0.2158037573 * ok.z;
+	float m_ = ok.x - 0.1055613458 * ok.y - 0.0638541728 * ok.z;
+	float s_ = ok.x - 0.0894841775 * ok.y - 1.2914855480 * ok.z;
+	float l = l_ * l_ * l_;
+	float m = m_ * m_ * m_;
+	float s = s_ * s_ * s_;
+	return max(vec3(0.0), vec3(
+		+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+		-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+		-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+	));
+}
+
+vec3 apply_oklab_hue_shift_linear(vec3 lin_rgb, float l_eff, float strength) {
+	if (strength <= 0.001) {
+		return lin_rgb;
+	}
+	vec3 ok = linear_rgb_to_oklab(lin_rgb);
+	float L = clamp(ok.x, 0.0, 1.0);
+	float env = 4.0 * L * (1.0 - L);
+	float s = clamp(strength, 0.0, 1.0);
+	float le = clamp(l_eff, 0.0, 1.0);
+	float sh_w = pow(max(0.0, 1.0 - le), 1.4);
+	float hi_w = smoothstep(0.55, 1.0, le);
+	ok.y += (s * env) * (0.012 * hi_w - 0.008 * sh_w);
+	ok.z += (s * env) * (0.032 * hi_w - 0.036 * sh_w);
+	ok.yz *= (1.0 + 0.12 * s * (4.0 * le * (1.0 - le)));
+	return clamp(oklab_to_linear_rgb(ok), 0.0, 1.0);
 }
 
 float sample_terrain_h(vec2 w_xy) {
@@ -146,19 +201,35 @@ void fragment() {
 	vec2 disp = round((ku * ku) * (w_dir * (1.1 + 0.9 * gust_ph) + bend * 3.2));
 	vec2 blade_id = col_i - disp;
 
-	// Discrete blade height (1..4 shells), thinned cleanly with density & edge fade
-	float r_blade = hash21(blade_id);
-	float eff_dens = clamp(grass_density * fade * smoothstep(0.34, 0.72, meadow), 0.0, 0.95);
-	if (r_blade > eff_dens) {
+	// Art-Directed O(1) Brick-Staggered Clustered 3-5 px Grass Tufts inside self-contained 8x8 cells (0 TV static, 0 square grid rows!)
+	// Odd rows stagger +4 vox in X (hexagonal organic spacing!) while tuft centers [2.5..5.5] & r<=2.25 stay 100% inside their cell!
+	float row_idx = floor(blade_id.y * 0.125);
+	float stag_x = mod(row_idx, 2.0) * 4.0;
+	vec2 b_stag = vec2(blade_id.x + stag_x, blade_id.y);
+	vec2 cell_id = floor(b_stag * 0.125);
+	vec2 cell_loc = b_stag - cell_id * 8.0;
+	float eff_cell_dens = clamp(grass_density * fade * smoothstep(0.36, 0.72, meadow), 0.0, 0.80);
+	float r_cell = hash21(cell_id + vec2(13.7, 29.1));
+	if (r_cell > eff_cell_dens) {
+		discard; // Calm negative space between tufts so tactical units pop cleanly!
+	}
+	vec2 tuft_c = vec2(
+		2.5 + hash21(cell_id + vec2(3.1, 1.7)) * 3.0,
+		2.5 + hash21(cell_id + vec2(7.3, 5.9)) * 3.0
+	);
+	float r_base = 1.65 + 0.60 * hash21(cell_id + vec2(41.2, 11.4)); // 3..5 px wide clustered tuft!
+	float dist_tuft = length(cell_loc - tuft_c);
+	// Taper tuft silhouette inward as height shell k rises (wide 3-5 px root -> crisp 1-2 px crown)
+	float r_lim = max(0.72, r_base * (1.0 - 0.23 * (v_shell_k - 1.0)));
+	if (dist_tuft > r_lim) {
 		discard;
 	}
-	float max_k = 1.0 + floor(hash21(blade_id + vec2(19.3, 7.1)) * 3.99);
-	// Bent grass flattens slightly under tanks / helicopter downwash
 	float bend_mag = length(bend);
-	max_k = max(1.0, max_k - floor(bend_mag * 1.6));
+	float max_k = clamp(1.0 + floor((1.0 - dist_tuft / max(0.5, r_base)) * 3.1 + hash21(blade_id) * 0.85) - floor(bend_mag * 1.6), 1.0, 4.0);
 	if (v_shell_k > max_k) {
 		discard;
 	}
+	bool dry_reed_tuft = hash21(cell_id + vec2(53.1, 19.7)) > 0.88;
 
 	// Exact continuous column DEPTH (`h_col + k >= h_col + 1.0` -> ZERO Z-fighting & ZERO contour jumps!)
 	vec3 blade_world = vec3(col_c.x, col_c.y, h_col + v_shell_k);
@@ -169,10 +240,10 @@ void fragment() {
 	if (entity_id_pass) {
 		ALBEDO = vec3(0.0);
 	} else {
-		// 3-step palette-quantized meadow greens restrained inside tactical ceiling L_env in [0.22..0.52]
-		vec3 col_root = vec3(0.20, 0.30, 0.16);
-		vec3 col_mid  = vec3(0.28, 0.42, 0.20);
-		vec3 col_tip  = vec3(0.38, 0.51, 0.24);
+		// 3-step palette-quantized meadow greens (+12% subtle warm-ochre reed tufts) within L_env in [0.22..0.52]
+		vec3 col_root = dry_reed_tuft ? vec3(0.26, 0.25, 0.16) : vec3(0.19, 0.29, 0.16);
+		vec3 col_mid  = dry_reed_tuft ? vec3(0.36, 0.35, 0.20) : vec3(0.27, 0.40, 0.20);
+		vec3 col_tip  = dry_reed_tuft ? vec3(0.45, 0.43, 0.23) : vec3(0.37, 0.50, 0.24);
 		vec3 base_col = (v_shell_k <= 1.5) ? col_root : ((v_shell_k <= 2.5) ? col_mid : col_tip);
 
 		float c_cam = cos(cam_yaw_rad);
@@ -193,7 +264,8 @@ void fragment() {
 			}
 		}
 
-		// Shared <=32 Dynamic Battle Point Lights
+		// Shared <=32 Dynamic Battle Point Lights + World-Locked AO-Safe Lightfield Quantization (Bug #5 fix!)
+		float dither_px = bayer4x4(ivec2(col_i));
 		vec3 pt_light = vec3(0.0);
 		int plc = clamp(point_light_count, 0, 32);
 		for (int li = 0; li < plc; li++) {
@@ -204,12 +276,17 @@ void fragment() {
 			if (dist2 < rad * rad) {
 				float att = clamp(1.0 - sqrt(dist2) / rad, 0.0, 1.0);
 				att = att * att;
+				float p_term = quantize_light_scalar(att * 0.65, shading_bands, dither_px);
 				vec4 pl_ci = point_lights_col_i[li];
-				pt_light += pl_ci.rgb * (pl_ci.a * att * 0.65);
+				pt_light += pl_ci.rgb * (pl_ci.a * p_term);
 			}
 		}
 
-		float sun_step = (v_shell_k >= 3.0) ? 0.92 : ((v_shell_k >= 2.0) ? 0.78 : 0.64);
-		ALBEDO = clamp(base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light), 0.0, 1.0);
+		float sun_step_raw = (v_shell_k >= 3.0) ? 0.92 : ((v_shell_k >= 2.0) ? 0.78 : 0.64);
+		float sun_step = quantize_light_scalar(sun_step_raw, shading_bands, dither_px);
+		vec3 lit = base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light);
+		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
+		float l_eff = clamp(sun_step * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
+		ALBEDO = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
 	}
 }

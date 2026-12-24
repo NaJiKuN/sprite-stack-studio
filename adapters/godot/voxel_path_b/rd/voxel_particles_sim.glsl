@@ -20,7 +20,7 @@ struct EnvEmitter {
 
 layout(std430, set = 0, binding = 4) readonly buffer EmittersBuf {
 	uint emitter_count;
-	uint _pad0;
+	uint continuous_count;
 	uint _pad1;
 	uint _pad2;
 	EnvEmitter emitters[];
@@ -50,11 +50,11 @@ layout(std430, set = 0, binding = 6) readonly buffer SpawnBuf {
 layout(push_constant, std430) uniform PartPC {
 	ivec4 orig_dims;   // xy = toroidal_origin (even), z = grid_w-1, w = grid_d-1
 	vec4 terrain_info; // x = half_w, y = half_d, z = inv_cell, w = water_level_z
-	vec4 sim_params;   // x = dt_sec, y = gravity (96.0), z = has_terrain (0/1), w = surf_size (1024)
+	vec4 sim_params;   // x = dt_sec (1/60), y = gravity (96.0), z = pflags (bit0=has_terr, bit1=apply_spawns, bit2=skip_impulses), w = surf_size (1024)
 } pc;
 
-float sample_terrain_h(vec2 w_xy) {
-	if (pc.sim_params.z < 0.5) return 0.0;
+float sample_terrain_h(vec2 w_xy, bool has_terr) {
+	if (!has_terr) return 0.0;
 	vec2 max_f = vec2(float(pc.orig_dims.z) - 1e-4, float(pc.orig_dims.w) - 1e-4);
 	vec2 f = clamp((w_xy + pc.terrain_info.xy) * pc.terrain_info.z, vec2(0.0), max_f);
 	ivec2 i0 = ivec2(floor(f));
@@ -75,8 +75,13 @@ void main() {
 	vec4 p0 = imageLoad(u_part_pos, tc);
 	vec4 v0 = imageLoad(u_part_vel, tc);
 
-	// Check if this slot was freshly spawned this frame (ring window [cursor .. cursor + spawn_count] mod 2048)
-	uint scnt = min(spb.spawn_count, 128u);
+	int pflags = int(round(pc.sim_params.z));
+	bool has_terr = (pflags & 1) != 0;
+	bool apply_spawns = (pflags & 2) != 0;
+	bool skip_impulses = (pflags & 4) != 0;
+
+	// Check if this slot was freshly spawned this frame (strictly on step 0!)
+	uint scnt = apply_spawns ? min(spb.spawn_count, 128u) : 0u;
 	if (scnt > 0u) {
 		uint rel = (id + 2048u - (spb.spawn_cursor & 2047u)) & 2047u;
 		if (rel < scnt) {
@@ -97,12 +102,25 @@ void main() {
 	vec3 vel = v0.xyz;
 	float life = p0.w - dt;
 
-	// Gravity + light air drag
-	vel.z -= pc.sim_params.y * dt;
-	vel *= pow(0.985, dt * 60.0);
+	// Decode 19-bit particle flags: bit 17 = buoyant_smoke (+14 vox/s^2 upward, skips splashes/bounce!), bit 18 = emissive_spark
+	int p_bits = max(0, int(round(v0.w)));
+	bool is_smoke = ((p_bits >> 17) & 1) != 0;
+	bool is_spark = ((p_bits >> 18) & 1) != 0;
 
-	// Helicopter radial downwash & blast push from EmittersSSBO
-	uint ecnt = min(eb.emitter_count, 256u);
+	if (is_smoke) {
+		// Rising buoyant battle smoke / ash (drifts gently with wind, never drops like a brick!)
+		vel.z += 14.0 * dt;
+		vel.xy += vec2(5.5, 2.0) * dt;
+		vel *= pow(0.965, dt * 60.0);
+	} else {
+		float eff_grav = is_spark ? 42.0 : pc.sim_params.y;
+		vel.z -= eff_grav * dt;
+		vel *= pow(0.985, dt * 60.0);
+	}
+
+	// Helicopter radial downwash & blast push from EmittersSSBO (impulses on step 0 only!)
+	uint raw_ecnt = skip_impulses ? eb.continuous_count : eb.emitter_count;
+	uint ecnt = min(raw_ecnt, 256u);
 	for (uint i = 0u; i < ecnt; i++) {
 		EnvEmitter em = eb.emitters[i];
 		int etype = int(round(em.dir_strength.w));
@@ -121,17 +139,19 @@ void main() {
 
 	pos += vel * dt;
 
-	// Exact wet-water splash detection -> atomicAdd into SplashRingSSBO (0 atomic race on env_wave!)
+	// Exact wet-water splash detection (Bug #3 fix: require BOTH terrain below water AND wet a_c >= 0.99!
+	// Buoyant smoke rises cleanly above rivers without triggering false water splashes!)
 	float water_z = pc.terrain_info.w;
-	if (water_z > -900.0 && prev_z >= water_z && pos.z < water_z) {
+	if (!is_smoke && water_z > -900.0 && prev_z >= water_z && pos.z < water_z) {
 		int ssz = int(round(pc.sim_params.w));
 		ivec2 wi = ivec2(floor(pos.xy));
 		bool in_win = (wi.x >= pc.orig_dims.x && wi.x < pc.orig_dims.x + ssz
 			&& wi.y >= pc.orig_dims.y && wi.y < pc.orig_dims.y + ssz);
 		bool is_wet = false;
 		if (in_win) {
+			float h_t = sample_terrain_h(pos.xy, has_terr);
 			float a_c = imageLoad(u_surf_cur, ivec2(wi.x & (ssz - 1), wi.y & (ssz - 1))).a;
-			is_wet = (a_c >= 0.5);
+			is_wet = (h_t < water_z) && (a_c >= 0.99);
 		}
 		if (is_wet) {
 			uint idx = atomicAdd(sb.splash_count, 1u);
@@ -143,9 +163,9 @@ void main() {
 		}
 	}
 
-	// Exact terrain height bounce (restitution + friction)
-	if (life > 0.0) {
-		float h_g = sample_terrain_h(pos.xy);
+	// Exact terrain height bounce (restitution + friction; buoyant smoke rises unimpeded!)
+	if (life > 0.0 && !is_smoke) {
+		float h_g = sample_terrain_h(pos.xy, has_terr);
 		if (pos.z < h_g + 0.5) {
 			pos.z = h_g + 0.5;
 			if (vel.z < -4.0) {

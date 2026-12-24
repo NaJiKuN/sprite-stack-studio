@@ -174,38 +174,61 @@ static func is_part_z_rotor(p: Dictionary) -> bool:
 	return str(mot.get("mode", "")) == "spin" and str(mot.get("axis", "z")) == "z"
 
 
-## Pack 16-bit integer into strictly orthogonal `MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(code))` (`det > 0`, 0 NaN!).
-## Layout: yaw_bkt(0..5) | tread_en(6) | tread_ph(7..8) | rotor_blur(9..12) | mid_z_signed(13..15)
+## Pack 18-bit integer into strictly orthogonal `MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(code))` (`det > 0`, 0 NaN!).
+## Hard bit ceiling: 18 bits (`max = 262,015`, ~7x float32 safety margin below 0.5 -- NEVER add a 19th bit!).
+## Layout:
+## - bits 0..8   (9b): rel_yaw_384 (0..383 -> 0.0000 deg error for 32/48/64/128/192/384 facings!)
+## - bit  9      (1b): aux_mode (0 = ground/treads, 1 = spinning rotor -- physically mutually exclusive)
+## - bits 10..15 (6b): aux_payload:
+##     * mode 0: tread_en(bit 0) | tread_ph(bits 1..2) | mid_z_signed(bits 3..5)
+##     * mode 1: rotor_blur(bits 0..3)
+## - bits 16..17 (2b): damage_q (0..3: intact, chipped, scorched+embers, ruined)
 static func pack_impostor_micro_code(
-	world_yaw_rad: float,
+	rel_yaw_rad: float,
 	tread_en: bool,
 	tread_phase: float,
 	rotor_blur: float,
-	mid_z_rel: float
+	mid_z_rel: float,
+	damage_level: float = 0.0
 ) -> int:
-	var yaw_bkt: int = int(round(fposmod(world_yaw_rad, TAU) / TAU * 64.0)) & 63
-	var ten: int = 1 if tread_en else 0
-	var tph: int = int(floor(fposmod(tread_phase, 4.0))) & 3
+	var yaw384: int = int(round(fposmod(rel_yaw_rad, TAU) / TAU * 384.0)) % 384
 	var rb: int = clampi(int(round(clampf(rotor_blur, 0.0, 1.0) * 15.0)), 0, 15)
-	var mzb: int = encode_tread_mid_z_bin(mid_z_rel)
-	return yaw_bkt | (ten << 6) | (tph << 7) | (rb << 9) | (mzb << 13)
+	var aux_mode: int = 1 if rb > 0 else 0
+	var aux_pay: int = 0
+	if aux_mode == 1:
+		aux_pay = rb
+	else:
+		var ten: int = 1 if tread_en else 0
+		var tph: int = int(floor(fposmod(tread_phase, 4.0))) & 3
+		var mzb: int = encode_tread_mid_z_bin(mid_z_rel)
+		aux_pay = ten | (tph << 1) | (mzb << 3)
+	var dmg_q: int = clampi(int(round(clampf(damage_level, 0.0, 1.0) * 3.0)), 0, 3)
+	return yaw384 | (aux_mode << 9) | (aux_pay << 10) | (dmg_q << 16)
 
 
-## Pack 10-bit OBB micro_code + hb_ease into `INSTANCE_CUSTOM.w = float(code) * 4.0 + clamp(hb_ease, 0, 1)`.
-## 100% backward-compatible when micro_code == 0 and invisible to `voxel_entity_id.gdshader`!
+## Pack 9-bit OBB micro_code + hb_ease into `INSTANCE_CUSTOM.w = float(code9) * 4.0 + clamp(hb_ease, 0, 1)`.
+## Layout: aux_mode(0) | aux_payload(1..6) | damage_q(7..8) -> max 2,045 (0 ULP in float32, backward-compat at code == 0!).
 static func pack_obb_micro_custom_w(
 	hb_ease: float,
 	tread_en: bool,
 	tread_phase: float,
 	rotor_blur: float,
-	mid_z_rel: float
+	mid_z_rel: float,
+	damage_level: float = 0.0
 ) -> float:
-	var ten: int = 1 if tread_en else 0
-	var tph: int = int(floor(fposmod(tread_phase, 4.0))) & 3
 	var rb: int = clampi(int(round(clampf(rotor_blur, 0.0, 1.0) * 15.0)), 0, 15)
-	var mzb: int = encode_tread_mid_z_bin(mid_z_rel)
-	var code10: int = ten | (tph << 1) | (rb << 3) | (mzb << 7)
-	return float(code10) * 4.0 + clampf(hb_ease, 0.0, 1.0)
+	var aux_mode: int = 1 if rb > 0 else 0
+	var aux_pay: int = 0
+	if aux_mode == 1:
+		aux_pay = rb
+	else:
+		var ten: int = 1 if tread_en else 0
+		var tph: int = int(floor(fposmod(tread_phase, 4.0))) & 3
+		var mzb: int = encode_tread_mid_z_bin(mid_z_rel)
+		aux_pay = ten | (tph << 1) | (mzb << 3)
+	var dmg_q: int = clampi(int(round(clampf(damage_level, 0.0, 1.0) * 3.0)), 0, 3)
+	var code9: int = aux_mode | (aux_pay << 1) | (dmg_q << 7)
+	return float(code9) * 4.0 + clampf(hb_ease, 0.0, 1.0)
 
 
 ## Resolve full multi-level 6-DOF part hierarchy for an entity dict.
@@ -1178,7 +1201,9 @@ func update_water_reflections(
 			var p_has_tread: bool = pose.has("tread_phase") or ent_has_tread
 			var p_tread_ph: float = float(pose.get("tread_phase", ent_tread_ph))
 			var mid_z_rel: float = float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz)))
-			var cw_w: float = pack_obb_micro_custom_w(1.0, p_has_tread, p_tread_ph, r_blur, mid_z_rel)
+			var ent_dmg_r: float = clampf(float(ent.get("damage_level", 0.0)), 0.0, 1.0)
+			var p_dmg_r: float = clampf(float(pose.get("damage_level", ent_dmg_r)), 0.0, 1.0)
+			var cw_w: float = pack_obb_micro_custom_w(1.0, p_has_tread, p_tread_ph, r_blur, mid_z_rel, p_dmg_r)
 			var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
 			var gd_basis := Basis(vsvox_to_godot_quat(node["world_quat"])).scaled(Vector3.ONE * sc)
 			refl_buckets[bkey].append({
@@ -1488,6 +1513,8 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var p_has_tread: bool = pose.has("tread_phase") or ent_has_tread
 			var p_tread_ph: float = float(pose.get("tread_phase", ent_tread_ph))
 			var mid_z_rel: float = float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz)))
+			var ent_dmg: float = clampf(float(ent.get("damage_level", 0.0)), 0.0, 1.0)
+			var p_dmg: float = clampf(float(pose.get("damage_level", ent_dmg)), 0.0, 1.0)
 
 			if int(hb["mode"]) == _VoxelHandback.MODE_IMPOSTOR and slot != null:
 				parts_impostor += 1
@@ -1498,8 +1525,9 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
 				var cw_sc: float = float(slot["cell_w"]) * sc
 				var ch_sc: float = float(slot["cell_h"]) * sc
-				# Strictly orthogonal MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(code_16bit)) -> det > 0, 0 NaN!
-				var micro_code: int = pack_impostor_micro_code(snapped_world_yaw, p_has_tread, p_tread_ph, r_blur, mid_z_rel)
+				# Strictly orthogonal MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(code_18bit)) -> det > 0, 0 NaN!
+				# Uses snapped rel_yaw directly (384 exact steps -> 0.0000 deg error for 32/48/64/128/192/384 facings!)
+				var micro_code: int = pack_impostor_micro_code(float(qf["snapped_rad"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel, p_dmg)
 				var quad_basis := Basis(cam_right_gd * cw_sc, cam_up_gd * ch_sc, cam_fwd_gd * (1.0 + float(micro_code)))
 				var signed_uv_w: float = (float(slot["cell_w"]) * inv_p) * (1.0 if use_team > 0.5 else -1.0)
 				imp_buckets[page_id].append({
@@ -1521,7 +1549,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos)
 				var rq_vs: Quaternion = hb["render_quat_vs"]
 				var gd_basis := Basis(vsvox_to_godot_quat(rq_vs)).scaled(Vector3.ONE * sc)
-				var custom_w: float = pack_obb_micro_custom_w(float(hb["ease"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel)
+				var custom_w: float = pack_obb_micro_custom_w(float(hb["ease"]), p_has_tread, p_tread_ph, r_blur, mid_z_rel, p_dmg)
 				obb_buckets[bkey].append({
 					"xform": Transform3D(gd_basis, gd_pos),
 					"col": team_packed,
@@ -1674,6 +1702,7 @@ static func sync_point_lights_to_material(mat: ShaderMaterial, lighting: Diction
 		return
 	var packed: Dictionary = pack_point_lights_ubo(lighting)
 	mat.set_shader_parameter("shading_bands", int(lighting.get("shading_bands", 0)))
+	mat.set_shader_parameter("hue_shift_strength", clampf(float(lighting.get("hue_shift_strength", 0.0)), 0.0, 1.0))
 	mat.set_shader_parameter("point_light_count", int(packed["count"]))
 	if int(packed["count"]) > 0:
 		mat.set_shader_parameter("point_lights_pos_r", packed["pos_r"])

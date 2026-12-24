@@ -22,7 +22,7 @@ struct EnvEmitter {
 
 layout(std430, set = 0, binding = 4) readonly buffer EmittersBuf {
 	uint emitter_count;
-	uint _pad0;
+	uint continuous_count;
 	uint _pad1;
 	uint _pad2;
 	EnvEmitter emitters[];
@@ -38,7 +38,7 @@ layout(std430, set = 0, binding = 5) readonly buffer SplashRingBuf {
 
 layout(push_constant, std430) uniform WavePC {
 	ivec4 orig_prev;    // xy = origin_vs (even!), zw = prev_origin_vs (even!)
-	ivec4 dims_flags;   // x = wave_sz (512), y = consume_splashes (0/1), z = grid_w-1, w = grid_d-1
+	ivec4 dims_flags;   // x = wave_sz (512), y = step_bits (bit0=consume_splashes, bit1=skip_impulses), z = grid_w-1, w = grid_d-1
 	vec4 terrain_info;  // x = half_w, y = half_d, z = inv_cell, w = water_level_z
 	vec4 wave_params;   // x = alpha (0.36 <= 0.42), y = damp (0.988), z = sponge_tx (16.0), w = flags (bit0=has_terr, bit1=reset)
 } pc;
@@ -55,6 +55,12 @@ float sample_terrain_h(vec2 w_xy, bool has_terr) {
 	float h01 = texelFetch(u_terrain_rg, ivec2(i0.x, i1.y), 0).r;
 	float h11 = texelFetch(u_terrain_rg, i1, 0).r;
 	return mix(mix(h00, h10, t.x), mix(h01, h11, t.x), t.y);
+}
+
+bool in_cur_wave(ivec2 wv_cell, int wsz) {
+	ivec2 co_cell = pc.orig_prev.xy >> 1;
+	return (wv_cell.x >= co_cell.x && wv_cell.x < co_cell.x + wsz
+		&& wv_cell.y >= co_cell.y && wv_cell.y < co_cell.y + wsz);
 }
 
 bool in_prev_wave(ivec2 wv_cell, int wsz, bool reset_all) {
@@ -110,22 +116,31 @@ void main() {
 	float h_c = cur.r;
 	float v_c = cur.g;
 
-	// Neumann shoreline reflection on dry/out-of-window neighbors
+	// Symmetric Neumann shoreline reflection on dry/out-of-window neighbors (Bug #4 fix: full 2x2 sub-block check + in_cur_wave!)
 	const ivec2 d4[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
 	float h_sum = 0.0;
 	for (int k = 0; k < 4; k++) {
 		ivec2 nc = wv_cell + d4[k];
 		ivec2 nv0 = nc * 2;
-		bool n_inside = in_prev_wave(nc, wsz, reset_all);
+		bool n_in_cur = in_cur_wave(nc, wsz);
 		bool n_wet = false;
-		if (n_inside) {
-			int na = int(round(imageLoad(u_surf_cur, ivec2(nv0.x & smask, nv0.y & smask)).a * 255.0));
-			n_wet = (na >= 254);
+		if (n_in_cur) {
+			for (int oy = 0; oy < 2 && !n_wet; oy++) {
+				for (int ox = 0; ox < 2; ox++) {
+					ivec2 nsv = nv0 + ivec2(ox, oy);
+					int na = int(round(imageLoad(u_surf_cur, ivec2(nsv.x & smask, nsv.y & smask)).a * 255.0));
+					if (na >= 254) {
+						n_wet = true;
+						break;
+					}
+				}
+			}
 		}
-		if (n_inside && n_wet) {
-			h_sum += imageLoad(u_wave_in, ivec2(nc.x & wmask, nc.y & wmask)).r;
+		if (n_in_cur && n_wet) {
+			float nh = in_prev_wave(nc, wsz, reset_all) ? imageLoad(u_wave_in, ivec2(nc.x & wmask, nc.y & wmask)).r : 0.0;
+			h_sum += nh;
 		} else {
-			h_sum += h_c * 0.92; // Soft shoreline reflection
+			h_sum += h_c * 0.92; // Symmetric soft shoreline reflection
 		}
 	}
 
@@ -147,8 +162,10 @@ void main() {
 		v_next -= 0.10 * float(breach_cnt) * depth_sc;
 	}
 
-	// Dynamic world emitters (ship wake, helicopter downwash, explosions)
-	uint ecnt = min(eb.emitter_count, 256u);
+	// Dynamic world emitters (continuous on every 1/60s step, impulses strictly on step 0!)
+	bool skip_imp = (pc.dims_flags.y & 2) != 0;
+	uint raw_ecnt = skip_imp ? eb.continuous_count : eb.emitter_count;
+	uint ecnt = min(raw_ecnt, 256u);
 	for (uint i = 0u; i < ecnt; i++) {
 		EnvEmitter em = eb.emitters[i];
 		int etype = int(round(em.dir_strength.w));
@@ -173,8 +190,8 @@ void main() {
 		}
 	}
 
-	// Consume GPU Ballistic Particle splashes strictly on substep 0 (zero 30 FPS double-splash!)
-	if (pc.dims_flags.y != 0) {
+	// Consume GPU Ballistic Particle splashes strictly when particles stepped this tick!
+	if ((pc.dims_flags.y & 1) != 0) {
 		uint scnt = min(sb.splash_count, sb.splash_cap);
 		for (uint si = 0u; si < scnt; si++) {
 			vec4 sp = sb.splashes[si];

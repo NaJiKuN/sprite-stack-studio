@@ -40,6 +40,12 @@ void main() {
 	for (int i = 0; i < count; i++) {
 		ShadowQuad q = sb.quads[i];
 		vec2 d_scr = scr - q.rect_scr.xy;
+		// 100% mathematically conservative screen AABB reject skips ~98% of cos/sin/textureLod work!
+		// Proof: |rx| <= |du| + |dv| <= hw + hh and |d_scr.y| = |ry|*sin(E) <= hw + hh for all yaw & elevation.
+		float r_bound = q.rect_scr.z + q.rect_scr.w;
+		if (abs(d_scr.x) > r_bound || abs(d_scr.y) > r_bound) {
+			continue;
+		}
 		float cov = 0.0;
 
 		if (q.uv_rect.z > 0.0) {

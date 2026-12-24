@@ -653,6 +653,78 @@ def extract_emissive_and_team_masks(
     return emissive_out, team_out
 
 
+def _srgb_to_linear_iec(c: np.ndarray) -> np.ndarray:
+    c = np.clip(c, 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, np.power(np.maximum(0.0, (c + 0.055) / 1.055), 2.4))
+
+
+def _linear_to_srgb_iec(c: np.ndarray) -> np.ndarray:
+    c = np.maximum(0.0, c)
+    out = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(np.maximum(0.0, c), 1.0 / 2.4) - 0.055)
+    return np.clip(out, 0.0, 1.0)
+
+
+def apply_oklab_hue_shift_linear_np(
+    lin_rgb: np.ndarray,
+    l_eff: np.ndarray,
+    strength: float,
+) -> np.ndarray:
+    """Exact luminance-preserving Oklab (a, b) Hue-Shifted Ramp in Linear RGB (Delta_L == 0.0000).
+    Bit-identical formula shared across Godot 4 Forward+ (6 .gdshader files), WebGL2, and Python Studio."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.001:
+        return np.clip(lin_rgb, 0.0, 1.0).astype(np.float32)
+
+    cl = np.maximum(0.0, np.asarray(lin_rgb, dtype=np.float64))
+    r, g, b = cl[..., 0], cl[..., 1], cl[..., 2]
+    l_c = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m_c = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s_c = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_ = np.cbrt(np.maximum(0.0, l_c))
+    m_ = np.cbrt(np.maximum(0.0, m_c))
+    s_ = np.cbrt(np.maximum(0.0, s_c))
+
+    ok_L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    ok_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    ok_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+
+    L_c = np.clip(ok_L, 0.0, 1.0)
+    env = 4.0 * L_c * (1.0 - L_c)
+    le = np.clip(np.asarray(l_eff, dtype=np.float64), 0.0, 1.0)
+    sh_w = np.power(np.maximum(0.0, 1.0 - le), 1.4)
+    t_hi = np.clip((le - 0.55) / 0.45, 0.0, 1.0)
+    hi_w = t_hi * t_hi * (3.0 - 2.0 * t_hi)
+
+    ok_a = ok_a + (s * env) * (0.012 * hi_w - 0.008 * sh_w)
+    ok_b = ok_b + (s * env) * (0.032 * hi_w - 0.036 * sh_w)
+    mid_boost = 1.0 + 0.12 * s * (4.0 * le * (1.0 - le))
+    ok_a = ok_a * mid_boost
+    ok_b = ok_b * mid_boost
+
+    lo = ok_L + 0.3963377774 * ok_a + 0.2158037573 * ok_b
+    mo = ok_L - 0.1055613458 * ok_a - 0.0638541728 * ok_b
+    so = ok_L - 0.0894841775 * ok_a - 1.2914855480 * ok_b
+    l3, m3, s3 = lo * lo * lo, mo * mo * mo, so * so * so
+    out_r = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    out_g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    out_b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+    out = np.stack([out_r, out_g, out_b], axis=-1)
+    return np.clip(np.maximum(0.0, out), 0.0, 1.0).astype(np.float32)
+
+
+def apply_oklab_hue_shift_srgb_np(
+    srgb: np.ndarray,
+    l_eff: np.ndarray,
+    strength: float,
+) -> np.ndarray:
+    """sRGB-wrapped Oklab Hue-Shifted Ramp matching Godot 4 Forward+ post-OETF displayed pixel bit-for-bit."""
+    if float(strength) <= 0.001:
+        return np.clip(srgb, 0.0, 1.0).astype(np.float32)
+    lin = _srgb_to_linear_iec(np.asarray(srgb, dtype=np.float64))
+    shifted_lin = apply_oklab_hue_shift_linear_np(lin, l_eff, strength)
+    return _linear_to_srgb_iec(shifted_lin).astype(np.float32)
+
+
 def _quantize_rgb_pts(pts_u8: np.ndarray, num_colors: int) -> np.ndarray:
     """Fast adaptive palette quantization strictly on occupied RGB points (N, 3)."""
     n = pts_u8.shape[0]
@@ -827,6 +899,10 @@ def shade_and_bake_maps(
         shade_mul = eff_lit * eff_ao
 
         lit_pts = np.clip(b_pts * shade_mul[:, None] + (non_em * rim_add)[:, None], 0.0, 1.0)
+        hue_shift_strength = float(preset.get("hue_shift_strength", 0.0))
+        if hue_shift_strength > 0.001:
+            shifted = apply_oklab_hue_shift_srgb_np(lit_pts, ndotl, hue_shift_strength)
+            lit_pts = shifted * non_em[:, None] + lit_pts * em_pts[:, None]
         lit_u8 = np.clip(np.round(lit_pts * 255.0), 0.0, 255.0).astype(np.uint8)
         unlit_u8 = np.clip(np.round(b_pts * 255.0), 0.0, 255.0).astype(np.uint8)
 

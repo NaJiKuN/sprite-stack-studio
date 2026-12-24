@@ -30,6 +30,7 @@ uniform vec4 material_lut[16];
 uniform int debug_tint_mode = 0; // 1 = Tiberian Worlds Amber Impostor tint
 uniform int tread_mat_id = 5;    // Verified in engine/materials.py: 5 = Rubber / Treads
 uniform int shading_bands = 0;   // 0 = smooth (v1.2.1 default), >1 = AO-safe quantized lightfield
+uniform float hue_shift_strength = 0.0; // 0 = v1.3.0 compat, 0.35-0.45 = Linear Oklab ΔL=0 pixel-art ramp!
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32]; // xyz = world_vs, w = radius_vs
 uniform vec4 point_lights_col_i[32]; // rgb = color, a = intensity
@@ -40,7 +41,9 @@ varying vec4 v_pivot_z;
 varying float v_pivot_depth;
 varying vec4 v_team_rgba; // rgb = team color, a = use_team (0..1)
 varying vec2 v_quad_size;
-varying flat int v_micro_code; // 16-bit packed from orthogonal MODEL_MATRIX[2] length (0 NaN!)
+varying flat float v_scale;
+varying flat float v_inv_scale;
+varying flat int v_micro_code; // 18-bit packed from orthogonal MODEL_MATRIX[2] length (0 NaN, ~7x float32 margin!)
 
 float bayer4x4(ivec2 px) {
 	int x = px.x & 3;
@@ -73,6 +76,92 @@ vec3 decode_octahedral(vec2 enc) {
 	return normalize(vec3(f, z));
 }
 
+// Forward+ Linear-RGB Oklab Hue-Shifted Ramp (Delta_L == 0.0000, strict max(0.0) Vulkan NaN guards!)
+vec3 linear_rgb_to_oklab(vec3 c) {
+	vec3 cl = max(vec3(0.0), c);
+	float l_c = 0.4122214708 * cl.r + 0.5363325363 * cl.g + 0.0514459929 * cl.b;
+	float m_c = 0.2119034982 * cl.r + 0.6806995451 * cl.g + 0.1073969566 * cl.b;
+	float s_c = 0.0883024619 * cl.r + 0.2817188376 * cl.g + 0.6299787005 * cl.b;
+	float l_ = pow(max(0.0, l_c), 0.3333333333);
+	float m_ = pow(max(0.0, m_c), 0.3333333333);
+	float s_ = pow(max(0.0, s_c), 0.3333333333);
+	return vec3(
+		0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+		1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+		0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+	);
+}
+
+vec3 oklab_to_linear_rgb(vec3 ok) {
+	float l_ = ok.x + 0.3963377774 * ok.y + 0.2158037573 * ok.z;
+	float m_ = ok.x - 0.1055613458 * ok.y - 0.0638541728 * ok.z;
+	float s_ = ok.x - 0.0894841775 * ok.y - 1.2914855480 * ok.z;
+	float l = l_ * l_ * l_;
+	float m = m_ * m_ * m_;
+	float s = s_ * s_ * s_;
+	return max(vec3(0.0), vec3(
+		+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+		-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+		-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+	));
+}
+
+vec3 apply_oklab_hue_shift_linear(vec3 lin_rgb, float l_eff, float strength) {
+	if (strength <= 0.001) {
+		return lin_rgb;
+	}
+	vec3 ok = linear_rgb_to_oklab(lin_rgb);
+	float L = clamp(ok.x, 0.0, 1.0);
+	float env = 4.0 * L * (1.0 - L);
+	float s = clamp(strength, 0.0, 1.0);
+	float le = clamp(l_eff, 0.0, 1.0);
+	float sh_w = pow(max(0.0, 1.0 - le), 1.4);
+	float hi_w = smoothstep(0.55, 1.0, le);
+	ok.y += (s * env) * (0.012 * hi_w - 0.008 * sh_w);
+	ok.z += (s * env) * (0.032 * hi_w - 0.036 * sh_w);
+	ok.yz *= (1.0 + 0.12 * s * (4.0 * le * (1.0 - le)));
+	return clamp(oklab_to_linear_rgb(ok), 0.0, 1.0);
+}
+
+float hash31_dmg(vec3 p) {
+	p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+	p += dot(p, p.yxz + 33.33);
+	return fract((p.x + p.y) * p.z);
+}
+
+// Unified 3D object-space progressive volumetric damage (2x2x2 local blocks, 0 discard, 0 DEPTH edit -> 0 Handback Pop!)
+void apply_volumetric_damage(vec3 hit_loc_phys, int damage_q, inout vec3 rgb, inout vec3 n_vr, inout float em_w) {
+	if (damage_q <= 0) {
+		return;
+	}
+	vec3 c2 = floor(hit_loc_phys * 0.5);
+	vec3 c4 = floor(hit_loc_phys * 0.25);
+	float h_macro = hash31_dmg(c4 + vec3(11.0, 7.0, 3.0));
+	float h_micro = hash31_dmg(c2 + vec3(3.0, 17.0, 29.0));
+	float field = 0.62 * h_macro + 0.38 * h_micro;
+	float dmg_u = float(damage_q) / 3.0;
+	float scorch_thr = mix(0.28, 0.68, dmg_u);
+	if (field < scorch_thr) {
+		float cavity_thr = (damage_q >= 2) ? mix(0.16, 0.38, (dmg_u - 0.5) * 2.0) : 0.0;
+		if (damage_q >= 2 && field < cavity_thr) {
+			rgb = mix(rgb * 0.22, vec3(0.08, 0.07, 0.065), 0.78);
+			vec3 dent_n = normalize(vec3(h_micro - 0.5, h_macro - 0.5, -0.35));
+			n_vr = normalize(mix(n_vr, dent_n, 0.55));
+			if (h_micro > ((damage_q == 3) ? 0.56 : 0.74)) {
+				rgb = vec3(1.0, 0.42, 0.10);
+				em_w = max(em_w, (damage_q == 3) ? 0.92 : 0.78);
+			}
+		} else {
+			float ch_w = clamp((scorch_thr - field) / max(0.08, scorch_thr), 0.0, 1.0);
+			vec3 soot = (damage_q == 1) ? vec3(0.20, 0.21, 0.23) : vec3(0.14, 0.12, 0.11);
+			rgb = mix(rgb, soot, ch_w * mix(0.42, 0.82, dmg_u));
+		}
+	}
+	if (damage_q == 3 && em_w < 0.25) {
+		rgb *= 0.76;
+	}
+}
+
 void vertex() {
 	// 20-float packed MultiMesh layout:
 	// - MODEL_MATRIX[2] = cam_fwd_gd * (1.0 + float(micro_code_16bit)) [100% orthogonal, det > 0, 0 NaN!]
@@ -85,6 +174,10 @@ void vertex() {
 	float q_w = length(MODEL_MATRIX[0].xyz);
 	float q_h = length(MODEL_MATRIX[1].xyz);
 	v_quad_size = vec2(q_w, q_h);
+	// Recover exact entity scale (1.0 at steady, 0.72 during 9/9 shrink, or custom scale != 1.0) at 0 extra bits!
+	float cell_w_px = max(1e-4, abs(INSTANCE_CUSTOM.z) * 2048.0);
+	v_scale = max(1e-4, q_w / cell_w_px);
+	v_inv_scale = 1.0 / v_scale;
 	v_micro_code = max(0, int(round(length(MODEL_MATRIX[2].xyz))) - 1);
 	v_delta_screen = vec2(VERTEX.x * q_w, VERTEX.y * q_h);
 	v_team_rgba = vec4(COLOR.rgb, use_team_f);
@@ -103,36 +196,43 @@ void fragment() {
 	int meta_b = int(round(t1.b * 255.0));
 	int h12 = ((meta_a & 15) << 8) | h_lo;
 
-	int yaw_bkt = v_micro_code & 63;
-	int tread_en = (v_micro_code >> 6) & 1;
-	int tread_ph = (v_micro_code >> 7) & 3;
-	int rotor_b = (v_micro_code >> 9) & 15;
-	int mid_z_bin = (v_micro_code >> 13) & 7;
+	// 18-bit exclusive layout: rel_yaw_384(0..8) | aux_mode(9) | aux_payload(10..15) | damage_q(16..17)
+	int yaw384 = v_micro_code & 511;
+	float rel_yaw = float(yaw384) * (6.28318530718 / 384.0);
+	int aux_mode = (v_micro_code >> 9) & 1;
+	int aux_pay = (v_micro_code >> 10) & 63;
+	int damage_q = (v_micro_code >> 16) & 3;
+	int tread_en = (aux_mode == 0) ? (aux_pay & 1) : 0;
+	int tread_ph = (aux_mode == 0) ? ((aux_pay >> 1) & 3) : 0;
+	int mid_z_bin = (aux_mode == 0) ? ((aux_pay >> 3) & 7) : 0;
+	int rotor_b = (aux_mode == 1) ? (aux_pay & 15) : 0;
 	float tread_mid_z = -10.0 + float(mid_z_bin) * 3.0;
 
 	float sin_e = max(0.15, sin(elev_rad));
 	float cos_e = cos(elev_rad);
 	float dither_px = bayer4x4(ivec2(FRAGCOORD.xy));
+	vec2 d_scr_loc = v_delta_screen * v_inv_scale;
 
 	if (h12 == 0) {
 		if (rotor_b <= 0) {
 			discard;
 		}
 		// Quantized 1:1 art-pixel Bayer 4x4 circular rotor motion-blur disc on plane local_z == 0.0
+		// Exact Bug #1 fix: ang = atan(disc_xy.y, disc_xy.x) - rel_yaw -> 0.000 deg drift at ALL cam_yaw & scale!
 		float blur_u = float(rotor_b) / 15.0;
-		float disc_dy = -v_delta_screen.y / sin_e;
-		vec2 disc_xy = vec2(v_delta_screen.x, disc_dy);
+		vec2 disc_xy = vec2(d_scr_loc.x, -d_scr_loc.y / sin_e);
 		float r_disc = length(disc_xy);
-		float r_max = max(2.0, 0.5 * v_quad_size.x - 2.0);
+		float r_max = max(2.0, 0.5 * v_quad_size.x * v_inv_scale - 2.0);
 		if (r_disc > r_max || r_disc < 1.5) {
 			discard;
 		}
-		float part_yaw = float(yaw_bkt) * (6.2831853 / 64.0);
-		float ang = atan(disc_xy.y, disc_xy.x) + part_yaw;
+		float ang = atan(disc_xy.y, disc_xy.x) - rel_yaw;
 		float streak = 0.35 + 0.65 * abs(sin(2.0 * ang));
 		float r_fade = 1.0 - smoothstep(r_max * 0.72, r_max, r_disc);
 		float dens = blur_u * (0.18 + 0.34 * streak) * r_fade;
-		if (dither_px >= dens) {
+		// Part-local quantized Bayer 4x4 prevents rotor disc dither crawling during camera pan!
+		float dither_disc = bayer4x4(ivec2(floor(disc_xy)));
+		if (dither_disc >= dens) {
 			discard;
 		}
 		float delta_d_disc = (-v_delta_screen.y * cos_e) / sin_e;
@@ -142,21 +242,32 @@ void fragment() {
 		vec3 disc_rgb = mix(vec3(0.16, 0.19, 0.23), vec3(0.42, 0.46, 0.52), streak) * (ambient_color + sun_color * 0.65);
 		ALBEDO = clamp(disc_rgb, 0.0, 1.0);
 	} else {
-		// Gate 3.1 & 3.2: Exact depth recovery + Reversed-Z aware DEPTH output
+		// Gate 3.1 & 3.2: Exact scale-consistent depth recovery (`local_z_w = local_z * v_scale`) + Reversed-Z DEPTH
 		float local_z = v_pivot_z.w + float(h12 - 1) * HEIGHT_QUANT_STEP;
-		float delta_y_cam = (local_z * cos_e - v_delta_screen.y) / sin_e;
-		float delta_d_cam = (local_z - v_delta_screen.y * cos_e) / sin_e;
+		float local_z_w = local_z * v_scale;
+		float delta_y_cam = (local_z_w * cos_e - v_delta_screen.y) / sin_e;
+		float delta_d_cam = (local_z_w - v_delta_screen.y * cos_e) / sin_e;
 		float d_cam = v_pivot_depth + delta_d_cam;
 		float u_depth = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
 		DEPTH = u_reversed_z ? (1.0 - u_depth) : u_depth;
 
-		// Exact 3D world position in VoxelStack Z-up space
+		// Exact 3D world position in VoxelStack Z-up space (scale-consistent during 9/9 Melt & scale != 1.0!)
 		float c_cam = cos(cam_yaw_rad);
 		float s_cam = sin(cam_yaw_rad);
 		vec2 cam_horiz_f = vec2(s_cam, c_cam);
 		vec3 hit_world = v_pivot_z.xyz
 			+ v_delta_screen.x * cam_right_vs
-			+ vec3(delta_y_cam * cam_horiz_f.x, delta_y_cam * cam_horiz_f.y, local_z);
+			+ vec3(delta_y_cam * cam_horiz_f.x, delta_y_cam * cam_horiz_f.y, local_z_w);
+
+		// Scale-invariant part-local 3D coordinates (matches voxel_raymarch.gdshader `hit_loc_phys` identically!)
+		float dy_loc = (local_z * cos_e - d_scr_loc.y) / sin_e;
+		float c_r = cos(rel_yaw);
+		float s_r = sin(rel_yaw);
+		vec3 hit_loc_phys = vec3(
+			c_r * d_scr_loc.x + s_r * dy_loc,
+			-s_r * d_scr_loc.x + c_r * dy_loc,
+			local_z
+		);
 
 		vec3 n_vr = decode_octahedral(t1.rg);
 		float team_w = float((meta_b >> 4) & 15) / 15.0;
@@ -171,16 +282,15 @@ void fragment() {
 			rgb = mix(rgb, clamp(v_team_rgba.rgb * shade + vec3(hi), 0.0, 1.0), team_w);
 		}
 
-		// Phase 5A: Closed-loop 4-phase pixel-locked tread lug motion on mat_id == 5 (Rubber / Treads)
+		// Phase 5A: Closed-loop 4-phase pixel-locked tread lug motion on mat_id == 5 (matches Ray-March bit-for-bit!)
 		if (tread_en != 0 && mat_id == tread_mat_id) {
-			float part_yaw = float(yaw_bkt) * (6.2831853 / 64.0);
-			vec2 part_fwd = vec2(-sin(part_yaw), cos(part_yaw)); // VoxelStack Z-up +Y forward!
-			float s_along = dot(hit_world.xy - v_pivot_z.xy, part_fwd);
-			float dir_sign = (local_z > tread_mid_z) ? 1.0 : -1.0; // Upper run +v, lower ground run -v
-			int lug = int(floor(s_along - dir_sign * float(tread_ph))) & 3;
+			float dir_sign = (hit_loc_phys.z > tread_mid_z) ? 1.0 : -1.0; // Upper run +v, lower ground run -v
+			int lug = int(floor(hit_loc_phys.y - dir_sign * float(tread_ph))) & 3;
 			float lug_mul = (lug == 0) ? 0.84 : ((lug == 2) ? 1.14 : 1.0);
 			rgb = clamp(rgb * lug_mul, 0.0, 1.0);
 		}
+		// Progressive 3D Volumetric Damage (0 LRU Atlas pollution, 0 discard, 0 DEPTH edit -> exact EntityID & Handback parity!)
+		apply_volumetric_damage(hit_loc_phys, damage_q, rgb, n_vr, em_w);
 
 		vec4 mat_p = material_lut[clamp(mat_id, 0, 15)];
 		float ndotl = max(0.0, dot(n_vr, sun_dir_vr));
@@ -204,9 +314,10 @@ void fragment() {
 			}
 		}
 
-		// AO-Safe Unified Lightfield: quantize incoming light ONLY (preserves continuous Albedo * Baked AO!)
-		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
-		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_px) : spec;
+		// AO-Safe Unified Lightfield: object-space Bayer 4x4 eliminates dither boiling during camera pan!
+		float dither_obj = bayer4x4(ivec2(floor(hit_loc_phys.xy + vec2(hit_loc_phys.z, 0.0))));
+		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_obj);
+		float spec_q = (shading_bands > 1) ? quantize_light_scalar(spec, max(2, shading_bands - 1), dither_obj) : spec;
 
 		// Dynamic Battle Point Lights (<=32) rotated via exact R_z(+cam_yaw) directly into n_vr frame!
 		vec3 pt_light = vec3(0.0);
@@ -222,13 +333,17 @@ void fragment() {
 				att = att * att;
 				vec3 d_vr = vec3(c_cam * d_w.x - s_cam * d_w.y, s_cam * d_w.x + c_cam * d_w.y, d_w.z);
 				float l_dot = max(0.0, dot(n_vr, d_vr / max(1e-4, dist)));
-				float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot), shading_bands, dither_px);
+				float p_term = quantize_light_scalar(att * (0.25 + 0.75 * l_dot), shading_bands, dither_obj);
 				vec4 pl_ci = point_lights_col_i[li];
 				pt_light += pl_ci.rgb * (pl_ci.a * p_term);
 			}
 		}
 
 		vec3 lit = rgb * (ambient_color + (sun_color * (0.38 + 0.82 * ndotl_q) + vec3(spec_q * 0.45)) * shadow_mul + pt_light);
+		// Linear Oklab Hue-Shifted Ramp (PointLights-aware l_eff, strictly BEFORE em_w & debug_tint_mode!)
+		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
+		float l_eff = clamp(ndotl_q * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
+		lit = apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength);
 		vec3 final_rgb = clamp(mix(lit, rgb + rgb * (0.42 * em_w), em_w), 0.0, 1.0);
 		if (debug_tint_mode > 0) {
 			final_rgb = mix(final_rgb, vec3(0.95, 0.65, 0.18), 0.28); // Amber = Baked Impostor

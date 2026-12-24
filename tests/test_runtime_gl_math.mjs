@@ -26,6 +26,8 @@ import {
   selectSlabTier,
 } from "../runtime/voxel_atlas_lru.js";
 import {
+  applyOklabHueShiftLinear,
+  applyOklabHueShiftSrgb,
   HandbackController,
   ICON_CLASS_AIRCRAFT,
   ICON_CLASS_ARMOR,
@@ -371,4 +373,30 @@ test("Phase 4A (9/9 Strategic Zoom Icon Melt): 0.42/0.48 Hysteresis, 0.32s Melt,
   assert.equal(resolveEntityIconClass({ z: 34, casterLayer: 0 }), ICON_CLASS_ARMOR);
   assert.equal(resolveEntityIconClass({ z: 68, casterLayer: 1 }), ICON_CLASS_AIRCRAFT);
   assert.equal(resolveEntityIconClass({ isStaticBuilding: true }), ICON_CLASS_BUILDING);
+});
+
+test("v1.3.1 Studio-to-Engine Parity: Oklab Hue-Shifted Ramp matches Python & Godot (<1e-4) with ΔL=0 & 0 NaN", () => {
+  const gold = [
+    [[0.40, 0.34, 0.25], 0.05, 0.40, [0.379108, 0.343532, 0.282047], [0.383516, 0.343786, 0.284965]],
+    [[0.62, 0.52, 0.37], 0.92, 0.40, [0.643790, 0.514816, 0.341751], [0.638589, 0.514075, 0.332989]],
+    [[0.50, 0.54, 0.60], 0.45, 0.38, [0.489501, 0.541210, 0.620224], [0.489639, 0.540802, 0.616998]],
+    [[0.18, 0.20, 0.24], 0.10, 0.38, [0.165819, 0.201316, 0.269606], [0.166231, 0.200586, 0.261886]],
+  ];
+  for (const [col, le, st, expLin, expSrgb] of gold) {
+    const out0 = applyOklabHueShiftLinear(col, le, 0.0);
+    for (let c = 0; c < 3; c++) assert.ok(Math.abs(out0[c] - col[c]) < 1e-6);
+    const outLin = applyOklabHueShiftLinear(col, le, st);
+    const outSrgb = applyOklabHueShiftSrgb(col, le, st);
+    for (let c = 0; c < 3; c++) {
+      assert.ok(Math.abs(outLin[c] - expLin[c]) < 1e-4, `Linear parity err c=${c}: ${outLin[c]} vs ${expLin[c]}`);
+      assert.ok(Math.abs(outSrgb[c] - expSrgb[c]) < 1e-4, `sRGB parity err c=${c}: ${outSrgb[c]} vs ${expSrgb[c]}`);
+    }
+  }
+  // Saturated extremes must stay strictly finite in [0, 1] (0 NaN!)
+  for (const ex of [[0, 0, 0], [1, 1, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1]]) {
+    const o = applyOklabHueShiftSrgb(ex, 0.05, 1.0);
+    for (let c = 0; c < 3; c++) {
+      assert.ok(Number.isFinite(o[c]) && o[c] >= 0 && o[c] <= 1, `Invalid extreme output ${o}`);
+    }
+  }
 });

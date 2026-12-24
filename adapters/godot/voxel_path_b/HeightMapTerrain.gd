@@ -318,7 +318,7 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 	return {"vertex_deformed": true, "breached_water": breached_water, "dirty_rect": dirty}
 
 
-## Register a settled 6-DOF wreck footprint into the tactical cover/obstacle mask.
+## Register a settled 6-DOF wreck footprint into the ref-counted tactical cover/obstacle mask (0..255).
 func register_wreck_footprint(world_xy: Vector2, radius: float = 10.0) -> void:
 	if wreck_mask.size() != grid_w * grid_d:
 		wreck_mask.resize(grid_w * grid_d)
@@ -333,7 +333,26 @@ func register_wreck_footprint(world_xy: Vector2, radius: float = 10.0) -> void:
 		for ix in range(ix0, ix1 + 1):
 			var wx: float = float(ix) * cell_size - world_half_w
 			if Vector2(wx - world_xy.x, wy - world_xy.y).length_squared() <= r2:
-				wreck_mask[iy * grid_w + ix] = 1
+				var idx: int = iy * grid_w + ix
+				wreck_mask[idx] = mini(255, int(wreck_mask[idx]) + 1)
+
+
+## Unregister a previously registered settled wreck footprint (exact ref-count decrement -> 0 orphan obstacles!).
+func unregister_wreck_footprint(world_xy: Vector2, radius: float = 10.0) -> void:
+	if wreck_mask.size() != grid_w * grid_d:
+		return
+	var ix0: int = clampi(int(floor((world_xy.x - radius + world_half_w) / cell_size)), 0, grid_w - 1)
+	var ix1: int = clampi(int(ceil((world_xy.x + radius + world_half_w) / cell_size)), 0, grid_w - 1)
+	var iy0: int = clampi(int(floor((world_xy.y - radius + world_half_d) / cell_size)), 0, grid_d - 1)
+	var iy1: int = clampi(int(ceil((world_xy.y + radius + world_half_d) / cell_size)), 0, grid_d - 1)
+	var r2: float = radius * radius
+	for iy in range(iy0, iy1 + 1):
+		var wy: float = float(iy) * cell_size - world_half_d
+		for ix in range(ix0, ix1 + 1):
+			var wx: float = float(ix) * cell_size - world_half_w
+			if Vector2(wx - world_xy.x, wy - world_xy.y).length_squared() <= r2:
+				var idx: int = iy * grid_w + ix
+				wreck_mask[idx] = maxi(0, int(wreck_mask[idx]) - 1)
 
 
 ## Strictly O(1) bilinear height sample in VoxelStack Z-up world coordinates (matches GLSL bit-for-bit!).
