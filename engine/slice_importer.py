@@ -23,7 +23,7 @@ import numpy as np
 from PIL import Image
 
 from .maps import compute_sdf_normals, compute_voxel_ao
-from .materials import classify_material_ids
+from .materials import classify_material_ids, decode_material_map_rgba
 from .vsvox import (
     MAX_ANIM_FRAMES,
     MAX_STACKED_Z,
@@ -34,7 +34,17 @@ from .vsvox import (
     write_vsvox_manifest,
 )
 
-_SIDECAR_SUFFIXES = ("_normal", "_norm", "_emissive", "_em", "_team", "_team_mask", "_mask")
+_SIDECAR_SUFFIXES = (
+    "_normal",
+    "_norm",
+    "_emissive",
+    "_em",
+    "_team",
+    "_team_mask",
+    "_mask",
+    "_material",
+    "_mat",
+)
 _DEFAULT_CLIP_META: dict[str, dict[str, Any]] = {
     "idle": {"fps": 4.0, "loop": True, "shadow_stride": 2},
     "walk": {"fps": 10.0, "loop": True, "shadow_stride": 2},
@@ -185,10 +195,12 @@ def _build_frame_vsvox_data(
     normal_rgba: np.ndarray | None,
     emissive_rgba: np.ndarray | None,
     team_rgba: np.ndarray | None,
+    material_rgba: np.ndarray | None = None,
     canonical_dz: float,
     ao_strength: float,
     normal_sigma: float,
     normal_conv: str = "opengl",
+    conservative_materials: bool = True,
 ) -> VsvoxFrameData:
     """Convert one `(Z, D, W, 4)` RGBA stack + optional sidecars into `VsvoxFrameData` (Zero-AO^2 safe)."""
     occ = color_rgba[..., 3] >= 128
@@ -211,12 +223,6 @@ def _build_frame_vsvox_data(
     else:
         tm_f = np.zeros((Z, D, W), dtype=np.float32)
 
-    if normal_rgba is not None and normal_rgba.shape[:3] == (Z, D, W):
-        normals = _decode_normal_rgba(normal_rgba, normal_conv=normal_conv)
-    else:
-        # Thin-limb-safe SDF normals (`sigma = 0.85` preserves 1-2 voxel arms/rifles!)
-        normals = compute_sdf_normals(occ, sigma=float(normal_sigma), canonical_dz=float(canonical_dz))
-
     base_rgb = color_rgba[..., :3].astype(np.float32)
     if float(ao_strength) > 1e-4 and occ.any():
         ao = compute_voxel_ao(occ)
@@ -237,7 +243,31 @@ def _build_frame_vsvox_data(
                 albedo_ao = albedo_ao.copy()
                 albedo_ao[blend_m] = np.maximum(albedo_ao[blend_m], em_rgb[blend_m])
 
-    mat_ids = classify_material_ids(occ, albedo_ao, em_f, tm_f, normals)
+    mat_ov = (
+        decode_material_map_rgba(material_rgba, occ)
+        if material_rgba is not None and material_rgba.shape[:3] == (Z, D, W)
+        else None
+    )
+    mat_ids = classify_material_ids(
+        occ,
+        albedo_ao,
+        em_f,
+        tm_f,
+        user_material_override=mat_ov,
+        conservative=conservative_materials,
+    )
+
+    if normal_rgba is not None and normal_rgba.shape[:3] == (Z, D, W):
+        normals = _decode_normal_rgba(normal_rgba, normal_conv=normal_conv)
+    else:
+        # Thin-limb-safe SDF / ST-AN normals with material-boundary awareness
+        normals = compute_sdf_normals(
+            occ,
+            sigma=float(normal_sigma),
+            canonical_dz=float(canonical_dz),
+            material_ids=mat_ids,
+        )
+
     return VsvoxFrameData(
         occ=occ,
         albedo_ao_rgb=albedo_ao,
@@ -322,6 +352,7 @@ def _import_path_a_metadata_dir(
         norm_frames = _extract_atlas_frames(maps.get("normal"), atlas, sw, sh, fc, spf)
         em_frames = _extract_atlas_frames(maps.get("emissive"), atlas, sw, sh, fc, spf)
         tm_frames = _extract_atlas_frames(maps.get("team_mask") or maps.get("team"), atlas, sw, sh, fc, spf)
+        mat_frames = _extract_atlas_frames(maps.get("material"), atlas, sw, sh, fc, spf)
 
         built_frames: list[VsvoxFrameData] = []
         for f in range(len(color_frames)):
@@ -331,10 +362,12 @@ def _import_path_a_metadata_dir(
                     normal_rgba=(norm_frames[f] if norm_frames else None),
                     emissive_rgba=(em_frames[f] if em_frames else None),
                     team_rgba=(tm_frames[f] if tm_frames else None),
+                    material_rgba=(mat_frames[f] if mat_frames else None),
                     canonical_dz=can_dz,
                     ao_strength=eff_ao,
                     normal_sigma=normal_sigma,
                     normal_conv=normal_conv,
+                    conservative_materials=False,
                 )
             )
 
@@ -406,18 +439,44 @@ def import_slices_to_vsvox(
     attach_deltas: list[dict[str, Any]] | None = None,
     ao_strength: float | None = None,
     normal_sigma: float = 0.85,
-    canonical_dz: float = 1.0,
-    default_elev_deg: float = 42.8,
+    canonical_dz: float | None = None,
+    default_elev_deg: float | None = None,
     precompute_df: str | bool = "on",
-    has_true_underside: bool = True,
-    caster_layer_default: int = 0,
+    has_true_underside: bool | None = None,
+    caster_layer_default: int | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Compile Mode A (Path A `metadata.json`), Mode B (raw PNG strip/grid), or Mode C (named clips folder)
-    directly into `.vsvox` (VSVX v1 + TLV ANIM).
+    """Compile `.aseprite`/`.ase`, Mode A (Path A `metadata.json`), Mode B (raw PNG strip/grid),
+    or Mode C (named clips folder) directly into `.vsvox` (VSVX v1 + TLV ANIM).
     """
     src = Path(input_path)
     if not src.exists():
         raise FileNotFoundError(f"Input path does not exist: {src}")
+
+    # Native `.aseprite` / `.ase` binary file
+    if src.is_file() and src.suffix.lower() in (".aseprite", ".ase"):
+        from .aseprite_importer import import_aseprite_to_vsvox
+
+        return import_aseprite_to_vsvox(
+            src,
+            asset_id=asset_id,
+            part_id=part_id,
+            slice_size=slice_size,
+            z_order=z_order,
+            clips=clips,
+            sockets=sockets,
+            socket_deltas=socket_deltas,
+            attach_deltas=attach_deltas,
+            ao_strength=ao_strength,
+            normal_sigma=normal_sigma,
+            canonical_dz=canonical_dz,
+            default_elev_deg=default_elev_deg,
+            precompute_df=precompute_df,
+            has_true_underside=has_true_underside,
+            caster_layer_default=caster_layer_default,
+        )
+
+    eff_elev_a = 42.8 if default_elev_deg is None else float(default_elev_deg)
+    eff_underside_a = True if has_true_underside is None else bool(has_true_underside)
 
     # Mode A: Path A metadata.json file or folder containing metadata.json
     if src.is_file() and src.name.lower() == "metadata.json":
@@ -426,8 +485,8 @@ def import_slices_to_vsvox(
             ao_strength=ao_strength,
             normal_sigma=normal_sigma,
             precompute_df=precompute_df,
-            has_true_underside=has_true_underside,
-            default_elev_deg=default_elev_deg,
+            has_true_underside=eff_underside_a,
+            default_elev_deg=eff_elev_a,
         )
     if src.is_dir() and (src / "metadata.json").is_file():
         return _import_path_a_metadata_dir(
@@ -435,16 +494,21 @@ def import_slices_to_vsvox(
             ao_strength=ao_strength,
             normal_sigma=normal_sigma,
             precompute_df=precompute_df,
-            has_true_underside=has_true_underside,
-            default_elev_deg=default_elev_deg,
+            has_true_underside=eff_underside_a,
+            default_elev_deg=eff_elev_a,
         )
+
+    eff_dz = 1.0 if canonical_dz is None else float(canonical_dz)
+    eff_elev = eff_elev_a
+    eff_underside = eff_underside_a
+    eff_caster = 0 if caster_layer_default is None else int(caster_layer_default)
 
     eff_ao = 0.25 if ao_strength is None else float(ao_strength)
     sw = int(slice_size[0]) if slice_size else None
     sh = int(slice_size[1]) if slice_size else None
 
     all_color_frames: list[np.ndarray] = []
-    side_lists: dict[str, list[np.ndarray | None]] = {"normal": [], "emissive": [], "team": []}
+    side_lists: dict[str, list[np.ndarray | None]] = {"normal": [], "emissive": [], "team": [], "material": []}
     auto_clips: list[dict[str, Any]] = []
 
     if src.is_file():
@@ -455,14 +519,17 @@ def import_slices_to_vsvox(
         n_path = _find_sidecar(src, ("_normal", "_norm"))
         e_path = _find_sidecar(src, ("_emissive", "_em"))
         t_path = _find_sidecar(src, ("_team", "_team_mask"))
+        m_path = _find_sidecar(src, ("_material", "_mat"))
         n_frames = _slice_strip_to_frames(_load_rgba_u8(n_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if n_path else [None] * len(c_frames)
         e_frames = _slice_strip_to_frames(_load_rgba_u8(e_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if e_path else [None] * len(c_frames)
         t_frames = _slice_strip_to_frames(_load_rgba_u8(t_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if t_path else [None] * len(c_frames)
+        m_frames = _slice_strip_to_frames(_load_rgba_u8(m_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if m_path else [None] * len(c_frames)
 
         all_color_frames.extend(c_frames)
         side_lists["normal"].extend(n_frames[: len(c_frames)])
         side_lists["emissive"].extend(e_frames[: len(c_frames)])
         side_lists["team"].extend(t_frames[: len(c_frames)])
+        side_lists["material"].extend(m_frames[: len(c_frames)])
         if len(c_frames) > 1 and not clips:
             cname = src.stem.lower()
             meta_d = _DEFAULT_CLIP_META.get(cname, {"fps": 10.0, "loop": True, "shadow_stride": 1})
@@ -488,9 +555,11 @@ def import_slices_to_vsvox(
             n_path = _find_sidecar(png, ("_normal", "_norm"))
             e_path = _find_sidecar(png, ("_emissive", "_em"))
             t_path = _find_sidecar(png, ("_team", "_team_mask"))
+            m_path = _find_sidecar(png, ("_material", "_mat"))
             n_frames = _slice_strip_to_frames(_load_rgba_u8(n_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if n_path else [None] * len(c_frames)
             e_frames = _slice_strip_to_frames(_load_rgba_u8(e_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if e_path else [None] * len(c_frames)
             t_frames = _slice_strip_to_frames(_load_rgba_u8(t_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if t_path else [None] * len(c_frames)
+            m_frames = _slice_strip_to_frames(_load_rgba_u8(m_path), slice_w=sw, slice_h=sh, frames=len(c_frames), z_order=z_order) if m_path else [None] * len(c_frames)
 
             cname = png.stem.lower()
             meta_d = _DEFAULT_CLIP_META.get(cname, {"fps": 10.0, "loop": True, "shadow_stride": 1})
@@ -501,6 +570,7 @@ def import_slices_to_vsvox(
             side_lists["normal"].extend(n_frames[: len(c_frames)])
             side_lists["emissive"].extend(e_frames[: len(c_frames)])
             side_lists["team"].extend(t_frames[: len(c_frames)])
+            side_lists["material"].extend(m_frames[: len(c_frames)])
 
     if len(all_color_frames) > MAX_ANIM_FRAMES:
         raise ValueError(f"Total frames {len(all_color_frames)} exceeds MAX_ANIM_FRAMES ({MAX_ANIM_FRAMES})")
@@ -517,9 +587,11 @@ def import_slices_to_vsvox(
             normal_rgba=pad_side["normal"][i],
             emissive_rgba=pad_side["emissive"][i],
             team_rgba=pad_side["team"][i],
-            canonical_dz=canonical_dz,
+            material_rgba=pad_side["material"][i],
+            canonical_dz=eff_dz,
             ao_strength=eff_ao,
             normal_sigma=normal_sigma,
+            conservative_materials=True,
         )
         for i in range(len(pad_color))
     ]
@@ -537,8 +609,8 @@ def import_slices_to_vsvox(
         pivot_xyz=pivot_xyz,
         attach_xyz=(0.0, 0.0, 0.0),
         z_min_phys=0.0,
-        z_max_phys=float(Z) * float(canonical_dz),
-        caster_layer_default=int(caster_layer_default),
+        z_max_phys=float(Z) * float(eff_dz),
+        caster_layer_default=eff_caster,
         extra_frames=built_frames[1:],
     )
 
@@ -546,11 +618,11 @@ def import_slices_to_vsvox(
     payload = encode_vsvox(
         [vs_part],
         canonical_size=(W, D, Z),
-        canonical_dz=canonical_dz,
-        default_elev_deg=default_elev_deg,
+        canonical_dz=eff_dz,
+        default_elev_deg=eff_elev,
         sockets=sockets,
         precompute_df=precompute_df,
-        has_true_underside=has_true_underside,
+        has_true_underside=eff_underside,
         clips=final_clips or None,
         socket_deltas=socket_deltas,
         attach_deltas=attach_deltas,

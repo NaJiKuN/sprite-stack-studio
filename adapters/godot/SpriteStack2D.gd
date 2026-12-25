@@ -108,6 +108,16 @@ const EPS: float = 1e-6
 		palette_lock_override = value
 		_update_part_shader_uniforms()
 
+@export_range(0, 8, 1) var shading_bands: int = 0:
+	set(value):
+		shading_bands = clampi(value, 0, 8)
+		_update_part_shader_uniforms()
+
+@export_range(0.0, 1.0, 0.01) var hue_shift_strength: float = 0.0:
+	set(value):
+		hue_shift_strength = clampf(value, 0.0, 1.0)
+		_update_part_shader_uniforms()
+
 @export_enum("Off:0", "4-Neighbor:1", "8-Neighbor:2") var outline_mode: int = 0:
 	set(value):
 		outline_mode = value
@@ -709,6 +719,8 @@ func _update_part_shader_uniforms() -> void:
 			mat.set_shader_parameter("palette_oklab", _palette_oklab)
 		mat.set_shader_parameter("outline_mode", 0)
 		mat.set_shader_parameter("cell_uv_bounds", Vector4(0.0, 0.0, 1.0, 1.0))
+		mat.set_shader_parameter("shading_bands", shading_bands)
+		mat.set_shader_parameter("hue_shift_strength", hue_shift_strength)
 
 
 func _resolve_world_dz_per_slice() -> float:
@@ -1090,6 +1102,8 @@ func _ensure_outline_pipeline(buf_w: int, buf_h: int, buf_cx: int, buf_cy: int) 
 		_outline_material.set_shader_parameter("use_emissive", false)
 		_outline_material.set_shader_parameter("palette_lock_enabled", false)
 		_outline_material.set_shader_parameter("cell_uv_bounds", Vector4(0.0, 0.0, 1.0, 1.0))
+		_outline_material.set_shader_parameter("shading_bands", 0)
+		_outline_material.set_shader_parameter("hue_shift_strength", 0.0)
 
 		_outline_sprite = Sprite2D.new()
 		_outline_sprite.name = "_OutlineSprite"

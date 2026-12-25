@@ -1381,9 +1381,9 @@ def _run_import_slices(argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(
         prog="cli.py import-slices",
-        description="Compile Path A metadata.json, raw Aseprite/Pixelorama PNG slice strip/grid, or named clips dir -> .vsvox (+ TLV ANIM).",
+        description="Compile native .aseprite/.ase, Path A metadata.json, raw PNG slice strip/grid (+ *_material.png), or named clips dir -> .vsvox (+ TLV ANIM).",
     )
-    parser.add_argument("input", help="Path A folder/metadata.json, raw PNG strip/sheet, or named clips directory (idle.png, walk.png, ...)")
+    parser.add_argument("input", help=".aseprite/.ase file, Path A folder/metadata.json, raw PNG strip/sheet, or named clips directory (idle.png, walk.png, ...)")
     parser.add_argument("--out", required=True, help="Output directory for <asset_id>.vsvox and <asset_id>.vsvox.json")
     parser.add_argument("--asset-id", default=None, help="Output asset id (defaults to input stem)")
     parser.add_argument("--part-id", default="base_hull", help="Part id for raw PNG/clips imports")
@@ -1392,12 +1392,13 @@ def _run_import_slices(argv: list[str]) -> int:
     parser.add_argument("--z-order", choices=["bottom-to-top", "top-to-bottom"], default="bottom-to-top", help="Slice Z stacking order")
     parser.add_argument("--clips-json", default=None, help="Optional JSON file defining clips array")
     parser.add_argument("--sockets-json", default=None, help="Optional JSON file defining sockets + optional socket_deltas")
-    parser.add_argument("--ao-strength", type=float, default=None, help="3D AO strength (default: 0.0 for Path A metadata, 0.25 for raw PNG)")
+    parser.add_argument("--ao-strength", type=float, default=None, help="3D AO strength (default: 0.0 for Path A metadata / @meta ao_baked, 0.25 for raw PNG/.aseprite)")
     parser.add_argument("--normal-sigma", type=float, default=0.85, help="SDF normal smoothing sigma (default 0.85 thin-limb safe)")
-    parser.add_argument("--canonical-dz", type=float, default=1.0, help="Physical Z height per slice")
-    parser.add_argument("--elev", type=float, default=42.8, help="Default camera elevation deg")
+    parser.add_argument("--canonical-dz", type=float, default=None, help="Physical Z height per slice (default: 1.0 or @meta canonical_dz)")
+    parser.add_argument("--elev", type=float, default=None, help="Default camera elevation deg (default: 42.8 or @meta default_elev_deg)")
     parser.add_argument("--precompute-df", choices=["on", "off", "auto"], default="on", help="Precompute Chebyshev L-inf DF + Grid3D")
-    parser.add_argument("--watch", action="store_true", help="Watch input PNGs/JSON and hot-rebuild .vsvox in ~15-30 ms on save")
+    parser.add_argument("--watch", action="store_true", help="Watch input .aseprite/PNGs/JSON and hot-rebuild .vsvox in ~15-30 ms on save")
+    parser.add_argument("--watch-once", action="store_true", help="Run a single watch rebuild pass and exit cleanly (useful for CI/scripting)")
     args = parser.parse_args(argv)
 
     src = Path(args.input)
@@ -1439,13 +1440,19 @@ def _run_import_slices(argv: list[str]) -> int:
         socket_deltas=socket_deltas_arg,
         ao_strength=args.ao_strength,
         normal_sigma=float(args.normal_sigma),
-        canonical_dz=float(args.canonical_dz),
-        default_elev_deg=float(args.elev),
+        canonical_dz=args.canonical_dz,
+        default_elev_deg=args.elev,
         precompute_df=str(args.precompute_df),
     )
 
-    if args.watch:
-        engine_slices.watch_and_import_slices(src, Path(args.out), asset_id, **kw)
+    if args.watch or args.watch_once:
+        engine_slices.watch_and_import_slices(
+            src,
+            Path(args.out),
+            asset_id,
+            max_rebuilds=(1 if args.watch_once else 0),
+            **kw,
+        )
         return 0
 
     t0 = time.perf_counter()
@@ -1459,6 +1466,33 @@ def _run_import_slices(argv: list[str]) -> int:
         f"[import-slices] {asset_id} ({info['mode']}) -> {vs_path} "
         f"({len(payload):,} B, {len(man['part_ids'])} parts, {info['frames']} frames, "
         f"clips={man.get('clip_ids', [])}, {ms:.1f} ms)"
+    )
+    return 0
+
+
+def _run_export_aseprite(argv: list[str]) -> int:
+    from engine import aseprite_importer as engine_aseprite
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py export-aseprite",
+        description="Losslessly export a .vsvox binary into a multi-part/animated .aseprite file with @meta.",
+    )
+    parser.add_argument("vsvox_file", help="Path to input .vsvox binary file")
+    parser.add_argument("-o", "--out", required=True, help="Output .aseprite file path")
+    args = parser.parse_args(argv)
+
+    src = Path(args.vsvox_file).expanduser().resolve()
+    if not src.is_file():
+        print(f"Error: .vsvox file not found: {src}", file=sys.stderr)
+        return 1
+
+    t0 = time.perf_counter()
+    info = engine_aseprite.export_vsvox_to_aseprite(src, args.out)
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[export-aseprite] {src.name} -> {info['file']} "
+        f"({info['bytes']:,} B, {info['parts']} parts, {info['frames']} frames, "
+        f"union={info['union_grid']}, clips={info['clips']}, {ms:.1f} ms)"
     )
     return 0
 
@@ -1605,6 +1639,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_import_vox(raw_argv[1:])
     if raw_argv and raw_argv[0] == "import-slices":
         return _run_import_slices(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-aseprite":
+        return _run_export_aseprite(raw_argv[1:])
     if raw_argv and raw_argv[0] == "install-sdk":
         return _run_install_sdk(raw_argv[1:])
     if raw_argv and raw_argv[0] == "build-csg":
@@ -1645,7 +1681,8 @@ def main(argv: list[str] | None = None) -> int:
         "\nSubcommands:\n"
         "  build-csg   <spec.json>    --out <dir> [--ref ref.png --fit --project-colors]\n"
         "  refine-ref  <model>        --ref <ref.png> --out <dir> [--split auto|parts.json|none]\n"
-        "  import-slices <dir|png>    --out <dir> [--slice-size WxH] [--frames F] [--watch]\n"
+        "  import-slices <dir|png|ase> --out <dir> [--slice-size WxH] [--frames F] [--watch]\n"
+        "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
         "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean]"
