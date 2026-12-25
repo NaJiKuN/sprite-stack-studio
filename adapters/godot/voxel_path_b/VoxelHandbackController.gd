@@ -25,6 +25,8 @@ const SLEW_DURATION_SEC := 0.150
 const CHATTER_WINDOW_SEC := 0.250
 
 var _states: Dictionary = {} # inst_key -> state dict
+var enter_tilt_rad: float = deg_to_rad(8.0)
+var exit_tilt_rad: float = deg_to_rad(7.2)
 var total_chatter_events: int = 0
 var _sim_time_sec: float = 0.0
 
@@ -93,12 +95,12 @@ func step(
 	st["prev_roll"] = world_roll_rad
 
 	var prev_mode: int = int(st["mode"])
-	# Pure-Yaw Exemption: pure yaw rotation never forces RAY_MARCH unless tilt > 0.35 deg or camera turns!
+	# Pure-Yaw Exemption: pure yaw rotation never forces RAY_MARCH unless tilt > enter_tilt_rad or camera turns!
 	var real_ray_reason: bool = (
 		cam_turning
 		or cutaway_active
 		or restack_active
-		or (tilt_mag > ENTER_TILT_RAD)
+		or (tilt_mag > enter_tilt_rad)
 	)
 	var must_ray_march: bool = real_ray_reason or (not cell_resident)
 
@@ -128,7 +130,7 @@ func step(
 			render_roll = 0.0
 			ease_val = 0.0
 		else:
-			if tilt_mag < EXIT_TILT_RAD and omega_tilt < EXIT_OMEGA_RAD_S:
+			if tilt_mag < exit_tilt_rad and omega_tilt < EXIT_OMEGA_RAD_S:
 				st["settle_sec"] = float(st["settle_sec"]) + dt
 				if float(st["settle_sec"]) >= SETTLE_HOLD_SEC:
 					st["mode"] = MODE_HANDBACK_SLEW

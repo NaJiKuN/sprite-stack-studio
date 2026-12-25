@@ -162,7 +162,7 @@ void fragment() {
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
 
 		float shadow_mul = 1.0;
-		if (shadow_strength > 0.001 && v_world_vs.z > 0.25) {
+		if (shadow_strength > 0.001) {
 			vec2 g_proj = v_world_vs.xy + v_world_vs.z * k_throw_world;
 			vec2 rel_g = g_proj - cam_center_vs.xy;
 			float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
@@ -170,7 +170,7 @@ void fragment() {
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
 				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r >= 0.75 && sh.g > 0.5 && v_world_vs.z < sh.g - 1.0) {
+				if (sh.r >= 0.75 && v_world_vs.z < sh.g - 0.65) {
 					shadow_mul = 1.0 - shadow_strength;
 				}
 			}

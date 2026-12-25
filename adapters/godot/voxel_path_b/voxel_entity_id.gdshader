@@ -24,25 +24,21 @@ uniform float elev_rad = 0.747;
 uniform vec2 depth_range = vec2(-1024.0, 1024.0);
 uniform bool u_reversed_z = true;
 
-varying vec2 v_uv;
-varying vec2 v_delta_screen;
-varying float v_pivot_depth;
-varying float v_z_min;
-varying flat float v_scale;
-varying flat float v_entity_id_raw;
-varying flat int v_frame_z_offset;
-varying vec3 v_world_g;
-varying vec3 v_rot_c0;
-varying vec3 v_rot_c1;
-varying vec3 v_rot_c2;
-varying vec3 v_inv_c0;
-varying vec3 v_inv_c1;
-varying vec3 v_inv_c2;
-varying vec3 v_part_origin_vs;
-varying float v_cutaway_z;
+varying vec4 v_uv_delta;         // xy = v_uv, zw = v_delta_screen (imp)
+varying vec4 v_world_g_pdepth;    // xyz = v_world_g (OBB), w = v_pivot_depth (imp)
+varying vec4 v_origin_scale_cut;  // xyz = v_part_origin_vs (OBB), w = v_scale (imp) or v_cutaway_z (OBB)
+varying flat ivec4 v_codes_id;    // x = code11_raw, y = v_frame_z_offset, z = v_tilt12, w = 0
+varying flat ivec4 v_cell_px_bounds;
+varying flat vec4 v_cc_zhalf;     // xy = v_cell_center_px, z = z_half, w = 0
+varying flat vec4 v_m0_c0;        // xyz = R_vr[0] (imp) or rot_vs[0] (OBB), w = v_par.x
+varying flat vec4 v_m0_c1;        // xyz = R_vr[1] (imp) or rot_vs[1] (OBB), w = v_par.y
+varying flat vec3 v_m0_c2;        // R_vr[2] (imp) or rot_vs[2] (OBB)
+varying flat vec4 v_minv_ab;      // xy = M_aff_inv[0], zw = M_aff_inv[1] (imp) | xyz = inv_rot[0] (OBB)
+varying flat vec3 v_inv_c1;       // inv_rot[1] (OBB)
+varying flat vec3 v_inv_c2;       // inv_rot[2] (OBB)
 
 ivec2 decode_grid_cell(ivec3 c) {
-	vec4 g = texelFetch(grid_tex3d, ivec3(c.x, c.y, c.z + v_frame_z_offset), 0);
+	vec4 g = texelFetch(grid_tex3d, ivec3(c.x, c.y, c.z + v_codes_id.y), 0);
 	int r = int(round(g.r * 255.0));
 	if (grid_mode == 0) {
 		int v16 = r | (int(round(g.g * 255.0)) << 8);
@@ -56,43 +52,98 @@ ivec2 decode_grid_cell(ivec3 c) {
 }
 
 void vertex() {
-	// Packed 20-float MultiMesh convention (v1.4.0):
-	// - Impostor: INSTANCE_CUSTOM = (uv_min_x, uv_min_y, ±uv_w, uv_h), COLOR.a = raw 11-bit code (slot10 | sel<<10 in 0..2047)
+	// Packed 20-float MultiMesh convention (v1.5.0):
+	// - Impostor: INSTANCE_CUSTOM = (cns_k + uv_min_x, tilt12 + uv_min_y, ±uv_w, uv_h), COLOR.a = raw 11-bit code
 	// - OBB:      INSTANCE_CUSTOM = (code11_raw, cutaway_z, restack_spacing, (code9 | frame_idx6<<9)*4 + hb_ease)
 	if (is_impostor) {
-		vec2 cell_uv = vec2(UV.x, 1.0 - UV.y);
-		v_uv = INSTANCE_CUSTOM.xy + cell_uv * vec2(abs(INSTANCE_CUSTOM.z), INSTANCE_CUSTOM.w);
+		float uv_min_x = fract(INSTANCE_CUSTOM.x);
+		int tilt12 = int(floor(INSTANCE_CUSTOM.y));
+		float uv_min_y = fract(INSTANCE_CUSTOM.y);
 		float q_w = length(MODEL_MATRIX[0].xyz);
 		float q_h = length(MODEL_MATRIX[1].xyz);
-		v_scale = max(1e-4, q_w / max(1e-4, abs(INSTANCE_CUSTOM.z) * 2048.0));
-		v_delta_screen = vec2(VERTEX.x * q_w, VERTEX.y * q_h);
-		v_entity_id_raw = COLOR.a;
-		v_frame_z_offset = 0;
+		float cell_w_px = max(1e-4, abs(INSTANCE_CUSTOM.z) * 2048.0);
+		float cell_h_px = max(1e-4, INSTANCE_CUSTOM.w * 2048.0);
+		float v_sc = max(1e-4, q_w / cell_w_px);
+		int x0_px = int(round(uv_min_x * 2048.0));
+		int y0_px = int(round(uv_min_y * 2048.0));
+		v_cell_px_bounds = ivec4(x0_px, y0_px, x0_px + max(1, int(round(cell_w_px))) - 1, y0_px + max(1, int(round(cell_h_px))) - 1);
+		vec2 cell_center_px = vec2(float(x0_px), float(y0_px)) + 0.5 * vec2(cell_w_px, cell_h_px);
+		float z_half = 0.0;
+		if (tilt12 != 0) {
+			int aq = (tilt12 >> 6) & 63;
+			int bq = tilt12 & 63;
+			float q_step = (8.0 * 3.14159265359 / 180.0) / 31.0;
+			float alpha_vr = float(aq - 32) * q_step;
+			float beta_vr = float(bq - 32) * q_step;
+			float theta = length(vec2(alpha_vr, beta_vr));
+			mat3 R_vr = mat3(1.0);
+			if (theta > 1e-6) {
+				float kx = alpha_vr / theta;
+				float ky = beta_vr / theta;
+				float c = cos(theta);
+				float s = sin(theta);
+				float t = 1.0 - c;
+				R_vr = mat3(
+					vec3(t * kx * kx + c, t * kx * ky, -s * ky),
+					vec3(t * kx * ky,     t * ky * ky + c, s * kx),
+					vec3(s * ky,          -s * kx,         c)
+				);
+			}
+			float sin_e = max(0.15, sin(elev_rad));
+			float cos_e = cos(elev_rad);
+			float cot_e = cos_e / sin_e;
+			vec3 r_u0 = R_vr[0];
+			vec3 r_u1 = R_vr[1] * (-1.0 / sin_e);
+			vec3 r_uz = R_vr[1] * cot_e + R_vr[2];
+			vec2 m_c0 = vec2(r_u0.x, -r_u0.y * sin_e + r_u0.z * cos_e);
+			vec2 m_c1 = vec2(r_u1.x, -r_u1.y * sin_e + r_u1.z * cos_e);
+			vec2 p_tilt = vec2(r_uz.x, -r_uz.y * sin_e + r_uz.z * cos_e);
+			mat2 M_aff_inv = inverse(mat2(m_c0, m_c1));
+			vec2 v_par = M_aff_inv * p_tilt;
+			z_half = max(4.0, (0.5 * cell_h_px - 2.0) / max(0.25, cos_e));
+			float hw_px = 0.5 * cell_w_px;
+			float hh_px = 0.5 * cell_h_px;
+			float exp_hw = abs(m_c0.x) * hw_px + abs(m_c1.x) * hh_px + z_half * abs(p_tilt.x) + 2.0;
+			float exp_hh = abs(m_c0.y) * hw_px + abs(m_c1.y) * hh_px + z_half * abs(p_tilt.y) + 2.0;
+			VERTEX.x *= max(1.0, exp_hw / max(1e-4, hw_px));
+			VERTEX.y *= max(1.0, exp_hh / max(1e-4, hh_px));
+			v_m0_c0 = vec4(R_vr[0], v_par.x);
+			v_m0_c1 = vec4(R_vr[1], v_par.y);
+			v_m0_c2 = R_vr[2];
+			v_minv_ab = vec4(M_aff_inv[0], M_aff_inv[1]);
+		}
+		v_cc_zhalf = vec4(cell_center_px, z_half, 0.0);
+		vec2 cell_uv = VERTEX.xy + vec2(0.5);
+		vec2 uv_out = vec2(uv_min_x, uv_min_y) + cell_uv * vec2(abs(INSTANCE_CUSTOM.z), INSTANCE_CUSTOM.w);
+		v_uv_delta = vec4(uv_out, vec2(VERTEX.x * q_w, VERTEX.y * q_h));
+		v_codes_id = ivec4(clamp(int(round(COLOR.a)), 0, 2047), 0, tilt12, 0);
 		vec3 g_orig = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 		vec3 vs_orig = vec3(g_orig.x, g_orig.z, g_orig.y);
-		v_pivot_depth = dot(vs_orig - cam_center_vs, cam_to_cam_vs);
-		v_z_min = Z_LOCAL_BIAS;
+		v_world_g_pdepth = vec4(0.0, 0.0, 0.0, dot(vs_orig - cam_center_vs, cam_to_cam_vs));
+		v_origin_scale_cut = vec4(0.0, 0.0, 0.0, v_sc);
 	} else {
 		VERTEX += box_center_offset_gd;
-		v_world_g = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+		vec3 world_g = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+		v_world_g_pdepth = vec4(world_g, 0.0);
 		vec3 g_orig = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-		v_part_origin_vs = vec3(g_orig.x, g_orig.z, g_orig.y);
+		v_origin_scale_cut = vec4(vec3(g_orig.x, g_orig.z, g_orig.y), INSTANCE_CUSTOM.y);
 		mat3 sw = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0));
 		mat3 rot_vs = sw * mat3(MODEL_MATRIX) * sw;
 		mat3 inv_rot = inverse(rot_vs);
-		v_rot_c0 = rot_vs[0]; v_rot_c1 = rot_vs[1]; v_rot_c2 = rot_vs[2];
-		v_inv_c0 = inv_rot[0]; v_inv_c1 = inv_rot[1]; v_inv_c2 = inv_rot[2];
-		v_entity_id_raw = INSTANCE_CUSTOM.x;
+		v_m0_c0 = vec4(rot_vs[0], 0.0);
+		v_m0_c1 = vec4(rot_vs[1], 0.0);
+		v_m0_c2 = rot_vs[2];
+		v_minv_ab = vec4(inv_rot[0], 0.0);
+		v_inv_c1 = inv_rot[1];
+		v_inv_c2 = inv_rot[2];
 		int micro15 = max(0, int(floor(INSTANCE_CUSTOM.w * 0.25 + 1e-4)));
 		int frame_idx6 = (micro15 >> 9) & 63;
-		v_frame_z_offset = frame_idx6 * grid_dims.z;
-		v_cutaway_z = INSTANCE_CUSTOM.y;
-		v_scale = 1.0;
+		v_codes_id = ivec4(clamp(int(round(INSTANCE_CUSTOM.x)), 0, 2047), frame_idx6 * grid_dims.z, 0, 0);
 	}
 }
 
 void fragment() {
-	int code11 = clamp(int(round(v_entity_id_raw)), 0, 2047);
+	int code11 = v_codes_id.x;
 	int slot10 = code11 & 1023;
 	// Blueprints (1022/1023) NEVER write EntityID or occlude clicking units underneath!
 	// Friendly stealth units write solid slot10 -> 100% pixel-clickable over factories; outline filtered in compositor!
@@ -101,19 +152,86 @@ void fragment() {
 	}
 	float u_depth_out = 1.0;
 	if (is_impostor) {
-		vec4 t0 = texture(atlas_tex0, v_uv);
-		vec4 t1 = texture(atlas_tex1, v_uv);
-		int h12 = ((int(round(t1.a * 255.0)) & 15) << 8) | int(round(t0.a * 255.0));
-		if (h12 == 0) discard;
-		float local_z = (v_z_min + float(h12 - 1) * HEIGHT_QUANT_STEP) * v_scale;
+		vec2 v_uv = v_uv_delta.xy;
+		vec2 v_delta_screen = v_uv_delta.zw;
+		float v_pivot_depth = v_world_g_pdepth.w;
+		float v_scale = v_origin_scale_cut.w;
+		float v_inv_scale = 1.0 / v_scale;
+		int v_tilt12 = v_codes_id.z;
+		vec2 v_cell_center_px = v_cc_zhalf.xy;
+		float z_half = v_cc_zhalf.z;
 		float sin_e = max(0.15, sin(elev_rad));
-		float delta_d = (local_z - v_delta_screen.y * cos(elev_rad)) / sin_e;
+		float cos_e = cos(elev_rad);
+		vec2 d_scr_loc = v_delta_screen * v_inv_scale;
+		int h12 = 0;
+		vec2 s_src_hit = d_scr_loc;
+		if (v_tilt12 == 0) {
+			vec4 t0 = texture(atlas_tex0, v_uv);
+			vec4 t1 = texture(atlas_tex1, v_uv);
+			h12 = ((int(round(t1.a * 255.0)) & 15) << 8) | int(round(t0.a * 255.0));
+		} else {
+			mat2 M_aff_inv = mat2(v_minv_ab.xy, v_minv_ab.zw);
+			vec2 s0 = M_aff_inv * d_scr_loc;
+			vec2 v_par = vec2(v_m0_c0.w, v_m0_c1.w);
+			float z_march = min(z_half, 16.0);
+			int n_steps = clamp(int(ceil(length(2.0 * z_march * v_par) * 3.0)), 8, 16);
+			bool prev_above = false;
+			for (int si = 0; si < n_steps; si++) {
+				float z_hi = mix(z_march, -z_march, float(si) / float(n_steps));
+				float z_lo = mix(z_march, -z_march, float(si + 1) / float(n_steps));
+				float z_mid = 0.5 * (z_hi + z_lo);
+				vec2 s_cand = s0 - z_mid * v_par;
+				ivec2 pk = ivec2(floor(v_cell_center_px + s_cand));
+				if (pk.x >= v_cell_px_bounds.x && pk.x <= v_cell_px_bounds.z && pk.y >= v_cell_px_bounds.y && pk.y <= v_cell_px_bounds.w) {
+					vec4 k0 = texelFetch(atlas_tex0, pk, 0);
+					vec4 k1 = texelFetch(atlas_tex1, pk, 0);
+					int kh12 = ((int(round(k1.a * 255.0)) & 15) << 8) | int(round(k0.a * 255.0));
+					if (kh12 > 0) {
+						float kz = Z_LOCAL_BIAS + float(kh12 - 1) * HEIGHT_QUANT_STEP;
+						bool in_slab = (kz >= z_lo - 0.5 && kz <= z_hi + 0.5);
+						bool cliff_cross = prev_above && (kz >= z_lo - 0.5);
+						bool wall_enter = (kz >= -6.0) && (z_mid >= -8.5) && (z_mid <= kz + 0.5) && (abs(z_mid - kz) <= 16.0);
+						if (in_slab || cliff_cross || wall_enter) {
+							vec2 s_ref = s0 - clamp(kz, z_lo, z_hi) * v_par;
+							ivec2 pk_ref = ivec2(floor(v_cell_center_px + s_ref));
+							if (pk_ref.x >= v_cell_px_bounds.x && pk_ref.x <= v_cell_px_bounds.z && pk_ref.y >= v_cell_px_bounds.y && pk_ref.y <= v_cell_px_bounds.w) {
+								vec4 r0 = texelFetch(atlas_tex0, pk_ref, 0);
+								vec4 r1 = texelFetch(atlas_tex1, pk_ref, 0);
+								int rh12 = ((int(round(r1.a * 255.0)) & 15) << 8) | int(round(r0.a * 255.0));
+								if (rh12 > 0) {
+									h12 = rh12; s_src_hit = s_ref;
+									break;
+								}
+							}
+							if (in_slab || cliff_cross || abs(z_mid - kz) <= 5.0) {
+								h12 = kh12; s_src_hit = s_cand;
+								break;
+							}
+						}
+						prev_above = (kz < z_lo);
+					} else {
+						prev_above = false;
+					}
+				} else {
+					prev_above = false;
+				}
+			}
+		}
+		if (h12 == 0) discard;
+		float local_z_w = (Z_LOCAL_BIAS + float(h12 - 1) * HEIGHT_QUANT_STEP) * v_scale;
+		vec2 s_src_w = s_src_hit * v_scale;
+		vec3 q_src = vec3(s_src_w.x, (local_z_w * cos_e - s_src_w.y) / sin_e, local_z_w);
+		vec3 q_rot = (v_tilt12 != 0) ? (mat3(v_m0_c0.xyz, v_m0_c1.xyz, v_m0_c2) * q_src) : q_src;
+		float delta_d = q_rot.y * cos_e + q_rot.z * sin_e;
 		float d_cam = v_pivot_depth + delta_d;
 		u_depth_out = clamp((depth_range.y - d_cam) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
 		DEPTH = u_reversed_z ? (1.0 - u_depth_out) : u_depth_out;
 	} else {
-		mat3 rot_vs = mat3(v_rot_c0, v_rot_c1, v_rot_c2);
-		mat3 inv_rot = mat3(v_inv_c0, v_inv_c1, v_inv_c2);
+		mat3 rot_vs = mat3(v_m0_c0.xyz, v_m0_c1.xyz, v_m0_c2);
+		mat3 inv_rot = mat3(v_minv_ab.xyz, v_inv_c1, v_inv_c2);
+		vec3 v_world_g = v_world_g_pdepth.xyz;
+		vec3 v_part_origin_vs = v_origin_scale_cut.xyz;
+		float v_cutaway_z = v_origin_scale_cut.w;
 		vec3 hit_back_vs = vec3(v_world_g.x, v_world_g.z, v_world_g.y);
 		vec3 ray_dir_w = normalize(-cam_to_cam_vs);
 		vec3 ray_orig_w = hit_back_vs - ray_dir_w * 256.0;

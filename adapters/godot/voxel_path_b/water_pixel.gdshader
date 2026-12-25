@@ -63,6 +63,11 @@ uniform vec4 decal_col_p[32];
 
 varying vec3 v_world_vs;
 
+float eval_shac_occ(vec2 uv, float z_recv) {
+	vec2 sh = texture(shadow_mask_tex, clamp(uv, vec2(0.0), vec2(1.0))).rg;
+	return (sh.r >= 0.75 && z_recv < sh.g - 0.15) ? 1.0 : 0.0;
+}
+
 float bayer4x4(ivec2 px) {
 	int idx = ((px.y & 3) << 2) | (px.x & 3);
 	const int M[16] = int[16](
@@ -298,18 +303,51 @@ void fragment() {
 		float spec_raw = pow(max(0.0, dot(n_vr, half_v)), 28.0) * 0.65;
 		float spec_q = step(0.28, spec_raw) * 0.24; // Crisp pixel-art water glint!
 
+		float texel_world = max(0.25, abs(dFdx(dot(v_world_vs.xy, vec2(c_cam, -s_cam)))));
 		float shadow_mul = 1.0;
 		if (shadow_strength > 0.001) {
-			vec2 g_proj = v_world_vs.xy + water_z * k_throw_world;
+			float z_recv = water_z;
+			vec2 g_proj = v_world_vs.xy + z_recv * k_throw_world;
 			vec2 rel_g = g_proj - cam_center_vs.xy;
 			float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
 			float ryg = rel_g.x * s_cam + rel_g.y * c_cam;
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
-				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r >= 0.75 && (sh.g < 0.5 || water_z < sh.g - 1.0)) {
-					shadow_mul = 1.0 - shadow_strength;
+				vec2 sh0 = texture(shadow_mask_tex, s_uv).rg;
+				float occ0 = (sh0.r >= 0.75 && z_recv < sh0.g - 0.15) ? 1.0 : 0.0;
+				float occ_eff = occ0;
+				float zoom_pen = clamp((1.0 / texel_world - 0.70) / 0.20, 0.0, 1.0);
+				if (zoom_pen > 0.001) {
+					vec2 st = shadow_uv_xform.xy * max(1.0, round(texel_world));
+					vec2 shL = texture(shadow_mask_tex, clamp(s_uv + vec2(-st.x, 0.0), vec2(0.0), vec2(1.0))).rg;
+					vec2 shR = texture(shadow_mask_tex, clamp(s_uv + vec2(+st.x, 0.0), vec2(0.0), vec2(1.0))).rg;
+					vec2 shU = texture(shadow_mask_tex, clamp(s_uv + vec2(0.0, +st.y), vec2(0.0), vec2(1.0))).rg;
+					vec2 shD = texture(shadow_mask_tex, clamp(s_uv + vec2(0.0, -st.y), vec2(0.0), vec2(1.0))).rg;
+					float h_gap = max(0.0, max(sh0.g, max(max(shL.g, shR.g), max(shU.g, shD.g))) - z_recv);
+					if (h_gap > 14.0) {
+						float r_pen = clamp((h_gap - 14.0) * 0.032 / max(0.35, sun_dir_vr.z), 0.0, 2.5);
+						vec2 step_c = st * r_pen;
+						float occ_sum = occ0
+							+ eval_shac_occ(s_uv + vec2(-step_c.x, 0.0), z_recv)
+							+ eval_shac_occ(s_uv + vec2(+step_c.x, 0.0), z_recv)
+							+ eval_shac_occ(s_uv + vec2(0.0, +step_c.y), z_recv)
+							+ eval_shac_occ(s_uv + vec2(0.0, -step_c.y), z_recv);
+						float f_occ;
+						if (r_pen > 1.25) {
+							vec2 step_d = step_c * 0.70710678;
+							occ_sum += eval_shac_occ(s_uv + vec2(-step_d.x, -step_d.y), z_recv)
+								+ eval_shac_occ(s_uv + vec2(+step_d.x, -step_d.y), z_recv)
+								+ eval_shac_occ(s_uv + vec2(-step_d.x, +step_d.y), z_recv)
+								+ eval_shac_occ(s_uv + vec2(+step_d.x, +step_d.y), z_recv);
+							f_occ = occ_sum / 9.0;
+						} else {
+							f_occ = occ_sum / 5.0;
+						}
+						float pen_vis = (f_occ >= 0.99) ? 1.0 : ((f_occ <= 0.01) ? 0.0 : clamp(floor(2.0 * f_occ + dither_px) * 0.5, 0.0, 1.0));
+						occ_eff = mix(occ0, pen_vis, zoom_pen);
+					}
 				}
+				shadow_mul = 1.0 - shadow_strength * occ_eff;
 			}
 		}
 

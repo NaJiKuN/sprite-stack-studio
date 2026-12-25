@@ -68,6 +68,8 @@ var _entity_fx_img: Image = null
 var _entity_fx_tex: ImageTexture = null
 var _entity_fx_dirty: bool = false
 var _entity_fx_written_slots: Dictionary = {} # slot10 -> true (cleared lazily to 0 when FX ends!)
+var _fx_slot_last_frame: Dictionary = {} # slot10 -> _frame_counter (deduplicates update_water_reflections!)
+var _last_water_level_z: float = -999.0
 
 var _raymarch_shader: Shader = null
 var _impostor_shader: Shader = null
@@ -149,9 +151,12 @@ static func _resolve_status_fx(ent: Dictionary) -> Dictionary:
 	return {"mode": clampi(mode, 0, 15), "inten": inten, "col": col}
 
 
-func _write_entity_fx_for_slot(slot10: int, ent: Dictionary) -> void:
+func _write_entity_fx_for_slot(slot10: int, ent: Dictionary, terrain_node: Variant = null, decoded: Dictionary = {}, sc_override: float = -1.0) -> void:
 	if slot10 <= 0 or slot10 >= ENTITY_ID_BLUEPRINT_VALID_SLOT:
 		return
+	if int(_fx_slot_last_frame.get(slot10, -1)) == _frame_counter:
+		return
+	_fx_slot_last_frame[slot10] = _frame_counter
 	if _entity_fx_img == null:
 		_init_entity_fx_texture()
 	var hf: float = clampf(float(ent.get("hit_flash", 0.0)), 0.0, 1.0)
@@ -159,14 +164,37 @@ func _write_entity_fx_for_slot(slot10: int, ent: Dictionary) -> void:
 	var st_fx: Dictionary = _resolve_status_fx(ent)
 	var pat_m: int = int(st_fx["mode"])
 	var pat_i: int = int(round(float(st_fx["inten"]) * 15.0))
-	var wipe_z: float = clampf(float(ent.get("fx_wipe_z", 0.0)), 0.0, 1.0)
-	var has_fx: bool = (hf > 0.004) or (st > 0.004) or (pat_m > 0 and pat_i > 0) or (wipe_z > 0.004)
+	var is_wet: bool = false
+	if (not bool(ent.get("is_static_building", false))) and terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("is_flooded"):
+		var wz_raw = terrain_node.get("water_level_z")
+		var water_z: float = float(wz_raw) if wz_raw != null else -999.0
+		if water_z > -900.0:
+			var dec: Dictionary = decoded
+			if dec.is_empty():
+				var aid: String = str(ent.get("asset_id", "default"))
+				if _assets.has(aid):
+					dec = _assets[aid]
+			var parts_arr: Array = dec.get("parts", [])
+			var gsz_y: float = float((parts_arr[0]["grid_size"] as Vector3i).y) if not parts_arr.is_empty() else 32.0
+			var sc_p: float = sc_override if sc_override > 0.0 else maxf(0.05, float(ent.get("scale", 1.0)))
+			var rp_pos: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			var q_vs: Quaternion = (ent.get("quat_vs", Quaternion.IDENTITY) as Quaternion).normalized()
+			var probe_off: Vector3 = (q_vs * Vector3(0.0, 1.0, 0.0)) * (0.42 * gsz_y * sc_p)
+			var on_platform: bool = bool(ent.get("on_platform", false))
+			var has_sh: bool = terrain_node.has_method("sample_height")
+			for p_probe in [rp_pos, rp_pos + probe_off, rp_pos - probe_off]:
+				if bool(terrain_node.call("is_flooded", p_probe.x, p_probe.y)):
+					var th_p: float = float(terrain_node.call("sample_height", p_probe.x, p_probe.y)) if has_sh else -999.0
+					if p_probe.z <= water_z + 1.2 or ((not on_platform) and rp_pos.z <= water_z + 2.0 and th_p < water_z):
+						is_wet = true
+						break
+	var has_fx: bool = (hf > 0.004) or (st > 0.004) or (pat_m > 0 and pat_i > 0) or is_wet
 	if has_fx:
-		var flags_b: int = 1 if pat_m == 1 else 0
+		var flags_b: int = (1 if pat_m == 1 else 0) | (2 if is_wet else 0)
 		var b_byte: int = (pat_m & 15) | ((pat_i & 15) << 4)
 		var c0 := Color(hf, st, float(b_byte) / 255.0, float(flags_b) / 255.0)
 		var tc: Color = st_fx["col"]
-		var c1 := Color(tc.r, tc.g, tc.b, wipe_z)
+		var c1 := Color(tc.r, tc.g, tc.b, 0.0)
 		_entity_fx_img.set_pixel(slot10, 0, c0)
 		_entity_fx_img.set_pixel(slot10, 1, c1)
 		_entity_fx_written_slots[slot10] = true
@@ -335,6 +363,35 @@ static func pack_obb_micro_custom_w(
 	var f6: int = frame_idx & 63
 	var code15: int = aux_mode | (aux_pay << 1) | (dmg_q << 7) | (f6 << 9)
 	return float(code15) * 4.0 + clampf(hb_ease, 0.0, 1.0)
+
+
+## Encode CNS-384 sub-facing delta k in [9..55] (k=32 -> d_yaw=0, k=0 -> identity) for 0.0 ULP INSTANCE_CUSTOM.x.
+static func encode_cns384_k(rel_yaw_true: float, rel_yaw_baked: float) -> int:
+	var d_yaw: float = clampf(wrapf(rel_yaw_true - rel_yaw_baked, -PI, PI), -0.14, 0.14)
+	return 32 + clampi(int(round(d_yaw / (TAU / 1024.0))), -23, 23)
+
+
+## Encode OPRT-8 pure-swing 12-bit vr tilt in [0..4095] (0 -> flat identity) for 0.0 ULP INSTANCE_CUSTOM.y.
+static func encode_oprt8_tilt12(world_quat: Quaternion, world_yaw_rad: float, cam_yaw_rad: float) -> int:
+	var q_tw: Quaternion = (world_quat * Quaternion(Vector3(0.0, 0.0, 1.0), -world_yaw_rad)).normalized()
+	if q_tw.w < 0.0:
+		q_tw = -q_tw
+	var v_xyz := Vector3(q_tw.x, q_tw.y, q_tw.z)
+	var v_len: float = v_xyz.length()
+	if v_len < 1e-7:
+		return 0
+	var ang: float = 2.0 * atan2(v_len, q_tw.w)
+	var rv_w: Vector3 = v_xyz * (ang / v_len)
+	var c_cam: float = cos(cam_yaw_rad)
+	var s_cam: float = sin(cam_yaw_rad)
+	var alpha_vr: float = c_cam * rv_w.x - s_cam * rv_w.y
+	var beta_vr: float = s_cam * rv_w.x + c_cam * rv_w.y
+	if maxf(absf(alpha_vr), absf(beta_vr)) < 0.002:
+		return 0
+	var q_step: float = deg_to_rad(8.0) / 31.0
+	var aq: int = clampi(int(round(alpha_vr / q_step)) + 32, 1, 63)
+	var bq: int = clampi(int(round(beta_vr / q_step)) + 32, 1, 63)
+	return (aq << 6) | bq
 
 
 ## Deterministic Lockstep frame resolver for an entity dict (supports clip+clip_time OR explicit frame_idx).
@@ -983,6 +1040,7 @@ func prune_entity_id_slots(max_idle_sec: float = 2.0) -> int:
 		if str(_eid_ent_by_slot.get(freed_slot, "")) == str(k):
 			_eid_ent_by_slot.erase(freed_slot)
 		_eid_last_seen_t.erase(k)
+		_fx_slot_last_frame.erase(freed_slot)
 		_eid_recycled_slots.append(freed_slot)
 	return to_erase.size()
 
@@ -1739,7 +1797,7 @@ func update_water_reflections(
 			if refl_code11 < 0:
 				var ov_r: Array = [0]
 				refl_code11 = _acquire_entity_id_code11(ent_id_r, bool(ent.get("selected", false)), ov_r)
-				_write_entity_fx_for_slot(refl_code11 & 1023, ent)
+				_write_entity_fx_for_slot(refl_code11 & 1023, ent, terrain_node, decoded, sc)
 
 			var bkey := "%s|%d" % [aid, pi]
 			if not refl_buckets.has(bkey):
@@ -1786,6 +1844,7 @@ func update_water_reflections(
 		dc_refl += 1
 		var mref: ShaderMaterial = rec["mat_refl"]
 		_sync_shader_params(mref, cam_center_vs, cam_right_vs, cam_to_cam_m, cam_yaw_rad, elev_rad, depth_range, sun_dir_vr, lighting, dummy_shd)
+		mref.set_shader_parameter("water_level_z", water_level_z)
 		mref.set_shader_parameter("u_reflection_pass", true)
 		mref.set_shader_parameter("u_water_clip_z", water_level_z)
 	return dc_refl
@@ -1816,6 +1875,11 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 	var simulate_rd_for_tests: bool = bool(camera.get("simulate_rd_resident", false))
 	var terrain_node = camera.get("terrain_node", null)
 	var has_terr_h: bool = terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("sample_height")
+	if terrain_node != null and is_instance_valid(terrain_node):
+		var wz_cur = terrain_node.get("water_level_z")
+		_last_water_level_z = float(wz_cur) if wz_cur != null else -999.0
+	else:
+		_last_water_level_z = -999.0
 	if simulate_rd_for_tests:
 		force_raymarch = false
 
@@ -1973,16 +2037,8 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				cam_yaw_rad, elev_rad, view_hw, view_hh, sun_exp.x, sun_exp.x, sun_exp.y, sun_exp.y
 			)
 			if casts_shd and bool(shd_cull["visible"]):
-				var is_elev: bool = int(ent.get("caster_layer", p["caster_layer_default"])) == 1
-				var alt_world: float = (w_pos.z + 2.0) if is_elev else 0.0
-				if pose.has("shadow_caster_z_override") or ent.has("shadow_caster_z_override"):
-					alt_world = float(pose.get("shadow_caster_z_override", ent.get("shadow_caster_z_override", 0.0)))
-				elif not is_elev and has_terr_h:
-					var th_s: float = float(terrain_node.call("sample_height", w_pos.x, w_pos.y))
-					if w_pos.z > th_s + 4.0:
-						alt_world = w_pos.z + 2.0
 				var sun_rel_yaw: float = float(node["world_yaw_rad"]) - sun_az_rad
-				var shd_n_fac: int = 96 if is_static else (16 if p_fc > 1 else 48)
+				var shd_n_fac: int = 96 if is_static else ((32 if (maxi(gsz.x, gsz.y) > 20 or p_fc <= 8) else 16) if p_fc > 1 else 48)
 				var q_shd: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(sun_rel_yaw, shd_n_fac)
 				var shd_key: String = _VoxelAtlasLRU.make_shadow_key(aid, str(p["id"]), int(q_shd["idx"]), sun_el, sf_idx)
 				if shadow_lru.peek(shd_key) == null and not suppress_new_bakes:
@@ -1994,7 +2050,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 							"snapped_rad": float(q_shd["snapped_rad"]), "sf_idx": sf_idx,
 						}
 				shd_emit_list.append({
-					"shd_key": shd_key, "w_pos": w_pos, "sc": sc, "alt_world": alt_world,
+					"shd_key": shd_key, "w_pos": w_pos, "sc": sc,
 				})
 
 			# Main Viewport Two-Stage Frustum Culling BEFORE Impostor LRU lookup
@@ -2013,7 +2069,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 					ent_eid_code11 = ENTITY_ID_BLUEPRINT_VALID_SLOT if bp_mode == "valid" else ENTITY_ID_BLUEPRINT_INVALID_SLOT
 				else:
 					ent_eid_code11 = _acquire_entity_id_code11(ent_id_str, is_selected, eid_overflow_box)
-					_write_entity_fx_for_slot(ent_eid_code11 & 1023, ent)
+					_write_entity_fx_for_slot(ent_eid_code11 & 1023, ent, terrain_node, decoded, sc)
 
 			var n_facings: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5 * sc, is_static, false, p_fc > 1)
 			var rel_yaw: float = float(node["world_yaw_rad"]) + cam_yaw_rad
@@ -2027,7 +2083,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var restack_active: bool = restack_sp < 0.999
 			var part_force_rm: bool = bool(pose.get("force_raymarch", false))
 			var tilt_mag: float = maxf(absf(float(node["world_pitch_rad"])), absf(float(node["world_roll_rad"])))
-			var imp_eligible: bool = (not force_raymarch) and (not ent_force_rm) and (not part_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= deg_to_rad(0.35))
+			var imp_eligible: bool = (not force_raymarch) and (not ent_force_rm) and (not part_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= float(handback.enter_tilt_rad))
 
 			if imp_eligible and impostor_lru.peek(imp_key) == null and not suppress_new_bakes:
 				if not _imp_miss_first_frame.has(imp_key):
@@ -2151,7 +2207,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			sx_g, sy_g, float(shd_slot["cell_w"]) * 0.5 * sc_s, float(shd_slot["cell_h"]) * 0.5 * sc_s,
 			float(shd_slot["x"]) * inv_p, float(shd_slot["y"]) * inv_p,
 			float(shd_slot["cell_w"]) * inv_p, float(shd_slot["cell_h"]) * inv_p,
-			float(se["alt_world"]), sun_az_rad + cam_yaw_rad, 1.0 / sin_e, 0.0
+			wp.z, sun_az_rad + cam_yaw_rad, 1.0 / sin_e, sc_s
 		])
 		shd_quad_count += 1
 
@@ -2272,9 +2328,16 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var page_id: int = int(slot["page_id"])
 			if not imp_buckets.has(page_id):
 				imp_buckets[page_id] = []
-			var c_sn: float = cos(snapped_world_yaw)
-			var s_sn: float = sin(snapped_world_yaw)
-			var c_world := Vector3(c_sn * c_loc.x - s_sn * c_loc.y, s_sn * c_loc.x + c_sn * c_loc.y, c_loc.z) * sc
+			var rel_yaw_true: float = float(node["world_yaw_rad"]) + cam_yaw_rad
+			var k_cns: int = encode_cns384_k(rel_yaw_true, float(vp["qf_snapped_rad"]))
+			var tilt12: int = encode_oprt8_tilt12(node["world_quat"] as Quaternion, float(node["world_yaw_rad"]), cam_yaw_rad)
+			var c_world: Vector3
+			if tilt12 != 0:
+				c_world = ((node["world_quat"] as Quaternion) * c_loc) * sc
+			else:
+				var c_sn: float = cos(snapped_world_yaw)
+				var s_sn: float = sin(snapped_world_yaw)
+				c_world = Vector3(c_sn * c_loc.x - s_sn * c_loc.y, s_sn * c_loc.x + c_sn * c_loc.y, c_loc.z) * sc
 			var gd_pos: Vector3 = vsvox_to_godot_pos(w_pos + c_world)
 			var cw_sc: float = float(slot["cell_w"]) * sc
 			var ch_sc: float = float(slot["cell_h"]) * sc
@@ -2286,7 +2349,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				"xform": Transform3D(quad_basis, gd_pos),
 				"col": Color(team_c.r, team_c.g, team_c.b, eid_raw),
 				"custom": Color(
-					float(slot["x"]) * inv_p, float(slot["y"]) * inv_p,
+					float(k_cns) + float(slot["x"]) * inv_p, float(tilt12) + float(slot["y"]) * inv_p,
 					signed_uv_w, float(slot["cell_h"]) * inv_p
 				),
 			})
@@ -2518,6 +2581,8 @@ func _sync_shader_params(
 	mat.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
 	mat.set_shader_parameter("debug_tint_mode", debug_tint_mode)
 	mat.set_shader_parameter("fx_time_sec", _fx_time_sec)
+	mat.set_shader_parameter("water_level_z", _last_water_level_z)
+	mat.set_shader_parameter("hdr_emissive_gain", float(lighting.get("hdr_emissive_gain", 0.85)))
 	if _entity_fx_tex != null:
 		mat.set_shader_parameter("has_entity_fx_tex", true)
 		mat.set_shader_parameter("entity_fx_tex", _entity_fx_tex)

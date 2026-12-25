@@ -330,7 +330,7 @@ void fragment() {
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
 				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
 				bool sun_bit = (sh.r >= 0.75);
-				if (sun_bit && shadow_strength > 0.001 && (sh.g < 0.5 || blade_world.z < sh.g - 1.0)) {
+				if (sun_bit && shadow_strength > 0.001 && h_col < sh.g - 0.15) {
 					shadow_mul = 1.0 - shadow_strength;
 				}
 				contact_ao = clamp(sh.r - (sun_bit ? 1.0 : 0.0), 0.0, 0.48);

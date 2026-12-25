@@ -514,6 +514,11 @@ func attach_terrain(terrain: MeshInstance3D) -> void:
 		terrain.connect("height_field_updated", Callable(self, "_on_terrain_height_updated"))
 	_bind_terrain_height_tex()
 	_bind_terrain_shadow_tex()
+	if _env_module != null and is_instance_valid(_env_module):
+		_env_module.set("terrain", terrain)
+		var env_wz: float = float(_env_module.get("water_level_z"))
+		if env_wz > -900.0 and terrain.has_method("set_water_level") and absf(float(terrain.get("water_level_z")) - env_wz) > 1e-4:
+			terrain.call("set_water_level", env_wz)
 
 
 func _on_terrain_height_updated(_dirty_rect: Rect2i) -> void:
@@ -1327,10 +1332,8 @@ func capture_ai_diagnostic_sheet(save_path: String = "") -> Image:
 					var ao_n: float = clampf(ao_v / 0.48, 0.0, 1.0)
 					var col := Color(0.07, 0.09, 0.12, 1.0)
 					if has_sun:
-						if g_v >= 0.5:
-							col = Color(1.0, 0.76, 0.18, 1.0) # Amber = elevated aircraft shadow
-						else:
-							col = Color(0.16, 0.40, 0.88, 1.0) # Royal blue = ground sun shadow
+						var h_n: float = clampf((g_v + 16.0) / 112.0, 0.0, 1.0)
+						col = Color(0.16, 0.40, 0.88, 1.0).lerp(Color(1.0, 0.76, 0.18, 1.0), h_n)
 						if ao_n > 0.02:
 							col = col.lerp(Color(0.18, 0.92, 0.96, 1.0), ao_n * 0.65)
 					elif ao_n > 0.02:

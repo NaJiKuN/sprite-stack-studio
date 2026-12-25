@@ -58,6 +58,148 @@ ivec2 decode_grid_cell(ivec3 c, int grid_mode, int frame_z_offset) {
 	return ivec2(2, idx);
 }
 
+void compute_mdf_hcr(
+	ivec3 c,
+	vec3 n_loc,
+	vec3 face_n,
+	ivec3 dims,
+	int grid_mode,
+	int frame_z_offset,
+	float can_dz,
+	bool is_interior,
+	vec3 base_int,
+	out float ao_out,
+	out vec3 bounce_out,
+	out vec3 em_bleed_out
+) {
+	const float COS_28 = 0.88294759;
+	const float SIN_28 = 0.46947156;
+	const float SQRT3_HALF = 0.86602540;
+	float inv_dz = 1.0 / max(1e-4, can_dz);
+
+	vec3 rays[5];
+	float weights[5];
+	int ray_count = 4;
+	vec3 q_ext = vec3(0.0);
+
+	if (is_interior) {
+		ray_count = 5;
+		ivec3 fn_i = ivec3(round(face_n));
+		ivec3 t1 = (abs(face_n.x) > 0.5) ? ivec3(0, 1, 0) : ivec3(1, 0, 0);
+		ivec3 t2 = (abs(face_n.z) > 0.5) ? ivec3(0, 1, 0) : ivec3(0, 0, 1);
+		vec3 fn_v = vec3(fn_i);
+		vec3 t1_v = vec3(t1);
+		vec3 t2_v = vec3(t2);
+		rays[0] = fn_v;
+		rays[1] = normalize(fn_v + t1_v);
+		rays[2] = normalize(fn_v - t1_v);
+		rays[3] = normalize(fn_v + t2_v);
+		rays[4] = normalize(fn_v - t2_v);
+		weights[0] = 0.36;
+		weights[1] = 0.16;
+		weights[2] = 0.16;
+		weights[3] = 0.16;
+		weights[4] = 0.16;
+	} else {
+		ray_count = 4;
+		vec3 up_ref = (abs(n_loc.z) < 0.9) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+		vec3 t1_e = normalize(cross(up_ref, n_loc));
+		vec3 t2_e = cross(n_loc, t1_e);
+		rays[0] = n_loc;
+		rays[1] = normalize(COS_28 * n_loc + SIN_28 * t1_e);
+		rays[2] = normalize(COS_28 * n_loc + SIN_28 * (-0.5 * t1_e + SQRT3_HALF * t2_e));
+		rays[3] = normalize(COS_28 * n_loc + SIN_28 * (-0.5 * t1_e - SQRT3_HALF * t2_e));
+		weights[0] = 0.34;
+		weights[1] = 0.22;
+		weights[2] = 0.22;
+		weights[3] = 0.22;
+
+		vec3 n_g = vec3(n_loc.x, n_loc.y, n_loc.z * inv_dz);
+		vec3 n_inf = n_g / max(1e-4, max(abs(n_g.x), max(abs(n_g.y), abs(n_g.z))));
+		q_ext = vec3(c) + 0.5 + 1.25 * n_inf;
+	}
+
+	float vis_sum = 0.0;
+	vec3 bounce_acc = vec3(0.0);
+	vec3 em_bleed = vec3(0.0);
+
+	for (int j = 0; j < ray_count; j++) {
+		vec3 d_j = rays[j];
+		float w_j = weights[j];
+		vec3 d_g_raw = vec3(d_j.x, d_j.y, d_j.z * inv_dz);
+		vec3 d_g = normalize(d_g_raw);
+		float d_g_inf = max(1e-4, max(abs(d_g.x), max(abs(d_g.y), abs(d_g.z))));
+
+		vec3 q;
+		if (is_interior) {
+			vec3 d_inf_j = d_g_raw / max(1e-4, max(abs(d_g_raw.x), max(abs(d_g_raw.y), abs(d_g_raw.z))));
+			q = vec3(c) + 0.5 + 1.0 * d_inf_j;
+		} else {
+			q = q_ext;
+		}
+
+		float v_j = 1.0;
+		bool has_diff_hit = false;
+		vec3 hit_occ_rgb = vec3(0.0);
+
+		for (int s = 0; s < 4; s++) {
+			ivec3 qi = ivec3(floor(q));
+			if (qi.x < 0 || qi.x >= dims.x || qi.y < 0 || qi.y >= dims.y || qi.z < 0 || qi.z >= dims.z) {
+				break;
+			}
+			ivec3 dq = qi - c;
+			float t_phys = length(vec3(float(dq.x), float(dq.y), float(dq.z) * can_dz));
+			if (t_phys > 12.0) {
+				break;
+			}
+			ivec2 cell = decode_grid_cell(qi, grid_mode, frame_z_offset);
+			if (cell.x != 1) {
+				if (cell.x == 0) {
+					v_j = min(v_j, clamp(t_phys / 12.0, 0.0, 1.0));
+					hit_occ_rgb = base_int;
+					has_diff_hit = true;
+				} else {
+					ivec2 occ_st = ivec2(cell.y & 1023, cell.y >> 10);
+					vec4 occ_s0 = texelFetch(u_skin0, occ_st, 0);
+					vec4 occ_s1 = texelFetch(u_skin1, occ_st, 0);
+					int occ_mb = int(round(occ_s1.b * 255.0));
+					float occ_team_w = float((occ_mb >> 4) & 15) / 15.0;
+					float occ_em = float(occ_mb & 15) / 15.0;
+					if (occ_em > 0.25) {
+						v_j = 1.0;
+						float att = 1.0 / (1.0 + 0.04 * t_phys * t_phys);
+						em_bleed += w_j * occ_s0.rgb * occ_em * att;
+					} else {
+						v_j = min(v_j, clamp(t_phys / 12.0, 0.0, 1.0));
+						float occ_lum = dot(occ_s0.rgb, vec3(0.299, 0.587, 0.114));
+						hit_occ_rgb = mix(occ_s0.rgb, vec3(occ_lum), step(0.25, occ_team_w));
+						has_diff_hit = true;
+					}
+				}
+				break;
+			}
+			int df = max(1, cell.y);
+			if (!is_interior && j == 0) {
+				float dq_inf = max(1.0, float(max(abs(dq.x), max(abs(dq.y), abs(dq.z)))));
+				v_j = min(v_j, clamp(float(df) / dq_inf, 0.0, 1.0));
+			}
+			float ds_g = float(df) / d_g_inf;
+			q += d_g * ds_g;
+		}
+
+		if (has_diff_hit) {
+			bounce_acc += w_j * (1.0 - v_j) * hit_occ_rgb * 0.22;
+		}
+		vis_sum += w_j * v_j;
+	}
+
+	em_bleed_out = clamp(em_bleed * 0.95, 0.0, 0.45);
+	float ao_raw = is_interior ? (0.44 + 0.56 * vis_sum) : (0.62 + 0.38 * vis_sum);
+	float em_max = max(em_bleed_out.r, max(em_bleed_out.g, em_bleed_out.b));
+	ao_out = mix(ao_raw, 1.0, clamp(em_max * 2.2, 0.0, 1.0));
+	bounce_out = bounce_acc;
+}
+
 void main() {
 	ivec2 lp = ivec2(gl_GlobalInvocationID.xy);
 	// Clear 1px gutter border as well as cell interior: invocation covers [0..cellW+1, 0..cellH+1]
@@ -214,31 +356,17 @@ void main() {
 		return;
 	}
 
+	vec3 base_int = (dot(pc.angle_pad.yzw, pc.angle_pad.yzw) > 0.001) ? pc.angle_pad.yzw : vec3(0.28, 0.30, 0.33);
 	vec3 albedo_out;
 	vec3 n_loc;
 	float s1_b_out;
 	int mat_byte;
+	float team_w = 0.0;
+	float em_w = 0.0;
 	if (is_interior) {
-		// Exact parity with voxel_raymarch.gdshader: 4-tap local u_grid3d cavity AO + scorch variation!
-		ivec3 fn_i = ivec3(round(face_n));
-		ivec3 c_front = c + fn_i;
-		ivec3 t1 = (abs(face_n.x) > 0.5) ? ivec3(0, 1, 0) : ivec3(1, 0, 0);
-		ivec3 t2 = (abs(face_n.z) > 0.5) ? ivec3(0, 1, 0) : ivec3(0, 0, 1);
-		float occ = 0.0;
-		ivec3 nbs[4] = ivec3[4](c_front + t1, c_front - t1, c_front + t2, c_front - t2);
-		for (int ni = 0; ni < 4; ni++) {
-			ivec3 nb = nbs[ni];
-			if (nb.x >= 0 && nb.x < dims.x && nb.y >= 0 && nb.y < dims.y && nb.z >= 0 && nb.z < dims.z) {
-				if (decode_grid_cell(nb, grid_mode, frame_z_offset).x != 1) {
-					occ += 1.0;
-				}
-			}
-		}
-		float cav_ao = 1.0 - 0.14 * occ;
 		float h_sc = fract(sin(dot(vec3(c), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
 		float scorch = 0.78 + 0.28 * h_sc;
-		vec3 base_int = (dot(pc.angle_pad.yzw, pc.angle_pad.yzw) > 0.001) ? pc.angle_pad.yzw : vec3(0.28, 0.30, 0.33);
-		albedo_out = clamp(base_int * (cav_ao * scorch), 0.0, 1.0);
+		albedo_out = clamp(base_int * scorch, 0.0, 1.0);
 		n_loc = face_n;
 		s1_b_out = 0.0;
 		mat_byte = 6 << 4; // Concrete / exposed rubble matte
@@ -250,7 +378,16 @@ void main() {
 		n_loc = decode_octahedral(s1.rg);
 		s1_b_out = s1.b;
 		mat_byte = int(round(s1.a * 255.0)) & 0xF0;
+		int mb = int(round(s1_b_out * 255.0));
+		team_w = float((mb >> 4) & 15) / 15.0;
+		em_w = float(mb & 15) / 15.0;
 	}
+
+	float ao_hcr = 1.0;
+	vec3 bounce_hcr = vec3(0.0);
+	vec3 em_hcr = vec3(0.0);
+	compute_mdf_hcr(c, n_loc, face_n, dims, grid_mode, frame_z_offset, can_dz, is_interior, base_int, ao_hcr, bounce_hcr, em_hcr);
+	albedo_out = clamp(albedo_out * mix(ao_hcr, 1.0, em_w) + (albedo_out * bounce_hcr + em_hcr) * (1.0 - em_w) * (1.0 - team_w), 0.0, 1.0);
 
 	// Rotate Part-Local physical normal into View-Relative space by R_z(+rel_yaw)
 	float cp = cos(rel_yaw);

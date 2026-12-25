@@ -192,6 +192,7 @@ void main() {
     vec4 matP = uMaterialLut[clamp(matId, 0, 15)];
     float roughness = matP.x;
     float specStr = matP.y;
+    float metallic = matP.z;
     float fresStr = matP.w;
 
     float ndotl = max(0.0, dot(nVR, uSunDirVR));
@@ -199,7 +200,7 @@ void main() {
     vec3 halfV = normalize(uSunDirVR + viewVR);
     float specPow = mix(64.0, 6.0, roughness);
     float spec = pow(max(0.0, dot(nVR, halfV)), specPow) * specStr * step(0.01, ndotl);
-    float rim = pow(1.0 - max(0.0, dot(nVR, viewVR)), 2.5) * fresStr;
+    float fresQ = floor(pow(1.0 - max(0.0, dot(nVR, viewVR)), 2.5) * 3.0 + 0.5) / 3.0 * fresStr;
 
     // Gate 3.3: Ground-projected +Z_w * k_throw shadow check (elevated casters G > 0 only)
     float shadowMul = 1.0;
@@ -218,8 +219,10 @@ void main() {
         }
     }
 
-    vec3 directLight = (uSunColor * (0.38 + 0.82 * ndotl) + vec3(spec * 0.45)) * shadowMul;
-    vec3 lit = rgb * (uAmbientColor + directLight) + vec3(rim * 0.25);
+    float diffGain = mix(1.0, 0.58, metallic);
+    vec3 specCol = mix(uSunColor, uSunColor * rgb, metallic) * (spec * 0.45 * shadowMul);
+    vec3 fresCol = mix(vec3(0.75, 0.82, 0.92), rgb, metallic) * (fresQ * 0.35);
+    vec3 lit = rgb * (uAmbientColor + uSunColor * (0.38 + 0.82 * ndotl) * shadowMul) * diffGain + specCol + fresCol;
 
     // View-Relative Socket Point Lights
     vec3 relHit = hitWorld - uCamCenter;
