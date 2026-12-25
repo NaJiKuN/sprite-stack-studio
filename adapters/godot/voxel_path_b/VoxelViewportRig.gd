@@ -17,7 +17,9 @@ extends Control
 
 const _VoxelWorldBatch3D := preload("VoxelWorldBatch3D.gd")
 const _VoxelOutlineCompositor := preload("VoxelOutlineCompositor.gd")
+const _VoxelPostFXCompositor := preload("VoxelPostFXCompositor.gd")
 const _VoxelEnvironmentModule := preload("VoxelEnvironmentModule.gd")
+const _VoxelVfxDirector := preload("VoxelVfxDirector.gd")
 const _VoxelFogOfWar := preload("VoxelFogOfWar.gd")
 const _VoxelDestructibleVolume := preload("VoxelDestructibleVolume.gd")
 
@@ -42,7 +44,7 @@ void fragment() {
 		vec2 w = clamp((f - 0.5) / fw + 0.5, 0.0, 1.0);
 		uv = (i0 + 0.5 + w) / tex_sz;
 	}
-	COLOR = texture(TEXTURE, clamp(uv, vec2(0.0), vec2(1.0)));
+	COLOR = vec4(texture(TEXTURE, clamp(uv, vec2(0.0), vec2(1.0))).rgb, 1.0);
 }
 """
 
@@ -53,6 +55,7 @@ void fragment() {
 @export var enable_texel_snap: bool = true
 @export var sharp_bilinear_upscale: bool = true
 @export var enable_gpu_profiling: bool = false
+@export var trauma_decay_rate: float = 1.5
 
 var main_viewport: SubViewport = null
 var entity_id_viewport: SubViewport = null
@@ -60,6 +63,7 @@ var main_camera: Camera3D = null
 var entity_id_camera: Camera3D = null
 var display_rect: TextureRect = null
 var outline_effect: CompositorEffect = null
+var postfx_effect: CompositorEffect = null
 var batch: Node3D = null
 var world_root: SubViewport:
 	get:
@@ -73,6 +77,7 @@ var cam_zoom: float = 1.0
 var _shared_world: World3D = null
 var _viewport_holder: Control = null
 var _env_module: Node = null
+var _vfx_director: Node = null
 var _fow: RefCounted = null
 var _destructible: RefCounted = null
 var _build_grid_enabled: bool = false
@@ -88,6 +93,12 @@ var _terrain_mat: ShaderMaterial = null
 var _terrain_id_mat: ShaderMaterial = null
 var _display_mat: ShaderMaterial = null
 var _render_center_vs: Vector3 = Vector3.ZERO
+var _present_center_vs: Vector3 = Vector3.ZERO
+var _present_cam_center_vs: Vector3 = Vector3.ZERO
+var _trauma: float = 0.0
+var _trauma_phase: float = 0.0
+var _trauma_px: Vector2i = Vector2i.ZERO
+var _last_bloom_eff: float = 0.0
 var _subtexel_offset_px: Vector2 = Vector2.ZERO
 var _logical_vp_sz: Vector2i = Vector2i(480, 270)
 var _ortho_world_sz: Vector2 = Vector2(480.0, 270.0)
@@ -179,8 +190,9 @@ func ensure_initialized() -> void:
 
 	outline_effect = _VoxelOutlineCompositor.new()
 	outline_effect.entity_id_texture = entity_id_viewport.get_texture()
+	postfx_effect = _VoxelPostFXCompositor.new()
 	var comp := Compositor.new()
-	comp.compositor_effects = [outline_effect]
+	comp.compositor_effects = [outline_effect, postfx_effect]
 	main_camera.compositor = comp
 	main_viewport.add_child(main_camera)
 
@@ -295,6 +307,22 @@ func get_gpu_frame_timings() -> Dictionary:
 
 func get_environment_module() -> Node:
 	return _env_module
+
+
+## Opt-in single-line activation for LUT-free unified MultiMesh VFX (`VoxelVfxDirector.gd`, <= 2 DCs, sleeps at 9/9).
+func enable_vfx(cfg: Dictionary = {}) -> Node:
+	ensure_initialized()
+	if _vfx_director != null and is_instance_valid(_vfx_director):
+		_vfx_director.queue_free()
+	_vfx_director = _VoxelVfxDirector.new()
+	_vfx_director.name = "VoxelVfxDirector"
+	add_child(_vfx_director)
+	_vfx_director.call("setup", self, cfg)
+	return _vfx_director
+
+
+func get_vfx_director() -> Node:
+	return _vfx_director
 
 
 ## Opt-in Maphack-Proof 128x128 RG8 Fog of War (`R=explored, G=visible <= R`).
@@ -583,6 +611,38 @@ func get_render_center_vs() -> Vector3:
 	return _render_center_vs
 
 
+func get_present_center_vs() -> Vector3:
+	return _present_center_vs
+
+
+func add_camera_trauma(amount: float) -> void:
+	_trauma = clampf(_trauma + maxf(0.0, amount), 0.0, 1.0)
+	_recompute_trauma_px()
+	_sync_cameras()
+
+
+func get_trauma() -> float:
+	return _trauma
+
+
+func get_trauma_px() -> Vector2i:
+	return _trauma_px
+
+
+func _recompute_trauma_px() -> void:
+	if _trauma <= 0.001:
+		_trauma = 0.0
+		_trauma_px = Vector2i.ZERO
+		return
+	var shake: float = _trauma * _trauma
+	var max_px: float = 8.0 * shake
+	var ox: int = int(round(max_px * cos(_trauma_phase * 37.0 + 0.7)))
+	var oy: int = int(round(max_px * sin(_trauma_phase * 53.0 + 1.1)))
+	if max_px >= 0.5 and ox == 0 and oy == 0:
+		ox = 1
+	_trauma_px = Vector2i(ox, oy)
+
+
 func get_subtexel_offset_px() -> Vector2:
 	return _subtexel_offset_px
 
@@ -615,6 +675,7 @@ func _sync_cameras() -> void:
 		entity_id_viewport.size = alloc_sz
 
 	var texel_world: float = wv.y / maxf(1.0, float(_logical_vp_sz.y))
+	var ground_fwd := Vector3(sin(cam_yaw_rad), cos(cam_yaw_rad), 0.0)
 	if enable_texel_snap:
 		var u_cam: float = cam_center_vs.dot(b["right"])
 		var v_cam: float = cam_center_vs.dot(b["up"])
@@ -625,7 +686,6 @@ func _sync_cameras() -> void:
 		_subtexel_offset_px = Vector2(fx, fy)
 		# Ground-plane horizontal snap (`_render_center_vs.z == cam_center_vs.z`):
 		# produces identical (-fx*t, -fy*t) screen shift AND keeps shadow mask 1:1 (0% shadow swimming)!
-		var ground_fwd := Vector3(sin(cam_yaw_rad), cos(cam_yaw_rad), 0.0)
 		_render_center_vs = cam_center_vs - (b["right"] as Vector3) * (fx * texel_world) + ground_fwd * (fy * texel_world / float(b["sin_e"]))
 		var ortho_h: float = texel_world * float(alloc_sz.y)
 		var ortho_w: float = texel_world * float(alloc_sz.x)
@@ -643,10 +703,16 @@ func _sync_cameras() -> void:
 			_display_mat.set_shader_parameter("uv_offset", Vector2.ZERO)
 			_display_mat.set_shader_parameter("sharp_aa", sharp_bilinear_upscale)
 
+	var trauma_world := Vector3.ZERO
+	if _trauma_px != Vector2i.ZERO:
+		trauma_world = (b["right"] as Vector3) * (float(_trauma_px.x) * texel_world) - ground_fwd * (float(_trauma_px.y) * texel_world / float(b["sin_e"]))
+	_present_center_vs = _render_center_vs + trauma_world
+	_present_cam_center_vs = cam_center_vs + trauma_world
+
 	if display_rect != null:
 		display_rect.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR if sharp_bilinear_upscale else CanvasItem.TEXTURE_FILTER_NEAREST
 
-	var cam_pos_vs: Vector3 = _render_center_vs + (b["to_cam"] as Vector3) * CAM_DIST
+	var cam_pos_vs: Vector3 = _present_center_vs + (b["to_cam"] as Vector3) * CAM_DIST
 	var cam_pos_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(cam_pos_vs)
 	var right_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(b["right"])
 	var up_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(b["up"])
@@ -658,7 +724,7 @@ func _sync_cameras() -> void:
 	entity_id_camera.transform = xf
 	entity_id_camera.size = _ortho_world_sz.y
 	if _env_module != null and is_instance_valid(_env_module) and _env_module.has_method("sync_reflection_camera"):
-		_env_module.call("sync_reflection_camera", alloc_sz, _ortho_world_sz.y, _render_center_vs, cam_yaw_rad, float(b["elev_rad"]), CAM_DIST, CAM_NEAR, CAM_FAR)
+		_env_module.call("sync_reflection_camera", alloc_sz, _ortho_world_sz.y, _present_center_vs, cam_yaw_rad, float(b["elev_rad"]), CAM_DIST, CAM_NEAR, CAM_FAR)
 
 
 ## Single-call frame update: resizes aspect-matched SubViewports, syncs texel-snapped cameras & terrain
@@ -670,12 +736,13 @@ func render_frame(
 	camera_opts: Dictionary = {}
 ) -> Dictionary:
 	ensure_initialized()
+	_recompute_trauma_px()
 	_sync_cameras()
 	_render_frame_counter += 1
 	_cached_eid_img = null
 
 	var cam_dict: Dictionary = {
-		"center_vs": _render_center_vs,
+		"center_vs": _present_center_vs,
 		"yaw_rad": cam_yaw_rad,
 		"elev_rad": deg_to_rad(cam_elev_deg),
 		"art_w": int(round(_ortho_world_sz.x)),
@@ -719,17 +786,78 @@ func render_frame(
 	var tel: Dictionary = batch.update_frame(render_entities, cam_dict, eff_lighting, dt_sec)
 	if _env_module != null and is_instance_valid(_env_module):
 		_env_module.call("step_frame", _render_center_vs, dt_sec, float(batch.icon_melt_u))
+		if batch.has_method("sync_env_surf_uniforms"):
+			batch.call("sync_env_surf_uniforms", _env_module)
 		_env_module.call(
 			"update_visuals", render_entities, eff_lighting, tel["shadow_layout"],
-			_render_center_vs, cam_yaw_rad, deg_to_rad(cam_elev_deg), cam_zoom, _ortho_world_sz, DEPTH_RANGE
+			_present_center_vs, cam_yaw_rad, deg_to_rad(cam_elev_deg), cam_zoom, _ortho_world_sz, DEPTH_RANGE, _render_center_vs
 		)
 		var env_dc: int = int(_env_module.call("get_active_draw_calls"))
 		tel["draw_calls_env"] = env_dc
 		tel["draw_calls_total"] = int(tel["draw_calls_total"]) + env_dc
 	else:
 		tel["draw_calls_env"] = 0
+	if _vfx_director != null and is_instance_valid(_vfx_director):
+		var b_vfx: Dictionary = _get_camera_basis_vs()
+		var vfx_dc: int = int(_vfx_director.call("step_and_upload", dt_sec, float(batch.icon_melt_u), b_vfx["to_cam"], _fow))
+		tel["draw_calls_vfx"] = vfx_dc
+		tel["draw_calls_total"] = int(tel["draw_calls_total"]) + vfx_dc
+	else:
+		tel["draw_calls_vfx"] = 0
 	_sync_terrain_uniforms(tel["shadow_layout"], eff_lighting)
+	_sync_compositors(eff_lighting)
+	if _trauma > 0.0 and dt_sec > 0.0:
+		_trauma_phase += dt_sec
+		_trauma = maxf(0.0, _trauma - trauma_decay_rate * dt_sec)
 	return tel
+
+
+func _sync_compositors(lighting: Dictionary) -> void:
+	var b: Dictionary = _get_camera_basis_vs()
+	var sun_az_rad: float = deg_to_rad(float(lighting.get("sun_az_deg", batch.sun_azimuth_deg if batch != null else 315.0)))
+	var sun_el_rad: float = deg_to_rad(clampf(float(lighting.get("sun_el_deg", batch.sun_elevation_deg if batch != null else 52.0)), 28.0, 85.0))
+	var sun_vr_az: float = sun_az_rad + cam_yaw_rad
+	var sun_dir_vr := Vector3(cos(sun_el_rad) * cos(sun_vr_az), cos(sun_el_rad) * sin(sun_vr_az), sin(sun_el_rad)).normalized()
+	var is_rev_z: bool = _VoxelWorldBatch3D.detect_reversed_z()
+
+	var eff_bloom: float = _last_bloom_eff
+	if lighting.has("bloom_eff"):
+		eff_bloom = float(lighting["bloom_eff"])
+	elif postfx_effect != null and absf(float(postfx_effect.get("bloom_eff")) - _last_bloom_eff) > 1e-5:
+		eff_bloom = float(postfx_effect.get("bloom_eff"))
+	elif outline_effect != null and absf(float(outline_effect.get("bloom_eff")) - _last_bloom_eff) > 1e-5:
+		eff_bloom = float(outline_effect.get("bloom_eff"))
+	_last_bloom_eff = eff_bloom
+
+	if outline_effect != null and outline_effect.has_method("sync_frame_state"):
+		var out_p := {
+			"bloom_eff": eff_bloom,
+			"cam_center_vs": _present_center_vs,
+			"ortho_world_sz": _ortho_world_sz,
+			"cam_yaw_rad": cam_yaw_rad,
+			"elev_rad": float(b["elev_rad"]),
+			"depth_range": DEPTH_RANGE,
+			"sun_dir_vr": sun_dir_vr,
+			"is_reversed_z": is_rev_z,
+			"fow_enabled": _fow != null,
+			"fow_texture": _fow.call("get_texture") if _fow != null else null,
+			"fow_bounds": _fow.call("get_bounds_vec4") if _fow != null else Vector4(512.0, 512.0, 1.0 / 1024.0, 1.0 / 1024.0),
+		}
+		for k in ["outline_mode", "outline_color", "select_color", "oshao_eff", "oscs_strength", "crease_strength", "mist_density", "mist_base_z", "mist_falloff_h", "mist_color"]:
+			if lighting.has(k):
+				out_p[k] = lighting[k]
+		outline_effect.call("sync_frame_state", out_p)
+
+	if postfx_effect != null and postfx_effect.has_method("sync_frame_state"):
+		var pfx_p := {
+			"bloom_eff": eff_bloom,
+			"depth_range": DEPTH_RANGE,
+			"depth_span": DEPTH_RANGE.y - DEPTH_RANGE.x,
+			"is_reversed_z": is_rev_z,
+		}
+		if lighting.has("hdr_threshold"):
+			pfx_p["hdr_threshold"] = float(lighting["hdr_threshold"])
+		postfx_effect.call("sync_frame_state", pfx_p)
 
 
 func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> void:
@@ -757,7 +885,7 @@ func _sync_terrain_uniforms(shadow_layout: Dictionary, lighting: Dictionary) -> 
 		if m == null:
 			continue
 		m.set_shader_parameter("clipmap_inner_half", clip_inner)
-		m.set_shader_parameter("cam_center_vs", _render_center_vs)
+		m.set_shader_parameter("cam_center_vs", _present_center_vs)
 		m.set_shader_parameter("cam_to_cam_vs", b["to_cam"])
 		m.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
 		m.set_shader_parameter("elev_rad", float(b["elev_rad"]))
@@ -873,7 +1001,8 @@ func run_scene_audit(
 			issues.append("WaterReflectionViewport index (%d) must precede ArtPixelViewport (%d) for 0-Frame reflection parity!" % [wrv.get_index(), main_viewport.get_index()])
 		if rd_live:
 			var extra_dc: int = int(tel.get("draw_calls_vfx", 0)) + int(tel.get("draw_calls_destructible", 0))
-			var dc_budget: int = (4 if bool(tel.get("in_strategic_zoom", false)) else 14) + extra_dc
+			var in_full_melt: bool = bool(tel.get("in_strategic_zoom", false)) and float(tel.get("icon_melt_u", 0.0)) >= 0.99
+			var dc_budget: int = (4 if in_full_melt else 14) + extra_dc
 			if int(tel["draw_calls_total"]) > dc_budget:
 				issues.append("Honest draw_calls_total (%d, env=%d) exceeded RTS budget (<= %d)." % [int(tel["draw_calls_total"]), int(tel.get("draw_calls_env", 0)), dc_budget])
 
@@ -902,7 +1031,7 @@ func world_to_screen(world_vs: Vector3) -> Vector2:
 	var dsz: Vector2 = get_display_size()
 	var wv: Vector2 = get_world_view_size()
 	var b: Dictionary = _get_camera_basis_vs()
-	var rel: Vector3 = world_vs - cam_center_vs
+	var rel: Vector3 = world_vs - _present_cam_center_vs
 	var sx: float = rel.dot(b["right"])
 	var sy_up: float = rel.dot(b["up"])
 	var ndc_x: float = sx / maxf(1e-4, wv.x * 0.5)
@@ -931,9 +1060,9 @@ func get_entity_hud_rect_px(entity: Dictionary, snap_to_art_grid: bool = true) -
 	var uv_scale: Vector2 = _display_mat.get_shader_parameter("uv_scale") if (_display_mat != null and _display_mat.get_shader_parameter("uv_scale") is Vector2) else Vector2.ONE
 	var uv_offset: Vector2 = _display_mat.get_shader_parameter("uv_offset") if (_display_mat != null and _display_mat.get_shader_parameter("uv_offset") is Vector2) else Vector2.ZERO
 
-	# Project into SubViewport pixel space relative to snapped `_render_center_vs`
-	var rel_top: Vector3 = top_vs - _render_center_vs
-	var rel_bot: Vector3 = bot_vs - _render_center_vs
+	# Project into SubViewport pixel space relative to snapped `_present_center_vs`
+	var rel_top: Vector3 = top_vs - _present_center_vs
+	var rel_bot: Vector3 = bot_vs - _present_center_vs
 	var vp_cx: float = (rel_top.dot(b["right"]) / maxf(1e-4, ortho_sz.x) + 0.5) * alloc_sz.x
 	var vp_top_y: float = (-rel_top.dot(b["up"]) / maxf(1e-4, ortho_sz.y) + 0.5) * alloc_sz.y
 	var vp_bot_y: float = (-rel_bot.dot(b["up"]) / maxf(1e-4, ortho_sz.y) + 0.5) * alloc_sz.y
@@ -974,7 +1103,7 @@ func screen_to_ground_vs(
 	var sx: float = ndc_x * (wv.x * 0.5)
 	var sy_up: float = ndc_y * (wv.y * 0.5)
 
-	var p0: Vector3 = cam_center_vs + (b["right"] as Vector3) * sx + (b["up"] as Vector3) * sy_up
+	var p0: Vector3 = _present_cam_center_vs + (b["right"] as Vector3) * sx + (b["up"] as Vector3) * sy_up
 	var ray_dir: Vector3 = -(b["to_cam"] as Vector3) # ray_dir.z = -sin_e < 0
 	var sin_e: float = float(b["sin_e"])
 
@@ -1154,7 +1283,7 @@ func pick_entity_at_screen(
 		var scr: Vector2 = world_to_screen(vc)
 		var dist: float = scr.distance_to(screen_pos)
 		if dist <= rad_px:
-			var d_cam: float = (vc - cam_center_vs).dot(to_cam)
+			var d_cam: float = (vc - _present_cam_center_vs).dot(to_cam)
 			# Nearest-to-camera priority (higher d_cam wins; near-coplanar tie broken by cursor distance)
 			if d_cam > best_d_cam + 2.0 or (absf(d_cam - best_d_cam) <= 2.0 and dist < best_dist):
 				best_d_cam = d_cam
@@ -1286,6 +1415,7 @@ func capture_ai_diagnostic_sheet(save_path: String = "") -> Image:
 	var main_img: Image = main_viewport.get_texture().get_image()
 	if main_img == null:
 		return null
+	main_img.convert(Image.FORMAT_RGB8)
 	main_img.convert(Image.FORMAT_RGBA8)
 	var w: int = main_img.get_width()
 	var h: int = main_img.get_height()

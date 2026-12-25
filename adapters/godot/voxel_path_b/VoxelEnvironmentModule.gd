@@ -502,6 +502,12 @@ func get_toroidal_origin() -> Vector2i:
 	return _toroidal_origin
 
 
+func get_wind_vector() -> Vector2:
+	if _env_sleeping or grass_wind_dir.length_squared() < 1e-6:
+		return Vector2.ZERO
+	return grass_wind_dir * (0.28 + 0.18 * sin(_sim_time_sec * 2.1))
+
+
 func set_water_config(level_z: float, enable_reflections: bool = true) -> void:
 	water_level_z = level_z
 	water_enabled = level_z > -900.0
@@ -987,15 +993,17 @@ func update_visuals(
 	entities: Array,
 	lighting: Dictionary,
 	shadow_layout: Dictionary,
-	render_center_vs: Vector3,
+	present_center_vs: Vector3,
 	cam_yaw_rad: float,
 	elev_rad: float,
 	cam_zoom: float,
 	ortho_world_sz: Vector2,
-	depth_range: Vector2
+	depth_range: Vector2,
+	sim_center_vs: Vector3 = Vector3(1e30, 1e30, 1e30)
 ) -> void:
 	if rig == null:
 		return
+	var eff_sim_center_vs: Vector3 = sim_center_vs if sim_center_vs.x < 1e20 else present_center_vs
 	var ready: bool = is_rd_ready()
 	var htex: Texture2D = terrain.call("get_height_texture") if (terrain != null and terrain.has_method("get_height_texture")) else null
 	var ginfo: Dictionary = terrain.call("get_terrain_grid_info") if (terrain != null and terrain.has_method("get_terrain_grid_info")) else {}
@@ -1027,7 +1035,7 @@ func update_visuals(
 		water_id_mirror.visible = show_water
 		if show_water:
 			_dc_water = 1
-			var w_pos_gd := Vector3(render_center_vs.x, water_level_z, render_center_vs.y)
+			var w_pos_gd := Vector3(present_center_vs.x, water_level_z, present_center_vs.y)
 			water_mesh_inst.position = w_pos_gd
 			water_id_mirror.position = w_pos_gd
 			for m in [_water_mat, _water_id_mat]:
@@ -1044,12 +1052,11 @@ func update_visuals(
 					m.set_shader_parameter("env_wave_tex", _wave_wrapper)
 				m.set_shader_parameter("env_window_params", win_params)
 				m.set_shader_parameter("env_time_sec", _sim_time_sec)
-				m.set_shader_parameter("cam_center_vs", render_center_vs)
+				m.set_shader_parameter("cam_center_vs", present_center_vs)
 				m.set_shader_parameter("cam_to_cam_vs", cam_to_cam_vs)
 				m.set_shader_parameter("depth_range", depth_range)
 			if _water_mat != null:
 				_water_mat.set_shader_parameter("reflections_enabled", show_refl)
-				_water_mat.set_shader_parameter("cam_center_vs", render_center_vs)
 				_water_mat.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
 				_water_mat.set_shader_parameter("elev_rad", elev_rad)
 				_water_mat.set_shader_parameter("sun_dir_vr", sun_dir_vr)
@@ -1067,7 +1074,7 @@ func update_visuals(
 	if water_reflection_viewport != null:
 		if show_refl:
 			var refl_cam_dict := {
-				"center_vs": Vector3(render_center_vs.x, render_center_vs.y, 2.0 * water_level_z - render_center_vs.z),
+				"center_vs": Vector3(present_center_vs.x, present_center_vs.y, 2.0 * water_level_z - present_center_vs.z),
 				"yaw_rad": cam_yaw_rad,
 				"elev_rad": elev_rad,
 				"art_w": int(round(ortho_world_sz.x)),
@@ -1091,8 +1098,8 @@ func update_visuals(
 		if show_grass:
 			_dc_grass = 1
 			# Snap grass patch strictly to HeightMapTerrain's 8-vox vertex grid -> 0 vertex swim & 0 chord dip!
-			var snap_x: float = round(render_center_vs.x / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
-			var snap_y: float = round(render_center_vs.y / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
+			var snap_x: float = round(eff_sim_center_vs.x / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
+			var snap_y: float = round(eff_sim_center_vs.y / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
 			grass_mmi.position = Vector3(snap_x, 0.0, snap_y)
 			if grass_id_mirror != null:
 				grass_id_mirror.position = grass_mmi.position
@@ -1108,10 +1115,7 @@ func update_visuals(
 					m.set_shader_parameter("env_surf_tex", _surf_wrapper)
 				m.set_shader_parameter("env_window_params", win_params)
 				m.set_shader_parameter("env_time_sec", _sim_time_sec)
-				m.set_shader_parameter("cam_center_vs", render_center_vs)
-				m.set_shader_parameter("cam_to_cam_vs", cam_to_cam_vs)
-				m.set_shader_parameter("depth_range", depth_range)
-				m.set_shader_parameter("cam_center_vs", render_center_vs)
+				m.set_shader_parameter("cam_center_vs", present_center_vs)
 				m.set_shader_parameter("cam_to_cam_vs", cam_to_cam_vs)
 				m.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
 				m.set_shader_parameter("elev_rad", elev_rad)
@@ -1176,13 +1180,14 @@ func update_visuals(
 			_particle_mat.set_shader_parameter("particles_ready", true)
 			_particle_mat.set_shader_parameter("particle_pos_tex", _part_pos_wrapper)
 			_particle_mat.set_shader_parameter("particle_vel_tex", _part_vel_wrapper)
-			_particle_mat.set_shader_parameter("cam_center_vs", render_center_vs)
+			_particle_mat.set_shader_parameter("cam_center_vs", present_center_vs)
 			_particle_mat.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
 			_particle_mat.set_shader_parameter("elev_rad", elev_rad)
 			_particle_mat.set_shader_parameter("sun_dir_vr", sun_dir_vr)
 			_particle_mat.set_shader_parameter("sun_color", sun_col)
 			_particle_mat.set_shader_parameter("ambient_color", amb_col)
 			_particle_mat.set_shader_parameter("shadow_strength", eff_shd)
+			_particle_mat.set_shader_parameter("hdr_emissive_gain", float(lighting.get("hdr_emissive_gain", 0.85)))
 			_particle_mat.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
 			_particle_mat.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
 			if shd_tex != null and shd_tex.texture_rd_rid.is_valid():

@@ -22,6 +22,7 @@ uniform vec4 shadow_uv_xform = vec4(0.002, 0.003, 0.5, 0.5);
 
 uniform int shading_bands = 0;
 uniform float hue_shift_strength = 0.0;
+uniform float hdr_emissive_gain = 0.85;
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
@@ -150,8 +151,10 @@ void fragment() {
 		}
 	}
 	if (v_emissive > 0.5) {
-		// Self-lit glowing battle ember / spark (immune to shadows & dusk dimming!)
-		ALBEDO = clamp(v_rgb * 1.25, 0.0, 1.0);
+		// Peak-normalized HDR battle ember / spark (> 1.02 triggers Bilateral Bloom cleanly without accidental clamping!)
+		float pk = max(v_rgb.r, max(v_rgb.g, v_rgb.b));
+		vec3 norm_c = (pk > 1e-4) ? (v_rgb / pk) : vec3(0.0);
+		ALBEDO = norm_c * (1.0 + max(0.0, hdr_emissive_gain) * 0.65);
 	} else {
 		float c_cam = cos(cam_yaw_rad);
 		float s_cam = sin(cam_yaw_rad);

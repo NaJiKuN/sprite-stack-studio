@@ -70,6 +70,10 @@ var _entity_fx_dirty: bool = false
 var _entity_fx_written_slots: Dictionary = {} # slot10 -> true (cleared lazily to 0 when FX ends!)
 var _fx_slot_last_frame: Dictionary = {} # slot10 -> _frame_counter (deduplicates update_water_reflections!)
 var _last_water_level_z: float = -999.0
+var _env_surf_tex: Texture2D = null
+var _env_surf_enabled: bool = false
+var _env_window_params: Vector4 = Vector4(-512.0, -512.0, 0.0, 0.0)
+var _prewarmed_elastic_keys: Dictionary = {}
 
 var _raymarch_shader: Shader = null
 var _impostor_shader: Shader = null
@@ -151,7 +155,7 @@ static func _resolve_status_fx(ent: Dictionary) -> Dictionary:
 	return {"mode": clampi(mode, 0, 15), "inten": inten, "col": col}
 
 
-func _write_entity_fx_for_slot(slot10: int, ent: Dictionary, terrain_node: Variant = null, decoded: Dictionary = {}, sc_override: float = -1.0) -> void:
+func _write_entity_fx_for_slot(slot10: int, ent: Dictionary, terrain_node: Variant = null, decoded: Dictionary = {}, sc_override: float = -1.0, flex_q: int = 0, H_q: int = 0) -> void:
 	if slot10 <= 0 or slot10 >= ENTITY_ID_BLUEPRINT_VALID_SLOT:
 		return
 	if int(_fx_slot_last_frame.get(slot10, -1)) == _frame_counter:
@@ -164,6 +168,8 @@ func _write_entity_fx_for_slot(slot10: int, ent: Dictionary, terrain_node: Varia
 	var st_fx: Dictionary = _resolve_status_fx(ent)
 	var pat_m: int = int(st_fx["mode"])
 	var pat_i: int = int(round(float(st_fx["inten"]) * 15.0))
+	var fq: int = clampi(flex_q, 0, 7)
+	var hq: int = clampi(H_q, 1, 255) if fq > 0 else 0
 	var is_wet: bool = false
 	if (not bool(ent.get("is_static_building", false))) and terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("is_flooded"):
 		var wz_raw = terrain_node.get("water_level_z")
@@ -188,13 +194,13 @@ func _write_entity_fx_for_slot(slot10: int, ent: Dictionary, terrain_node: Varia
 					if p_probe.z <= water_z + 1.2 or ((not on_platform) and rp_pos.z <= water_z + 2.0 and th_p < water_z):
 						is_wet = true
 						break
-	var has_fx: bool = (hf > 0.004) or (st > 0.004) or (pat_m > 0 and pat_i > 0) or is_wet
+	var has_fx: bool = (hf > 0.004) or (st > 0.004) or (pat_m > 0 and pat_i > 0) or is_wet or (fq > 0)
 	if has_fx:
-		var flags_b: int = (1 if pat_m == 1 else 0) | (2 if is_wet else 0)
+		var flags_b: int = (1 if pat_m == 1 else 0) | (2 if is_wet else 0) | ((fq & 7) << 2)
 		var b_byte: int = (pat_m & 15) | ((pat_i & 15) << 4)
 		var c0 := Color(hf, st, float(b_byte) / 255.0, float(flags_b) / 255.0)
 		var tc: Color = st_fx["col"]
-		var c1 := Color(tc.r, tc.g, tc.b, 0.0)
+		var c1 := Color(tc.r, tc.g, tc.b, float(hq) / 255.0)
 		_entity_fx_img.set_pixel(slot10, 0, c0)
 		_entity_fx_img.set_pixel(slot10, 1, c1)
 		_entity_fx_written_slots[slot10] = true
@@ -605,7 +611,7 @@ static func push_multimesh_buffer_20f(mm: MultiMesh, count: int, buf: PackedFloa
 ## Compute strict integer local centering offset `c_loc = floor(center(frame_bounds[f]) - pivot)`
 ## so small/animated parts (trooper, gun barrels) pack 100% into the 32 px slab tier with 0.0000 DEPTH drift!
 ## Forced to Vector3.ZERO for spinning rotors so the rotor_blur disc never shifts off its shaft.
-static func compute_part_frame_c_loc(p: Dictionary, can_dz: float, frame_idx: int = 0, use_rotor_sweep: bool = false) -> Vector3:
+static func compute_part_frame_c_loc(p: Dictionary, can_dz: float, frame_idx: int = 0, use_rotor_sweep: bool = false, is_elastic: bool = false) -> Vector3:
 	if use_rotor_sweep:
 		return Vector3.ZERO
 	var gsz: Vector3i = p["grid_size"]
@@ -614,6 +620,9 @@ static func compute_part_frame_c_loc(p: Dictionary, can_dz: float, frame_idx: in
 	var fb: Array = [0, 0, 0, gsz.x, gsz.y, gsz.z]
 	if frame_idx >= 0 and frame_idx < fbounds.size():
 		fb = fbounds[frame_idx]
+	if is_elastic:
+		var h_phys: float = float(int(fb[5]) - int(fb[2])) * can_dz
+		return Vector3(0.0, 0.0, floor(0.5 * h_phys))
 	var cx: float = 0.5 * float(int(fb[0]) + int(fb[3]))
 	var cy: float = 0.5 * float(int(fb[1]) + int(fb[4]))
 	var cz: float = 0.5 * float(int(fb[2]) + int(fb[5])) * can_dz
@@ -629,7 +638,7 @@ static func build_part_frame_c_loc_array(p: Dictionary, can_dz: float, use_rotor
 	return arr
 
 
-static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: float, elev_rad: float, use_rotor_sweep: bool = false, frame_idx: int = 0) -> Dictionary:
+static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: float, elev_rad: float, use_rotor_sweep: bool = false, frame_idx: int = 0, is_elastic: bool = false) -> Dictionary:
 	var gsz: Vector3i = p["grid_size"]
 	var piv: Vector3 = p["pivot_xyz"]
 	var sin_e: float = sin(elev_rad)
@@ -651,7 +660,7 @@ static func compute_impostor_bounds(p: Dictionary, can_dz: float, rel_yaw_rad: f
 	var fb: Array = [0, 0, 0, gsz.x, gsz.y, gsz.z]
 	if frame_idx >= 0 and frame_idx < fbounds.size():
 		fb = fbounds[frame_idx]
-	var c_loc: Vector3 = compute_part_frame_c_loc(p, can_dz, frame_idx, false)
+	var c_loc: Vector3 = compute_part_frame_c_loc(p, can_dz, frame_idx, false, is_elastic)
 	var cy: float = cos(rel_yaw_rad)
 	var sy: float = sin(rel_yaw_rad)
 	var xs: Array[float] = [float(int(fb[0])) - piv.x - c_loc.x, float(int(fb[3])) - piv.x - c_loc.x]
@@ -833,6 +842,13 @@ func _ensure_impostor_page_batch(page_id: int, page: Dictionary) -> void:
 	if rd_baker != null and rd_baker.is_rd_available():
 		mat.set_shader_parameter("shadow_mask_tex", rd_baker.get_shadow_mask_texture())
 	mat.set_shader_parameter("u_reversed_z", _is_reversed_z)
+	mat.set_shader_parameter("env_surf_enabled", _env_surf_enabled)
+	mat.set_shader_parameter("env_window_params", _env_window_params)
+	if _env_surf_tex != null:
+		mat.set_shader_parameter("env_surf_tex", _env_surf_tex)
+	if _entity_fx_tex != null:
+		mat.set_shader_parameter("has_entity_fx_tex", true)
+		mat.set_shader_parameter("entity_fx_tex", _entity_fx_tex)
 	# Sync default 16-entry MaterialLUT onto impostor pages from first registered asset
 	for a in _assets.values():
 		var ml: Array = a.get("material_lut", [])
@@ -863,6 +879,13 @@ func _ensure_impostor_page_batch(page_id: int, page: Dictionary) -> void:
 		mat_id.shader = _entity_id_shader
 		mat_id.set_shader_parameter("is_impostor", true)
 		mat_id.set_shader_parameter("u_reversed_z", _is_reversed_z)
+		mat_id.set_shader_parameter("env_surf_enabled", _env_surf_enabled)
+		mat_id.set_shader_parameter("env_window_params", _env_window_params)
+		if _env_surf_tex != null:
+			mat_id.set_shader_parameter("env_surf_tex", _env_surf_tex)
+		if _entity_fx_tex != null:
+			mat_id.set_shader_parameter("has_entity_fx_tex", true)
+			mat_id.set_shader_parameter("entity_fx_tex", _entity_fx_tex)
 		if page.has("tex0"):
 			mat_id.set_shader_parameter("atlas_tex0", page["tex0"])
 			mat_id.set_shader_parameter("atlas_tex1", page["tex1"])
@@ -1192,6 +1215,10 @@ func reload_vsvox_asset(asset_id: String, path: String) -> Dictionary:
 
 	impostor_lru.invalidate_prefix("imp|%s|" % asset_id)
 	shadow_lru.invalidate_prefix("shd|%s|" % asset_id)
+	var el_pref := "%s|" % asset_id
+	for ek in _prewarmed_elastic_keys.keys():
+		if str(ek).begins_with(el_pref):
+			_prewarmed_elastic_keys.erase(ek)
 	# Clear pending miss trackers & handback states for reloaded parts
 	var to_drop_miss: Array = []
 	var imp_pref := "imp|%s|" % asset_id
@@ -1368,6 +1395,72 @@ func prewarm_clip(asset_id: String, clip_name: String, elev_deg: float = -1.0, f
 		rd_baker.flush_render_thread()
 	impostor_lru.max_bake_cells_per_frame = old_cap
 	impostor_lru.max_bake_ms_per_frame = old_ms
+	return baked
+
+
+## Prewarm all 16 facings for an IHES elastic prop (`n_facings = 16`, `c_loc = (0, 0, floor(0.5*H))`)
+## so camera rotation never triggers OBB fallback or turn bake misses.
+func prewarm_elastic_prop(asset_id: String, elev_deg: float = -1.0, frame_idx: int = 0, flush_immediately: bool = true) -> int:
+	if not _assets.has(asset_id):
+		return 0
+	var decoded: Dictionary = _assets[asset_id]
+	var parts: Array = decoded.get("parts", [])
+	if parts.size() != 1:
+		return 0
+	var p: Dictionary = parts[0]
+	var gsz: Vector3i = p["grid_size"]
+	var p_fc: int = maxi(1, int(p.get("frame_count", 1)))
+	var f_idx: int = posmod(frame_idx, p_fc)
+	var use_elev_deg: float = elev_deg if elev_deg > 0.0 else camera_elevation_deg
+	var elev_rad: float = deg_to_rad(use_elev_deg)
+	var can_dz: float = float(decoded.get("canonical_dz", 1.0))
+	var old_cap: int = impostor_lru.max_bake_cells_per_frame
+	var old_ms: float = impostor_lru.max_bake_ms_per_frame
+	var old_baked_cells: int = int(impostor_lru._frame_baked_cells)
+	var old_bake_ms: float = float(impostor_lru._frame_bake_ms)
+	impostor_lru.max_bake_cells_per_frame = 2048
+	impostor_lru.max_bake_ms_per_frame = 1000.0
+	var baked: int = 0
+	for fi in range(16):
+		var snapped_rad: float = float(fi) * (TAU / 16.0)
+		var imp_key: String = _VoxelAtlasLRU.make_impostor_key(asset_id, str(p["id"]), fi, use_elev_deg, f_idx) + "|el"
+		if impostor_lru.peek(imp_key) != null:
+			continue
+		var ib: Dictionary = compute_impostor_bounds(p, can_dz, snapped_rad, elev_rad, false, f_idx, true)
+		var acq: Dictionary = impostor_lru.acquire(imp_key, float(ib["cell_w"]), float(ib["cell_h"]))
+		if str(acq["status"]) == "bake_now":
+			var slot: Dictionary = acq["slot"]
+			var c_loc: Vector3 = ib["c_loc"]
+			slot["center_offset_x"] = float(ib["center_x"])
+			slot["center_offset_y"] = float(ib["center_y"])
+			slot["z_min_phys"] = Z_LOCAL_BIAS
+			slot["c_loc"] = c_loc
+			impostor_lru.record_bake_duration(0.05)
+			baked += 1
+			if rd_baker != null and rd_baker.is_rd_available() and p["grid_tex3d"] != null:
+				var piv_bake: Vector3 = (p["pivot_xyz"] as Vector3) + Vector3(c_loc.x, c_loc.y, c_loc.z / maxf(1e-4, can_dz))
+				var page_h: Dictionary = impostor_lru.pages[int(slot["page_id"])]["gpu_handle"]
+				rd_baker.queue_impostor_bake({
+					"page": page_h,
+					"grid_tex3d_rid": (p["grid_tex3d"] as Texture3D).get_rid(),
+					"skin0_rid": (p["skin_tex0"] as Texture2D).get_rid(),
+					"skin1_rid": (p["skin_tex1"] as Texture2D).get_rid(),
+					"grid_size": gsz, "grid_mode": int(p["grid_mode"]),
+					"frame_z_offset": f_idx * gsz.z,
+					"pivot_xyz": piv_bake, "canonical_dz": can_dz,
+					"slot_x": int(slot["x"]), "slot_y": int(slot["y"]),
+					"cell_w": int(slot["cell_w"]), "cell_h": int(slot["cell_h"]),
+					"center_x": float(ib["center_x"]), "center_y": float(ib["center_y"]),
+					"z_min_local": float(slot["z_min_phys"]),
+					"elev_rad": elev_rad, "rel_yaw_rad": snapped_rad,
+					"interior_rgb": p.get("interior_rgb", Color(0.28, 0.30, 0.33, 1.0)),
+				})
+	if flush_immediately and rd_baker != null and rd_baker.is_rd_available() and baked > 0:
+		rd_baker.flush_render_thread()
+	impostor_lru.max_bake_cells_per_frame = old_cap
+	impostor_lru.max_bake_ms_per_frame = old_ms
+	impostor_lru._frame_baked_cells = old_baked_cells
+	impostor_lru._frame_bake_ms = old_bake_ms
 	return baked
 
 
@@ -2013,6 +2106,28 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		var is_blueprint: bool = (bp_mode == "valid" or bp_mode == "invalid")
 		var ent_stealth: float = clampf(float(ent.get("stealth_dither", 0.0)), 0.0, 1.0)
 		var hier: Array[Dictionary] = resolve_hierarchy_6dof(decoded, ent)
+		var ent_flex_q: int = 0
+		var ent_H_q: int = 0
+		var ent_H_phys: float = 0.0
+		if (not is_blueprint) and ent.has("elastic_flex") and float(ent.get("elastic_flex", 0.0)) > 0.001:
+			var valid_elastic: bool = false
+			if hier.size() == 1:
+				var p0: Dictionary = hier[0]["part"]
+				var f0: int = int(hier[0].get("frame_idx", 0))
+				var gsz0: Vector3i = p0["grid_size"]
+				var piv0: Vector3 = p0["pivot_xyz"]
+				var fbs0: Array = p0.get("frame_bounds", [])
+				var fb0: Array = fbs0[f0] if (f0 >= 0 and f0 < fbs0.size()) else [0, 0, 0, gsz0.x, gsz0.y, gsz0.z]
+				if int(fb0[2]) == 0 and absf(piv0.z) <= 1e-4:
+					valid_elastic = true
+					ent_flex_q = clampi(int(round(clampf(float(ent["elastic_flex"]), 0.0, 1.0) * 7.0)), 0, 7)
+					ent_H_phys = float(int(fb0[5]) - int(fb0[2])) * can_dz
+					ent_H_q = clampi(int(round(2.0 * ent_H_phys)), 1, 255)
+			if not valid_elastic:
+				_warn_once("elastic_flex|" + aid, "elastic_flex on '%s' requires single-part ground-rooted prop (hier.size()==1, fb[2]==0, piv.z==0); treating as rigid." % aid)
+				ent_flex_q = 0
+				ent_H_q = 0
+		var is_elastic_prop: bool = ent_flex_q > 0
 		for hi in range(hier.size()):
 			var node: Dictionary = hier[hi]
 			var p: Dictionary = node["part"]
@@ -2029,6 +2144,10 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var rad: float = 0.5 * Vector3(eff_xy_ext, eff_xy_ext, float(gsz.z) * can_dz).length() * sc
 			var cell_hw: float = 0.5 * (eff_xy_ext + 4.0) * sc
 			var cell_hh: float = 0.5 * (eff_xy_ext * sin_e + float(gsz.z) * can_dz * cos_e + 6.0) * sc
+			if is_elastic_prop:
+				rad += 8.0 * sc
+				cell_hw += 8.0 * sc
+				cell_hh += 8.0 * sc
 
 			# Shadow Pass sunward frustum culling + Sun-Relative R8 Shadow Atlas LRU (skip blueprints & deeply cloaked!)
 			var casts_shd: bool = (not is_blueprint) and (ent_stealth <= 0.5) and bool(pose.get("cast_shadow", ent.get("cast_shadow", true)))
@@ -2069,21 +2188,29 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 					ent_eid_code11 = ENTITY_ID_BLUEPRINT_VALID_SLOT if bp_mode == "valid" else ENTITY_ID_BLUEPRINT_INVALID_SLOT
 				else:
 					ent_eid_code11 = _acquire_entity_id_code11(ent_id_str, is_selected, eid_overflow_box)
-					_write_entity_fx_for_slot(ent_eid_code11 & 1023, ent, terrain_node, decoded, sc)
+					_write_entity_fx_for_slot(ent_eid_code11 & 1023, ent, terrain_node, decoded, sc, ent_flex_q, ent_H_q)
 
-			var n_facings: int = _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5 * sc, is_static, false, p_fc > 1)
+			var n_facings: int = 16 if is_elastic_prop else _VoxelAtlasLRU.resolve_facing_count(Vector2(float(gsz.x), float(gsz.y)).length() * 0.5 * sc, is_static, false, p_fc > 1)
 			var rel_yaw: float = float(node["world_yaw_rad"]) + cam_yaw_rad
 			var qf: Dictionary = _VoxelAtlasLRU.quantize_facing_rad(rel_yaw, n_facings)
 			var snapped_world_yaw: float = float(qf["snapped_rad"]) - cam_yaw_rad
 			var imp_key: String = _VoxelAtlasLRU.make_impostor_key(aid, str(p["id"]), int(qf["idx"]), elev_deg, f_idx)
-			if use_rotor_sweep and not is_part_z_rotor(p):
+			if is_elastic_prop:
+				imp_key += "|el"
+			elif use_rotor_sweep and not is_part_z_rotor(p):
 				imp_key += "|rs"
 
 			var cut_active: bool = (cut_z >= 0.0 and cut_z < float(gsz.z))
 			var restack_active: bool = restack_sp < 0.999
 			var part_force_rm: bool = bool(pose.get("force_raymarch", false))
 			var tilt_mag: float = maxf(absf(float(node["world_pitch_rad"])), absf(float(node["world_roll_rad"])))
-			var imp_eligible: bool = (not force_raymarch) and (not ent_force_rm) and (not part_force_rm) and (not cam_turning) and (not cut_active) and (not restack_active) and (tilt_mag <= float(handback.enter_tilt_rad))
+			var imp_eligible: bool = (not force_raymarch) and (not ent_force_rm) and (not part_force_rm) and (not (cam_turning and (not is_elastic_prop))) and (not cut_active) and (not restack_active) and (tilt_mag <= float(handback.enter_tilt_rad))
+
+			if is_elastic_prop and imp_eligible and not suppress_new_bakes:
+				var prewarm_k := "%s|%d|%d" % [aid, f_idx, int(round(elev_deg * 2.0))]
+				if (not _prewarmed_elastic_keys.has(prewarm_k)) or impostor_lru.peek(imp_key) == null:
+					prewarm_elastic_prop(aid, elev_deg, f_idx, false)
+					_prewarmed_elastic_keys[prewarm_k] = true
 
 			if imp_eligible and impostor_lru.peek(imp_key) == null and not suppress_new_bakes:
 				if not _imp_miss_first_frame.has(imp_key):
@@ -2097,6 +2224,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 						"part": p, "can_dz": can_dz, "gsz": gsz,
 						"snapped_rad": float(qf["snapped_rad"]),
 						"use_rotor_sweep": use_rotor_sweep, "frame_idx": f_idx,
+						"is_elastic": is_elastic_prop,
 					}
 
 			vis_parts.append({
@@ -2107,6 +2235,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				"ent_force_rm": ent_force_rm or part_force_rm, "imp_eligible": imp_eligible, "imp_key": imp_key,
 				"qf_snapped_rad": float(qf["snapped_rad"]), "snapped_world_yaw": snapped_world_yaw,
 				"frame_idx": f_idx, "r_blur": r_blur, "use_rotor_sweep": use_rotor_sweep,
+				"is_elastic_prop": is_elastic_prop, "elastic_h_phys": ent_H_phys,
 				"p_has_tread": pose.has("tread_phase") or ent_has_tread,
 				"p_tread_ph": float(pose.get("tread_phase", ent_tread_ph)),
 				"mid_z_rel": float(pose.get("tread_mid_z", compute_part_default_tread_mid_z(p, can_dz))),
@@ -2249,7 +2378,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			var s_rad: float = float(cand["snapped_rad"])
 			var use_rs: bool = bool(cand["use_rotor_sweep"])
 			var f_i: int = int(cand["frame_idx"])
-			var ib: Dictionary = compute_impostor_bounds(p, cdz, s_rad, elev_rad, use_rs, f_i)
+			var ib: Dictionary = compute_impostor_bounds(p, cdz, s_rad, elev_rad, use_rs, f_i, bool(cand.get("is_elastic", false)))
 			var acq: Dictionary = impostor_lru.acquire(ik, float(ib["cell_w"]), float(ib["cell_h"]))
 			if str(acq["status"]) == "bake_now":
 				var sl: Dictionary = acq["slot"]
@@ -2306,8 +2435,9 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 
 		var inst_key := "%s|%s" % [str(vp["ent_id_str"]), str(p["id"])]
 		var snapped_world_yaw: float = float(vp["snapped_world_yaw"])
+		var is_elastic_p: bool = bool(vp["is_elastic_prop"])
 		var hb: Dictionary = handback.step(
-			inst_key, dt_sec, force_raymarch or bool(vp["ent_force_rm"]) or cam_turning,
+			inst_key, dt_sec, force_raymarch or bool(vp["ent_force_rm"]) or (cam_turning and (not is_elastic_p)),
 			float(node["world_yaw_rad"]), float(node["world_pitch_rad"]), float(node["world_roll_rad"]),
 			bool(vp["cut_active"]), bool(vp["restack_active"]), slot != null, snapped_world_yaw, node["world_quat"]
 		)
@@ -2321,7 +2451,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 		var mid_z_rel: float = float(vp["mid_z_rel"])
 		var p_dmg: float = float(vp["p_dmg"])
 		var eid_raw: float = float(vp["eid_code11"])
-		var c_loc: Vector3 = (slot.get("c_loc", Vector3.ZERO) as Vector3) if slot != null else compute_part_frame_c_loc(p, float(vp["can_dz"]), f_idx, bool(vp["use_rotor_sweep"]))
+		var c_loc: Vector3 = Vector3(0.0, 0.0, floor(0.5 * float(vp["elastic_h_phys"]))) if is_elastic_p else ((slot.get("c_loc", Vector3.ZERO) as Vector3) if slot != null else compute_part_frame_c_loc(p, float(vp["can_dz"]), f_idx, bool(vp["use_rotor_sweep"])))
 
 		if int(hb["mode"]) == _VoxelHandback.MODE_IMPOSTOR and slot != null:
 			parts_impostor += 1
@@ -2418,7 +2548,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 				dc_destr += 1
 			_sync_shader_params(rec["mat"], cam_center_vs, cam_right_vs, cam_to_cam_vs, cam_yaw_rad, elev_rad, depth_range, sun_dir_vr, lighting, shadow_layout)
 			if rec["mat_id"] != null:
-				_sync_id_params(rec["mat_id"], cam_center_vs, cam_to_cam_vs, elev_rad, depth_range)
+				_sync_id_params(rec["mat_id"], cam_center_vs, cam_to_cam_vs, elev_rad, depth_range, cam_right_vs, cam_yaw_rad)
 
 	for page_id in _imp_batches.keys():
 		var arr: Array = imp_buckets.get(page_id, [])
@@ -2437,7 +2567,7 @@ func update_frame(entities: Array, camera: Dictionary, lighting: Dictionary, dt_
 			dc_imp += 1
 			_sync_shader_params(rec["mat"], cam_center_vs, cam_right_vs, cam_to_cam_vs, cam_yaw_rad, elev_rad, depth_range, sun_dir_vr, lighting, shadow_layout)
 			if rec["mat_id"] != null:
-				_sync_id_params(rec["mat_id"], cam_center_vs, cam_to_cam_vs, elev_rad, depth_range)
+				_sync_id_params(rec["mat_id"], cam_center_vs, cam_to_cam_vs, elev_rad, depth_range, cam_right_vs, cam_yaw_rad)
 
 	# Push 1 SINGLE Instanced Draw Call for ALL Strategic Zoom Icons (9/9 Icon Melt!)
 	if icon_instances.size() > 0 and _icon_mm == null:
@@ -2586,14 +2716,59 @@ func _sync_shader_params(
 	if _entity_fx_tex != null:
 		mat.set_shader_parameter("has_entity_fx_tex", true)
 		mat.set_shader_parameter("entity_fx_tex", _entity_fx_tex)
+	mat.set_shader_parameter("env_surf_enabled", _env_surf_enabled)
+	mat.set_shader_parameter("env_window_params", _env_window_params)
+	if _env_surf_tex != null:
+		mat.set_shader_parameter("env_surf_tex", _env_surf_tex)
 	sync_point_lights_to_material(mat, lighting)
 
 
-func _sync_id_params(mat_id: ShaderMaterial, cam_center_vs: Vector3, cam_to_cam_vs: Vector3, elev_rad: float, depth_range: Vector2) -> void:
+func _sync_id_params(mat_id: ShaderMaterial, cam_center_vs: Vector3, cam_to_cam_vs: Vector3, elev_rad: float, depth_range: Vector2, cam_right_vs: Vector3 = Vector3(1.0, 0.0, 0.0), cam_yaw_rad: float = 0.0) -> void:
 	mat_id.set_shader_parameter("cam_center_vs", cam_center_vs)
 	mat_id.set_shader_parameter("cam_to_cam_vs", cam_to_cam_vs)
 	mat_id.set_shader_parameter("elev_rad", elev_rad)
 	mat_id.set_shader_parameter("depth_range", depth_range)
+	mat_id.set_shader_parameter("cam_right_vs", cam_right_vs)
+	mat_id.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
+	if _entity_fx_tex != null:
+		mat_id.set_shader_parameter("has_entity_fx_tex", true)
+		mat_id.set_shader_parameter("entity_fx_tex", _entity_fx_tex)
+	mat_id.set_shader_parameter("env_surf_enabled", _env_surf_enabled)
+	mat_id.set_shader_parameter("env_window_params", _env_window_params)
+	if _env_surf_tex != null:
+		mat_id.set_shader_parameter("env_surf_tex", _env_surf_tex)
+
+
+## Sync live 1024^2 env_surf Texture2DRD + toroidal origin & wind onto BOTH Impostor AND EntityID materials.
+func sync_env_surf_uniforms(env_mod: Node) -> void:
+	if env_mod != null and is_instance_valid(env_mod) and env_mod.has_method("is_rd_ready") and bool(env_mod.call("is_rd_ready")):
+		var tex = env_mod.call("get_env_surf_texture") if env_mod.has_method("get_env_surf_texture") else null
+		var orig: Vector2i = env_mod.call("get_toroidal_origin") if env_mod.has_method("get_toroidal_origin") else Vector2i(-512, -512)
+		var wind := Vector2.ZERO
+		if env_mod.has_method("get_wind_vector"):
+			wind = env_mod.call("get_wind_vector")
+		elif not bool(env_mod.get("_env_sleeping")):
+			var wdir_v = env_mod.get("grass_wind_dir")
+			var wdir: Vector2 = wdir_v if wdir_v is Vector2 else Vector2.ZERO
+			if wdir.length_squared() > 1e-8:
+				var sim_t: float = float(env_mod.get("_sim_time_sec"))
+				wind = wdir.normalized() * (0.65 + 0.35 * sin(sim_t * 2.1))
+		_env_surf_tex = tex if tex is Texture2D else null
+		_env_surf_enabled = _env_surf_tex != null
+		_env_window_params = Vector4(float(orig.x), float(orig.y), wind.x, wind.y)
+	else:
+		_env_surf_tex = null
+		_env_surf_enabled = false
+		_env_window_params = Vector4(-512.0, -512.0, 0.0, 0.0)
+
+	for rec in _imp_batches.values():
+		for mk in ["mat", "mat_id"]:
+			var sm: ShaderMaterial = rec.get(mk, null)
+			if sm != null:
+				sm.set_shader_parameter("env_surf_enabled", _env_surf_enabled)
+				sm.set_shader_parameter("env_window_params", _env_window_params)
+				if _env_surf_tex != null:
+					sm.set_shader_parameter("env_surf_tex", _env_surf_tex)
 
 
 ## Backward-compatible OBB batching entry point (now powered by bulk 20-float `multimesh_set_buffer`!).

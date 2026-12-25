@@ -305,6 +305,7 @@ void fragment() {
 
 		float texel_world = max(0.25, abs(dFdx(dot(v_world_vs.xy, vec2(c_cam, -s_cam)))));
 		float shadow_mul = 1.0;
+		float caustic_shd = 1.0;
 		if (shadow_strength > 0.001) {
 			float z_recv = water_z;
 			vec2 g_proj = v_world_vs.xy + z_recv * k_throw_world;
@@ -348,7 +349,21 @@ void fragment() {
 					}
 				}
 				shadow_mul = 1.0 - shadow_strength * occ_eff;
+				caustic_shd = clamp(1.0 - occ_eff, 0.0, 1.0);
 			}
+		}
+
+		// #3 World-Locked 6 FPS Shallow Caustics (shallow-depth gated, shadow-protected, +0 DC)
+		float caustic_depth = smoothstep(0.15, 0.65, depth) * (1.0 - smoothstep(2.4, 4.8, depth));
+		if (!is_foam && caustic_depth > 0.02 && caustic_shd > 0.01 && ndotl > 0.05 && fow_live_visible) {
+			float t_c6 = floor(env_time_sec * 6.0) / 6.0;
+			vec2 cp = floor(v_world_vs.xy);
+			float w1 = abs(sin(cp.x * 0.42 + cp.y * 0.31 + t_c6 * 2.4) + cos(cp.y * 0.48 - cp.x * 0.23 - t_c6 * 1.9));
+			float w2 = abs(cos(cp.x * 0.33 - cp.y * 0.44 + t_c6 * 1.7) + sin(cp.x * 0.27 + cp.y * 0.39 - t_c6 * 2.2));
+			float ridge = max(1.0 - smoothstep(0.0, 0.28, w1), 1.0 - smoothstep(0.0, 0.28, w2));
+			float c_cell = step(0.45, ridge);
+			float c_amt = c_cell * caustic_depth * caustic_shd * ndotl * 0.22;
+			base_col = mix(base_col, vec3(0.62, 0.86, 0.84), c_amt);
 		}
 
 		float ndotl_q = quantize_light_scalar(ndotl, max(3, shading_bands), dither_px);
