@@ -67,6 +67,66 @@ MATERIAL_PREVIEW_COLORS: tuple[str, ...] = (
 )
 
 
+def _hex_to_rgb_u8(hex_str: str) -> tuple[int, int, int]:
+    hx = hex_str.strip().lstrip("#")
+    return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+
+
+MATERIAL_PREVIEW_COLORS_RGB: tuple[tuple[int, int, int], ...] = tuple(
+    _hex_to_rgb_u8(hx) for hx in MATERIAL_PREVIEW_COLORS
+)
+
+
+def decode_material_map_rgba(mat_rgba: np.ndarray, occ: np.ndarray) -> np.ndarray:
+    """Decode explicit 4-bit material IDs from an RGBA `@material` / `*_material.png` map.
+
+    Returns an `int16` array matching `occ.shape` where `-1` means unspecified/empty
+    and `0..15` means an explicit material ID decoded strictly via:
+      1. Exact RGB match in `MATERIAL_PREVIEW_COLORS`, OR
+      2. Raw grayscale index (`R == G == B <= 15`)
+    on occupied pixels with `alpha > 0` (NO Euclidean nearest-color fallback).
+    """
+    occ_b = np.asarray(occ, dtype=bool)
+    rgba = np.asarray(mat_rgba, dtype=np.uint8)
+    if rgba.shape[:-1] != occ_b.shape:
+        raise ValueError(f"Material map spatial shape {rgba.shape[:-1]} != occ shape {occ_b.shape}")
+    if rgba.ndim < 2 or rgba.shape[-1] < 3:
+        raise ValueError(f"Expected trailing channel dim >= 3 for mat_rgba, got {rgba.shape}")
+
+    out = np.full(occ_b.shape, -1, dtype=np.int16)
+    active = occ_b & (rgba[..., 3] > 0) if rgba.shape[-1] >= 4 else occ_b
+    if not active.any():
+        return out
+
+    px = rgba[active, :3]
+    res = np.full(px.shape[0], -1, dtype=np.int16)
+
+    gray_mask = (px[:, 0] == px[:, 1]) & (px[:, 1] == px[:, 2]) & (px[:, 0] <= 15)
+    if gray_mask.any():
+        res[gray_mask] = px[gray_mask, 0].astype(np.int16)
+
+    for mid, (lr, lg, lb) in enumerate(MATERIAL_PREVIEW_COLORS_RGB):
+        hit = (px[:, 0] == lr) & (px[:, 1] == lg) & (px[:, 2] == lb)
+        if hit.any():
+            res[hit] = mid
+
+    out[active] = res
+    return out
+
+
+def encode_material_preview_rgba(material_ids: np.ndarray, occ: np.ndarray) -> np.ndarray:
+    """Encode 4-bit material IDs `(0..15)` into exact `MATERIAL_PREVIEW_COLORS` RGBA `(..., 4)`."""
+    occ_b = np.asarray(occ, dtype=bool)
+    mids = np.clip(np.asarray(material_ids, dtype=np.int32), 0, 15)
+    out = np.zeros(occ_b.shape + (4,), dtype=np.uint8)
+    if not occ_b.any():
+        return out
+    lut = np.asarray(MATERIAL_PREVIEW_COLORS_RGB, dtype=np.uint8)
+    out[occ_b, :3] = lut[mids[occ_b]]
+    out[occ_b, 3] = 255
+    return out
+
+
 def default_material_lut_array() -> np.ndarray:
     """Return canonical (16, 4) float32 MaterialLUT [roughness, specular, metallic, fresnel]."""
     arr = np.zeros((16, 4), dtype=np.float32)
@@ -143,6 +203,8 @@ def classify_material_ids(
     team_mask: np.ndarray | None = None,
     normals: np.ndarray | None = None,
     user_material_override: np.ndarray | None = None,
+    *,
+    conservative: bool = False,
 ) -> np.ndarray:
     """Heuristically classify occupied voxels into 4-bit Material IDs (uint8 in 0..15).
 
@@ -153,6 +215,10 @@ def classify_material_ids(
         team_mask: Optional float32 [0..1] (Z, D, W).
         normals: Optional float32 (Z, D, W, 3).
         user_material_override: Optional int16/int8 (Z, D, W) where >= 0 overrides class ID (0..15), < 0 means auto.
+        conservative: If True (used for 2D slice / .aseprite imports), avoid aggressive albedo
+            guesses so bright white/gray/olive armor stays `0` (Matte Armor) instead of
+            being falsely tagged as chrome/foliage; `team_mask`, `emissive_mask`, and
+            explicit `user_material_override` still apply with override taking absolute priority.
 
     Returns:
         uint8 array of shape (Z, D, W) with values in 0..15 (0 on empty voxels).
@@ -164,42 +230,44 @@ def classify_material_ids(
     if zz.size == 0:
         return out
 
-    rgb = np.asarray(base_rgb[zz, yy, xx], dtype=np.float32)
-    if rgb.size > 0 and float(np.max(rgb)) > 1.5:
-        rgb = rgb * np.float32(1.0 / 255.0)
-    rgb = np.clip(rgb, 0.0, 1.0)
-
-    h, s, v = _rgb_to_hsv_1d(rgb)
     mat = np.zeros(zz.size, dtype=np.uint8)  # 0 = Matte Armor default
 
-    # Low saturation structural & metallic classes
-    low_sat = s < 0.18
-    mat[low_sat & (v >= 0.78)] = 3   # Polished Chrome
-    mat[low_sat & (v >= 0.55) & (v < 0.78)] = 2  # Brushed Metal
-    mat[low_sat & (v >= 0.34) & (v < 0.55)] = 6  # Concrete / Stone
-    mat[low_sat & (v >= 0.19) & (v < 0.34)] = 12 # Dark Gunmetal
+    if not conservative:
+        rgb = np.asarray(base_rgb[zz, yy, xx], dtype=np.float32)
+        if rgb.size > 0 and float(np.max(rgb)) > 1.5:
+            rgb = rgb * np.float32(1.0 / 255.0)
+        rgb = np.clip(rgb, 0.0, 1.0)
 
-    # Very dark rubber/treads near base vs gunmetal upper
-    very_dark = (v < 0.19) & (s < 0.25)
-    z_frac = zz.astype(np.float32) / float(max(1, Z))
-    mat[very_dark & (z_frac < 0.38)] = 5   # Rubber / Treads
-    mat[very_dark & (z_frac >= 0.38)] = 12 # Dark Gunmetal
+        h, s, v = _rgb_to_hsv_1d(rgb)
 
-    # Warm metallic copper / brass & wood / sand / hazard
-    mat[(h >= 24.0) & (h <= 48.0) & (s >= 0.42) & (v >= 0.46)] = 13  # Copper / Brass
-    mat[(h >= 48.0) & (h <= 65.0) & (s >= 0.55) & (v >= 0.55)] = 14  # Hazard / Plastic
-    mat[(h >= 25.0) & (h <= 46.0) & (s >= 0.18) & (s < 0.42) & (v >= 0.48)] = 7  # Sand / Dirt
-    mat[(h >= 16.0) & (h <= 38.0) & (s >= 0.32) & (v >= 0.22) & (v < 0.46)] = 9  # Wood / Crate
+        # Low saturation structural & metallic classes
+        low_sat = s < 0.18
+        mat[low_sat & (v >= 0.78)] = 3   # Polished Chrome
+        mat[low_sat & (v >= 0.55) & (v < 0.78)] = 2  # Brushed Metal
+        mat[low_sat & (v >= 0.34) & (v < 0.55)] = 6  # Concrete / Stone
+        mat[low_sat & (v >= 0.19) & (v < 0.34)] = 12 # Dark Gunmetal
 
-    # Foliage / Organic green
-    mat[(h >= 78.0) & (h <= 155.0) & (s >= 0.28) & (v >= 0.18) & (v < 0.62)] = 8
+        # Very dark rubber/treads near base vs gunmetal upper
+        very_dark = (v < 0.19) & (s < 0.25)
+        z_frac = zz.astype(np.float32) / float(max(1, Z))
+        mat[very_dark & (z_frac < 0.38)] = 5   # Rubber / Treads
+        mat[very_dark & (z_frac >= 0.38)] = 12 # Dark Gunmetal
 
-    # Glass / Canopy (bluish-cyan moderately saturated smooth upper faces)
-    glass = (h >= 182.0) & (h <= 228.0) & (s >= 0.24) & (v >= 0.42) & (z_frac >= 0.32)
-    if normals is not None and normals.shape == (Z, D, W, 3):
-        nz = normals[zz, yy, xx, 2]
-        glass &= nz > -0.1
-    mat[glass] = 4
+        # Warm metallic copper / brass & wood / sand / hazard
+        mat[(h >= 24.0) & (h <= 48.0) & (s >= 0.42) & (v >= 0.46)] = 13  # Copper / Brass
+        mat[(h >= 48.0) & (h <= 65.0) & (s >= 0.55) & (v >= 0.55)] = 14  # Hazard / Plastic
+        mat[(h >= 25.0) & (h <= 46.0) & (s >= 0.18) & (s < 0.42) & (v >= 0.48)] = 7  # Sand / Dirt
+        mat[(h >= 16.0) & (h <= 38.0) & (s >= 0.32) & (v >= 0.22) & (v < 0.46)] = 9  # Wood / Crate
+
+        # Foliage / Organic green
+        mat[(h >= 78.0) & (h <= 155.0) & (s >= 0.28) & (v >= 0.18) & (v < 0.62)] = 8
+
+        # Glass / Canopy (bluish-cyan moderately saturated smooth upper faces)
+        glass = (h >= 182.0) & (h <= 228.0) & (s >= 0.24) & (v >= 0.42) & (z_frac >= 0.32)
+        if normals is not None and normals.shape == (Z, D, W, 3):
+            nz = normals[zz, yy, xx, 2]
+            glass &= nz > -0.1
+        mat[glass] = 4
 
     # Painted Steel for team-colored regions
     if team_mask is not None:

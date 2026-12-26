@@ -1,0 +1,96 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "trooper.vsvox",
+  "bytes": 35483,
+  "canonical_size": [
+    16,
+    18,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "has_ext_chunks": true,
+  "has_socket_deltas": true,
+  "has_attach_deltas": false,
+  "part_ids": [
+    "trooper-body"
+  ],
+  "parts": [
+    {
+      "id": "trooper-body",
+      "parent_id": null,
+      "grid_size": [
+        16,
+        18,
+        16
+      ],
+      "pivot_xyz": [
+        8.0,
+        9.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 214,
+      "total_skin_count": 3433,
+      "frame_count": 16,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "trooper-body",
+      "kind": "muzzle",
+      "fire_group": "rifle"
+    }
+  ],
+  "clip_ids": [
+    "idle",
+    "walk",
+    "fire",
+    "die"
+  ],
+  "clips": [
+    {
+      "id": "idle",
+      "start": 0,
+      "count": 2,
+      "fps": 4.0,
+      "loop": true,
+      "shadow_stride": 2
+    },
+    {
+      "id": "walk",
+      "start": 2,
+      "count": 6,
+      "fps": 10.0,
+      "loop": true,
+      "shadow_stride": 2
+    },
+    {
+      "id": "fire",
+      "start": 8,
+      "count": 4,
+      "fps": 10.0,
+      "loop": true,
+      "shadow_stride": 1
+    },
+    {
+      "id": "die",
+      "start": 12,
+      "count": 4,
+      "fps": 8.0,
+      "loop": false,
+      "shadow_stride": 1
+    }
+  ]
+}

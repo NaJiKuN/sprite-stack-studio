@@ -10,13 +10,13 @@ layout(set = 0, binding = 1, r8) uniform writeonly image2D u_shadow_atlas;
 
 layout(push_constant, std430) uniform ShadowBakeParams {
 	ivec4 slot_rect;     // xy = slot pixel origin inside 2048^2 page, zw = cellW, cellH
-	ivec4 grid_info;     // xyz = W, D, Z, w = grid_mode (0=RG8, 1=RGBA8)
+	ivec4 grid_info;     // xyz = W, D, Z, w = grid_mode (bit 0) | (frame_z_offset << 1)
 	vec4 pivot_dz;       // xyz = pivot_grid, w = canonical_dz
 	vec4 center_angles;  // xy = cell_center_px, z = sun_rel_yaw_rad, w = sun_elev_rad
 } pc;
 
-ivec2 decode_grid_cell(ivec3 c, int grid_mode) {
-	vec4 g = texelFetch(u_grid3d, c, 0);
+ivec2 decode_grid_cell(ivec3 c, int grid_mode, int frame_z_offset) {
+	vec4 g = texelFetch(u_grid3d, ivec3(c.x, c.y, c.z + frame_z_offset), 0);
 	int r = int(round(g.r * 255.0));
 	if (grid_mode == 0) {
 		int g8 = int(round(g.g * 255.0));
@@ -46,19 +46,20 @@ void main() {
 
 	float el = clamp(pc.center_angles.w, 0.4887, 1.4835); // [28 deg, 85 deg]
 	vec3 sun_dir_rel = vec3(cos(el), 0.0, sin(el));
-	vec3 o_sun = vec3(gu, gv, 0.0) - 256.0 * sun_dir_rel;
+	vec3 o_sun = vec3(gu, gv, 0.0) + 512.0 * sun_dir_rel;
 
 	float sun_rel_yaw = pc.center_angles.z;
 	float cy = cos(-sun_rel_yaw);
 	float sy = sin(-sun_rel_yaw);
 	vec3 o_loc = vec3(cy * o_sun.x - sy * o_sun.y, sy * o_sun.x + cy * o_sun.y, o_sun.z);
-	vec3 d_loc = vec3(cy * sun_dir_rel.x - sy * sun_dir_rel.y, sy * sun_dir_rel.x + cy * sun_dir_rel.y, sun_dir_rel.z);
+	vec3 d_loc = -vec3(cy * sun_dir_rel.x - sy * sun_dir_rel.y, sy * sun_dir_rel.x + cy * sun_dir_rel.y, sun_dir_rel.z);
 
 	float inv_dz = 1.0 / max(1e-4, pc.pivot_dz.w);
 	vec3 o_g = vec3(o_loc.x, o_loc.y, o_loc.z * inv_dz) + pc.pivot_dz.xyz;
 	vec3 d = normalize(vec3(d_loc.x, d_loc.y, d_loc.z * inv_dz));
 	ivec3 dims = pc.grid_info.xyz;
-	int grid_mode = pc.grid_info.w;
+	int grid_mode = pc.grid_info.w & 1;
+	int frame_z_offset = pc.grid_info.w >> 1;
 
 	vec3 inv_d = vec3(
 		abs(d.x) > 1e-7 ? 1.0 / d.x : 1e20,
@@ -121,7 +122,7 @@ void main() {
 	bool hit = false;
 	for (int iter = 0; iter < 384; iter++) {
 		if (c.x < 0 || c.x >= dims.x || c.y < 0 || c.y >= dims.y || c.z < 0 || c.z >= dims.z) break;
-		ivec2 cell = decode_grid_cell(c, grid_mode);
+		ivec2 cell = decode_grid_cell(c, grid_mode, frame_z_offset);
 		if (cell.x == 2 || cell.x == 0) { hit = true; break; }
 
 		int dist = cell.y;
@@ -167,5 +168,14 @@ void main() {
 		}
 	}
 
-	imageStore(u_shadow_atlas, dst_px, vec4(hit ? 1.0 : 0.0, 0.0, 0.0, 1.0));
+	float packed_h = 0.0;
+	if (hit) {
+		float z_hit_phys = ((o_g + t * d).z - pc.pivot_dz.z) * pc.pivot_dz.w;
+		if (c.z == 0 && pc.pivot_dz.z <= 1.05) {
+			z_hit_phys = max(z_hit_phys, 1.0);
+		}
+		int h8 = clamp(int(round((z_hit_phys + 16.0) * 2.0)) + 1, 1, 255);
+		packed_h = float(h8) / 255.0;
+	}
+	imageStore(u_shadow_atlas, dst_px, vec4(packed_h, 0.0, 0.0, 1.0));
 }

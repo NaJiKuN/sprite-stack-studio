@@ -20,6 +20,12 @@ const FLAG_HAS_OFFLINE_IMPOSTOR := 1 << 2
 const FLAG_HAS_PRECOMPUTED_DF := 1 << 3
 const FLAG_HAS_TRUE_UNDERSIDE := 1 << 4
 const FLAG_HAS_PRECOMPUTED_GRID := 1 << 5
+const FLAG_HAS_EXT_CHUNKS := 1 << 6
+
+const CHUNK_CRITICAL := 1 << 0
+const ANIM_CHUNK_TAG := "ANIM"
+const MAX_ANIM_FRAMES := 64
+const MAX_STACKED_Z := 2048
 
 const MOTION_MODES := ["static", "spin", "sweep"]
 const MOTION_AXES := ["z", "x", "y"]
@@ -31,6 +37,11 @@ static var _cache: Dictionary = {}
 
 static func clear_cache() -> void:
 	_cache.clear()
+
+
+static func update_cache(path: String, decoded: Dictionary) -> void:
+	if not path.is_empty() and not decoded.is_empty():
+		_cache[path] = decoded
 
 
 static func _read_str(sp: StreamPeerBuffer) -> String:
@@ -70,7 +81,7 @@ static func load_vsvox(path: String, create_gpu_textures: bool = true, use_cache
 	return parsed
 
 
-static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool = true) -> Dictionary:
+static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool = true, keep_raw_grid: bool = false) -> Dictionary:
 	if bytes.size() < 64:
 		return {}
 
@@ -99,6 +110,8 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 	var parts_offset: int = sp.get_u32()
 	var sockets_offset: int = sp.get_u32()
 	var palette_offset: int = sp.get_u32()
+	var ext_offset: int = sp.get_u32()
+	var ext_count: int = sp.get_u16()
 
 	# Read 16×4 float32 MaterialLUT (256 bytes)
 	sp.seek(mat_lut_offset)
@@ -148,9 +161,10 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 			"color": Color(cr, cg, cb, 1.0),
 		})
 
-	# Parts
+	# Parts (keep raw frame 0 payloads temporarily so optional TLV "ANIM" can stack frames into 1 Texture3D + 1 SkinTable)
 	sp.seek(parts_offset)
 	var parts: Array[Dictionary] = []
+	var raw_parts: Array[Dictionary] = []
 	var has_pre_grid: bool = (flags & FLAG_HAS_PRECOMPUTED_GRID) != 0
 
 	for _p in range(part_count):
@@ -209,58 +223,33 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 			var grid_len: int = sp.get_u32()
 			grid_comp = _read_bytes(sp, grid_len)
 
-		# Fast C++ zlib decompression (<5ms for 128×128×96!)
+		# Fast C++ zlib decompression (<5ms for 128x128x96!)
 		var ch_bytes: int = 2 if grid_mode == 0 else 4
 		var grid_bytes := PackedByteArray()
 		if grid_comp.size() > 0:
 			grid_bytes = grid_comp.decompress(total_vox * ch_bytes, FileAccess.COMPRESSION_DEFLATE)
 		else:
-			# Fallback when exported without precomputed grid: decompress occ + df and build Grid3D
 			var occ_byte_len: int = (total_vox + 7) >> 3
 			var occ_bits: PackedByteArray = occ_comp.decompress(occ_byte_len, FileAccess.COMPRESSION_DEFLATE)
 			var df_bytes := PackedByteArray()
 			if df_comp.size() > 0:
 				df_bytes = df_comp.decompress(total_vox, FileAccess.COMPRESSION_DEFLATE)
-			grid_bytes = _build_grid_fallback(occ_bits, df_bytes, W, D, Z, grid_mode)
+			grid_bytes = _build_grid_fallback(occ_bits, df_bytes, W, D, Z, grid_mode, 0)
 
 		var skin0_rgb: PackedByteArray = skin0_comp.decompress(skin_count * 3, FileAccess.COMPRESSION_DEFLATE) if skin_count > 0 else PackedByteArray()
 		var skin1_rgba: PackedByteArray = skin1_comp.decompress(skin_count * 4, FileAccess.COMPRESSION_DEFLATE) if skin_count > 0 else PackedByteArray()
 
-		var grid_tex3d: ImageTexture3D = null
-		var skin_tex0: ImageTexture = null
-		var skin_tex1: ImageTexture = null
-		var skin_rows: int = maxi(1, int(ceil(float(maxi(1, skin_count)) / float(SKIN_TABLE_WIDTH))))
-
-		if create_gpu_textures:
-			# Build ImageTexture3D + SkinTable 2×RGBA8 images via C++ StreamPeerBuffer + Image.create_from_data
-			var slice_images: Array[Image] = []
-			var img_fmt: Image.Format = Image.FORMAT_RG8 if grid_mode == 0 else Image.FORMAT_RGBA8
-			var slice_stride: int = W * D * ch_bytes
-			slice_images.resize(Z)
-			for z in range(Z):
-				var off_z: int = z * slice_stride
-				var sl_bytes: PackedByteArray = grid_bytes.slice(off_z, off_z + slice_stride)
-				slice_images[z] = Image.create_from_data(W, D, false, img_fmt, sl_bytes)
-
-			grid_tex3d = ImageTexture3D.new()
-			grid_tex3d.create(img_fmt, W, D, Z, false, slice_images)
-
-			if skin0_rgb.size() > 0:
-				# Resize freshly decompressed RGB8 buffer in-place (zero duplicate copy!)
-				skin0_rgb.resize(SKIN_TABLE_WIDTH * skin_rows * 3)
-				var img0 := Image.create_from_data(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGB8, skin0_rgb)
-				skin_tex0 = ImageTexture.create_from_image(img0)
-			else:
-				var img0 := Image.create(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGB8)
-				skin_tex0 = ImageTexture.create_from_image(img0)
-
-			if skin1_rgba.size() > 0:
-				skin1_rgba.resize(SKIN_TABLE_WIDTH * skin_rows * 4)
-				var img1 := Image.create_from_data(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGBA8, skin1_rgba)
-				skin_tex1 = ImageTexture.create_from_image(img1)
-			else:
-				var img1 := Image.create(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGBA8)
-				skin_tex1 = ImageTexture.create_from_image(img1)
+		raw_parts.append({
+			"W": W, "D": D, "Z": Z,
+			"grid_mode": grid_mode,
+			"ch_bytes": ch_bytes,
+			"grid_bytes": grid_bytes,
+			"skin0_rgb": skin0_rgb,
+			"skin1_rgba": skin1_rgba,
+			"skin_count": skin_count,
+			"frame_count": 1,
+			"frame_bounds": [[0, 0, 0, W, D, Z]],
+		})
 
 		parts.append({
 			"id": part_id,
@@ -291,13 +280,241 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 			"interior_rgb": interior_rgb,
 			"caster_layer_default": caster_layer,
 			"skin_count": skin_count,
-			"grid_tex3d": grid_tex3d,
-			"skin_tex0": skin_tex0,
-			"skin_tex1": skin_tex1,
+			"total_skin_count": skin_count,
+			"frame_count": 1,
+			"frame_bounds": [[0, 0, 0, W, D, Z]],
+			"grid_tex3d": null,
+			"skin_tex0": null,
+			"skin_tex1": null,
 			"slice_count": Z,
 			"has_precomputed_df": df_zlib_len > 0,
 			"has_precomputed_grid": grid_comp.size() > 0,
 		})
+
+	# Optional v1.4+ TLV Extension Chunks (CHUNK_CRITICAL reject vs ADVISORY skip)
+	var clips: Array[Dictionary] = []
+	var clips_by_id: Dictionary = {}
+	var socket_deltas: Array[Dictionary] = []
+	var socket_delta_map: Dictionary = {}
+	var attach_deltas: Array[Dictionary] = []
+	var attach_delta_map: Dictionary = {}
+	var unknown_advisory_chunks: Array[String] = []
+
+	if (flags & FLAG_HAS_EXT_CHUNKS) != 0 and ext_offset > 0 and ext_count > 0:
+		if ext_offset >= bytes.size():
+			push_error("VsvoxLoader: invalid ext_offset %d >= %d" % [ext_offset, bytes.size()])
+			return {}
+		sp.seek(ext_offset)
+		for _ci in range(ext_count):
+			if sp.get_position() + 12 > bytes.size():
+				push_error("VsvoxLoader: truncated TLV chunk header")
+				return {}
+			var chunk_tag: String = _read_bytes(sp, 4).get_string_from_ascii()
+			var chunk_flags: int = sp.get_u32()
+			var chunk_len: int = sp.get_u32()
+			var chunk_start: int = sp.get_position()
+			var chunk_end: int = chunk_start + chunk_len
+			if chunk_end > bytes.size():
+				push_error("VsvoxLoader: truncated TLV chunk '%s' payload" % chunk_tag)
+				return {}
+
+			if chunk_tag == ANIM_CHUNK_TAG:
+				var anim_ver: int = sp.get_u8()
+				if anim_ver != 1:
+					push_error("VsvoxLoader: unsupported ANIM chunk version %d" % anim_ver)
+					return {}
+				var anim_parts: int = sp.get_u16()
+				var clip_cnt: int = sp.get_u16()
+				var sdelta_cnt: int = sp.get_u16()
+				var adelta_cnt: int = sp.get_u16()
+				if anim_parts != part_count:
+					push_error("VsvoxLoader: ANIM part_count mismatch (%d != %d)" % [anim_parts, part_count])
+					return {}
+
+				for pi in range(anim_parts):
+					var rp: Dictionary = raw_parts[pi]
+					var W: int = int(rp["W"])
+					var D: int = int(rp["D"])
+					var Z: int = int(rp["Z"])
+					var gm: int = int(rp["grid_mode"])
+					var ch_b: int = int(rp["ch_bytes"])
+					var total_vox: int = W * D * Z
+
+					var fc: int = maxi(1, sp.get_u16())
+					if fc > MAX_ANIM_FRAMES or Z * fc > MAX_STACKED_Z:
+						push_error("VsvoxLoader: part '%s' exceeds ANIM limits (frames=%d, Z*F=%d)" % [str(parts[pi]["id"]), fc, Z * fc])
+						return {}
+					var fbounds: Array = []
+					for _fi in range(fc):
+						fbounds.append([sp.get_u16(), sp.get_u16(), sp.get_u16(), sp.get_u16(), sp.get_u16(), sp.get_u16()])
+
+					var stacked_grid: PackedByteArray = rp["grid_bytes"]
+					var stacked_s0: PackedByteArray = rp["skin0_rgb"]
+					var stacked_s1: PackedByteArray = rp["skin1_rgba"]
+					var skin_cursor: int = int(rp["skin_count"])
+
+					for _ef in range(1, fc):
+						var fo_len: int = sp.get_u32()
+						var fo_comp := PackedByteArray()
+						if has_pre_grid:
+							sp.seek(sp.get_position() + fo_len)
+						else:
+							fo_comp = _read_bytes(sp, fo_len)
+						var fd_len: int = sp.get_u32()
+						var fd_comp := PackedByteArray()
+						if has_pre_grid:
+							sp.seek(sp.get_position() + fd_len)
+						else:
+							fd_comp = _read_bytes(sp, fd_len)
+						var fsc: int = sp.get_u32()
+						var fs0_len: int = sp.get_u32()
+						var fs1_len: int = sp.get_u32()
+						var fs0_comp: PackedByteArray = _read_bytes(sp, fs0_len)
+						var fs1_comp: PackedByteArray = _read_bytes(sp, fs1_len)
+						var fg_comp := PackedByteArray()
+						if has_pre_grid:
+							var fg_len: int = sp.get_u32()
+							fg_comp = _read_bytes(sp, fg_len)
+
+						var f_grid := PackedByteArray()
+						if fg_comp.size() > 0:
+							f_grid = fg_comp.decompress(total_vox * ch_b, FileAccess.COMPRESSION_DEFLATE)
+						else:
+							var occ_blen: int = (total_vox + 7) >> 3
+							var f_occ: PackedByteArray = fo_comp.decompress(occ_blen, FileAccess.COMPRESSION_DEFLATE)
+							var f_df := PackedByteArray()
+							if fd_comp.size() > 0:
+								f_df = fd_comp.decompress(total_vox, FileAccess.COMPRESSION_DEFLATE)
+							f_grid = _build_grid_fallback(f_occ, f_df, W, D, Z, gm, skin_cursor)
+
+						stacked_grid.append_array(f_grid)
+						if fsc > 0:
+							stacked_s0.append_array(fs0_comp.decompress(fsc * 3, FileAccess.COMPRESSION_DEFLATE))
+							stacked_s1.append_array(fs1_comp.decompress(fsc * 4, FileAccess.COMPRESSION_DEFLATE))
+						skin_cursor += fsc
+
+					rp["grid_bytes"] = stacked_grid
+					rp["skin0_rgb"] = stacked_s0
+					rp["skin1_rgba"] = stacked_s1
+					rp["skin_count"] = skin_cursor
+					rp["frame_count"] = fc
+					rp["frame_bounds"] = fbounds
+					parts[pi]["frame_count"] = fc
+					parts[pi]["frame_bounds"] = fbounds
+					parts[pi]["total_skin_count"] = skin_cursor
+					parts[pi]["slice_count"] = Z * fc
+
+				for _k in range(clip_cnt):
+					var cid: String = _read_str(sp)
+					var c_start: int = sp.get_u16()
+					var c_cnt: int = sp.get_u16()
+					var c_fps: float = sp.get_float()
+					var c_loop: bool = sp.get_u8() != 0
+					var c_stride: int = maxi(1, sp.get_u8())
+					var cd_item := {
+						"id": cid,
+						"start": c_start,
+						"count": c_cnt,
+						"fps": c_fps,
+						"loop": c_loop,
+						"shadow_stride": c_stride,
+					}
+					clips.append(cd_item)
+					clips_by_id[cid] = cd_item
+
+				for _k in range(sdelta_cnt):
+					var s_idx: int = sp.get_u16()
+					var f_idx: int = sp.get_u16()
+					var dox: float = sp.get_float()
+					var doy: float = sp.get_float()
+					var dz: float = sp.get_float()
+					var dyaw: float = sp.get_float()
+					var sd_item := {
+						"socket_idx": s_idx,
+						"frame_idx": f_idx,
+						"delta_offset_px": Vector2(dox, doy),
+						"delta_z_px": dz,
+						"delta_yaw_deg": dyaw,
+					}
+					socket_deltas.append(sd_item)
+					socket_delta_map[(s_idx << 16) | f_idx] = sd_item
+
+				for _k in range(adelta_cnt):
+					var p_idx: int = sp.get_u16()
+					var pf_idx: int = sp.get_u16()
+					var dx: float = sp.get_float()
+					var dy: float = sp.get_float()
+					var dz: float = sp.get_float()
+					var ad_item := {
+						"part_idx": p_idx,
+						"parent_frame_idx": pf_idx,
+						"delta_xyz": Vector3(dx, dy, dz),
+					}
+					attach_deltas.append(ad_item)
+					attach_delta_map[(p_idx << 16) | pf_idx] = ad_item
+			else:
+				if (chunk_flags & CHUNK_CRITICAL) != 0:
+					push_error("VsvoxLoader: unsupported CRITICAL TLV chunk '%s' (flags=0x%x); refusing load" % [chunk_tag, chunk_flags])
+					return {}
+				unknown_advisory_chunks.append(chunk_tag)
+
+			sp.seek(chunk_end)
+
+	# Optional raw grid retention for Copy-on-First-Carve & Blocker heightmap extraction (0 GPU readback stall & headless-safe!)
+	if keep_raw_grid:
+		for pi in range(part_count):
+			parts[pi]["raw_grid_bytes"] = raw_parts[pi]["grid_bytes"]
+
+	# Build final Z-Stacked Single ImageTexture3D (W x D x (Z*F)) + Single SkinTable per part
+	if create_gpu_textures:
+		for pi in range(part_count):
+			var rp: Dictionary = raw_parts[pi]
+			var W: int = int(rp["W"])
+			var D: int = int(rp["D"])
+			var Z: int = int(rp["Z"])
+			var fc: int = int(rp["frame_count"])
+			var gm: int = int(rp["grid_mode"])
+			var ch_b: int = int(rp["ch_bytes"])
+			var total_z: int = Z * fc
+			var gbytes: PackedByteArray = rp["grid_bytes"]
+			var s0_rgb: PackedByteArray = rp["skin0_rgb"]
+			var s1_rgba: PackedByteArray = rp["skin1_rgba"]
+			var total_skin: int = int(rp["skin_count"])
+			var skin_rows: int = maxi(1, int(ceil(float(maxi(1, total_skin)) / float(SKIN_TABLE_WIDTH))))
+
+			var slice_images: Array[Image] = []
+			var img_fmt: Image.Format = Image.FORMAT_RG8 if gm == 0 else Image.FORMAT_RGBA8
+			var slice_stride: int = W * D * ch_b
+			slice_images.resize(total_z)
+			for z in range(total_z):
+				var off_z: int = z * slice_stride
+				var sl_bytes: PackedByteArray = gbytes.slice(off_z, off_z + slice_stride)
+				slice_images[z] = Image.create_from_data(W, D, false, img_fmt, sl_bytes)
+
+			var grid_tex3d := ImageTexture3D.new()
+			grid_tex3d.create(img_fmt, W, D, total_z, false, slice_images)
+
+			var skin_tex0: ImageTexture
+			if s0_rgb.size() > 0:
+				s0_rgb.resize(SKIN_TABLE_WIDTH * skin_rows * 3)
+				var img0 := Image.create_from_data(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGB8, s0_rgb)
+				skin_tex0 = ImageTexture.create_from_image(img0)
+			else:
+				var img0 := Image.create(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGB8)
+				skin_tex0 = ImageTexture.create_from_image(img0)
+
+			var skin_tex1: ImageTexture
+			if s1_rgba.size() > 0:
+				s1_rgba.resize(SKIN_TABLE_WIDTH * skin_rows * 4)
+				var img1 := Image.create_from_data(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGBA8, s1_rgba)
+				skin_tex1 = ImageTexture.create_from_image(img1)
+			else:
+				var img1 := Image.create(SKIN_TABLE_WIDTH, skin_rows, false, Image.FORMAT_RGBA8)
+				skin_tex1 = ImageTexture.create_from_image(img1)
+
+			parts[pi]["grid_tex3d"] = grid_tex3d
+			parts[pi]["skin_tex0"] = skin_tex0
+			parts[pi]["skin_tex1"] = skin_tex1
 
 	return {
 		"version": version,
@@ -306,6 +523,7 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 		"has_offline_impostor": (flags & FLAG_HAS_OFFLINE_IMPOSTOR) != 0,
 		"has_precomputed_df": (flags & FLAG_HAS_PRECOMPUTED_DF) != 0,
 		"has_true_underside": (flags & FLAG_HAS_TRUE_UNDERSIDE) != 0,
+		"has_ext_chunks": (flags & FLAG_HAS_EXT_CHUNKS) != 0,
 		"canonical_size": Vector3i(cw, cd, ch),
 		"canonical_dz": canonical_dz,
 		"default_elev_deg": default_elev_deg,
@@ -313,6 +531,39 @@ static func decode_vsvox_bytes(bytes: PackedByteArray, create_gpu_textures: bool
 		"palette_rgb": palette_rgb,
 		"sockets": sockets,
 		"parts": parts,
+		"clips": clips,
+		"clips_by_id": clips_by_id,
+		"socket_deltas": socket_deltas,
+		"socket_delta_map": socket_delta_map,
+		"attach_deltas": attach_deltas,
+		"attach_delta_map": attach_delta_map,
+		"unknown_advisory_chunks": unknown_advisory_chunks,
+	}
+
+
+## Deterministic Lockstep clip-frame resolver (identical in Python, Godot 4, and WebGL2!).
+static func resolve_clip_frame(decoded: Dictionary, clip_name: String, clip_time: float) -> Dictionary:
+	var cbi: Dictionary = decoded.get("clips_by_id", {})
+	var clip: Dictionary = cbi.get(clip_name, {})
+	if clip.is_empty():
+		var all_clips: Array = decoded.get("clips", [])
+		if not all_clips.is_empty():
+			clip = all_clips[0]
+		else:
+			return {"frame_idx": 0, "shadow_frame_idx": 0, "shadow_stride": 1, "clip_id": ""}
+	var start: int = int(clip.get("start", 0))
+	var cnt: int = maxi(1, int(clip.get("count", 1)))
+	var fps: float = maxf(0.001, float(clip.get("fps", 8.0)))
+	var loop: bool = bool(clip.get("loop", true))
+	var stride: int = maxi(1, int(clip.get("shadow_stride", 1)))
+	var raw_step: int = int(floor(maxf(0.0, clip_time) * fps + 1e-6))
+	var local_idx: int = posmod(raw_step, cnt) if loop else mini(cnt - 1, raw_step)
+	var shadow_local: int = (local_idx / stride) * stride
+	return {
+		"frame_idx": start + local_idx,
+		"shadow_frame_idx": start + shadow_local,
+		"shadow_stride": stride,
+		"clip_id": str(clip.get("id", "")),
 	}
 
 
@@ -322,7 +573,8 @@ static func _build_grid_fallback(
 	W: int,
 	D: int,
 	Z: int,
-	grid_mode: int
+	grid_mode: int,
+	skin_index_offset: int = 0
 ) -> PackedByteArray:
 	var total: int = W * D * Z
 	var stride_z: int = D * W
@@ -331,7 +583,7 @@ static func _build_grid_fallback(
 	out.resize(total * ch)
 	var df_cap: int = 255 if grid_mode == 0 else 254
 	var has_df: bool = df_bytes.size() == total
-	var skin_idx: int = 0
+	var skin_idx: int = skin_index_offset
 
 	for z in range(Z):
 		var z_off: int = z * stride_z
@@ -366,3 +618,23 @@ static func _build_grid_fallback(
 						out[o4 + 3] = (skin_idx >> 16) & 0xFF
 					skin_idx += 1
 	return out
+
+
+## Extract raw uncompressed Grid3D bytes for `part_idx` directly from `.vsvox` on disk (zero GPU readback stall,
+## identical on Vulkan Forward+ & `--headless`!). Called ONLY lazily on first carve or static blocker build.
+static func extract_part_raw_grid(source_path: String, part_idx: int) -> Dictionary:
+	if source_path.is_empty() or not FileAccess.file_exists(source_path):
+		return {}
+	var bytes: PackedByteArray = FileAccess.get_file_as_bytes(source_path)
+	if bytes.size() < 64:
+		return {}
+	var dec: Dictionary = decode_vsvox_bytes(bytes, false, true)
+	var parts: Array = dec.get("parts", [])
+	if part_idx < 0 or part_idx >= parts.size():
+		return {}
+	var p: Dictionary = parts[part_idx]
+	return {
+		"grid_size": p["grid_size"],
+		"grid_mode": int(p["grid_mode"]),
+		"grid_bytes": p.get("raw_grid_bytes", PackedByteArray()),
+	}

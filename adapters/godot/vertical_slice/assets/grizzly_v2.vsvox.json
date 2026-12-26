@@ -10,6 +10,9 @@
   "canonical_dz": 1.0,
   "has_precomputed_df": true,
   "has_true_underside": true,
+  "has_ext_chunks": false,
+  "has_socket_deltas": false,
+  "has_attach_deltas": false,
   "part_ids": [
     "grizzly-hull",
     "grizzly-turret",
@@ -36,6 +39,8 @@
       ],
       "grid_mode": "RG8",
       "skin_count": 2847,
+      "total_skin_count": 2847,
+      "frame_count": 1,
       "caster_layer_default": 0
     },
     {
@@ -58,6 +63,8 @@
       ],
       "grid_mode": "RG8",
       "skin_count": 713,
+      "total_skin_count": 713,
+      "frame_count": 1,
       "caster_layer_default": 0
     },
     {
@@ -80,6 +87,8 @@
       ],
       "grid_mode": "RG8",
       "skin_count": 138,
+      "total_skin_count": 138,
+      "frame_count": 1,
       "caster_layer_default": 0
     }
   ],
@@ -107,5 +116,7 @@
       "kind": "light",
       "fire_group": ""
     }
-  ]
+  ],
+  "clip_ids": [],
+  "clips": []
 }

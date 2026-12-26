@@ -25,6 +25,8 @@ const SLEW_DURATION_SEC := 0.150
 const CHATTER_WINDOW_SEC := 0.250
 
 var _states: Dictionary = {} # inst_key -> state dict
+var enter_tilt_rad: float = deg_to_rad(8.0)
+var exit_tilt_rad: float = deg_to_rad(7.2)
 var total_chatter_events: int = 0
 var _sim_time_sec: float = 0.0
 
@@ -80,6 +82,7 @@ func step(
 			"last_mode_flip_t": -10.0,
 			"last_seen_t": _sim_time_sec,
 			"chatter_count": 0,
+			"budget_defer_only": not cell_resident,
 		}
 		_states[inst_key] = st
 
@@ -92,14 +95,14 @@ func step(
 	st["prev_roll"] = world_roll_rad
 
 	var prev_mode: int = int(st["mode"])
-	# Pure-Yaw Exemption: pure yaw rotation never forces RAY_MARCH unless tilt > 0.35° or camera turns!
-	var must_ray_march: bool = (
+	# Pure-Yaw Exemption: pure yaw rotation never forces RAY_MARCH unless tilt > enter_tilt_rad or camera turns!
+	var real_ray_reason: bool = (
 		cam_turning
 		or cutaway_active
 		or restack_active
-		or (not cell_resident)
-		or (tilt_mag > ENTER_TILT_RAD)
+		or (tilt_mag > enter_tilt_rad)
 	)
+	var must_ray_march: bool = real_ray_reason or (not cell_resident)
 
 	var render_yaw: float = world_yaw_rad
 	var render_pitch: float = world_pitch_rad
@@ -107,21 +110,37 @@ func step(
 	var ease_val: float = 0.0
 
 	if must_ray_march:
+		if real_ray_reason:
+			st["budget_defer_only"] = false
+		elif prev_mode != MODE_RAY_MARCH:
+			st["budget_defer_only"] = true
 		st["mode"] = MODE_RAY_MARCH
 		st["settle_sec"] = 0.0
 		st["slew_t"] = 0.0
 		ease_val = 1.0
 	elif int(st["mode"]) == MODE_RAY_MARCH:
-		if tilt_mag < EXIT_TILT_RAD and omega_tilt < EXIT_OMEGA_RAD_S:
-			st["settle_sec"] = float(st["settle_sec"]) + dt
-			if float(st["settle_sec"]) >= SETTLE_HOLD_SEC:
-				st["mode"] = MODE_HANDBACK_SLEW
-				st["slew_t"] = 0.0
-				st["slew_start_yaw"] = world_yaw_rad
-		else:
+		if bool(st.get("budget_defer_only", false)):
+			# v1.4.0 Fix: Instant return to baked Impostor when RAY_MARCH was purely a flat budget miss (0 dwell, 0 slew, 0 chatter!)
+			st["mode"] = MODE_IMPOSTOR
+			st["budget_defer_only"] = false
 			st["settle_sec"] = 0.0
-		ease_val = 1.0
+			st["slew_t"] = 0.0
+			render_yaw = snapped_world_yaw_rad
+			render_pitch = 0.0
+			render_roll = 0.0
+			ease_val = 0.0
+		else:
+			if tilt_mag < exit_tilt_rad and omega_tilt < EXIT_OMEGA_RAD_S:
+				st["settle_sec"] = float(st["settle_sec"]) + dt
+				if float(st["settle_sec"]) >= SETTLE_HOLD_SEC:
+					st["mode"] = MODE_HANDBACK_SLEW
+					st["slew_t"] = 0.0
+					st["slew_start_yaw"] = world_yaw_rad
+			else:
+				st["settle_sec"] = 0.0
+			ease_val = 1.0
 	elif int(st["mode"]) == MODE_HANDBACK_SLEW:
+		st["budget_defer_only"] = false
 		st["slew_t"] = float(st["slew_t"]) + dt
 		var u: float = clampf(float(st["slew_t"]) / SLEW_DURATION_SEC, 0.0, 1.0)
 		var smooth_u: float = u * u * (3.0 - 2.0 * u)
@@ -139,14 +158,15 @@ func step(
 			ease_val = 0.0
 	else:
 		# IMPOSTOR steady state
+		st["budget_defer_only"] = false
 		render_yaw = snapped_world_yaw_rad
 		render_pitch = 0.0
 		render_roll = 0.0
 		ease_val = 0.0
 
-	# Track rapid oscillation chatter between IMPOSTOR <-> RAY_MARCH (Gate G5 metric)
+	# Track rapid oscillation chatter between IMPOSTOR <-> RAY_MARCH (Gate G5 metric; budget-miss fallback excluded)
 	var cur_mode: int = int(st["mode"])
-	if cur_mode != prev_mode and ((prev_mode == MODE_IMPOSTOR and cur_mode == MODE_RAY_MARCH) or (prev_mode == MODE_HANDBACK_SLEW and cur_mode == MODE_RAY_MARCH)):
+	if (not bool(st.get("budget_defer_only", false))) and cur_mode != prev_mode and ((prev_mode == MODE_IMPOSTOR and cur_mode == MODE_RAY_MARCH) or (prev_mode == MODE_HANDBACK_SLEW and cur_mode == MODE_RAY_MARCH)):
 		if (_sim_time_sec - float(st["last_mode_flip_t"])) < CHATTER_WINDOW_SEC:
 			st["chatter_count"] = int(st["chatter_count"]) + 1
 			total_chatter_events += 1
@@ -184,6 +204,16 @@ func prune_stale(max_idle_sec: float = 2.0) -> int:
 	for k in _states.keys():
 		var last_t: float = float((_states[k] as Dictionary).get("last_seen_t", _sim_time_sec))
 		if (_sim_time_sec - last_t) > max_idle_sec:
+			to_erase.append(k)
+	for k in to_erase:
+		_states.erase(k)
+	return to_erase.size()
+
+
+func erase_prefix(prefix: String) -> int:
+	var to_erase: Array = []
+	for k in _states.keys():
+		if str(k).contains(prefix):
 			to_erase.append(k)
 	for k in to_erase:
 		_states.erase(k)

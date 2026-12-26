@@ -144,6 +144,11 @@ func setup(p_rig: Control, cfg: Dictionary = {}) -> void:
 	particles_enabled = bool(cfg.get("particles", true))
 	if cfg.has("water_bbox_xy"):
 		water_bbox_xy = cfg["water_bbox_xy"]
+	elif terrain != null:
+		var hw_t: float = float(terrain.get("world_half_w"))
+		var hd_t: float = float(terrain.get("world_half_d"))
+		if hw_t > 1.0 and hd_t > 1.0:
+			water_bbox_xy = Rect2(-hw_t, -hd_t, hw_t * 2.0, hd_t * 2.0)
 
 	if terrain != null and water_enabled and terrain.has_method("set_water_level"):
 		if absf(float(terrain.get("water_level_z")) - water_level_z) > 1e-4:
@@ -240,7 +245,7 @@ func _ensure_scene_nodes(base_dir: String) -> void:
 		_grass_mat.shader = g_shd
 		_grass_mat.set_shader_parameter("entity_id_pass", false)
 		_grass_mat.set_shader_parameter("u_reversed_z", rev_z)
-		_grass_mat.set_shader_parameter("depth_range", Vector2(-1536.0, 511.0))
+		_grass_mat.set_shader_parameter("depth_range", Vector2(-2048.0, 1023.0))
 
 		var g_mm := MultiMesh.new()
 		g_mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -264,7 +269,7 @@ func _ensure_scene_nodes(base_dir: String) -> void:
 		_grass_id_mat.shader = g_shd
 		_grass_id_mat.set_shader_parameter("entity_id_pass", true)
 		_grass_id_mat.set_shader_parameter("u_reversed_z", rev_z)
-		_grass_id_mat.set_shader_parameter("depth_range", Vector2(-1536.0, 511.0))
+		_grass_id_mat.set_shader_parameter("depth_range", Vector2(-2048.0, 1023.0))
 		grass_id_mirror = MultiMeshInstance3D.new()
 		grass_id_mirror.name = "VoxelGrassEntityIDMirror"
 		grass_id_mirror.layers = _VoxelWorldBatch3D.ENTITY_ID_LAYER_MASK
@@ -340,6 +345,9 @@ func _notification(what: int) -> void:
 		cleanup()
 
 
+var _rd_owned_rids: Array[RID] = []
+
+
 func cleanup() -> void:
 	if _cleaned_up:
 		return
@@ -349,18 +357,14 @@ func cleanup() -> void:
 		if w != null:
 			(w as Texture2DRD).texture_rd_rid = RID()
 	if _rd != null:
-		var rids: Array[RID] = [
-			_pip_surf, _shd_surf, _pip_wave, _shd_wave, _pip_part, _shd_part, _nearest_sampler,
-			_surf_rd[0], _surf_rd[1], _wave_rd[0], _wave_rd[1],
-			_part_pos_rd, _part_vel_rd,
-			_emitter_ssbo, _splash_ssbo, _spawn_ssbo, _fallback_terr_rd,
-		]
+		# Pass the live `_rd_owned_rids` array reference so FIFO render-thread cleanup frees
+		# every RID created by `_init_rd_resources`, even if `cleanup()` runs before init finishes!
 		_pip_surf = RID(); _shd_surf = RID(); _pip_wave = RID(); _shd_wave = RID()
 		_pip_part = RID(); _shd_part = RID(); _nearest_sampler = RID()
 		_part_pos_rd = RID(); _part_vel_rd = RID()
 		_emitter_ssbo = RID(); _splash_ssbo = RID(); _spawn_ssbo = RID(); _fallback_terr_rd = RID()
 		_surf_rd = [RID(), RID()]; _wave_rd = [RID(), RID()]
-		RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, rids))
+		RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, _rd_owned_rids))
 
 
 static func _free_rids_rt(rd: RenderingDevice, rids: Array[RID]) -> void:
@@ -369,6 +373,7 @@ static func _free_rids_rt(rd: RenderingDevice, rids: Array[RID]) -> void:
 	for r in rids:
 		if r.is_valid():
 			rd.free_rid(r)
+	rids.clear()
 
 
 func _compile_compute_rt(path: String) -> Array:
@@ -472,6 +477,12 @@ func _init_rd_resources(rd_dir: String) -> void:
 
 	var spawn_buf := PackedByteArray(); spawn_buf.resize(16 + MAX_SPAWN_PER_FRAME * 32)
 	_spawn_ssbo = _rd.storage_buffer_create(spawn_buf.size(), spawn_buf)
+	_rd_owned_rids.append_array([
+		_pip_surf, _shd_surf, _pip_wave, _shd_wave, _pip_part, _shd_part, _nearest_sampler,
+		_surf_rd[0], _surf_rd[1], _wave_rd[0], _wave_rd[1],
+		_part_pos_rd, _part_vel_rd,
+		_emitter_ssbo, _splash_ssbo, _spawn_ssbo, _fallback_terr_rd,
+	])
 	_rd_ready = true
 
 
@@ -489,6 +500,12 @@ func get_env_wave_texture() -> Texture2DRD:
 
 func get_toroidal_origin() -> Vector2i:
 	return _toroidal_origin
+
+
+func get_wind_vector() -> Vector2:
+	if _env_sleeping or grass_wind_dir.length_squared() < 1e-6:
+		return Vector2.ZERO
+	return grass_wind_dir * (0.28 + 0.18 * sin(_sim_time_sec * 2.1))
 
 
 func set_water_config(level_z: float, enable_reflections: bool = true) -> void:
@@ -716,10 +733,29 @@ func step_debris(dt_sec: float) -> void:
 	_debris_stepped_this_frame = true
 
 
+func _filter_fow_emitters(src: Array[Dictionary]) -> Array[Dictionary]:
+	if rig == null or not rig.has_method("get_fog_of_war"):
+		return src
+	var fow = rig.call("get_fog_of_war")
+	if fow == null:
+		return src
+	var out: Array[Dictionary] = []
+	for em in src:
+		if str(em.get("fow_team", "friendly")).to_lower() == "enemy":
+			var p: Vector3 = em.get("pos_vs", Vector3.ZERO)
+			if not bool(fow.call("is_visible", p.x, p.y)):
+				continue
+		out.append(em)
+	return out
+
+
 func get_debris_entities() -> Array[Dictionary]:
 	if debris_rig == null:
 		return []
-	return debris_rig.call("to_batch_entities")
+	var arr: Array[Dictionary] = debris_rig.call("to_batch_entities")
+	for d in arr:
+		d["requires_fow_visibility"] = true
+	return arr
 
 
 func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> void:
@@ -767,9 +803,9 @@ func step_frame(center_vs: Vector3, dt_sec: float, icon_melt_u: float = 0.0) -> 
 	_prev_toroidal_origin = _toroidal_origin
 	_toroidal_origin = new_orig
 
-	var cont_snap: Array[Dictionary] = _active_continuous.duplicate()
+	var cont_snap: Array[Dictionary] = _filter_fow_emitters(_active_continuous.duplicate())
 	_active_continuous.clear()
-	var imp_snap: Array[Dictionary] = _pending_impulses.duplicate()
+	var imp_snap: Array[Dictionary] = _filter_fow_emitters(_pending_impulses.duplicate())
 	_pending_impulses.clear()
 	_last_emitters_pushed = cont_snap.size() + imp_snap.size()
 	total_sim_ticks += substeps
@@ -957,15 +993,17 @@ func update_visuals(
 	entities: Array,
 	lighting: Dictionary,
 	shadow_layout: Dictionary,
-	render_center_vs: Vector3,
+	present_center_vs: Vector3,
 	cam_yaw_rad: float,
 	elev_rad: float,
 	cam_zoom: float,
 	ortho_world_sz: Vector2,
-	depth_range: Vector2
+	depth_range: Vector2,
+	sim_center_vs: Vector3 = Vector3(1e30, 1e30, 1e30)
 ) -> void:
 	if rig == null:
 		return
+	var eff_sim_center_vs: Vector3 = sim_center_vs if sim_center_vs.x < 1e20 else present_center_vs
 	var ready: bool = is_rd_ready()
 	var htex: Texture2D = terrain.call("get_height_texture") if (terrain != null and terrain.has_method("get_height_texture")) else null
 	var ginfo: Dictionary = terrain.call("get_terrain_grid_info") if (terrain != null and terrain.has_method("get_terrain_grid_info")) else {}
@@ -997,7 +1035,7 @@ func update_visuals(
 		water_id_mirror.visible = show_water
 		if show_water:
 			_dc_water = 1
-			var w_pos_gd := Vector3(render_center_vs.x, water_level_z, render_center_vs.y)
+			var w_pos_gd := Vector3(present_center_vs.x, water_level_z, present_center_vs.y)
 			water_mesh_inst.position = w_pos_gd
 			water_id_mirror.position = w_pos_gd
 			for m in [_water_mat, _water_id_mat]:
@@ -1014,9 +1052,11 @@ func update_visuals(
 					m.set_shader_parameter("env_wave_tex", _wave_wrapper)
 				m.set_shader_parameter("env_window_params", win_params)
 				m.set_shader_parameter("env_time_sec", _sim_time_sec)
+				m.set_shader_parameter("cam_center_vs", present_center_vs)
+				m.set_shader_parameter("cam_to_cam_vs", cam_to_cam_vs)
+				m.set_shader_parameter("depth_range", depth_range)
 			if _water_mat != null:
 				_water_mat.set_shader_parameter("reflections_enabled", show_refl)
-				_water_mat.set_shader_parameter("cam_center_vs", render_center_vs)
 				_water_mat.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
 				_water_mat.set_shader_parameter("elev_rad", elev_rad)
 				_water_mat.set_shader_parameter("sun_dir_vr", sun_dir_vr)
@@ -1028,11 +1068,13 @@ func update_visuals(
 				if shd_tex != null and shd_tex.texture_rd_rid.is_valid():
 					_water_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
 				_VoxelWorldBatch3D.sync_point_lights_to_material(_water_mat, lighting)
+				if rig != null and rig.has_method("sync_tactical_overlays_to_material"):
+					rig.call("sync_tactical_overlays_to_material", _water_mat)
 
 	if water_reflection_viewport != null:
 		if show_refl:
 			var refl_cam_dict := {
-				"center_vs": Vector3(render_center_vs.x, render_center_vs.y, 2.0 * water_level_z - render_center_vs.z),
+				"center_vs": Vector3(present_center_vs.x, present_center_vs.y, 2.0 * water_level_z - present_center_vs.z),
 				"yaw_rad": cam_yaw_rad,
 				"elev_rad": elev_rad,
 				"art_w": int(round(ortho_world_sz.x)),
@@ -1056,8 +1098,8 @@ func update_visuals(
 		if show_grass:
 			_dc_grass = 1
 			# Snap grass patch strictly to HeightMapTerrain's 8-vox vertex grid -> 0 vertex swim & 0 chord dip!
-			var snap_x: float = round(render_center_vs.x / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
-			var snap_y: float = round(render_center_vs.y / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
+			var snap_x: float = round(eff_sim_center_vs.x / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
+			var snap_y: float = round(eff_sim_center_vs.y / GRASS_CELL_SIZE) * GRASS_CELL_SIZE
 			grass_mmi.position = Vector3(snap_x, 0.0, snap_y)
 			if grass_id_mirror != null:
 				grass_id_mirror.position = grass_mmi.position
@@ -1073,7 +1115,7 @@ func update_visuals(
 					m.set_shader_parameter("env_surf_tex", _surf_wrapper)
 				m.set_shader_parameter("env_window_params", win_params)
 				m.set_shader_parameter("env_time_sec", _sim_time_sec)
-				m.set_shader_parameter("cam_center_vs", render_center_vs)
+				m.set_shader_parameter("cam_center_vs", present_center_vs)
 				m.set_shader_parameter("cam_to_cam_vs", cam_to_cam_vs)
 				m.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
 				m.set_shader_parameter("elev_rad", elev_rad)
@@ -1093,8 +1135,16 @@ func update_visuals(
 				if shd_tex != null and shd_tex.texture_rd_rid.is_valid():
 					_grass_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
 				_VoxelWorldBatch3D.sync_point_lights_to_material(_grass_mat, lighting)
+				if terrain != null and terrain.has_method("has_splat_map") and bool(terrain.call("has_splat_map")):
+					_grass_mat.set_shader_parameter("has_splat_tex", true)
+					_grass_mat.set_shader_parameter("splat_tex", terrain.call("get_splat_texture"))
+				else:
+					_grass_mat.set_shader_parameter("has_splat_tex", false)
+				if rig != null and rig.has_method("sync_fow_to_material"):
+					rig.call("sync_fow_to_material", _grass_mat)
 
-	# 3. 1-DC 2,048 GPU Voxel Cubes (ballistic debris + auto buoyant smoke & emissive sparks on damaged units!)
+	# 3. 1-DC 2,048 GPU Voxel Cubes (ballistic debris + auto buoyant smoke & emissive sparks on FOW-visible damaged units!)
+	var fow_vis_obj = rig.call("get_fog_of_war") if (rig != null and rig.has_method("get_fog_of_war")) else null
 	if particles_enabled and not _env_sleeping and _last_substeps > 0 and (_tick_idx % 4) == 0:
 		var dmg_budget: int = 6
 		for ent in entities:
@@ -1104,6 +1154,8 @@ func update_visuals(
 			if dmg_v < 0.45:
 				continue
 			var ep: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+			if fow_vis_obj != null and not bool(fow_vis_obj.call("is_visible", ep.x, ep.y)):
+				continue
 			var smoke_z: float = ep.z + 10.0
 			spawn_particles({
 				"count": 1, "pos_vs": Vector3(ep.x, ep.y, smoke_z),
@@ -1128,18 +1180,21 @@ func update_visuals(
 			_particle_mat.set_shader_parameter("particles_ready", true)
 			_particle_mat.set_shader_parameter("particle_pos_tex", _part_pos_wrapper)
 			_particle_mat.set_shader_parameter("particle_vel_tex", _part_vel_wrapper)
-			_particle_mat.set_shader_parameter("cam_center_vs", render_center_vs)
+			_particle_mat.set_shader_parameter("cam_center_vs", present_center_vs)
 			_particle_mat.set_shader_parameter("cam_yaw_rad", cam_yaw_rad)
 			_particle_mat.set_shader_parameter("elev_rad", elev_rad)
 			_particle_mat.set_shader_parameter("sun_dir_vr", sun_dir_vr)
 			_particle_mat.set_shader_parameter("sun_color", sun_col)
 			_particle_mat.set_shader_parameter("ambient_color", amb_col)
 			_particle_mat.set_shader_parameter("shadow_strength", eff_shd)
+			_particle_mat.set_shader_parameter("hdr_emissive_gain", float(lighting.get("hdr_emissive_gain", 0.85)))
 			_particle_mat.set_shader_parameter("k_throw_world", shadow_layout["k_throw_world"])
 			_particle_mat.set_shader_parameter("shadow_uv_xform", shadow_layout["uv_xform"])
 			if shd_tex != null and shd_tex.texture_rd_rid.is_valid():
 				_particle_mat.set_shader_parameter("shadow_mask_tex", shd_tex)
 			_VoxelWorldBatch3D.sync_point_lights_to_material(_particle_mat, lighting)
+			if rig != null and rig.has_method("sync_fow_to_material"):
+				rig.call("sync_fow_to_material", _particle_mat)
 
 
 func sync_terrain_env_uniforms(mat: ShaderMaterial) -> void:

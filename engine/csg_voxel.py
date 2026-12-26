@@ -1,5 +1,6 @@
-"""Hierarchical Procedural Voxel CSG DSL (`vscsg/1`) with dynamic bounds, 8 mechanical primitives,
-self-repairing `csg_validate()`, `roof_locked` attachment, and direct `.vsvox` encoding.
+"""Hierarchical Procedural Voxel CSG DSL (`vscsg/1` & `vscsg/2`) with dynamic bounds,
+mechanical & smooth_blend organic SDF primitives, self-repairing `csg_validate()`,
+`roof_locked` attachment, and direct `.vsvox` encoding.
 
 Pure Python + NumPy (zero heavy ML / 3D dependencies).
 """
@@ -13,12 +14,24 @@ from typing import Any
 
 import numpy as np
 
+from .kitbash import KITBASH_MACRO_TYPES, expand_kitbash_macros
 from .maps import compute_sdf_normals, compute_voxel_ao
 from .materials import classify_material_ids
 from .palette import parse_hex_palette, snap_rgb_pts_oklab
-from .vsvox import VsvoxPartData, encode_vsvox
+from .vsvox import VsvoxFrameData, VsvoxPartData, encode_vsvox
 
 CSG_SCHEMA = "vscsg/1"
+SUPPORTED_CSG_SCHEMAS = frozenset({"vscsg/1", "vscsg/2"})
+SMOOTH_BLEND_CHILD_TYPES = frozenset(
+    {
+        "box",
+        "chamfer_box",
+        "cylinder",
+        "capsule",
+        "sphere",
+        "ellipsoid",
+    }
+)
 VALID_OP_TYPES = frozenset(
     {
         "box",
@@ -31,8 +44,23 @@ VALID_OP_TYPES = frozenset(
         "sphere",
         "ellipsoid",
         "voxel_list",
+        "smooth_blend",
     }
 )
+
+
+def _build_bayer_3d_4x4() -> np.ndarray:
+    """Return a `(4, 4, 4)` float32 3D ordered-dither threshold cube in `(0, 1)`."""
+    b2 = np.array([[[0, 6], [5, 3]], [[4, 2], [1, 7]]], dtype=np.int32)
+    b4 = np.empty((4, 4, 4), dtype=np.int32)
+    for z in range(4):
+        for y in range(4):
+            for x in range(4):
+                b4[z, y, x] = 8 * b2[z & 1, y & 1, x & 1] + b2[(z >> 1) & 1, (y >> 1) & 1, (x >> 1) & 1]
+    return (b4.astype(np.float32) + np.float32(0.5)) / np.float32(64.0)
+
+
+_BAYER_3D_4X4 = _build_bayer_3d_4x4()
 
 
 @dataclass
@@ -61,6 +89,7 @@ class CompiledCsgPart:
     floating_components: int = 0
     motion: dict[str, Any] = field(default_factory=dict)
     recoil: dict[str, Any] = field(default_factory=dict)
+    extra_frames: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _parse_color_u8(val: Any) -> tuple[int, int, int]:
@@ -87,14 +116,14 @@ def _vec3_f(val: Any, default: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> 
     return default
 
 
-def label_connected_components_3d(occ: np.ndarray) -> tuple[np.ndarray, int]:
-    """Exact 3D 6-connected component labeling in pure Python/NumPy (zero SciPy dependency)."""
+def label_connected_components_3d(occ: np.ndarray, connectivity: int = 6) -> tuple[np.ndarray, int]:
+    """Exact 3D 6-connected or 26-connected component labeling in pure Python/NumPy (zero SciPy)."""
     occ_b = np.asarray(occ, dtype=bool)
     Z, D, W = occ_b.shape
     if not occ_b.any():
         return np.zeros((Z, D, W), dtype=np.int32), 0
 
-    # Horizontal X-run union-find extended cleanly to 3D (Z, Y, X)
+    conn26 = int(connectivity) >= 26
     labels = np.zeros((Z, D, W), dtype=np.int32)
     parent: list[int] = [0]
     next_id = 1
@@ -130,17 +159,31 @@ def label_connected_components_3d(occ: np.ndarray) -> tuple[np.ndarray, int]:
                 while x < W and row[x]:
                     x += 1
                 x1 = x
+                xa = max(0, x0 - 1) if conn26 else x0
+                xb = min(W, x1 + 1) if conn26 else x1
                 nbrs: set[int] = set()
                 if y > 0:
-                    prev_y = labels[z, y - 1, x0:x1]
+                    prev_y = labels[z, y - 1, xa:xb]
                     nz = prev_y[prev_y > 0]
                     if nz.size:
                         nbrs.update(int(v) for v in np.unique(nz))
                 if z > 0:
-                    prev_z = labels[z - 1, y, x0:x1]
+                    prev_z = labels[z - 1, y, xa:xb]
                     nz = prev_z[prev_z > 0]
                     if nz.size:
                         nbrs.update(int(v) for v in np.unique(nz))
+                    if conn26:
+                        if y > 0:
+                            prev_zy0 = labels[z - 1, y - 1, xa:xb]
+                            nz = prev_zy0[prev_zy0 > 0]
+                            if nz.size:
+                                nbrs.update(int(v) for v in np.unique(nz))
+                        if y + 1 < D:
+                            # CRITICAL 26-conn backward-diagonal neighbor (z-1, y+1)!
+                            prev_zy1 = labels[z - 1, y + 1, xa:xb]
+                            nz = prev_zy1[prev_zy1 > 0]
+                            if nz.size:
+                                nbrs.update(int(v) for v in np.unique(nz))
                 if not nbrs:
                     lab = next_id
                     next_id += 1
@@ -166,8 +209,108 @@ def label_connected_components_3d(occ: np.ndarray) -> tuple[np.ndarray, int]:
     return remap[labels], comp_cnt
 
 
+def _validate_csg_op(
+    op: Any,
+    pid: str,
+    label: str,
+    errors: list[str],
+    warnings: list[str],
+    *,
+    allowed_types: frozenset[str] = VALID_OP_TYPES,
+) -> bool:
+    """Validate one CSG op (and recursively validate `smooth_blend.children`). Returns True if mode == 'add'."""
+    if not isinstance(op, dict):
+        errors.append(f"Part '{pid}' {label} must be an object.")
+        return False
+    otype = str(op.get("type", "")).strip().lower()
+    if otype not in allowed_types:
+        errors.append(
+            f"Part '{pid}' {label} invalid type '{otype}'. Valid types: {sorted(allowed_types)}"
+        )
+        return False
+    mode = str(op.get("mode", "add")).strip().lower()
+    if mode not in ("add", "subtract"):
+        errors.append(f"Part '{pid}' {label} invalid mode '{mode}' (expected 'add' or 'subtract').")
+
+    if otype in ("box", "chamfer_box", "wedge"):
+        if "min" not in op or "max" not in op:
+            errors.append(f"Part '{pid}' {label} ({otype}) requires 'min' and 'max' [x,y,z].")
+        else:
+            mn = _vec3_f(op["min"])
+            mx = _vec3_f(op["max"])
+            for ax, an in enumerate(("x", "y", "z")):
+                if mn[ax] >= mx[ax]:
+                    errors.append(
+                        f"Part '{pid}' {label} ({otype}) has min.{an}={mn[ax]} >= max.{an}={mx[ax]}; fix so min < max."
+                    )
+    elif otype == "cylinder":
+        r = float(op.get("radius", 0.0))
+        h = float(op.get("height", 0.0))
+        if r <= 0.0:
+            errors.append(f"Part '{pid}' {label} (cylinder) requires radius > 0 (got {r}).")
+        if h <= 0.0:
+            errors.append(f"Part '{pid}' {label} (cylinder) requires height > 0 (got {h}).")
+        ax = str(op.get("axis", "z")).lower()
+        if ax not in ("x", "y", "z"):
+            errors.append(f"Part '{pid}' {label} (cylinder) invalid axis '{ax}'.")
+    elif otype in ("tube", "capsule"):
+        if "p0" not in op or "p1" not in op:
+            errors.append(f"Part '{pid}' {label} ({otype}) requires 'p0' and 'p1' [x,y,z].")
+        r = float(op.get("radius", 0.0))
+        if r <= 0.0:
+            errors.append(f"Part '{pid}' {label} ({otype}) requires radius > 0 (got {r}).")
+    elif otype == "polygon_extrude":
+        pts = op.get("points_2d")
+        if not isinstance(pts, list) or len(pts) < 3:
+            errors.append(f"Part '{pid}' {label} (polygon_extrude) requires 'points_2d' with >= 3 vertices.")
+        t0 = float(op.get("t0", 0.0))
+        t1 = float(op.get("t1", 0.0))
+        if t0 >= t1:
+            errors.append(f"Part '{pid}' {label} (polygon_extrude) requires t0 < t1 (got {t0} >= {t1}).")
+        ax = str(op.get("axis", "x")).lower()
+        if ax not in ("x", "y", "z"):
+            errors.append(f"Part '{pid}' {label} (polygon_extrude) invalid axis '{ax}'.")
+    elif otype in ("sphere", "ellipsoid"):
+        rad = op.get("radius", 0.0)
+        if isinstance(rad, (list, tuple)):
+            if len(rad) < 3 or any(float(v) <= 0.0 for v in rad[:3]):
+                errors.append(f"Part '{pid}' {label} ({otype}) requires 3 positive radii.")
+        elif float(rad) <= 0.0:
+            errors.append(f"Part '{pid}' {label} ({otype}) requires radius > 0.")
+    elif otype == "voxel_list":
+        vxs = op.get("voxels")
+        if not isinstance(vxs, list) or len(vxs) == 0:
+            errors.append(f"Part '{pid}' {label} (voxel_list) requires non-empty 'voxels' list.")
+    elif otype == "smooth_blend":
+        k_val = float(op.get("k", 2.0))
+        if k_val < 0.0:
+            errors.append(f"Part '{pid}' {label} (smooth_blend) requires k >= 0 (got {k_val}).")
+        children = op.get("children")
+        if not isinstance(children, list) or len(children) == 0:
+            errors.append(f"Part '{pid}' {label} (smooth_blend) requires non-empty 'children' array.")
+        else:
+            child_adds = 0
+            sb_allowed = SMOOTH_BLEND_CHILD_TYPES | {"smooth_blend"}
+            for ci, ch in enumerate(children):
+                if _validate_csg_op(ch, pid, f"{label}.children[{ci}]", errors, warnings, allowed_types=sb_allowed):
+                    child_adds += 1
+            if child_adds == 0:
+                errors.append(f"Part '{pid}' {label} (smooth_blend) has no 'add' children.")
+
+    if "team" in op and not (0.0 <= float(op["team"]) <= 1.0):
+        warnings.append(f"Part '{pid}' {label} team={op['team']} outside [0, 1]; will clamp.")
+    if "emissive" in op and not (0.0 <= float(op["emissive"]) <= 1.0):
+        warnings.append(f"Part '{pid}' {label} emissive={op['emissive']} outside [0, 1]; will clamp.")
+    if "material_id" in op and op["material_id"] is not None:
+        mid = int(op["material_id"])
+        if mid < 0 or mid > 15:
+            errors.append(f"Part '{pid}' {label} material_id={mid} out of [0..15].")
+
+    return mode == "add"
+
+
 def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
-    """Self-repairing schema validator for `vscsg/1` specs.
+    """Self-repairing schema validator for `vscsg/1` and `vscsg/2` specs.
 
     Catches common VLM authoring mistakes (`min >= max`, cyclic `parent_id`, non-positive radius,
     empty part ops, missing `socket.parent_id`, out-of-range material/team/emissive) BEFORE
@@ -178,6 +321,11 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
 
     if not isinstance(spec, dict):
         return {"ok": False, "errors": ["CSG spec root must be a JSON object."], "warnings": []}
+    if "schema" in spec and str(spec.get("schema")).strip() not in SUPPORTED_CSG_SCHEMAS:
+        errors.append(
+            f"Unsupported schema '{spec.get('schema')}'. Expected one of {sorted(SUPPORTED_CSG_SCHEMAS)}."
+        )
+    spec = expand_kitbash_macros(spec)
 
     parts = spec.get("parts")
     if not isinstance(parts, list) or len(parts) == 0:
@@ -216,79 +364,8 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
 
         add_ops = 0
         for oi, op in enumerate(ops):
-            if not isinstance(op, dict):
-                errors.append(f"Part '{pid}' ops[{oi}] must be an object.")
-                continue
-            otype = str(op.get("type", "")).strip().lower()
-            if otype not in VALID_OP_TYPES:
-                errors.append(
-                    f"Part '{pid}' ops[{oi}] invalid type '{otype}'. Valid types: {sorted(VALID_OP_TYPES)}"
-                )
-                continue
-            mode = str(op.get("mode", "add")).strip().lower()
-            if mode not in ("add", "subtract"):
-                errors.append(f"Part '{pid}' ops[{oi}] invalid mode '{mode}' (expected 'add' or 'subtract').")
-            if mode == "add":
+            if _validate_csg_op(op, pid, f"ops[{oi}]", errors, warnings):
                 add_ops += 1
-
-            if otype in ("box", "chamfer_box", "wedge"):
-                if "min" not in op or "max" not in op:
-                    errors.append(f"Part '{pid}' ops[{oi}] ({otype}) requires 'min' and 'max' [x,y,z].")
-                else:
-                    mn = _vec3_f(op["min"])
-                    mx = _vec3_f(op["max"])
-                    for ax, an in enumerate(("x", "y", "z")):
-                        if mn[ax] >= mx[ax]:
-                            errors.append(
-                                f"Part '{pid}' ops[{oi}] ({otype}) has min.{an}={mn[ax]} >= max.{an}={mx[ax]}; fix so min < max."
-                            )
-            elif otype == "cylinder":
-                r = float(op.get("radius", 0.0))
-                h = float(op.get("height", 0.0))
-                if r <= 0.0:
-                    errors.append(f"Part '{pid}' ops[{oi}] (cylinder) requires radius > 0 (got {r}).")
-                if h <= 0.0:
-                    errors.append(f"Part '{pid}' ops[{oi}] (cylinder) requires height > 0 (got {h}).")
-                ax = str(op.get("axis", "z")).lower()
-                if ax not in ("x", "y", "z"):
-                    errors.append(f"Part '{pid}' ops[{oi}] (cylinder) invalid axis '{ax}'.")
-            elif otype in ("tube", "capsule"):
-                if "p0" not in op or "p1" not in op:
-                    errors.append(f"Part '{pid}' ops[{oi}] ({otype}) requires 'p0' and 'p1' [x,y,z].")
-                r = float(op.get("radius", 0.0))
-                if r <= 0.0:
-                    errors.append(f"Part '{pid}' ops[{oi}] ({otype}) requires radius > 0 (got {r}).")
-            elif otype == "polygon_extrude":
-                pts = op.get("points_2d")
-                if not isinstance(pts, list) or len(pts) < 3:
-                    errors.append(f"Part '{pid}' ops[{oi}] (polygon_extrude) requires 'points_2d' with >= 3 vertices.")
-                t0 = float(op.get("t0", 0.0))
-                t1 = float(op.get("t1", 0.0))
-                if t0 >= t1:
-                    errors.append(f"Part '{pid}' ops[{oi}] (polygon_extrude) requires t0 < t1 (got {t0} >= {t1}).")
-                ax = str(op.get("axis", "x")).lower()
-                if ax not in ("x", "y", "z"):
-                    errors.append(f"Part '{pid}' ops[{oi}] (polygon_extrude) invalid axis '{ax}'.")
-            elif otype in ("sphere", "ellipsoid"):
-                rad = op.get("radius", 0.0)
-                if isinstance(rad, (list, tuple)):
-                    if len(rad) < 3 or any(float(v) <= 0.0 for v in rad[:3]):
-                        errors.append(f"Part '{pid}' ops[{oi}] ({otype}) requires 3 positive radii.")
-                elif float(rad) <= 0.0:
-                    errors.append(f"Part '{pid}' ops[{oi}] ({otype}) requires radius > 0.")
-            elif otype == "voxel_list":
-                vxs = op.get("voxels")
-                if not isinstance(vxs, list) or len(vxs) == 0:
-                    errors.append(f"Part '{pid}' ops[{oi}] (voxel_list) requires non-empty 'voxels' list.")
-
-            if "team" in op and not (0.0 <= float(op["team"]) <= 1.0):
-                warnings.append(f"Part '{pid}' ops[{oi}] team={op['team']} outside [0, 1]; will clamp.")
-            if "emissive" in op and not (0.0 <= float(op["emissive"]) <= 1.0):
-                warnings.append(f"Part '{pid}' ops[{oi}] emissive={op['emissive']} outside [0, 1]; will clamp.")
-            if "material_id" in op and op["material_id"] is not None:
-                mid = int(op["material_id"])
-                if mid < 0 or mid > 15:
-                    errors.append(f"Part '{pid}' ops[{oi}] material_id={mid} out of [0..15].")
 
         if add_ops == 0:
             errors.append(f"Part '{pid}' has no 'add' operations (would compile empty).")
@@ -368,6 +445,25 @@ def _op_bounds_local(op: dict[str, Any], mirror_x: bool) -> tuple[float, float, 
         arr = np.asarray(op["voxels"], dtype=np.float64)
         x0, y0, z0 = float(arr[:, 0].min()), float(arr[:, 1].min()), float(arr[:, 2].min())
         x1, y1, z1 = float(arr[:, 0].max()) + 1.0, float(arr[:, 1].max()) + 1.0, float(arr[:, 2].max()) + 1.0
+    elif otype == "smooth_blend":
+        k_val = max(0.0, float(op.get("k", 2.0)))
+        pad = float(math.ceil(0.5 * k_val) + 1)
+        ux0, uy0, uz0 = 1e9, 1e9, 1e9
+        ux1, uy1, uz1 = -1e9, -1e9, -1e9
+        for ch in op.get("children") or []:
+            if str(ch.get("mode", "add")).lower() != "add":
+                continue
+            cx0, cx1, cy0, cy1, cz0, cz1 = _op_bounds_local(ch, bool(ch.get("mirror_x", False)))
+            if bool(ch.get("_side_mirror_flip", False)):
+                cx0, cx1 = -cx1, -cx0
+            ux0, ux1 = min(ux0, cx0), max(ux1, cx1)
+            uy0, uy1 = min(uy0, cy0), max(uy1, cy1)
+            uz0, uz1 = min(uz0, cz0), max(uz1, cz1)
+        if ux1 <= ux0:
+            ux0, ux1, uy0, uy1, uz0, uz1 = -1.0, 1.0, -1.0, 1.0, 0.0, 1.0
+        x0, x1 = ux0 - pad, ux1 + pad
+        y0, y1 = uy0 - pad, uy1 + pad
+        z0, z1 = uz0 - pad, uz1 + pad
     else:
         return (0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
 
@@ -595,13 +691,23 @@ def compile_csg_part(
     ops = list(part_spec.get("ops") or [])
 
     # 1. Dynamic tight integer bounds across all 'add' ops (never clips when fitting expands dims!)
+    # Expand any `smooth_blend` ops first so `mirror_x: true` inside `children` expands BEFORE bbox calculation.
+    proc_ops: list[dict[str, Any]] = []
+    for op in ops:
+        if str(op.get("type", "")).lower() == "smooth_blend":
+            proc_ops.extend(_expand_ops_side_split([op]))
+        else:
+            proc_ops.append(op)
+
     bx0, by0, bz0 = 1e9, 1e9, 1e9
     bx1, by1, bz1 = -1e9, -1e9, -1e9
-    for op in ops:
+    for op in proc_ops:
         if str(op.get("mode", "add")).lower() != "add":
             continue
         op_mir = bool(op.get("mirror_x", False))
         x0, x1, y0, y1, z0, z1 = _op_bounds_local(op, op_mir)
+        if bool(op.get("_side_mirror_flip", False)):
+            x0, x1 = -x1, -x0
         bx0 = min(bx0, x0)
         bx1 = max(bx1, x1)
         by0 = min(by0, y0)
@@ -636,12 +742,33 @@ def compile_csg_part(
     emissive = np.zeros((Z, D, W), dtype=np.float32)
     mat_ids = np.full((Z, D, W), -1, dtype=np.int16)
 
-    for oi, op in enumerate(ops):
+    for oi, op in enumerate(proc_ops):
+        otype = str(op.get("type", "")).lower()
         mode = str(op.get("mode", "add")).lower()
+        if otype == "smooth_blend":
+            _apply_smooth_blend_to_grid(
+                op,
+                xs,
+                ys,
+                zs,
+                {},
+                (0.0, 0.0, 0.0),
+                pid,
+                occ,
+                rgb,
+                tag_ids,
+                tag_names,
+                tag_to_id,
+                team,
+                emissive,
+                mat_ids,
+            )
+            continue
         op_mir = bool(op.get("mirror_x", False))
-        m = _eval_op_mask(op, xs, ys, zs, mirror_flip=False)
+        side_flip = bool(op.get("_side_mirror_flip", False))
+        m = _eval_op_mask(op, xs, ys, zs, mirror_flip=side_flip)
         if op_mir:
-            m |= _eval_op_mask(op, xs, ys, zs, mirror_flip=True)
+            m |= _eval_op_mask(op, xs, ys, zs, mirror_flip=(not side_flip))
         if not m.any():
             continue
         if mode == "subtract":
@@ -777,20 +904,1024 @@ def resolve_part_world_transforms(parts: list[CompiledCsgPart], canonical_dz: fl
             p.world_yaw_deg = par.world_yaw_deg + p.base_yaw_deg
 
 
+def _rot_mat_zyx_deg(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+    """Right-handed 3x3 rotation matrix `R = R_z(rz) @ R_y(ry) @ R_x(rx)` in float32."""
+    ax, ay, az = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
+    cx, sx = math.cos(ax), math.sin(ax)
+    cy, sy = math.cos(ay), math.sin(ay)
+    cz, sz = math.cos(az), math.sin(az)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float32)
+    ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
+    rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    return (rz @ ry @ rx).astype(np.float32)
+
+
+def _collect_bone_names(ops: list[dict[str, Any]]) -> set[str]:
+    """Recursively collect all bone names across ops and `smooth_blend.children`."""
+    names: set[str] = set()
+    for o in ops:
+        b = str(o.get("bone", "") or "").strip()
+        if b:
+            names.add(b)
+        if str(o.get("type", "")).lower() == "smooth_blend":
+            names.update(_collect_bone_names(list(o.get("children") or [])))
+    return names
+
+
+def _expand_ops_side_split(
+    ops: list[dict[str, Any]],
+    *,
+    parent_mirror_flip: bool = False,
+    parent_bone: str = "",
+    parent_pivot: Any = None,
+) -> list[dict[str, Any]]:
+    """Expand `mirror_x: true` ops into independent `<bone>_l` and `<bone>_r` ops BEFORE kinematic transforms
+    so left/right limbs swing cleanly in anti-phase (`±28 deg`) without Bunny-Hop!
+    Recurses cleanly into `smooth_blend["children"]`.
+    """
+    out: list[dict[str, Any]] = []
+    for op in ops:
+        otype = str(op.get("type", "")).lower()
+        raw_bone = str(op.get("bone", op.get("tag", "")) or "").strip()
+        eff_bone = raw_bone or parent_bone
+        eff_pivot = op.get("bone_pivot", parent_pivot)
+
+        if otype == "smooth_blend":
+            children = list(op.get("children") or [])
+            if bool(op.get("mirror_x", False)):
+                if eff_bone:
+                    op_l = copy.deepcopy(op)
+                    op_l["mirror_x"] = False
+                    op_l["_side_mirror_flip"] = parent_mirror_flip
+                    bone_l = (
+                        eff_bone
+                        if (eff_bone.endswith("_l") or eff_bone.endswith("_r"))
+                        else f"{eff_bone}_l"
+                    )
+                    op_l["bone"] = bone_l
+                    op_l["children"] = _expand_ops_side_split(
+                        children,
+                        parent_mirror_flip=parent_mirror_flip,
+                        parent_bone=bone_l,
+                        parent_pivot=eff_pivot,
+                    )
+
+                    op_r = copy.deepcopy(op)
+                    op_r["mirror_x"] = False
+                    op_r["_side_mirror_flip"] = not parent_mirror_flip
+                    bone_r = (
+                        eff_bone
+                        if (eff_bone.endswith("_l") or eff_bone.endswith("_r"))
+                        else f"{eff_bone}_r"
+                    )
+                    op_r["bone"] = bone_r
+                    piv_r = eff_pivot
+                    if isinstance(piv_r, (list, tuple)) and len(piv_r) >= 3:
+                        piv_r = [-float(piv_r[0]), float(piv_r[1]), float(piv_r[2])]
+                        op_r["bone_pivot"] = piv_r
+                    op_r["children"] = _expand_ops_side_split(
+                        children,
+                        parent_mirror_flip=(not parent_mirror_flip),
+                        parent_bone=bone_r,
+                        parent_pivot=piv_r,
+                    )
+                    out.append(op_l)
+                    out.append(op_r)
+                else:
+                    # Symmetric container: mirror off-center children inside the SAME smooth_blend -> 0 center seam!
+                    sym_children: list[dict[str, Any]] = []
+                    for ch in children:
+                        ch_c = copy.deepcopy(ch)
+                        if not bool(ch_c.get("mirror_x", False)):
+                            cx0, cx1, _, _, _, _ = _op_bounds_local(ch_c, False)
+                            if abs(cx0 + cx1) > 1e-4:
+                                ch_c["mirror_x"] = True
+                        sym_children.append(ch_c)
+                    op_c = copy.deepcopy(op)
+                    op_c["mirror_x"] = False
+                    op_c["_side_mirror_flip"] = parent_mirror_flip
+                    op_c["children"] = _expand_ops_side_split(
+                        sym_children,
+                        parent_mirror_flip=parent_mirror_flip,
+                        parent_bone="",
+                        parent_pivot=eff_pivot,
+                    )
+                    out.append(op_c)
+            else:
+                op_c = copy.deepcopy(op)
+                op_c["mirror_x"] = False
+                op_c["_side_mirror_flip"] = parent_mirror_flip
+                if eff_bone:
+                    op_c["bone"] = eff_bone
+                op_c["children"] = _expand_ops_side_split(
+                    children,
+                    parent_mirror_flip=parent_mirror_flip,
+                    parent_bone=eff_bone,
+                    parent_pivot=eff_pivot,
+                )
+                out.append(op_c)
+            continue
+
+        if bool(op.get("mirror_x", False)):
+            op_l = copy.deepcopy(op)
+            op_l["mirror_x"] = False
+            op_l["_side_mirror_flip"] = parent_mirror_flip
+            if eff_bone and not (eff_bone.endswith("_l") or eff_bone.endswith("_r")):
+                op_l["bone"] = f"{eff_bone}_l"
+            elif eff_bone:
+                op_l["bone"] = eff_bone
+            if parent_mirror_flip and isinstance(op_l.get("bone_pivot"), (list, tuple)) and len(op_l["bone_pivot"]) >= 3:
+                bp = op_l["bone_pivot"]
+                op_l["bone_pivot"] = [-float(bp[0]), float(bp[1]), float(bp[2])]
+            elif "bone_pivot" not in op_l and eff_pivot is not None:
+                op_l["bone_pivot"] = copy.deepcopy(eff_pivot)
+
+            op_r = copy.deepcopy(op)
+            op_r["mirror_x"] = False
+            op_r["_side_mirror_flip"] = not parent_mirror_flip
+            if eff_bone and not (eff_bone.endswith("_l") or eff_bone.endswith("_r")):
+                op_r["bone"] = f"{eff_bone}_r"
+            elif eff_bone:
+                op_r["bone"] = eff_bone
+            if isinstance(op_r.get("bone_pivot"), (list, tuple)) and len(op_r["bone_pivot"]) >= 3:
+                bp = op_r["bone_pivot"]
+                op_r["bone_pivot"] = [-float(bp[0]), float(bp[1]), float(bp[2])] if not parent_mirror_flip else [float(bp[0]), float(bp[1]), float(bp[2])]
+            elif eff_pivot is not None:
+                if isinstance(eff_pivot, (list, tuple)) and len(eff_pivot) >= 3:
+                    op_r["bone_pivot"] = [-float(eff_pivot[0]), float(eff_pivot[1]), float(eff_pivot[2])]
+            out.append(op_l)
+            out.append(op_r)
+        else:
+            op_c = copy.deepcopy(op)
+            op_c["_side_mirror_flip"] = parent_mirror_flip
+            if eff_bone:
+                op_c["bone"] = eff_bone
+            if parent_mirror_flip and isinstance(op_c.get("bone_pivot"), (list, tuple)) and len(op_c["bone_pivot"]) >= 3:
+                bp = op_c["bone_pivot"]
+                op_c["bone_pivot"] = [-float(bp[0]), float(bp[1]), float(bp[2])]
+            elif "bone_pivot" not in op_c and eff_pivot is not None:
+                op_c["bone_pivot"] = copy.deepcopy(eff_pivot)
+            out.append(op_c)
+    return out
+
+
+def _compose_bone_xforms(
+    parent_xf: tuple[np.ndarray, np.ndarray, np.ndarray, bool],
+    child_xf: tuple[np.ndarray, np.ndarray, np.ndarray, bool],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Compose rigid transforms `T_p(T_c(p)) = R_p(R_c(p - piv_c) + piv_c + t_c - piv_p) + piv_p + t_p`."""
+    R_p, piv_p, t_p, rot_p = parent_xf
+    R_c, piv_c, t_c, rot_c = child_xf
+    if not rot_p and float(np.max(np.abs(t_p))) < 1e-7:
+        return child_xf
+    R = (R_p @ R_c).astype(np.float32)
+    t_tot = (R_p @ (piv_c + t_c - piv_p) + piv_p + t_p - piv_c).astype(np.float32)
+    return R, piv_c, t_tot, (rot_p or rot_c)
+
+
+def _resolve_bone_xform(
+    bone_name: str,
+    op: dict[str, Any],
+    frame_bones: dict[str, Any],
+    root_bob_xyz: tuple[float, float, float],
+    *,
+    parent_xform: tuple[np.ndarray, np.ndarray, np.ndarray, bool] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Return `(R, pivot, translate, is_rotated)` for one op (or composed child in `smooth_blend`) at one keyframe."""
+    if str(op.get("type", "")).lower() == "smooth_blend" and "_child_xforms_cache" not in op:
+        # Recursive bounds fallback uses _op_bounds_local(op, False) seamlessly below.
+        pass
+    spec = frame_bones.get(bone_name) if (bone_name and isinstance(frame_bones, dict)) else None
+    bob_eff = (0.0, 0.0, 0.0) if parent_xform is not None else root_bob_xyz
+    if not isinstance(spec, dict):
+        t = np.asarray(bob_eff, dtype=np.float32)
+        xf = (np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32), t, False)
+        return _compose_bone_xforms(parent_xform, xf) if parent_xform is not None else xf
+
+    rx = float(spec.get("rot_x", 0.0))
+    ry = float(spec.get("rot_y", 0.0))
+    rz = float(spec.get("rot_z", 0.0))
+    tr = _vec3_f(spec.get("translate", (0.0, 0.0, 0.0)))
+    piv_raw = spec.get("pivot", op.get("bone_pivot"))
+    if piv_raw is not None:
+        piv = np.asarray(_vec3_f(piv_raw), dtype=np.float32)
+    else:
+        x0, x1, y0, y1, z0, z1 = _op_bounds_local(op, False)
+        if bool(op.get("_side_mirror_flip", False)):
+            x0, x1 = -x1, -x0
+        piv = np.array([0.5 * (x0 + x1), 0.5 * (y0 + y1), z1], dtype=np.float32)
+
+    is_rot = (abs(rx) + abs(ry) + abs(rz)) > 1e-4
+    R = _rot_mat_zyx_deg(rx, ry, rz) if is_rot else np.eye(3, dtype=np.float32)
+    t_tot = np.array(
+        [tr[0] + bob_eff[0], tr[1] + bob_eff[1], tr[2] + bob_eff[2]],
+        dtype=np.float32,
+    )
+    xf = (R, piv, t_tot, is_rot)
+    if parent_xform is not None:
+        return _compose_bone_xforms(parent_xform, xf)
+    return xf
+
+
+def _transformed_op_bounds_8corners(
+    op: dict[str, Any],
+    R: np.ndarray,
+    piv: np.ndarray,
+    trans: np.ndarray,
+    *,
+    frame_bones: dict[str, Any] | None = None,
+    root_bob_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> tuple[float, float, float, float, float, float]:
+    """Transform all 8 AABB corners of an expanded op (recursively inside `smooth_blend`) so rotated limbs NEVER clip!"""
+    if str(op.get("type", "")).lower() == "smooth_blend":
+        k_val = max(0.0, float(op.get("k", 2.0)))
+        pad = float(math.ceil(0.5 * k_val) + 1)
+        is_rot_p = bool(np.any(np.abs(R - np.eye(3, dtype=np.float32)) > 1e-5))
+        parent_xf = (R, piv, trans, is_rot_p)
+        ux0, uy0, uz0 = 1e9, 1e9, 1e9
+        ux1, uy1, uz1 = -1e9, -1e9, -1e9
+        fb = frame_bones or {}
+        for ch in op.get("children") or []:
+            if str(ch.get("mode", "add")).lower() != "add":
+                continue
+            ch_bone = str(ch.get("bone", "") or "")
+            R_c, piv_c, t_c, _ = _resolve_bone_xform(
+                ch_bone, ch, fb, root_bob_xyz, parent_xform=parent_xf
+            )
+            cx0, cx1, cy0, cy1, cz0, cz1 = _transformed_op_bounds_8corners(
+                ch, R_c, piv_c, t_c, frame_bones=fb, root_bob_xyz=root_bob_xyz
+            )
+            ux0, ux1 = min(ux0, cx0), max(ux1, cx1)
+            uy0, uy1 = min(uy0, cy0), max(uy1, cy1)
+            uz0, uz1 = min(uz0, cz0), max(uz1, cz1)
+        if ux1 <= ux0:
+            ux0, ux1, uy0, uy1, uz0, uz1 = -1.0, 1.0, -1.0, 1.0, 0.0, 1.0
+        return (ux0 - pad, ux1 + pad, uy0 - pad, uy1 + pad, uz0 - pad, uz1 + pad)
+
+    x0, x1, y0, y1, z0, z1 = _op_bounds_local(op, False)
+    if bool(op.get("_side_mirror_flip", False)):
+        x0, x1 = -x1, -x0
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (x0, x1)
+            for y in (y0, y1)
+            for z in (z0, z1)
+        ],
+        dtype=np.float32,
+    )
+    pts = (corners - piv[None, :]) @ R.T + piv[None, :] + trans[None, :]
+    return (
+        float(pts[:, 0].min()),
+        float(pts[:, 0].max()),
+        float(pts[:, 1].min()),
+        float(pts[:, 1].max()),
+        float(pts[:, 2].min()),
+        float(pts[:, 2].max()),
+    )
+
+
+def _sdf_op_on_3d_coords(
+    op: dict[str, Any],
+    rx: np.ndarray,
+    ry: np.ndarray,
+    rz: np.ndarray,
+    mirror_flip: bool,
+) -> np.ndarray:
+    """Closed-form analytical Euclidean SDF (`float32`, `sdf <= 0` solid) for `smooth_blend` primitives."""
+    x_e = -rx if mirror_flip else rx
+    otype = str(op.get("type", "")).lower()
+
+    if otype == "box":
+        x0, y0, z0 = _vec3_f(op["min"])
+        x1, y1, z1 = _vec3_f(op["max"])
+        cx, cy, cz = 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)
+        bx, by, bz = 0.5 * (x1 - x0), 0.5 * (y1 - y0), 0.5 * (z1 - z0)
+        qx = np.abs(x_e - np.float32(cx)) - np.float32(bx)
+        qy = np.abs(ry - np.float32(cy)) - np.float32(by)
+        qz = np.abs(rz - np.float32(cz)) - np.float32(bz)
+        out_d = np.sqrt(np.maximum(qx, 0.0) ** 2 + np.maximum(qy, 0.0) ** 2 + np.maximum(qz, 0.0) ** 2)
+        in_d = np.minimum(np.maximum(qx, np.maximum(qy, qz)), np.float32(0.0))
+        return (out_d + in_d).astype(np.float32)
+
+    if otype == "chamfer_box":
+        x0, y0, z0 = _vec3_f(op["min"])
+        x1, y1, z1 = _vec3_f(op["max"])
+        cx, cy, cz_mid = 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)
+        hx, hy, hz = 0.5 * (x1 - x0), 0.5 * (y1 - y0), 0.5 * (z1 - z0)
+        dx = np.abs(x_e - np.float32(cx))
+        dy = np.abs(ry - np.float32(cy))
+        dz = np.abs(rz - np.float32(cz_mid))
+        qx, qy, qz = dx - np.float32(hx), dy - np.float32(hy), dz - np.float32(hz)
+        d = (
+            np.sqrt(np.maximum(qx, 0.0) ** 2 + np.maximum(qy, 0.0) ** 2 + np.maximum(qz, 0.0) ** 2)
+            + np.minimum(np.maximum(qx, np.maximum(qy, qz)), np.float32(0.0))
+        )
+        inv_sqrt2 = np.float32(0.70710678)
+        cxy = max(0.0, float(op.get("chamfer_xy", 0.0)))
+        cz = max(0.0, float(op.get("chamfer_z", 0.0)))
+        cz_bot = max(0.0, float(op.get("chamfer_z_bottom", 0.0)))
+        if cxy > 1e-4:
+            lim_xy = max(0.0, hx - cxy) + max(0.0, hy - cxy) + cxy
+            d = np.maximum(d, (dx + dy - np.float32(lim_xy)) * inv_sqrt2)
+        if cz > 1e-4:
+            lim_xz = max(0.0, hx - cz) + cz
+            lim_yz = max(0.0, hy - cz) + cz
+            ez = rz - np.float32(z1 - cz)
+            d = np.maximum(d, (dx + ez - np.float32(lim_xz)) * inv_sqrt2)
+            d = np.maximum(d, (dy + ez - np.float32(lim_yz)) * inv_sqrt2)
+        if cz_bot > 1e-4:
+            lim_xb = max(0.0, hx - cz_bot) + cz_bot
+            lim_yb = max(0.0, hy - cz_bot) + cz_bot
+            ezb = np.float32(z0 + cz_bot) - rz
+            d = np.maximum(d, (dx + ezb - np.float32(lim_xb)) * inv_sqrt2)
+            d = np.maximum(d, (dy + ezb - np.float32(lim_yb)) * inv_sqrt2)
+        return d.astype(np.float32)
+
+    if otype == "cylinder":
+        cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
+        r = float(op["radius"])
+        h = float(op["height"])
+        ax = str(op.get("axis", "z")).lower()
+        if ax == "z":
+            radial = np.sqrt((x_e - np.float32(cx)) ** 2 + (ry - np.float32(cy)) ** 2)
+            axial = np.abs(rz - np.float32(cz + 0.5 * h))
+        elif ax == "y":
+            radial = np.sqrt((x_e - np.float32(cx)) ** 2 + (rz - np.float32(cz)) ** 2)
+            axial = np.abs(ry - np.float32(cy + 0.5 * h))
+        else:
+            radial = np.sqrt((ry - np.float32(cy)) ** 2 + (rz - np.float32(cz)) ** 2)
+            axial = np.abs(x_e - np.float32(cx + 0.5 * h))
+        dx_c = radial - np.float32(r)
+        dy_c = axial - np.float32(0.5 * h)
+        return (
+            np.minimum(np.maximum(dx_c, dy_c), np.float32(0.0))
+            + np.sqrt(np.maximum(dx_c, 0.0) ** 2 + np.maximum(dy_c, 0.0) ** 2)
+        ).astype(np.float32)
+
+    if otype in ("capsule", "tube"):
+        p0 = np.asarray(_vec3_f(op["p0"]), dtype=np.float32)
+        p1 = np.asarray(_vec3_f(op["p1"]), dtype=np.float32)
+        r = np.float32(float(op["radius"]))
+        pax = x_e - p0[0]
+        pay = ry - p0[1]
+        paz = rz - p0[2]
+        ba = p1 - p0
+        ba2 = float(np.dot(ba, ba))
+        if ba2 < 1e-8:
+            return (np.sqrt(pax * pax + pay * pay + paz * paz) - r).astype(np.float32)
+        h_proj = np.clip((pax * ba[0] + pay * ba[1] + paz * ba[2]) / np.float32(ba2), np.float32(0.0), np.float32(1.0))
+        dx = pax - ba[0] * h_proj
+        dy = pay - ba[1] * h_proj
+        dz = paz - ba[2] * h_proj
+        return (np.sqrt(dx * dx + dy * dy + dz * dz) - r).astype(np.float32)
+
+    if otype in ("sphere", "ellipsoid"):
+        cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
+        rad = op["radius"]
+        rx_r, ry_r, rz_r = _vec3_f(rad) if isinstance(rad, (list, tuple)) else (float(rad), float(rad), float(rad))
+        qx = x_e - np.float32(cx)
+        qy = ry - np.float32(cy)
+        qz = rz - np.float32(cz)
+        if abs(rx_r - ry_r) < 1e-5 and abs(rx_r - rz_r) < 1e-5:
+            return (np.sqrt(qx * qx + qy * qy + qz * qz) - np.float32(rx_r)).astype(np.float32)
+        rx_s = np.float32(max(1e-5, rx_r))
+        ry_s = np.float32(max(1e-5, ry_r))
+        rz_s = np.float32(max(1e-5, rz_r))
+        k0 = np.sqrt((qx / rx_s) ** 2 + (qy / ry_s) ** 2 + (qz / rz_s) ** 2)
+        k1 = np.sqrt((qx / (rx_s * rx_s)) ** 2 + (qy / (ry_s * ry_s)) ** 2 + (qz / (rz_s * rz_s)) ** 2)
+        min_r = np.float32(min(rx_r, ry_r, rz_r))
+        return np.where(k0 < 1e-5, -min_r, k0 * (k0 - np.float32(1.0)) / np.maximum(k1, np.float32(1e-8))).astype(
+            np.float32
+        )
+
+    return np.full(rx.shape, np.float32(1e6), dtype=np.float32)
+
+
+def _eval_smooth_blend_sdf_and_attrs(
+    sb_op: dict[str, Any],
+    gx: np.ndarray,
+    gy: np.ndarray,
+    gz: np.ndarray,
+    bayer_sub: np.ndarray,
+    frame_bones: dict[str, Any],
+    root_bob_xyz: tuple[float, float, float],
+    parent_xform: tuple[np.ndarray, np.ndarray, np.ndarray, bool] | None,
+    pid: str,
+    tag_names: list[str],
+    tag_to_id: dict[str, int],
+    *,
+    fallback_style: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Recursively evaluate `smooth_blend` SDF (`float32`), blended attributes (`3D Bayer 4x4` in `h in [0.25, 0.75]` for features `>= 4 vox`)."""
+    shape = gx.shape
+    k_val = max(0.0, float(sb_op.get("k", 2.0)))
+    k_f = np.float32(k_val)
+
+    fb_s = dict(fallback_style or {})
+    if "color" in sb_op:
+        fb_s["color"] = sb_op["color"]
+    if "color_tag" in sb_op:
+        fb_s["color_tag"] = sb_op["color_tag"]
+    if "team" in sb_op:
+        fb_s["team"] = sb_op["team"]
+    if "emissive" in sb_op:
+        fb_s["emissive"] = sb_op["emissive"]
+    if "material_id" in sb_op:
+        fb_s["material_id"] = sb_op["material_id"]
+
+    sb_bone = str(sb_op.get("bone", "") or "")
+    self_xf = _resolve_bone_xform(sb_bone, sb_op, frame_bones, root_bob_xyz, parent_xform=parent_xform)
+
+    d_acc = np.full(shape, np.float32(1e6), dtype=np.float32)
+    rgb_acc = np.zeros(shape + (3,), dtype=np.uint8)
+    tag_acc = np.full(shape, -1, dtype=np.int16)
+    team_acc = np.zeros(shape, dtype=np.float32)
+    em_acc = np.zeros(shape, dtype=np.float32)
+    mat_acc = np.full(shape, -1, dtype=np.int16)
+    feat_acc = np.zeros(shape, dtype=np.float32)
+    has_acc = False
+
+    for ch in sb_op.get("children") or []:
+        ch_type = str(ch.get("type", "")).lower()
+        ch_mode = str(ch.get("mode", "add")).lower()
+        if ch_type == "smooth_blend":
+            (
+                d_i,
+                rgb_i,
+                tag_i,
+                tm_i,
+                em_i,
+                mat_i,
+                feat_i,
+            ) = _eval_smooth_blend_sdf_and_attrs(
+                ch,
+                gx,
+                gy,
+                gz,
+                bayer_sub,
+                frame_bones,
+                root_bob_xyz,
+                self_xf,
+                pid,
+                tag_names,
+                tag_to_id,
+                fallback_style=fb_s,
+            )
+            uniform_attrs = False
+        else:
+            ch_bone = str(ch.get("bone", "") or "")
+            R_i, piv_i, t_i, is_rot_i = _resolve_bone_xform(
+                ch_bone, ch, frame_bones, root_bob_xyz, parent_xform=self_xf
+            )
+            if is_rot_i:
+                dx = gx - (piv_i[0] + t_i[0])
+                dy = gy - (piv_i[1] + t_i[1])
+                dz = gz - (piv_i[2] + t_i[2])
+                RT = R_i.T
+                rx = piv_i[0] + RT[0, 0] * dx + RT[0, 1] * dy + RT[0, 2] * dz
+                ry = piv_i[1] + RT[1, 0] * dx + RT[1, 1] * dy + RT[1, 2] * dz
+                rz = piv_i[2] + RT[2, 0] * dx + RT[2, 1] * dy + RT[2, 2] * dz
+            else:
+                rx = gx - t_i[0]
+                ry = gy - t_i[1]
+                rz = gz - t_i[2]
+
+            d_i = _sdf_op_on_3d_coords(ch, rx, ry, rz, bool(ch.get("_side_mirror_flip", False)))
+            bx0, bx1, by0, by1, bz0, bz1 = _op_bounds_local(ch, False)
+            feat_scalar = float(min(bx1 - bx0, by1 - by0, bz1 - bz0))
+            col_i = _parse_color_u8(ch.get("color", fb_s.get("color")))
+            tname_i = str(ch.get("color_tag", fb_s.get("color_tag")) or f"{pid}:#{col_i[0]:02x}{col_i[1]:02x}{col_i[2]:02x}")
+            tid_i = tag_to_id.get(tname_i)
+            if tid_i is None:
+                tid_i = len(tag_names)
+                tag_to_id[tname_i] = tid_i
+                tag_names.append(tname_i)
+            tm_scalar = float(max(0.0, min(1.0, float(ch.get("team", fb_s.get("team", 0.0))))))
+            em_scalar = float(max(0.0, min(1.0, float(ch.get("emissive", fb_s.get("emissive", 0.0))))))
+            mid_raw = ch.get("material_id", fb_s.get("material_id"))
+            mid_scalar = int(max(0, min(15, int(mid_raw)))) if mid_raw is not None else -1
+            uniform_attrs = True
+
+        if ch_mode == "subtract":
+            if not has_acc:
+                continue
+            if k_val > 1e-6:
+                h_sub = np.clip(
+                    np.float32(0.5) + np.float32(0.5) * (d_i + d_acc) / k_f,
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+                d_acc = -(
+                    d_i * (np.float32(1.0) - h_sub)
+                    + (-d_acc) * h_sub
+                    - k_f * h_sub * (np.float32(1.0) - h_sub)
+                )
+            else:
+                d_acc = np.maximum(d_acc, -d_i)
+            continue
+
+        if not has_acc:
+            d_acc = d_i
+            if uniform_attrs:
+                rgb_acc[:] = col_i
+                tag_acc[:] = tid_i
+                team_acc[:] = tm_scalar
+                em_acc[:] = em_scalar
+                mat_acc[:] = mid_scalar
+                feat_acc[:] = np.float32(feat_scalar)
+            else:
+                rgb_acc = rgb_i
+                tag_acc = tag_i
+                team_acc = tm_i
+                em_acc = em_i
+                mat_acc = mat_i
+                feat_acc = feat_i
+            has_acc = True
+            continue
+
+        if k_val > 1e-6:
+            h = np.clip(
+                np.float32(0.5) + np.float32(0.5) * (d_i - d_acc) / k_f,
+                np.float32(0.0),
+                np.float32(1.0),
+            )
+            d_new = d_i * (np.float32(1.0) - h) + d_acc * h - k_f * h * (np.float32(1.0) - h)
+            blend_zone = (h >= np.float32(0.25)) & (h <= np.float32(0.75))
+            if uniform_attrs:
+                large_feat = (feat_acc >= np.float32(4.0)) & (np.float32(feat_scalar) >= np.float32(4.0))
+            else:
+                large_feat = (feat_acc >= np.float32(4.0)) & (feat_i >= np.float32(4.0))
+            u_bayer = (h - np.float32(0.25)) * np.float32(2.0)
+            choose_acc = np.where(blend_zone & large_feat, u_bayer > bayer_sub, h >= np.float32(0.5))
+        else:
+            d_new = np.minimum(d_acc, d_i)
+            choose_acc = d_acc <= d_i
+
+        d_acc = d_new
+        pick_i = ~choose_acc
+        if pick_i.any():
+            if uniform_attrs:
+                rgb_acc[pick_i] = col_i
+                tag_acc[pick_i] = tid_i
+                team_acc[pick_i] = tm_scalar
+                em_acc[pick_i] = em_scalar
+                mat_acc[pick_i] = mid_scalar
+                feat_acc[pick_i] = np.float32(feat_scalar)
+            else:
+                rgb_acc[pick_i] = rgb_i[pick_i]
+                tag_acc[pick_i] = tag_i[pick_i]
+                team_acc[pick_i] = tm_i[pick_i]
+                em_acc[pick_i] = em_i[pick_i]
+                mat_acc[pick_i] = mat_i[pick_i]
+                feat_acc[pick_i] = feat_i[pick_i]
+
+    return d_acc, rgb_acc, tag_acc, team_acc, em_acc, mat_acc, feat_acc
+
+
+def _apply_smooth_blend_to_grid(
+    sb_op: dict[str, Any],
+    xs: np.ndarray,
+    ys: np.ndarray,
+    zs: np.ndarray,
+    frame_bones: dict[str, Any],
+    root_bob_xyz: tuple[float, float, float],
+    pid: str,
+    occ: np.ndarray,
+    rgb: np.ndarray,
+    tag_ids: np.ndarray,
+    tag_names: list[str],
+    tag_to_id: dict[str, int],
+    team: np.ndarray,
+    emissive: np.ndarray,
+    mat_ids: np.ndarray,
+) -> None:
+    """Evaluate a `smooth_blend` container op inside its tight local merged bbox and apply to `(occ, ...)`."""
+    sb_bone = str(sb_op.get("bone", "") or "")
+    R_p, piv_p, t_p, _ = _resolve_bone_xform(sb_bone, sb_op, frame_bones, root_bob_xyz)
+    bx0, bx1, by0, by1, bz0, bz1 = _transformed_op_bounds_8corners(
+        sb_op, R_p, piv_p, t_p, frame_bones=frame_bones, root_bob_xyz=root_bob_xyz
+    )
+    pad = 1.0
+    ix_i = np.nonzero((xs >= bx0 - pad) & (xs <= bx1 + pad))[0]
+    iy_i = np.nonzero((ys >= by0 - pad) & (ys <= by1 + pad))[0]
+    iz_i = np.nonzero((zs >= bz0 - pad) & (zs <= bz1 + pad))[0]
+    if ix_i.size == 0 or iy_i.size == 0 or iz_i.size == 0:
+        return
+
+    gz, gy, gx = np.meshgrid(zs[iz_i], ys[iy_i], xs[ix_i], indexing="ij")
+    ix_m = np.floor(xs[ix_i] - np.float32(0.5)).astype(np.int32) & 3
+    iy_m = np.floor(ys[iy_i] - np.float32(0.5)).astype(np.int32) & 3
+    iz_m = np.floor(zs[iz_i] - np.float32(0.5)).astype(np.int32) & 3
+    bayer_sub = _BAYER_3D_4X4[iz_m[:, None, None], iy_m[None, :, None], ix_m[None, None, :]]
+
+    d_acc, rgb_b, tag_b, tm_b, em_b, mat_b, _feat_b = _eval_smooth_blend_sdf_and_attrs(
+        sb_op,
+        gx,
+        gy,
+        gz,
+        bayer_sub,
+        frame_bones,
+        root_bob_xyz,
+        None,
+        pid,
+        tag_names,
+        tag_to_id,
+    )
+    solid = d_acc <= np.float32(0.0)
+    if not solid.any():
+        return
+
+    sub_ix = np.ix_(iz_i, iy_i, ix_i)
+    mode = str(sb_op.get("mode", "add")).lower()
+    if mode == "subtract":
+        occ_sub = occ[sub_ix]
+        tag_sub = tag_ids[sub_ix]
+        tm_sub = team[sub_ix]
+        em_sub = emissive[sub_ix]
+        mat_sub = mat_ids[sub_ix]
+        occ_sub[solid] = False
+        tag_sub[solid] = -1
+        tm_sub[solid] = 0.0
+        em_sub[solid] = 0.0
+        mat_sub[solid] = -1
+        occ[sub_ix] = occ_sub
+        tag_ids[sub_ix] = tag_sub
+        team[sub_ix] = tm_sub
+        emissive[sub_ix] = em_sub
+        mat_ids[sub_ix] = mat_sub
+    else:
+        occ_sub = occ[sub_ix]
+        rgb_sub = rgb[sub_ix]
+        tag_sub = tag_ids[sub_ix]
+        tm_sub = team[sub_ix]
+        em_sub = emissive[sub_ix]
+        mat_sub = mat_ids[sub_ix]
+        occ_sub[solid] = True
+        rgb_sub[solid] = rgb_b[solid]
+        tag_sub[solid] = tag_b[solid]
+        tm_sub[solid] = tm_b[solid]
+        em_sub[solid] = em_b[solid]
+        mat_sub[solid] = mat_b[solid]
+        occ[sub_ix] = occ_sub
+        rgb[sub_ix] = rgb_sub
+        tag_ids[sub_ix] = tag_sub
+        team[sub_ix] = tm_sub
+        emissive[sub_ix] = em_sub
+        mat_ids[sub_ix] = mat_sub
+
+
+def _eval_op_on_3d_coords(
+    op: dict[str, Any],
+    rx: np.ndarray,
+    ry: np.ndarray,
+    rz: np.ndarray,
+    mirror_flip: bool,
+) -> np.ndarray:
+    """Evaluate exact implicit CSG membership on arbitrary inverse-transformed 3D coordinates `(rx, ry, rz)`."""
+    x_e = -rx if mirror_flip else rx
+    otype = str(op.get("type", "")).lower()
+
+    if otype == "box":
+        x0, y0, z0 = _vec3_f(op["min"])
+        x1, y1, z1 = _vec3_f(op["max"])
+        return (x_e >= x0) & (x_e <= x1) & (ry >= y0) & (ry <= y1) & (rz >= z0) & (rz <= z1)
+
+    if otype == "chamfer_box":
+        x0, y0, z0 = _vec3_f(op["min"])
+        x1, y1, z1 = _vec3_f(op["max"])
+        cxy = max(0.0, float(op.get("chamfer_xy", 0.0)))
+        cz = max(0.0, float(op.get("chamfer_z", 0.0)))
+        cz_bot = max(0.0, float(op.get("chamfer_z_bottom", 0.0)))
+        mask = (x_e >= x0) & (x_e <= x1) & (ry >= y0) & (ry <= y1) & (rz >= z0) & (rz <= z1)
+        if not mask.any():
+            return mask
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        hx, hy = 0.5 * (x1 - x0), 0.5 * (y1 - y0)
+        dx = np.abs(x_e - cx)
+        dy = np.abs(ry - cy)
+        if cxy > 1e-4:
+            mask &= (np.maximum(0.0, dx - max(0.0, hx - cxy)) + np.maximum(0.0, dy - max(0.0, hy - cxy))) <= (cxy + 1e-4)
+        if cz > 1e-4:
+            ez = np.maximum(0.0, rz - (z1 - cz))
+            mask &= (np.maximum(0.0, dx - max(0.0, hx - cz)) + ez) <= (cz + 1e-4)
+            mask &= (np.maximum(0.0, dy - max(0.0, hy - cz)) + ez) <= (cz + 1e-4)
+        if cz_bot > 1e-4:
+            ezb = np.maximum(0.0, (z0 + cz_bot) - rz)
+            mask &= (np.maximum(0.0, dx - max(0.0, hx - cz_bot)) + ezb) <= (cz_bot + 1e-4)
+            mask &= (np.maximum(0.0, dy - max(0.0, hy - cz_bot)) + ezb) <= (cz_bot + 1e-4)
+        return mask
+
+    if otype == "wedge":
+        x0, y0, z0 = _vec3_f(op["min"])
+        x1, y1, z1 = _vec3_f(op["max"])
+        mask = (x_e >= x0) & (x_e <= x1) & (ry >= y0) & (ry <= y1) & (rz >= z0) & (rz <= z1)
+        if not mask.any():
+            return mask
+        sa = str(op.get("slope_axis", "+y")).strip().lower()
+        if sa in ("+y", "y"):
+            t = (ry - y0) / max(1e-6, y1 - y0)
+        elif sa == "-y":
+            t = (y1 - ry) / max(1e-6, y1 - y0)
+        elif sa in ("+x", "x"):
+            t = (x_e - x0) / max(1e-6, x1 - x0)
+        else:
+            t = (x1 - x_e) / max(1e-6, x1 - x0)
+        t = np.clip(t, 0.0, 1.0)
+        if bool(op.get("slope_bottom", False)):
+            mask &= rz >= (z0 + t * (z1 - z0))
+        else:
+            mask &= rz <= (z1 - t * (z1 - z0))
+        return mask
+
+    if otype == "cylinder":
+        cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
+        r = float(op["radius"])
+        h = float(op["height"])
+        ax = str(op.get("axis", "z")).lower()
+        if ax == "z":
+            return (rz >= cz) & (rz <= cz + h) & (((x_e - cx) ** 2 + (ry - cy) ** 2) <= r * r)
+        if ax == "y":
+            return (ry >= cy) & (ry <= cy + h) & (((x_e - cx) ** 2 + (rz - cz) ** 2) <= r * r)
+        return (x_e >= cx) & (x_e <= cx + h) & (((ry - cy) ** 2 + (rz - cz) ** 2) <= r * r)
+
+    if otype in ("tube", "capsule"):
+        p0 = np.asarray(_vec3_f(op["p0"]), dtype=np.float32)
+        p1 = np.asarray(_vec3_f(op["p1"]), dtype=np.float32)
+        r = float(op["radius"])
+        cap = str(op.get("cap", "round" if otype == "capsule" else "flat")).lower()
+        ab = p1 - p0
+        ab2 = float(np.dot(ab, ab))
+        if ab2 < 1e-8:
+            return ((x_e - p0[0]) ** 2 + (ry - p0[1]) ** 2 + (rz - p0[2]) ** 2) <= (r * r)
+        t_raw = ((x_e - p0[0]) * ab[0] + (ry - p0[1]) * ab[1] + (rz - p0[2]) * ab[2]) / ab2
+        t_c = np.clip(t_raw, 0.0, 1.0)
+        d2 = (x_e - (p0[0] + t_c * ab[0])) ** 2 + (ry - (p0[1] + t_c * ab[1])) ** 2 + (rz - (p0[2] + t_c * ab[2])) ** 2
+        sub = d2 <= (r * r)
+        if cap == "flat":
+            sub &= (t_raw >= 0.0) & (t_raw <= 1.0)
+        return sub
+
+    if otype == "polygon_extrude":
+        poly = np.asarray(op["points_2d"], dtype=np.float64)
+        t0, t1 = float(op["t0"]), float(op["t1"])
+        ax = str(op.get("axis", "x")).lower()
+        if ax == "x":
+            return (x_e >= t0) & (x_e <= t1) & _point_in_polygon_2d(ry, rz, poly)
+        if ax == "y":
+            return (ry >= t0) & (ry <= t1) & _point_in_polygon_2d(x_e, rz, poly)
+        return (rz >= t0) & (rz <= t1) & _point_in_polygon_2d(x_e, ry, poly)
+
+    if otype in ("sphere", "ellipsoid"):
+        cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
+        rad = op["radius"]
+        rx_r, ry_r, rz_r = _vec3_f(rad) if isinstance(rad, (list, tuple)) else (float(rad), float(rad), float(rad))
+        return (
+            ((x_e - cx) / max(1e-5, rx_r)) ** 2
+            + ((ry - cy) / max(1e-5, ry_r)) ** 2
+            + ((rz - cz) / max(1e-5, rz_r)) ** 2
+        ) <= 1.0
+
+    return np.zeros(rx.shape, dtype=bool)
+
+
+def _eval_expanded_op_transformed(
+    op: dict[str, Any],
+    xs: np.ndarray,
+    ys: np.ndarray,
+    zs: np.ndarray,
+    R: np.ndarray,
+    piv: np.ndarray,
+    trans: np.ndarray,
+    is_rot: bool,
+) -> np.ndarray:
+    """Anti-hole inverse-transform voxelizer for one expanded CSG op."""
+    mir = bool(op.get("_side_mirror_flip", False))
+    if not is_rot:
+        return _eval_op_mask(op, xs - trans[0], ys - trans[1], zs - trans[2], mirror_flip=mir)
+
+    Z, D, W = len(zs), len(ys), len(xs)
+    bx0, bx1, by0, by1, bz0, bz1 = _transformed_op_bounds_8corners(op, R, piv, trans)
+    pad = 1.0
+    ix_i = np.nonzero((xs >= bx0 - pad) & (xs <= bx1 + pad))[0]
+    iy_i = np.nonzero((ys >= by0 - pad) & (ys <= by1 + pad))[0]
+    iz_i = np.nonzero((zs >= bz0 - pad) & (zs <= bz1 + pad))[0]
+    out = np.zeros((Z, D, W), dtype=bool)
+    if ix_i.size == 0 or iy_i.size == 0 or iz_i.size == 0:
+        return out
+
+    gz, gy, gx = np.meshgrid(zs[iz_i], ys[iy_i], xs[ix_i], indexing="ij")
+    dx = gx - (piv[0] + trans[0])
+    dy = gy - (piv[1] + trans[1])
+    dz = gz - (piv[2] + trans[2])
+    # Inverse rotation R^T maps world grid center back into op's rest space -> ZERO holes!
+    RT = R.T
+    rx = piv[0] + RT[0, 0] * dx + RT[0, 1] * dy + RT[0, 2] * dz
+    ry = piv[1] + RT[1, 0] * dx + RT[1, 1] * dy + RT[1, 2] * dz
+    rz = piv[2] + RT[2, 0] * dx + RT[2, 1] * dy + RT[2, 2] * dz
+    out[np.ix_(iz_i, iy_i, ix_i)] = _eval_op_on_3d_coords(op, rx, ry, rz, mir)
+    return out
+
+
+def _compile_animated_csg_part(
+    part_spec: dict[str, Any],
+    frame_defs: list[dict[str, Any]],
+    *,
+    parent_idx: int,
+    ground_to_z0: bool,
+    drop_floating: bool,
+) -> CompiledCsgPart:
+    """Compile a multi-frame kinematic CSG part with:
+    1) Pre-split `mirror_x` into `<bone>_l` / `<bone>_r` (zero Bunny-Hop!)
+    2) Rotated-8-corners Union AABB across ALL frames with frozen `pivot_xyz` (preserves `hip_bob_z` & prone `die`!)
+    3) Anti-hole inverse-transform voxelization + `26-connected` `drop_floating` (preserves thin tilted limbs!).
+    """
+    pid = str(part_spec["id"])
+    par = part_spec.get("parent_id")
+    par_s = str(par).strip() if par not in (None, "") else None
+    part_mirror = bool(part_spec.get("mirror_x", True))
+    expanded_ops = _expand_ops_side_split(list(part_spec.get("ops") or []))
+
+    # 1. Compute Rotated-8-Corners Union AABB across ALL frames (plus Frame 0 ground anchor)
+    bx0, by0, bz0 = 1e9, 1e9, 1e9
+    bx1, by1, bz1 = -1e9, -1e9, -1e9
+    f0_bz0 = 1e9
+    for fi, fd in enumerate(frame_defs):
+        fbones = fd.get("bones") or {}
+        bob = fd.get("bob_xyz", (0.0, 0.0, 0.0))
+        for op in expanded_ops:
+            if str(op.get("mode", "add")).lower() != "add":
+                continue
+            bname = str(op.get("bone", "") or "")
+            R, piv, trans, _ = _resolve_bone_xform(bname, op, fbones, bob)
+            x0, x1, y0, y1, z0, z1 = _transformed_op_bounds_8corners(
+                op, R, piv, trans, frame_bones=fbones, root_bob_xyz=bob
+            )
+            bx0 = min(bx0, x0); bx1 = max(bx1, x1)
+            by0 = min(by0, y0); by1 = max(by1, y1)
+            bz0 = min(bz0, z0); bz1 = max(bz1, z1)
+            if fi == 0:
+                f0_bz0 = min(f0_bz0, z0)
+
+    if bx1 <= bx0:
+        bx0, bx1, by0, by1, bz0, bz1 = -1.0, 1.0, -1.0, 1.0, 0.0, 1.0
+        f0_bz0 = 0.0
+
+    ix0 = int(math.floor(bx0))
+    ix1 = int(math.ceil(bx1))
+    iy0 = int(math.floor(by0))
+    iy1 = int(math.ceil(by1))
+    iz0 = int(math.floor(bz0))
+    iz1 = int(math.ceil(bz1))
+    W, D, Z = max(1, ix1 - ix0), max(1, iy1 - iy0), max(1, iz1 - iz0)
+
+    xs = np.arange(W, dtype=np.float32) + np.float32(ix0 + 0.5)
+    ys = np.arange(D, dtype=np.float32) + np.float32(iy0 + 0.5)
+    zs = np.arange(Z, dtype=np.float32) + np.float32(iz0 + 0.5)
+
+    # Anchor pivot_z from Frame 0 ground level so hip_bob_z > 0 stays elevated cleanly!
+    f0_iz0 = int(math.floor(f0_bz0)) if f0_bz0 < 1e8 else iz0
+    piv_x = float(-ix0)
+    piv_y = float(-iy0)
+    piv_z = float(f0_iz0 - iz0) if ground_to_z0 else float(-iz0)
+
+    compiled_frames: list[dict[str, Any]] = []
+    tag_names_f0: list[str] = []
+    tag_ids_f0: np.ndarray | None = None
+    floating_f0 = 0
+
+    for fi, fd in enumerate(frame_defs):
+        fbones = fd.get("bones") or {}
+        bob = fd.get("bob_xyz", (0.0, 0.0, 0.0))
+        occ = np.zeros((Z, D, W), dtype=bool)
+        rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
+        tag_ids = np.full((Z, D, W), -1, dtype=np.int16)
+        tag_names: list[str] = []
+        tag_to_id: dict[str, int] = {}
+        team = np.zeros((Z, D, W), dtype=np.float32)
+        emissive = np.zeros((Z, D, W), dtype=np.float32)
+        mat_ids = np.full((Z, D, W), -1, dtype=np.int16)
+
+        for op in expanded_ops:
+            otype = str(op.get("type", "")).lower()
+            if otype == "smooth_blend":
+                _apply_smooth_blend_to_grid(
+                    op,
+                    xs,
+                    ys,
+                    zs,
+                    fbones,
+                    bob,
+                    pid,
+                    occ,
+                    rgb,
+                    tag_ids,
+                    tag_names,
+                    tag_to_id,
+                    team,
+                    emissive,
+                    mat_ids,
+                )
+                continue
+            mode = str(op.get("mode", "add")).lower()
+            bname = str(op.get("bone", "") or "")
+            R, piv, trans, is_rot = _resolve_bone_xform(bname, op, fbones, bob)
+            m = _eval_expanded_op_transformed(op, xs, ys, zs, R, piv, trans, is_rot)
+            if not m.any():
+                continue
+            if mode == "subtract":
+                occ[m] = False
+                tag_ids[m] = -1
+                team[m] = 0.0
+                emissive[m] = 0.0
+                mat_ids[m] = -1
+            else:
+                col = _parse_color_u8(op.get("color"))
+                tname = str(op.get("color_tag") or f"{pid}:#{col[0]:02x}{col[1]:02x}{col[2]:02x}")
+                tid = tag_to_id.get(tname)
+                if tid is None:
+                    tid = len(tag_names)
+                    tag_to_id[tname] = tid
+                    tag_names.append(tname)
+                occ[m] = True
+                rgb[m] = col
+                tag_ids[m] = tid
+                team[m] = float(max(0.0, min(1.0, float(op.get("team", 0.0)))))
+                emissive[m] = float(max(0.0, min(1.0, float(op.get("emissive", 0.0)))))
+                if op.get("material_id") is not None:
+                    mat_ids[m] = int(max(0, min(15, int(op["material_id"]))))
+                else:
+                    mat_ids[m] = -1
+
+        fcnt = 0
+        if occ.any() and drop_floating:
+            # 26-connected labeling prevents deleting thin tilted limbs/rifles!
+            cc_labels, n_cc = label_connected_components_3d(occ, connectivity=26)
+            if n_cc > 1:
+                counts = np.bincount(cc_labels.ravel())
+                counts[0] = 0
+                main_cc = int(np.argmax(counts))
+                keep = cc_labels == main_cc
+                occ &= keep
+                tag_ids[~keep] = -1
+                team[~keep] = 0.0
+                emissive[~keep] = 0.0
+                mat_ids[~keep] = -1
+        if fi == 0:
+            tag_names_f0 = tag_names
+            tag_ids_f0 = tag_ids
+            floating_f0 = fcnt
+        compiled_frames.append(
+            {
+                "occ": occ,
+                "rgb": rgb,
+                "team_mask": team,
+                "emissive_mask": emissive,
+                "material_ids": mat_ids,
+            }
+        )
+
+    f0 = compiled_frames[0]
+    att = _vec3_f(part_spec.get("attach_xyz", (0.0, 0.0, 0.0)))
+    return CompiledCsgPart(
+        part_id=pid,
+        parent_id=par_s,
+        parent_idx=parent_idx,
+        occ=f0["occ"],
+        rgb=f0["rgb"],
+        albedo_ao_rgb=None,
+        color_tag_ids=tag_ids_f0 if tag_ids_f0 is not None else np.full((Z, D, W), -1, dtype=np.int16),
+        color_tag_names=tag_names_f0,
+        team_mask=f0["team_mask"],
+        emissive_mask=f0["emissive_mask"],
+        material_ids=f0["material_ids"],
+        pivot_xyz=(piv_x, piv_y, piv_z),
+        attach_xyz=att,
+        attach_mode=str(part_spec.get("attach_mode", "free")).lower(),
+        base_yaw_deg=float(part_spec.get("base_yaw_deg", 0.0)),
+        mirror_x=part_mirror,
+        caster_layer_default=int(part_spec.get("caster_layer_default", 0)),
+        floating_components=floating_f0,
+        motion=dict(part_spec.get("motion") or {}),
+        recoil=dict(part_spec.get("recoil") or {}),
+        extra_frames=compiled_frames[1:],
+    )
+
+
 def compile_csg_spec(
     spec: dict[str, Any],
     *,
     drop_floating: bool = False,
     strict: bool = True,
 ) -> dict[str, Any]:
-    """Validate and compile a complete `vscsg/1` specification into topologically ordered `CompiledCsgPart`s."""
+    """Validate and compile a complete `vscsg/1` specification (+ optional parametric `clips`)."""
+    spec = expand_kitbash_macros(spec)
     val = csg_validate(spec)
     if strict and not val["ok"]:
         raise ValueError("Invalid CSG spec:\n  - " + "\n  - ".join(val["errors"]))
 
     raw_parts = list(spec.get("parts") or [])
     by_id = {str(p["id"]): p for p in raw_parts if isinstance(p, dict) and p.get("id")}
-    # Topological sort (roots first, then children)
     ordered_ids: list[str] = []
     remaining = list(by_id.keys())
     placed: set[str] = set()
@@ -809,6 +1940,64 @@ def compile_csg_spec(
     ordered_ids.extend(remaining)
 
     id_to_idx = {pid: idx for idx, pid in enumerate(ordered_ids)}
+    raw_clips = [c for c in (spec.get("clips") or []) if isinstance(c, dict)]
+    can_dz = float(spec.get("canonical_dz", 1.0))
+
+    # Flatten clip keyframes and detect which parts animate (factorized: static children stay 1 frame!)
+    flat_frames: list[dict[str, Any]] = []
+    clips_meta: list[dict[str, Any]] = []
+    animated_part_ids: set[str] = set()
+    if raw_clips:
+        # Collect which part owns which expanded bone name (recursing into smooth_blend.children)
+        part_bones: dict[str, set[str]] = {}
+        for pid in ordered_ids:
+            eops = _expand_ops_side_split(list(by_id[pid].get("ops") or []))
+            part_bones[pid] = _collect_bone_names(eops)
+
+        cursor = 0
+        for c in raw_clips:
+            cid = str(c.get("id", f"clip_{len(clips_meta)}"))
+            c_frames = list(c.get("frames") or [])
+            if not c_frames:
+                continue
+            clips_meta.append(
+                {
+                    "id": cid,
+                    "start": cursor,
+                    "count": len(c_frames),
+                    "fps": float(c.get("fps", 10.0)),
+                    "loop": bool(c.get("loop", True)),
+                    "shadow_stride": max(1, int(c.get("shadow_stride", 1))),
+                }
+            )
+            c_target_part = str(c.get("part_id", "") or "").strip()
+            for kf in c_frames:
+                kf_d = kf if isinstance(kf, dict) else {}
+                fbones = dict(kf_d.get("bones") or {})
+                hbz = float(kf_d.get("hip_bob_z", 0.0))
+                bob = _vec3_f(kf_d.get("bob_xyz", (0.0, 0.0, hbz)))
+                t_pid = str(kf_d.get("part_id", c_target_part) or "").strip()
+                if t_pid and t_pid in by_id:
+                    animated_part_ids.add(t_pid)
+                else:
+                    for pid, bset in part_bones.items():
+                        if bset.intersection(fbones.keys()):
+                            animated_part_ids.add(pid)
+                flat_frames.append(
+                    {
+                        "bones": fbones,
+                        "bob_xyz": bob,
+                        "attach_deltas": dict(kf_d.get("attach_deltas") or {}),
+                        "socket_deltas": dict(kf_d.get("socket_deltas") or {}),
+                    }
+                )
+            cursor += len(c_frames)
+        if flat_frames and not animated_part_ids and ordered_ids:
+            animated_part_ids.add(ordered_ids[0])
+
+    # Normalize frame 0 hip_bob baseline so delta_xyz(frame 0) === (0, 0, 0) for v1 compatibility
+    bob0 = flat_frames[0]["bob_xyz"] if flat_frames else (0.0, 0.0, 0.0)
+
     compiled: list[CompiledCsgPart] = []
     for pid in ordered_ids:
         ps = by_id[pid]
@@ -816,12 +2005,84 @@ def compile_csg_spec(
         par_s = str(par).strip() if par not in (None, "") else None
         pidx = id_to_idx.get(par_s, -1) if par_s else -1
         ground_root = (pidx < 0) and (int(ps.get("caster_layer_default", 0)) == 0)
-        compiled.append(
-            compile_csg_part(ps, parent_idx=pidx, ground_to_z0=ground_root, drop_floating=drop_floating)
-        )
+        if pid in animated_part_ids and len(flat_frames) > 1:
+            compiled.append(
+                _compile_animated_csg_part(
+                    ps,
+                    flat_frames,
+                    parent_idx=pidx,
+                    ground_to_z0=ground_root,
+                    drop_floating=drop_floating,
+                )
+            )
+        else:
+            compiled.append(
+                compile_csg_part(ps, parent_idx=pidx, ground_to_z0=ground_root, drop_floating=drop_floating)
+            )
 
-    can_dz = float(spec.get("canonical_dz", 1.0))
     resolve_part_world_transforms(compiled, canonical_dz=can_dz)
+
+    # Derive Sparse Attach Deltas (Hip Bobbing for children of animated parents) & Sparse Socket Deltas!
+    attach_deltas_out: list[dict[str, Any]] = []
+    socket_deltas_out: list[dict[str, Any]] = []
+    sockets_raw = list(spec.get("sockets") or [])
+
+    if len(flat_frames) > 1:
+        for pi, cp in enumerate(compiled):
+            if cp.parent_idx < 0:
+                continue
+            par_id = compiled[cp.parent_idx].part_id
+            if par_id not in animated_part_ids:
+                continue
+            for fi in range(1, len(flat_frames)):
+                fd = flat_frames[fi]
+                expl = fd["attach_deltas"].get(cp.part_id)
+                if expl is not None:
+                    dxyz = _vec3_f(expl)
+                else:
+                    b = fd["bob_xyz"]
+                    dxyz = (b[0] - bob0[0], b[1] - bob0[1], (b[2] - bob0[2]) * can_dz)
+                if abs(dxyz[0]) + abs(dxyz[1]) + abs(dxyz[2]) > 1e-6:
+                    attach_deltas_out.append(
+                        {"part_idx": pi, "parent_frame_idx": fi, "delta_xyz": [dxyz[0], dxyz[1], dxyz[2]]}
+                    )
+
+        for si, sock in enumerate(sockets_raw):
+            if not isinstance(sock, dict):
+                continue
+            sid = str(sock.get("id", ""))
+            s_bone = str(sock.get("bone", "") or "").strip()
+            s_par = str(sock.get("parent_id", "") or "").strip()
+            if s_par and s_par not in animated_part_ids:
+                continue
+            base_off = sock.get("local_offset_px", (0.0, 0.0))
+            base_p = np.array([float(base_off[0]), float(base_off[1]), float(sock.get("local_z_px", 0.0))], dtype=np.float32)
+            base_piv = _vec3_f(sock.get("bone_pivot", (0.0, 0.0, 0.0)))
+            for fi in range(1, len(flat_frames)):
+                fd = flat_frames[fi]
+                if sid in fd["socket_deltas"]:
+                    sd_raw = fd["socket_deltas"][sid]
+                    doff = sd_raw.get("delta_offset_px", (0.0, 0.0))
+                    dz = float(sd_raw.get("delta_z_px", 0.0))
+                    dyaw = float(sd_raw.get("delta_yaw_deg", 0.0))
+                    socket_deltas_out.append(
+                        {"socket_idx": si, "frame_idx": fi, "delta_offset_px": [float(doff[0]), float(doff[1])], "delta_z_px": dz, "delta_yaw_deg": dyaw}
+                    )
+                elif s_bone and s_bone in fd["bones"]:
+                    R, piv, trans, _ = _resolve_bone_xform(s_bone, {"bone_pivot": base_piv}, fd["bones"], fd["bob_xyz"])
+                    p_new = piv + (base_p - piv) @ R.T + trans
+                    dp = p_new - base_p
+                    dyaw = float(fd["bones"][s_bone].get("rot_z", 0.0))
+                    if abs(float(dp[0])) + abs(float(dp[1])) + abs(float(dp[2])) + abs(dyaw) > 1e-5:
+                        socket_deltas_out.append(
+                            {
+                                "socket_idx": si,
+                                "frame_idx": fi,
+                                "delta_offset_px": [float(dp[0]), float(dp[1])],
+                                "delta_z_px": float(dp[2]),
+                                "delta_yaw_deg": dyaw,
+                            }
+                        )
 
     # Apply palette lock if explicitly provided in spec
     pal_hex = parse_hex_palette(spec.get("palette"))
@@ -834,6 +2095,14 @@ def compile_csg_spec(
                     em_pts=cp.emissive_mask[cp.occ],
                     tm_pts=cp.team_mask[cp.occ],
                 )
+            for ef in cp.extra_frames:
+                if ef["occ"].any():
+                    ef["rgb"][ef["occ"]] = snap_rgb_pts_oklab(
+                        ef["rgb"][ef["occ"]],
+                        pal_hex,
+                        em_pts=ef["emissive_mask"][ef["occ"]],
+                        tm_pts=ef["team_mask"][ef["occ"]],
+                    )
 
     return {
         "validation": val,
@@ -842,7 +2111,10 @@ def compile_csg_spec(
         "default_elev_deg": float(spec.get("default_elev_deg", 42.8)),
         "palette": pal_hex,
         "parts": compiled,
-        "sockets": list(spec.get("sockets") or []),
+        "sockets": sockets_raw,
+        "clips": clips_meta,
+        "socket_deltas": socket_deltas_out,
+        "attach_deltas": attach_deltas_out,
     }
 
 
@@ -854,12 +2126,15 @@ def compiled_csg_to_vsvox_bytes(
     precompute_df: bool | str = "on",
     has_true_underside: bool = True,
 ) -> bytes:
-    """Encode a compiled CSG bundle into a binary `.vsvox` v1 payload (Zero-AO^2 aware!)."""
+    """Encode a compiled CSG bundle (+ optional animated clips) into `.vsvox` v1 (+ TLV ANIM)."""
     parts: list[CompiledCsgPart] = compiled_bundle["parts"]
     can_dz = float(compiled_bundle.get("canonical_dz", 1.0))
     elev_deg = float(compiled_bundle.get("default_elev_deg", 42.8))
     sockets = list(compiled_bundle.get("sockets") or [])
     pal = compiled_bundle.get("palette") or None
+    clips = compiled_bundle.get("clips") or None
+    socket_deltas = compiled_bundle.get("socket_deltas") or None
+    attach_deltas = compiled_bundle.get("attach_deltas") or None
 
     # Compute canonical bounding extent across all parts in world coords
     min_x, min_y, min_z = 1e9, 1e9, 1e9
@@ -878,25 +2153,40 @@ def compiled_csg_to_vsvox_bytes(
     canon_d = max(1, int(math.ceil(max_y - min_y)))
     canon_z = max(1, int(math.ceil((max_z - min_z) / max(1e-4, can_dz))))
 
+    def _build_frame_maps(occ_f: np.ndarray, rgb_f: np.ndarray, alb_override: np.ndarray | None, tm_f: np.ndarray, em_f: np.ndarray, mids_f: np.ndarray, sig: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if alb_override is not None:
+            alb = np.ascontiguousarray(alb_override, dtype=np.uint8)
+        else:
+            ao = compute_voxel_ao(occ_f)
+            non_em = 1.0 - np.clip(em_f, 0.0, 1.0)
+            eff_ao = 1.0 - non_em * float(ao_strength) * (1.0 - np.clip(ao, 0.0, 1.0))
+            alb = np.clip(np.round(rgb_f.astype(np.float32) * eff_ao[..., None]), 0.0, 255.0).astype(np.uint8)
+        fin_m = classify_material_ids(occ_f, alb, em_f, tm_f, user_material_override=mids_f)
+        norms = compute_sdf_normals(occ_f, sigma=sig, canonical_dz=can_dz, material_ids=fin_m)
+        return alb, norms, fin_m
+
     vs_parts: list[VsvoxPartData] = []
     for cp in parts:
         Z, D, W = cp.occ.shape
-        normals = compute_sdf_normals(cp.occ, sigma=normal_sigma, canonical_dz=can_dz)
-        if cp.albedo_ao_rgb is not None:
-            # Already contains exact Zero-AO^2 de-lit visible + single-AO occluded colors!
-            albedo_ao = np.ascontiguousarray(cp.albedo_ao_rgb, dtype=np.uint8)
-        else:
-            ao = compute_voxel_ao(cp.occ)
-            non_em = 1.0 - np.clip(cp.emissive_mask, 0.0, 1.0)
-            eff_ao = 1.0 - non_em * float(ao_strength) * (1.0 - np.clip(ao, 0.0, 1.0))
-            albedo_ao = np.clip(
-                np.round(cp.rgb.astype(np.float32) * eff_ao[..., None]),
-                0.0,
-                255.0,
-            ).astype(np.uint8)
-
-        auto_mats = classify_material_ids(cp.occ, albedo_ao, cp.emissive_mask, cp.team_mask, normals)
-        final_mats = np.where(cp.material_ids >= 0, np.clip(cp.material_ids, 0, 15), auto_mats).astype(np.uint8)
+        eff_sig = min(float(normal_sigma), 0.90) if cp.extra_frames else float(normal_sigma)
+        albedo_ao, normals, final_mats = _build_frame_maps(
+            cp.occ, cp.rgb, cp.albedo_ao_rgb, cp.team_mask, cp.emissive_mask, cp.material_ids, eff_sig
+        )
+        extra_vs: list[VsvoxFrameData] = []
+        for ef in cp.extra_frames:
+            e_alb, e_norm, e_mats = _build_frame_maps(
+                ef["occ"], ef["rgb"], None, ef["team_mask"], ef["emissive_mask"], ef["material_ids"], eff_sig
+            )
+            extra_vs.append(
+                VsvoxFrameData(
+                    occ=ef["occ"],
+                    albedo_ao_rgb=e_alb,
+                    normals=e_norm,
+                    team_mask=ef["team_mask"],
+                    emissive_mask=ef["emissive_mask"],
+                    material_ids=e_mats,
+                )
+            )
 
         att_phys = (
             float(cp.attach_xyz[0]),
@@ -923,6 +2213,7 @@ def compiled_csg_to_vsvox_bytes(
                 motion=cp.motion,
                 recoil=cp.recoil,
                 caster_layer_default=cp.caster_layer_default,
+                extra_frames=extra_vs,
             )
         )
 
@@ -935,6 +2226,9 @@ def compiled_csg_to_vsvox_bytes(
         palette_colors=pal,
         precompute_df=precompute_df,
         has_true_underside=has_true_underside,
+        clips=clips,
+        socket_deltas=socket_deltas,
+        attach_deltas=attach_deltas,
     )
 
 

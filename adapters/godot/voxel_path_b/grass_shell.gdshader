@@ -28,6 +28,12 @@ uniform bool u_reversed_z = true;
 
 uniform vec3 sun_dir_vr = vec3(0.4056, 0.4056, 0.8192);
 uniform vec3 sun_color = vec3(1.0, 0.96, 0.88);
+// v1.4.2 Road Suppression (splat.b > 0.35) & RG8 Fog of War gating!
+uniform sampler2D splat_tex : filter_linear;
+uniform bool has_splat_tex = false;
+uniform sampler2D fow_tex : filter_linear;
+uniform bool fow_enabled = false;
+uniform vec4 fow_bounds = vec4(512.0, 512.0, 0.0009765625, 0.0009765625);
 uniform vec3 ambient_color = vec3(0.35, 0.39, 0.46);
 uniform float shadow_strength = 0.58;
 uniform vec2 k_throw_world = vec2(-0.55, -0.55);
@@ -43,6 +49,10 @@ uniform bool entity_id_pass = false;
 uniform int shading_bands = 5;
 uniform float hue_shift_strength = 0.0;
 uniform int point_light_count = 0;
+uniform int hero_shadow_count = 0;
+uniform bool has_hero_blocker = false;
+uniform sampler2D hero_blocker_tex : filter_nearest;
+uniform vec4 hero_blocker_params = vec4(-384.0, -384.0, 0.33333333, 256.0);
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
 
@@ -72,6 +82,47 @@ float quantize_light_scalar(float v, int bands, float dither) {
 	}
 	float bf = float(bands);
 	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+// v1.4.3 True 2D Amanatides-Woo DDA over L2-hot 256x256 R16F blocker (max_steps=32, 3.3-vox norm bias, step>0)
+float trace_hero_point_shadow(vec3 hit_world, vec3 n_world, vec3 light_pos) {
+	float n_xy_len = length(n_world.xy);
+	vec2 bias_xy = (n_xy_len > 0.15) ? (n_world.xy / n_xy_len) * 3.3 : vec2(0.0);
+	vec3 p0 = vec3(hit_world.xy + bias_xy, hit_world.z + 1.5);
+	vec3 seg = light_pos - p0;
+	float inv_cell = hero_blocker_params.z;
+	int grid_n = int(round(hero_blocker_params.w));
+	vec2 g0 = (p0.xy - hero_blocker_params.xy) * inv_cell;
+	vec2 g1 = (light_pos.xy - hero_blocker_params.xy) * inv_cell;
+	vec2 dg = g1 - g0;
+	if (dot(dg, dg) < 0.25) {
+		return 1.0;
+	}
+	ivec2 cell = ivec2(floor(g0));
+	ivec2 end_cell = ivec2(floor(g1));
+	ivec2 step_dir = ivec2(dg.x >= 0.0 ? 1 : -1, dg.y >= 0.0 ? 1 : -1);
+	vec2 inv_dg = vec2(abs(dg.x) > 1e-6 ? 1.0 / dg.x : 1e20, abs(dg.y) > 1e-6 ? 1.0 / dg.y : 1e20);
+	vec2 next_b = vec2(step_dir.x > 0 ? float(cell.x + 1) : float(cell.x), step_dir.y > 0 ? float(cell.y + 1) : float(cell.y));
+	vec2 t_max = vec2(abs(dg.x) > 1e-6 ? (next_b.x - g0.x) * inv_dg.x : 1e20, abs(dg.y) > 1e-6 ? (next_b.y - g0.y) * inv_dg.y : 1e20);
+	vec2 t_delta = vec2(abs(dg.x) > 1e-6 ? abs(inv_dg.x) : 1e20, abs(dg.y) > 1e-6 ? abs(inv_dg.y) : 1e20);
+	float t_cur = 0.0;
+	for (int step_i = 0; step_i < 32; step_i++) {
+		if (t_max.x < t_max.y) {
+			t_cur = t_max.x; t_max.x += t_delta.x; cell.x += step_dir.x;
+		} else {
+			t_cur = t_max.y; t_max.y += t_delta.y; cell.y += step_dir.y;
+		}
+		if (t_cur >= 0.999 || cell == end_cell || cell.x < 0 || cell.x >= grid_n || cell.y < 0 || cell.y >= grid_n) {
+			break;
+		}
+		float t_mid = 0.5 * (t_cur + min(1.0, min(t_max.x, t_max.y)));
+		float ray_z = p0.z + seg.z * t_mid;
+		float blk_h = texelFetch(hero_blocker_tex, cell, 0).r;
+		if (blk_h > ray_z + 0.5) {
+			return 0.0;
+		}
+	}
+	return 1.0;
 }
 
 vec3 linear_rgb_to_oklab(vec3 c) {
@@ -162,6 +213,24 @@ void fragment() {
 
 	vec2 col_i = floor(v_world_vs.xy);
 	vec2 col_c = col_i + vec2(0.5);
+
+	// v1.4.2 Road suppression (splat.b > 0.35) & RG8 FOW shroud culling
+	if (has_splat_tex) {
+		vec2 sp_uv = clamp((col_c + terrain_grid_info.xy) / max(vec2(1.0), terrain_grid_info.xy * 2.0), vec2(0.0), vec2(1.0));
+		if (texture(splat_tex, sp_uv).b > 0.35) {
+			discard;
+		}
+	}
+	vec2 fow_rg = vec2(1.0, 1.0);
+	if (fow_enabled) {
+		vec2 f_uv = clamp((col_c + fow_bounds.xy) * fow_bounds.zw, vec2(0.0), vec2(1.0));
+		fow_rg = texture(fow_tex, f_uv).rg;
+		if (fow_rg.r < 0.25) {
+			discard;
+		}
+	}
+	bool fow_live_visible = (!fow_enabled) || (fow_rg.g > 0.75);
+
 	float h_col = sample_terrain_h(col_c);
 	float water_z = env_window_params.w;
 	if (water_z > -900.0 && h_col <= water_z + 2.0) {
@@ -179,9 +248,9 @@ void fragment() {
 		discard;
 	}
 
-	// Sample 1024^2 @ 1:1 toroidal env_surf (tank bend, helicopter downwash, crater/track mowing)
+	// Sample 1024^2 @ 1:1 toroidal env_surf (gated by fow_live_visible -> 0 hidden enemy grass bend maphack!)
 	vec2 bend = vec2(0.0);
-	if (env_surf_enabled) {
+	if (env_surf_enabled && fow_live_visible) {
 		ivec2 orig_i = ivec2(round(env_window_params.xy));
 		int sz_i = int(round(env_window_params.z));
 		ivec2 wi = ivec2(col_i);
@@ -238,7 +307,8 @@ void fragment() {
 	DEPTH = u_reversed_z ? (1.0 - u_depth) : u_depth;
 
 	if (entity_id_pass) {
-		ALBEDO = vec3(0.0);
+		int d13_g = clamp(int(round(u_depth * 8190.0)) + 1, 1, 8191);
+		ALBEDO = vec3(0.0, float(((d13_g >> 8) & 31) << 3) / 255.0, float(d13_g & 255) / 255.0);
 	} else {
 		// 3-step palette-quantized meadow greens (+12% subtle warm-ochre reed tufts) within L_env in [0.22..0.52]
 		vec3 col_root = dry_reed_tuft ? vec3(0.26, 0.25, 0.16) : vec3(0.19, 0.29, 0.16);
@@ -250,7 +320,8 @@ void fragment() {
 		float s_cam = sin(cam_yaw_rad);
 		float sin_e = max(0.15, sin(elev_rad));
 		float shadow_mul = 1.0;
-		if (shadow_strength > 0.001) {
+		float contact_ao = 0.0;
+		{
 			vec2 g_proj = blade_world.xy + blade_world.z * k_throw_world;
 			vec2 rel_g = g_proj - cam_center_vs.xy;
 			float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
@@ -258,35 +329,56 @@ void fragment() {
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
 				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r > 0.5 && (sh.g < 0.5 || blade_world.z < sh.g - 1.0)) {
+				bool sun_bit = (sh.r >= 0.75);
+				if (sun_bit && shadow_strength > 0.001 && h_col < sh.g - 0.15) {
 					shadow_mul = 1.0 - shadow_strength;
 				}
+				contact_ao = clamp(sh.r - (sun_bit ? 1.0 : 0.0), 0.0, 0.48);
 			}
 		}
+		float ao_mul = 1.0 - contact_ao;
 
-		// Shared <=32 Dynamic Battle Point Lights + World-Locked AO-Safe Lightfield Quantization (Bug #5 fix!)
+		// Shared <=32 Dynamic Battle Point Lights + 2D Amanatides-Woo DDA Hero PointLights (<=8 scene, <=4/px!)
 		float dither_px = bayer4x4(ivec2(col_i));
 		vec3 pt_light = vec3(0.0);
 		int plc = clamp(point_light_count, 0, 32);
+		int hsc = clamp(hero_shadow_count, 0, plc);
+		int hero_dda_used = 0;
 		for (int li = 0; li < plc; li++) {
 			vec4 pl_pr = point_lights_pos_r[li];
 			vec3 d_w = pl_pr.xyz - blade_world;
 			float dist2 = dot(d_w, d_w);
 			float rad = max(1.0, pl_pr.w);
 			if (dist2 < rad * rad) {
-				float att = clamp(1.0 - sqrt(dist2) / rad, 0.0, 1.0);
-				att = att * att;
-				float p_term = quantize_light_scalar(att * 0.65, shading_bands, dither_px);
-				vec4 pl_ci = point_lights_col_i[li];
-				pt_light += pl_ci.rgb * (pl_ci.a * p_term);
+				float h_vis = 1.0;
+				if (li < hsc && has_hero_blocker) {
+					if (d_w.z <= -1.5) {
+						h_vis = 0.0;
+					} else if (hero_dda_used < 4) {
+						h_vis = trace_hero_point_shadow(blade_world, vec3(0.0, 0.0, 1.0), pl_pr.xyz);
+						hero_dda_used += 1;
+					}
+				}
+				if (h_vis > 0.01) {
+					float att = clamp(1.0 - sqrt(dist2) / rad, 0.0, 1.0);
+					att = att * att;
+					float p_term = quantize_light_scalar(att * 0.65 * h_vis, shading_bands, dither_px);
+					vec4 pl_ci = point_lights_col_i[li];
+					pt_light += pl_ci.rgb * (pl_ci.a * p_term);
+				}
 			}
 		}
 
 		float sun_step_raw = (v_shell_k >= 3.0) ? 0.92 : ((v_shell_k >= 2.0) ? 0.78 : 0.64);
 		float sun_step = quantize_light_scalar(sun_step_raw, shading_bands, dither_px);
-		vec3 lit = base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light);
+		vec3 lit = base_col * (ambient_color + sun_color * sun_step * shadow_mul + pt_light) * ao_mul;
 		float pt_lum = dot(pt_light, vec3(0.299, 0.587, 0.114));
-		float l_eff = clamp(sun_step * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
-		ALBEDO = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
+		float l_eff = clamp((sun_step * shadow_mul + pt_lum * 0.85) * ao_mul, 0.0, 1.0);
+		vec3 g_out = clamp(apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength), 0.0, 1.0);
+		if (fow_enabled) {
+			float vis_step = step(0.25 + dither_px * 0.45, fow_rg.g);
+			g_out *= mix(0.42, 1.0, vis_step);
+		}
+		ALBEDO = g_out;
 	}
 }

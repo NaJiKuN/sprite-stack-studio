@@ -209,6 +209,7 @@ func to_batch_entities() -> Array[Dictionary]:
 			"team_color": it["team_color"],
 			"damage_level": float(it.get("damage_level", 0.9)),
 			"caster_layer": 0,
+			"contact_ao": bool(it["settled"]),
 			"force_raymarch": not bool(it["settled"]),
 			"force_water_reflection": true,
 		})

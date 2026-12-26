@@ -193,6 +193,7 @@ def build_grid3d(
     skin_mask: np.ndarray | None = None,
     df: np.ndarray | None = None,
     force_mode: int | None = None,
+    skin_index_offset: int = 0,
 ) -> tuple[np.ndarray, int, np.ndarray, np.ndarray]:
     """Pack occupancy, skin indices, and Chebyshev L∞ DF into RG8 or RGBA8 UNORM8 Grid3D.
 
@@ -209,13 +210,15 @@ def build_grid3d(
     skin_b = extract_skin_mask(occ_b) if skin_mask is None else np.asarray(skin_mask, dtype=bool)
     skin_coords = np.argwhere(skin_b).astype(np.int32)
     skin_count = int(skin_coords.shape[0])
+    idx_base = max(0, int(skin_index_offset))
+    max_skin_end = idx_base + skin_count
 
     if force_mode is None:
-        grid_mode = 0 if skin_count <= RG8_MAX_SKIN_VOXELS else 1
+        grid_mode = 0 if max_skin_end <= RG8_MAX_SKIN_VOXELS else 1
     else:
         grid_mode = int(force_mode)
-        if grid_mode == 0 and skin_count > RG8_MAX_SKIN_VOXELS:
-            raise ValueError(f"skin_count={skin_count} exceeds RG8 limit ({RG8_MAX_SKIN_VOXELS})")
+        if grid_mode == 0 and max_skin_end > RG8_MAX_SKIN_VOXELS:
+            raise ValueError(f"skin_end={max_skin_end} exceeds RG8 limit ({RG8_MAX_SKIN_VOXELS})")
 
     df_cap = 255 if grid_mode == 0 else 254
     df_u8 = compute_chebyshev_df_3d(occ_b, max_dist=df_cap) if df is None else np.clip(df, 0, df_cap).astype(np.uint8)
@@ -226,7 +229,7 @@ def build_grid3d(
         # Interior stays (0, 0). Air gets (df, 0) where df in [1..255].
         grid[air, 0] = np.maximum(df_u8[air], 1)
         if skin_count > 0:
-            v16 = np.arange(256, 256 + skin_count, dtype=np.uint32)
+            v16 = np.arange(256 + idx_base, 256 + idx_base + skin_count, dtype=np.uint32)
             zz, yy, xx = skin_coords[:, 0], skin_coords[:, 1], skin_coords[:, 2]
             grid[zz, yy, xx, 0] = (v16 & 0xFF).astype(np.uint8)
             grid[zz, yy, xx, 1] = ((v16 >> 8) & 0xFF).astype(np.uint8)
@@ -234,7 +237,7 @@ def build_grid3d(
         grid = np.zeros((Z, D, W, 4), dtype=np.uint8)
         grid[air, 0] = np.maximum(np.minimum(df_u8[air], 254), 1)
         if skin_count > 0:
-            idx = np.arange(skin_count, dtype=np.uint32)
+            idx = np.arange(idx_base, idx_base + skin_count, dtype=np.uint32)
             zz, yy, xx = skin_coords[:, 0], skin_coords[:, 1], skin_coords[:, 2]
             grid[zz, yy, xx, 0] = 255
             grid[zz, yy, xx, 1] = (idx & 0xFF).astype(np.uint8)

@@ -16,7 +16,7 @@ const SUPER_BLOCK_SIZE := 512
 const SUPER_BLOCKS_PER_AXIS := 4
 const SUPER_BLOCKS_PER_PAGE := 16
 const GUTTER_PX := 1
-const SLAB_TIERS := [64, 96, 128, 192, 256]
+const SLAB_TIERS := [32, 64, 96, 128, 192, 256]
 
 var max_pages: int = 4
 var max_bake_cells_per_frame: int = 8
@@ -39,6 +39,7 @@ var stats: Dictionary = {
 	"culled_stage2": 0,
 	"pages_allocated": 0,
 	"super_blocks_allocated": 0,
+	"super_blocks_recycled": 0,
 }
 
 var _on_create_page: Callable = Callable()
@@ -80,9 +81,16 @@ static func select_slab_tier(cell_w: float, cell_h: float) -> int:
 	return 256
 
 
-static func resolve_facing_count(radius_px: float, is_static: bool = false, adaptive: bool = false) -> int:
+static func resolve_facing_count(radius_px: float, is_static: bool = false, adaptive: bool = false, is_animated: bool = false) -> int:
 	if is_static:
 		return 384
+	if is_animated:
+		# Exact divisors of 384 -> 0.0000 deg rel_yaw_384 drift!
+		if radius_px <= 18.0:
+			return 16
+		if radius_px <= 28.0:
+			return 24
+		return 32
 	if not adaptive:
 		return 48
 	if radius_px <= 18.0:
@@ -104,14 +112,18 @@ static func quantize_facing_rad(angle_rad: float, n_facings: int) -> Dictionary:
 	}
 
 
-static func make_impostor_key(asset_id: String, part_id: String, rel_facing_idx: int, elev_deg: float) -> String:
+static func make_impostor_key(asset_id: String, part_id: String, rel_facing_idx: int, elev_deg: float, state_id: int = 0) -> String:
 	var elev_bucket: int = int(round(elev_deg * 2.0))
-	return "imp|%s|%s|%d|%d" % [asset_id, part_id, rel_facing_idx, elev_bucket]
+	if state_id == 0:
+		return "imp|%s|%s|%d|%d" % [asset_id, part_id, rel_facing_idx, elev_bucket]
+	return "imp|%s|%s|%d|%d|s%d" % [asset_id, part_id, rel_facing_idx, elev_bucket, state_id]
 
 
-static func make_shadow_key(asset_id: String, part_id: String, sun_rel_facing_idx: int, sun_elev_deg: float) -> String:
+static func make_shadow_key(asset_id: String, part_id: String, sun_rel_facing_idx: int, sun_elev_deg: float, state_id: int = 0) -> String:
 	var elev_bucket: int = int(round(sun_elev_deg))
-	return "shd|%s|%s|%d|%d" % [asset_id, part_id, sun_rel_facing_idx, elev_bucket]
+	if state_id == 0:
+		return "shd|%s|%s|%d|%d" % [asset_id, part_id, sun_rel_facing_idx, elev_bucket]
+	return "shd|%s|%s|%d|%d|s%d" % [asset_id, part_id, sun_rel_facing_idx, elev_bucket, state_id]
 
 
 ## Two-Stage Frustum Culling (Stage 1 Bounding Sphere -> Stage 2 Projected Cell AABB).
@@ -223,6 +235,7 @@ func _allocate_page() -> Variant:
 			"x": (sb_idx % SUPER_BLOCKS_PER_AXIS) * SUPER_BLOCK_SIZE,
 			"y": (sb_idx / SUPER_BLOCKS_PER_AXIS) * SUPER_BLOCK_SIZE,
 			"tier": 0,
+			"used": 0,
 		}
 	var page := {
 		"id": page_id,
@@ -248,11 +261,39 @@ func _allocate_super_block_for_tier(tier: int) -> bool:
 
 	if target_sb == null:
 		target_page = _allocate_page()
-		if target_page == null:
-			return false
-		target_sb = target_page["super_blocks"][0]
+		if target_page != null:
+			target_sb = target_page["super_blocks"][0]
+
+	# Atomic Super-Block Recycling: reclaim any completely empty (used == 0) SB from another tier!
+	if target_sb == null:
+		for page in pages:
+			for sb in page["super_blocks"]:
+				var old_t: int = int(sb["tier"])
+				if old_t != 0 and old_t != tier and int(sb.get("used", 0)) == 0:
+					target_page = page
+					target_sb = sb
+					var old_tier_obj: Dictionary = _tiers[old_t]
+					var pid_t: int = int(page["id"])
+					var sbi_t: int = int(sb["sb_idx"])
+					var kept: Array = []
+					var removed_cnt: int = 0
+					for s_free in old_tier_obj["free"]:
+						if int(s_free["page_id"]) == pid_t and int(s_free["sb_idx"]) == sbi_t:
+							removed_cnt += 1
+						else:
+							kept.append(s_free)
+					old_tier_obj["free"] = kept
+					old_tier_obj["capacity"] = maxi(0, int(old_tier_obj["capacity"]) - removed_cnt)
+					stats["super_blocks_recycled"] = int(stats["super_blocks_recycled"]) + 1
+					break
+			if target_sb != null:
+				break
+
+	if target_sb == null:
+		return false
 
 	target_sb["tier"] = tier
+	target_sb["used"] = 0
 	stats["super_blocks_allocated"] = int(stats["super_blocks_allocated"]) + 1
 
 	var cols: int = SUPER_BLOCK_SIZE / tier
@@ -310,9 +351,13 @@ func acquire(key: String, cell_w: float, cell_h: float) -> Dictionary:
 	if not free_arr.is_empty():
 		slot = free_arr.pop_back()
 		tier_obj["count"] = int(tier_obj["count"]) + 1
+		var sb_ref: Dictionary = pages[int(slot["page_id"])]["super_blocks"][int(slot["sb_idx"])]
+		sb_ref["used"] = int(sb_ref["used"]) + 1
 	elif _allocate_super_block_for_tier(tier):
 		slot = free_arr.pop_back()
 		tier_obj["count"] = int(tier_obj["count"]) + 1
+		var sb_ref: Dictionary = pages[int(slot["page_id"])]["super_blocks"][int(slot["sb_idx"])]
+		sb_ref["used"] = int(sb_ref["used"]) + 1
 	elif tier_obj["tail"] != null:
 		# Strictly O(1) LRU eviction inside exact same slab tier -> 0% fragmentation!
 		slot = tier_obj["tail"]
@@ -333,6 +378,24 @@ func acquire(key: String, cell_w: float, cell_h: float) -> Dictionary:
 	return {"status": "bake_now", "slot": slot}
 
 
+func invalidate_key(key: String) -> bool:
+	if not _by_key.has(key):
+		return false
+	var slot: Dictionary = _by_key[key]
+	var tier_obj: Dictionary = _tiers[int(slot["tier"])]
+	_unlink_lru(tier_obj, slot)
+	slot["key"] = ""
+	tier_obj["free"].append(slot)
+	tier_obj["count"] = maxi(0, int(tier_obj["count"]) - 1)
+	var pid_i: int = int(slot["page_id"])
+	var sbi_i: int = int(slot["sb_idx"])
+	if pid_i >= 0 and pid_i < pages.size():
+		var sb_ref: Dictionary = pages[pid_i]["super_blocks"][sbi_i]
+		sb_ref["used"] = maxi(0, int(sb_ref["used"]) - 1)
+	_by_key.erase(key)
+	return true
+
+
 func invalidate_prefix(prefix: String) -> int:
 	var removed: int = 0
 	var to_drop: Array[String] = []
@@ -340,15 +403,15 @@ func invalidate_prefix(prefix: String) -> int:
 		if str(k).begins_with(prefix):
 			to_drop.append(str(k))
 	for k in to_drop:
-		var slot: Dictionary = _by_key[k]
-		var tier_obj: Dictionary = _tiers[int(slot["tier"])]
-		_unlink_lru(tier_obj, slot)
-		slot["key"] = ""
-		tier_obj["free"].append(slot)
-		tier_obj["count"] = maxi(0, int(tier_obj["count"]) - 1)
-		_by_key.erase(k)
-		removed += 1
+		if invalidate_key(k):
+			removed += 1
 	return removed
+
+
+func invalidate_part(asset_id: String, part_id: String) -> int:
+	var n1: int = invalidate_prefix("imp|%s|%s|" % [asset_id, part_id])
+	var n2: int = invalidate_prefix("shd|%s|%s|" % [asset_id, part_id])
+	return n1 + n2
 
 
 func get_telemetry() -> Dictionary:
@@ -387,3 +450,4 @@ func clear() -> void:
 	pages.clear()
 	stats["pages_allocated"] = 0
 	stats["super_blocks_allocated"] = 0
+	stats["super_blocks_recycled"] = 0

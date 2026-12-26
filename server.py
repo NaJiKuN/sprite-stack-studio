@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import quote
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from PIL import Image
@@ -52,6 +52,7 @@ from engine import pipeline as engine_pipeline
 from engine import preflight as engine_preflight
 from engine import presets as engine_presets
 from engine import project as engine_project
+from engine import slice_importer as engine_slice_importer
 from engine import slice_patch as engine_slice_patch
 from engine import splitter as engine_splitter
 from engine import types as engine_types
@@ -2643,6 +2644,109 @@ def api_get_vsvox(build_token: str) -> Response:
     if payload is None:
         raise HTTPException(status_code=404, detail="VSVOX_CACHE_MISS: rebuild preview to refresh token.")
     return Response(content=payload, media_type="application/octet-stream")
+
+
+@app.post("/api/import-slices")
+async def api_import_slices(
+    files: list[UploadFile] = File(...),
+    asset_id: str | None = Form(None),
+    part_id: str = Form("base_hull"),
+    slice_w: int | None = Form(None),
+    slice_h: int | None = Form(None),
+    frames: int | None = Form(None),
+    z_order: str = Form("bottom-to-top"),
+    canonical_dz: float = Form(1.0),
+    ao_strength: float | None = Form(None),
+    precompute_df: str = Form("on"),
+) -> dict[str, Any]:
+    """Compile 2D Sprite-Stacking slices (Mode A metadata.json bundle, Mode B PNG strip/grid, or Mode C named clips)
+    into a live cached `.vsvox` (VSVX v1 + TLV ANIM) binary for immediate Path B WebGL2 preview."""
+    if not files:
+        raise HTTPException(status_code=400, detail="No slice files uploaded")
+
+    with tempfile.TemporaryDirectory(prefix="vsvox_slices_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        saved_paths: list[Path] = []
+        for uf in files:
+            raw_name = Path(uf.filename or "slices.png").name
+            if not raw_name or raw_name in (".", ".."):
+                continue
+            data = await uf.read()
+            if not data:
+                continue
+            dest = (tmp_dir / raw_name).resolve()
+            if not _is_within(dest, tmp_dir):
+                raise HTTPException(status_code=400, detail=f"Invalid filename: {raw_name}")
+            dest.write_bytes(data)
+            saved_paths.append(dest)
+
+        if not saved_paths:
+            raise HTTPException(status_code=400, detail="Uploaded slice files were empty")
+
+        # Handle single ZIP bundle (extract safely with zip-slip protection)
+        target_path: Path
+        if len(saved_paths) == 1 and saved_paths[0].suffix.lower() == ".zip":
+            ext_dir = tmp_dir / "extracted"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                with zipfile.ZipFile(saved_paths[0], "r") as zf:
+                    for member in zf.infolist():
+                        if member.is_dir():
+                            continue
+                        rel = Path(member.filename)
+                        out_p = (ext_dir / rel).resolve()
+                        if not _is_within(out_p, ext_dir):
+                            raise HTTPException(status_code=400, detail="Unsafe path inside ZIP archive")
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        out_p.write_bytes(zf.read(member))
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid ZIP archive: {exc}") from exc
+            # Descend into single nested folder if archive wrapped everything in one subdir
+            top_entries = [p for p in ext_dir.iterdir() if not p.name.startswith(".")]
+            target_path = top_entries[0] if (len(top_entries) == 1 and top_entries[0].is_dir()) else ext_dir
+        elif len(saved_paths) == 1 and saved_paths[0].suffix.lower() == ".png":
+            target_path = saved_paths[0]
+        else:
+            target_path = tmp_dir
+
+        slice_sz = (int(slice_w), int(slice_h)) if (slice_w and slice_h and slice_w > 0 and slice_h > 0) else None
+        safe_asset_id = _sanitize_id(asset_id or saved_paths[0].stem, fallback=f"slices_{uuid.uuid4().hex[:6]}")
+        eff_part_id = _sanitize_id(part_id, fallback="base_hull")
+        try:
+            payload, info = engine_slice_importer.import_slices_to_vsvox(
+                target_path,
+                asset_id=safe_asset_id,
+                part_id=eff_part_id,
+                slice_size=slice_sz,
+                frames=int(frames) if (frames and frames > 0) else None,
+                z_order=z_order,
+                ao_strength=ao_strength,
+                canonical_dz=float(canonical_dz),
+                precompute_df=precompute_df,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Slice import failed: {exc}") from exc
+
+    build_tok = f"slc_{uuid.uuid4().hex[:12]}"
+    with _VSVOX_CACHE_LOCK:
+        _VSVOX_CACHE[build_tok] = payload
+        _VSVOX_CACHE.move_to_end(build_tok)
+        while len(_VSVOX_CACHE) > _VSVOX_CACHE_MAX:
+            _VSVOX_CACHE.popitem(last=False)
+
+    manifest = engine_vsvox.build_vsvox_manifest(payload, filename=f"{safe_asset_id}.vsvox")
+    return {
+        "ok": True,
+        "build_token": build_tok,
+        "vsvox_url": f"/api/vsvox/{build_tok}",
+        "asset_id": safe_asset_id,
+        "bytes": len(payload),
+        "info": _to_jsonable(info),
+        "manifest": _to_jsonable(manifest),
+        "clips": _to_jsonable(manifest.get("clips") or []),
+    }
 
 
 @app.post("/api/export")

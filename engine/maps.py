@@ -72,45 +72,201 @@ def _gaussian_blur_3d(field: np.ndarray, sigma: float) -> np.ndarray:
     return tmp
 
 
-def compute_sdf_normals(occ: np.ndarray, sigma: float = 1.4, canonical_dz: float = 1.0) -> np.ndarray:
-    """Compute smooth outward-pointing physical unit normals via separable 3D Gaussian smoothing.
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    """Hermite smoothstep supporting both ascending and descending edge thresholds."""
+    t = np.clip((x - np.float32(edge0)) / np.float32(edge1 - edge0), 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32, copy=False)
+
+
+def _outward_grad_3d(field: np.ndarray, dz_eff: float) -> np.ndarray:
+    """Compute outward-pointing central finite differences (occupied=1 toward air=0)."""
+    padded = np.pad(field, 1, mode="constant", constant_values=0.0)
+    gx = padded[1:-1, 1:-1, :-2] - padded[1:-1, 1:-1, 2:]
+    gy = padded[1:-1, :-2, 1:-1] - padded[1:-1, 2:, 1:-1]
+    gz = padded[:-2, 1:-1, 1:-1] - padded[2:, 1:-1, 1:-1]
+    if abs(dz_eff - 1.0) > 1e-4:
+        gz = gz * np.float32(1.0 / dz_eff)
+    return np.stack((gx, gy, gz), axis=-1).astype(np.float32, copy=False)
+
+
+def _normalize_vecs(vecs: np.ndarray, fallback_z: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize (..., 3) float32 vectors, returning (unit_vecs, raw_norms)."""
+    norms = np.sqrt(np.sum(vecs * vecs, axis=-1))
+    valid = norms > 1e-6
+    inv = np.zeros_like(norms)
+    np.divide(1.0, norms, out=inv, where=valid)
+    unit = vecs * inv[..., None]
+    if fallback_z:
+        unit[..., 2] = np.where(valid, unit[..., 2], 1.0)
+    return unit.astype(np.float32, copy=False), norms
+
+
+def _apply_bilateral_material_grad(
+    occ: np.ndarray,
+    skin: np.ndarray,
+    material_ids: np.ndarray,
+    g_raw: np.ndarray,
+    g_s: np.ndarray,
+) -> None:
+    """Refine g_s in-place on material-boundary skin voxels via normalized 3x3x3 bilateral filtering of g_raw."""
+    mats = np.asarray(material_ids)
+    if mats.shape != occ.shape:
+        return
+    p_occ = np.pad(occ, 1, mode="constant", constant_values=False)
+    p_mat = np.pad(mats, 1, mode="constant", constant_values=-1)
+    has_diff = skin & (
+        (p_occ[:-2, 1:-1, 1:-1] & (p_mat[:-2, 1:-1, 1:-1] != mats))
+        | (p_occ[2:, 1:-1, 1:-1] & (p_mat[2:, 1:-1, 1:-1] != mats))
+        | (p_occ[1:-1, :-2, 1:-1] & (p_mat[1:-1, :-2, 1:-1] != mats))
+        | (p_occ[1:-1, 2:, 1:-1] & (p_mat[1:-1, 2:, 1:-1] != mats))
+        | (p_occ[1:-1, 1:-1, :-2] & (p_mat[1:-1, 1:-1, :-2] != mats))
+        | (p_occ[1:-1, 1:-1, 2:] & (p_mat[1:-1, 1:-1, 2:] != mats))
+    )
+    zz, yy, xx = np.nonzero(has_diff)
+    if zz.size == 0:
+        return
+
+    mc = mats[zz, yy, xx]
+    ks3 = np.exp(-0.5 * (np.array([-1.0, 0.0, 1.0], dtype=np.float32) / 0.75) ** 2)
+    ks3 /= np.sum(ks3)
+
+    p_graw = np.pad(g_raw, ((1, 1), (1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0.0)
+    acc = np.zeros((zz.size, 3), dtype=np.float32)
+    wsum = np.zeros(zz.size, dtype=np.float32)
+    for dz in (-1, 0, 1):
+        wz = float(ks3[dz + 1])
+        for dy in (-1, 0, 1):
+            wzy = wz * float(ks3[dy + 1])
+            for dx in (-1, 0, 1):
+                w_sp = np.float32(wzy * float(ks3[dx + 1]))
+                no = p_occ[zz + 1 + dz, yy + 1 + dy, xx + 1 + dx]
+                nm = p_mat[zz + 1 + dz, yy + 1 + dy, xx + 1 + dx]
+                w = np.where(no & (nm != mc), np.float32(0.2) * w_sp, w_sp)
+                acc += p_graw[zz + 1 + dz, yy + 1 + dy, xx + 1 + dx] * w[:, None]
+                wsum += w
+
+    g_s[zz, yy, xx] = acc / np.maximum(wsum[:, None], np.float32(1e-6))
+
+
+def compute_sdf_normals(
+    occ: np.ndarray,
+    sigma: float = 1.4,
+    canonical_dz: float = 1.0,
+    material_ids: np.ndarray | None = None,
+    anisotropic: bool = True,
+) -> np.ndarray:
+    """Compute outward-pointing physical unit normals using ST-AN or isotropic Gaussian SDF.
 
     Args:
         occ: Boolean voxel occupancy of shape (Z, D, W).
-        sigma: Gaussian smoothing sigma in voxels (0.0 disables smoothing for comparison).
+        sigma: Gaussian smoothing sigma in voxels (<= 0.0 disables smoothing for raw diffs).
         canonical_dz: Physical Z thickness per voxel slice (divides gz before normalizing
             so SkinTable normals are true physical unit vectors under Gate 2.1).
+        material_ids: Optional uint8/int array of shape (Z, D, W) with 4-bit Material IDs (0..15).
+            Materials {4, 8, 10} (Glass, Foliage, Organic) remain on smooth isotropic normals;
+            material boundaries apply 3x3x3 bilateral weighting (w_mat = 0.2).
+        anisotropic: Enables Structure-Tensor Guided Anisotropic Voxel Normals (ST-AN) when
+            sigma > 0.0; set False to preserve legacy single-scale isotropic smoothing.
 
     Returns:
         float32 array of shape (Z, D, W, 3) containing unit (nx, ny, nz) where
         +X is right, +Y is front, +Z is up.
     """
-    occ_f = occ.astype(np.float32)
-    field = _gaussian_blur_3d(occ_f, float(sigma)) if sigma and sigma > 0.0 else occ_f
-
-    padded = np.pad(field, 1, mode="constant", constant_values=0.0)
-    # Outward-pointing central finite differences (from occupied=1 toward air=0)
-    gx = padded[1:-1, 1:-1, :-2] - padded[1:-1, 1:-1, 2:]
-    gy = padded[1:-1, :-2, 1:-1] - padded[1:-1, 2:, 1:-1]
-    gz = padded[:-2, 1:-1, 1:-1] - padded[2:, 1:-1, 1:-1]
+    occ_b = np.asarray(occ, dtype=bool)
     dz_eff = float(canonical_dz) if float(canonical_dz) > 1e-4 else 1.0
-    if abs(dz_eff - 1.0) > 1e-4:
-        gz = gz * np.float32(1.0 / dz_eff)
 
-    norm_sq = gx * gx
-    norm_sq += gy * gy
-    norm_sq += gz * gz
-    np.sqrt(norm_sq, out=norm_sq)
+    if not occ_b.any():
+        normals = np.zeros(occ_b.shape + (3,), dtype=np.float32)
+        normals[..., 2] = 1.0
+        return normals
 
-    valid = norm_sq > 1e-6
-    inv = np.zeros_like(norm_sq)
-    np.divide(1.0, norm_sq, out=inv, where=valid)
+    occ_f = occ_b.astype(np.float32)
+    sig_val = float(sigma) if sigma is not None else 0.0
+    if sig_val <= 0.0 or not anisotropic:
+        field = _gaussian_blur_3d(occ_f, sig_val) if sig_val > 0.0 else occ_f
+        grad = _outward_grad_3d(field, dz_eff)
+        normals, _ = _normalize_vecs(grad, fallback_z=True)
+        return normals
 
-    normals = np.empty(occ.shape + (3,), dtype=np.float32)
-    np.multiply(gx, inv, out=normals[..., 0])
-    np.multiply(gy, inv, out=normals[..., 1])
-    np.multiply(gz, inv, out=normals[..., 2])
-    normals[..., 2] = np.where(valid, normals[..., 2], 1.0)
+    # ST-AN: multi-scale gradients (raw, short sigma=0.75, long sigma=1.45)
+    g_raw = _outward_grad_3d(occ_f, dz_eff)
+    g_s = _outward_grad_3d(_gaussian_blur_3d(occ_f, 0.75), dz_eff)
+    g_l = _outward_grad_3d(_gaussian_blur_3d(occ_f, 1.45), dz_eff)
+
+    p_occ = np.pad(occ_b, 1, mode="constant", constant_values=False)
+    adj_air = (
+        (~p_occ[:-2, 1:-1, 1:-1])
+        | (~p_occ[2:, 1:-1, 1:-1])
+        | (~p_occ[1:-1, :-2, 1:-1])
+        | (~p_occ[1:-1, 2:, 1:-1])
+        | (~p_occ[1:-1, 1:-1, :-2])
+        | (~p_occ[1:-1, 1:-1, 2:])
+    )
+    skin = occ_b & adj_air
+    if not skin.any():
+        normals, _ = _normalize_vecs(g_l, fallback_z=True)
+        return normals
+
+    if material_ids is not None:
+        _apply_bilateral_material_grad(occ_b, skin, material_ids, g_raw, g_s)
+
+    g_s_hat, norm_s = _normalize_vecs(g_s, fallback_z=False)
+    # Strictly mask structure tensor by active gradient magnitude to prevent (0,0,+1) interior poisoning
+    w_grad = (occ_b & (norm_s > 0.05)).astype(np.float32)
+
+    sigma_j = 0.70
+    den = np.maximum(np.float32(1e-4), _gaussian_blur_3d(w_grad, sigma_j))
+
+    sz, sy, sx = np.nonzero(skin)
+    J_skin = np.empty((sz.size, 3, 3), dtype=np.float32)
+    for i in range(3):
+        for j in range(i, 3):
+            chan = (_gaussian_blur_3d(w_grad * g_s_hat[..., i] * g_s_hat[..., j], sigma_j) / den)[sz, sy, sx]
+            J_skin[:, i, j] = chan
+            if j != i:
+                J_skin[:, j, i] = chan
+
+    # eigvalsh returns ascending eigenvalues: lam3 <= lam2 <= lam1
+    eig = np.maximum(np.linalg.eigvalsh(J_skin), 0.0).astype(np.float32, copy=False)
+    lam1 = eig[:, 2]
+    lam2 = eig[:, 1]
+    lam3 = eig[:, 0]
+
+    if material_ids is not None:
+        ms = np.asarray(material_ids)[sz, sy, sx]
+        m_hard = np.where((ms == 4) | (ms == 8) | (ms == 10), 0.0, 1.0).astype(np.float32)
+    else:
+        m_hard = np.ones(sz.size, dtype=np.float32)
+
+    g_raw_hat_all, norm_raw_all = _normalize_vecs(g_raw, fallback_z=True)
+    g_l_hat_all, _ = _normalize_vecs(g_l, fallback_z=True)
+
+    g_s_hat_s = g_s_hat[sz, sy, sx]
+    g_raw_hat_s = g_raw_hat_all[sz, sy, sx]
+    g_l_hat_s = g_l_hat_all[sz, sy, sx]
+    norm_raw_s = norm_raw_all[sz, sy, sx]
+
+    # Axis-aligned non-degenerate flat plate weight (zero zebra on 2:1 slopes, zero collapse on 1-vox fins)
+    nr_thresh = 0.5 * min(1.0, 1.0 / dz_eff)
+    w_flat = (
+        m_hard
+        * _smoothstep(0.08, 0.045, lam2 / (lam1 + 1e-6))
+        * _smoothstep(0.985, 0.996, np.max(np.abs(g_s_hat_s), axis=-1))
+        * (norm_raw_s > nr_thresh).astype(np.float32)
+    )
+
+    # Mechanical crease & thin barrel weight
+    a_crease = ((lam2 - lam3) / (lam1 + 1e-6)) * (1.0 - lam3 / (lam2 + 1e-6))
+    w_crease = m_hard * _smoothstep(0.06, 0.14, a_crease)
+
+    mix_s = g_l_hat_s * (1.0 - w_crease[:, None]) + g_s_hat_s * w_crease[:, None]
+    n_blended, _ = _normalize_vecs(mix_s, fallback_z=True)
+
+    mix_f = n_blended * (1.0 - w_flat[:, None]) + g_raw_hat_s * w_flat[:, None]
+    n_out, _ = _normalize_vecs(mix_f, fallback_z=True)
+
+    normals = g_l_hat_all
+    normals[sz, sy, sx] = n_out
     return normals
 
 

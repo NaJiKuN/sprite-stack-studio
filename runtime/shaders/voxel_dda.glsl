@@ -54,10 +54,10 @@ struct VoxelHit {
     vec3 faceNormalG;
 };
 
-// Decode RG8 (gridMode==0) or RGBA8 (gridMode==1) UNORM8 cell
+// Decode RG8 (gridMode==0) or RGBA8 (gridMode==1) UNORM8 cell (v1.4.0 Z-stacked frameZOffset!)
 // Returns: kind (0=interior, 1=air, 2=skin), payload (L_inf dist or skinIdx)
-ivec2 decodeGridCell(sampler3D gridTex, int gridMode, ivec3 c) {
-    vec4 g = texelFetch(gridTex, c, 0);
+ivec2 decodeGridCell(sampler3D gridTex, int gridMode, ivec3 c, int frameZOffset) {
+    vec4 g = texelFetch(gridTex, ivec3(c.x, c.y, c.z + frameZOffset), 0);
     int r = int(round(g.r * 255.0));
     if (gridMode == 0) {
         int g8 = int(round(g.g * 255.0));
@@ -83,7 +83,8 @@ VoxelHit traceVoxelGrid(
     int cutawayZ,
     vec3 oG,
     vec3 dG,
-    bool useDfSkip
+    bool useDfSkip,
+    int frameZOffset
 ) {
     VoxelHit res;
     res.hit = false;
@@ -165,7 +166,7 @@ VoxelHit traceVoxelGrid(
         if (c.x < 0 || c.x >= dims.x || c.y < 0 || c.y >= dims.y || c.z < 0 || c.z >= dims.z) {
             return res;
         }
-        ivec2 cell = decodeGridCell(gridTex, gridMode, c);
+        ivec2 cell = decodeGridCell(gridTex, gridMode, c, frameZOffset);
         if (cell.x == 2) {
             res.hit = true;
             res.isInterior = false;
@@ -279,6 +280,7 @@ uniform float uZMinLocal;
 uniform vec2 uCellCenterPx; // pivot screen center inside cell (in art-px, Y-up)
 uniform float uRelYawRad;   // theta_rel = theta_world - cam_yaw
 uniform float uElevRad;     // camera elevation E
+uniform int uFrameZOffset;  // v1.4.0 Z-stacked frame offset = frameIdx * uGridDims.z
 
 void main() {
     float sx = vCellPx.x - uCellCenterPx.x;
@@ -301,7 +303,7 @@ void main() {
     vec3 oG = vec3(oLoc.x, oLoc.y, oLoc.z * invDz) + uPivotGrid;
     vec3 dG = normalize(vec3(dLoc.x, dLoc.y, dLoc.z * invDz));
 
-    VoxelHit h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, uGridDims.z, oG, dG, true);
+    VoxelHit h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, uGridDims.z, oG, dG, true, uFrameZOffset);
     if (!h.hit || h.isInterior) {
         oTex0 = vec4(0.0);
         oTex1 = vec4(0.0);
@@ -342,6 +344,7 @@ uniform float uCanonicalDz;
 uniform vec2 uCellCenterPx; // ground pivot position inside sun-aligned cell (px)
 uniform float uSunRelYawRad; // partWorldYaw - sunAzRad (0% invalidation on camera turn!)
 uniform float uSunElevRad;
+uniform int uFrameZOffset;   // v1.4.0 Z-stacked frame offset = frameIdx * uGridDims.z
 
 void main() {
     // Pixel coordinates in Sun-Aligned ground plane Z = 0:
@@ -363,7 +366,7 @@ void main() {
     vec3 oG = vec3(oLoc.x, oLoc.y, oLoc.z * invDz) + uPivotGrid;
     vec3 dG = normalize(vec3(dLoc.x, dLoc.y, dLoc.z * invDz));
 
-    VoxelHit h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, uGridDims.z, oG, dG, true);
+    VoxelHit h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, uGridDims.z, oG, dG, true, uFrameZOffset);
     if (!h.hit) {
         oShadow = vec4(0.0);
         return;
@@ -528,7 +531,9 @@ void main() {
     vec3 dG = normalize(vec3(dLoc.x, dLoc.y, dLoc.z * invDz));
 
     int cutZ = (vMeta.y > 0.0) ? int(round(vMeta.y)) : uGridDims.z;
-    VoxelHit h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, cutZ, oG, dG, true);
+    int frameIdx = max(0, int(floor(vMeta.w)));
+    float hbEase = fract(vMeta.w);
+    VoxelHit h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, cutZ, oG, dG, true, frameIdx * uGridDims.z);
     if (!h.hit) discard;
 
     // Reconstruct exact 3D world hit position and exact gl_FragDepth (Gate 3.1/3.2)
@@ -644,7 +649,7 @@ void main() {
 
     // Optional Tiberian Worlds debug tint: Cyan = Ray-March, Yellow = Handback Slew
     if (uDebugTintMode == 1) {
-        vec3 tint = (vMeta.w > 0.01 && vMeta.w < 0.99) ? vec3(1.0, 0.88, 0.25) : vec3(0.20, 0.90, 1.0);
+        vec3 tint = (hbEase > 0.01 && hbEase < 0.99) ? vec3(1.0, 0.88, 0.25) : vec3(0.20, 0.90, 1.0);
         finalRgb = mix(finalRgb, finalRgb * tint + tint * 0.18, 0.55);
     }
 

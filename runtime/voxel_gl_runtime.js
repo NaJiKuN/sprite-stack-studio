@@ -23,7 +23,7 @@ import {
   quantizeFacingRad,
   resolveFacingCount,
 } from "./voxel_atlas_lru.js";
-import { uploadVsvoxToWebGL2 } from "./vsvox_loader.js";
+import { resolveClipFrame, uploadVsvoxToWebGL2 } from "./vsvox_loader.js";
 import { buildOklabPaletteLut32, computeShadowThrowVector, evaluateRecoilCurve } from "./sprite_stack_runtime.js";
 
 export const HEIGHT_QUANT_STEP = 0.125;
@@ -126,14 +126,32 @@ export function eulerZYXFromQuat(q) {
 }
 
 /**
- * Resolve full 6-DOF part hierarchy transforms & 3D socket positions (Gate 4.1).
+ * Resolve `(frameIdx, shadowFrameIdx)` for an entity with safe modulo clamping.
+ */
+export function resolveEntityFrameInfo(asset, entity) {
+  if (entity.frameIdx !== undefined && entity.frameIdx !== null) {
+    const f = Number(entity.frameIdx) | 0;
+    const sf = (entity.shadowFrameIdx !== undefined && entity.shadowFrameIdx !== null)
+      ? (Number(entity.shadowFrameIdx) | 0)
+      : f;
+    return { frameIdx: f, shadowFrameIdx: sf, clipId: String(entity.clip || "") };
+  }
+  const hasClips = Array.isArray(asset?.clips) && asset.clips.length > 0;
+  if (hasClips && (entity.clip !== undefined || entity.clipTime !== undefined)) {
+    return resolveClipFrame(asset, String(entity.clip || ""), Number(entity.clipTime) || 0);
+  }
+  return { frameIdx: 0, shadowFrameIdx: 0, clipId: "" };
+}
+
+/**
+ * Resolve full 6-DOF part hierarchy transforms & 3D socket positions (Gate 4.1 + v1.4.0 Hip Bobbing & Sparse Socket Deltas).
  *
  * Enforces the EXACT corrected recoil transform:
  *   q_world^(c) = q_world^(p) ⊗ q_local^(c)
  *   T_world^(c) = T_world^(p) + R(q_world^(p)) * attach^(c) + R(q_world^(c)) * recoil^(c)
  *
  * @param {object} asset Decoded `.vsvox` asset
- * @param {object} entity Entity pose `{ x, y, z, yawRad, pitchRad, rollRad, scale, partPoses, recoilByPart }`
+ * @param {object} entity Entity pose `{ x, y, z, yawRad, pitchRad, rollRad, scale, partPoses, recoilByPart, clip, clipTime, frameIdx }`
  */
 export function resolveHierarchy6DOF(asset, entity) {
   const parts = asset.parts || [];
@@ -149,12 +167,26 @@ export function resolveHierarchy6DOF(asset, entity) {
 
   const partPoses = entity.partPoses || {};
   const recoilState = entity.recoilByPart || {};
+  const entFrameInfo = resolveEntityFrameInfo(asset, entity);
+  const attachDeltaMap = asset.attachDeltaMap instanceof Map ? asset.attachDeltaMap : null;
+  const socketDeltaMap = asset.socketDeltaMap instanceof Map ? asset.socketDeltaMap : null;
   const resolved = new Array(parts.length);
+
+  const clampFrame = (f, fc) => (fc <= 1 ? 0 : (((f | 0) % fc) + fc) % fc);
 
   const resolveIdx = (idx) => {
     if (resolved[idx]) return resolved[idx];
     const p = parts[idx];
+    const fc = Math.max(1, Number(p.frameCount ?? 1) | 0);
     const pPose = partPoses[p.id] || {};
+    const pFrame = clampFrame(pPose.frameIdx !== undefined ? pPose.frameIdx : entFrameInfo.frameIdx, fc);
+    const pShadowFrame = clampFrame(
+      pPose.shadowFrameIdx !== undefined
+        ? pPose.shadowFrameIdx
+        : (pPose.frameIdx !== undefined ? pPose.frameIdx : entFrameInfo.shadowFrameIdx),
+      fc
+    );
+
     const localYaw = ((Number(p.baseYawDeg) || 0) * Math.PI) / 180 + (Number(pPose.yawRad) || 0);
     const localPitch = Number(pPose.pitchRad) || 0;
     const localRoll = Number(pPose.rollRad) || 0;
@@ -162,17 +194,26 @@ export function resolveHierarchy6DOF(asset, entity) {
 
     let parentPos = rootPos;
     let parentQuat = rootQuat;
+    let parentFrame = 0;
     if (p.parentIdx >= 0 && p.parentIdx < parts.length && p.parentIdx !== idx) {
       const parentNode = resolveIdx(p.parentIdx);
       parentPos = parentNode.worldPos;
       parentQuat = parentNode.worldQuat;
+      parentFrame = parentNode.frameIdx;
     }
-    // Contract Gate 4.1: attachXYZ is strictly parent-relative (`a_attach^(c)`)
-    const parentAttachOffset = [
-      p.attachXYZ[0] * rootScale,
-      p.attachXYZ[1] * rootScale,
-      p.attachXYZ[2] * rootScale,
-    ];
+    // Contract Gate 4.1 + v1.4.0 Hip Bobbing (sparse attach deltas in parent local space!)
+    let attX = p.attachXYZ[0];
+    let attY = p.attachXYZ[1];
+    let attZ = p.attachXYZ[2];
+    if (p.parentIdx >= 0 && parentFrame > 0 && attachDeltaMap) {
+      const ad = attachDeltaMap.get((idx << 16) | parentFrame);
+      if (ad) {
+        attX += ad.deltaXYZ[0];
+        attY += ad.deltaXYZ[1];
+        attZ += ad.deltaXYZ[2];
+      }
+    }
+    const parentAttachOffset = [attX * rootScale, attY * rootScale, attZ * rootScale];
 
     const qWorld = quatNormalize(quatMul(parentQuat, qLocal));
     const attachRot = quatRotateVec3(parentQuat, parentAttachOffset);
@@ -198,6 +239,8 @@ export function resolveHierarchy6DOF(asset, entity) {
     resolved[idx] = {
       partIndex: idx,
       part: p,
+      frameIdx: pFrame,
+      shadowFrameIdx: pShadowFrame,
       worldPos,
       worldQuat: qWorld,
       scale: rootScale,
@@ -210,17 +253,24 @@ export function resolveHierarchy6DOF(asset, entity) {
 
   for (let i = 0; i < parts.length; i++) resolveIdx(i);
 
-  // Project 3D sockets in exact parent 6-DOF frame
+  // Project 3D sockets in exact parent 6-DOF frame (+ v1.4.0 Sparse Socket Deltas!)
   const byId = new Map();
   for (let i = 0; i < resolved.length; i++) byId.set(resolved[i].part.id, resolved[i]);
 
-  const socketsWorld = (asset.sockets || []).map((s) => {
+  const socketsWorld = (asset.sockets || []).map((s, si) => {
     const parentNode = byId.get(s.parentId) || resolved[0];
-    const localVec = [
-      (Number(s.localOffsetPx?.[0]) || 0) * rootScale,
-      (Number(s.localOffsetPx?.[1]) || 0) * rootScale,
-      (Number(s.localZPx) || 0) * rootScale,
-    ];
+    let ox = Number(s.localOffsetPx?.[0]) || 0;
+    let oy = Number(s.localOffsetPx?.[1]) || 0;
+    let lz = Number(s.localZPx) || 0;
+    if (parentNode && parentNode.frameIdx > 0 && socketDeltaMap) {
+      const sd = socketDeltaMap.get((si << 16) | parentNode.frameIdx);
+      if (sd) {
+        ox += sd.deltaOffsetPx[0];
+        oy += sd.deltaOffsetPx[1];
+        lz += sd.deltaZPx;
+      }
+    }
+    const localVec = [ox * rootScale, oy * rootScale, lz * rootScale];
     const rotOff = quatRotateVec3(parentNode.worldQuat, localVec);
     return {
       socket: s,
@@ -518,6 +568,7 @@ export class HandbackController {
         slewTimer: 0,
         slewStartQuat: quatFromEulerZYX(worldYawRad, worldPitchRad, worldRollRad),
         ease: cellResident ? 0 : 1,
+        budgetDeferOnly: !cellResident && !camTurning && !cutawayActive && !restackActive && Math.max(Math.abs(worldPitchRad), Math.abs(worldRollRad)) <= ENTER_TILT_RAD,
       };
       this._states.set(partInstanceKey, st);
     }
@@ -529,9 +580,11 @@ export class HandbackController {
     st.prevPitch = worldPitchRad;
     st.prevRoll = worldRollRad;
 
-    const hardTrigger = Boolean(camTurning || cutawayActive || restackActive || !cellResident);
+    const geomTrigger = Boolean(camTurning || cutawayActive || restackActive);
+    const hardTrigger = Boolean(geomTrigger || !cellResident);
     const enterTilt = tilt > ENTER_TILT_RAD;
     const calmTilt = tilt < EXIT_TILT_RAD && maxOmega < EXIT_OMEGA_RAD_S;
+    if (geomTrigger || enterTilt) st.budgetDeferOnly = false;
 
     if (st.mode === PART_MODE_IMPOSTOR) {
       // Pure-Yaw Exemption: yaw changes alone NEVER trigger RAY_MARCH!
@@ -540,11 +593,20 @@ export class HandbackController {
         st.settleTimer = 0;
         st.slewTimer = 0;
         st.ease = 1.0;
+        st.budgetDeferOnly = (!geomTrigger && !enterTilt && !cellResident);
       } else {
         st.ease = 0.0;
+        st.budgetDeferOnly = false;
       }
     } else if (st.mode === PART_MODE_RAY_MARCH) {
-      if (!hardTrigger && calmTilt) {
+      // v1.4.0 budget_defer_only fast path: instant 1-frame snap to IMPOSTOR once resident (0 dwell/slew/chatter!)
+      if (cellResident && st.budgetDeferOnly && !geomTrigger && !enterTilt) {
+        st.mode = PART_MODE_IMPOSTOR;
+        st.settleTimer = 0;
+        st.slewTimer = 0;
+        st.ease = 0.0;
+        st.budgetDeferOnly = false;
+      } else if (!hardTrigger && calmTilt) {
         st.settleTimer += dt;
         if (st.settleTimer >= SETTLE_DURATION_S) {
           st.mode = PART_MODE_HANDBACK_SLEW;
@@ -554,7 +616,7 @@ export class HandbackController {
       } else {
         st.settleTimer = 0;
       }
-      st.ease = 1.0;
+      if (st.mode === PART_MODE_RAY_MARCH) st.ease = 1.0;
     } else if (st.mode === PART_MODE_HANDBACK_SLEW) {
       if (hardTrigger || enterTilt) {
         st.mode = PART_MODE_RAY_MARCH;
@@ -1081,16 +1143,27 @@ export class VoxelGLRenderer {
     return uploaded;
   }
 
-  _computeSunShadowBounds(uploadedPart, canonicalDz, sunRelYawRad, sunElevRad) {
-    const [W, D, Z] = uploadedPart.part.gridSize;
+  _getPartFrameBounds(part, frameIdx = 0) {
+    const [W, D, Z] = part.gridSize;
+    const fbs = part.frameBounds;
+    if (Array.isArray(fbs) && fbs.length > 0) {
+      const fi = Math.max(0, Math.min(fbs.length - 1, frameIdx | 0));
+      const b = fbs[fi];
+      if (Array.isArray(b) && b.length === 6) return b;
+    }
+    return [0, 0, 0, W, D, Z];
+  }
+
+  _computeSunShadowBounds(uploadedPart, canonicalDz, sunRelYawRad, sunElevRad, frameIdx = 0) {
+    const [x0, y0, z0, x1, y1, z1] = this._getPartFrameBounds(uploadedPart.part, frameIdx);
     const [px, py, pz] = uploadedPart.part.pivotXYZ;
     const el = Math.max(28 * DEG2RAD, Math.min(85 * DEG2RAD, sunElevRad));
     const cotEl = Math.cos(el) / Math.sin(el);
     const cY = Math.cos(sunRelYawRad);
     const sY = Math.sin(sunRelYawRad);
-    const xs = [-px, W - px];
-    const ys = [-py, D - py];
-    const zs = [-pz * canonicalDz, (Z - pz) * canonicalDz];
+    const xs = [x0 - px, x1 - px];
+    const ys = [y0 - py, y1 - py];
+    const zs = [(z0 - pz) * canonicalDz, (z1 - pz) * canonicalDz];
     let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
     for (const lx of xs) {
       for (const ly of ys) {
@@ -1116,16 +1189,17 @@ export class VoxelGLRenderer {
     };
   }
 
-  _computeImpostorBounds(uploadedPart, canonicalDz, relYawRad, elevRad) {
-    const [W, D, Z] = uploadedPart.part.gridSize;
+  _computeImpostorBounds(uploadedPart, canonicalDz, relYawRad, elevRad, frameIdx = 0) {
+    // v1.4.0 tight per-frame AABB -> fits infantry into 32 px tier directly via aInstMeta.yz (ZERO vPivotZ shift!)
+    const [x0, y0, z0, x1, y1, z1] = this._getPartFrameBounds(uploadedPart.part, frameIdx);
     const [px, py, pz] = uploadedPart.part.pivotXYZ;
     const sinE = Math.sin(elevRad);
     const cosE = Math.cos(elevRad);
     const cY = Math.cos(relYawRad);
     const sY = Math.sin(relYawRad);
-    const xs = [-px, W - px];
-    const ys = [-py, D - py];
-    const zs = [-pz * canonicalDz, (Z - pz) * canonicalDz];
+    const xs = [x0 - px, x1 - px];
+    const ys = [y0 - py, y1 - py];
+    const zs = [(z0 - pz) * canonicalDz, (z1 - pz) * canonicalDz];
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const lx of xs) {
       for (const ly of ys) {
@@ -1141,10 +1215,10 @@ export class VoxelGLRenderer {
         }
       }
     }
-    minX = Math.floor(minX) - 2;
-    maxX = Math.ceil(maxX) + 2;
-    minY = Math.floor(minY) - 2;
-    maxY = Math.ceil(maxY) + 2;
+    minX = Math.floor(minX) - 1;
+    maxX = Math.ceil(maxX) + 1;
+    minY = Math.floor(minY) - 1;
+    maxY = Math.ceil(maxY) + 1;
     return {
       cellW: Math.max(4, maxX - minX),
       cellH: Math.max(4, maxY - minY),
@@ -1153,7 +1227,7 @@ export class VoxelGLRenderer {
     };
   }
 
-  _bakeShadowSlot(uploadedPart, canonicalDz, slot, sunRelYawRad, sunElevRad, bounds) {
+  _bakeShadowSlot(uploadedPart, canonicalDz, slot, sunRelYawRad, sunElevRad, bounds, frameIdx = 0) {
     const t0 = performance.now();
     const gl = this.gl;
     const page = this.shadowAtlasLRU.pages[slot.pageId].gpuHandle;
@@ -1191,6 +1265,7 @@ export class VoxelGLRenderer {
     );
     gl.uniform1f(gl.getUniformLocation(prog, "uSunRelYawRad"), sunRelYawRad);
     gl.uniform1f(gl.getUniformLocation(prog, "uSunElevRad"), sunElevRad);
+    gl.uniform1i(gl.getUniformLocation(prog, "uFrameZOffset"), (frameIdx | 0) * Z);
 
     gl.bindVertexArray(this._vaos.bake);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -1201,12 +1276,12 @@ export class VoxelGLRenderer {
     this.shadowAtlasLRU.recordBakeDuration(ms);
   }
 
-  _bakeImpostorSlot(uploadedPart, canonicalDz, slot, relYawRad, elevRad, bounds = null) {
+  _bakeImpostorSlot(uploadedPart, canonicalDz, slot, relYawRad, elevRad, bounds = null, frameIdx = 0) {
     const t0 = performance.now();
     const gl = this.gl;
     const page = this.atlasLRU.pages[slot.pageId].gpuHandle;
     const [W, D, Z] = uploadedPart.part.gridSize;
-    const b = bounds || this._computeImpostorBounds(uploadedPart, canonicalDz, relYawRad, elevRad);
+    const b = bounds || this._computeImpostorBounds(uploadedPart, canonicalDz, relYawRad, elevRad, frameIdx);
     const cellW = slot.cellW;
     const cellH = slot.cellH;
     const zMinLocal = -uploadedPart.part.pivotXYZ[2] * canonicalDz;
@@ -1244,6 +1319,7 @@ export class VoxelGLRenderer {
     gl.uniform2f(gl.getUniformLocation(prog, "uCellCenterPx"), b.centerOffsetX, b.centerOffsetY);
     gl.uniform1f(gl.getUniformLocation(prog, "uRelYawRad"), relYawRad);
     gl.uniform1f(gl.getUniformLocation(prog, "uElevRad"), elevRad);
+    gl.uniform1i(gl.getUniformLocation(prog, "uFrameZOffset"), (frameIdx | 0) * Z);
 
     gl.bindVertexArray(this._vaos.bake);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -1496,16 +1572,17 @@ export class VoxelGLRenderer {
           const sunAzRad = sunAzDeg * DEG2RAD;
           const sunElRad = Math.max(28, Math.min(85, sunElevDeg)) * DEG2RAD;
           const sunRelYaw = node.worldYawRad - sunAzRad;
-          const shdFacings = ent.isStaticBuilding ? 96 : 48;
+          const isAnimPart = (upPart.part.frameCount || 1) > 1;
+          const shdFacings = isAnimPart ? 16 : (ent.isStaticBuilding ? 96 : 48);
           const qShd = quantizeFacingRad(sunRelYaw, shdFacings);
-          const shdKey = BucketedAtlasLRU.makeShadowKey(ent.assetId, upPart.part.id, qShd.idx, sunElevDeg);
+          const shdKey = BucketedAtlasLRU.makeShadowKey(ent.assetId, upPart.part.id, qShd.idx, sunElevDeg, node.shadowFrameIdx || 0);
 
           let shdSlot = this.shadowAtlasLRU._byKey.get(shdKey) || null;
           if (!shdSlot && !suppressNewBakes) {
-            const bounds = this._computeSunShadowBounds(upPart, canDz, qShd.snappedRad, sunElRad);
+            const bounds = this._computeSunShadowBounds(upPart, canDz, qShd.snappedRad, sunElRad, node.shadowFrameIdx || 0);
             const acqS = this.shadowAtlasLRU.acquire(shdKey, bounds.cellW, bounds.cellH);
             if (acqS.status === "bake_now") {
-              this._bakeShadowSlot(upPart, canDz, acqS.slot, qShd.snappedRad, sunElRad, bounds);
+              this._bakeShadowSlot(upPart, canDz, acqS.slot, qShd.snappedRad, sunElRad, bounds, node.shadowFrameIdx || 0);
               shdSlot = acqS.slot;
             } else if (acqS.status === "hit") {
               shdSlot = acqS.slot;
@@ -1572,11 +1649,13 @@ export class VoxelGLRenderer {
 
         // View-Relative facing quantization (0% Atlas invalidation on camera turn!)
         const isStatic = Boolean(ent.isStaticBuilding);
-        const nFacings = resolveFacingCount(Math.hypot(W, D) * 0.5 * sc, isStatic, Boolean(opts.adaptiveFacings));
+        const isAnimPart = (upPart.part.frameCount || 1) > 1;
+        const pFrameIdx = node.frameIdx || 0;
+        const nFacings = resolveFacingCount(Math.hypot(W, D) * 0.5 * sc, isStatic, Boolean(opts.adaptiveFacings), isAnimPart);
         const relYawRad = node.worldYawRad + camYawRad;
         const qf = quantizeFacingRad(relYawRad, nFacings);
         const snappedWorldYawRad = qf.snappedRad - camYawRad;
-        const impKey = BucketedAtlasLRU.makeImpostorKey(ent.assetId, upPart.part.id, qf.idx, elevDeg);
+        const impKey = BucketedAtlasLRU.makeImpostorKey(ent.assetId, upPart.part.id, qf.idx, elevDeg, pFrameIdx);
 
         const cutawayActive = cutawayZ >= 0 && cutawayZ < Z;
         const restackActive = restackSpacing < 0.999;
@@ -1589,12 +1668,12 @@ export class VoxelGLRenderer {
           if (existingSlot) {
             slot = this.atlasLRU.acquire(impKey, existingSlot.cellW, existingSlot.cellH).slot;
           } else if (!suppressNewBakes) {
-            const impBounds = this._computeImpostorBounds(upPart, canDz, qf.snappedRad, elevRad);
+            const impBounds = this._computeImpostorBounds(upPart, canDz, qf.snappedRad, elevRad, pFrameIdx);
             const acq = this.atlasLRU.acquire(impKey, impBounds.cellW, impBounds.cellH);
             if (acq.status === "hit") {
               slot = acq.slot;
             } else if (acq.status === "bake_now") {
-              this._bakeImpostorSlot(upPart, canDz, acq.slot, qf.snappedRad, elevRad, impBounds);
+              this._bakeImpostorSlot(upPart, canDz, acq.slot, qf.snappedRad, elevRad, impBounds, pFrameIdx);
               slot = acq.slot;
             }
           }
@@ -1641,7 +1720,7 @@ export class VoxelGLRenderer {
           bucket.insts.push(
             node.worldPos[0], node.worldPos[1], node.worldPos[2], sc,
             hb.renderQuat[0], hb.renderQuat[1], hb.renderQuat[2], hb.renderQuat[3],
-            entityId, cutawayActive ? cutawayZ : -1, restackSpacing, hb.ease,
+            entityId, cutawayActive ? cutawayZ : -1, restackSpacing, (pFrameIdx | 0) + Math.min(0.999, Math.max(0.0, hb.ease)),
             teamRgb[0], teamRgb[1], teamRgb[2], useTeam
           );
         }
@@ -1972,6 +2051,7 @@ export class VoxelGLRenderer {
       const centerY = Math.min(cellH - 4, Math.max(4, Math.floor(Math.hypot(W, D) * 0.5 * sinE + 4)));
       gl.uniform2f(gl.getUniformLocation(prog, "uCellCenterPx"), cellW * 0.5, centerY);
       gl.uniform1f(gl.getUniformLocation(prog, "uElevRad"), elevRad);
+      gl.uniform1i(gl.getUniformLocation(prog, "uFrameZOffset"), 0);
       gl.bindVertexArray(this._vaos.bake);
 
       for (let fi = 0; fi < facings; fi++) {

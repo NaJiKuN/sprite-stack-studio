@@ -27,6 +27,8 @@ uniform bool reflections_enabled = false;
 uniform sampler2D shadow_mask_tex : filter_nearest;
 
 uniform vec3 cam_center_vs = vec3(0.0);
+uniform vec3 cam_to_cam_vs = vec3(0.0, 0.7337, 0.6794);
+uniform vec2 depth_range = vec2(-2048.0, 1023.0);
 uniform float cam_yaw_rad = 0.0;
 uniform float elev_rad = 0.747;
 uniform vec3 sun_dir_vr = vec3(0.4056, 0.4056, 0.8192);
@@ -40,10 +42,31 @@ uniform bool entity_id_pass = false;
 uniform int shading_bands = 5;
 uniform float hue_shift_strength = 0.0;
 uniform int point_light_count = 0;
+uniform int hero_shadow_count = 0;
+uniform bool has_hero_blocker = false;
+uniform sampler2D hero_blocker_tex : filter_nearest;
+uniform vec4 hero_blocker_params = vec4(-384.0, -384.0, 0.33333333, 256.0);
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
 
+// v1.4.2 RG8 Fog of War + O(1) BUILD_GRID + <=32 Decals on water!
+uniform sampler2D fow_tex : filter_linear;
+uniform bool fow_enabled = false;
+uniform vec4 fow_bounds = vec4(512.0, 512.0, 0.0009765625, 0.0009765625);
+uniform bool build_grid_enabled = false;
+uniform vec4 build_grid_rect = vec4(0.0, 0.0, 16.0, 1.0);
+uniform ivec2 build_grid_dims = ivec2(0, 0);
+uniform uvec4 build_grid_valid_mask = uvec4(0u);
+uniform int decal_count = 0;
+uniform vec4 decal_pos_rt[32];
+uniform vec4 decal_col_p[32];
+
 varying vec3 v_world_vs;
+
+float eval_shac_occ(vec2 uv, float z_recv) {
+	vec2 sh = texture(shadow_mask_tex, clamp(uv, vec2(0.0), vec2(1.0))).rg;
+	return (sh.r >= 0.75 && z_recv < sh.g - 0.15) ? 1.0 : 0.0;
+}
 
 float bayer4x4(ivec2 px) {
 	int idx = ((px.y & 3) << 2) | (px.x & 3);
@@ -60,6 +83,47 @@ float quantize_light_scalar(float v, int bands, float dither) {
 	if (bands <= 1) return v;
 	float bf = float(bands);
 	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+// v1.4.3 True 2D Amanatides-Woo DDA over L2-hot 256x256 R16F blocker (max_steps=32, 3.3-vox norm bias, step>0)
+float trace_hero_point_shadow(vec3 hit_world, vec3 n_world, vec3 light_pos) {
+	float n_xy_len = length(n_world.xy);
+	vec2 bias_xy = (n_xy_len > 0.15) ? (n_world.xy / n_xy_len) * 3.3 : vec2(0.0);
+	vec3 p0 = vec3(hit_world.xy + bias_xy, hit_world.z + 1.5);
+	vec3 seg = light_pos - p0;
+	float inv_cell = hero_blocker_params.z;
+	int grid_n = int(round(hero_blocker_params.w));
+	vec2 g0 = (p0.xy - hero_blocker_params.xy) * inv_cell;
+	vec2 g1 = (light_pos.xy - hero_blocker_params.xy) * inv_cell;
+	vec2 dg = g1 - g0;
+	if (dot(dg, dg) < 0.25) {
+		return 1.0;
+	}
+	ivec2 cell = ivec2(floor(g0));
+	ivec2 end_cell = ivec2(floor(g1));
+	ivec2 step_dir = ivec2(dg.x >= 0.0 ? 1 : -1, dg.y >= 0.0 ? 1 : -1);
+	vec2 inv_dg = vec2(abs(dg.x) > 1e-6 ? 1.0 / dg.x : 1e20, abs(dg.y) > 1e-6 ? 1.0 / dg.y : 1e20);
+	vec2 next_b = vec2(step_dir.x > 0 ? float(cell.x + 1) : float(cell.x), step_dir.y > 0 ? float(cell.y + 1) : float(cell.y));
+	vec2 t_max = vec2(abs(dg.x) > 1e-6 ? (next_b.x - g0.x) * inv_dg.x : 1e20, abs(dg.y) > 1e-6 ? (next_b.y - g0.y) * inv_dg.y : 1e20);
+	vec2 t_delta = vec2(abs(dg.x) > 1e-6 ? abs(inv_dg.x) : 1e20, abs(dg.y) > 1e-6 ? abs(inv_dg.y) : 1e20);
+	float t_cur = 0.0;
+	for (int step_i = 0; step_i < 32; step_i++) {
+		if (t_max.x < t_max.y) {
+			t_cur = t_max.x; t_max.x += t_delta.x; cell.x += step_dir.x;
+		} else {
+			t_cur = t_max.y; t_max.y += t_delta.y; cell.y += step_dir.y;
+		}
+		if (t_cur >= 0.999 || cell == end_cell || cell.x < 0 || cell.x >= grid_n || cell.y < 0 || cell.y >= grid_n) {
+			break;
+		}
+		float t_mid = 0.5 * (t_cur + min(1.0, min(t_max.x, t_max.y)));
+		float ray_z = p0.z + seg.z * t_mid;
+		float blk_h = texelFetch(hero_blocker_tex, cell, 0).r;
+		if (blk_h > ray_z + 0.5) {
+			return 0.0;
+		}
+	}
+	return 1.0;
 }
 
 vec3 linear_rgb_to_oklab(vec3 c) {
@@ -174,17 +238,33 @@ void fragment() {
 	}
 
 	if (entity_id_pass) {
-		// WaterEntityIDMirror: writes EntityID = 0 + exact water DEPTH -> occludes submerged amphibious tracks!
-		ALBEDO = vec3(0.0);
+		// WaterEntityIDMirror: writes EntityID = 0 + 13-bit depth in (G[3..7], B[0..7])!
+		float d_cam_w = dot(vec3(v_world_vs.xy, water_z) - cam_center_vs, cam_to_cam_vs);
+		float u_d_w = clamp((depth_range.y - d_cam_w) / max(1e-4, depth_range.y - depth_range.x), 0.0, 1.0);
+		int d13_w = clamp(int(round(u_d_w * 8190.0)) + 1, 1, 8191);
+		ALBEDO = vec3(0.0, float(((d13_w >> 8) & 31) << 3) / 255.0, float(d13_w & 255) / 255.0);
 	} else {
 		// World-voxel-locked Bayer 4x4 eliminates screen-door dither boiling on river depth & foam during camera pan!
 		float dither_px = bayer4x4(wi);
+
+		vec2 fow_rg = vec2(1.0, 1.0);
+		bool fow_unexplored = false;
+		if (fow_enabled) {
+			vec2 f_uv = clamp((v_world_vs.xy + fow_bounds.xy) * fow_bounds.zw, vec2(0.0), vec2(1.0));
+			fow_rg = texture(fow_tex, f_uv).rg;
+			fow_unexplored = (fow_rg.r < 0.05 + dither_px * 0.45);
+		}
+		if (fow_unexplored) {
+			ALBEDO = vec3(0.02, 0.025, 0.035);
+		} else {
+		bool fow_live_visible = (!fow_enabled) || (fow_rg.g > 0.75);
+
 		float depth = max(0.0, water_z - h_terr);
 
-		// Sample live 512^2 @ 2vox wave height & gradient
+		// Sample live 512^2 @ 2vox wave height & gradient (gated by fow_live_visible -> 0 FOW ripple leak!)
 		float h_wave = 0.0;
 		vec2 grad_h = vec2(0.0);
-		if (in_inner && env_wave_enabled) {
+		if (in_inner && env_wave_enabled && fow_live_visible) {
 			ivec2 wc = ivec2((wi.x >> 1) & 511, (wi.y >> 1) & 511);
 			h_wave = texelFetch(env_wave_tex, wc, 0).r;
 			float h_r = texelFetch(env_wave_tex, ivec2((wc.x + 1) & 511, wc.y), 0).r;
@@ -223,38 +303,100 @@ void fragment() {
 		float spec_raw = pow(max(0.0, dot(n_vr, half_v)), 28.0) * 0.65;
 		float spec_q = step(0.28, spec_raw) * 0.24; // Crisp pixel-art water glint!
 
+		float texel_world = max(0.25, abs(dFdx(dot(v_world_vs.xy, vec2(c_cam, -s_cam)))));
 		float shadow_mul = 1.0;
+		float caustic_shd = 1.0;
 		if (shadow_strength > 0.001) {
-			vec2 g_proj = v_world_vs.xy + water_z * k_throw_world;
+			float z_recv = water_z;
+			vec2 g_proj = v_world_vs.xy + z_recv * k_throw_world;
 			vec2 rel_g = g_proj - cam_center_vs.xy;
 			float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
 			float ryg = rel_g.x * s_cam + rel_g.y * c_cam;
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
-				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r > 0.5 && (sh.g < 0.5 || water_z < sh.g - 1.0)) {
-					shadow_mul = 1.0 - shadow_strength;
+				vec2 sh0 = texture(shadow_mask_tex, s_uv).rg;
+				float occ0 = (sh0.r >= 0.75 && z_recv < sh0.g - 0.15) ? 1.0 : 0.0;
+				float occ_eff = occ0;
+				float zoom_pen = clamp((1.0 / texel_world - 0.70) / 0.20, 0.0, 1.0);
+				if (zoom_pen > 0.001) {
+					vec2 st = shadow_uv_xform.xy * max(1.0, round(texel_world));
+					vec2 shL = texture(shadow_mask_tex, clamp(s_uv + vec2(-st.x, 0.0), vec2(0.0), vec2(1.0))).rg;
+					vec2 shR = texture(shadow_mask_tex, clamp(s_uv + vec2(+st.x, 0.0), vec2(0.0), vec2(1.0))).rg;
+					vec2 shU = texture(shadow_mask_tex, clamp(s_uv + vec2(0.0, +st.y), vec2(0.0), vec2(1.0))).rg;
+					vec2 shD = texture(shadow_mask_tex, clamp(s_uv + vec2(0.0, -st.y), vec2(0.0), vec2(1.0))).rg;
+					float h_gap = max(0.0, max(sh0.g, max(max(shL.g, shR.g), max(shU.g, shD.g))) - z_recv);
+					if (h_gap > 14.0) {
+						float r_pen = clamp((h_gap - 14.0) * 0.032 / max(0.35, sun_dir_vr.z), 0.0, 2.5);
+						vec2 step_c = st * r_pen;
+						float occ_sum = occ0
+							+ eval_shac_occ(s_uv + vec2(-step_c.x, 0.0), z_recv)
+							+ eval_shac_occ(s_uv + vec2(+step_c.x, 0.0), z_recv)
+							+ eval_shac_occ(s_uv + vec2(0.0, +step_c.y), z_recv)
+							+ eval_shac_occ(s_uv + vec2(0.0, -step_c.y), z_recv);
+						float f_occ;
+						if (r_pen > 1.25) {
+							vec2 step_d = step_c * 0.70710678;
+							occ_sum += eval_shac_occ(s_uv + vec2(-step_d.x, -step_d.y), z_recv)
+								+ eval_shac_occ(s_uv + vec2(+step_d.x, -step_d.y), z_recv)
+								+ eval_shac_occ(s_uv + vec2(-step_d.x, +step_d.y), z_recv)
+								+ eval_shac_occ(s_uv + vec2(+step_d.x, +step_d.y), z_recv);
+							f_occ = occ_sum / 9.0;
+						} else {
+							f_occ = occ_sum / 5.0;
+						}
+						float pen_vis = (f_occ >= 0.99) ? 1.0 : ((f_occ <= 0.01) ? 0.0 : clamp(floor(2.0 * f_occ + dither_px) * 0.5, 0.0, 1.0));
+						occ_eff = mix(occ0, pen_vis, zoom_pen);
+					}
 				}
+				shadow_mul = 1.0 - shadow_strength * occ_eff;
+				caustic_shd = clamp(1.0 - occ_eff, 0.0, 1.0);
 			}
+		}
+
+		// #3 World-Locked 6 FPS Shallow Caustics (shallow-depth gated, shadow-protected, +0 DC)
+		float caustic_depth = smoothstep(0.15, 0.65, depth) * (1.0 - smoothstep(2.4, 4.8, depth));
+		if (!is_foam && caustic_depth > 0.02 && caustic_shd > 0.01 && ndotl > 0.05 && fow_live_visible) {
+			float t_c6 = floor(env_time_sec * 6.0) / 6.0;
+			vec2 cp = floor(v_world_vs.xy);
+			float w1 = abs(sin(cp.x * 0.42 + cp.y * 0.31 + t_c6 * 2.4) + cos(cp.y * 0.48 - cp.x * 0.23 - t_c6 * 1.9));
+			float w2 = abs(cos(cp.x * 0.33 - cp.y * 0.44 + t_c6 * 1.7) + sin(cp.x * 0.27 + cp.y * 0.39 - t_c6 * 2.2));
+			float ridge = max(1.0 - smoothstep(0.0, 0.28, w1), 1.0 - smoothstep(0.0, 0.28, w2));
+			float c_cell = step(0.45, ridge);
+			float c_amt = c_cell * caustic_depth * caustic_shd * ndotl * 0.22;
+			base_col = mix(base_col, vec3(0.62, 0.86, 0.84), c_amt);
 		}
 
 		float ndotl_q = quantize_light_scalar(ndotl, max(3, shading_bands), dither_px);
 		vec3 pt_light = vec3(0.0);
+		vec3 water_world = vec3(v_world_vs.xy, water_z);
 		int plc = clamp(point_light_count, 0, 32);
+		int hsc = clamp(hero_shadow_count, 0, plc);
+		int hero_dda_used = 0;
 		for (int li = 0; li < plc; li++) {
 			vec4 pl_pr = point_lights_pos_r[li];
-			vec3 d_w = pl_pr.xyz - vec3(v_world_vs.xy, water_z);
+			vec3 d_w = pl_pr.xyz - water_world;
 			float dist2 = dot(d_w, d_w);
 			float rad = max(1.0, pl_pr.w);
 			if (dist2 < rad * rad) {
 				float dist = sqrt(dist2);
-				float att = clamp(1.0 - dist / rad, 0.0, 1.0);
-				att = att * att;
 				vec3 d_vr = vec3(c_cam * d_w.x - s_cam * d_w.y, s_cam * d_w.x + c_cam * d_w.y, d_w.z);
 				float l_dot = max(0.0, dot(n_vr, d_vr / max(1e-4, dist)));
-				float p_term = quantize_light_scalar(att * (0.30 + 0.70 * l_dot), max(3, shading_bands), dither_px);
-				vec4 pl_ci = point_lights_col_i[li];
-				pt_light += pl_ci.rgb * (pl_ci.a * p_term * 0.85);
+				float h_vis = 1.0;
+				if (li < hsc && has_hero_blocker) {
+					if (l_dot <= 0.01) {
+						h_vis = 0.0;
+					} else if (hero_dda_used < 4) {
+						h_vis = trace_hero_point_shadow(water_world, n_w, pl_pr.xyz);
+						hero_dda_used += 1;
+					}
+				}
+				if (h_vis > 0.01) {
+					float att = clamp(1.0 - dist / rad, 0.0, 1.0);
+					att = att * att;
+					float p_term = quantize_light_scalar(att * (0.30 + 0.70 * l_dot) * h_vis, max(3, shading_bands), dither_px);
+					vec4 pl_ci = point_lights_col_i[li];
+					pt_light += pl_ci.rgb * (pl_ci.a * p_term * 0.85);
+				}
 			}
 		}
 
@@ -263,8 +405,8 @@ void fragment() {
 		float l_eff = clamp(ndotl_q * shadow_mul + pt_lum * 0.85, 0.0, 1.0);
 		lit = apply_oklab_hue_shift_linear(lit, l_eff, hue_shift_strength);
 
-		// 8/9 Wave-Refracted Upside-Down Reflection blended AFTER water lighting (no double-darkening!)
-		if (reflections_enabled) {
+		// 8/9 Wave-Refracted Upside-Down Reflection gated by fow_live_visible -> 0 FOW enemy reflection leak!
+		if (reflections_enabled && fow_live_visible) {
 			vec2 refl_sz = vec2(max(ivec2(1), textureSize(water_reflection_tex, 0)));
 			vec2 refl_off_px = round(grad_h * 5.5); // Integer art-pixel wave refraction (0 sub-pixel blur!)
 			vec2 refl_uv = clamp(vec2(SCREEN_UV.x, 1.0 - SCREEN_UV.y) + refl_off_px / refl_sz, vec2(0.0), vec2(1.0));
@@ -275,6 +417,39 @@ void fragment() {
 				lit = mix(lit, tinted_refl, fresnel_q * refl.a);
 			}
 		}
+		if (fow_enabled) {
+			float vis_step = step(0.25 + dither_px * 0.45, fow_rg.g);
+			lit *= mix(0.42, 1.0, vis_step);
+		}
+		if (build_grid_enabled && build_grid_dims.x > 0 && build_grid_dims.y > 0) {
+			vec2 rel_bg = v_world_vs.xy - build_grid_rect.xy;
+			float csz = max(2.0, build_grid_rect.z);
+			ivec2 gc = ivec2(floor(rel_bg / csz));
+			if (gc.x >= 0 && gc.x < build_grid_dims.x && gc.y >= 0 && gc.y < build_grid_dims.y) {
+				int bit_idx = gc.y * build_grid_dims.x + gc.x;
+				if (bit_idx >= 0 && bit_idx < 128) {
+					int w_idx = bit_idx >> 5;
+					uint w_val = (w_idx == 0) ? build_grid_valid_mask.x : ((w_idx == 1) ? build_grid_valid_mask.y : ((w_idx == 2) ? build_grid_valid_mask.z : build_grid_valid_mask.w));
+					bool cell_ok = ((w_val >> uint(bit_idx & 31)) & 1u) != 0u;
+					vec2 cell_local = rel_bg - vec2(gc) * csz;
+					bool on_border = (cell_local.x < 1.2 || cell_local.y < 1.2 || cell_local.x > csz - 1.2 || cell_local.y > csz - 1.2);
+					vec3 gcol = cell_ok ? vec3(0.18, 0.94, 0.42) : vec3(0.96, 0.22, 0.18);
+					lit = mix(lit, gcol, on_border ? 0.85 : 0.28);
+				}
+			}
+		}
+		int dc = clamp(decal_count, 0, 32);
+		for (int di = 0; di < dc; di++) {
+			vec4 dpr = decal_pos_rt[di];
+			float dist = length(v_world_vs.xy - dpr.xy);
+			float r = max(2.0, dpr.z);
+			if (dist > r + 2.0) continue;
+			vec4 dcp = decal_col_p[di];
+			if (abs(dist - r) <= 1.25) {
+				lit = mix(lit, dcp.rgb, 0.82 * clamp(dcp.a, 0.0, 1.0));
+			}
+		}
 		ALBEDO = clamp(lit, 0.0, 1.0);
+		}
 	}
 }

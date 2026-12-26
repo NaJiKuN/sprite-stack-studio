@@ -22,9 +22,14 @@ uniform vec4 shadow_uv_xform = vec4(0.002, 0.003, 0.5, 0.5);
 
 uniform int shading_bands = 0;
 uniform float hue_shift_strength = 0.0;
+uniform float hdr_emissive_gain = 0.85;
 uniform int point_light_count = 0;
 uniform vec4 point_lights_pos_r[32];
 uniform vec4 point_lights_col_i[32];
+// v1.4.2 RG8 Fog of War culling -> 0 sparks/smoke leaking above unexplored/explored fog!
+uniform sampler2D fow_tex : filter_linear;
+uniform bool fow_enabled = false;
+uniform vec4 fow_bounds = vec4(512.0, 512.0, 0.0009765625, 0.0009765625);
 
 varying vec3 v_world_vs;
 varying vec3 v_normal_vs;
@@ -139,9 +144,17 @@ void fragment() {
 	if (v_alive < 0.5) {
 		discard;
 	}
+	if (fow_enabled) {
+		vec2 f_uv = clamp((v_world_vs.xy + fow_bounds.xy) * fow_bounds.zw, vec2(0.0), vec2(1.0));
+		if (texture(fow_tex, f_uv).g < 0.5) {
+			discard;
+		}
+	}
 	if (v_emissive > 0.5) {
-		// Self-lit glowing battle ember / spark (immune to shadows & dusk dimming!)
-		ALBEDO = clamp(v_rgb * 1.25, 0.0, 1.0);
+		// Peak-normalized HDR battle ember / spark (> 1.02 triggers Bilateral Bloom cleanly without accidental clamping!)
+		float pk = max(v_rgb.r, max(v_rgb.g, v_rgb.b));
+		vec3 norm_c = (pk > 1e-4) ? (v_rgb / pk) : vec3(0.0);
+		ALBEDO = norm_c * (1.0 + max(0.0, hdr_emissive_gain) * 0.65);
 	} else {
 		float c_cam = cos(cam_yaw_rad);
 		float s_cam = sin(cam_yaw_rad);
@@ -152,7 +165,7 @@ void fragment() {
 		float ndotl_q = quantize_light_scalar(ndotl, shading_bands, dither_px);
 
 		float shadow_mul = 1.0;
-		if (shadow_strength > 0.001 && v_world_vs.z > 0.25) {
+		if (shadow_strength > 0.001) {
 			vec2 g_proj = v_world_vs.xy + v_world_vs.z * k_throw_world;
 			vec2 rel_g = g_proj - cam_center_vs.xy;
 			float rxg = rel_g.x * c_cam - rel_g.y * s_cam;
@@ -160,7 +173,7 @@ void fragment() {
 			vec2 s_uv = vec2(rxg, -ryg * sin_e) * shadow_uv_xform.xy + shadow_uv_xform.zw;
 			if (s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0) {
 				vec2 sh = texture(shadow_mask_tex, s_uv).rg;
-				if (sh.r > 0.5 && sh.g > 0.5 && v_world_vs.z < sh.g - 1.0) {
+				if (sh.r >= 0.75 && v_world_vs.z < sh.g - 0.65) {
 					shadow_mul = 1.0 - shadow_strength;
 				}
 			}

@@ -27,11 +27,19 @@ uniform int outline_mode = 0; // 0 = off, 1 = 4n, 2 = 8n
 uniform vec4 outline_color : source_color = vec4(0.043, 0.055, 0.078, 1.0);
 uniform vec4 cell_uv_bounds = vec4(0.0, 0.0, 1.0, 1.0);
 
+uniform int shading_bands = 0; // 0 = smooth legacy, >1 = Bayer-dithered quantized lightfield
+uniform float hue_shift_strength = 0.0; // 0.0 = disabled legacy, >0.001 = Linear Oklab ΔL=0 hue-shift
+
 varying vec4 v_modulate;
 
 float srgb_to_linear_c(float c) {
 	float cc = clamp(c, 0.0, 1.0);
 	return (cc <= 0.04045) ? (cc / 12.92) : pow((cc + 0.055) / 1.055, 2.4);
+}
+
+float linear_to_srgb_c(float c) {
+	float cc = clamp(c, 0.0, 1.0);
+	return (cc <= 0.0031308) ? (cc * 12.92) : (1.055 * pow(cc, 1.0 / 2.4) - 0.055);
 }
 
 // Exact Bjorn Ottosson sRGB -> Oklab conversion matching engine/palette.py
@@ -53,6 +61,42 @@ vec3 rgb_to_oklab(vec3 srgb) {
 		1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
 		0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
 	);
+}
+
+vec3 oklab_to_srgb(vec3 ok) {
+	float l_ = ok.x + 0.3963377774 * ok.y + 0.2158037573 * ok.z;
+	float m_ = ok.x - 0.1055613458 * ok.y - 0.0638541728 * ok.z;
+	float s_ = ok.x - 0.0894841775 * ok.y - 1.2914855480 * ok.z;
+	float l = l_ * l_ * l_;
+	float m = m_ * m_ * m_;
+	float s = s_ * s_ * s_;
+	vec3 lin = max(vec3(0.0), vec3(
+		+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+		-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+		-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+	));
+	return clamp(vec3(linear_to_srgb_c(lin.r), linear_to_srgb_c(lin.g), linear_to_srgb_c(lin.b)), 0.0, 1.0);
+}
+
+float bayer4x4(ivec2 px) {
+	int x = px.x & 3;
+	int y = px.y & 3;
+	int idx = (y << 2) | x;
+	const int M[16] = int[16](
+		0, 8, 2, 10,
+		12, 4, 14, 6,
+		3, 11, 1, 9,
+		15, 7, 13, 5
+	);
+	return (float(M[idx]) + 0.5) / 16.0;
+}
+
+float quantize_light_scalar(float v, int bands, float dither) {
+	if (bands <= 1) {
+		return v;
+	}
+	float bf = float(bands);
+	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
 }
 
 bool uv_in_bounds(vec2 n_uv) {
@@ -119,8 +163,11 @@ void fragment() {
 			rgb = mix(rgb, team_shaded, tm_alpha);
 		}
 
+		bool has_sun = (use_normal_sun && norm_s.a > 0.01);
+		float ndotl_eff = 0.5;
+
 		// 2. Dynamic Normal-Map Sun Shading (protected by 1.0 - em_alpha)
-		if (use_normal_sun && norm_s.a > 0.01) {
+		if (has_sun) {
 			vec3 n = norm_s.rgb * 2.0 - 1.0;
 			if (flip_normal_y) {
 				n.y = -n.y;
@@ -130,10 +177,34 @@ void fragment() {
 			float l_len = length(sun_dir);
 			vec3 l_unit = (l_len > 1e-4) ? (sun_dir / l_len) : vec3(0.4056, 0.4056, 0.8192);
 			float ndotl = max(0.0, dot(n_unit, l_unit));
+			if (hue_shift_strength > 0.001 || shading_bands > 1) {
+				if (shading_bands > 1) {
+					float dither_px = bayer4x4(ivec2(floor(UV / max(TEXTURE_PIXEL_SIZE, vec2(1e-6)))));
+					ndotl = quantize_light_scalar(ndotl, shading_bands, dither_px);
+				}
+			}
+			ndotl_eff = ndotl;
 			float rim = max(0.0, 1.0 - abs(n_unit.z)) * 0.08;
 			float sun_mul = 0.68 + 0.56 * ndotl + rim;
 			float final_mul = sun_mul * (1.0 - em_alpha) + em_alpha;
 			rgb *= final_mul;
+		}
+
+		// 2b. Opt-in Linear Oklab ΔL=0 Hue-Shift (strictly gated & returned to sRGB before Palette Lock)
+		if (hue_shift_strength > 0.001 || shading_bands > 1) {
+			float eff_str = clamp(hue_shift_strength, 0.0, 1.0) * (1.0 - em_alpha);
+			if (eff_str > 0.001 && has_sun) {
+				vec3 ok = rgb_to_oklab(clamp(rgb, 0.0, 1.0));
+				float L = clamp(ok.x, 0.0, 1.0);
+				float env = 4.0 * L * (1.0 - L);
+				float le = clamp(ndotl_eff, 0.0, 1.0);
+				float sh_w = pow(max(0.0, 1.0 - le), 1.4);
+				float hi_w = smoothstep(0.55, 1.0, le);
+				ok.y += (eff_str * env) * (0.012 * hi_w - 0.008 * sh_w);
+				ok.z += (eff_str * env) * (0.032 * hi_w - 0.036 * sh_w);
+				ok.yz *= (1.0 + 0.12 * eff_str * (4.0 * le * (1.0 - le)));
+				rgb = oklab_to_srgb(ok);
+			}
 		}
 
 		// 3. Emissive Glow Boost

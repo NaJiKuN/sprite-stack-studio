@@ -31,15 +31,49 @@ var world_half_w: float = 512.0
 var world_half_d: float = 512.0
 
 var _rd: RenderingDevice = null
-var _height_tex_rd: RID = RID()
+var _rd_state: Dictionary = {
+	"cleaned_up": false,
+	"ready": false,
+	"tex_rd": RID(),
+	"w": 0,
+	"d": 0,
+	"deferred": [],
+	"wrapper": null,
+}
 var _height_tex_wrapper: Texture2DRD = null
-var _height_tex_ready: bool = false
-var _rd_w: int = 0
-var _rd_d: int = 0
 var _height_img_tex: ImageTexture = null
-var _deferred_free_rids: Array[RID] = []
 var _mesh_grid_sig: Vector3 = Vector3.ZERO
+var _clipmap_mode: bool = false
+var _clipmap_inner_half: float = 0.0
+var _height_dirty: bool = false
 var _cleaned_up: bool = false
+
+# v1.4.2 Multi-Biome RGBA8 Splatmap (`has_splat_tex = false` keeps legacy desert 100% bit-identical!)
+var _has_splat_map: bool = false
+var _splat_size: int = 128
+var _splat_img: Image = null
+var _splat_tex: ImageTexture = null
+var biome_c0: Vector3 = Vector3(0.62, 0.52, 0.37) # R: Primary ground (sand / grass / snow)
+var biome_c1: Vector3 = Vector3(0.32, 0.44, 0.24) # G: Secondary ground (meadow / tundra / dirt)
+var biome_c2: Vector3 = Vector3(0.28, 0.29, 0.31) # B: Road / pavement (B > 0.35 suppresses grass!)
+var biome_c3: Vector3 = Vector3(0.44, 0.41, 0.37) # A: Cliff / rock / accent
+
+# v1.4.3 Layered Platforms / Bridges (true 2-layer units over & under arched bridges!)
+var platforms: Array[Dictionary] = []
+var _platform_seq: int = 1
+var _terrain_ver: int = 1
+
+# v1.4.3 L2-Hot 256x256 R16F Sliding Hero PointLight Blocker Map (768x768 @ 3.0 vox/texel, 128 KB!)
+const HERO_BLOCKER_SIZE := 256
+const HERO_BLOCKER_VOX_PER_TEXEL := 3.0
+const HERO_BLOCKER_SNAP_VOX := 24.0
+const _VsvoxLoaderH := preload("VsvoxLoader.gd")
+var _blocker_f32: PackedFloat32Array = PackedFloat32Array()
+var _blocker_tex: ImageTexture = null
+var _blocker_params: Vector4 = Vector4(-384.0, -384.0, 1.0 / 3.0, 256.0)
+var _blocker_last_sig: String = ""
+var _part_top_h_cache: Dictionary = {} # "asset_id|part_idx" -> { w, d, top_z: PackedFloat32Array }
+var _blocker_rebuilds: int = 0
 
 
 func _init() -> void:
@@ -66,27 +100,28 @@ func cleanup_gpu() -> void:
 	if _cleaned_up or _rd == null:
 		return
 	_cleaned_up = true
-	_height_tex_ready = false
+	_rd_state["cleaned_up"] = true
+	_rd_state["ready"] = false
 	if _height_tex_wrapper != null:
 		_height_tex_wrapper.texture_rd_rid = RID()
-	var rids: Array[RID] = []
-	if _height_tex_rd.is_valid():
-		rids.append(_height_tex_rd)
-		_height_tex_rd = RID()
-	for r in _deferred_free_rids:
-		if r.is_valid():
-			rids.append(r)
-	_deferred_free_rids.clear()
-	if not rids.is_empty():
-		RenderingServer.call_on_render_thread(_free_rids_rt.bind(_rd, rids))
+	_rd_state["wrapper"] = null
+	# Free strictly on the FIFO render thread using the shared state Dictionary (survives immediate Node.free()!)
+	RenderingServer.call_on_render_thread(_cleanup_gpu_rt.bind(_rd, _rd_state))
 
 
-static func _free_rids_rt(rd: RenderingDevice, rids: Array[RID]) -> void:
+static func _cleanup_gpu_rt(rd: RenderingDevice, state: Dictionary) -> void:
 	if rd == null:
 		return
-	for r in rids:
-		if r.is_valid():
-			rd.free_rid(r)
+	var cur: RID = state.get("tex_rd", RID())
+	if cur.is_valid():
+		rd.free_rid(cur)
+	state["tex_rd"] = RID()
+	var def_arr: Array = state.get("deferred", [])
+	for r in def_arr:
+		if (r is RID) and (r as RID).is_valid():
+			rd.free_rid(r as RID)
+	def_arr.clear()
+	state["ready"] = false
 
 
 func _reset_auxiliary_masks() -> void:
@@ -142,6 +177,7 @@ func build_demo_terrain() -> void:
 			heights[iy * grid_w + ix] = z
 	_reset_auxiliary_masks()
 	_rebuild_rg_cache_full()
+	_terrain_ver += 1
 	_sync_gpu_height_texture()
 
 
@@ -160,6 +196,7 @@ func build_constant_slope(slope_x_deg: float, slope_y_deg: float) -> void:
 			heights[iy * grid_w + ix] = wx * tx + wy * ty
 	_reset_auxiliary_masks()
 	_rebuild_rg_cache_full()
+	_terrain_ver += 1
 	_sync_gpu_height_texture()
 
 
@@ -313,7 +350,12 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 					queue.append(Vector2i(nx, ny))
 
 	var dirty := Rect2i(ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
-	_sync_gpu_height_texture()
+	_terrain_ver += 1
+	if _clipmap_mode:
+		# Coalesce multi-crater artillery salvos on large maps (513x513 = 2.1 MB) to <= 1 GPU upload/frame!
+		_height_dirty = true
+	else:
+		_sync_gpu_height_texture()
 	height_field_updated.emit(dirty)
 	return {"vertex_deformed": true, "breached_water": breached_water, "dirty_rect": dirty}
 
@@ -408,8 +450,22 @@ func has_wreck_cover(wx: float, wy: float) -> bool:
 	return wreck_mask[_nearest_grid_idx(wx, wy)] != 0
 
 
-## O(1) Tactical Passability Query reading the exact same live RG32F height+wet+wreck field!
-func get_passability_info(wx: float, wy: float, amphibious: bool = false, max_slope_deg: float = 35.0) -> Dictionary:
+## O(1) Tactical Passability Query reading the exact same live RG32F height+wet+wreck field
+## (optional `current_z` checks layered bridge decks so tanks crossing bridges over rivers stay passable!).
+func get_passability_info(wx: float, wy: float, amphibious: bool = false, max_slope_deg: float = 35.0, current_z: float = -9999.0) -> Dictionary:
+	if current_z > -9000.0 and not platforms.is_empty():
+		var lay: Dictionary = sample_height_layered(wx, wy, current_z)
+		if bool(lay["on_platform"]):
+			return {
+				"passable": true,
+				"flooded": false,
+				"has_wreck_cover": false,
+				"slope_deg": 0.0,
+				"water_depth": 0.0,
+				"speed_mul": 1.0,
+				"on_platform": true,
+				"platform_id": str(lay["platform_id"]),
+			}
 	var flooded: bool = is_flooded(wx, wy)
 	var depth: float = get_water_depth(wx, wy)
 	var n: Vector3 = sample_normal_vs(wx, wy)
@@ -427,7 +483,341 @@ func get_passability_info(wx: float, wy: float, amphibious: bool = false, max_sl
 		"slope_deg": slope_deg,
 		"water_depth": depth,
 		"speed_mul": speed_mul,
+		"on_platform": false,
+		"platform_id": "",
 	}
+
+
+## ==================== v1.4.3 LAYERED PLATFORMS / OVERPASS BRIDGES ====================
+## Register a bridge/overpass deck: `{id, min_xy, max_xy, deck_z, ramp_len=0.0, ramp_axis="x", is_overhang=true}`.
+func add_platform(spec: Dictionary) -> String:
+	var pid: String = str(spec.get("id", "plat_%d" % _platform_seq))
+	_platform_seq += 1
+	var min_xy: Vector2 = spec.get("min_xy", Vector2(-48.0, -16.0)) as Vector2
+	var max_xy: Vector2 = spec.get("max_xy", Vector2(48.0, 16.0)) as Vector2
+	var lo := Vector2(minf(min_xy.x, max_xy.x), minf(min_xy.y, max_xy.y))
+	var hi := Vector2(maxf(min_xy.x, max_xy.x), maxf(min_xy.y, max_xy.y))
+	var entry := {
+		"id": pid,
+		"min_xy": lo,
+		"max_xy": hi,
+		"deck_z": float(spec.get("deck_z", 24.0)),
+		"ramp_len": maxf(0.0, float(spec.get("ramp_len", 0.0))),
+		"ramp_axis": str(spec.get("ramp_axis", "x")).to_lower(),
+		"is_overhang": bool(spec.get("is_overhang", true)),
+	}
+	for i in range(platforms.size()):
+		if str(platforms[i]["id"]) == pid:
+			platforms[i] = entry
+			return pid
+	platforms.append(entry)
+	return pid
+
+
+func remove_platform(platform_id: String) -> bool:
+	for i in range(platforms.size()):
+		if str(platforms[i]["id"]) == platform_id:
+			platforms.remove_at(i)
+			return true
+	return false
+
+
+func clear_platforms() -> void:
+	platforms.clear()
+
+
+func get_platforms() -> Array[Dictionary]:
+	return platforms
+
+
+func sample_platform_z(plat: Dictionary, wx: float, wy: float) -> float:
+	var lo: Vector2 = plat["min_xy"]
+	var hi: Vector2 = plat["max_xy"]
+	if wx < lo.x or wx > hi.x or wy < lo.y or wy > hi.y:
+		return -INF
+	var deck_z: float = float(plat["deck_z"])
+	var rlen: float = float(plat.get("ramp_len", 0.0))
+	if rlen <= 0.01:
+		return deck_z
+	var axis: String = str(plat.get("ramp_axis", "x"))
+	var d_end: float = minf(wx - lo.x, hi.x - wx) if axis == "x" else minf(wy - lo.y, hi.y - wy)
+	if d_end < rlen:
+		var t: float = clampf(d_end / rlen, 0.0, 1.0)
+		return lerpf(sample_height(wx, wy), deck_z, t)
+	return deck_z
+
+
+## True 2-layer height query: returns bridge deck Z when `current_z >= deck_z - clearance`,
+## otherwise returns underlying riverbed/terrain height so units pass cleanly underneath!
+func sample_height_layered(wx: float, wy: float, current_z: float, clearance: float = 14.0) -> Dictionary:
+	var base_z: float = sample_height(wx, wy)
+	var best_z: float = base_z
+	var on_plat: bool = false
+	var plat_id: String = ""
+	for plat in platforms:
+		var pz: float = sample_platform_z(plat, wx, wy)
+		if pz > -1e10 and current_z >= pz - clearance and pz >= best_z:
+			best_z = pz
+			on_plat = true
+			plat_id = str(plat["id"])
+	return {
+		"z": best_z,
+		"on_platform": on_plat,
+		"platform_id": plat_id,
+		"terrain_z": base_z,
+	}
+
+
+func sample_height_at_layer(wx: float, wy: float, current_z: float, clearance: float = 14.0) -> float:
+	return float(sample_height_layered(wx, wy, current_z, clearance)["z"])
+
+
+## ==================== v1.4.3 L2-HOT 256x256 R16F HERO POINTLIGHT BLOCKER MAP ====================
+func invalidate_hero_blocker() -> void:
+	_blocker_last_sig = ""
+
+
+func get_hero_blocker_texture() -> ImageTexture:
+	return _blocker_tex
+
+
+func get_hero_blocker_params() -> Vector4:
+	return _blocker_params
+
+
+func get_hero_blocker_rebuild_count() -> int:
+	return _blocker_rebuilds
+
+
+func _get_or_build_part_top_h(aid: String, part_idx: int, part: Dictionary, can_dz: float, source_path: String = "") -> Dictionary:
+	var ckey := "%s|%d" % [aid, part_idx]
+	if _part_top_h_cache.has(ckey):
+		return _part_top_h_cache[ckey]
+	var gsz: Vector3i = part["grid_size"]
+	var W: int = gsz.x; var D: int = gsz.y; var Z: int = gsz.z
+	var gm: int = int(part.get("grid_mode", 0))
+	var piv: Vector3 = part["pivot_xyz"]
+	var top_z := PackedFloat32Array()
+	top_z.resize(W * D)
+	top_z.fill(-1e9)
+
+	var raw_bytes := PackedByteArray()
+	var ch: int = 2 if gm == 0 else 4
+	if not source_path.is_empty():
+		var raw_info: Dictionary = _VsvoxLoaderH.extract_part_raw_grid(source_path, part_idx)
+		if not raw_info.is_empty():
+			raw_bytes = raw_info["grid_bytes"]
+			gm = int(raw_info["grid_mode"])
+			ch = 2 if gm == 0 else 4
+	var use_raw: bool = raw_bytes.size() >= W * D * Z * ch
+	var slices: Array = []
+	if not use_raw:
+		var tex3d = part.get("grid_tex3d", null)
+		slices = tex3d.get_data() if (tex3d != null and tex3d.has_method("get_data")) else []
+
+	if use_raw or not slices.is_empty():
+		for z in range(Z - 1, -1, -1):
+			var sl_b := PackedByteArray()
+			if not use_raw:
+				if z >= slices.size() or not (slices[z] is Image):
+					continue
+				sl_b = (slices[z] as Image).get_data()
+				if sl_b.size() < W * D * ch:
+					continue
+			var phys_z: float = (float(z + 1) - piv.z) * can_dz
+			var z_base: int = z * W * D
+			for y in range(D):
+				var row_i: int = y * W
+				var sl_row: int = ((z_base + row_i) if use_raw else row_i) * ch
+				for x in range(W):
+					if top_z[row_i + x] > -1e8:
+						continue
+					var si: int = sl_row + x * ch
+					var solid: bool = false
+					if gm == 0:
+						var r8: int = raw_bytes[si] if use_raw else sl_b[si]
+						var g8: int = raw_bytes[si + 1] if use_raw else sl_b[si + 1]
+						var v16: int = r8 | (g8 << 8)
+						solid = (v16 == 0 or v16 >= 256)
+					else:
+						var r8: int = raw_bytes[si] if use_raw else sl_b[si]
+						solid = (r8 == 0 or r8 == 255)
+					if solid:
+						top_z[row_i + x] = phys_z
+	else:
+		# Fallback when Texture3DRD / headless has no CPU slices: solid OBB ceiling
+		var box_top: float = (float(Z) - piv.z) * can_dz
+		top_z.fill(box_top)
+
+	var entry := {"w": W, "d": D, "piv": piv, "top_z": top_z}
+	if not aid.begins_with("__destr_"):
+		_part_top_h_cache[ckey] = entry
+	return entry
+
+
+## Update the sliding 256x256 R16F (128 KB) blocker heightfield covering 768x768 @ 3.0 vox/texel.
+## - Runs in 0.000 ms steady state (rebuilds ONLY on 24-vox snap, terrain edit, or static blocker change!).
+## - Conservative max rasterization catches 4-vox thin walls at any angle!
+## - Explicitly EXCLUDES `is_overhang == true` bridges so Hero PointLights underneath bridges stay 100% unblocked!
+func update_hero_blocker(cam_center_vs: Vector3, entities: Array, batch: Node) -> bool:
+	var ox: float = round(cam_center_vs.x / HERO_BLOCKER_SNAP_VOX) * HERO_BLOCKER_SNAP_VOX - float(HERO_BLOCKER_SIZE) * HERO_BLOCKER_VOX_PER_TEXEL * 0.5
+	var oy: float = round(cam_center_vs.y / HERO_BLOCKER_SNAP_VOX) * HERO_BLOCKER_SNAP_VOX - float(HERO_BLOCKER_SIZE) * HERO_BLOCKER_VOX_PER_TEXEL * 0.5
+	var inv_vox: float = 1.0 / HERO_BLOCKER_VOX_PER_TEXEL
+	var span: float = float(HERO_BLOCKER_SIZE) * HERO_BLOCKER_VOX_PER_TEXEL
+	var assets_map: Dictionary = batch.get("_assets") if (batch != null and is_instance_valid(batch)) else {}
+
+	# Collect non-overhang static blockers overlapping [ox..ox+768, oy..oy+768] + build deterministic cache signature
+	var blockers: Array[Dictionary] = []
+	var sig_parts: PackedStringArray = PackedStringArray(["%d|%d|%d" % [int(ox), int(oy), _terrain_ver]])
+	for ent in entities:
+		if not (bool(ent.get("is_static_building", false)) or bool(ent.get("cast_point_shadow", false))):
+			continue
+		if bool(ent.get("is_overhang", false)):
+			continue # CRITICAL: Bridges & overhangs MUST NOT block Hero PointLights underneath!
+		if not str(ent.get("blueprint_mode", "")).is_empty():
+			continue
+		var p_vs: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+		if p_vs.x < ox - 160.0 or p_vs.x > ox + span + 160.0 or p_vs.y < oy - 160.0 or p_vs.y > oy + span + 160.0:
+			continue
+		blockers.append(ent)
+		var q_vs: Quaternion = ent.get("quat_vs", Quaternion.IDENTITY)
+		sig_parts.append("%s:%s:%.1f,%.1f,%.1f,%.2f,%.2f" % [
+			str(ent.get("id", "")), str(ent.get("asset_id", "")), p_vs.x, p_vs.y, p_vs.z, q_vs.z, float(ent.get("scale", 1.0))
+		])
+	var sig: String = ";".join(sig_parts)
+	if sig == _blocker_last_sig and _blocker_tex != null:
+		return false
+
+	_blocker_last_sig = sig
+	_blocker_params = Vector4(ox, oy, inv_vox, float(HERO_BLOCKER_SIZE))
+	_blocker_rebuilds += 1
+	var N: int = HERO_BLOCKER_SIZE
+	if _blocker_f32.size() != N * N:
+		_blocker_f32.resize(N * N)
+
+	# 1. Fast terrain conservative max fill using precomputed 1D grid index LUTs (0 GDScript function call overhead!)
+	var has_h: bool = not heights.is_empty() and grid_w >= 2 and grid_d >= 2
+	if has_h:
+		var ix0_lut := PackedInt32Array(); ix0_lut.resize(N)
+		var ix1_lut := PackedInt32Array(); ix1_lut.resize(N)
+		var fx_lut := PackedFloat32Array(); fx_lut.resize(N)
+		var inv_cs: float = 1.0 / maxf(1e-4, cell_size)
+		var max_gx: float = float(grid_w - 1) - 0.0001
+		var max_gy: float = float(grid_d - 1) - 0.0001
+		for tx in range(N):
+			var wx_c: float = ox + (float(tx) + 0.5) * HERO_BLOCKER_VOX_PER_TEXEL
+			var fx: float = clampf((wx_c + world_half_w) * inv_cs, 0.0, max_gx)
+			var x0: int = int(floor(fx))
+			ix0_lut[tx] = x0
+			ix1_lut[tx] = mini(grid_w - 1, x0 + 1)
+			fx_lut[tx] = fx - float(x0)
+		for ty in range(N):
+			var wy_c: float = oy + (float(ty) + 0.5) * HERO_BLOCKER_VOX_PER_TEXEL
+			var fy: float = clampf((wy_c + world_half_d) * inv_cs, 0.0, max_gy)
+			var y0: int = int(floor(fy))
+			var y1: int = mini(grid_d - 1, y0 + 1)
+			var ty_f: float = fy - float(y0)
+			var r0: int = y0 * grid_w
+			var r1: int = y1 * grid_w
+			var dst_row: int = ty * N
+			for tx in range(N):
+				var x0: int = ix0_lut[tx]
+				var x1: int = ix1_lut[tx]
+				var tx_f: float = fx_lut[tx]
+				var h00: float = heights[r0 + x0]
+				var h10: float = heights[r0 + x1]
+				var h01: float = heights[r1 + x0]
+				var h11: float = heights[r1 + x1]
+				var h_bilin: float = (h00 + (h10 - h00) * tx_f) * (1.0 - ty_f) + (h01 + (h11 - h01) * tx_f) * ty_f
+				_blocker_f32[dst_row + tx] = h_bilin
+	else:
+		_blocker_f32.fill(0.0)
+
+	# 2. Conservative max rasterization of non-overhang buildings & thin walls (5-point cell probe catches 4-vox thin walls at any yaw!)
+	const PROBES := [Vector2(1.5, 1.5), Vector2(0.2, 0.2), Vector2(2.8, 0.2), Vector2(0.2, 2.8), Vector2(2.8, 2.8)]
+	for ent in blockers:
+		var aid: String = str(ent.get("asset_id", ""))
+		var p_vs: Vector3 = ent.get("pos_vs", Vector3.ZERO)
+		var q_vs: Quaternion = (ent.get("quat_vs", Quaternion.IDENTITY) as Quaternion).normalized()
+		var sc: float = maxf(0.05, float(ent.get("scale", 1.0)))
+		var inv_sc: float = 1.0 / sc
+
+		# Optional explicit `blocker_boxes` override: Array of { min_xy, max_xy, top_z } in entity-local XY
+		if ent.has("blocker_boxes"):
+			var fwd_v: Vector3 = q_vs * Vector3(0.0, 1.0, 0.0)
+			var yaw: float = atan2(-fwd_v.x, fwd_v.y)
+			var cy_i: float = cos(-yaw); var sy_i: float = sin(-yaw)
+			for bb in (ent["blocker_boxes"] as Array):
+				var bmin: Vector2 = bb["min_xy"] * sc
+				var bmax: Vector2 = bb["max_xy"] * sc
+				var tz_w: float = p_vs.z + float(bb["top_z"]) * sc
+				var rad_b: float = maxf(bmin.length(), bmax.length()) + 4.0
+				var tx0: int = clampi(int(floor((p_vs.x - rad_b - ox) * inv_vox)), 0, N - 1)
+				var tx1: int = clampi(int(ceil((p_vs.x + rad_b - ox) * inv_vox)), 0, N - 1)
+				var ty0: int = clampi(int(floor((p_vs.y - rad_b - oy) * inv_vox)), 0, N - 1)
+				var ty1: int = clampi(int(ceil((p_vs.y + rad_b - oy) * inv_vox)), 0, N - 1)
+				for ty in range(ty0, ty1 + 1):
+					var wy0: float = oy + float(ty) * HERO_BLOCKER_VOX_PER_TEXEL
+					var row_o: int = ty * N
+					for tx in range(tx0, tx1 + 1):
+						var wx0: float = ox + float(tx) * HERO_BLOCKER_VOX_PER_TEXEL
+						for pr in PROBES:
+							var rx: float = wx0 + pr.x - p_vs.x
+							var ry: float = wy0 + pr.y - p_vs.y
+							var lx: float = cy_i * rx - sy_i * ry
+							var ly: float = sy_i * rx + cy_i * ry
+							if lx >= bmin.x and lx <= bmax.x and ly >= bmin.y and ly <= bmax.y:
+								if tz_w > _blocker_f32[row_o + tx]:
+									_blocker_f32[row_o + tx] = tz_w
+								break
+			continue
+
+		if not assets_map.has(aid):
+			continue
+		var dec: Dictionary = assets_map[aid]
+		var can_dz: float = float(dec.get("canonical_dz", 1.0))
+		var parts: Array = dec.get("parts", [])
+		var fwd_v: Vector3 = q_vs * Vector3(0.0, 1.0, 0.0)
+		var yaw: float = atan2(-fwd_v.x, fwd_v.y)
+		var cy_i: float = cos(-yaw); var sy_i: float = sin(-yaw)
+		for pi in range(parts.size()):
+			var part: Dictionary = parts[pi]
+			var th_info: Dictionary = _get_or_build_part_top_h(aid, pi, part, can_dz, str(dec.get("source_path", "")))
+			var pw: int = int(th_info["w"]); var pd: int = int(th_info["d"])
+			var piv: Vector3 = th_info["piv"]
+			var top_arr: PackedFloat32Array = th_info["top_z"]
+			var rad_p: float = 0.5 * Vector2(float(pw), float(pd)).length() * sc + 4.0
+			var tx0: int = clampi(int(floor((p_vs.x - rad_p - ox) * inv_vox)), 0, N - 1)
+			var tx1: int = clampi(int(ceil((p_vs.x + rad_p - ox) * inv_vox)), 0, N - 1)
+			var ty0: int = clampi(int(floor((p_vs.y - rad_p - oy) * inv_vox)), 0, N - 1)
+			var ty1: int = clampi(int(ceil((p_vs.y + rad_p - oy) * inv_vox)), 0, N - 1)
+			for ty in range(ty0, ty1 + 1):
+				var wy0: float = oy + float(ty) * HERO_BLOCKER_VOX_PER_TEXEL
+				var row_o: int = ty * N
+				for tx in range(tx0, tx1 + 1):
+					var wx0: float = ox + float(tx) * HERO_BLOCKER_VOX_PER_TEXEL
+					var best_z: float = _blocker_f32[row_o + tx]
+					for pr in PROBES:
+						var rx: float = (wx0 + pr.x - p_vs.x) * inv_sc
+						var ry: float = (wy0 + pr.y - p_vs.y) * inv_sc
+						var gx: int = int(floor(cy_i * rx - sy_i * ry + piv.x))
+						var gy: int = int(floor(sy_i * rx + cy_i * ry + piv.y))
+						if gx >= 0 and gx < pw and gy >= 0 and gy < pd:
+							var hz: float = top_arr[gy * pw + gx]
+							if hz > -1e8:
+								var wz_h: float = p_vs.z + hz * sc
+								if wz_h > best_z:
+									best_z = wz_h
+					_blocker_f32[row_o + tx] = best_z
+
+	# Convert Float32 -> R16F (Image.FORMAT_RH = 128 KB L1/L2-hot!) in C++ SIMD!
+	var img_rf := Image.create_from_data(N, N, false, Image.FORMAT_RF, _blocker_f32.to_byte_array())
+	img_rf.convert(Image.FORMAT_RH)
+	if _blocker_tex == null or _blocker_tex.get_width() != N:
+		_blocker_tex = ImageTexture.create_from_image(img_rf)
+	else:
+		_blocker_tex.update(img_rf)
+	return true
 
 
 func get_terrain_grid_info() -> Dictionary:
@@ -442,10 +832,188 @@ func get_terrain_grid_info() -> Dictionary:
 	}
 
 
+func is_clipmap_mode() -> bool:
+	return _clipmap_mode
+
+
+func get_clipmap_inner_half() -> float:
+	return _clipmap_inner_half if _clipmap_mode else 0.0
+
+
+## Snap 2-Tier Concentric Clipmap origin around `_render_center_vs.xy` in integer `4 * cell_size` steps
+## (`0` vertex swimming, `100%` of close/mid view sits inside the 161x161 high-res inner ring!).
+func sync_sliding_origin(render_center_vs: Vector3) -> void:
+	if not _clipmap_mode:
+		position = Vector3.ZERO
+		return
+	var snap_step: float = maxf(1.0, 4.0 * cell_size)
+	var sx: float = round(render_center_vs.x / snap_step) * snap_step
+	var sy: float = round(render_center_vs.y / snap_step) * snap_step
+	position = Vector3(sx, 0.0, sy)
+
+
+func flush_gpu_height_if_dirty() -> void:
+	if _height_dirty:
+		_height_dirty = false
+		_sync_gpu_height_texture()
+
+
+## ==================== v1.4.2 MULTI-BIOME SPLATMAP & TACTICAL MINIMAP ====================
+func _ensure_splat_image(res: int = 128) -> void:
+	if _splat_img != null and _splat_img.get_width() == res:
+		return
+	_splat_size = clampi(res, 64, 512)
+	_splat_img = Image.create(_splat_size, _splat_size, false, Image.FORMAT_RGBA8)
+	_splat_img.fill(Color(1.0, 0.0, 0.0, 0.0))
+	_splat_tex = ImageTexture.create_from_image(_splat_img)
+	_has_splat_map = true
+
+
+func set_biome_colors(c0: Color, c1: Color, c2: Color, c3: Color) -> void:
+	biome_c0 = Vector3(c0.r, c0.g, c0.b)
+	biome_c1 = Vector3(c1.r, c1.g, c1.b)
+	biome_c2 = Vector3(c2.r, c2.g, c2.b)
+	biome_c3 = Vector3(c3.r, c3.g, c3.b)
+	_ensure_splat_image(_splat_size)
+
+
+func set_biome_preset(preset_name: String) -> void:
+	var p := preset_name.to_lower()
+	if p == "temperate":
+		set_biome_colors(Color(0.32, 0.46, 0.24), Color(0.46, 0.42, 0.28), Color(0.30, 0.31, 0.33), Color(0.42, 0.41, 0.39))
+	elif p == "arctic":
+		set_biome_colors(Color(0.66, 0.72, 0.78), Color(0.46, 0.54, 0.62), Color(0.26, 0.29, 0.34), Color(0.34, 0.38, 0.44))
+	elif p == "urban":
+		set_biome_colors(Color(0.36, 0.37, 0.38), Color(0.28, 0.36, 0.24), Color(0.22, 0.23, 0.26), Color(0.46, 0.45, 0.42))
+	elif p == "volcanic":
+		set_biome_colors(Color(0.22, 0.20, 0.21), Color(0.32, 0.24, 0.20), Color(0.18, 0.17, 0.19), Color(0.44, 0.22, 0.14))
+	else:
+		set_biome_colors(Color(0.62, 0.52, 0.37), Color(0.34, 0.44, 0.25), Color(0.30, 0.29, 0.28), Color(0.44, 0.41, 0.37))
+
+
+func paint_biome_circle(world_xy: Vector2, radius: float, channel: int, strength: float = 1.0) -> void:
+	_ensure_splat_image(_splat_size)
+	var ch: int = clampi(channel, 0, 3)
+	var st: float = clampf(strength, 0.0, 1.0)
+	var span_w: float = maxf(1.0, world_half_w * 2.0)
+	var span_d: float = maxf(1.0, world_half_d * 2.0)
+	var cw: float = span_w / float(_splat_size)
+	var cd: float = span_d / float(_splat_size)
+	var x0: int = clampi(int(floor((world_xy.x - radius + world_half_w) / cw)), 0, _splat_size - 1)
+	var x1: int = clampi(int(ceil((world_xy.x + radius + world_half_w) / cw)), 0, _splat_size - 1)
+	var y0: int = clampi(int(floor((world_xy.y - radius + world_half_d) / cd)), 0, _splat_size - 1)
+	var y1: int = clampi(int(ceil((world_xy.y + radius + world_half_d) / cd)), 0, _splat_size - 1)
+	var inv_r: float = 1.0 / maxf(1e-4, radius)
+	for py in range(y0, y1 + 1):
+		var wy: float = (float(py) + 0.5) * cd - world_half_d
+		for px in range(x0, x1 + 1):
+			var wx: float = (float(px) + 0.5) * cw - world_half_w
+			var d: float = Vector2(wx - world_xy.x, wy - world_xy.y).length() * inv_r
+			if d >= 1.0:
+				continue
+			var w: float = st * (1.0 - d * d)
+			var cur: Color = _splat_img.get_pixel(px, py)
+			var vals := [cur.r, cur.g, cur.b, cur.a]
+			for ci in range(4):
+				if ci == ch:
+					vals[ci] = lerpf(vals[ci], 1.0, w)
+				else:
+					vals[ci] = lerpf(vals[ci], 0.0, w)
+			var sum_v: float = maxf(1e-4, vals[0] + vals[1] + vals[2] + vals[3])
+			_splat_img.set_pixel(px, py, Color(vals[0] / sum_v, vals[1] / sum_v, vals[2] / sum_v, vals[3] / sum_v))
+	_splat_tex.update(_splat_img)
+
+
+## Paint a crisp tactical road along polyline `points_vs` into channel B (2), automatically suppressing grass!
+func paint_road_polyline(points_vs: PackedVector2Array, half_width: float = 12.0, strength: float = 1.0) -> void:
+	if points_vs.size() < 2:
+		return
+	_ensure_splat_image(_splat_size)
+	var st: float = clampf(strength, 0.0, 1.0)
+	var span_w: float = maxf(1.0, world_half_w * 2.0)
+	var span_d: float = maxf(1.0, world_half_d * 2.0)
+	var cw: float = span_w / float(_splat_size)
+	var cd: float = span_d / float(_splat_size)
+	var hw2: float = half_width * half_width
+	for si in range(points_vs.size() - 1):
+		var a: Vector2 = points_vs[si]
+		var b: Vector2 = points_vs[si + 1]
+		var ab: Vector2 = b - a
+		var ab_len2: float = maxf(1e-4, ab.length_squared())
+		var min_x: float = minf(a.x, b.x) - half_width
+		var max_x: float = maxf(a.x, b.x) + half_width
+		var min_y: float = minf(a.y, b.y) - half_width
+		var max_y: float = maxf(a.y, b.y) + half_width
+		var x0: int = clampi(int(floor((min_x + world_half_w) / cw)), 0, _splat_size - 1)
+		var x1: int = clampi(int(ceil((max_x + world_half_w) / cw)), 0, _splat_size - 1)
+		var y0: int = clampi(int(floor((min_y + world_half_d) / cd)), 0, _splat_size - 1)
+		var y1: int = clampi(int(ceil((max_y + world_half_d) / cd)), 0, _splat_size - 1)
+		for py in range(y0, y1 + 1):
+			var wy: float = (float(py) + 0.5) * cd - world_half_d
+			for px in range(x0, x1 + 1):
+				var wx: float = (float(px) + 0.5) * cw - world_half_w
+				var p := Vector2(wx, wy)
+				var t_seg: float = clampf((p - a).dot(ab) / ab_len2, 0.0, 1.0)
+				var d2: float = (p - (a + ab * t_seg)).length_squared()
+				if d2 <= hw2:
+					var w: float = st * clampf(1.15 - sqrt(d2) / maxf(1.0, half_width), 0.0, 1.0)
+					var cur: Color = _splat_img.get_pixel(px, py)
+					var nr: float = lerpf(cur.r, 0.0, w)
+					var ng: float = lerpf(cur.g, 0.0, w)
+					var nb: float = lerpf(cur.b, 1.0, w)
+					var na: float = lerpf(cur.a, 0.0, w)
+					var sv: float = maxf(1e-4, nr + ng + nb + na)
+					_splat_img.set_pixel(px, py, Color(nr / sv, ng / sv, nb / sv, na / sv))
+	_splat_tex.update(_splat_img)
+
+
+func has_splat_map() -> bool:
+	return _has_splat_map and _splat_tex != null
+
+
+func get_splat_texture() -> ImageTexture:
+	return _splat_tex
+
+
+## Generate a crisp RGBA8 tactical Minimap Image directly from the live height, biome splat, road & river field!
+func generate_minimap_image(out_size: int = 128) -> Image:
+	var sz: int = clampi(out_size, 32, 512)
+	var img := Image.create(sz, sz, false, Image.FORMAT_RGBA8)
+	var span_w: float = maxf(1.0, world_half_w * 2.0)
+	var span_d: float = maxf(1.0, world_half_d * 2.0)
+	for py in range(sz):
+		# Top of minimap = +Y (north), matching RTS camera at yaw=0
+		var wy: float = (1.0 - (float(py) + 0.5) / float(sz)) * span_d - world_half_d
+		for px in range(sz):
+			var wx: float = ((float(px) + 0.5) / float(sz)) * span_w - world_half_w
+			var col: Color
+			if is_flooded(wx, wy):
+				var wd: float = clampf(get_water_depth(wx, wy) / 8.0, 0.0, 1.0)
+				col = Color(lerpf(0.24, 0.10, wd), lerpf(0.46, 0.24, wd), lerpf(0.54, 0.40, wd), 1.0)
+			else:
+				var h: float = sample_height(wx, wy)
+				var n: Vector3 = sample_normal_vs(wx, wy)
+				var shade: float = clampf(0.68 + 0.34 * n.dot(Vector3(-0.45, 0.45, 0.77)) + clampf(h * 0.004, -0.08, 0.14), 0.40, 1.15)
+				var base_v: Vector3 = biome_c0
+				if _has_splat_map and _splat_img != null:
+					var sx: int = clampi(int(floor(((wx + world_half_w) / span_w) * float(_splat_size))), 0, _splat_size - 1)
+					var sy: int = clampi(int(floor(((wy + world_half_d) / span_d) * float(_splat_size))), 0, _splat_size - 1)
+					var sw: Color = _splat_img.get_pixel(sx, sy)
+					base_v = biome_c0 * sw.r + biome_c1 * sw.g + biome_c2 * sw.b + biome_c3 * sw.a
+				else:
+					var slope_rock: float = clampf((1.0 - n.z) * 4.5, 0.0, 1.0)
+					base_v = biome_c0.lerp(biome_c3, slope_rock)
+				col = Color(clampf(base_v.x * shade, 0.0, 1.0), clampf(base_v.y * shade, 0.0, 1.0), clampf(base_v.z * shade, 0.0, 1.0), 1.0)
+			img.set_pixel(px, py, col)
+	return img
+
+
 ## Return the unified Vulkan-safe RG32F Texture2D (`Texture2DRD` when ready on Vulkan, `ImageTexture`
 ## on Frame 1 or `--headless` / `Compatibility` -> guaranteed valid, ZERO invalid-RID Vulkan errors!).
 func get_height_texture() -> Texture2D:
-	if _rd != null and _height_tex_ready and _height_tex_wrapper != null and _height_tex_wrapper.texture_rd_rid.is_valid():
+	if _height_dirty:
+		flush_gpu_height_if_dirty()
+	if _rd != null and bool(_rd_state.get("ready", false)) and _height_tex_wrapper != null and _height_tex_wrapper.texture_rd_rid.is_valid():
 		return _height_tex_wrapper
 	if _height_img_tex == null and not heights.is_empty():
 		_update_cpu_image_texture()
@@ -453,8 +1021,10 @@ func get_height_texture() -> Texture2D:
 
 
 func get_height_rd_rid() -> RID:
-	if _rd != null and _height_tex_ready and _height_tex_rd.is_valid():
-		return _height_tex_rd
+	if _rd != null and bool(_rd_state.get("ready", false)):
+		var r: RID = _rd_state.get("tex_rd", RID())
+		if r.is_valid():
+			return r
 	return RID()
 
 
@@ -496,23 +1066,26 @@ func _sync_gpu_height_texture() -> void:
 		return
 	if _height_tex_wrapper == null:
 		_height_tex_wrapper = Texture2DRD.new()
-	if _height_img_tex == null and not _height_tex_ready:
+	_rd_state["wrapper"] = _height_tex_wrapper
+	if _height_img_tex == null and not bool(_rd_state.get("ready", false)):
 		_update_cpu_image_texture()
 	var bytes_snapshot: PackedByteArray = _pack_rg32f_bytes()
-	RenderingServer.call_on_render_thread(_upload_height_rd_rt.bind(grid_w, grid_d, bytes_snapshot))
+	RenderingServer.call_on_render_thread(_upload_height_rd_rt.bind(_rd, _rd_state, grid_w, grid_d, bytes_snapshot))
 
 
-func _upload_height_rd_rt(w: int, d: int, bytes: PackedByteArray) -> void:
-	if _rd == null or _cleaned_up:
+static func _upload_height_rd_rt(rd: RenderingDevice, state: Dictionary, w: int, d: int, bytes: PackedByteArray) -> void:
+	if rd == null or bool(state.get("cleaned_up", false)):
 		return
-	if not _deferred_free_rids.is_empty():
-		for old_r in _deferred_free_rids:
-			if old_r.is_valid() and _rd.texture_is_valid(old_r):
-				_rd.free_rid(old_r)
-		_deferred_free_rids.clear()
+	var def_arr: Array = state.get("deferred", [])
+	if not def_arr.is_empty():
+		for old_r in def_arr:
+			if (old_r is RID) and (old_r as RID).is_valid() and rd.texture_is_valid(old_r as RID):
+				rd.free_rid(old_r as RID)
+		def_arr.clear()
 
-	if (not _height_tex_rd.is_valid()) or _rd_w != w or _rd_d != d:
-		var old_rd: RID = _height_tex_rd
+	var cur_rd: RID = state.get("tex_rd", RID())
+	if (not cur_rd.is_valid()) or int(state.get("w", 0)) != w or int(state.get("d", 0)) != d:
+		var old_rd: RID = cur_rd
 		var tf := RDTextureFormat.new()
 		tf.width = w
 		tf.height = d
@@ -523,76 +1096,209 @@ func _upload_height_rd_rt(w: int, d: int, bytes: PackedByteArray) -> void:
 			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 		)
-		_height_tex_rd = _rd.texture_create(tf, RDTextureView.new(), [bytes])
-		_rd_w = w
-		_rd_d = d
-		if _height_tex_wrapper == null:
-			_height_tex_wrapper = Texture2DRD.new()
-		_height_tex_wrapper.texture_rd_rid = _height_tex_rd
-		_height_tex_ready = true
+		cur_rd = rd.texture_create(tf, RDTextureView.new(), [bytes])
+		state["tex_rd"] = cur_rd
+		state["w"] = w
+		state["d"] = d
+		var wrap = state.get("wrapper", null)
+		if wrap != null:
+			(wrap as Texture2DRD).texture_rd_rid = cur_rd
+		state["ready"] = true
 		if old_rd.is_valid():
-			_deferred_free_rids.append(old_rd)
+			def_arr.append(old_rd)
 	else:
-		_rd.texture_update(_height_tex_rd, 0, bytes)
-		_height_tex_ready = true
+		rd.texture_update(cur_rd, 0, bytes)
+		state["ready"] = true
 
 
-## Build ONE static flat indexed ArrayMesh with explicit `custom_aabb` (`y ∈ [-64, +192]`) so GPU
-## vertex displacement in `terrain_pixel.gdshader` never frustum-culls hills, and sync GPU RG32F.
+## Build a 2-Tier Concentric Clipmap `ArrayMesh` (1 DC, 66,912 constant water-tight triangles!):
+## - Inner ring: 161x161 @ `cell_size` (`1280x1280` @ 8 vox -> covers 100% of gameplay view down to 9/9 onset!)
+## - Outer ring: 97x97 @ `4 * cell_size` (`3072x3072` @ 32 vox -> >2482^2 required at zoom=0.25, yaw=45 deg!)
+## - Seam at `+-80 * cell_size`: explicit 4:1 triangle fans sharing all 3 intermediate inner vertices (0 T-junctions!).
+func _build_clipmap_mesh() -> ArrayMesh:
+	const IN_HALF_CELLS := 80 # 161x161 vertices, 160x160 quads
+	const IN_VERTS_SIDE := IN_HALF_CELLS * 2 + 1 # 161
+	const OUT_HALF_CELLS := 48 # 97x97 coarse grid, 96x96 coarse quads
+	const OUT_HOLE_HALF := 20 # 40x40 coarse cells == 160x160 fine cells!
+	const OUT_VERTS_SIDE := OUT_HALF_CELLS * 2 + 1 # 97
+	var s: float = cell_size
+	var S: float = 4.0 * cell_size
+	_clipmap_inner_half = float(IN_HALF_CELLS) * s
+
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var indices := PackedInt32Array()
+
+	# 1. Inner 161x161 vertices: index(ix, iz) for ix, iz in [-80..+80]
+	var in_count: int = IN_VERTS_SIDE * IN_VERTS_SIDE
+	verts.resize(in_count)
+	norms.resize(in_count)
+	uvs.resize(in_count)
+	for iz in range(IN_VERTS_SIDE):
+		var lz: float = float(iz - IN_HALF_CELLS) * s
+		for ix in range(IN_VERTS_SIDE):
+			var lx: float = float(ix - IN_HALF_CELLS) * s
+			var idx: int = iz * IN_VERTS_SIDE + ix
+			verts[idx] = Vector3(lx, 0.0, lz)
+			norms[idx] = Vector3(0.0, 1.0, 0.0)
+			uvs[idx] = Vector2(float(ix) / float(IN_VERTS_SIDE - 1), float(iz) / float(IN_VERTS_SIDE - 1))
+
+	# 2. Outer 97x97 coarse vertices: reuse inner vertex indices on the `+-20` perimeter so seam shares exact verts!
+	var out_vidx := PackedInt32Array()
+	out_vidx.resize(OUT_VERTS_SIDE * OUT_VERTS_SIDE)
+	out_vidx.fill(-1)
+	for oz in range(OUT_VERTS_SIDE):
+		var cz: int = oz - OUT_HALF_CELLS
+		for ox in range(OUT_VERTS_SIDE):
+			var cx: int = ox - OUT_HALF_CELLS
+			var oi: int = oz * OUT_VERTS_SIDE + ox
+			if absi(cx) < OUT_HOLE_HALF and absi(cz) < OUT_HOLE_HALF:
+				continue # Strict interior of inner grid
+			if absi(cx) <= OUT_HOLE_HALF and absi(cz) <= OUT_HOLE_HALF:
+				# Exact perimeter of inner grid -> share inner vertex directly!
+				var ix_in: int = cx * 4 + IN_HALF_CELLS
+				var iz_in: int = cz * 4 + IN_HALF_CELLS
+				out_vidx[oi] = iz_in * IN_VERTS_SIDE + ix_in
+			else:
+				var vi: int = verts.size()
+				verts.append(Vector3(float(cx) * S, 0.0, float(cz) * S))
+				norms.append(Vector3(0.0, 1.0, 0.0))
+				uvs.append(Vector2(float(ox) / float(OUT_VERTS_SIDE - 1), float(oz) / float(OUT_VERTS_SIDE - 1)))
+				out_vidx[oi] = vi
+
+	# 3. Inner 160x160 quads (51,200 triangles)
+	for iz in range(IN_VERTS_SIDE - 1):
+		var r0: int = iz * IN_VERTS_SIDE
+		var r1: int = (iz + 1) * IN_VERTS_SIDE
+		for ix in range(IN_VERTS_SIDE - 1):
+			var i00: int = r0 + ix
+			var i10: int = r0 + ix + 1
+			var i01: int = r1 + ix
+			var i11: int = r1 + ix + 1
+			indices.append_array([i00, i10, i11, i00, i11, i01])
+
+	# 4. Outer coarse quads + explicit 4:1 seam fans along cx == -21/+20 and cz == -21/+20
+	for oz in range(OUT_VERTS_SIDE - 1):
+		var cz: int = oz - OUT_HALF_CELLS # quad covers [cz .. cz+1]
+		for ox in range(OUT_VERTS_SIDE - 1):
+			var cx: int = ox - OUT_HALF_CELLS # quad covers [cx .. cx+1]
+			if cx >= -OUT_HOLE_HALF and cx < OUT_HOLE_HALF and cz >= -OUT_HOLE_HALF and cz < OUT_HOLE_HALF:
+				continue # Covered by inner 160x160 grid
+
+			var o00: int = out_vidx[oz * OUT_VERTS_SIDE + ox]
+			var o10: int = out_vidx[oz * OUT_VERTS_SIDE + ox + 1]
+			var o01: int = out_vidx[(oz + 1) * OUT_VERTS_SIDE + ox]
+			var o11: int = out_vidx[(oz + 1) * OUT_VERTS_SIDE + ox + 1]
+
+			if cz == OUT_HOLE_HALF and cx >= -OUT_HOLE_HALF and cx < OUT_HOLE_HALF:
+				# North seam (z_in = +20*S, z_out = +21*S): 5 shared inner verts along south edge -> 5 CCW tris
+				var iz_n: int = IN_VERTS_SIDE - 1
+				var ix0_n: int = cx * 4 + IN_HALF_CELLS
+				var v0: int = iz_n * IN_VERTS_SIDE + ix0_n
+				var v1: int = v0 + 1; var v2: int = v0 + 2; var v3: int = v0 + 3; var v4: int = v0 + 4
+				indices.append_array([v0, v1, o01, v1, v2, o01, v2, o11, o01, v2, v3, o11, v3, v4, o11])
+			elif cz == -OUT_HOLE_HALF - 1 and cx >= -OUT_HOLE_HALF and cx < OUT_HOLE_HALF:
+				# South seam (z_out = -21*S, z_in = -20*S): 5 shared inner verts along north edge -> 5 CCW tris
+				var ix0_s: int = cx * 4 + IN_HALF_CELLS
+				var v0: int = ix0_s
+				var v1: int = v0 + 1; var v2: int = v0 + 2; var v3: int = v0 + 3; var v4: int = v0 + 4
+				indices.append_array([o00, o10, v2, o00, v2, v1, o00, v1, v0, o10, v4, v3, o10, v3, v2])
+			elif cx == OUT_HOLE_HALF and cz >= -OUT_HOLE_HALF and cz < OUT_HOLE_HALF:
+				# East seam (x_in = +20*S, x_out = +21*S): 5 shared inner verts along west edge -> 5 CCW tris
+				var ix_e: int = IN_VERTS_SIDE - 1
+				var iz0_e: int = cz * 4 + IN_HALF_CELLS
+				var v0: int = iz0_e * IN_VERTS_SIDE + ix_e
+				var v1: int = v0 + IN_VERTS_SIDE; var v2: int = v1 + IN_VERTS_SIDE
+				var v3: int = v2 + IN_VERTS_SIDE; var v4: int = v3 + IN_VERTS_SIDE
+				indices.append_array([v0, o10, v1, v1, o10, v2, v2, o10, o11, v2, o11, v3, v3, o11, v4])
+			elif cx == -OUT_HOLE_HALF - 1 and cz >= -OUT_HOLE_HALF and cz < OUT_HOLE_HALF:
+				# West seam (x_out = -21*S, x_in = -20*S): 5 shared inner verts along east edge -> 5 CCW tris
+				var iz0_w: int = cz * 4 + IN_HALF_CELLS
+				var v0: int = iz0_w * IN_VERTS_SIDE
+				var v1: int = v0 + IN_VERTS_SIDE; var v2: int = v1 + IN_VERTS_SIDE
+				var v3: int = v2 + IN_VERTS_SIDE; var v4: int = v3 + IN_VERTS_SIDE
+				indices.append_array([o00, v0, v1, o00, v1, v2, o00, v2, o01, o01, v2, v3, o01, v3, v4])
+			else:
+				indices.append_array([o00, o10, o11, o00, o11, o01])
+
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = norms
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return am
+
+
+## Build ONE static flat indexed ArrayMesh (or automatic 4:1 Stitched 2-Tier Clipmap for maps >160x160!)
+## with explicit `custom_aabb` (`y ∈ [-64, +192]`) so GPU vertex displacement never frustum-culls hills.
 func rebuild_mesh() -> void:
 	if heights.is_empty():
 		return
+	var use_clipmap: bool = (grid_w > 160 or grid_d > 160)
+	_clipmap_mode = use_clipmap
 	var sig := Vector3(float(grid_w), float(grid_d), cell_size)
 	if mesh == null or _mesh_grid_sig != sig:
 		_mesh_grid_sig = sig
-		var n_verts: int = grid_w * grid_d
-		var verts := PackedVector3Array()
-		var norms := PackedVector3Array()
-		var uvs := PackedVector2Array()
-		verts.resize(n_verts)
-		norms.resize(n_verts)
-		uvs.resize(n_verts)
-		var inv_wm1: float = 1.0 / float(maxi(1, grid_w - 1))
-		var inv_dm1: float = 1.0 / float(maxi(1, grid_d - 1))
-		for iy in range(grid_d):
-			var wy: float = float(iy) * cell_size - world_half_d
-			var v_uv: float = float(iy) * inv_dm1
-			for ix in range(grid_w):
-				var wx: float = float(ix) * cell_size - world_half_w
-				var idx: int = iy * grid_w + ix
-				verts[idx] = Vector3(wx, 0.0, wy)
-				norms[idx] = Vector3(0.0, 1.0, 0.0)
-				uvs[idx] = Vector2(float(ix) * inv_wm1, v_uv)
+		if use_clipmap:
+			mesh = _build_clipmap_mesh()
+		else:
+			_clipmap_inner_half = 0.0
+			position = Vector3.ZERO
+			var n_verts: int = grid_w * grid_d
+			var verts := PackedVector3Array()
+			var norms := PackedVector3Array()
+			var uvs := PackedVector2Array()
+			verts.resize(n_verts)
+			norms.resize(n_verts)
+			uvs.resize(n_verts)
+			var inv_wm1: float = 1.0 / float(maxi(1, grid_w - 1))
+			var inv_dm1: float = 1.0 / float(maxi(1, grid_d - 1))
+			for iy in range(grid_d):
+				var wy: float = float(iy) * cell_size - world_half_d
+				var v_uv: float = float(iy) * inv_dm1
+				for ix in range(grid_w):
+					var wx: float = float(ix) * cell_size - world_half_w
+					var idx: int = iy * grid_w + ix
+					verts[idx] = Vector3(wx, 0.0, wy)
+					norms[idx] = Vector3(0.0, 1.0, 0.0)
+					uvs[idx] = Vector2(float(ix) * inv_wm1, v_uv)
 
-		var quads: int = (grid_w - 1) * (grid_d - 1)
-		var indices := PackedInt32Array()
-		indices.resize(quads * 6)
-		var k: int = 0
-		for iy in range(grid_d - 1):
-			var row0: int = iy * grid_w
-			var row1: int = (iy + 1) * grid_w
-			for ix in range(grid_w - 1):
-				var i00: int = row0 + ix
-				var i10: int = row0 + ix + 1
-				var i01: int = row1 + ix
-				var i11: int = row1 + ix + 1
-				indices[k + 0] = i00; indices[k + 1] = i10; indices[k + 2] = i11
-				indices[k + 3] = i00; indices[k + 4] = i11; indices[k + 5] = i01
-				k += 6
+			var quads: int = (grid_w - 1) * (grid_d - 1)
+			var indices := PackedInt32Array()
+			indices.resize(quads * 6)
+			var k: int = 0
+			for iy in range(grid_d - 1):
+				var row0: int = iy * grid_w
+				var row1: int = (iy + 1) * grid_w
+				for ix in range(grid_w - 1):
+					var i00: int = row0 + ix
+					var i10: int = row0 + ix + 1
+					var i01: int = row1 + ix
+					var i11: int = row1 + ix + 1
+					indices[k + 0] = i00; indices[k + 1] = i10; indices[k + 2] = i11
+					indices[k + 3] = i00; indices[k + 4] = i11; indices[k + 5] = i01
+					k += 6
 
-		var arrays: Array = []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = verts
-		arrays[Mesh.ARRAY_NORMAL] = norms
-		arrays[Mesh.ARRAY_TEX_UV] = uvs
-		arrays[Mesh.ARRAY_INDEX] = indices
-		var am := ArrayMesh.new()
-		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		mesh = am
+			var arrays: Array = []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = verts
+			arrays[Mesh.ARRAY_NORMAL] = norms
+			arrays[Mesh.ARRAY_TEX_UV] = uvs
+			arrays[Mesh.ARRAY_INDEX] = indices
+			var am := ArrayMesh.new()
+			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			mesh = am
 
+	var aabb_hw: float = maxf(world_half_w, 2048.0)
+	var aabb_hd: float = maxf(world_half_d, 2048.0)
 	custom_aabb = AABB(
-		Vector3(-world_half_w, -64.0, -world_half_d),
-		Vector3(world_half_w * 2.0, 256.0, world_half_d * 2.0)
+		Vector3(-aabb_hw, -64.0, -aabb_hd),
+		Vector3(aabb_hw * 2.0, 256.0, aabb_hd * 2.0)
 	)
+	_height_dirty = false
 	_sync_gpu_height_texture()
 	mesh_rebuilt.emit(mesh)

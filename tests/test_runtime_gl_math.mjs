@@ -15,14 +15,17 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  CHUNK_CRITICAL,
   computeChebyshevDfTwoPass,
   createProceduralVsvoxAsset,
   decodeVsvox,
+  resolveClipFrame,
 } from "../runtime/vsvox_loader.js";
 import {
   BucketedAtlasLRU,
   cullPartTwoStage,
   quantizeFacingRad,
+  resolveFacingCount,
   selectSlabTier,
 } from "../runtime/voxel_atlas_lru.js";
 import {
@@ -399,4 +402,87 @@ test("v1.3.1 Studio-to-Engine Parity: Oklab Hue-Shifted Ramp matches Python & Go
       assert.ok(Number.isFinite(o[c]) && o[c] >= 0 && o[c] <= 1, `Invalid extreme output ${o}`);
     }
   }
+});
+
+test("v1.4.0 WebGL2 Parity: TLV ANIM decode, CHUNK_CRITICAL/ADVISORY, Hip Bobbing, 32px Tier, SB Recycling & budgetDeferOnly", async () => {
+  const trRaw = new Uint8Array(fs.readFileSync("adapters/godot/vertical_slice/assets/trooper.vsvox"));
+  const mwRaw = new Uint8Array(fs.readFileSync("adapters/godot/vertical_slice/assets/mech_walker.vsvox"));
+  const tr = await decodeVsvox(trRaw, { buildGpuBuffers: true });
+  const mw = await decodeVsvox(mwRaw, { buildGpuBuffers: true });
+
+  // 1. Trooper Z-stacked ANIM & clips
+  assert.equal(tr.hasExtChunks, true);
+  assert.equal(tr.parts.length, 1);
+  assert.equal(tr.parts[0].frameCount, 16);
+  assert.equal(tr.parts[0].sliceCount, tr.parts[0].gridSize[2] * 16);
+  assert.equal(tr.parts[0].frameBounds.length, 16);
+  assert.equal(tr.clips.length, 4);
+  const fWalk = resolveClipFrame(tr, "walk", 0.35);
+  assert.equal(fWalk.frameIdx, 2 + (Math.floor(0.35 * 10 + 1e-6) % 6));
+  const fDie = resolveClipFrame(tr, "die", 9.9);
+  assert.equal(fDie.frameIdx, 15);
+
+  // Sparse socket delta lowers muzzle_0 when trooper is prone (die frame 15)
+  const hFire = resolveHierarchy6DOF(tr, { id: "t", x: 0, y: 0, z: 0, clip: "fire", clipTime: 0.05 });
+  const hDie = resolveHierarchy6DOF(tr, { id: "t", x: 0, y: 0, z: 0, clip: "die", clipTime: 2.0 });
+  assert.ok(hDie.sockets[0].worldPos[2] < hFire.sockets[0].worldPos[2] - 3.0);
+
+  // 2. Mech Walker Hip Bobbing (attachDeltaMap)
+  const torsoZs = [];
+  for (let f = 0; f < 6; f++) {
+    const mh = resolveHierarchy6DOF(mw, { id: "m", x: 0, y: 0, z: 0, frameIdx: f });
+    torsoZs.push(mh.parts[1].worldPos[2]);
+  }
+  assert.ok(Math.max(...torsoZs) - Math.min(...torsoZs) >= 0.8);
+  assert.ok(Math.abs(torsoZs[0] - mw.parts[1].attachXYZ[2]) < 1e-5);
+
+  // 3. Unknown ADVISORY chunk skipped cleanly; unknown CHUNK_CRITICAL rejected strictly!
+  const appendChunk = (base, tagStr, flagsU32) => {
+    const out = new Uint8Array(base.byteLength + 16);
+    out.set(base, 0);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(46, dv.getUint16(46, true) + 1, true);
+    let o = base.byteLength;
+    for (let i = 0; i < 4; i++) out[o + i] = tagStr.charCodeAt(i);
+    dv.setUint32(o + 4, flagsU32, true);
+    dv.setUint32(o + 8, 4, true);
+    dv.setUint32(o + 12, 0x12345678, true);
+    return out;
+  };
+  const decAdv = await decodeVsvox(appendChunk(trRaw, "FAKE", 0), { buildGpuBuffers: false });
+  assert.ok(decAdv.unknownAdvisoryChunks.includes("FAKE"));
+  await assert.rejects(() => decodeVsvox(appendChunk(trRaw, "BRCK", CHUNK_CRITICAL), { buildGpuBuffers: false }));
+
+  // 4. 32 px Slab Tier + Animated Facings + Atomic Super-Block Recycling
+  assert.equal(selectSlabTier(26, 28), 32);
+  assert.equal(resolveFacingCount(11, false, false, true), 16);
+  assert.equal(resolveFacingCount(18, false, false, true), 24);
+  const lru = new BucketedAtlasLRU({ maxPages: 1, maxBakeCellsPerFrame: 256, maxBakeMsPerFrame: 100 });
+  lru.beginFrame();
+  const sb0Keys = [];
+  for (let i = 0; i < 64; i++) {
+    const k = BucketedAtlasLRU.makeImpostorKey("big", "p", i, 42.8, 0);
+    const r = lru.acquire(k, 220, 220);
+    assert.equal(r.status, "bake_now");
+    if (r.slot.superBlockIdx === 0) sb0Keys.push(k);
+  }
+  for (const k of sb0Keys) assert.equal(lru.invalidateKey(k), true);
+  const rec = lru.acquire(BucketedAtlasLRU.makeImpostorKey("tr", "b", 0, 42.8, 2), 26, 28);
+  assert.equal(rec.status, "bake_now");
+  assert.equal(rec.slot.tier, 32);
+  assert.equal(lru.getTelemetry().superBlocksRecycled, 1);
+
+  // 5. HandbackController budgetDeferOnly instant snap (0 dwell, 0 slew!)
+  const hb = new HandbackController();
+  const r0 = hb.step("tr_0|body", {
+    dtSec: 0.016, camTurning: false, worldYawRad: 0.2, worldPitchRad: 0, worldRollRad: 0,
+    cutawayActive: false, restackActive: false, cellResident: false, snappedWorldYawRad: 0.2,
+  });
+  assert.equal(r0.mode, PART_MODE_RAY_MARCH);
+  const r1 = hb.step("tr_0|body", {
+    dtSec: 0.016, camTurning: false, worldYawRad: 0.2, worldPitchRad: 0, worldRollRad: 0,
+    cutawayActive: false, restackActive: false, cellResident: true, snappedWorldYawRad: 0.2,
+  });
+  assert.equal(r1.mode, PART_MODE_IMPOSTOR);
+  assert.equal(r1.ease, 0);
 });

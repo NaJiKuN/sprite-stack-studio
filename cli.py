@@ -806,6 +806,11 @@ def _build_install_sdk_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Remove stale SDK files in --out before copying fresh files",
     )
+    p.add_argument(
+        "--with-template",
+        action="store_true",
+        help="Also install the cloneable RTS starter template (rts_template/ + starter .vsvox assets + project.godot if missing) into the parent game project root",
+    )
     return p
 
 
@@ -833,15 +838,67 @@ def _run_install_sdk(argv: list[str]) -> int:
             shutil.copy2(pf, dst)
             copied.append(str(rel).replace("\\", "/"))
 
+    # Also bundle AI_MODEL_BUILDER_CONTRACT.md + STUDIO_CLI.json so LLMs inside the game repo can author new .vsvox assets!
+    builder_doc = STUDIO_ROOT / "docs" / "AI_MODEL_BUILDER_CONTRACT.md"
+    if builder_doc.is_file():
+        shutil.copy2(builder_doc, out_dir / "AI_MODEL_BUILDER_CONTRACT.md")
+        copied.append("AI_MODEL_BUILDER_CONTRACT.md")
+    studio_cli_meta = {
+        "sdk_version": APP_VERSION,
+        "studio_root": str(STUDIO_ROOT),
+        "cli_py": str(STUDIO_ROOT / "cli.py"),
+    }
+    (out_dir / "STUDIO_CLI.json").write_text(
+        json.dumps(studio_cli_meta, indent=2) + "\n", encoding="utf-8"
+    )
+    copied.append("STUDIO_CLI.json")
+
+    if bool(getattr(args, "with_template", False)):
+        game_root = out_dir.parent.parent if out_dir.parent.name == "addons" else out_dir.parent
+        tpl_src = STUDIO_ROOT / "adapters" / "godot" / "rts_template"
+        tpl_dst = game_root / "rts_template"
+        if tpl_src.is_dir():
+            tpl_dst.mkdir(parents=True, exist_ok=True)
+            for tf in sorted(tpl_src.iterdir()):
+                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn"}:
+                    shutil.copy2(tf, tpl_dst / tf.name)
+                    copied.append(f"../rts_template/{tf.name}")
+        assets_src = STUDIO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
+        assets_dst = game_root / "assets"
+        if assets_src.is_dir():
+            assets_dst.mkdir(parents=True, exist_ok=True)
+            for af in sorted(assets_src.iterdir()):
+                if af.is_file() and (af.name.endswith(".vsvox") or af.name.endswith(".vsvox.json")):
+                    dst_a = assets_dst / af.name
+                    if not dst_a.exists():
+                        shutil.copy2(af, dst_a)
+                        copied.append(f"../assets/{af.name}")
+        proj_file = game_root / "project.godot"
+        if not proj_file.exists():
+            proj_file.write_text(
+                'config_version=5\n\n'
+                '[application]\n'
+                'config/name="VoxelStackRTS"\n'
+                'run/main_scene="res://rts_template/RtsStarterScene.tscn"\n\n'
+                '[rendering]\n'
+                'renderer/rendering_method="forward_plus"\n'
+                'textures/canvas_textures/default_texture_filter=0\n'
+                'anti_aliasing/quality/msaa_3d=0\n'
+                'anti_aliasing/quality/screen_space_aa=0\n',
+                encoding="utf-8",
+            )
+            copied.append("../project.godot")
+
     rel_hint = out_dir.name
     if out_dir.parent.name == "addons":
         rel_hint = f"addons/{out_dir.name}"
     print(f"[install-sdk] Installed VoxelStack Path B SDK v{APP_VERSION} ({len(copied)} files) -> {out_dir}")
     for f in copied:
         print(f"  + {f}")
-    print("\n--- Paste these 2 lines into your game repository's root AGENTS.md / CLAUDE.md ---")
+    print("\n--- Paste these 3 lines into your game repository's root AGENTS.md / CLAUDE.md ---")
     print(f"- Voxel rendering & physics use the VoxelStack Path B Drop-In SDK at `{rel_hint}/`.")
     print(f"- ALWAYS read `{rel_hint}/LLM_CONTRACT.md` BEFORE editing any scene, camera, unit, or shader.")
+    print(f"- To build/import new `.vsvox` models, read `{rel_hint}/AI_MODEL_BUILDER_CONTRACT.md` and run `python3 {STUDIO_ROOT / 'cli.py'} ...` (path saved in `{rel_hint}/STUDIO_CLI.json`).")
     print("----------------------------------------------------------------------------------")
     return 0
 
@@ -1065,6 +1122,7 @@ def _run_refine_ref(argv: list[str]) -> int:
     from engine import splitter as engine_splitter
     from engine import types as engine_types
     from engine import vox_importer as engine_vox
+    from engine import slice_importer as engine_slices
     from engine import vsvox as engine_vsvox
 
     parser = _build_refine_ref_parser()
@@ -1317,18 +1375,352 @@ def _run_refine_ref(argv: list[str]) -> int:
     return 0
 
 
+def _run_import_slices(argv: list[str]) -> int:
+    from engine import slice_importer as engine_slices
+    from engine import vsvox as engine_vsvox
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py import-slices",
+        description="Compile native .aseprite/.ase, Path A metadata.json, raw PNG slice strip/grid (+ *_material.png), or named clips dir -> .vsvox (+ TLV ANIM).",
+    )
+    parser.add_argument("input", help=".aseprite/.ase file, Path A folder/metadata.json, raw PNG strip/sheet, or named clips directory (idle.png, walk.png, ...)")
+    parser.add_argument("--out", required=True, help="Output directory for <asset_id>.vsvox and <asset_id>.vsvox.json")
+    parser.add_argument("--asset-id", default=None, help="Output asset id (defaults to input stem)")
+    parser.add_argument("--part-id", default="base_hull", help="Part id for raw PNG/clips imports")
+    parser.add_argument("--slice-size", default=None, help="Explicit WxH slice size (e.g. 16x16; auto-inferred if omitted)")
+    parser.add_argument("--frames", type=int, default=None, help="Number of animation frames in a raw PNG sheet")
+    parser.add_argument("--z-order", choices=["bottom-to-top", "top-to-bottom"], default="bottom-to-top", help="Slice Z stacking order")
+    parser.add_argument("--clips-json", default=None, help="Optional JSON file defining clips array")
+    parser.add_argument("--sockets-json", default=None, help="Optional JSON file defining sockets + optional socket_deltas")
+    parser.add_argument("--ao-strength", type=float, default=None, help="3D AO strength (default: 0.0 for Path A metadata / @meta ao_baked, 0.25 for raw PNG/.aseprite)")
+    parser.add_argument("--normal-sigma", type=float, default=0.85, help="SDF normal smoothing sigma (default 0.85 thin-limb safe)")
+    parser.add_argument("--canonical-dz", type=float, default=None, help="Physical Z height per slice (default: 1.0 or @meta canonical_dz)")
+    parser.add_argument("--elev", type=float, default=None, help="Default camera elevation deg (default: 42.8 or @meta default_elev_deg)")
+    parser.add_argument("--precompute-df", choices=["on", "off", "auto"], default="on", help="Precompute Chebyshev L-inf DF + Grid3D")
+    parser.add_argument("--watch", action="store_true", help="Watch input .aseprite/PNGs/JSON and hot-rebuild .vsvox in ~15-30 ms on save")
+    parser.add_argument("--watch-once", action="store_true", help="Run a single watch rebuild pass and exit cleanly (useful for CI/scripting)")
+    args = parser.parse_args(argv)
+
+    src = Path(args.input)
+    if not src.exists():
+        print(f"Error: input path does not exist: {src}", file=sys.stderr)
+        return 1
+
+    asset_id = _sanitize_id(args.asset_id or (src.parent.name if src.name.lower() == "metadata.json" else src.stem))
+    slice_sz = None
+    if args.slice_size:
+        toks = str(args.slice_size).lower().replace("×", "x").split("x")
+        if len(toks) != 2:
+            print(f"Error: invalid --slice-size '{args.slice_size}' (expected WxH)", file=sys.stderr)
+            return 1
+        slice_sz = (int(toks[0]), int(toks[1]))
+
+    clips_arg = None
+    if args.clips_json:
+        raw_c = json.loads(Path(args.clips_json).read_text(encoding="utf-8"))
+        clips_arg = raw_c.get("clips", raw_c) if isinstance(raw_c, dict) else list(raw_c)
+
+    sockets_arg = None
+    socket_deltas_arg = None
+    if args.sockets_json:
+        raw_s = json.loads(Path(args.sockets_json).read_text(encoding="utf-8"))
+        if isinstance(raw_s, dict):
+            sockets_arg = raw_s.get("sockets")
+            socket_deltas_arg = raw_s.get("socket_deltas")
+        elif isinstance(raw_s, list):
+            sockets_arg = raw_s
+
+    kw = dict(
+        part_id=str(args.part_id),
+        slice_size=slice_sz,
+        frames=args.frames,
+        z_order=str(args.z_order),
+        clips=clips_arg,
+        sockets=sockets_arg,
+        socket_deltas=socket_deltas_arg,
+        ao_strength=args.ao_strength,
+        normal_sigma=float(args.normal_sigma),
+        canonical_dz=args.canonical_dz,
+        default_elev_deg=args.elev,
+        precompute_df=str(args.precompute_df),
+    )
+
+    if args.watch or args.watch_once:
+        engine_slices.watch_and_import_slices(
+            src,
+            Path(args.out),
+            asset_id,
+            max_rebuilds=(1 if args.watch_once else 0),
+            **kw,
+        )
+        return 0
+
+    t0 = time.perf_counter()
+    payload, info = engine_slices.import_slices_to_vsvox(src, asset_id=asset_id, **kw)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", payload)
+    man = engine_vsvox.write_vsvox_manifest(vs_path, payload)
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[import-slices] {asset_id} ({info['mode']}) -> {vs_path} "
+        f"({len(payload):,} B, {len(man['part_ids'])} parts, {info['frames']} frames, "
+        f"clips={man.get('clip_ids', [])}, {ms:.1f} ms)"
+    )
+    return 0
+
+
+def _run_export_aseprite(argv: list[str]) -> int:
+    from engine import aseprite_importer as engine_aseprite
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py export-aseprite",
+        description="Losslessly export a .vsvox binary into a multi-part/animated .aseprite file with @meta.",
+    )
+    parser.add_argument("vsvox_file", help="Path to input .vsvox binary file")
+    parser.add_argument("-o", "--out", required=True, help="Output .aseprite file path")
+    args = parser.parse_args(argv)
+
+    src = Path(args.vsvox_file).expanduser().resolve()
+    if not src.is_file():
+        print(f"Error: .vsvox file not found: {src}", file=sys.stderr)
+        return 1
+
+    t0 = time.perf_counter()
+    info = engine_aseprite.export_vsvox_to_aseprite(src, args.out)
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[export-aseprite] {src.name} -> {info['file']} "
+        f"({info['bytes']:,} B, {info['parts']} parts, {info['frames']} frames, "
+        f"union={info['union_grid']}, clips={info['clips']}, {ms:.1f} ms)"
+    )
+    return 0
+
+
+def _run_validate_asset(argv: list[str]) -> int:
+    """Automated QA gate (`cli.py validate-asset <file.vsvox> [--role infantry|vehicle|aircraft|building]`)."""
+    import numpy as np
+    from engine import csg_voxel as engine_csg
+    from engine import vsvox as engine_vsvox
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py validate-asset",
+        description="Validate a .vsvox asset's GPU budgets, 32px slab fit, 26-conn floating voxels, sockets, and role invariants.",
+    )
+    parser.add_argument("vsvox_file", help="Path to .vsvox binary file")
+    parser.add_argument(
+        "--role",
+        choices=["infantry", "vehicle", "aircraft", "building", "any"],
+        default="any",
+        help="Optional RTS unit role budget profile",
+    )
+    parser.add_argument("--json", action="store_true", help="Output compact machine-readable JSON only")
+    args = parser.parse_args(argv)
+
+    p = Path(args.vsvox_file).expanduser().resolve()
+    if not p.is_file():
+        err = {"ok": False, "file": str(p), "errors": [f"File not found: {p}"], "warnings": []}
+        print(json.dumps(err, indent=2))
+        return 1
+
+    t0 = time.perf_counter()
+    raw = p.read_bytes()
+    dec = engine_vsvox.decode_vsvox(raw, build_gpu_grids=True)
+    decode_ms = (time.perf_counter() - t0) * 1000.0
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    role = str(args.role).lower()
+    parts = dec.get("parts") or []
+    part_ids = [str(pt.get("id", pt.get("part_id", ""))) for pt in parts]
+    part_id_set = set(part_ids)
+    sockets = dec.get("sockets") or []
+
+    if not parts:
+        errors.append("Asset contains 0 parts.")
+
+    total_skin = 0
+    max_dim = 0
+    floating_total = 0
+    has_rgba8 = False
+    caster_layers: set[int] = set()
+    material_ids_used: set[int] = set()
+    parts_report: list[dict[str, Any]] = []
+    max_frames = 1
+
+    # Objective MaterialLUT integrity check (16 x 4 finite entries)
+    mat_lut = dec.get("material_lut")
+    if mat_lut is not None:
+        mat_lut_arr = np.asarray(mat_lut, dtype=np.float32)
+        if mat_lut_arr.shape != (16, 4) or not np.isfinite(mat_lut_arr).all():
+            errors.append(f"Invalid material_lut shape/values: {mat_lut_arr.shape}.")
+
+    for pt in parts:
+        pid = str(pt.get("id", pt.get("part_id", "")))
+        occ = np.asarray(pt["occ"], dtype=bool)
+        Z, D, W = occ.shape
+        fc = int(pt.get("frame_count", 1))
+        max_frames = max(max_frames, fc)
+        max_dim = max(max_dim, W, D, Z)
+        if W < 1 or D < 1 or Z < 1 or max(W, D, Z) > 256:
+            errors.append(f"Part '{pid}' slab dimensions {[W, D, Z]} out of [1..256] bounds.")
+        if Z * fc > int(engine_vsvox.MAX_STACKED_Z):
+            errors.append(
+                f"Part '{pid}' stacked height Z*frames={Z * fc} exceeds MAX_STACKED_Z={engine_vsvox.MAX_STACKED_Z}."
+            )
+        if not occ.any():
+            errors.append(f"Part '{pid}' frame 0 occupancy is empty.")
+
+        sc = int(pt.get("total_skin_count", pt.get("skin_count", 0)))
+        total_skin += sc
+        if sc > 58000:
+            errors.append(f"Part '{pid}' skin_count={sc} exceeds 58,000 RG8 budget.")
+        gm = int(pt.get("grid_mode", 0))
+        if gm == 1:
+            has_rgba8 = True
+        cl = int(pt.get("caster_layer_default", 0))
+        caster_layers.add(cl)
+
+        # Objective material_id in 0..15 check across all stacked skin voxels
+        s1 = np.asarray(pt.get("skin_tex1_stacked_rgba", pt.get("skin_tex1_rgba", np.zeros((0, 4), dtype=np.uint8))), dtype=np.uint8)
+        if s1.size > 0:
+            mids = (s1[:, 3] >> 4).astype(np.int32)
+            if bool(((mids < 0) | (mids > 15)).any()):
+                errors.append(f"Part '{pid}' contains out-of-range material_id outside 0..15.")
+            material_ids_used.update(int(m) for m in np.unique(mids))
+
+        # 26-connected floating island check across frame 0 and extra_frames
+        flt = 0
+        if occ.any():
+            _, n_cc = engine_csg.label_connected_components_3d(occ, connectivity=26)
+            flt += max(0, n_cc - 1)
+        for fi_e, ef in enumerate(pt.get("extra_frames") or [], start=1):
+            ef_occ = np.asarray(ef.get("occ"), dtype=bool)
+            if ef_occ.any():
+                _, n_cc_e = engine_csg.label_connected_components_3d(ef_occ, connectivity=26)
+                if n_cc_e > 1:
+                    flt += n_cc_e - 1
+                    warnings.append(
+                        f"Part '{pid}' has {n_cc_e - 1} disconnected 26-connected component(s) on frame {fi_e}."
+                    )
+        floating_total += flt
+        if occ.any():
+            _, n_cc0 = engine_csg.label_connected_components_3d(occ, connectivity=26)
+            if n_cc0 > 1:
+                warnings.append(
+                    f"Part '{pid}' has {n_cc0 - 1} disconnected 26-connected component(s) on frame 0."
+                )
+        parts_report.append(
+            {
+                "id": pid,
+                "dims": [W, D, Z],
+                "frames": fc,
+                "skin_count": sc,
+                "grid_mode": "RGBA8" if gm == 1 else "RG8",
+                "caster_layer": cl,
+                "floating_components": flt,
+            }
+        )
+
+    # Objective socket validation (unique non-empty id, valid parent_id, valid kind & finite offsets)
+    seen_sock_ids: set[str] = set()
+    valid_kinds = {"muzzle", "exhaust", "light", "custom"}
+    for si, s in enumerate(sockets):
+        sid = str(s.get("id", "")).strip()
+        spid = str(s.get("parent_id", "")).strip()
+        if not sid:
+            errors.append(f"Socket[{si}] is missing non-empty 'id'.")
+        elif sid in seen_sock_ids:
+            errors.append(f"Duplicate socket id '{sid}'.")
+        seen_sock_ids.add(sid)
+        if not spid or spid not in part_id_set:
+            errors.append(f"Socket '{sid or si}' references missing parent_id '{spid}' (valid: {part_ids}).")
+        skind = str(s.get("kind", "custom")).lower()
+        if skind not in valid_kinds:
+            errors.append(f"Socket '{sid or si}' has invalid kind '{skind}'.")
+        off_xy = s.get("local_offset_px", [0.0, 0.0])
+        if not isinstance(off_xy, (list, tuple)) or len(off_xy) < 2 or not all(
+            np.isfinite(float(v)) for v in (off_xy[0], off_xy[1], s.get("local_z_px", 0.0), s.get("yaw_deg", 0.0))
+        ):
+            errors.append(f"Socket '{sid or si}' has invalid/non-finite local offset or yaw.")
+
+    for sd in dec.get("socket_deltas") or []:
+        s_idx = int(sd.get("socket_idx", -1))
+        f_idx = int(sd.get("frame_idx", -1))
+        if s_idx < 0 or s_idx >= len(sockets):
+            errors.append(f"socket_delta references out-of-range socket_idx={s_idx}.")
+        if f_idx < 0 or f_idx >= max_frames:
+            errors.append(f"socket_delta references out-of-range frame_idx={f_idx} (max_frames={max_frames}).")
+
+    if not bool(dec.get("has_precomputed_df", False)):
+        warnings.append("Asset was encoded without precomputed Chebyshev L-inf DF (re-encode with --precompute-df on).")
+
+    if total_skin > 58000 and role != "building":
+        errors.append(f"Asset total_skin={total_skin} exceeds 58,000 RG8 budget.")
+
+    # Role-specific budget checks (objective structural bounds ONLY — no subjective Oklab brightness checks!)
+    if role == "infantry":
+        if max_dim > 28:
+            errors.append(f"Infantry max_dim={max_dim} exceeds 28 vox (breaks 32 px Slab Tier 4x capacity!).")
+        if total_skin > 8000:
+            warnings.append(f"Infantry total_skin={total_skin} is high for 32px slab infantry (<=8000 recommended).")
+    elif role == "vehicle":
+        if max_dim > 64:
+            errors.append(f"Vehicle max_dim={max_dim} exceeds 64 vox budget.")
+        if total_skin > 24000:
+            warnings.append(f"Vehicle total_skin={total_skin} exceeds 24,000 recommended budget.")
+    elif role == "aircraft":
+        if 1 not in caster_layers:
+            errors.append("Aircraft role requires at least one part with caster_layer_default == 1.")
+        if not bool(dec.get("has_true_underside", False)):
+            warnings.append("Aircraft lacks has_true_underside=True (won't reflect in 8/9 water reflections!).")
+    elif role == "building":
+        if total_skin > 58000:
+            errors.append(f"Building total_skin={total_skin} exceeds RG8 58,000 skin budget (promotes to 2x VRAM RGBA8).")
+        if has_rgba8:
+            warnings.append("Building uses RGBA8 Grid3D instead of compact RG8.")
+
+    report = {
+        "ok": len(errors) == 0,
+        "file": str(p),
+        "role": role,
+        "bytes": len(raw),
+        "decode_ms": round(decode_ms, 2),
+        "part_count": len(parts),
+        "socket_count": len(sockets),
+        "clip_ids": [str(c.get("id", "")) for c in (dec.get("clips") or [])],
+        "max_dim": max_dim,
+        "total_skin_count": total_skin,
+        "material_ids_used": sorted(material_ids_used),
+        "has_true_underside": bool(dec.get("has_true_underside", False)),
+        "has_precomputed_df": bool(dec.get("has_precomputed_df", False)),
+        "floating_components": floating_total,
+        "parts": parts_report,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "import-3d":
         return _run_import_3d(raw_argv[1:])
     if raw_argv and raw_argv[0] == "import-vox":
         return _run_import_vox(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "import-slices":
+        return _run_import_slices(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-aseprite":
+        return _run_export_aseprite(raw_argv[1:])
     if raw_argv and raw_argv[0] == "install-sdk":
         return _run_install_sdk(raw_argv[1:])
     if raw_argv and raw_argv[0] == "build-csg":
         return _run_build_csg(raw_argv[1:])
     if raw_argv and raw_argv[0] == "refine-ref":
         return _run_refine_ref(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "validate-asset":
+        return _run_validate_asset(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -1361,6 +1753,8 @@ def main(argv: list[str] | None = None) -> int:
         "\nSubcommands:\n"
         "  build-csg   <spec.json>    --out <dir> [--ref ref.png --fit --project-colors]\n"
         "  refine-ref  <model>        --ref <ref.png> --out <dir> [--split auto|parts.json|none]\n"
+        "  import-slices <dir|png|ase> --out <dir> [--slice-size WxH] [--frames F] [--watch]\n"
+        "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
         "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean]"
