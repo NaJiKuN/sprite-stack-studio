@@ -38,7 +38,7 @@ const SLAB_BRICK := 3
 
 # Engine-unified physics constants (pruned from per-map nav_spec)
 const BLAST_DECAY_Q10 := 560
-const BLAST_MACH_GAIN_Q10 := 340
+const BLAST_MACH_GAIN_Q10 := 440
 const BLAST_DIFFRACT_STEP_Q10 := 10240
 const SHADOW_CONCEAL_MUL_Q10 := 563
 const HULL_COVER_MIN_Q10 := 2048
@@ -132,6 +132,9 @@ var _cbo_scratch_p: PackedInt32Array = PackedInt32Array()
 var _cbo_scratch_vis: PackedInt32Array = PackedInt32Array()
 var _cbo_vis_gen: int = 1
 var _cbo_heap: PackedInt64Array = PackedInt64Array()
+var _vis_dist_q10: PackedInt32Array = PackedInt32Array()
+var _vis_bin_lut: PackedByteArray = PackedByteArray()
+var _vis_oct_scratch: PackedInt32Array = PackedInt32Array()
 
 
 # ==================== PURE INT64 MATH (0 libm, 0 B LUT) ====================
@@ -989,9 +992,20 @@ func clear_vision_bucket(faction: int, bucket: int) -> void:
 	bv.fill(0)
 
 
+func _ensure_vis_luts() -> void:
+	if _vis_dist_q10.size() == 325:
+		return
+	_vis_dist_q10.resize(325)
+	_vis_dist_q10[0] = cell_q10
+	for d2 in range(1, 325):
+		_vis_dist_q10[d2] = maxi(cell_q10, isqrt_i64(d2) * cell_q10)
+	_vis_oct_scratch.resize(8)
+
+
 func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: int, radius_cells: int) -> void:
 	if faction < 0 or faction >= 2:
 		return
+	_ensure_vis_luts()
 	var r_c: int = clampi(radius_cells, 1, 18)
 	var r2: int = r_c * r_c
 	var bv: PackedByteArray = _vis_buckets[faction][bucket & 3]
@@ -1001,9 +1015,10 @@ func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: 
 	# Origin cell is always visible
 	if sx >= 0 and sx < cw and sy >= 0 and sy < cd:
 		var oidx: int = sy * cw + sx
-		bv[oidx] = 1
-		em[oidx] = 1
-		_sync_faction_intel_cell(fi, oidx)
+		if bv[oidx] == 0:
+			bv[oidx] = 1
+			em[oidx] = 1
+			fi[oidx] = (fi[oidx] & 0xFF00) | ((int(shadow_mask_u8[oidx]) >> 4) & 15) | (((int(confine_u8[oidx]) >> 4) & 15) << 4)
 
 	# 8-octant exact integer recursive 3D shadowcasting with dual-slab elevation horizon!
 	const OCT_XX := [1, 0, 0, -1, -1, 0, 0, 1]
@@ -1011,12 +1026,10 @@ func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: 
 	const OCT_YX := [0, 1, 1, 0, 0, -1, -1, 0]
 	const OCT_YY := [1, 0, 0, 1, -1, 0, 0, -1]
 	for oct in range(8):
-		var bin_tan := PackedInt32Array()
-		bin_tan.resize(8)
-		bin_tan.fill(-2147483647)
+		_vis_oct_scratch.fill(-2147483647)
 		_cast_octant_3d(
 			bv, em, fi, sx, sy, eye_z_q10, r_c, r2,
-			1, 1024, 0, bin_tan,
+			1, 1024, 0, _vis_oct_scratch,
 			OCT_XX[oct], OCT_XY[oct], OCT_YX[oct], OCT_YY[oct]
 		)
 
@@ -1031,48 +1044,54 @@ func _cast_octant_3d(
 		return
 	var cur_start: int = start_slope_q10
 	var next_start: int = cur_start
+	var wl: int = water_level_q10
 	for j in range(row_start, max_r + 1):
 		var blocked: bool = false
 		var dx: int = -j - 1
 		var dy: int = -j
+		var j2m1: int = j * 2 - 1
+		var j2p1: int = j * 2 + 1
+		var dy_xy: int = dy * xy
+		var dy_yy: int = dy * yy
+		var j2_val: int = j * j
 		while dx <= 0:
 			dx += 1
-			var mx: int = sx + dx * xx + dy * xy
-			var my: int = sy + dx * yx + dy * yy
-			var l_slope: int = (((-dx * 2 + 1) << 10) / (j * 2 - 1))
-			var r_slope: int = (((-dx * 2 - 1) << 10) / (j * 2 + 1))
+			var mx: int = sx + dx * xx + dy_xy
+			var my: int = sy + dx * yx + dy_yy
+			var l_slope: int = ((-dx * 2 + 1) << 10) / j2m1
+			var r_slope: int = ((-dx * 2 - 1) << 10) / j2p1
 			if cur_start < r_slope:
 				continue
 			if end_slope_q10 > l_slope:
 				break
 			if mx < 0 or mx >= cw or my < 0 or my >= cd:
 				continue
-			var d2: int = dx * dx + dy * dy
+			var d2: int = dx * dx + j2_val
 			if d2 > max_r2:
 				continue
 
-			var bin_i: int = clampi(((-dx) * 8) / maxi(1, j), 0, 7)
+			var bin_i: int = ((-dx) << 3) / j
+			if bin_i > 7:
+				bin_i = 7
 			var cur_elev_tan: int = bin_elev_tan[bin_i]
 			var cidx: int = my * cw + mx
-			var dist_q10: int = maxi(cell_q10, isqrt_i64(d2) * cell_q10)
-			var floor_z: int = maxi(slab_floor_q10[cidx], water_level_q10)
-			var vis_z: int = floor_z + TURRET_EYE_Q10
-			var target_tan_q10: int = ((vis_z - eye_z) << 10) / dist_q10
-			var cell_vis: bool = target_tan_q10 >= cur_elev_tan
-			if cell_vis:
+			var dist_q10: int = _vis_dist_q10[d2]
+			var sf: int = slab_floor_q10[cidx]
+			var floor_z: int = sf if sf >= wl else wl
+			var target_tan_q10: int = ((floor_z + TURRET_EYE_Q10 - eye_z) << 10) / dist_q10
+			if target_tan_q10 >= cur_elev_tan and bv[cidx] == 0:
 				bv[cidx] = 1
 				em[cidx] = 1
-				_sync_faction_intel_cell(fi, cidx)
+				fi[cidx] = (fi[cidx] & 0xFF00) | ((int(shadow_mask_u8[cidx]) >> 4) & 15) | (((int(confine_u8[cidx]) >> 4) & 15) << 4)
 
 			var bmask: int = brick_solid_mask_u16[cidx]
 			var hard_opaque: bool = false
 			if (bmask & 0x03) != 0:
-				var wall_tan: int = ((slab_floor_q10[cidx] - eye_z) << 10) / dist_q10
-				if wall_tan > cur_elev_tan:
+				if (((sf - eye_z) << 10) / dist_q10) > cur_elev_tan:
 					hard_opaque = true
 			else:
 				var ridge_tan: int = ((floor_z - eye_z) << 10) / dist_q10
-				if ridge_tan > bin_elev_tan[bin_i]:
+				if ridge_tan > cur_elev_tan:
 					bin_elev_tan[bin_i] = ridge_tan
 
 			if blocked:
@@ -1291,7 +1310,7 @@ func propagate_blast_q10(
 	var gen: int = _cbo_vis_gen
 	_cbo_heap.clear()
 
-	var p_src: int = (p0_q10 * (1024 + int(confine_u8[src_flat]))) >> 10
+	var p_src: int = (p0_q10 * (1024 + (int(confine_u8[src_flat]) << 1))) >> 10
 	_cbo_scratch_p[src_flat] = p_src
 	_cbo_scratch_vis[src_flat] = gen
 	_cbo_heap_push((p_src << 16) | (65535 - src_packed))
@@ -1340,7 +1359,9 @@ func propagate_blast_q10(
 				continue
 			var c_v: int = vy * cw + vx
 			var f_v: int = flat_node_idx(l_u, c_v)
-			var k_hop: int = (trans * gain_u) / 255
+			var c_eff: int = maxi(int(confine_u8[f_u]), int(confine_u8[f_v]))
+			var gain_e: int = BLAST_DECAY_Q10 + ((c_eff * BLAST_MACH_GAIN_Q10) >> 8)
+			var k_hop: int = (trans * gain_e) / 255
 			var p_v: int = (p_u * k_hop) >> 10
 			if p_v > 128 and (_cbo_scratch_vis[f_v] != gen or p_v > _cbo_scratch_p[f_v]):
 				_cbo_scratch_vis[f_v] = gen
@@ -1366,7 +1387,9 @@ func propagate_blast_q10(
 				continue
 			var c_v: int = vy * cw + vx
 			var f_v: int = flat_node_idx(l_u, c_v)
-			var k_diag: int = (((t_diag * gain_u) / 255) * 796) >> 10
+			var c_eff_d: int = maxi(int(confine_u8[f_u]), int(confine_u8[f_v]))
+			var gain_ed: int = BLAST_DECAY_Q10 + ((c_eff_d * BLAST_MACH_GAIN_Q10) >> 8)
+			var k_diag: int = (((t_diag * gain_ed) / 255) * 796) >> 10
 			var p_v: int = (p_u * k_diag) >> 10
 			if p_v > 128 and (_cbo_scratch_vis[f_v] != gen or p_v > _cbo_scratch_p[f_v]):
 				_cbo_scratch_vis[f_v] = gen
@@ -1613,29 +1636,25 @@ func _solve_local_sector_q10_fim(
 					if ly + 1 < SECTOR_DIM and _fim_scratch_d[li + SECTOR_DIM] < ay:
 						ay = _fim_scratch_d[li + SECTOR_DIM]
 					var cand: int = _eikonal_q4(ax, ay, w)
-					# Clearance-gated 8-octant diagonal + acute-triangle Eikonal (no corner-cutting into 90° walls!)
+					# Clearance-gated upwind diagonal + acute-triangle Eikonal (exact D4, zero wall corner-clip!)
 					if lx > 0 and lx + 1 < SECTOR_DIM and ly > 0 and ly + 1 < SECTOR_DIM:
 						if _fim_scratch_c[li - 1] < COST_BLOCKED and _fim_scratch_c[li + 1] < COST_BLOCKED and _fim_scratch_c[li - SECTOR_DIM] < COST_BLOCKED and _fim_scratch_c[li + SECTOR_DIM] < COST_BLOCKED:
-							var dl_c: int = _fim_scratch_d[li - 1]
-							var dr_c: int = _fim_scratch_d[li + 1]
-							var du_c: int = _fim_scratch_d[li - SECTOR_DIM]
-							var dd_c: int = _fim_scratch_d[li + SECTOR_DIM]
-							var dul: int = _fim_scratch_d[li - SECTOR_DIM - 1]
-							var dur: int = _fim_scratch_d[li - SECTOR_DIM + 1]
-							var ddl: int = _fim_scratch_d[li + SECTOR_DIM - 1]
-							var ddr: int = _fim_scratch_d[li + SECTOR_DIM + 1]
-							var dmin: int = mini(mini(dul, dur), mini(ddl, ddr))
+							var ox_u: int = 1 if x_rev else -1
+							var oy_u: int = SECTOR_DIM if y_rev else -SECTOR_DIM
+							var uc_x: int = _fim_scratch_d[li + ox_u]
+							var uc_y: int = _fim_scratch_d[li + oy_u]
+							var ud_xy: int = _fim_scratch_d[li + ox_u + oy_u]
 							var w_d: int = (1448 * w) >> 10
-							if dmin + w_d < cand:
-								cand = dmin + w_d
-							cand = mini(cand, _acute_tri_eikonal_q4(dl_c, dul, w, w_lim))
-							cand = mini(cand, _acute_tri_eikonal_q4(dl_c, ddl, w, w_lim))
-							cand = mini(cand, _acute_tri_eikonal_q4(dr_c, dur, w, w_lim))
-							cand = mini(cand, _acute_tri_eikonal_q4(dr_c, ddr, w, w_lim))
-							cand = mini(cand, _acute_tri_eikonal_q4(du_c, dul, w, w_lim))
-							cand = mini(cand, _acute_tri_eikonal_q4(du_c, dur, w, w_lim))
-							cand = mini(cand, _acute_tri_eikonal_q4(dd_c, ddl, w, w_lim))
-							cand = mini(cand, _acute_tri_eikonal_q4(dd_c, ddr, w, w_lim))
+							if ud_xy + w_d < cand:
+								cand = ud_xy + w_d
+							var dx_t: int = uc_x - ud_xy
+							if dx_t >= 0 and dx_t <= w_lim and uc_x < INF_DIST:
+								var c1: int = uc_x + isqrt_i64(maxi(0, w * w - dx_t * dx_t))
+								if c1 < cand: cand = c1
+							var dy_t: int = uc_y - ud_xy
+							if dy_t >= 0 and dy_t <= w_lim and uc_y < INF_DIST:
+								var c2: int = uc_y + isqrt_i64(maxi(0, w * w - dy_t * dy_t))
+								if c2 < cand: cand = c2
 					if cand < _fim_scratch_d[li]:
 						_fim_scratch_d[li] = cand
 						changed = true
@@ -1748,7 +1767,7 @@ func sample_flow_q10(
 		entry = _sector_cache[key]
 	else:
 		entry = _solve_local_sector_q10_fim(sx, sy, tgt_gx, tgt_gy, faction, domain, use_stealth, dir_x, dir_y)
-		if _sector_lru_order.size() >= 24:
+		if _sector_lru_order.size() >= 64:
 			var evict_k: String = _sector_lru_order[0]
 			_sector_lru_order.remove_at(0)
 			_sector_cache.erase(evict_k)

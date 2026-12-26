@@ -38,6 +38,8 @@ var _unit_next_i16: PackedInt32Array = PackedInt32Array()
 var _hash_touched: PackedInt32Array = PackedInt32Array()
 var _span_dir: PackedInt32Array = PackedInt32Array()
 var _span_unit_count: PackedInt32Array = PackedInt32Array()
+var _span_units: Array = [] # Array[PackedInt32Array] of unit indices per bridge span (O(1) Zipper-Merge!)
+var _vis_dedup: Dictionary = {}
 
 # One-way Sim -> Render event queues (drained strictly inside `_process()`)
 var pending_vfx_events: Array[Dictionary] = []
@@ -86,6 +88,9 @@ func init_empty_sim(terrain: Node, map_data: Dictionary = {}) -> void:
 	var n_spans: int = maxi(1, flow.platforms_q10.size())
 	_span_dir.resize(n_spans); _span_dir.fill(0)
 	_span_unit_count.resize(n_spans); _span_unit_count.fill(0)
+	_span_units.clear()
+	for _si in range(n_spans):
+		_span_units.append(PackedInt32Array())
 
 	# Register static bridge visuals & IHES pine props from map metadata
 	var inv_q10: float = 1.0 / float(Q10)
@@ -540,10 +545,11 @@ func step_fixed_tick() -> void:
 	# 1. Build Q10-VFC O(U) intrusive spatial hash + Q10-ACL directional flow + live span_dir scan!
 	_rebuild_vfc_spatial_hash_and_spans()
 
-	# 2. Staggered 4-bucket 3D Shadowcasting FOW update
+	# 2. Staggered 4-bucket 3D Shadowcasting FOW update (deduplicated per cell+height band!)
 	var cur_bucket: int = sim_tick & 3
 	flow.clear_vision_bucket(0, cur_bucket)
 	flow.clear_vision_bucket(1, cur_bucket)
+	_vis_dedup.clear()
 	for u in units:
 		if not bool(u["alive"]) or (int(u["uid"]) & 3) != cur_bucket:
 			continue
@@ -552,6 +558,10 @@ func step_fixed_tick() -> void:
 		var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
 		var eye_z: int = int(u["z_q10"]) + (32768 if int(u["domain"]) == _RtsFlowField.DOMAIN_AIR else _RtsFlowField.TURRET_EYE_Q10)
 		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 18)
+		var dk: int = (f << 24) | ((gy >> 1) << 16) | ((gx >> 1) << 8) | ((clampi(eye_z >> 13, 0, 15) << 4) | (r_cells >> 1))
+		if _vis_dedup.has(dk):
+			continue
+		_vis_dedup[dk] = true
 		flow.cast_3d_vision_q10(f, cur_bucket, gx, gy, eye_z, r_cells)
 	flow.finalize_vision_masks(0)
 	flow.finalize_vision_masks(1)
@@ -594,10 +604,10 @@ func step_fixed_tick() -> void:
 		else:
 			u["stealth_on"] = false
 
-		# Staggered target acquisition & K<=12 exact dual-slab DDA combat
+		# Staggered target acquisition & K<=12 exact dual-slab DDA combat (O(1) spatial hash!)
 		if int(u["reload_ticks"]) > 0:
 			u["reload_ticks"] = int(u["reload_ticks"]) - 1
-		elif int(u["range_r_q10"]) > 0 and shots_this_tick < 15:
+		elif int(u["range_r_q10"]) > 0 and shots_this_tick < 15 and ((sim_tick + int(u["uid"])) & 3) == 0:
 			if _try_fire_unit_q10(u):
 				shots_this_tick += 1
 
@@ -613,6 +623,8 @@ func _rebuild_vfc_spatial_hash_and_spans() -> void:
 	flow.clear_acl_flow()
 	_span_dir.fill(0)
 	_span_unit_count.fill(0)
+	for si in range(_span_units.size()):
+		(_span_units[si] as PackedInt32Array).clear()
 
 	# Insert in reverse so head->next traverses strictly ascending `unit_id` order!
 	for i in range(units.size() - 1, -1, -1):
@@ -635,6 +647,7 @@ func _rebuild_vfc_spatial_hash_and_spans() -> void:
 			var sp_id: int = int(u["span_id"])
 			if sp_id >= 0 and sp_id < _span_dir.size():
 				_span_unit_count[sp_id] += 1
+				(_span_units[sp_id] as PackedInt32Array).append(i)
 				var sp: Dictionary = flow.platforms_q10[sp_id]
 				var axis_i: int = int(sp["axis"])
 				var want: int = (int(u["tx_q10"]) - int(u["x_q10"])) if axis_i == 0 else (int(u["ty_q10"]) - int(u["y_q10"]))
@@ -715,13 +728,12 @@ func _step_unit_kinematics_q10(ui: int, u: Dictionary) -> void:
 			var axis_i: int = int(sp["axis"])
 			var clat: int = int(sp["center_lat_q10"])
 			var want_dir: int = (1 if dx >= 0 else -1) if axis_i == 0 else (1 if dy >= 0 else -1)
-			# Longitudinal-only spacing >= 42 vox (`43008` Q10) on bridge deck
-			for oj in range(units.size()):
+			# Longitudinal-only spacing >= 42 vox (`43008` Q10) on bridge deck (O(1) via `_span_units`!)
+			var su_list: PackedInt32Array = _span_units[sp_id]
+			for oj in su_list:
 				if oj == ui:
 					continue
 				var ou: Dictionary = units[oj]
-				if not bool(ou["alive"]) or int(ou["layer_id"]) != 1 or int(ou["span_id"]) != sp_id:
-					continue
 				var d_along: int = ((int(ou["x_q10"]) - x) * want_dir) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir)
 				if d_along > 0 and d_along < 43008:
 					hold_for_zipper = true
@@ -810,21 +822,33 @@ func _step_unit_kinematics_q10(ui: int, u: Dictionary) -> void:
 			if cur_sd != 0 and cur_sd != want_dir_f:
 				hold_for_zipper = true
 			else:
-				# Check gap to any unit already entering or on the span ahead
-				for oj in range(units.size()):
+				# Check gap to any unit already on the span (`_span_units`) or in nearby funnel cells (`_cell_head_i16`)!
+				for oj in (_span_units[sp_id] as PackedInt32Array):
 					if oj == ui:
 						continue
 					var ou: Dictionary = units[oj]
-					if not bool(ou["alive"]) or int(ou["domain"]) != _RtsFlowField.DOMAIN_GROUND:
-						continue
-					if int(ou["layer_id"]) == 1 and int(ou["span_id"]) == sp_id:
-						var d_a: int = ((int(ou["x_q10"]) - x) * want_dir_f) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir_f)
-						if d_a > 0 and d_a < 43008:
-							hold_for_zipper = true; break
-					elif int(ou["layer_id"]) == 0 and absi(((int(ou["y_q10"]) - clat) if axis_i == 0 else (int(ou["x_q10"]) - clat))) <= 20480:
-						var d_a2: int = ((int(ou["x_q10"]) - x) * want_dir_f) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir_f)
-						if (d_a2 > 0 and d_a2 < 36864) or (d_a2 == 0 and int(ou["uid"]) < int(u["uid"])):
-							hold_for_zipper = true; break
+					var d_a: int = ((int(ou["x_q10"]) - x) * want_dir_f) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir_f)
+					if d_a > 0 and d_a < 43008:
+						hold_for_zipper = true; break
+				if not hold_for_zipper:
+					var fgx: int = flow.world_to_cell_x(x); var fgy: int = flow.world_to_cell_y(y)
+					for ny in range(maxi(0, fgy - 3), mini(flow.cd - 1, fgy + 3) + 1):
+						var ro: int = ny * flow.cw
+						for nx in range(maxi(0, fgx - 4), mini(flow.cw - 1, fgx + 4) + 1):
+							var oj: int = _cell_head_i16[ro + nx]
+							while oj >= 0:
+								if oj != ui:
+									var ou: Dictionary = units[oj]
+									if int(ou["domain"]) == _RtsFlowField.DOMAIN_GROUND and int(ou["layer_id"]) == 0:
+										if absi(((int(ou["y_q10"]) - clat) if axis_i == 0 else (int(ou["x_q10"]) - clat))) <= 20480:
+											var d_a2: int = ((int(ou["x_q10"]) - x) * want_dir_f) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir_f)
+											if (d_a2 > 0 and d_a2 < 36864) or (d_a2 == 0 and int(ou["uid"]) < int(u["uid"])):
+												hold_for_zipper = true; break
+								oj = _unit_next_i16[oj]
+							if hold_for_zipper:
+								break
+						if hold_for_zipper:
+							break
 		else:
 			# Q10-VFC O(U) 3x3 Predictive Integer TTC Right-Hand Avoidance (0 sqrt!)
 			var gx: int = flow.world_to_cell_x(x); var gy: int = flow.world_to_cell_y(y)
@@ -878,16 +902,18 @@ func _step_unit_kinematics_q10(ui: int, u: Dictionary) -> void:
 				var axis_i: int = int(funnel_sp["axis"])
 				var clat: int = int(funnel_sp["center_lat_q10"])
 				var lat_c: int = absi((cand_y - clat) if axis_i == 0 else (cand_x - clat))
-				var in_span: bool = (cand_x >= int(funnel_sp["min_x_q10"]) + 3072 and cand_x <= int(funnel_sp["max_x_q10"]) - 3072) if axis_i == 0 else (cand_y >= int(funnel_sp["min_y_q10"]) + 3072 and cand_y <= int(funnel_sp["max_y_q10"]) - 3072)
+				var in_span: bool = false
+				if axis_i == 0:
+					in_span = (cand_x >= int(funnel_sp["min_x_q10"]) - 2048 and cand_x <= int(funnel_sp["max_x_q10"]) + 2048)
+				else:
+					in_span = (cand_y >= int(funnel_sp["min_y_q10"]) - 2048 and cand_y <= int(funnel_sp["max_y_q10"]) + 2048)
 				if in_span and lat_c <= 4096:
 					u["layer_id"] = 1
 					u["span_id"] = int(funnel_sp["span_idx"])
 					u["layer_lock_ticks"] = 8
 					_span_dir[int(funnel_sp["span_idx"])] = want_dir_f
-					x = cand_x
-					y = clampi(cand_y, clat - 2048, clat + 2048) if axis_i == 0 else cand_y
-					if axis_i == 1:
-						x = clampi(cand_x, clat - 2048, clat + 2048)
+					x = clampi(cand_x, int(funnel_sp["min_x_q10"]) + 2048, int(funnel_sp["max_x_q10"]) - 2048) if axis_i == 0 else clampi(cand_x, clat - 2048, clat + 2048)
+					y = clampi(cand_y, clat - 2048, clat + 2048) if axis_i == 0 else clampi(cand_y, int(funnel_sp["min_y_q10"]) + 2048, int(funnel_sp["max_y_q10"]) - 2048)
 					u["vx_q10"] = step_x; u["vy_q10"] = step_y
 					entered_bridge = true
 
@@ -968,28 +994,29 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 	var r_cells: int = clampi(rr / flow.cell_q10 + 1, 2, 12)
 	var is_air: bool = int(u["domain"]) == _RtsFlowField.DOMAIN_AIR
 
-	# Scan enemies using Q10-VSC spotting radius + FOW visibility + confine priority!
-	for ou in units:
-		if not bool(ou["alive"]) or int(ou["faction"]) == my_f:
-			continue
-		var ox: int = int(ou["x_q10"]); var oy: int = int(ou["y_q10"])
-		var dx: int = ox - ux; var dy: int = oy - uy
-		var d2: int = dx * dx + dy * dy
-		if d2 > rr2:
-			continue
-		var ocx: int = flow.world_to_cell_x(ox); var ocy: int = flow.world_to_cell_y(oy)
-		var ocidx: int = ocy * flow.cw + ocx
-		if not flow.is_cell_visible_q10(my_f, ocidx):
-			continue
-		# Check Q10-VSC shadow / bridge canopy detection radius cap
-		var det_r: int = eval_vsc_air_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"])) if is_air else eval_vsc_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"]))
-		if d2 > det_r * det_r:
-			continue
-		var conf_known: int = (flow.faction_intel_u16[my_f][flow.flat_node_idx(int(ou["layer_id"]), ocidx)] >> 4) & 15
-		var score: int = (d2 >> 10) - conf_known * 512
-		if score < best_score:
-			best_score = score
-			best_tgt = ou
+	# Scan enemies strictly via O(1) Intrusive Spatial Hash `_cell_head_i16` over `[ux_c - r_cells .. ux_c + r_cells]`!
+	var y_lo: int = maxi(0, uy_c - r_cells); var y_hi: int = mini(flow.cd - 1, uy_c + r_cells)
+	var x_lo: int = maxi(0, ux_c - r_cells); var x_hi: int = mini(flow.cw - 1, ux_c + r_cells)
+	for ny in range(y_lo, y_hi + 1):
+		var ro: int = ny * flow.cw
+		for nx in range(x_lo, x_hi + 1):
+			var j: int = _cell_head_i16[ro + nx]
+			while j >= 0:
+				var ou: Dictionary = units[j]
+				if int(ou["faction"]) != my_f and bool(ou["alive"]):
+					var ocidx: int = ro + nx
+					if flow.is_cell_visible_q10(my_f, ocidx):
+						var dx: int = int(ou["x_q10"]) - ux; var dy: int = int(ou["y_q10"]) - uy
+						var d2: int = dx * dx + dy * dy
+						if d2 <= rr2:
+							var det_r: int = eval_vsc_air_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"])) if is_air else eval_vsc_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"]))
+							if d2 <= det_r * det_r:
+								var conf_known: int = (flow.faction_intel_u16[my_f][flow.flat_node_idx(int(ou["layer_id"]), ocidx)] >> 4) & 15
+								var score: int = (d2 >> 10) - conf_known * 512
+								if score < best_score:
+									best_score = score
+									best_tgt = ou
+				j = _unit_next_i16[j]
 
 	if best_tgt.is_empty():
 		return false

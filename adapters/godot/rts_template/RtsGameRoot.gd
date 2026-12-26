@@ -98,6 +98,8 @@ func _ready() -> void:
 	env = rig.enable_environment({"water_level_z": wz_auth, "water_reflections": true, "grass": true, "grass_density": 0.65, "particles": true})
 	rig.attach_terrain(terrain)
 	fow = rig.enable_fog_of_war({"world_half_w": terrain.world_half_w, "world_half_d": terrain.world_half_d, "grid_size": 128})
+	if rig.has_method("enable_vfx"):
+		rig.enable_vfx()
 
 	for pair in [
 		["trooper", "trooper.vsvox"],
@@ -208,8 +210,9 @@ func _process(delta: float) -> void:
 		var kind: String = str(ev.get("kind", ""))
 		if kind == "fire" and vfx_dir != null:
 			var snap: Dictionary = ev["shooter_snapshot"]
-			var sock: Dictionary = rig.batch.get_socket_world_vs(snap, str(ev.get("socket_id", "muzzle_0")))
-			var start_vs: Vector3 = sock.get("pos_vs", snap.get("pos_vs", Vector3.ZERO))
+			var aid_s: String = str(snap.get("asset_id", ""))
+			var sock: Dictionary = rig.batch.get_socket_world_vs(aid_s, snap, str(ev.get("socket_id", "muzzle_0")))
+			var start_vs: Vector3 = sock.get("world_pos_vs", snap.get("pos_vs", Vector3.ZERO))
 			var end_vs := Vector3(float(int(ev["end_x_q10"])) * inv_q10, float(int(ev["end_y_q10"])) * inv_q10, float(int(ev["end_z_q10"])) * inv_q10)
 			vfx_dir.call("spawn_muzzle_flash", start_vs, Color(1.0, 0.84, 0.44), 6.0, 2.0, 0.08)
 			vfx_dir.call("spawn_beam", start_vs, end_vs, Color(0.28, 0.92, 1.0) if int(ev["faction"]) == 0 else Color(1.0, 0.36, 0.22), 2.4, 2.2, 0.14, 12.0)

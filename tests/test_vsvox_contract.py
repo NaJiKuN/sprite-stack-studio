@@ -537,16 +537,25 @@ class TestVsvoxContract(unittest.TestCase):
                 "VoxelViewportRig.gd",
                 "VoxelWorldBatch3D.gd",
                 "VoxelFogOfWar.gd",
+                "VoxelVfxDirector.gd",
+                "VoxelPostFXCompositor.gd",
+                "VoxelDestructibleVolume.gd",
                 "HeightMapTerrain.gd",
                 "ChassisSpringODE.gd",
                 "terrain_pixel.gdshader",
                 "voxel_strategic_icon.gdshader",
+                "voxel_vfx_unified.gdshader",
                 "rd/voxel_bake_impostor.glsl",
                 "rd/voxel_outline_comp.glsl",
+                "rd/voxel_postfx_comp.glsl",
             ):
                 self.assertTrue((sdk_out / req).is_file(), f"Missing installed SDK file: {req}")
             self.assertTrue((game_root / "rts_template" / "RtsStarterScene.tscn").is_file(), "Missing installed rts_template/RtsStarterScene.tscn")
             self.assertTrue((game_root / "rts_template" / "RtsGameRoot.gd").is_file(), "Missing installed rts_template/RtsGameRoot.gd")
+            self.assertTrue((game_root / "rts_template" / "RtsFlowField.gd").is_file(), "Missing installed rts_template/RtsFlowField.gd")
+            self.assertTrue((game_root / "rts_template" / "maps" / "skirmish_valley.vsmap.json").is_file(), "Missing installed rts_template/maps/skirmish_valley.vsmap.json")
+            self.assertTrue((game_root / "assets" / "pine_tree.vsvox").is_file(), "Missing installed assets/pine_tree.vsvox")
+            self.assertTrue((game_root / "assets" / "hover_skiff.vsvox").is_file(), "Missing installed assets/hover_skiff.vsvox")
             self.assertTrue((game_root / "project.godot").is_file(), "Missing auto-generated project.godot for --with-template")
             if shutil.which("godot") or Path("/usr/local/bin/godot").is_file():
                 gbin_tpl = shutil.which("godot") or "/usr/local/bin/godot"
