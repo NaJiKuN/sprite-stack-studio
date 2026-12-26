@@ -859,10 +859,13 @@ def _run_install_sdk(argv: list[str]) -> int:
         tpl_dst = game_root / "rts_template"
         if tpl_src.is_dir():
             tpl_dst.mkdir(parents=True, exist_ok=True)
-            for tf in sorted(tpl_src.iterdir()):
-                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn"}:
-                    shutil.copy2(tf, tpl_dst / tf.name)
-                    copied.append(f"../rts_template/{tf.name}")
+            for tf in sorted(tpl_src.rglob("*")):
+                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn", ".json"}:
+                    rel_t = tf.relative_to(tpl_src)
+                    dst_t = tpl_dst / rel_t
+                    dst_t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(tf, dst_t)
+                    copied.append(f"../rts_template/{str(rel_t).replace(chr(92), '/')}")
         assets_src = STUDIO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
         assets_dst = game_root / "assets"
         if assets_src.is_dir():
@@ -1499,9 +1502,7 @@ def _run_export_aseprite(argv: list[str]) -> int:
 
 def _run_validate_asset(argv: list[str]) -> int:
     """Automated QA gate (`cli.py validate-asset <file.vsvox> [--role infantry|vehicle|aircraft|building]`)."""
-    import numpy as np
-    from engine import csg_voxel as engine_csg
-    from engine import vsvox as engine_vsvox
+    from engine import roster_builder as engine_roster
 
     parser = argparse.ArgumentParser(
         prog="cli.py validate-asset",
@@ -1517,194 +1518,127 @@ def _run_validate_asset(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true", help="Output compact machine-readable JSON only")
     args = parser.parse_args(argv)
 
-    p = Path(args.vsvox_file).expanduser().resolve()
-    if not p.is_file():
-        err = {"ok": False, "file": str(p), "errors": [f"File not found: {p}"], "warnings": []}
+    report = engine_roster.validate_vsvox_file(args.vsvox_file, role=args.role)
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
+def _run_build_roster(argv: list[str]) -> int:
+    from engine import roster_builder as engine_roster
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py build-roster",
+        description="Build, validate, and dual-atlas LRU audit a multi-faction vsroster/1 RTS roster.",
+    )
+    parser.add_argument("manifest", help="Path to vsroster/1 manifest JSON file")
+    parser.add_argument("--out", "-o", type=str, default=None, help="Output directory for built .vsvox + roster_report.json")
+    parser.add_argument("--force", action="store_true", help="Ignore SHA-256 incremental cache and rebuild all units")
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON report only")
+    args = parser.parse_args(argv)
+
+    try:
+        report = engine_roster.build_faction_roster(args.manifest, out_dir=args.out, force=bool(args.force))
+    except Exception as exc:
+        err = {"ok": False, "manifest": str(args.manifest), "errors": [str(exc)], "warnings": []}
         print(json.dumps(err, indent=2))
         return 1
 
-    t0 = time.perf_counter()
-    raw = p.read_bytes()
-    dec = engine_vsvox.decode_vsvox(raw, build_gpu_grids=True)
-    decode_ms = (time.perf_counter() - t0) * 1000.0
-
-    errors: list[str] = []
-    warnings: list[str] = []
-    role = str(args.role).lower()
-    parts = dec.get("parts") or []
-    part_ids = [str(pt.get("id", pt.get("part_id", ""))) for pt in parts]
-    part_id_set = set(part_ids)
-    sockets = dec.get("sockets") or []
-
-    if not parts:
-        errors.append("Asset contains 0 parts.")
-
-    total_skin = 0
-    max_dim = 0
-    floating_total = 0
-    has_rgba8 = False
-    caster_layers: set[int] = set()
-    material_ids_used: set[int] = set()
-    parts_report: list[dict[str, Any]] = []
-    max_frames = 1
-
-    # Objective MaterialLUT integrity check (16 x 4 finite entries)
-    mat_lut = dec.get("material_lut")
-    if mat_lut is not None:
-        mat_lut_arr = np.asarray(mat_lut, dtype=np.float32)
-        if mat_lut_arr.shape != (16, 4) or not np.isfinite(mat_lut_arr).all():
-            errors.append(f"Invalid material_lut shape/values: {mat_lut_arr.shape}.")
-
-    for pt in parts:
-        pid = str(pt.get("id", pt.get("part_id", "")))
-        occ = np.asarray(pt["occ"], dtype=bool)
-        Z, D, W = occ.shape
-        fc = int(pt.get("frame_count", 1))
-        max_frames = max(max_frames, fc)
-        max_dim = max(max_dim, W, D, Z)
-        if W < 1 or D < 1 or Z < 1 or max(W, D, Z) > 256:
-            errors.append(f"Part '{pid}' slab dimensions {[W, D, Z]} out of [1..256] bounds.")
-        if Z * fc > int(engine_vsvox.MAX_STACKED_Z):
-            errors.append(
-                f"Part '{pid}' stacked height Z*frames={Z * fc} exceeds MAX_STACKED_Z={engine_vsvox.MAX_STACKED_Z}."
-            )
-        if not occ.any():
-            errors.append(f"Part '{pid}' frame 0 occupancy is empty.")
-
-        sc = int(pt.get("total_skin_count", pt.get("skin_count", 0)))
-        total_skin += sc
-        if sc > 58000:
-            errors.append(f"Part '{pid}' skin_count={sc} exceeds 58,000 RG8 budget.")
-        gm = int(pt.get("grid_mode", 0))
-        if gm == 1:
-            has_rgba8 = True
-        cl = int(pt.get("caster_layer_default", 0))
-        caster_layers.add(cl)
-
-        # Objective material_id in 0..15 check across all stacked skin voxels
-        s1 = np.asarray(pt.get("skin_tex1_stacked_rgba", pt.get("skin_tex1_rgba", np.zeros((0, 4), dtype=np.uint8))), dtype=np.uint8)
-        if s1.size > 0:
-            mids = (s1[:, 3] >> 4).astype(np.int32)
-            if bool(((mids < 0) | (mids > 15)).any()):
-                errors.append(f"Part '{pid}' contains out-of-range material_id outside 0..15.")
-            material_ids_used.update(int(m) for m in np.unique(mids))
-
-        # 26-connected floating island check across frame 0 and extra_frames
-        flt = 0
-        if occ.any():
-            _, n_cc = engine_csg.label_connected_components_3d(occ, connectivity=26)
-            flt += max(0, n_cc - 1)
-        for fi_e, ef in enumerate(pt.get("extra_frames") or [], start=1):
-            ef_occ = np.asarray(ef.get("occ"), dtype=bool)
-            if ef_occ.any():
-                _, n_cc_e = engine_csg.label_connected_components_3d(ef_occ, connectivity=26)
-                if n_cc_e > 1:
-                    flt += n_cc_e - 1
-                    warnings.append(
-                        f"Part '{pid}' has {n_cc_e - 1} disconnected 26-connected component(s) on frame {fi_e}."
-                    )
-        floating_total += flt
-        if occ.any():
-            _, n_cc0 = engine_csg.label_connected_components_3d(occ, connectivity=26)
-            if n_cc0 > 1:
-                warnings.append(
-                    f"Part '{pid}' has {n_cc0 - 1} disconnected 26-connected component(s) on frame 0."
-                )
-        parts_report.append(
-            {
-                "id": pid,
-                "dims": [W, D, Z],
-                "frames": fc,
-                "skin_count": sc,
-                "grid_mode": "RGBA8" if gm == 1 else "RG8",
-                "caster_layer": cl,
-                "floating_components": flt,
-            }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        ab = report["atlas_budget"]
+        print(
+            f"[build-roster] {report['unit_count']} units (rebuilt={report['rebuilt']}, cached={report['cached']}) "
+            f"| imp_sb={ab['impostor_steady_sb']}/{ab['impostor_cap_sb']} (peak={ab['impostor_peak_sb']}) "
+            f"| shd_sb={ab['shadow_steady_sb']}/{ab['shadow_cap_sb']} (peak={ab['shadow_peak_sb']}) "
+            f"| ok={report['ok']} ({report['elapsed_ms']} ms)"
         )
+        for e in report["errors"]:
+            print(f"  [error] {e}", file=sys.stderr)
+    return 0 if report["ok"] else 1
 
-    # Objective socket validation (unique non-empty id, valid parent_id, valid kind & finite offsets)
-    seen_sock_ids: set[str] = set()
-    valid_kinds = {"muzzle", "exhaust", "light", "custom"}
-    for si, s in enumerate(sockets):
-        sid = str(s.get("id", "")).strip()
-        spid = str(s.get("parent_id", "")).strip()
-        if not sid:
-            errors.append(f"Socket[{si}] is missing non-empty 'id'.")
-        elif sid in seen_sock_ids:
-            errors.append(f"Duplicate socket id '{sid}'.")
-        seen_sock_ids.add(sid)
-        if not spid or spid not in part_id_set:
-            errors.append(f"Socket '{sid or si}' references missing parent_id '{spid}' (valid: {part_ids}).")
-        skind = str(s.get("kind", "custom")).lower()
-        if skind not in valid_kinds:
-            errors.append(f"Socket '{sid or si}' has invalid kind '{skind}'.")
-        off_xy = s.get("local_offset_px", [0.0, 0.0])
-        if not isinstance(off_xy, (list, tuple)) or len(off_xy) < 2 or not all(
-            np.isfinite(float(v)) for v in (off_xy[0], off_xy[1], s.get("local_z_px", 0.0), s.get("yaw_deg", 0.0))
-        ):
-            errors.append(f"Socket '{sid or si}' has invalid/non-finite local offset or yaw.")
 
-    for sd in dec.get("socket_deltas") or []:
-        s_idx = int(sd.get("socket_idx", -1))
-        f_idx = int(sd.get("frame_idx", -1))
-        if s_idx < 0 or s_idx >= len(sockets):
-            errors.append(f"socket_delta references out-of-range socket_idx={s_idx}.")
-        if f_idx < 0 or f_idx >= max_frames:
-            errors.append(f"socket_delta references out-of-range frame_idx={f_idx} (max_frames={max_frames}).")
+def _run_generate_map(argv: list[str]) -> int:
+    from engine import map_builder as engine_map
 
-    if not bool(dec.get("has_precomputed_df", False)):
-        warnings.append("Asset was encoded without precomputed Chebyshev L-inf DF (re-encode with --precompute-df on).")
+    parser = argparse.ArgumentParser(
+        prog="cli.py generate-map",
+        description="Generate a deterministic Q22.10 multi-biome, multi-layer RTS map (vsmap/1).",
+    )
+    parser.add_argument("--biome", choices=sorted(engine_map.BIOME_CONFIGS.keys()), default="temperate")
+    parser.add_argument("--players", type=int, default=2, help="Number of players (2..8)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
+    parser.add_argument("--name", type=str, default=None, help="Map name (defaults to <biome>_<players>p)")
+    parser.add_argument("--grid", type=int, default=129, help="Odd vertex grid width/depth (33..513, default 129)")
+    parser.add_argument("--cell-size", type=float, default=8.0, help="Voxel cell size (default 8.0)")
+    parser.add_argument("--splat-size", type=int, default=128, help="Splatmap RGBA8 resolution (default 128)")
+    parser.add_argument("--out", "-o", type=str, required=True, help="Output .vsmap.json path")
+    parser.add_argument("--json", action="store_true", help="Print compact validation JSON summary")
+    args = parser.parse_args(argv)
 
-    if total_skin > 58000 and role != "building":
-        errors.append(f"Asset total_skin={total_skin} exceeds 58,000 RG8 budget.")
+    map_name = args.name or f"{args.biome}_{args.players}p"
+    t0 = time.perf_counter()
+    mdata = engine_map.generate_rts_map(
+        name=map_name,
+        biome=args.biome,
+        players=args.players,
+        seed=args.seed,
+        grid_w=args.grid,
+        grid_d=args.grid,
+        cell_size=args.cell_size,
+        splat_size=args.splat_size,
+    )
+    val = engine_map.validate_rts_map(mdata)
+    out_path = engine_map.save_rts_map(mdata, args.out)
+    ms = (time.perf_counter() - t0) * 1000.0
+    val["file"] = str(out_path)
+    val["bytes"] = out_path.stat().st_size
+    val["elapsed_ms"] = round(ms, 2)
+    if args.json:
+        print(json.dumps(val, indent=2))
+    else:
+        print(
+            f"[generate-map] {map_name} ({args.biome}, {args.players}p, {args.grid}x{args.grid}) -> {out_path} "
+            f"({val['bytes'] / 1024.0:.2f} KB, ok={val['ok']}, mae={val['symmetry_mae_vox']}, "
+            f"fim_parity={val['q10_fim_parity_pct']}%, {ms:.1f} ms)"
+        )
+    return 0 if val["ok"] else 1
 
-    # Role-specific budget checks (objective structural bounds ONLY — no subjective Oklab brightness checks!)
-    if role == "infantry":
-        if max_dim > 28:
-            errors.append(f"Infantry max_dim={max_dim} exceeds 28 vox (breaks 32 px Slab Tier 4x capacity!).")
-        if total_skin > 8000:
-            warnings.append(f"Infantry total_skin={total_skin} is high for 32px slab infantry (<=8000 recommended).")
-    elif role == "vehicle":
-        if max_dim > 64:
-            errors.append(f"Vehicle max_dim={max_dim} exceeds 64 vox budget.")
-        if total_skin > 24000:
-            warnings.append(f"Vehicle total_skin={total_skin} exceeds 24,000 recommended budget.")
-    elif role == "aircraft":
-        if 1 not in caster_layers:
-            errors.append("Aircraft role requires at least one part with caster_layer_default == 1.")
-        if not bool(dec.get("has_true_underside", False)):
-            warnings.append("Aircraft lacks has_true_underside=True (won't reflect in 8/9 water reflections!).")
-    elif role == "building":
-        if total_skin > 58000:
-            errors.append(f"Building total_skin={total_skin} exceeds RG8 58,000 skin budget (promotes to 2x VRAM RGBA8).")
-        if has_rgba8:
-            warnings.append("Building uses RGBA8 Grid3D instead of compact RG8.")
 
-    report = {
-        "ok": len(errors) == 0,
-        "file": str(p),
-        "role": role,
-        "bytes": len(raw),
-        "decode_ms": round(decode_ms, 2),
-        "part_count": len(parts),
-        "socket_count": len(sockets),
-        "clip_ids": [str(c.get("id", "")) for c in (dec.get("clips") or [])],
-        "max_dim": max_dim,
-        "total_skin_count": total_skin,
-        "material_ids_used": sorted(material_ids_used),
-        "has_true_underside": bool(dec.get("has_true_underside", False)),
-        "has_precomputed_df": bool(dec.get("has_precomputed_df", False)),
-        "floating_components": floating_total,
-        "parts": parts_report,
-        "errors": errors,
-        "warnings": warnings,
-    }
+def _run_validate_map(argv: list[str]) -> int:
+    from engine import map_builder as engine_map
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py validate-map",
+        description="Validate a vsmap/1 RTS map's RFC-1950 bounds, 2-layer Q10-FIM reachability, and symmetry.",
+    )
+    parser.add_argument("map_file", help="Path to .vsmap.json file")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON only")
+    args = parser.parse_args(argv)
+
+    p = Path(args.map_file).expanduser().resolve()
+    if not p.is_file():
+        print(json.dumps({"ok": False, "file": str(p), "errors": [f"File not found: {p}"], "warnings": []}, indent=2))
+        return 1
+    try:
+        mdata = engine_map.load_rts_map(p)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "file": str(p), "errors": [f"Invalid JSON: {exc}"], "warnings": []}, indent=2))
+        return 1
+    report = engine_map.validate_rts_map(mdata)
+    report["file"] = str(p)
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "generate-map":
+        return _run_generate_map(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "validate-map":
+        return _run_validate_map(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "build-roster":
+        return _run_build_roster(raw_argv[1:])
     if raw_argv and raw_argv[0] == "import-3d":
         return _run_import_3d(raw_argv[1:])
     if raw_argv and raw_argv[0] == "import-vox":
@@ -1757,7 +1691,10 @@ def main(argv: list[str] | None = None) -> int:
         "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
-        "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean]"
+        "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template]\n"
+        "  generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>\n"
+        "  validate-map <file.vsmap.json>\n"
+        "  build-roster <manifest.json> [--out <dir>] [--force] [--json]"
     )
     return 1
 

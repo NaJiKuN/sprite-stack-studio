@@ -23,9 +23,15 @@ signal height_field_updated(dirty_rect: Rect2i)
 @export var auto_generate_demo_hills: bool = true
 @export var water_level_z: float = -999.0
 
+const Q10_SCALE := 1024
+
 var heights: PackedFloat32Array = PackedFloat32Array()
+var heights_q10: PackedInt32Array = PackedInt32Array()
+var water_level_q10: int = -1022976
 var wet_mask: PackedByteArray = PackedByteArray()
 var wreck_mask: PackedByteArray = PackedByteArray()
+var splat_rgba8: PackedByteArray = PackedByteArray()
+var map_metadata: Dictionary = {}
 var _rg_cache: PackedFloat32Array = PackedFloat32Array()
 var world_half_w: float = 512.0
 var world_half_d: float = 512.0
@@ -124,13 +130,49 @@ static func _cleanup_gpu_rt(rd: RenderingDevice, state: Dictionary) -> void:
 	state["ready"] = false
 
 
+func get_terrain_version() -> int:
+	return _terrain_ver
+
+
+static func _isqrt64(n: int) -> int:
+	if n <= 0:
+		return 0
+	var x: int = n
+	var y: int = (x + 1) >> 1
+	while y < x:
+		x = y
+		y = (x + n / x) >> 1
+	return x
+
+
+func _sync_q10_from_float() -> void:
+	var n: int = heights.size()
+	if heights_q10.size() != n:
+		heights_q10.resize(n)
+	for i in range(n):
+		heights_q10[i] = int(round(heights[i] * float(Q10_SCALE)))
+	water_level_q10 = int(round(water_level_z * float(Q10_SCALE)))
+
+
+func _sync_float_from_q10() -> void:
+	var n: int = heights_q10.size()
+	if heights.size() != n:
+		heights.resize(n)
+	var inv_q10: float = 1.0 / float(Q10_SCALE)
+	for i in range(n):
+		heights[i] = float(heights_q10[i]) * inv_q10
+	water_level_z = float(water_level_q10) * inv_q10
+
+
 func _reset_auxiliary_masks() -> void:
 	var n: int = grid_w * grid_d
+	if heights_q10.size() != n and heights.size() == n:
+		_sync_q10_from_float()
 	wet_mask.resize(n)
 	wet_mask.fill(0)
 	wreck_mask.resize(n)
 	wreck_mask.fill(0)
-	if water_level_z > -900.0:
+	if water_level_q10 > -921600:
 		recompute_river_wet_mask(false)
 
 
@@ -175,6 +217,7 @@ func build_demo_terrain() -> void:
 					var w_out: float = clampf((dist_center - 170.0) / 80.0, 0.0, 1.0)
 					z += w_out * (4.5 * sin(wx * 0.022) * cos(wy * 0.020) + 4.5)
 			heights[iy * grid_w + ix] = z
+	_sync_q10_from_float()
 	_reset_auxiliary_masks()
 	_rebuild_rg_cache_full()
 	_terrain_ver += 1
@@ -194,6 +237,7 @@ func build_constant_slope(slope_x_deg: float, slope_y_deg: float) -> void:
 		for ix in range(grid_w):
 			var wx: float = float(ix) * cell_size - world_half_w
 			heights[iy * grid_w + ix] = wx * tx + wy * ty
+	_sync_q10_from_float()
 	_reset_auxiliary_masks()
 	_rebuild_rg_cache_full()
 	_terrain_ver += 1
@@ -215,25 +259,32 @@ func carve_river_channel(center_y: float = -96.0, half_width: float = 34.0, bed_
 					var bed_z: float = water_level_z - bed_depth * (t * t * (3.0 - 2.0 * t))
 					var idx: int = iy * grid_w + ix
 					heights[idx] = minf(heights[idx], bed_z)
+	_sync_q10_from_float()
+	_terrain_ver += 1
+	invalidate_hero_blocker()
 	recompute_river_wet_mask(true)
 
 
-## Set `water_level_z` and initialize `wet_mask` from all cells currently below `water_level_z`.
+## Set `water_level_z` and initialize `wet_mask` from all cells currently below `water_level_q10`.
 func set_water_level(z: float) -> void:
 	water_level_z = z
+	water_level_q10 = int(round(z * float(Q10_SCALE)))
+	_terrain_ver += 1
 	recompute_river_wet_mask(true)
 
 
-## Recompute initial `wet_mask` (`1` where `heights[i] < water_level_z`, else `0`).
+## Recompute initial `wet_mask` strictly from integer Q22.10 (`1` where `heights_q10[i] < water_level_q10`, else `0`).
 func recompute_river_wet_mask(sync_gpu: bool = true) -> void:
 	var n: int = grid_w * grid_d
+	if heights_q10.size() != n and heights.size() == n:
+		_sync_q10_from_float()
 	if wet_mask.size() != n:
 		wet_mask.resize(n)
-	if water_level_z <= -900.0:
+	if water_level_q10 <= -921600:
 		wet_mask.fill(0)
 	else:
 		for i in range(n):
-			wet_mask[i] = 1 if heights[i] < water_level_z else 0
+			wet_mask[i] = 1 if heights_q10[i] < water_level_q10 else 0
 	if sync_gpu:
 		_rebuild_rg_cache_full()
 		_sync_gpu_height_texture()
@@ -252,8 +303,11 @@ func set_height_grid(new_w: int, new_d: int, new_cell_size: float, new_heights: 
 	world_half_w = float(grid_w - 1) * cell_size * 0.5
 	world_half_d = float(grid_d - 1) * cell_size * 0.5
 	heights = new_heights.duplicate()
+	_sync_q10_from_float()
 	_reset_auxiliary_masks()
 	_rebuild_rg_cache_full()
+	_terrain_ver += 1
+	invalidate_hero_blocker()
 	rebuild_mesh()
 	return true
 
@@ -310,10 +364,14 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 			if rn < 1.0:
 				var bowl: float = pow(1.0 - rn * rn, 1.5)
 				heights[idx] = maxf(-56.0, heights[idx] - depth * bowl)
+				if heights_q10.size() == grid_w * grid_d:
+					heights_q10[idx] = int(round(heights[idx] * float(Q10_SCALE)))
 				_rg_cache[idx * 2] = heights[idx]
 			elif rim_height > 0.001:
 				var rim_u: float = (rn - 1.0) / 0.35
 				heights[idx] = minf(180.0, heights[idx] + rim_height * sin(PI * rim_u))
+				if heights_q10.size() == grid_w * grid_d:
+					heights_q10[idx] = int(round(heights[idx] * float(Q10_SCALE)))
 				_rg_cache[idx * 2] = heights[idx]
 				# Raised berm above water dries if previously wet
 				if water_level_z > -900.0 and heights[idx] >= water_level_z:
@@ -351,6 +409,7 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 
 	var dirty := Rect2i(ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
 	_terrain_ver += 1
+	invalidate_hero_blocker()
 	if _clipmap_mode:
 		# Coalesce multi-crater artillery salvos on large maps (513x513 = 2.1 MB) to <= 1 GPU upload/frame!
 		_height_dirty = true
@@ -358,6 +417,327 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 		_sync_gpu_height_texture()
 	height_field_updated.emit(dirty)
 	return {"vertex_deformed": true, "breached_water": breached_water, "dirty_rect": dirty}
+
+
+## Pure int64 Lockstep crater deformation (0 libm, 0 float) updating authoritative `heights_q10` FIRST,
+## then projecting `heights`, running integer wet_mask BFS, and respecting `_clipmap_mode`!
+func stamp_crater_q10(cx_q10: int, cy_q10: int, radius_q10: int, depth_q10: int, rim_q10: int = 1536) -> Dictionary:
+	var n: int = grid_w * grid_d
+	if n <= 0 or radius_q10 <= 0 or depth_q10 <= 0:
+		return {"vertex_deformed": false, "breached_water": false, "dirty_rect": Rect2i()}
+	if heights_q10.size() != n:
+		_sync_q10_from_float()
+	var cell_q10: int = maxi(1, int(round(cell_size * float(Q10_SCALE))))
+	if radius_q10 < ((cell_q10 * 7) >> 2):
+		return {"vertex_deformed": false, "breached_water": false, "dirty_rect": Rect2i()}
+
+	var half_w_q10: int = ((grid_w - 1) * cell_q10) >> 1
+	var half_d_q10: int = ((grid_d - 1) * cell_q10) >> 1
+	var outer_r: int = (radius_q10 * 1382) >> 10 # 1.35 * radius
+	var ix0: int = clampi((cx_q10 - outer_r + half_w_q10) / cell_q10, 0, grid_w - 1)
+	var ix1: int = clampi((cx_q10 + outer_r + half_w_q10 + cell_q10 - 1) / cell_q10, 0, grid_w - 1)
+	var iy0: int = clampi((cy_q10 - outer_r + half_d_q10) / cell_q10, 0, grid_d - 1)
+	var iy1: int = clampi((cy_q10 + outer_r + half_d_q10 + cell_q10 - 1) / cell_q10, 0, grid_d - 1)
+
+	var r2: int = radius_q10 * radius_q10
+	var outer_r2: int = outer_r * outer_r
+	var rim_span: int = maxi(1, outer_r - radius_q10)
+	var inv_q10: float = 1.0 / float(Q10_SCALE)
+	if _rg_cache.size() != n * 2:
+		_rebuild_rg_cache_full()
+
+	for iy in range(iy0, iy1 + 1):
+		var wy_q10: int = iy * cell_q10 - half_d_q10
+		var dy: int = wy_q10 - cy_q10
+		var dy2: int = dy * dy
+		var row_o: int = iy * grid_w
+		for ix in range(ix0, ix1 + 1):
+			var wx_q10: int = ix * cell_q10 - half_w_q10
+			var dx: int = wx_q10 - cx_q10
+			var d2: int = dx * dx + dy2
+			if d2 >= outer_r2:
+				continue
+			var idx: int = row_o + ix
+			if d2 < r2:
+				var u_q10: int = 1024 - ((d2 << 10) / r2)
+				var bowl_q10: int = (u_q10 * _isqrt64(u_q10 << 10)) >> 10
+				var h_new: int = maxi(-57344, heights_q10[idx] - ((depth_q10 * bowl_q10) >> 10))
+				heights_q10[idx] = h_new
+				var hf: float = float(h_new) * inv_q10
+				heights[idx] = hf
+				_rg_cache[idx * 2] = hf
+			elif rim_q10 > 0:
+				var dist_q10: int = _isqrt64(d2)
+				var rim_u: int = clampi(((dist_q10 - radius_q10) << 10) / rim_span, 0, 1024)
+				var arch_q10: int = (rim_u * (1024 - rim_u)) >> 8 # 4*u*(1-u) in [0..1024]
+				var h_new: int = mini(184320, heights_q10[idx] + ((rim_q10 * arch_q10) >> 10))
+				heights_q10[idx] = h_new
+				var hf: float = float(h_new) * inv_q10
+				heights[idx] = hf
+				_rg_cache[idx * 2] = hf
+				if water_level_q10 > -921600 and h_new >= water_level_q10:
+					wet_mask[idx] = 0
+					_rg_cache[idx * 2 + 1] = 0.0
+
+	var breached_water: bool = false
+	if water_level_q10 > -921600 and wet_mask.size() == n:
+		var bx0: int = maxi(0, ix0 - 1)
+		var bx1: int = mini(grid_w - 1, ix1 + 1)
+		var by0: int = maxi(0, iy0 - 1)
+		var by1: int = mini(grid_d - 1, iy1 + 1)
+		var qx: PackedInt32Array = PackedInt32Array()
+		var qy: PackedInt32Array = PackedInt32Array()
+		for iy in range(by0, by1 + 1):
+			var row_o: int = iy * grid_w
+			for ix in range(bx0, bx1 + 1):
+				var i0: int = row_o + ix
+				if wet_mask[i0] != 0 and heights_q10[i0] < water_level_q10:
+					qx.append(ix)
+					qy.append(iy)
+		var head: int = 0
+		const DX4 := [1, -1, 0, 0]
+		const DY4 := [0, 0, 1, -1]
+		while head < qx.size():
+			var cur_x: int = qx[head]
+			var cur_y: int = qy[head]
+			head += 1
+			for k in range(4):
+				var nx: int = cur_x + DX4[k]
+				var ny: int = cur_y + DY4[k]
+				if nx < 0 or nx >= grid_w or ny < 0 or ny >= grid_d:
+					continue
+				var nidx: int = ny * grid_w + nx
+				if wet_mask[nidx] == 0 and heights_q10[nidx] < water_level_q10:
+					wet_mask[nidx] = 1
+					_rg_cache[nidx * 2 + 1] = 1.0
+					breached_water = true
+					qx.append(nx)
+					qy.append(ny)
+
+	var dirty := Rect2i(ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
+	_terrain_ver += 1
+	invalidate_hero_blocker()
+	if _clipmap_mode:
+		_height_dirty = true
+	else:
+		_sync_gpu_height_texture()
+	height_field_updated.emit(dirty)
+	return {"vertex_deformed": true, "breached_water": breached_water, "dirty_rect": dirty}
+
+
+## Pure int64 Lockstep building pad flattening updating authoritative `heights_q10` FIRST.
+func flatten_footprint_q10(cx_q10: int, cy_q10: int, half_w_q10: int, half_d_q10: int, target_z_q10: int, blend_q10: int = 8192) -> Rect2i:
+	var n: int = grid_w * grid_d
+	if n <= 0 or half_w_q10 <= 0 or half_d_q10 <= 0:
+		return Rect2i()
+	if heights_q10.size() != n:
+		_sync_q10_from_float()
+	var cell_q10: int = maxi(1, int(round(cell_size * float(Q10_SCALE))))
+	var hw_world: int = ((grid_w - 1) * cell_q10) >> 1
+	var hd_world: int = ((grid_d - 1) * cell_q10) >> 1
+	var bq: int = maxi(0, blend_q10)
+	var ix0: int = clampi((cx_q10 - half_w_q10 - bq + hw_world) / cell_q10, 0, grid_w - 1)
+	var ix1: int = clampi((cx_q10 + half_w_q10 + bq + hw_world + cell_q10 - 1) / cell_q10, 0, grid_w - 1)
+	var iy0: int = clampi((cy_q10 - half_d_q10 - bq + hd_world) / cell_q10, 0, grid_d - 1)
+	var iy1: int = clampi((cy_q10 + half_d_q10 + bq + hd_world + cell_q10 - 1) / cell_q10, 0, grid_d - 1)
+	var inv_q10: float = 1.0 / float(Q10_SCALE)
+	if _rg_cache.size() != n * 2:
+		_rebuild_rg_cache_full()
+
+	for iy in range(iy0, iy1 + 1):
+		var wy_q10: int = iy * cell_q10 - hd_world
+		var oy: int = maxi(0, absi(wy_q10 - cy_q10) - half_d_q10)
+		var row_o: int = iy * grid_w
+		for ix in range(ix0, ix1 + 1):
+			var wx_q10: int = ix * cell_q10 - hw_world
+			var ox: int = maxi(0, absi(wx_q10 - cx_q10) - half_w_q10)
+			var dist_out: int = maxi(ox, oy)
+			if dist_out > bq:
+				continue
+			var idx: int = row_o + ix
+			var h_new: int = target_z_q10
+			if dist_out > 0 and bq > 0:
+				var t_q10: int = clampi(((bq - dist_out) << 10) / bq, 0, 1024)
+				h_new = heights_q10[idx] + (((target_z_q10 - heights_q10[idx]) * t_q10) >> 10)
+			heights_q10[idx] = h_new
+			var hf: float = float(h_new) * inv_q10
+			heights[idx] = hf
+			_rg_cache[idx * 2] = hf
+			if water_level_q10 > -921600 and h_new >= water_level_q10:
+				wet_mask[idx] = 0
+				_rg_cache[idx * 2 + 1] = 0.0
+
+	var dirty := Rect2i(ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
+	_terrain_ver += 1
+	invalidate_hero_blocker()
+	if _clipmap_mode:
+		_height_dirty = true
+	else:
+		_sync_gpu_height_texture()
+	height_field_updated.emit(dirty)
+	return dirty
+
+
+## Save authoritative `vsmap/1` JSON (`<i4` Q22.10 heights + RGBA8 splatmap + platforms).
+func save_map(path: String) -> bool:
+	var n: int = grid_w * grid_d
+	if n <= 0:
+		return false
+	if heights_q10.size() != n:
+		_sync_q10_from_float()
+	var spb := StreamPeerBuffer.new()
+	spb.big_endian = false
+	for i in range(n):
+		spb.put_32(heights_q10[i])
+	var raw_h: PackedByteArray = spb.data_array
+	var comp_h: PackedByteArray = raw_h.compress(FileAccess.COMPRESSION_DEFLATE)
+	var h_b64: String = Marshalls.raw_to_base64(comp_h)
+
+	if splat_rgba8.size() != _splat_size * _splat_size * 4:
+		_ensure_splat_image(_splat_size)
+		splat_rgba8 = _splat_img.get_data()
+	var comp_s: PackedByteArray = splat_rgba8.compress(FileAccess.COMPRESSION_DEFLATE)
+	var s_b64: String = Marshalls.raw_to_base64(comp_s)
+
+	var out_dict: Dictionary = map_metadata.duplicate(true)
+	out_dict["schema"] = "vsmap/1"
+	out_dict["grid_w"] = grid_w
+	out_dict["grid_d"] = grid_d
+	out_dict["cell_size_q10"] = int(round(cell_size * float(Q10_SCALE)))
+	out_dict["water_level_q10"] = water_level_q10
+	out_dict["heights_q10_bytes"] = raw_h.size()
+	out_dict["heights_q10_i32_zlib_b64"] = h_b64
+	out_dict["splat_size"] = _splat_size
+	out_dict["splat_rgba8_bytes"] = splat_rgba8.size()
+	out_dict["splat_rgba8_zlib_b64"] = s_b64
+	out_dict["biome_colors"] = {
+		"c0": [biome_c0.x, biome_c0.y, biome_c0.z],
+		"c1": [biome_c1.x, biome_c1.y, biome_c1.z],
+		"c2": [biome_c2.x, biome_c2.y, biome_c2.z],
+		"c3": [biome_c3.x, biome_c3.y, biome_c3.z],
+	}
+
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_string(JSON.stringify(out_dict))
+	f.close()
+	return true
+
+
+## Load authoritative `vsmap/1` JSON with RFC-1950 Base64 bounds, `decompress_dynamic(expected + 1)`
+## truncation/oversize detection, and explicit Little-Endian signed `spb.get_32()`.
+func load_map(path: String) -> Dictionary:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {"ok": false, "error": "Failed to open map file: %s" % path}
+	var txt: String = f.get_as_text()
+	f.close()
+	var parsed = JSON.parse_string(txt)
+	if not (parsed is Dictionary):
+		return {"ok": false, "error": "Invalid JSON object in map file: %s" % path}
+	return load_map_dict(parsed as Dictionary)
+
+
+func load_map_dict(data: Dictionary) -> Dictionary:
+	if str(data.get("schema", "")) != "vsmap/1":
+		return {"ok": false, "error": "Unsupported map schema: %s" % str(data.get("schema", ""))}
+	var gw: int = int(data.get("grid_w", 0))
+	var gd: int = int(data.get("grid_d", 0))
+	if gw < 2 or gd < 2 or gw > 513 or gd > 513:
+		return {"ok": false, "error": "grid_w/grid_d out of bounds [2..513]: %dx%d" % [gw, gd]}
+	var c_q10: int = int(data.get("cell_size_q10", 0))
+	if c_q10 <= 0:
+		return {"ok": false, "error": "Invalid cell_size_q10: %d" % c_q10}
+	var s_sz: int = int(data.get("splat_size", 0))
+	if s_sz < 16 or s_sz > 512:
+		return {"ok": false, "error": "splat_size out of bounds [16..512]: %d" % s_sz}
+
+	var expected_h: int = gw * gd * 4
+	if int(data.get("heights_q10_bytes", -1)) != expected_h:
+		return {"ok": false, "error": "heights_q10_bytes mismatch"}
+	var h_b64: String = str(data.get("heights_q10_i32_zlib_b64", ""))
+	var max_zlib_h: int = expected_h + (expected_h >> 12) + (expected_h >> 14) + 32
+	var max_b64_h: int = ((max_zlib_h + 2) / 3) * 4 + 16
+	if h_b64.is_empty() or h_b64.length() > max_b64_h:
+		return {"ok": false, "error": "heights Base64 length exceeds RFC-1950 cap (%d > %d)" % [h_b64.length(), max_b64_h]}
+	var comp_h: PackedByteArray = Marshalls.base64_to_raw(h_b64)
+	if comp_h.is_empty() or comp_h.size() > max_zlib_h:
+		return {"ok": false, "error": "Compressed heights size invalid (%d)" % comp_h.size()}
+	var raw_h: PackedByteArray = comp_h.decompress_dynamic(expected_h + 1, FileAccess.COMPRESSION_DEFLATE)
+	if raw_h.size() != expected_h:
+		return {"ok": false, "error": "Decompressed heights byte count mismatch (got %d, expected %d)" % [raw_h.size(), expected_h]}
+
+	var expected_s: int = s_sz * s_sz * 4
+	if int(data.get("splat_rgba8_bytes", -1)) != expected_s:
+		return {"ok": false, "error": "splat_rgba8_bytes mismatch"}
+	var s_b64: String = str(data.get("splat_rgba8_zlib_b64", ""))
+	var max_zlib_s: int = expected_s + (expected_s >> 12) + (expected_s >> 14) + 32
+	var max_b64_s: int = ((max_zlib_s + 2) / 3) * 4 + 16
+	if s_b64.is_empty() or s_b64.length() > max_b64_s:
+		return {"ok": false, "error": "splat Base64 length exceeds RFC-1950 cap"}
+	var comp_s: PackedByteArray = Marshalls.base64_to_raw(s_b64)
+	if comp_s.is_empty() or comp_s.size() > max_zlib_s:
+		return {"ok": false, "error": "Compressed splat size invalid"}
+	var raw_s: PackedByteArray = comp_s.decompress_dynamic(expected_s + 1, FileAccess.COMPRESSION_DEFLATE)
+	if raw_s.size() != expected_s:
+		return {"ok": false, "error": "Decompressed splat byte count mismatch (got %d, expected %d)" % [raw_s.size(), expected_s]}
+
+	# All validations passed — now commit atomically to terrain state!
+	var new_hq10 := PackedInt32Array()
+	new_hq10.resize(gw * gd)
+	var spb := StreamPeerBuffer.new()
+	spb.big_endian = false
+	spb.data_array = raw_h
+	for i in range(gw * gd):
+		new_hq10[i] = spb.get_32()
+
+	grid_w = gw
+	grid_d = gd
+	cell_size = float(c_q10) / float(Q10_SCALE)
+	world_half_w = float(grid_w - 1) * cell_size * 0.5
+	world_half_d = float(grid_d - 1) * cell_size * 0.5
+	heights_q10 = new_hq10
+	water_level_q10 = int(data.get("water_level_q10", -1022976))
+	_sync_float_from_q10()
+
+	_splat_size = s_sz
+	splat_rgba8 = raw_s.duplicate()
+	_splat_img = Image.create_from_data(_splat_size, _splat_size, false, Image.FORMAT_RGBA8, splat_rgba8)
+	_splat_tex = ImageTexture.create_from_image(_splat_img)
+	_has_splat_map = true
+
+	var bcols = data.get("biome_colors", {})
+	if bcols is Dictionary:
+		if bcols.has("c0"): var a0: Array = bcols["c0"]; biome_c0 = Vector3(float(a0[0]), float(a0[1]), float(a0[2]))
+		if bcols.has("c1"): var a1: Array = bcols["c1"]; biome_c1 = Vector3(float(a1[0]), float(a1[1]), float(a1[2]))
+		if bcols.has("c2"): var a2: Array = bcols["c2"]; biome_c2 = Vector3(float(a2[0]), float(a2[1]), float(a2[2]))
+		if bcols.has("c3"): var a3: Array = bcols["c3"]; biome_c3 = Vector3(float(a3[0]), float(a3[1]), float(a3[2]))
+
+	clear_platforms()
+	var plats_raw = data.get("platforms", [])
+	if plats_raw is Array:
+		var inv_q10: float = 1.0 / float(Q10_SCALE)
+		for p_raw in plats_raw:
+			if p_raw is Dictionary:
+				var pd: Dictionary = p_raw
+				add_platform({
+					"id": str(pd.get("id", "plat_%d" % _platform_seq)),
+					"min_xy": Vector2(float(int(pd.get("min_x_q10", 0))) * inv_q10, float(int(pd.get("min_y_q10", 0))) * inv_q10),
+					"max_xy": Vector2(float(int(pd.get("max_x_q10", 0))) * inv_q10, float(int(pd.get("max_y_q10", 0))) * inv_q10),
+					"deck_z": float(int(pd.get("deck_z_q10", 24576))) * inv_q10,
+					"ramp_len": float(int(pd.get("ramp_len_q10", 0))) * inv_q10,
+					"ramp_axis": str(pd.get("ramp_axis", "x")),
+					"is_overhang": bool(pd.get("is_overhang", true)),
+				})
+
+	map_metadata = data.duplicate(true)
+	_reset_auxiliary_masks()
+	_rebuild_rg_cache_full()
+	_terrain_ver += 1
+	invalidate_hero_blocker()
+	rebuild_mesh()
+	return {"ok": true, "map": map_metadata}
 
 
 ## Register a settled 6-DOF wreck footprint into the ref-counted tactical cover/obstacle mask (0..255).
@@ -377,6 +757,7 @@ func register_wreck_footprint(world_xy: Vector2, radius: float = 10.0) -> void:
 			if Vector2(wx - world_xy.x, wy - world_xy.y).length_squared() <= r2:
 				var idx: int = iy * grid_w + ix
 				wreck_mask[idx] = mini(255, int(wreck_mask[idx]) + 1)
+	_terrain_ver += 1
 
 
 ## Unregister a previously registered settled wreck footprint (exact ref-count decrement -> 0 orphan obstacles!).
@@ -395,6 +776,7 @@ func unregister_wreck_footprint(world_xy: Vector2, radius: float = 10.0) -> void
 			if Vector2(wx - world_xy.x, wy - world_xy.y).length_squared() <= r2:
 				var idx: int = iy * grid_w + ix
 				wreck_mask[idx] = maxi(0, int(wreck_mask[idx]) - 1)
+	_terrain_ver += 1
 
 
 ## Strictly O(1) bilinear height sample in VoxelStack Z-up world coordinates (matches GLSL bit-for-bit!).
@@ -509,8 +891,10 @@ func add_platform(spec: Dictionary) -> String:
 	for i in range(platforms.size()):
 		if str(platforms[i]["id"]) == pid:
 			platforms[i] = entry
+			_terrain_ver += 1
 			return pid
 	platforms.append(entry)
+	_terrain_ver += 1
 	return pid
 
 
@@ -518,12 +902,14 @@ func remove_platform(platform_id: String) -> bool:
 	for i in range(platforms.size()):
 		if str(platforms[i]["id"]) == platform_id:
 			platforms.remove_at(i)
+			_terrain_ver += 1
 			return true
 	return false
 
 
 func clear_platforms() -> void:
 	platforms.clear()
+	_terrain_ver += 1
 
 
 func get_platforms() -> Array[Dictionary]:
@@ -865,6 +1251,7 @@ func _ensure_splat_image(res: int = 128) -> void:
 	_splat_size = clampi(res, 64, 512)
 	_splat_img = Image.create(_splat_size, _splat_size, false, Image.FORMAT_RGBA8)
 	_splat_img.fill(Color(1.0, 0.0, 0.0, 0.0))
+	splat_rgba8 = _splat_img.get_data()
 	_splat_tex = ImageTexture.create_from_image(_splat_img)
 	_has_splat_map = true
 
@@ -921,6 +1308,7 @@ func paint_biome_circle(world_xy: Vector2, radius: float, channel: int, strength
 					vals[ci] = lerpf(vals[ci], 0.0, w)
 			var sum_v: float = maxf(1e-4, vals[0] + vals[1] + vals[2] + vals[3])
 			_splat_img.set_pixel(px, py, Color(vals[0] / sum_v, vals[1] / sum_v, vals[2] / sum_v, vals[3] / sum_v))
+	splat_rgba8 = _splat_img.get_data()
 	_splat_tex.update(_splat_img)
 
 
@@ -964,6 +1352,7 @@ func paint_road_polyline(points_vs: PackedVector2Array, half_width: float = 12.0
 					var na: float = lerpf(cur.a, 0.0, w)
 					var sv: float = maxf(1e-4, nr + ng + nb + na)
 					_splat_img.set_pixel(px, py, Color(nr / sv, ng / sv, nb / sv, na / sv))
+	splat_rgba8 = _splat_img.get_data()
 	_splat_tex.update(_splat_img)
 
 

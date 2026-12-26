@@ -1,232 +1,1221 @@
 @tool
 extends RefCounted
 
-## VoxelStack Studio v1.4.2 — Canonical RTS Unit & Squad Simulation (`RtsUnitSim.gd`)
+## VoxelStack Studio v1.5.2 — Pure-int64 Lockstep RTS Simulation (`RtsUnitSim.gd`)
 ##
-## Strictly kinematic (`1/60 s` lockstep-friendly, ZERO RigidBody3D!) driving Grizzly tanks via
-## `ChassisSpringODE`, volumetric `trooper` infantry, factorized `mech_walker`, hovering `gunship`,
-## static `power_factory`, and FOW-gated enemy targets.
+## Strictly zero `float` simulation state, zero `libm`, zero `ChassisSpringODE` residue!
+## - Single authoritative timebase: `step_fixed_units(dt_units)` / `step_fixed_tick()` (`LCM = 7200`, `FIXED_TICK_UNITS = 120`).
+## - Drives `RtsFlowField` (`SP-RFF + Q10-FIM + Dual-Slab 3D Shadowcasting + K<=12 DDA + Q10-CBO + Fused Q10-VSC`).
+## - Runs `Q10-VFC` (O(U) Intrusive Spatial Hash + Predictive TTC + Live `span_dir` Bridge Zipper-Merge) & `Q10-ACL`.
+## - Enforces combined `(slope + spring_tilt) <= +-7.8 deg` OPRT-8 clamp (100% IMPOSTOR), per-clip `shadow_frame_idx`,
+##   and full frozen fire snapshots (`part_poses`, `recoil=0`) strictly one-way to render `_process()`.
 
-var _ChassisSpringODE: GDScript = null
+const _RtsFlowField := preload("RtsFlowField.gd")
+
+const Q10 := 1024
+const BAM_MOD := 4096
+const LCM_UNITS_PER_SEC := 7200
+const FIXED_TICK_UNITS := 120 # 60 Hz authoritative fixed tick
+const MAX_TILT_BAM := 88 # 88 / 4096 * 360 = 7.734 deg <= 7.8 deg < 8.0 deg OPRT-8!
+const TTC_LOOK_Q10 := 410 # ~0.40 s predictive avoidance lookahead
+const MAX_UNITS := 512
+
+var flow: _RtsFlowField = null
+var _terrain_ref: Node = null
 var units: Array[Dictionary] = []
-var sim_time: float = 0.0
-var move_marker_xy: Vector2 = Vector2.ZERO
-var move_marker_ttl: float = 0.0
+var static_props: Array[Dictionary] = [] # bridge_arch visuals & pine_tree IHES props
+var _next_uid: int = 1
+var sim_tick: int = 0
+var _accum_units: int = 0
+
+var move_marker_x_q10: int = 0
+var move_marker_y_q10: int = 0
+var move_marker_ticks: int = 0
+
+# Q10-VFC Intrusive 128x128 Spatial Hash (33 KB, 0 dynamic alloc, ascending unit_id order!)
+var _cell_head_i16: PackedInt32Array = PackedInt32Array()
+var _unit_next_i16: PackedInt32Array = PackedInt32Array()
+var _hash_touched: PackedInt32Array = PackedInt32Array()
+var _span_dir: PackedInt32Array = PackedInt32Array()
+var _span_unit_count: PackedInt32Array = PackedInt32Array()
+var _span_units: Array = [] # Array[PackedInt32Array] of unit indices per bridge span (O(1) Zipper-Merge!)
+var _vis_dedup: Dictionary = {}
+
+# One-way Sim -> Render event queues (drained strictly inside `_process()`)
+var pending_vfx_events: Array[Dictionary] = []
+var pending_carve_events: Array[Dictionary] = []
+var pending_env_events: Array[Dictionary] = []
+
+# Per-clip animation tables (matching trooper.vsvox.json & mech_walker.vsvox.json verbatim!)
+const CLIP_TABLES := {
+	"trooper": {
+		"idle": {"start": 0, "count": 2, "ticks_per_frame": 15, "loop": true, "shadow_stride": 2},
+		"walk": {"start": 2, "count": 6, "ticks_per_frame": 6, "loop": true, "shadow_stride": 2},
+		"fire": {"start": 8, "count": 4, "ticks_per_frame": 6, "loop": true, "shadow_stride": 1},
+		"die":  {"start": 12, "count": 4, "ticks_per_frame": 8, "loop": false, "shadow_stride": 1},
+	},
+	"mech_walker": {
+		"walk": {"start": 0, "count": 6, "ticks_per_frame": 7, "loop": true, "shadow_stride": 2},
+		"idle": {"start": 0, "count": 1, "ticks_per_frame": 30, "loop": true, "shadow_stride": 1},
+	},
+}
 
 
-func init_sim(sdk_dir: String, terrain: Node) -> void:
-	_ChassisSpringODE = load(sdk_dir.path_join("ChassisSpringODE.gd"))
+func _ensure_vfc_buffers() -> void:
+	if _cell_head_i16.size() != _RtsFlowField.GRID_CELLS:
+		_cell_head_i16.resize(_RtsFlowField.GRID_CELLS)
+		_cell_head_i16.fill(-1)
+	if _unit_next_i16.size() != MAX_UNITS:
+		_unit_next_i16.resize(MAX_UNITS)
+		_unit_next_i16.fill(-1)
+
+
+func init_empty_sim(terrain: Node, map_data: Dictionary = {}) -> void:
+	_ensure_vfc_buffers()
+	_terrain_ref = terrain
+	flow = _RtsFlowField.new()
+	flow.init_from_terrain(terrain, map_data)
 	units.clear()
-	sim_time = 0.0
+	static_props.clear()
+	pending_vfx_events.clear()
+	pending_carve_events.clear()
+	pending_env_events.clear()
+	_next_uid = 1
+	sim_tick = 0
+	_accum_units = 0
+	move_marker_ticks = 0
 
-	# 1. Friendly Base Factory
-	var f_z: float = float(terrain.call("sample_height", -110.0, 72.0)) if terrain != null else 2.0
-	units.append({
-		"id": "ally_factory", "asset_id": "power_factory", "team": "friendly",
-		"pos_vs": Vector3(-110.0, 72.0, f_z - 1.5), "yaw_rad": 0.0,
-		"is_static_building": true, "hp": 1000.0, "max_hp": 1000.0,
-		"selected": false, "vision_r": 160.0, "range_r": 0.0,
-	})
+	var n_spans: int = maxi(1, flow.platforms_q10.size())
+	_span_dir.resize(n_spans); _span_dir.fill(0)
+	_span_unit_count.resize(n_spans); _span_unit_count.fill(0)
+	_span_units.clear()
+	for _si in range(n_spans):
+		_span_units.append(PackedInt32Array())
 
-	# 2. Friendly Heavy Grizzly Tanks (ChassisSpringODE)
-	var tank_spawns := [Vector2(-38.0, 26.0), Vector2(-12.0, -8.0), Vector2(24.0, 18.0)]
-	for i in range(tank_spawns.size()):
-		var p2: Vector2 = tank_spawns[i]
-		var ode = _ChassisSpringODE.new()
-		ode.pos_xy = p2
-		ode.hull_yaw_rad = deg_to_rad(-20.0 + float(i) * 18.0)
-		ode.ground_z = float(terrain.call("sample_height", p2.x, p2.y)) if terrain != null else 2.0
-		units.append({
-			"id": "ally_tank_%d" % i, "asset_id": "grizzly", "team": "friendly",
-			"ode": ode, "target_xy": p2, "speed": 36.0,
-			"hp": 320.0, "max_hp": 320.0, "selected": (i == 0),
-			"stealth_dither": 0.48 if i == 2 else 0.0,
-			"hit_flash": 0.0, "vision_r": 135.0, "range_r": 78.0,
+	# Register static bridge visuals & IHES pine props from map metadata
+	var inv_q10: float = 1.0 / float(Q10)
+	for sp in flow.platforms_q10:
+		static_props.append({
+			"id": str(sp["id"]),
+			"asset_id": "bridge_arch",
+			"pos_vs": Vector3(float(int(sp["pos_x_q10"])) * inv_q10, float(int(sp["pos_y_q10"])) * inv_q10, float(int(sp["pos_z_q10"])) * inv_q10),
+			"quat_vs": Quaternion(Vector3(0.0, 0.0, 1.0), 0.0 if int(sp["axis"]) == 0 else PI * 0.5),
+			"scale": float(int(sp["scale_q10"])) * inv_q10,
+			"is_static_building": true,
+			"is_overhang": true,
+			"caster_layer": 0,
 		})
+	var meta: Dictionary = map_data
+	if meta.is_empty() and terrain != null and terrain.get("map_metadata") is Dictionary:
+		meta = terrain.get("map_metadata")
+	var raw_props = meta.get("props", [])
+	if raw_props is Array:
+		for pr in raw_props:
+			if pr is Dictionary:
+				var pd: Dictionary = pr
+				var px_q10: int = int(pd.get("x_q10", 0))
+				var py_q10: int = int(pd.get("y_q10", 0))
+				var pz_q10: int = flow.sample_terrain_z_q10(px_q10, py_q10)
+				static_props.append({
+					"id": str(pd.get("id", "prop")),
+					"asset_id": str(pd.get("asset_id", "pine_tree")),
+					"pos_vs": Vector3(float(px_q10) * inv_q10, float(py_q10) * inv_q10, float(pz_q10) * inv_q10),
+					"quat_vs": Quaternion(Vector3(0.0, 0.0, 1.0), float(int(pd.get("yaw_bam", 0))) * (TAU / 4096.0)),
+					"is_elastic_prop": bool(pd.get("is_elastic_prop", true)),
+					"elastic_flex": 5 if bool(pd.get("is_elastic_prop", true)) else 0,
+					"is_static_building": false,
+					"caster_layer": 0,
+				})
 
-	# 3. Friendly Infantry Squad (trooper.vsvox animated clips!)
+
+func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}) -> void:
+	init_empty_sim(terrain, map_data)
+
+	# 1. Friendly Base Factory on west plateau
+	spawn_unit_q10({
+		"id": "ally_factory", "asset_id": "power_factory", "faction": 0,
+		"x_q10": -204800, "y_q10": 65536, "is_static_building": true,
+		"hp_q10": 1024000, "vision_r_q10": 163840, "range_r_q10": 0, "group_id": 5,
+	})
+	# 2. Friendly Heavy Grizzly Tanks (pure int64 OPRT-8, ZERO ChassisSpringODE!)
+	var tank_xy := [[-143360, 28672], [-114688, -28672], [-86016, 28672]]
+	for i in range(tank_xy.size()):
+		spawn_unit_q10({
+			"id": "ally_tank_%d" % i, "asset_id": "grizzly", "faction": 0,
+			"x_q10": tank_xy[i][0], "y_q10": tank_xy[i][1], "yaw_bam": 0,
+			"speed_q10": 36864, "hp_q10": 327680, "selected": (i == 0),
+			"vision_r_q10": 147456, "range_r_q10": 81920, "group_id": 1,
+		})
+	# 3. Friendly Infantry Squad (trooper animated clips + per-clip shadow_stride)
 	for ti in range(4):
-		var tx: float = -54.0 + float(ti) * 14.0
-		var ty: float = -24.0
-		var tz: float = float(terrain.call("sample_height", tx, ty)) if terrain != null else 2.0
-		units.append({
-			"id": "ally_inf_%d" % ti, "asset_id": "trooper", "team": "friendly",
-			"pos_vs": Vector3(tx, ty, tz), "target_xy": Vector2(tx, ty), "yaw_rad": 0.25,
-			"speed": 22.0, "clip": "idle", "clip_time": float(ti) * 0.14,
-			"hp": 90.0, "max_hp": 90.0, "selected": false, "vision_r": 105.0, "range_r": 52.0,
+		spawn_unit_q10({
+			"id": "ally_inf_%d" % ti, "asset_id": "trooper", "faction": 0,
+			"x_q10": -122880 + ti * 14336, "y_q10": -65536, "yaw_bam": 256,
+			"speed_q10": 22528, "hp_q10": 92160, "vision_r_q10": 114688, "range_r_q10": 57344,
+			"use_stealth": true, "group_id": 2,
 		})
-
 	# 4. Friendly Factorized Mech Walker
-	var mx: float = 52.0; var my: float = 46.0
-	var mz: float = float(terrain.call("sample_height", mx, my)) if terrain != null else 2.0
-	units.append({
-		"id": "ally_mech_0", "asset_id": "mech_walker", "team": "friendly",
-		"pos_vs": Vector3(mx, my, mz), "target_xy": Vector2(mx, my), "yaw_rad": -0.35,
-		"speed": 26.0, "clip": "walk", "clip_time": 0.0,
-		"hp": 420.0, "max_hp": 420.0, "selected": false, "vision_r": 140.0, "range_r": 88.0,
+	spawn_unit_q10({
+		"id": "ally_mech_0", "asset_id": "mech_walker", "faction": 0,
+		"x_q10": -98304, "y_q10": 73728, "yaw_bam": 3840,
+		"speed_q10": 26624, "hp_q10": 430080, "vision_r_q10": 147456, "range_r_q10": 90112, "group_id": 3,
+	})
+	# 5. Friendly Hover Skiff cruising central river channel (`X = 0`, under-bridge arch!)
+	spawn_unit_q10({
+		"id": "ally_skiff_0", "asset_id": "hover_skiff", "faction": 0,
+		"domain": _RtsFlowField.DOMAIN_AMPHIBIOUS,
+		"x_q10": 0, "y_q10": -73728, "yaw_bam": 1024,
+		"speed_q10": 43008, "hp_q10": 204800, "vision_r_q10": 147456, "range_r_q10": 73728,
+		"use_stealth": true, "group_id": 2,
+	})
+	# 6. Friendly Hovering Assault Gunship
+	spawn_unit_q10({
+		"id": "ally_gunship_0", "asset_id": "gunship", "faction": 0,
+		"domain": _RtsFlowField.DOMAIN_AIR, "caster_layer": 1,
+		"x_q10": 16384, "y_q10": -49152, "z_q10": 32768, "yaw_bam": 3700,
+		"speed_q10": 53248, "hp_q10": 266240, "vision_r_q10": 163840, "range_r_q10": 98304, "group_id": 4,
+	})
+	# 7. Enemy Front Tank & Distant Shroud Units
+	spawn_unit_q10({
+		"id": "enemy_tank_near", "asset_id": "grizzly", "faction": 1,
+		"x_q10": 106496, "y_q10": 28672, "yaw_bam": 2048,
+		"speed_q10": 36864, "hp_q10": 245760, "max_hp_q10": 327680,
+		"vision_r_q10": 139264, "range_r_q10": 81920, "status_tint": "cryo",
+	})
+	spawn_unit_q10({
+		"id": "enemy_tank_fog", "asset_id": "grizzly", "faction": 1,
+		"x_q10": 286720, "y_q10": 225280, "yaw_bam": 2048,
+		"speed_q10": 36864, "hp_q10": 327680, "vision_r_q10": 139264, "range_r_q10": 81920,
+	})
+	spawn_unit_q10({
+		"id": "enemy_factory", "asset_id": "power_factory", "faction": 1,
+		"x_q10": 262144, "y_q10": -65536, "is_static_building": true,
+		"hp_q10": 1024000, "vision_r_q10": 163840, "range_r_q10": 0,
 	})
 
-	# 5. Friendly Hovering Assault Gunship
-	units.append({
-		"id": "ally_gunship_0", "asset_id": "gunship", "team": "friendly",
-		"pos_vs": Vector3(8.0, -58.0, 28.0), "target_xy": Vector2(8.0, -58.0), "yaw_rad": -0.4,
-		"caster_layer": 1, "speed": 52.0, "hp": 260.0, "max_hp": 260.0,
-		"selected": false, "vision_r": 165.0, "range_r": 95.0,
-	})
+	refresh_all_vision_now()
 
-	# 6. Enemy Units (visible near front + hidden in distant FOW shroud!)
-	var ez0: float = float(terrain.call("sample_height", 112.0, 42.0)) if terrain != null else 2.0
-	units.append({
-		"id": "enemy_tank_near", "asset_id": "grizzly", "team": "enemy",
-		"pos_vs": Vector3(112.0, 42.0, ez0), "yaw_rad": deg_to_rad(155.0),
-		"hp": 240.0, "max_hp": 320.0, "damage_level": 0.35, "hit_flash": 0.0, "status_tint": "cryo",
-	})
-	var ez1: float = float(terrain.call("sample_height", 280.0, 220.0)) if terrain != null else 2.0
-	units.append({
-		"id": "enemy_tank_fog", "asset_id": "grizzly", "team": "enemy",
-		"pos_vs": Vector3(280.0, 220.0, ez1), "yaw_rad": deg_to_rad(180.0),
-		"hp": 320.0, "max_hp": 320.0, "damage_level": 0.0, "hit_flash": 0.0,
-	})
+
+func spawn_unit_q10(spec: Dictionary) -> int:
+	if units.size() >= MAX_UNITS:
+		return -1
+	var uid: int = _next_uid
+	_next_uid += 1
+	var faction: int = clampi(int(spec.get("faction", 0)), 0, 1)
+	var aid: String = str(spec.get("asset_id", "grizzly"))
+	var is_bld: bool = bool(spec.get("is_static_building", aid == "power_factory"))
+	var dom: int = int(spec.get("domain", _RtsFlowField.DOMAIN_AIR if aid == "gunship" else (_RtsFlowField.DOMAIN_AMPHIBIOUS if aid == "hover_skiff" else _RtsFlowField.DOMAIN_GROUND)))
+	var x_q10: int = int(spec.get("x_q10", 0))
+	var y_q10: int = int(spec.get("y_q10", 0))
+	var layer_i: int = int(spec.get("layer_id", 0))
+	var z_q10: int = int(spec.get("z_q10", -99999999))
+	if z_q10 <= -99999990:
+		if dom == _RtsFlowField.DOMAIN_AIR:
+			z_q10 = maxi(flow.sample_terrain_z_q10(x_q10, y_q10), flow.water_level_q10) + 32768
+		elif layer_i == 1:
+			var blut: int = flow.bridge_cell_lut_u16[flow.world_to_cell_y(y_q10) * flow.cw + flow.world_to_cell_x(x_q10)]
+			z_q10 = flow.bridge_deck_z_q10[blut] if blut >= 0 else flow.sample_terrain_z_q10(x_q10, y_q10)
+		else:
+			z_q10 = maxi(flow.sample_terrain_z_q10(x_q10, y_q10), flow.water_level_q10) if dom == _RtsFlowField.DOMAIN_AMPHIBIOUS else flow.sample_terrain_z_q10(x_q10, y_q10)
+
+	var max_hp: int = int(spec.get("max_hp_q10", spec.get("hp_q10", 327680)))
+	var hp: int = int(spec.get("hp_q10", max_hp))
+	var u := {
+		"uid": uid,
+		"id": str(spec.get("id", "u_%d" % uid)),
+		"asset_id": aid,
+		"faction": faction,
+		"team": "friendly" if faction == 0 else "enemy",
+		"domain": dom,
+		"is_static_building": is_bld,
+		"caster_layer": int(spec.get("caster_layer", 1 if dom == _RtsFlowField.DOMAIN_AIR else 0)),
+		"x_q10": x_q10, "y_q10": y_q10, "z_q10": z_q10,
+		"vx_q10": 0, "vy_q10": 0,
+		"tx_q10": int(spec.get("tx_q10", x_q10)),
+		"ty_q10": int(spec.get("ty_q10", y_q10)),
+		"yaw_bam": int(spec.get("yaw_bam", 0)) & 4095,
+		"turret_bam": int(spec.get("yaw_bam", 0)) & 4095,
+		"layer_id": layer_i,
+		"layer_lock_ticks": 0,
+		"span_id": int(spec.get("span_id", -1)),
+		"hp_q10": hp, "max_hp_q10": max_hp,
+		"speed_q10": int(spec.get("speed_q10", 0 if is_bld else 32768)),
+		"vision_r_q10": int(spec.get("vision_r_q10", 131072)),
+		"range_r_q10": int(spec.get("range_r_q10", 0 if is_bld else 81920)),
+		"damage_q10": int(spec.get("damage_q10", 24576 if aid == "grizzly" else (12288 if aid == "trooper" else 20480))),
+		"reload_base_ticks": int(spec.get("reload_base_ticks", 45 if aid == "grizzly" else 24)),
+		"reload_ticks": 0,
+		"suppression_q10": 0,
+		"reveal_ticks": 0,
+		"hit_flash_ticks": 0,
+		"tilt_pitch_bam": 0, "tilt_roll_bam": 0,
+		"tilt_vp_q10": 0, "tilt_vr_q10": 0,
+		"anim_tick": (uid * 3) & 63,
+		"clip": "idle",
+		"selected": bool(spec.get("selected", false)),
+		"alive": true,
+		"use_stealth": bool(spec.get("use_stealth", aid == "trooper" or aid == "hover_skiff")),
+		"stealth_on": false,
+		"group_id": int(spec.get("group_id", 1)),
+		"restack_ticks": int(spec.get("restack_ticks", 0)),
+		"settle_ticks": 0,
+		"radius_q10": int(spec.get("radius_q10", 49152 if is_bld else (14336 if aid == "grizzly" else (6144 if aid == "trooper" else 11264)))),
+		"pos_vs": Vector3(float(x_q10) / float(Q10), float(y_q10) / float(Q10), float(z_q10) / float(Q10)),
+		"hp": float(hp) / float(Q10),
+		"max_hp": float(max_hp) / float(Q10),
+	}
+	if spec.has("status_tint"):
+		u["status_tint"] = spec["status_tint"]
+	units.append(u)
+
+	if is_bld and bool(spec.get("register_bricks", true)):
+		var b_half_q10: int = int(spec.get("footprint_half_q10", 40960))
+		flow.add_rect_obstacle_q10(x_q10, y_q10, b_half_q10, b_half_q10, true, 0x01FF) # 9 layers = 72 vox
+	return uid
+
+
+func _find_unit_by_uid(uid: int) -> Dictionary:
+	for u in units:
+		if int(u["uid"]) == uid:
+			return u
+	return {}
+
+
+# ==================== INTEGER-QUANTIZED PLAYER COMMANDS ====================
+func command_move_selected_q10(dest_x_q10: int, dest_y_q10: int) -> void:
+	var sel: Array[Dictionary] = []
+	for u in units:
+		if bool(u["alive"]) and bool(u["selected"]) and int(u["faction"]) == 0 and not bool(u["is_static_building"]):
+			sel.append(u)
+	if sel.is_empty():
+		return
+	# H-SFA Spiral Ring-Wave Formation Slots (<=12 ticks settle, zero jitter!)
+	var n: int = sel.size()
+	var cols: int = maxi(1, _RtsFlowField.isqrt_i64(n - 1) + 1)
+	var spacing_q10: int = 28672 # 28 vox
+	for i in range(n):
+		var col: int = i % cols
+		var row: int = i / cols
+		var ox: int = (col * 2 - (cols - 1)) * (spacing_q10 >> 1)
+		var oy: int = (row * 2 - ((n - 1) / cols)) * (spacing_q10 >> 1)
+		sel[i]["tx_q10"] = clampi(dest_x_q10 + ox, -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
+		sel[i]["ty_q10"] = clampi(dest_y_q10 + oy, -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
+		sel[i]["settle_ticks"] = 0
+	move_marker_x_q10 = dest_x_q10
+	move_marker_y_q10 = dest_y_q10
+	move_marker_ticks = 96
 
 
 func command_move_selected(dest_xy: Vector2) -> void:
-	var sel_u: Array[Dictionary] = []
-	for u in units:
-		if bool(u.get("selected", false)) and str(u.get("team", "")) == "friendly" and not bool(u.get("is_static_building", false)):
-			sel_u.append(u)
-	if sel_u.is_empty():
+	command_move_selected_q10(int(round(dest_xy.x * float(Q10))), int(round(dest_xy.y * float(Q10))))
+
+
+func command_move_unit_q10(uid: int, dest_x_q10: int, dest_y_q10: int) -> void:
+	var u: Dictionary = _find_unit_by_uid(uid)
+	if u.is_empty() or not bool(u["alive"]) or bool(u["is_static_building"]):
 		return
-	var cols: int = maxi(1, int(ceil(sqrt(float(sel_u.size())))))
-	for i in range(sel_u.size()):
-		var ox: float = (float(i % cols) - 0.5 * float(cols - 1)) * 28.0
-		var oy: float = (float(i / cols) - 0.5 * float((sel_u.size() - 1) / cols)) * 28.0
-		sel_u[i]["target_xy"] = dest_xy + Vector2(ox, oy)
-	move_marker_xy = dest_xy
-	move_marker_ttl = 1.6
+	u["tx_q10"] = clampi(dest_x_q10, -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
+	u["ty_q10"] = clampi(dest_y_q10, -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
+	u["settle_ticks"] = 0
 
 
-func step(dt: float, terrain: Node, env: Node, fow: RefCounted) -> void:
-	sim_time += dt
-	if move_marker_ttl > 0.0:
-		move_marker_ttl = maxf(0.0, move_marker_ttl - dt)
-	var h_fn := Callable(terrain, "sample_height") if (terrain != null and terrain.has_method("sample_height")) else Callable()
-
-	if fow != null:
-		fow.call("begin_vision_update")
-
+func select_control_group(group_id: int) -> void:
 	for u in units:
-		if float(u.get("hit_flash", 0.0)) > 0.0:
-			u["hit_flash"] = maxf(0.0, float(u["hit_flash"]) - dt * 3.5)
+		u["selected"] = bool(u["alive"]) and int(u["faction"]) == 0 and int(u.get("group_id", 0)) == group_id
 
-		if u.has("ode") and u["ode"] != null:
-			var ode = u["ode"]
-			var tgt: Vector2 = u.get("target_xy", ode.pos_xy)
-			var delta: Vector2 = tgt - ode.pos_xy
-			var dist: float = delta.length()
-			if dist > 4.0:
-				var desired_yaw: float = atan2(-delta.x, delta.y)
-				ode.hull_yaw_rad = lerp_angle(ode.hull_yaw_rad, desired_yaw, clampf(dt * 4.5, 0.0, 1.0))
-				ode.fwd_speed = minf(float(u.get("speed", 36.0)), dist * 2.5)
-				var step_v: Vector2 = Vector2(-sin(ode.hull_yaw_rad), cos(ode.hull_yaw_rad)) * ode.fwd_speed * dt
-				ode.pos_xy += step_v
+
+func is_build_cell_valid_q10(cx_q10: int, cy_q10: int) -> bool:
+	return flow.is_build_cell_valid_q10(cx_q10, cy_q10)
+
+
+func place_building_q10(asset_id: String, cx_q10: int, cy_q10: int, faction: int = 0) -> int:
+	if not is_build_cell_valid_q10(cx_q10, cy_q10):
+		return -1
+	var target_z: int = flow.sample_terrain_z_q10(cx_q10, cy_q10)
+	if _terrain_ref != null and _terrain_ref.has_method("flatten_footprint_q10"):
+		var dirty: Rect2i = _terrain_ref.call("flatten_footprint_q10", cx_q10, cy_q10, 40960, 40960, target_z, 8192)
+		flow.on_terrain_mutated_rect(dirty, _terrain_ref)
+	return spawn_unit_q10({
+		"id": "bld_%d_%d" % [faction, _next_uid],
+		"asset_id": asset_id, "faction": faction,
+		"x_q10": cx_q10, "y_q10": cy_q10, "z_q10": target_z,
+		"is_static_building": true, "hp_q10": 1024000, "vision_r_q10": 163840, "range_r_q10": 0,
+		"restack_ticks": 45,
+	})
+
+
+# ==================== MUTATIONS & DIRECT TACTICAL PROBES ====================
+func stamp_crater_q10(cx_q10: int, cy_q10: int, r_q10: int, depth_q10: int, rim_q10: int = 1536, faction_src: int = 0) -> Dictionary:
+	var res := {"vertex_deformed": false, "breached_water": false, "dirty_rect": Rect2i()}
+	if _terrain_ref != null and _terrain_ref.has_method("stamp_crater_q10"):
+		res = _terrain_ref.call("stamp_crater_q10", cx_q10, cy_q10, r_q10, depth_q10, rim_q10)
+		if bool(res.get("vertex_deformed", false)):
+			flow.on_terrain_mutated_rect(res["dirty_rect"], _terrain_ref)
+	pending_env_events.append({
+		"kind": "crater_scorch", "x_q10": cx_q10, "y_q10": cy_q10, "r_q10": r_q10, "depth_q10": depth_q10, "faction": faction_src,
+	})
+	return res
+
+
+func carve_brick_sphere_q10(cx_q10: int, cy_q10: int, cz_q10: int, r_q10: int, entity_id: String = "") -> Dictionary:
+	var res: Dictionary = flow.carve_brick_sphere_q10(cx_q10, cy_q10, cz_q10, r_q10)
+	if not entity_id.is_empty():
+		pending_carve_events.append({
+			"entity_id": entity_id,
+			"x_q10": cx_q10, "y_q10": cy_q10, "z_q10": cz_q10, "r_q10": r_q10,
+		})
+	return res
+
+
+func detonate_blast_q10(cx_q10: int, cy_q10: int, layer: int, p0_q10: int, radius_cells: int = 6, faction_src: int = 0) -> void:
+	var gx: int = flow.world_to_cell_x(cx_q10)
+	var gy: int = flow.world_to_cell_y(cy_q10)
+	flow.propagate_blast_q10(gx, gy, layer, p0_q10, radius_cells, true, -1)
+	pending_vfx_events.append({
+		"kind": "shockwave",
+		"x_q10": cx_q10, "y_q10": cy_q10,
+		"z_q10": flow.sample_terrain_z_q10(cx_q10, cy_q10) if layer == 0 else 24576,
+		"radius_q10": mini(28672, radius_cells * 6144),
+		"faction": faction_src,
+	})
+
+
+func eval_cbo_probe_q10(src_cell: int, src_layer: int, dst_cell: int, dst_layer: int, p0_q10: int) -> int:
+	return flow.eval_cbo_probe_q10(src_cell, src_layer, dst_cell, dst_layer, p0_q10)
+
+
+func get_faction_cbo_hazard(faction: int, layer: int, cidx: int) -> int:
+	return flow.get_faction_cbo_hazard(faction, layer, cidx)
+
+
+func get_vsc_shadow_mask(layer: int, cidx: int) -> int:
+	if cidx < 0 or cidx >= _RtsFlowField.GRID_CELLS:
+		return 0
+	return int(flow.shadow_mask_u8[flow.flat_node_idx(layer, cidx)])
+
+
+func get_faction_known_conceal(faction: int, layer: int, cidx: int) -> int:
+	return flow.get_faction_known_conceal(faction, layer, cidx)
+
+
+func eval_vsc_detect_radius_q10(scout_uid: int, target_cell: int, target_layer: int) -> int:
+	var u: Dictionary = _find_unit_by_uid(scout_uid)
+	var base_r: int = int(u.get("vision_r_q10", 131072)) if not u.is_empty() else 131072
+	if target_cell < 0 or target_cell >= _RtsFlowField.GRID_CELLS:
+		return base_r
+	var sm: int = int(flow.shadow_mask_u8[flow.flat_node_idx(target_layer, target_cell)])
+	if (sm & 0x01) != 0:
+		return (base_r * _RtsFlowField.SHADOW_CONCEAL_MUL_Q10) >> 10 # -45% spotting radius
+	return base_r
+
+
+func eval_vsc_air_detect_radius_q10(gunship_uid: int, target_cell: int, target_layer: int) -> int:
+	var base_r: int = eval_vsc_detect_radius_q10(gunship_uid, target_cell, target_layer)
+	if target_layer == 0 and target_cell >= 0 and target_cell < _RtsFlowField.GRID_CELLS:
+		var sm: int = int(flow.shadow_mask_u8[target_cell])
+		if (sm & 0x04) != 0: # overhead_canopy (under stone bridge!)
+			return mini(base_r, 24576) # <= 24 vox air canopy cap
+	return base_r
+
+
+func eval_vsc_ambush_damage_q10(shooter_uid: int, _target_uid: int, base_dmg_q10: int) -> int:
+	var u: Dictionary = _find_unit_by_uid(shooter_uid)
+	if u.is_empty():
+		return base_dmg_q10
+	if int(u["reveal_ticks"]) > 0 or bool(u["is_static_building"]) or int(u["domain"]) == _RtsFlowField.DOMAIN_AIR:
+		return base_dmg_q10
+	var cidx: int = flow.world_to_cell_y(int(u["y_q10"])) * flow.cw + flow.world_to_cell_x(int(u["x_q10"]))
+	var sm: int = int(flow.shadow_mask_u8[flow.flat_node_idx(int(u["layer_id"]), cidx)])
+	var conceal_q4: int = (sm >> 4) & 15
+	if conceal_q4 >= 10:
+		return (base_dmg_q10 * 1280) >> 10 # +25% first-shot shadow ambush bonus
+	return base_dmg_q10
+
+
+func compute_direct_damage_q10(shooter_uid: int, target_uid: int, base_dmg_q10: int) -> int:
+	var sht: Dictionary = _find_unit_by_uid(shooter_uid)
+	var tgt: Dictionary = _find_unit_by_uid(target_uid)
+	if sht.is_empty() or tgt.is_empty():
+		return base_dmg_q10
+	var dmg: int = eval_vsc_ambush_damage_q10(shooter_uid, target_uid, base_dmg_q10)
+	# Instant 4-op crater-rim / ridge hull-down defilade (-35% damage, * 665 >> 10)
+	var sgx: int = flow.world_to_cell_x(int(sht["x_q10"]))
+	var sgy: int = flow.world_to_cell_y(int(sht["y_q10"]))
+	var tgx: int = flow.world_to_cell_x(int(tgt["x_q10"]))
+	var tgy: int = flow.world_to_cell_y(int(tgt["y_q10"]))
+	if int(tgt["layer_id"]) == 0 and int(tgt["domain"]) != _RtsFlowField.DOMAIN_AIR and flow.has_hull_down_defilade_q10(tgx, tgy, sgx, sgy):
+		dmg = (dmg * 665) >> 10
+	# High-ground bonus (<= +20%)
+	var dz: int = int(sht["z_q10"]) - int(tgt["z_q10"])
+	if dz >= 4096:
+		var bonus_q10: int = mini(204, (dz - 4096) >> 6)
+		dmg = (dmg * (1024 + bonus_q10)) >> 10
+	return dmg
+
+
+func eval_air_strike_damage_q10(air_uid: int, target_uid: int, base_dmg_q10: int) -> int:
+	var tgt: Dictionary = _find_unit_by_uid(target_uid)
+	if tgt.is_empty():
+		return 0
+	var cidx: int = flow.world_to_cell_y(int(tgt["y_q10"])) * flow.cw + flow.world_to_cell_x(int(tgt["x_q10"]))
+	# Overhead stone bridge OR surviving building lintel shields Layer-0 target completely!
+	if int(tgt["layer_id"]) == 0 and (int(flow.roof_cover_u8[cidx]) & 3) != 0:
+		return 0
+	var air_u: Dictionary = _find_unit_by_uid(air_uid)
+	if not air_u.is_empty():
+		var los: Dictionary = flow.trace_los_q10(
+			int(air_u["x_q10"]), int(air_u["y_q10"]), int(air_u["z_q10"]), 1,
+			int(tgt["x_q10"]), int(tgt["y_q10"]), int(tgt["z_q10"]) + 4096, int(tgt["layer_id"])
+		)
+		if bool(los["blocked"]):
+			return 0
+	return base_dmg_q10
+
+
+func refresh_all_vision_now() -> void:
+	for f in range(2):
+		for b in range(4):
+			flow.clear_vision_bucket(f, b)
+	for u in units:
+		if not bool(u["alive"]):
+			continue
+		var f: int = int(u["faction"])
+		var b: int = int(u["uid"]) & 3
+		var gx: int = flow.world_to_cell_x(int(u["x_q10"]))
+		var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
+		var eye_z: int = int(u["z_q10"]) + (32768 if int(u["domain"]) == _RtsFlowField.DOMAIN_AIR else _RtsFlowField.TURRET_EYE_Q10)
+		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 18)
+		flow.cast_3d_vision_q10(f, b, gx, gy, eye_z, r_cells)
+	flow.finalize_vision_masks(0)
+	flow.finalize_vision_masks(1)
+
+
+func get_explored_mask(faction: int = 0) -> PackedByteArray:
+	return flow.explored_mask[clampi(faction, 0, 1)]
+
+
+func get_vis_mask(faction: int = 0) -> PackedByteArray:
+	return flow.vis_mask[clampi(faction, 0, 1)]
+
+
+func is_world_visible_q10(faction: int, x_q10: int, y_q10: int) -> bool:
+	var cidx: int = flow.world_to_cell_y(y_q10) * flow.cw + flow.world_to_cell_x(x_q10)
+	return flow.is_cell_visible_q10(faction, cidx)
+
+
+func get_victory_state() -> String:
+	var ally_alive: int = 0
+	var enemy_alive: int = 0
+	for u in units:
+		if not bool(u["alive"]):
+			continue
+		if int(u["faction"]) == 0:
+			ally_alive += 1
+		else:
+			enemy_alive += 1
+	if enemy_alive == 0 and units.size() > 0:
+		return "victory"
+	if ally_alive == 0 and units.size() > 0:
+		return "defeat"
+	return "playing"
+
+
+# ==================== AUTHORITATIVE FIXED-POINT LOCKSTEP LOOP ====================
+## Authoritative timebase: `step_fixed_units(dt_units)` (`LCM = 7200`: 20Hz=360, 60Hz=120, 144Hz=50).
+func step_fixed_units(dt_units: int) -> int:
+	if dt_units <= 0:
+		return 0
+	_accum_units += dt_units
+	var ticks: int = 0
+	while _accum_units >= FIXED_TICK_UNITS:
+		_accum_units -= FIXED_TICK_UNITS
+		step_fixed_tick()
+		ticks += 1
+	return ticks
+
+
+func step_fixed_tick() -> void:
+	sim_tick += 1
+	if move_marker_ticks > 0:
+		move_marker_ticks -= 1
+
+	flow.step_dirty_sector_budget()
+	flow.decay_cbo_hazards_tick()
+
+	# 1. Build Q10-VFC O(U) intrusive spatial hash + Q10-ACL directional flow + live span_dir scan!
+	_rebuild_vfc_spatial_hash_and_spans()
+
+	# 2. Staggered 4-bucket 3D Shadowcasting FOW update (deduplicated per cell+height band!)
+	var cur_bucket: int = sim_tick & 3
+	flow.clear_vision_bucket(0, cur_bucket)
+	flow.clear_vision_bucket(1, cur_bucket)
+	_vis_dedup.clear()
+	for u in units:
+		if not bool(u["alive"]) or (int(u["uid"]) & 3) != cur_bucket:
+			continue
+		var f: int = int(u["faction"])
+		var gx: int = flow.world_to_cell_x(int(u["x_q10"]))
+		var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
+		var eye_z: int = int(u["z_q10"]) + (32768 if int(u["domain"]) == _RtsFlowField.DOMAIN_AIR else _RtsFlowField.TURRET_EYE_Q10)
+		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 18)
+		var dk: int = (f << 24) | ((gy >> 1) << 16) | ((gx >> 1) << 8) | ((clampi(eye_z >> 13, 0, 15) << 4) | (r_cells >> 1))
+		if _vis_dedup.has(dk):
+			continue
+		_vis_dedup[dk] = true
+		flow.cast_3d_vision_q10(f, cur_bucket, gx, gy, eye_z, r_cells)
+	flow.finalize_vision_masks(0)
+	flow.finalize_vision_masks(1)
+
+	# 3. Apply live Q10-CBO blast wave damage, suppression, and OPRT-8 impulse (O(1)/unit when active!)
+	if flow.active_blast_count > 0:
+		_apply_live_cbo_blasts_to_units()
+		flow.clear_live_blasts()
+
+	# 4. Step unit navigation (Q10-FIM + Q10-VFC TTC + Bridge Zipper-Merge), OPRT-8 tilt, VSC stealth, and combat!
+	var shots_this_tick: int = 0
+	for ui in range(units.size()):
+		var u: Dictionary = units[ui]
+		if not bool(u["alive"]):
+			continue
+		if int(u["hit_flash_ticks"]) > 0:
+			u["hit_flash_ticks"] = int(u["hit_flash_ticks"]) - 1
+		if int(u["reveal_ticks"]) > 0:
+			u["reveal_ticks"] = int(u["reveal_ticks"]) - 1
+		if int(u["suppression_q10"]) > 0:
+			u["suppression_q10"] = maxi(0, int(u["suppression_q10"]) - 16)
+		if int(u["layer_lock_ticks"]) > 0:
+			u["layer_lock_ticks"] = int(u["layer_lock_ticks"]) - 1
+		if int(u["restack_ticks"]) > 0:
+			u["restack_ticks"] = int(u["restack_ticks"]) - 1
+
+		var is_bld: bool = bool(u["is_static_building"])
+		if not is_bld:
+			_step_unit_kinematics_q10(ui, u)
+			_step_unit_oprt8_spring_q10(u)
+
+		# Q10-VSC shadow concealment & stealth_dither strictly for non-building, non-air units!
+		var dom: int = int(u["domain"])
+		if (not is_bld) and dom != _RtsFlowField.DOMAIN_AIR:
+			var gx: int = flow.world_to_cell_x(int(u["x_q10"]))
+			var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
+			var sm: int = int(flow.shadow_mask_u8[flow.flat_node_idx(int(u["layer_id"]), gy * flow.cw + gx)])
+			var need_mask: int = 1 if (str(u["asset_id"]) == "trooper" or str(u["asset_id"]) == "hover_skiff") else 3
+			u["stealth_on"] = ((sm & need_mask) == need_mask) and (int(u["reveal_ticks"]) == 0)
+		else:
+			u["stealth_on"] = false
+
+		# Staggered target acquisition & K<=12 exact dual-slab DDA combat (O(1) spatial hash!)
+		if int(u["reload_ticks"]) > 0:
+			u["reload_ticks"] = int(u["reload_ticks"]) - 1
+		elif int(u["range_r_q10"]) > 0 and shots_this_tick < 15 and ((sim_tick + int(u["uid"])) & 3) == 0:
+			if _try_fire_unit_q10(u):
+				shots_this_tick += 1
+
+		# Sync float convenience mirror strictly for read-only HUD/inspectors
+		u["pos_vs"] = Vector3(float(int(u["x_q10"])) / float(Q10), float(int(u["y_q10"])) / float(Q10), float(int(u["z_q10"])) / float(Q10))
+		u["hp"] = float(int(u["hp_q10"])) / float(Q10)
+
+
+func _rebuild_vfc_spatial_hash_and_spans() -> void:
+	for cidx in _hash_touched:
+		_cell_head_i16[cidx] = -1
+	_hash_touched.clear()
+	flow.clear_acl_flow()
+	_span_dir.fill(0)
+	_span_unit_count.fill(0)
+	for si in range(_span_units.size()):
+		(_span_units[si] as PackedInt32Array).clear()
+
+	# Insert in reverse so head->next traverses strictly ascending `unit_id` order!
+	for i in range(units.size() - 1, -1, -1):
+		var u: Dictionary = units[i]
+		if not bool(u["alive"]):
+			continue
+		var gx: int = flow.world_to_cell_x(int(u["x_q10"]))
+		var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
+		var cidx: int = gy * flow.cw + gx
+		if _cell_head_i16[cidx] == -1:
+			_hash_touched.append(cidx)
+		_unit_next_i16[i] = _cell_head_i16[cidx]
+		_cell_head_i16[cidx] = i
+
+		if not bool(u["is_static_building"]) and int(u["domain"]) != _RtsFlowField.DOMAIN_AIR:
+			flow.stamp_acl_unit_flow(int(u["faction"]), cidx, int(u["vx_q10"]), int(u["vy_q10"]))
+
+		# Derive live `span_dir` on bridges every tick from active Layer-1 units (0 permanent lock on death!)
+		if int(u["layer_id"]) == 1:
+			var sp_id: int = int(u["span_id"])
+			if sp_id >= 0 and sp_id < _span_dir.size():
+				_span_unit_count[sp_id] += 1
+				(_span_units[sp_id] as PackedInt32Array).append(i)
+				var sp: Dictionary = flow.platforms_q10[sp_id]
+				var axis_i: int = int(sp["axis"])
+				var want: int = (int(u["tx_q10"]) - int(u["x_q10"])) if axis_i == 0 else (int(u["ty_q10"]) - int(u["y_q10"]))
+				var sgn: int = 1 if want >= 0 else -1
+				if _span_dir[sp_id] == 0:
+					_span_dir[sp_id] = sgn
+
+
+func _apply_live_cbo_blasts_to_units() -> void:
+	for u in units:
+		if not bool(u["alive"]):
+			continue
+		var gx: int = flow.world_to_cell_x(int(u["x_q10"]))
+		var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
+		var cidx: int = gy * flow.cw + gx
+		var fidx: int = flow.flat_node_idx(int(u["layer_id"]), cidx)
+		var p: int = flow.blast_pressure_q10[fidx]
+		if p <= 0:
+			continue
+		var dom: int = int(u["domain"])
+		if dom == _RtsFlowField.DOMAIN_AIR:
+			continue
+		var dmg: int = p >> 2
+		if flow.wet_cell_u8[cidx] != 0 and int(u["layer_id"]) == 0:
+			if dom == _RtsFlowField.DOMAIN_GROUND:
+				dmg = (dmg * 819) >> 10 # -20% shrapnel water damping
+			elif dom == _RtsFlowField.DOMAIN_AMPHIBIOUS:
+				dmg = (dmg * 1178) >> 10 # +15% hydraulic overpressure shock
+		u["hp_q10"] = maxi(0, int(u["hp_q10"]) - dmg)
+		u["hit_flash_ticks"] = 10
+		u["suppression_q10"] = mini(1024, int(u["suppression_q10"]) + (p >> 7))
+		if int(u["hp_q10"]) <= 0:
+			_kill_unit_q10(u)
+			continue
+		# Inject OPRT-8 tilt rocking impulse (longitudinal-only on Layer 1 -> 0 bridge ejection!)
+		if not bool(u["is_static_building"]):
+			var bdx: int = flow.blast_dir_x_i8[fidx]
+			var bdy: int = flow.blast_dir_y_i8[fidx]
+			var imp: int = mini(64, p >> 10)
+			if int(u["layer_id"]) == 1:
+				var sp_id: int = int(u["span_id"])
+				if sp_id >= 0 and sp_id < flow.platforms_q10.size():
+					if int(flow.platforms_q10[sp_id]["axis"]) == 0:
+						bdy = 0
+					else:
+						bdx = 0
+			u["tilt_vp_q10"] = clampi(int(u["tilt_vp_q10"]) + bdy * imp * 16, -24576, 24576)
+			u["tilt_vr_q10"] = clampi(int(u["tilt_vr_q10"]) + bdx * imp * 16, -24576, 24576)
+
+
+func _step_unit_kinematics_q10(ui: int, u: Dictionary) -> void:
+	var x: int = int(u["x_q10"]); var y: int = int(u["y_q10"])
+	var tx: int = int(u["tx_q10"]); var ty: int = int(u["ty_q10"])
+	var dx: int = tx - x; var dy: int = ty - y
+	var dist2: int = dx * dx + dy * dy
+	var dom: int = int(u["domain"])
+	var layer: int = int(u["layer_id"])
+
+	# H-SFA Spiral Ring-Wave Arrival settle (<=12 ticks settle, zero orbit jitter!)
+	if dist2 <= 16777216: # <= 4.0 vox (4096^2)
+		u["vx_q10"] = 0; u["vy_q10"] = 0
+		u["settle_ticks"] = mini(30, int(u["settle_ticks"]) + 1)
+		u["clip"] = "idle"
+		u["anim_tick"] = int(u["anim_tick"]) + 1
+		return
+
+	var spd_per_tick: int = int(u["speed_q10"]) / 60 # vox_q10 per 1/60s tick
+	var flow_v: Vector2i = flow.sample_flow_q10(x, y, layer, tx, ty, int(u["faction"]), dom, bool(u["use_stealth"]))
+	var fx: int = flow_v.x; var fy: int = flow_v.y
+
+	# Predictive Q10-VFC 3x3 TTC Avoidance & Bridge Zipper-Merge Gate!
+	var hold_for_zipper: bool = false
+	if layer == 1:
+		# Strict Layer 1 Bridge Crossing Discipline (`F_lat = 0`, single-file >= 42 vox, no 90-deg spin!)
+		var sp_id: int = int(u["span_id"])
+		if sp_id >= 0 and sp_id < flow.platforms_q10.size():
+			var sp: Dictionary = flow.platforms_q10[sp_id]
+			var axis_i: int = int(sp["axis"])
+			var clat: int = int(sp["center_lat_q10"])
+			var want_dir: int = (1 if dx >= 0 else -1) if axis_i == 0 else (1 if dy >= 0 else -1)
+			# Longitudinal-only spacing >= 42 vox (`43008` Q10) on bridge deck (O(1) via `_span_units`!)
+			var su_list: PackedInt32Array = _span_units[sp_id]
+			for oj in su_list:
+				if oj == ui:
+					continue
+				var ou: Dictionary = units[oj]
+				var d_along: int = ((int(ou["x_q10"]) - x) * want_dir) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir)
+				if d_along > 0 and d_along < 43008:
+					hold_for_zipper = true
+					break
+			if not hold_for_zipper:
+				var mv: int = spd_per_tick * want_dir
+				if axis_i == 0:
+					var nx: int = x + mv
+					# Forbid backward push through entry portal while flow is forward!
+					var min_x: int = int(sp["min_x_q10"]); var max_x: int = int(sp["max_x_q10"])
+					if int(u["layer_lock_ticks"]) > 0:
+						nx = clampi(nx, min_x + 2048, max_x - 2048)
+					x = nx
+					# Transverse hard clamp `[center - 2.0, center + 2.0]` (0 parapet scrape!)
+					y = clampi(y + clampi(clat - y, -512, 512), clat - 2048, clat + 2048)
+					u["vx_q10"] = mv; u["vy_q10"] = 0
+					# No in-place 90-deg hull rotation on Layer 1 (reverse gear if moving opposite!)
+					var span_yaw_pos: int = 3072 # +X in VoxelStack (-sin yaw, +cos yaw) -> yaw = -90 deg = 3072
+					var span_yaw_neg: int = 1024 # -X -> yaw = +90 deg = 1024
+					var cur_y: int = int(u["yaw_bam"])
+					var d_pos: int = absi(_RtsFlowField.angle_diff_bam(span_yaw_pos, cur_y))
+					var d_neg: int = absi(_RtsFlowField.angle_diff_bam(span_yaw_neg, cur_y))
+					var target_bridge_yaw: int = span_yaw_pos if d_pos <= d_neg else span_yaw_neg
+					u["yaw_bam"] = (cur_y + clampi(_RtsFlowField.angle_diff_bam(target_bridge_yaw, cur_y), -64, 64)) & 4095
+					# Asymmetric +-3.0 vox (`3072` Q10) exit hysteresis at the TWO ramp endpoints ONLY!
+					if int(u["layer_lock_ticks"]) == 0 and (x < min_x - 3072 or x > max_x + 3072):
+						u["layer_id"] = 0
+						u["span_id"] = -1
+						u["layer_lock_ticks"] = 8
+				else:
+					var ny: int = y + mv
+					var min_y: int = int(sp["min_y_q10"]); var max_y: int = int(sp["max_y_q10"])
+					if int(u["layer_lock_ticks"]) > 0:
+						ny = clampi(ny, min_y + 2048, max_y - 2048)
+					y = ny
+					x = clampi(x + clampi(clat - x, -512, 512), clat - 2048, clat + 2048)
+					u["vx_q10"] = 0; u["vy_q10"] = mv
+					var span_y0: int = 0; var span_y1: int = 2048
+					var cur_y2: int = int(u["yaw_bam"])
+					var ty2: int = span_y0 if absi(_RtsFlowField.angle_diff_bam(span_y0, cur_y2)) <= absi(_RtsFlowField.angle_diff_bam(span_y1, cur_y2)) else span_y1
+					u["yaw_bam"] = (cur_y2 + clampi(_RtsFlowField.angle_diff_bam(ty2, cur_y2), -64, 64)) & 4095
+					if int(u["layer_lock_ticks"]) == 0 and (y < min_y - 3072 or y > max_y + 3072):
+						u["layer_id"] = 0
+						u["span_id"] = -1
+						u["layer_lock_ticks"] = 8
 			else:
-				ode.fwd_speed = move_toward(ode.fwd_speed, 0.0, dt * 80.0)
-			ode.turret_rel_yaw_rad = sin(sim_time * 0.7) * 0.45
-			ode.step_physics(dt, h_fn)
-			if env != null:
-				ode.push_tread_emitter(env, str(u["id"]), 9.0, 1.0, str(u.get("team", "friendly")))
-			u["pos_vs"] = Vector3(ode.pos_xy.x, ode.pos_xy.y, ode.ground_z)
-		elif u.has("target_xy") and not bool(u.get("is_static_building", false)):
-			var p: Vector3 = u["pos_vs"]
-			var tgt2: Vector2 = u["target_xy"]
-			var d2: Vector2 = tgt2 - Vector2(p.x, p.y)
-			var dist2: float = d2.length()
-			var moving: bool = dist2 > 3.0
-			if moving:
-				var spd: float = float(u.get("speed", 24.0))
-				var mv: Vector2 = d2.normalized() * minf(dist2, spd * dt)
-				p.x += mv.x
-				p.y += mv.y
-				u["yaw_rad"] = atan2(-d2.x, d2.y)
-			if int(u.get("caster_layer", 0)) == 0 and h_fn.is_valid():
-				p.z = float(h_fn.call(p.x, p.y))
-			u["pos_vs"] = p
-			if str(u["asset_id"]) == "trooper":
-				u["clip"] = "walk" if moving else "idle"
-				u["clip_time"] = float(u.get("clip_time", 0.0)) + dt
-			elif str(u["asset_id"]) == "mech_walker":
-				u["clip_time"] = float(u.get("clip_time", 0.0)) + (dt if moving else dt * 0.5)
-			elif str(u["asset_id"]) == "gunship" and env != null:
-				env.call("push_emitter", {
-					"id": str(u["id"]) + "_dw", "pos_vs": Vector3(p.x, p.y, 0.0),
-					"radius": 36.0, "dir_xy": Vector2.ZERO, "strength": 1.0, "type": 2,
-					"fow_team": str(u.get("team", "friendly")),
-				})
+				u["vx_q10"] = 0; u["vy_q10"] = 0
+	else:
+		# Layer 0 (or Air): Check 32-vox Bridge Approach Funnel & Zipper-Merge Gate for ground units
+		var funnel_sp: Dictionary = {}
+		var want_dir_f: int = 0
+		if dom == _RtsFlowField.DOMAIN_GROUND and int(u["layer_lock_ticks"]) == 0:
+			for sp in flow.platforms_q10:
+				var axis_i: int = int(sp["axis"])
+				var clat: int = int(sp["center_lat_q10"])
+				if axis_i == 0:
+					if absi(y - clat) <= 24576:
+						var min_x: int = int(sp["min_x_q10"]); var max_x: int = int(sp["max_x_q10"])
+						if x >= min_x - 32768 and x <= min_x + 4096 and dx > 0:
+							funnel_sp = sp; want_dir_f = 1; break
+						elif x <= max_x + 32768 and x >= max_x - 4096 and dx < 0:
+							funnel_sp = sp; want_dir_f = -1; break
+				else:
+					if absi(x - clat) <= 24576:
+						var min_y: int = int(sp["min_y_q10"]); var max_y: int = int(sp["max_y_q10"])
+						if y >= min_y - 32768 and y <= min_y + 4096 and dy > 0:
+							funnel_sp = sp; want_dir_f = 1; break
+						elif y <= max_y + 32768 and y >= max_y - 4096 and dy < 0:
+							funnel_sp = sp; want_dir_f = -1; break
 
-		if fow != null and str(u.get("team", "")) == "friendly":
-			var pv: Vector3 = u["pos_vs"]
-			fow.call("reveal_circle_vs", Vector2(pv.x, pv.y), float(u.get("vision_r", 120.0)))
+		var sep_x: int = 0; var sep_y: int = 0
+		if not funnel_sp.is_empty():
+			# Smooth lateral centering into Zipper-Merge Funnel (`|lat - clat| <= 4.0` vox before L0->L1!)
+			var sp_id: int = int(funnel_sp["span_idx"])
+			var axis_i: int = int(funnel_sp["axis"])
+			var clat: int = int(funnel_sp["center_lat_q10"])
+			var lat_err: int = (clat - y) if axis_i == 0 else (clat - x)
+			if axis_i == 0:
+				fx = want_dir_f * 960
+				fy = clampi(lat_err >> 3, -512, 512)
+			else:
+				fy = want_dir_f * 960
+				fx = clampi(lat_err >> 3, -512, 512)
+			# One-way `span_dir` reservation + 42-vox Zipper-Merge entry hold!
+			var cur_sd: int = _span_dir[sp_id]
+			if cur_sd != 0 and cur_sd != want_dir_f:
+				hold_for_zipper = true
+			else:
+				# Check gap to any unit already on the span (`_span_units`) or in nearby funnel cells (`_cell_head_i16`)!
+				for oj in (_span_units[sp_id] as PackedInt32Array):
+					if oj == ui:
+						continue
+					var ou: Dictionary = units[oj]
+					var d_a: int = ((int(ou["x_q10"]) - x) * want_dir_f) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir_f)
+					if d_a > 0 and d_a < 43008:
+						hold_for_zipper = true; break
+				if not hold_for_zipper:
+					var fgx: int = flow.world_to_cell_x(x); var fgy: int = flow.world_to_cell_y(y)
+					for ny in range(maxi(0, fgy - 3), mini(flow.cd - 1, fgy + 3) + 1):
+						var ro: int = ny * flow.cw
+						for nx in range(maxi(0, fgx - 4), mini(flow.cw - 1, fgx + 4) + 1):
+							var oj: int = _cell_head_i16[ro + nx]
+							while oj >= 0:
+								if oj != ui:
+									var ou: Dictionary = units[oj]
+									if int(ou["domain"]) == _RtsFlowField.DOMAIN_GROUND and int(ou["layer_id"]) == 0:
+										if absi(((int(ou["y_q10"]) - clat) if axis_i == 0 else (int(ou["x_q10"]) - clat))) <= 20480:
+											var d_a2: int = ((int(ou["x_q10"]) - x) * want_dir_f) if axis_i == 0 else ((int(ou["y_q10"]) - y) * want_dir_f)
+											if (d_a2 > 0 and d_a2 < 36864) or (d_a2 == 0 and int(ou["uid"]) < int(u["uid"])):
+												hold_for_zipper = true; break
+								oj = _unit_next_i16[oj]
+							if hold_for_zipper:
+								break
+						if hold_for_zipper:
+							break
+		else:
+			# Q10-VFC O(U) 3x3 Predictive Integer TTC Right-Hand Avoidance (0 sqrt!)
+			var gx: int = flow.world_to_cell_x(x); var gy: int = flow.world_to_cell_y(y)
+			var r_self: int = int(u["radius_q10"])
+			var vix: int = int(u["vx_q10"]); var viy: int = int(u["vy_q10"])
+			for ny in range(maxi(0, gy - 1), mini(flow.cd - 1, gy + 1) + 1):
+				var row_o: int = ny * flow.cw
+				for nx in range(maxi(0, gx - 1), mini(flow.cw - 1, gx + 1) + 1):
+					var j: int = _cell_head_i16[row_o + nx]
+					while j >= 0:
+						if j != ui:
+							var ou: Dictionary = units[j]
+							if int(ou["layer_id"]) == layer and int(ou["domain"]) == dom:
+								var rx: int = int(ou["x_q10"]) - x
+								var ry: int = int(ou["y_q10"]) - y
+								var d2_u: int = rx * rx + ry * ry
+								var min_d: int = r_self + int(ou["radius_q10"])
+								if d2_u > 0 and d2_u < 2359296000: # < 48 vox
+									var min_d2: int = min_d * min_d
+									if d2_u < min_d2:
+										var push_w: int = clampi(((min_d2 - d2_u) << 8) / maxi(1, min_d2), 32, 320)
+										var inv_d: int = maxi(1, _RtsFlowField.isqrt_i64(d2_u))
+										sep_x -= (rx * push_w) / inv_d
+										sep_y -= (ry * push_w) / inv_d
+									else:
+										var rvx: int = vix - int(ou["vx_q10"])
+										var rvy: int = viy - int(ou["vy_q10"])
+										var rv_dot: int = rx * rvx + ry * rvy
+										if rv_dot > 0:
+											var vv: int = maxi(1024, rvx * rvx + rvy * rvy)
+											var ttc: int = clampi((rv_dot << 10) / vv, 0, TTC_LOOK_Q10)
+											var w_tan: int = (TTC_LOOK_Q10 - ttc) >> 2
+											var inv_d2: int = maxi(1, _RtsFlowField.isqrt_i64(d2_u))
+											# Right-hand tangential deflection (-ry, +rx) before contact!
+											sep_x += (-ry * w_tan) / inv_d2
+											sep_y += (rx * w_tan) / inv_d2
+						j = _unit_next_i16[j]
 
-	if fow != null:
-		fow.call("commit_texture", dt)
+		if not hold_for_zipper:
+			var steer_x: int = fx + clampi(sep_x, -512, 512)
+			var steer_y: int = fy + clampi(sep_y, -512, 512)
+			var smag: int = maxi(1, _RtsFlowField.isqrt_i64(steer_x * steer_x + steer_y * steer_y))
+			var step_x: int = (steer_x * spd_per_tick) / smag
+			var step_y: int = (steer_y * spd_per_tick) / smag
+			var cand_x: int = clampi(x + step_x, -flow.half_w_q10 + 8192, flow.half_w_q10 - 8192)
+			var cand_y: int = clampi(y + step_y, -flow.half_d_q10 + 8192, flow.half_d_q10 - 8192)
+
+			# Check L0 -> L1 bridge entry ONLY inside funnel & `|lat - clat| <= 4.0` vox (`4096` Q10)!
+			var entered_bridge: bool = false
+			if not funnel_sp.is_empty():
+				var axis_i: int = int(funnel_sp["axis"])
+				var clat: int = int(funnel_sp["center_lat_q10"])
+				var lat_c: int = absi((cand_y - clat) if axis_i == 0 else (cand_x - clat))
+				var in_span: bool = false
+				if axis_i == 0:
+					in_span = (cand_x >= int(funnel_sp["min_x_q10"]) - 2048 and cand_x <= int(funnel_sp["max_x_q10"]) + 2048)
+				else:
+					in_span = (cand_y >= int(funnel_sp["min_y_q10"]) - 2048 and cand_y <= int(funnel_sp["max_y_q10"]) + 2048)
+				if in_span and lat_c <= 4096:
+					u["layer_id"] = 1
+					u["span_id"] = int(funnel_sp["span_idx"])
+					u["layer_lock_ticks"] = 8
+					_span_dir[int(funnel_sp["span_idx"])] = want_dir_f
+					x = clampi(cand_x, int(funnel_sp["min_x_q10"]) + 2048, int(funnel_sp["max_x_q10"]) - 2048) if axis_i == 0 else clampi(cand_x, clat - 2048, clat + 2048)
+					y = clampi(cand_y, clat - 2048, clat + 2048) if axis_i == 0 else clampi(cand_y, int(funnel_sp["min_y_q10"]) + 2048, int(funnel_sp["max_y_q10"]) - 2048)
+					u["vx_q10"] = step_x; u["vy_q10"] = step_y
+					entered_bridge = true
+
+			if not entered_bridge:
+				var cgx: int = flow.world_to_cell_x(cand_x); var cgy: int = flow.world_to_cell_y(cand_y)
+				var ccidx: int = cgy * flow.cw + cgx
+				var can_step: bool = true
+				if dom == _RtsFlowField.DOMAIN_GROUND:
+					can_step = (flow.base_cost_l0[ccidx] < _RtsFlowField.COST_BLOCKED)
+				elif dom == _RtsFlowField.DOMAIN_AMPHIBIOUS:
+					can_step = (flow.pier_blocked_u8[ccidx] == 0 and flow.static_obs_u8[ccidx] == 0 and (flow.brick_solid_mask_u16[ccidx] & 0x03) == 0)
+				if can_step:
+					x = cand_x; y = cand_y
+					u["vx_q10"] = step_x; u["vy_q10"] = step_y
+				else:
+					# Right-hand tangent slide along obstacle boundary (zero stuck units!)
+					var rx_s: int = clampi(x - (step_y >> 1), -flow.half_w_q10 + 8192, flow.half_w_q10 - 8192)
+					var ry_s: int = clampi(y + (step_x >> 1), -flow.half_d_q10 + 8192, flow.half_d_q10 - 8192)
+					var rc: int = flow.world_to_cell_y(ry_s) * flow.cw + flow.world_to_cell_x(rx_s)
+					if dom == _RtsFlowField.DOMAIN_AMPHIBIOUS and flow.pier_blocked_u8[rc] == 0:
+						x = rx_s; y = ry_s
+					elif dom == _RtsFlowField.DOMAIN_GROUND and flow.base_cost_l0[rc] < _RtsFlowField.COST_BLOCKED:
+						x = rx_s; y = ry_s
+					u["vx_q10"] = 0; u["vy_q10"] = 0
+
+			# Smooth integer heading rotation (`fwd = (-sin yaw, +cos yaw)` -> `atan2(-vx, vy)`)
+			if step_x != 0 or step_y != 0:
+				var des_yaw: int = _RtsFlowField.atan2_bam(-step_x, step_y)
+				var diff_y: int = _RtsFlowField.angle_diff_bam(des_yaw, int(u["yaw_bam"]))
+				u["yaw_bam"] = (int(u["yaw_bam"]) + clampi(diff_y, -96, 96)) & 4095
+		else:
+			u["vx_q10"] = 0; u["vy_q10"] = 0
+
+	u["x_q10"] = x; u["y_q10"] = y
+	# Authoritative Z strictly from Layer 1 deck or Layer 0 terrain/water!
+	if dom == _RtsFlowField.DOMAIN_AIR:
+		u["z_q10"] = maxi(flow.sample_terrain_z_q10(x, y), flow.water_level_q10) + 32768
+	elif int(u["layer_id"]) == 1:
+		var sp_id2: int = int(u["span_id"])
+		u["z_q10"] = int(flow.platforms_q10[sp_id2]["deck_z_q10"]) if (sp_id2 >= 0 and sp_id2 < flow.platforms_q10.size()) else 24576
+	else:
+		var tz: int = flow.sample_terrain_z_q10(x, y)
+		u["z_q10"] = maxi(tz, flow.water_level_q10) if dom == _RtsFlowField.DOMAIN_AMPHIBIOUS else tz
+
+	u["clip"] = "walk" if (int(u["vx_q10"]) != 0 or int(u["vy_q10"]) != 0) else "idle"
+	u["anim_tick"] = int(u["anim_tick"]) + 1
+
+
+## 6-line pure int64 OPRT-8 tilt spring clamping COMBINED `(slope + spring_tilt)` strictly <= +-7.8 deg (`88` BAM)!
+func _step_unit_oprt8_spring_q10(u: Dictionary) -> void:
+	if int(u["domain"]) == _RtsFlowField.DOMAIN_AIR:
+		u["tilt_pitch_bam"] = 0; u["tilt_roll_bam"] = 0
+		return
+	var slp: Vector2i = Vector2i.ZERO
+	if int(u["layer_id"]) == 0:
+		slp = flow.sample_terrain_slope_q10(int(u["x_q10"]), int(u["y_q10"]))
+	# Convert rise/8vox to BAM (`atan(dh/8192) ~= dh * 652 / 8192 ~= dh >> 4`, capped <= 82 BAM)
+	var tgt_p: int = clampi(slp.y >> 4, -82, 82)
+	var tgt_r: int = clampi(-slp.x >> 4, -82, 82)
+	var p: int = int(u["tilt_pitch_bam"]); var r: int = int(u["tilt_roll_bam"])
+	var vp: int = int(u["tilt_vp_q10"]); var vr: int = int(u["tilt_vr_q10"])
+	vp = (vp * 840 + ((tgt_p - p) << 10) * 180) >> 10
+	vr = (vr * 840 + ((tgt_r - r) << 10) * 180) >> 10
+	p = clampi(p + (vp >> 10), -MAX_TILT_BAM, MAX_TILT_BAM)
+	r = clampi(r + (vr >> 10), -MAX_TILT_BAM, MAX_TILT_BAM)
+	u["tilt_pitch_bam"] = p; u["tilt_roll_bam"] = r
+	u["tilt_vp_q10"] = vp; u["tilt_vr_q10"] = vr
+
+
+func _try_fire_unit_q10(u: Dictionary) -> bool:
+	var ux: int = int(u["x_q10"]); var uy: int = int(u["y_q10"]); var uz: int = int(u["z_q10"])
+	var rr: int = int(u["range_r_q10"])
+	var rr2: int = rr * rr
+	var my_f: int = int(u["faction"])
+	var best_tgt: Dictionary = {}
+	var best_score: int = 2147483647
+	var ux_c: int = flow.world_to_cell_x(ux); var uy_c: int = flow.world_to_cell_y(uy)
+	var r_cells: int = clampi(rr / flow.cell_q10 + 1, 2, 12)
+	var is_air: bool = int(u["domain"]) == _RtsFlowField.DOMAIN_AIR
+
+	# Scan enemies strictly via O(1) Intrusive Spatial Hash `_cell_head_i16` over `[ux_c - r_cells .. ux_c + r_cells]`!
+	var y_lo: int = maxi(0, uy_c - r_cells); var y_hi: int = mini(flow.cd - 1, uy_c + r_cells)
+	var x_lo: int = maxi(0, ux_c - r_cells); var x_hi: int = mini(flow.cw - 1, ux_c + r_cells)
+	for ny in range(y_lo, y_hi + 1):
+		var ro: int = ny * flow.cw
+		for nx in range(x_lo, x_hi + 1):
+			var j: int = _cell_head_i16[ro + nx]
+			while j >= 0:
+				var ou: Dictionary = units[j]
+				if int(ou["faction"]) != my_f and bool(ou["alive"]):
+					var ocidx: int = ro + nx
+					if flow.is_cell_visible_q10(my_f, ocidx):
+						var dx: int = int(ou["x_q10"]) - ux; var dy: int = int(ou["y_q10"]) - uy
+						var d2: int = dx * dx + dy * dy
+						if d2 <= rr2:
+							var det_r: int = eval_vsc_air_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"])) if is_air else eval_vsc_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"]))
+							if d2 <= det_r * det_r:
+								var conf_known: int = (flow.faction_intel_u16[my_f][flow.flat_node_idx(int(ou["layer_id"]), ocidx)] >> 4) & 15
+								var score: int = (d2 >> 10) - conf_known * 512
+								if score < best_score:
+									best_score = score
+									best_tgt = ou
+				j = _unit_next_i16[j]
+
+	if best_tgt.is_empty():
+		return false
+
+	# Unified K<=12 exact dual-slab DDA trigger-pull confirmation & impact clipping!
+	var los: Dictionary = flow.trace_los_q10(
+		ux, uy, uz + 8192, int(u["layer_id"]),
+		int(best_tgt["x_q10"]), int(best_tgt["y_q10"]), int(best_tgt["z_q10"]) + 6144, int(best_tgt["layer_id"])
+	)
+	if bool(los["blocked"]):
+		return false
+
+	var dmg: int = eval_air_strike_damage_q10(int(u["uid"]), int(best_tgt["uid"]), int(u["damage_q10"])) if is_air else compute_direct_damage_q10(int(u["uid"]), int(best_tgt["uid"]), int(u["damage_q10"]))
+	if dmg > 0:
+		best_tgt["hp_q10"] = maxi(0, int(best_tgt["hp_q10"]) - dmg)
+		best_tgt["hit_flash_ticks"] = 8
+		if int(best_tgt["hp_q10"]) <= 0:
+			_kill_unit_q10(best_tgt)
+
+	# First-shot muzzle flash reveals ambusher for 90 ticks (1.5 s) & reloads with suppression penalty (+40% max)!
+	u["reveal_ticks"] = 90
+	var sup_mul: int = 1024 + ((int(u["suppression_q10"]) * 410) >> 10)
+	u["reload_ticks"] = maxi(10, (int(u["reload_base_ticks"]) * sup_mul) >> 10)
+	u["turret_bam"] = _RtsFlowField.atan2_bam(-(int(best_tgt["x_q10"]) - ux), int(best_tgt["y_q10"]) - uy)
+	if str(u["asset_id"]) == "trooper":
+		u["clip"] = "fire"
+
+	# Freeze FULL fire snapshot (`frame_idx`, `shadow_frame_idx`, `part_poses`, recoil=0) one-way to _process()!
+	var snap: Dictionary = _unit_to_batch_entity(u, true)
+	pending_vfx_events.append({
+		"kind": "fire",
+		"faction": my_f,
+		"shooter_snapshot": snap,
+		"socket_id": "muzzle_0",
+		"end_x_q10": int(los["hit_x_q10"]),
+		"end_y_q10": int(los["hit_y_q10"]),
+		"end_z_q10": int(los["hit_z_q10"]),
+	})
+	return true
+
+
+func _kill_unit_q10(u: Dictionary) -> void:
+	u["alive"] = false
+	u["selected"] = false
+	u["vx_q10"] = 0; u["vy_q10"] = 0
+	var x: int = int(u["x_q10"]); var y: int = int(u["y_q10"])
+	if not bool(u["is_static_building"]) and int(u["domain"]) == _RtsFlowField.DOMAIN_GROUND and int(u["layer_id"]) == 0:
+		if str(u["asset_id"]) == "grizzly":
+			stamp_crater_q10(x, y, 16384, 4096, 1536, int(u["faction"]))
+			flow.add_circle_obstacle_q10(x, y, 8192)
+			pending_env_events.append({
+				"kind": "tank_wreck", "id": str(u["id"]), "asset_id": "grizzly",
+				"x_q10": x, "y_q10": y, "z_q10": int(u["z_q10"]), "faction": int(u["faction"]),
+			})
+
+
+# ==================== DETERMINISTIC LOCKSTEP HASH & RENDER EXPORT ====================
+func compute_sim_lockstep_hash() -> int:
+	var h: int = 1469598103934665603 & 0x3FFFFFFFFFFFFFFF
+	h = _RtsFlowField.fnv1a_step(h, sim_tick)
+	h = _RtsFlowField.fnv1a_step(h, flow._nav_ver)
+	for u in units:
+		h = _RtsFlowField.fnv1a_step(h, int(u["uid"]))
+		h = _RtsFlowField.fnv1a_step(h, 1 if bool(u["alive"]) else 0)
+		h = _RtsFlowField.fnv1a_step(h, int(u["x_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["y_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["z_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["layer_id"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["hp_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["yaw_bam"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["tilt_pitch_bam"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["tilt_roll_bam"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["suppression_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(u["reveal_ticks"]))
+	# Fold `shadow_mask_u8` sampled deterministically across the grid
+	for i in range(0, flow.shadow_mask_u8.size(), 16):
+		h = _RtsFlowField.fnv1a_step(h, int(flow.shadow_mask_u8[i]))
+	return h
+
+
+func _resolve_unit_clip_frames(u: Dictionary) -> Vector2i:
+	var aid: String = str(u["asset_id"])
+	if not CLIP_TABLES.has(aid):
+		return Vector2i(0, 0)
+	var tbl: Dictionary = CLIP_TABLES[aid]
+	var cname: String = str(u.get("clip", "idle"))
+	if not tbl.has(cname):
+		cname = str(tbl.keys()[0])
+	var cinfo: Dictionary = tbl[cname]
+	var start: int = int(cinfo["start"])
+	var cnt: int = int(cinfo["count"])
+	var tpf: int = maxi(1, int(cinfo["ticks_per_frame"]))
+	var stride: int = maxi(1, int(cinfo["shadow_stride"]))
+	var step: int = int(u["anim_tick"]) / tpf
+	var local_i: int = (step % cnt) if bool(cinfo["loop"]) else mini(cnt - 1, step)
+	var shd_local: int = (local_i / stride) * stride
+	return Vector2i(start + local_i, start + shd_local)
+
+
+func _unit_to_batch_entity(u: Dictionary, is_fire_snapshot: bool = false) -> Dictionary:
+	var inv_q10: float = 1.0 / float(Q10)
+	var is_ally: bool = int(u["faction"]) == 0
+	var team_col: Color = Color(0.24, 0.68, 0.96) if is_ally else Color(0.92, 0.28, 0.22)
+	var yaw_rad: float = float(int(u["yaw_bam"])) * (TAU / 4096.0)
+	var pitch_rad: float = float(int(u["tilt_pitch_bam"])) * (TAU / 4096.0)
+	var roll_rad: float = float(int(u["tilt_roll_bam"])) * (TAU / 4096.0)
+	var q_yaw := Quaternion(Vector3(0.0, 0.0, 1.0), yaw_rad)
+	var q_tilt := Quaternion(Vector3(1.0, 0.0, 0.0), pitch_rad) * Quaternion(Vector3(0.0, 1.0, 0.0), roll_rad)
+	var q_world: Quaternion = (q_yaw * q_tilt).normalized()
+	var aid: String = str(u["asset_id"])
+	var ent := {
+		"id": str(u["id"]),
+		"asset_id": aid,
+		"pos_vs": Vector3(float(int(u["x_q10"])) * inv_q10, float(int(u["y_q10"])) * inv_q10, float(int(u["z_q10"])) * inv_q10),
+		"quat_vs": q_world,
+		"use_team": true,
+		"team_color": team_col,
+		"selected": bool(u["selected"]),
+		"is_static_building": bool(u["is_static_building"]),
+		"caster_layer": int(u["caster_layer"]),
+		"fow_team": "friendly" if is_ally else "enemy",
+		"damage_level": clampf(1.0 - float(int(u["hp_q10"])) / maxf(1.0, float(int(u["max_hp_q10"]))), 0.0, 1.0),
+		"hit_flash": clampf(float(int(u["hit_flash_ticks"])) / 10.0, 0.0, 1.0),
+		"stealth_dither": 0.42 if bool(u["stealth_on"]) else 0.0,
+	}
+	if u.has("status_tint"):
+		ent["status_tint"] = u["status_tint"]
+	if int(u["restack_ticks"]) > 0:
+		ent["restack_spacing"] = clampf(1.0 - float(int(u["restack_ticks"])) / 45.0, 0.15, 1.0)
+
+	# Always emit BOTH `frame_idx` AND `shadow_frame_idx` (per-clip `shadow_stride`!) for animated assets!
+	if CLIP_TABLES.has(aid):
+		var fr: Vector2i = _resolve_unit_clip_frames(u)
+		ent["frame_idx"] = fr.x
+		ent["shadow_frame_idx"] = fr.y
+
+	var rel_turret_rad: float = float(_RtsFlowField.angle_diff_bam(int(u["turret_bam"]), int(u["yaw_bam"]))) * (TAU / 4096.0)
+	if aid == "grizzly":
+		ent["part_poses"] = {"grizzly-turret": {"yaw_rad": rel_turret_rad}}
+	elif aid == "gunship":
+		ent["part_poses"] = {"gunship-rotor": {"yaw_rad": fposmod(float(sim_tick) * 0.15, TAU), "rotor_blur": 0.85, "cast_shadow": false}}
+	elif aid == "mech_walker":
+		var fr_m: Vector2i = _resolve_unit_clip_frames(u)
+		ent["part_poses"] = {
+			"mech-legs": {"frame_idx": fr_m.x},
+			"mech-torso": {"yaw_rad": rel_turret_rad},
+		}
+	elif is_fire_snapshot:
+		# Single-part assets (`trooper`, `hover_skiff`): empty `part_poses` -> 0 unknown-part warnings!
+		ent["part_poses"] = {}
+	return ent
 
 
 func build_batch_entities() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
+	for sp in static_props:
+		out.append(sp)
 	for u in units:
-		var is_ally: bool = str(u.get("team", "friendly")) == "friendly"
-		var team_col: Color = Color(0.24, 0.68, 0.96) if is_ally else Color(0.92, 0.28, 0.22)
-		if u.has("ode") and u["ode"] != null:
-			var ode = u["ode"]
-			var opts := {
-				"fow_team": str(u.get("team", "friendly")),
-				"stealth_dither": float(u.get("stealth_dither", 0.0)),
-				"hit_flash": float(u.get("hit_flash", 0.0)),
-				"damage_level": clampf(1.0 - float(u["hp"]) / maxf(1.0, float(u["max_hp"])), 0.0, 1.0),
-			}
-			out.append(ode.to_batch_entity(
-				str(u["id"]), str(u["asset_id"]), team_col, true, bool(u.get("selected", false)),
-				"grizzly-turret", "grizzly-gun-0", opts
-			))
-		else:
-			var ent := {
-				"id": str(u["id"]),
-				"asset_id": str(u["asset_id"]),
-				"pos_vs": u["pos_vs"],
-				"quat_vs": Quaternion(Vector3(0.0, 0.0, 1.0), float(u.get("yaw_rad", 0.0))),
-				"use_team": true,
-				"team_color": team_col,
-				"selected": bool(u.get("selected", false)),
-				"is_static_building": bool(u.get("is_static_building", false)),
-				"caster_layer": int(u.get("caster_layer", 0)),
-				"fow_team": str(u.get("team", "friendly")),
-				"damage_level": float(u.get("damage_level", 0.0)),
-				"hit_flash": float(u.get("hit_flash", 0.0)),
-			}
-			if u.has("status_tint"):
-				ent["status_tint"] = u["status_tint"]
-			if u.has("clip"):
-				ent["clip"] = str(u["clip"])
-				ent["clip_time"] = float(u.get("clip_time", 0.0))
-			if str(u["asset_id"]) == "gunship":
-				ent["part_poses"] = {"gunship-rotor": {"yaw_rad": fposmod(sim_time * 9.0, TAU), "rotor_blur": 0.85, "cast_shadow": false}}
-			elif str(u["asset_id"]) == "mech_walker":
-				ent["part_poses"] = {"mech-torso": {"yaw_rad": sin(sim_time * 0.9) * 0.4}}
-			out.append(ent)
+		if not bool(u["alive"]):
+			continue
+		out.append(_unit_to_batch_entity(u, false))
 	return out
 
 
 func build_ground_decals() -> Array[Dictionary]:
 	var decals: Array[Dictionary] = []
+	var inv_q10: float = 1.0 / float(Q10)
 	for u in units:
-		if not bool(u.get("selected", false)) or str(u.get("team", "")) != "friendly":
+		if not bool(u["alive"]) or not bool(u["selected"]) or int(u["faction"]) != 0:
 			continue
-		var p: Vector3 = u["pos_vs"]
-		decals.append({"pos_xy": Vector2(p.x, p.y), "radius": 22.0, "type": 0, "color": Color(0.20, 0.96, 0.44, 0.92)})
-		var rr: float = float(u.get("range_r", 0.0))
+		var px: float = float(int(u["x_q10"])) * inv_q10
+		var py: float = float(int(u["y_q10"])) * inv_q10
+		decals.append({"pos_xy": Vector2(px, py), "radius": 22.0, "type": 0, "color": Color(0.20, 0.96, 0.44, 0.92)})
+		var rr: float = float(int(u["range_r_q10"])) * inv_q10
 		if rr > 1.0:
-			decals.append({"pos_xy": Vector2(p.x, p.y), "radius": rr, "type": 1, "color": Color(0.96, 0.84, 0.24, 0.65)})
-	if move_marker_ttl > 0.0:
-		var pulse_r: float = lerpf(8.0, 18.0, 1.0 - move_marker_ttl / 1.6)
-		decals.append({"pos_xy": move_marker_xy, "radius": pulse_r, "type": 2, "color": Color(0.24, 0.96, 0.56, clampf(move_marker_ttl, 0.0, 1.0))})
+			decals.append({"pos_xy": Vector2(px, py), "radius": rr, "type": 1, "color": Color(0.96, 0.84, 0.24, 0.65)})
+	if move_marker_ticks > 0:
+		var frac: float = float(move_marker_ticks) / 96.0
+		var pulse_r: float = lerpf(8.0, 18.0, 1.0 - frac)
+		decals.append({
+			"pos_xy": Vector2(float(move_marker_x_q10) * inv_q10, float(move_marker_y_q10) * inv_q10),
+			"radius": pulse_r, "type": 2, "color": Color(0.24, 0.96, 0.56, clampf(frac, 0.0, 1.0)),
+		})
 	return decals
+
+
+func drain_pending_vfx_events() -> Array[Dictionary]:
+	var out: Array[Dictionary] = pending_vfx_events.duplicate()
+	pending_vfx_events.clear()
+	return out
+
+
+func drain_pending_carve_events() -> Array[Dictionary]:
+	var out: Array[Dictionary] = pending_carve_events.duplicate()
+	pending_carve_events.clear()
+	return out
+
+
+func drain_pending_env_events() -> Array[Dictionary]:
+	var out: Array[Dictionary] = pending_env_events.duplicate()
+	pending_env_events.clear()
+	return out

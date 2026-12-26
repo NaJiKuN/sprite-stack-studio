@@ -613,9 +613,15 @@ func _run_brick_graph_bfs_and_detach(st: Dictionary, entity: Dictionary, opts: D
 					"team_color": entity.get("team_color", Color(0.45, 0.44, 0.42)),
 					"damage_level": 1.0,
 					"cover_radius": maxf(4.0, isz_diag * 0.25),
+					"register_cover_on_rest": bool(opts.get("register_cover_on_rest", true)),
 				}))
 				debris_ids.append(did)
-			if env_ref.has_method("spawn_particles"):
+			var fow_vis_ok: bool = true
+			if _rig != null and is_instance_valid(_rig) and _rig.has_method("get_fog_of_war"):
+				var fow_ref = _rig.call("get_fog_of_war")
+				if fow_ref != null and not bool(fow_ref.call("is_visible", ic_world.x, ic_world.y)):
+					fow_vis_ok = false
+			if fow_vis_ok and env_ref.has_method("spawn_particles"):
 				env_ref.call("spawn_particles", {
 					"count": clampi(14 + isl_vox / 24, 14, 48),
 					"pos_vs": ic_world,

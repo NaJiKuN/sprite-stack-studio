@@ -1,7 +1,7 @@
 @tool
 extends Control
 
-## VoxelStack Studio v1.4.2 — Canonical Texel-Snapped RTS HUD & Clickable Minimap (`RtsHud.gd`)
+## VoxelStack Studio v1.5.2 — Lean Texel-Snapped RTS HUD & Clickable Minimap (`RtsHud.gd`)
 
 signal minimap_clicked_vs(world_xy: Vector2)
 signal build_mode_toggled(active: bool)
@@ -25,7 +25,7 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 
 	_status_label = Label.new()
 	_status_label.position = Vector2(14.0, 12.0)
-	_status_label.text = "VoxelStack RTS Starter (v1.4.2) | LMB: Pick/Box | RMB: Move | B: Build Grid | Wheel: Zoom"
+	_status_label.text = "VoxelStack RTS (v1.5.2) | LMB: Pick/Box | RMB: Move | 1-5: Squads | B: Build | R: Restart"
 	add_child(_status_label)
 
 	_build_btn = Button.new()
@@ -58,8 +58,15 @@ func refresh_minimap() -> void:
 		_minimap_rect.texture = ImageTexture.create_from_image(img)
 
 
-func update_hud_units(units_with_ents: Array[Dictionary]) -> void:
+func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = "playing") -> void:
 	_hud_units = units_with_ents
+	if _status_label != null:
+		if match_state == "victory":
+			_status_label.text = "VICTORY! Press R to Restart"
+		elif match_state == "defeat":
+			_status_label.text = "DEFEAT! Press R to Restart"
+		else:
+			_status_label.text = "VoxelStack RTS (v1.5.2) | LMB: Pick/Box | RMB: Move | 1-5: Squads | B: Build | R: Restart"
 	queue_redraw()
 
 
@@ -76,7 +83,6 @@ func _on_minimap_input(event: InputEvent) -> void:
 func _draw() -> void:
 	if rig == null:
 		return
-	# Texel-Snapped Unit Health Bars (`< 0.5` display-px lock across diagonal sub-texel pans!)
 	for item in _hud_units:
 		var ent: Dictionary = item["ent"]
 		var hp_frac: float = clampf(float(item["hp_frac"]), 0.0, 1.0)

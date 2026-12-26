@@ -363,12 +363,39 @@ func carve_entity_grid_aabb(entity: Dictionary, min_g: Vector3i, max_g: Vector3i
 func _filter_fow_entities(entities: Array) -> Array:
 	if _fow == null:
 		return entities
+	var assets_map: Dictionary = batch.get("_assets") if (batch != null and is_instance_valid(batch)) else {}
 	var out: Array = []
 	for ent in entities:
 		var need_vis: bool = (str(ent.get("fow_team", "")).to_lower() == "enemy") or bool(ent.get("requires_fow_visibility", false))
 		if need_vis:
 			var p: Vector3 = ent.get("pos_vs", Vector3.ZERO)
-			if not bool(_fow.call("is_visible", p.x, p.y)):
+			var vis_ok: bool = bool(_fow.call("is_visible", p.x, p.y))
+			if not vis_ok:
+				var aid: String = str(ent.get("asset_id", ""))
+				if assets_map.has(aid):
+					var parts_a: Array = (assets_map[aid] as Dictionary).get("parts", [])
+					if not parts_a.is_empty():
+						var p0: Dictionary = parts_a[0]
+						var gsz: Vector3i = p0["grid_size"]
+						var piv: Vector3 = p0["pivot_xyz"]
+						var sc: float = maxf(0.05, float(ent.get("scale", 1.0)))
+						var x0: float = -piv.x * sc + 2.0
+						var x1: float = (float(gsz.x) - piv.x) * sc - 2.0
+						var y0: float = -piv.y * sc + 2.0
+						var y1: float = (float(gsz.y) - piv.y) * sc - 2.0
+						if x1 > x0 and y1 > y0:
+							var qv: Quaternion = (ent.get("quat_vs", Quaternion.IDENTITY) as Quaternion).normalized()
+							var fwd: Vector3 = qv * Vector3(0.0, 1.0, 0.0)
+							var yaw: float = atan2(-fwd.x, fwd.y)
+							var cy: float = cos(yaw); var sy: float = sin(yaw)
+							var corners := [Vector2(x0, y0), Vector2(x1, y0), Vector2(x0, y1), Vector2(x1, y1)]
+							for c2 in corners:
+								var wx: float = p.x + cy * c2.x - sy * c2.y
+								var wy: float = p.y + sy * c2.x + cy * c2.y
+								if bool(_fow.call("is_visible", wx, wy)):
+									vis_ok = true
+									break
+			if not vis_ok:
 				continue
 		out.append(ent)
 	return out

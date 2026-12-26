@@ -17,6 +17,7 @@ const _HeightMapTerrain := preload("res://voxel_path_b/HeightMapTerrain.gd")
 const _ChassisSpringODE := preload("res://voxel_path_b/ChassisSpringODE.gd")
 const _VoxelEnvironmentModule := preload("res://voxel_path_b/VoxelEnvironmentModule.gd")
 const _SpriteStack2D := preload("res://SpriteStack2D.gd")
+const _VerifyG21Rts := preload("res://vertical_slice/tests/verify_g21_rts.gd")
 const _G20_SHADER_PATH := "res://sprite_stack.gdshader"
 const _G20_TEMP_DIR := "user://_test_g20_path_a_oklab"
 
@@ -150,6 +151,10 @@ var _g20_img_pal_lock: Image = null
 var _g20_img_stack_legacy: Image = null
 var _g20_img_stack_oklab: Image = null
 
+# v1.5.2 G21-RTS + G21-HBF + G21-CBO + G21-VSC module
+var _g21_pending: bool = false
+var _g21_runner: RefCounted = null
+
 
 func _assert_true(cond: bool, msg: String) -> void:
 	if not cond:
@@ -158,7 +163,7 @@ func _assert_true(cond: bool, msg: String) -> void:
 
 
 func _initialize() -> void:
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.5.0 Verification (Gates G1-G20) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.5.2 Verification (Gates G1-G21) ===")
 	_test_g1_chassis_spring_ode()
 	_test_g2_gyro_stabilizer_and_gate41_recoil()
 	_test_g3_multimesh_set_buffer_20f()
@@ -178,8 +183,10 @@ func _initialize() -> void:
 	_test_g17_v143_destruction_bridges_and_hero_lights_headless()
 	_test_g19_v150_craft_and_compositors_headless()
 	_test_g20_path_a_oklab_headless()
+	_g21_runner = _VerifyG21Rts.new()
+	_g21_runner.run_headless_gates(Callable(self, "_assert_true"))
 
-	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK..G20-PathA-VK!
+	# On real Vulkan Forward+ (without `--quit` forced exit), run live G8-VK..G21-VK!
 	if RenderingServer.get_rendering_device() != null and not OS.get_cmdline_args().has("--quit"):
 		_start_g8_vulkan_live_check()
 		return
@@ -190,7 +197,7 @@ func _finish_suite() -> void:
 	_g20_cleanup_temp_asset()
 	_VsvoxLoader.clear_cache()
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G20 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G21 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())
@@ -222,6 +229,12 @@ func _start_g8_vulkan_live_check() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _g21_pending:
+		if _g21_runner.step_vulkan_gate(Callable(self, "_assert_true")):
+			_g21_pending = false
+			_finish_suite()
+			return true
+		return false
 	if _g20_pending:
 		return _step_g20_vulkan_live_check()
 	if _g19_pending:
@@ -5952,8 +5965,9 @@ func _step_g20_vulkan_live_check() -> bool:
 		return false
 	if _g20_tick >= 14:
 		_g20_pending = false
-		_finish_suite()
-		return true
+		_g21_pending = true
+		_g21_runner.start_vulkan_gate(root)
+		return false
 	return false
 
 

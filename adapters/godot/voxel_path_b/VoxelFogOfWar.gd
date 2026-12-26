@@ -62,6 +62,21 @@ func reveal_all() -> void:
 	commit_texture(1.0)
 
 
+## Authoritative 128x128 integer mask import from Lockstep 3D Shadowcasting FOW (0-flicker, 0.000-vox parity!).
+func set_vision_masks(explored_u8: PackedByteArray, vis_u8: PackedByteArray) -> void:
+	var n: int = grid_size * grid_size
+	if _explored.size() != n:
+		setup(world_half_w, world_half_d, grid_size, fade_speed)
+	if explored_u8.size() != n or vis_u8.size() != n:
+		return
+	for i in range(n):
+		var e: int = 1 if explored_u8[i] != 0 else 0
+		var v: int = 1 if (vis_u8[i] != 0 and e != 0) else 0
+		_explored[i] = e
+		_vis_target[i] = v
+	_dirty = true
+
+
 func begin_vision_update() -> void:
 	if _vis_target.is_empty():
 		setup()

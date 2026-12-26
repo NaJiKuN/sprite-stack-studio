@@ -155,6 +155,8 @@ func spawn_vfx(recipe: Dictionary) -> int:
 		"radius": radius,
 		"color": Color(col.r * hdr, col.g * hdr, col.b * hdr, 1.0 if is_add else alpha),
 		"age": 0.0,
+		"born": true,
+		"r_vis_cap": -1.0,
 		"duration": dur,
 		"thickness": thick,
 		"freq": freq,
@@ -211,26 +213,66 @@ func step_and_upload(
 	var dt: float = maxf(0.0, dt_sec)
 
 	for it in _items:
-		var age: float = float(it["age"]) + dt
+		var is_born: bool = bool(it.get("born", false))
+		if is_born:
+			it["born"] = false
 		var dur: float = float(it["duration"])
-		if age >= dur:
-			continue
-		it["age"] = age
+		var age: float = float(it["age"]) + dt
 		var vel: Vector3 = it["vel_vs"]
-		if vel.length_squared() > 1e-6:
-			it["pos_vs"] = (it["pos_vs"] as Vector3) + vel * dt
+		if age >= dur:
+			if not is_born:
+				continue
+			# Render 1 birth frame at u = 0.0 (even for 0.04s flash at 20 Hz dt = 0.05s), then expire next frame!
+			age = 0.0
+			it["age"] = dur
+		else:
+			it["age"] = age
+			if vel.length_squared() > 1e-6:
+				it["pos_vs"] = (it["pos_vs"] as Vector3) + vel * dt
 		alive_items.append(it)
 		if _sleeping:
 			continue
 		var p: Vector3 = it["pos_vs"]
-		if fow != null and not bool(fow.call("is_visible", p.x, p.y)):
-			continue
-		var u: float = clampf(age / dur, 0.0, 1.0)
+		var u: float = clampf(age / maxf(1e-4, dur), 0.0, 1.0)
 		var shape: int = int(it["shape"])
 		var xf: Transform3D
 		if shape == SHAPE_BEAM:
-			var s_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(it["start_vs"])
-			var e_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(it["end_vs"])
+			var svs: Vector3 = it["start_vs"]
+			var evs: Vector3 = it["end_vs"]
+			if fow != null:
+				var seg_vs: Vector3 = evs - svs
+				var seg_xy_len: float = Vector2(seg_vs.x, seg_vs.y).length()
+				var cell_w: float = maxf(4.0, (float(fow.get("world_half_w")) * 2.0) / float(maxi(32, int(fow.get("grid_size")))))
+				var steps: int = clampi(int(ceil(seg_xy_len / cell_w)), 1, 16)
+				var best_len: int = 0
+				var best_a: int = -1
+				var best_b: int = -1
+				var run_a: int = -1
+				for si in range(steps + 1):
+					var tf: float = float(si) / float(steps)
+					var sp: Vector3 = svs.lerp(evs, tf)
+					if bool(fow.call("is_visible", sp.x, sp.y)):
+						if run_a < 0:
+							run_a = si
+						var cur_len: int = si - run_a + 1
+						if cur_len > best_len:
+							best_len = cur_len
+							best_a = run_a
+							best_b = si
+					else:
+						run_a = -1
+				if best_len <= 0:
+					continue
+				var t0: float = float(best_a) / float(steps)
+				var t1: float = float(best_b) / float(steps)
+				if t1 <= t0 + 1e-4:
+					t1 = minf(1.0, t0 + (0.5 / float(steps)))
+				var ns: Vector3 = svs.lerp(evs, t0)
+				var ne: Vector3 = svs.lerp(evs, t1)
+				svs = ns
+				evs = ne
+			var s_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(svs)
+			var e_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(evs)
 			var mid_gd: Vector3 = 0.5 * (s_gd + e_gd)
 			var seg_gd: Vector3 = e_gd - s_gd
 			var seg_len: float = maxf(0.1, seg_gd.length())
@@ -243,14 +285,36 @@ func step_and_upload(
 				perp_gd = perp_gd.normalized()
 			var hw: float = float(it["radius"]) * 0.5
 			xf = Transform3D(Basis(seg_dir * (seg_len * 0.5), perp_gd * hw, view_gd), mid_gd + view_gd * 0.35)
-		elif shape == SHAPE_SHOCKWAVE:
-			var r_cur: float = float(it["radius"]) * maxf(0.12, pow(u, 0.6))
-			var p_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(p) + Vector3(0.0, 0.6, 0.0)
-			xf = Transform3D(Basis(Vector3(r_cur, 0.0, 0.0), Vector3(0.0, 0.0, r_cur), Vector3(0.0, 1.0, 0.0)), p_gd)
 		else:
-			var r_cur: float = float(it["radius"]) * (1.0 + 0.45 * u if shape == SHAPE_SMOKE else 1.0)
-			var p_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(p)
-			xf = Transform3D(Basis.IDENTITY.scaled(Vector3(r_cur, r_cur, 1.0)), p_gd)
+			if fow != null and not bool(fow.call("is_visible", p.x, p.y)):
+				continue
+			if shape == SHAPE_SHOCKWAVE:
+				var max_r: float = float(it["radius"])
+				if fow != null:
+					var cap_r: float = float(it.get("r_vis_cap", -1.0))
+					if cap_r < 0.0:
+						cap_r = max_r
+						const DIRS8 := [
+							Vector2(1.0, 0.0), Vector2(-1.0, 0.0), Vector2(0.0, 1.0), Vector2(0.0, -1.0),
+							Vector2(0.7071, 0.7071), Vector2(-0.7071, 0.7071), Vector2(0.7071, -0.7071), Vector2(-0.7071, -0.7071),
+						]
+						for d8 in DIRS8:
+							for k8 in range(1, 5):
+								var dk: float = float(k8) * 8.0
+								if dk >= cap_r:
+									break
+								if not bool(fow.call("is_visible", p.x + d8.x * dk, p.y + d8.y * dk)):
+									cap_r = minf(cap_r, maxf(4.0, dk - 2.0))
+									break
+						it["r_vis_cap"] = cap_r
+					max_r = minf(max_r, cap_r)
+				var r_cur: float = max_r * maxf(0.12, pow(u, 0.6))
+				var p_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(p) + Vector3(0.0, 0.6, 0.0)
+				xf = Transform3D(Basis(Vector3(r_cur, 0.0, 0.0), Vector3(0.0, 0.0, r_cur), Vector3(0.0, 1.0, 0.0)), p_gd)
+			else:
+				var r_cur: float = float(it["radius"]) * (1.0 + 0.45 * u if shape == SHAPE_SMOKE else 1.0)
+				var p_gd: Vector3 = _VoxelWorldBatch3D.vsvox_to_godot_pos(p)
+				xf = Transform3D(Basis.IDENTITY.scaled(Vector3(r_cur, r_cur, 1.0)), p_gd)
 
 		var rec := {
 			"xform": xf,
