@@ -1,6 +1,6 @@
 # VoxelStack Path B — Godot 4.3+ Drop-In SDK Contract (`LLM_CONTRACT.md`)
 
-> **SDK Version:** `1.4.3` (`Forward+ / Mobile` full RD Compute; `Compatibility` is a degraded Instanced OBB fallback with 0 crashes & no RD shadows/env/outlines — use `runtime/voxel_gl_runtime.js` for full WebGL2; `--headless` safe).
+> **SDK Version:** `1.5.0` (`Forward+ / Mobile` full RD Compute; `Compatibility` is a degraded Instanced OBB fallback with 0 crashes & no RD shadows/env/outlines — use `runtime/voxel_gl_runtime.js` for full WebGL2; `--headless` safe).
 > **Scope:** Read this entire file before writing or editing any Godot 4 scene, unit, camera, terrain, or VFX script.
 
 ---
@@ -13,7 +13,7 @@
 4. **NEVER** place `VoxelWorldBatch3D` under a raw `Camera3D` without `VoxelViewportRig` (breaks `0-Frame` linear HDR `EntityID`, depth-directed outlines, texel-snapped shadows, and `depth_range`).
 5. **NEVER** add 3D VFX (`GPUParticles3D`, projectiles, decals) to the root `Control`. ALWAYS call `rig.add_world_node(node)` (recursively puts all child `VisualInstance3D` nodes on Layer `1`).
 6. **NEVER** mix `VoxelStack Z-up` with `Godot Y-up`, and **NEVER** swap quaternion axes without negating imaginary parts (`det = -1`). ALWAYS use `VoxelWorldBatch3D.vsvox_to_godot_pos(v)` and `vsvox_to_godot_quat(q)`.
-7. **NEVER** store `Pitch/Roll` cells in the `2048^2 LRU Atlas`. Tilted units (`> 0.35°`) use `Instanced OBB` (`1` DC/part type) and melt into `1` instanced icon DC at strategic zoom (`zoom <= 0.42`).
+7. **NEVER** store `Pitch/Roll` cells in the `2048^2 LRU Atlas`. Tilted units (`<= 8.0°`) stay `100% IMPOSTOR` (`OPRT-8`); steeper tilts (`> 8.0°`) use `Instanced OBB` (`1` DC/part type) and melt into `1` instanced icon DC at strategic zoom (`zoom <= 0.42`).
 8. **NEVER** hardcode `res://voxel_path_b/` inside SDK scripts, and **NEVER** alter `.vsvox` core binary layout (extensions use `VSVX v1 + TLV` chunks only).
 
 ---
@@ -51,7 +51,8 @@
 | `"contact_ao"` / `"contact_ao_strength"` | `bool` / `float` | No | Soft Hill-Locked & Night-Safe ground Contact AO under feet/treads (`0.0..0.48`, default `true` for grounded units). |
 | `"hit_flash"` / `"stealth_dither"` / `"status_tint"` / `"blueprint_mode"` | `float` / `String\|Color` | No | `v1.4.2` `1024×2 RGBA8` Gameplay FX LUT (`0` extra DCs, `0` LRU pollution, reflected in `8/9` water): `hit_flash` (`0..1`), clickable outline-safe `stealth_dither` (`0..1`), `status_tint` (`"cryo"\|"shield"\|"poison"\|"emp"\|"overcharge"\|Color`), `blueprint_mode` (`"valid"\|"invalid"`). |
 | `"fow_team"` | `String` | No | `"enemy"` (or `"requires_fow_visibility": true`) auto-hides entity/debris/shadows/reflections/picks/lights/emitters outside `VoxelFogOfWar` visible cells! |
-| `"destructible"` / `"is_overhang"` / `"shadow_caster_z_override"` | `bool` / `float` | No | `v1.4.3`: `"destructible": true` shares `asset_id` (`0` extra DCs) until `rig.carve_entity_sphere()`; bridges set `"is_overhang": true` + `"shadow_caster_z_override": 24.0` (casts sun shadow onto units below while leaving under-bridge Hero PointLights unblocked!). |
+| `"destructible"` / `"is_overhang"` / `"shadow_caster_z_override"` | `bool` / `float` | No | `v1.5.0`: `"destructible": true` shares `asset_id` (`0` extra DCs) until `rig.carve_entity_sphere()`; `SHAC` computes automatic 3D shadow heights for bridges & elevated casters (`"is_overhang": true` excludes from Hero PointLight blocker; `shadow_caster_z_override` is optional). |
+| `"elastic_flex"` | `float` | No | `v1.5.0` `IHES` wind/blast/downwash bending (`0..1`, strictly for single-part ground-rooted props; `16`-facing prewarmed, `+0` DCs). |
 
 ### Lighting Dictionary (`lighting: Dictionary`)
 `{ "sun_az_deg": 315.0, "sun_el_deg": 52.0, "sun_color": Vector3(1,0.96,0.88), "ambient_color": Vector3(0.35,0.39,0.46), "shadow_strength": 0.58, "shading_bands": 5, "hue_shift_strength": 0.38, "point_lights": [{ "pos_vs": Vector3, "radius": 72.0, "color": Color, "intensity": 1.4, "hero_shadow": false }] }` (`<= 32` dynamic lights, `<= 8` `"hero_shadow": true` 2D-DDA shadowed lights via `256² R16F` blocker, `<= 4`/px, `0` extra DCs; `shading_bands=0` & `hue_shift_strength=0.0` restore smooth `v1.2.1` shading).
@@ -74,6 +75,9 @@
 - `rig.run_scene_audit(entities, lighting = {}, height_fn = Callable()) -> Dictionary` — Closed-loop audit (`ok`, `issues`, `draw_calls_total <= 14 + draw_calls_destructible`, `draw_calls_env`, `env_telemetry`, `project_settings_ok`).
 - `rig.compute_lockstep_hash(entities, physics_odes = []) -> int` — Deterministic 64-bit FNV-1a multiplayer desync hash (quantized `1e-3`, canonical `q.w >= 0`, `id`-sorted, identical across `20/60/144 Hz`).
 - `rig.capture_ai_diagnostic_sheet(out_png_path = "") -> Image` — Captures 2×2 PNG (`Final | EntityID | RG16F Shadow+ContactAO | 8/9 Reflections`) for VLM/agent QA (call outside GPU timing frames).
+- `rig.capture_filmstrip_png(save_path = "", sim_step_fn = Callable(), frames = 6, dt_step = 1.0/60.0) -> Image` — Steps `sim_step_fn(i, dt_step)` and captures a `100%`-opaque horizontal N-frame motion strip PNG (`RGB8 -> RGBA8`).
+- `rig.enable_vfx(cfg = {}) -> Node` — Opt-in LUT-free 1-shader `MultiMesh` `VoxelVfxDirector` (`<= 2` DCs: `spawn_muzzle_flash`, `spawn_beam`, `spawn_shockwave`, `spawn_smoke_plume`, `spawn_shield_pulse`; sleeps at `9/9`).
+- `rig.add_camera_trauma(amount)` — Split-center integer-art-pixel screen shake (`0` drift on Grass, Clipmap, `8/9` Reflections, Picking, HUD & Lockstep).
 - `rig.set_gpu_profiling(enabled: bool)` / `rig.get_gpu_frame_timings() -> Dictionary` — Real 5-pass Vulkan GPU timings (`main_gpu_ms`, `eid_gpu_ms`, `refl_gpu_ms`, `env_compute_ms`, `baker_compute_ms`, `total_gpu_ms`, `adapter_name`, `is_software_vulkan`; settle `>= 6` frames).
 - `rig.enable_environment(cfg: Dictionary = {}) -> Node` — Single-line opt-in for `VoxelEnvironmentModule` (`{ water_level_z: 0.0, water_reflections: true, water_bbox_xy: Rect2 [auto-derived from terrain extents!], grass: true, grass_density: 0.65, grass_occludes_outline: false, particles: true }`). Exposes `env.stamp_crater(xy, r, depth)`, `env.push_emitter(dict)` (`type: 0=tread, 1=wake, 2=downwash [optional "id"], 3=blast`; `1.00x` Lockstep at `20/30/60/144 Hz`), `env.spawn_particles(burst)` (`buoyant_smoke`, `emissive_spark`, `asset_id` `SkinTable`), `env.spawn_detached_part(spec)` (`1/60 s` Lockstep `6-DOF` wreck + Impostor settlement + ref-counted tactical cover). Auto-sleeps at `9/9` zoom (`0` env DCs).
 

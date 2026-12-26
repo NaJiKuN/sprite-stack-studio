@@ -1498,3 +1498,36 @@ func capture_ai_diagnostic_sheet(save_path: String = "") -> Image:
 	if not save_path.is_empty():
 		out.save_png(save_path)
 	return out
+
+
+## Capture a 100%-opaque horizontal N-frame motion strip PNG (`RGB8 -> RGBA8`).
+## Calls `sim_step_fn.call(i, dt_step)` and draws each step synchronously via `RenderingServer.force_draw(false)`.
+func capture_filmstrip_png(save_path: String = "", sim_step_fn: Callable = Callable(), frames: int = 6, dt_step: float = 1.0 / 60.0) -> Image:
+	ensure_initialized()
+	if main_viewport == null:
+		return null
+	var n_frames: int = maxi(1, frames)
+	var is_headless: bool = DisplayServer.get_name().to_lower() == "headless"
+	var tiles: Array[Image] = []
+	for i in range(n_frames):
+		if sim_step_fn.is_valid():
+			sim_step_fn.call(i, dt_step)
+		if not is_headless:
+			RenderingServer.force_draw(false)
+			var img: Image = main_viewport.get_texture().get_image()
+			if img != null and not img.is_empty():
+				img.convert(Image.FORMAT_RGB8)
+				img.convert(Image.FORMAT_RGBA8)
+				tiles.append(img)
+	if tiles.is_empty():
+		return null
+	var tw: int = tiles[0].get_width()
+	var th: int = tiles[0].get_height()
+	var strip := Image.create(tw * tiles.size(), th, false, Image.FORMAT_RGBA8)
+	for i in range(tiles.size()):
+		if tiles[i].get_width() != tw or tiles[i].get_height() != th:
+			tiles[i].resize(tw, th, Image.INTERPOLATE_NEAREST)
+		strip.blit_rect(tiles[i], Rect2i(0, 0, tw, th), Vector2i(i * tw, 0))
+	if not save_path.is_empty():
+		strip.save_png(save_path)
+	return strip
