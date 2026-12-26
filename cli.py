@@ -1703,8 +1703,85 @@ def _run_validate_asset(argv: list[str]) -> int:
     return 0 if report["ok"] else 1
 
 
+def _run_generate_map(argv: list[str]) -> int:
+    from engine import map_builder as engine_map
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py generate-map",
+        description="Generate a deterministic Q22.10 multi-biome, multi-layer RTS map (vsmap/1).",
+    )
+    parser.add_argument("--biome", choices=sorted(engine_map.BIOME_CONFIGS.keys()), default="temperate")
+    parser.add_argument("--players", type=int, default=2, help="Number of players (2..8)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed")
+    parser.add_argument("--name", type=str, default=None, help="Map name (defaults to <biome>_<players>p)")
+    parser.add_argument("--grid", type=int, default=129, help="Odd vertex grid width/depth (33..513, default 129)")
+    parser.add_argument("--cell-size", type=float, default=8.0, help="Voxel cell size (default 8.0)")
+    parser.add_argument("--splat-size", type=int, default=128, help="Splatmap RGBA8 resolution (default 128)")
+    parser.add_argument("--out", "-o", type=str, required=True, help="Output .vsmap.json path")
+    parser.add_argument("--json", action="store_true", help="Print compact validation JSON summary")
+    args = parser.parse_args(argv)
+
+    map_name = args.name or f"{args.biome}_{args.players}p"
+    t0 = time.perf_counter()
+    mdata = engine_map.generate_rts_map(
+        name=map_name,
+        biome=args.biome,
+        players=args.players,
+        seed=args.seed,
+        grid_w=args.grid,
+        grid_d=args.grid,
+        cell_size=args.cell_size,
+        splat_size=args.splat_size,
+    )
+    val = engine_map.validate_rts_map(mdata)
+    out_path = engine_map.save_rts_map(mdata, args.out)
+    ms = (time.perf_counter() - t0) * 1000.0
+    val["file"] = str(out_path)
+    val["bytes"] = out_path.stat().st_size
+    val["elapsed_ms"] = round(ms, 2)
+    if args.json:
+        print(json.dumps(val, indent=2))
+    else:
+        print(
+            f"[generate-map] {map_name} ({args.biome}, {args.players}p, {args.grid}x{args.grid}) -> {out_path} "
+            f"({val['bytes'] / 1024.0:.2f} KB, ok={val['ok']}, mae={val['symmetry_mae_vox']}, "
+            f"fim_parity={val['q10_fim_parity_pct']}%, {ms:.1f} ms)"
+        )
+    return 0 if val["ok"] else 1
+
+
+def _run_validate_map(argv: list[str]) -> int:
+    from engine import map_builder as engine_map
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py validate-map",
+        description="Validate a vsmap/1 RTS map's RFC-1950 bounds, 2-layer Q10-FIM reachability, and symmetry.",
+    )
+    parser.add_argument("map_file", help="Path to .vsmap.json file")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON only")
+    args = parser.parse_args(argv)
+
+    p = Path(args.map_file).expanduser().resolve()
+    if not p.is_file():
+        print(json.dumps({"ok": False, "file": str(p), "errors": [f"File not found: {p}"], "warnings": []}, indent=2))
+        return 1
+    try:
+        mdata = engine_map.load_rts_map(p)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "file": str(p), "errors": [f"Invalid JSON: {exc}"], "warnings": []}, indent=2))
+        return 1
+    report = engine_map.validate_rts_map(mdata)
+    report["file"] = str(p)
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "generate-map":
+        return _run_generate_map(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "validate-map":
+        return _run_validate_map(raw_argv[1:])
     if raw_argv and raw_argv[0] == "import-3d":
         return _run_import_3d(raw_argv[1:])
     if raw_argv and raw_argv[0] == "import-vox":
@@ -1757,7 +1834,9 @@ def main(argv: list[str] | None = None) -> int:
         "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
-        "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean]"
+        "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template]\n"
+        "  generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>\n"
+        "  validate-map <file.vsmap.json>"
     )
     return 1
 
