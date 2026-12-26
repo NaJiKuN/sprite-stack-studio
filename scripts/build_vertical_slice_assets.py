@@ -726,6 +726,99 @@ def build_bridge_arch() -> bytes:
     )
 
 
+def build_pine_tree() -> bytes:
+    """Single-part ground-rooted 16x16x32 pine tree (`mat_id=8` foliage) for IHES wind/downdraft flex."""
+    W, D, Z = 16, 16, 32
+    A = _make_part(W, D, Z)
+    BARK_DARK = (74, 52, 36)
+    BARK_MID = (92, 66, 46)
+    PINE_DARK = (34, 74, 42)
+    PINE_MID = (48, 98, 54)
+    PINE_TIP = (74, 126, 68)
+
+    # Solid ground-rooted trunk (z=0..11 -> fb[2] == 0, piv.z == 0 for IHES eligibility!)
+    _box(A, 6, 10, 6, 10, 0, 11, BARK_DARK, mat=6, mottle=True)
+    _box(A, 7, 9, 7, 9, 0, 14, BARK_MID, mat=6)
+
+    # Layered conical pine boughs (z=8..31, mat_id=8 foliage SSS!)
+    tiers = [
+        (8, 15, 7.0, PINE_DARK),
+        (14, 21, 5.6, PINE_MID),
+        (20, 27, 4.2, PINE_MID),
+        (26, 32, 2.6, PINE_TIP),
+    ]
+    for z0, z1, r_base, col in tiers:
+        span = max(1, z1 - z0)
+        for z in range(z0, z1):
+            frac = float(z - z0) / float(span)
+            rad = max(0.8, r_base * (1.0 - 0.62 * frac))
+            for y in range(D):
+                for x in range(W):
+                    dx = (x + 0.5) - 8.0
+                    dy = (y + 0.5) - 8.0
+                    if dx * dx + dy * dy <= rad * rad:
+                        c_use = PINE_TIP if (z >= z1 - 2 and dx * dx + dy * dy > (rad * 0.55) ** 2) else col
+                        _box(A, x, x + 1, y, y + 1, z, z + 1, c_use, mat=8, mottle=True)
+
+    return encode_vsvox(
+        parts=[
+            _to_part("pine-tree", -1, A, (8.0, 8.0, 0.0), (0.0, 0.0, 0.0), sigma=0.85),
+        ],
+        canonical_size=(W, D, Z),
+        canonical_dz=1.0,
+        default_elev_deg=42.8,
+        sockets=[],
+        precompute_df="on",
+        has_true_underside=False,
+    )
+
+
+def build_hover_skiff() -> bytes:
+    """Sleek amphibious 20x30x7 hover skiff (height 7 < 9.0 vox under-bridge arch trim!)."""
+    W, D, Z = 20, 30, 7
+    A = _make_part(W, D, Z)
+    SKIRT = (42, 46, 52)
+    HULL_DARK = (74, 86, 98)
+    HULL_MAIN = (118, 134, 148)
+    TRIM_LIGHT = (168, 182, 194)
+    TEAM_STRIPE = (224, 184, 52)
+    CANOPY = (64, 148, 210)
+    GLOW_CYAN = (72, 232, 255)
+
+    # Hover cushion skirt (z=0..2)
+    _box(A, 2, 18, 2, 28, 0, 2, SKIRT, mat=4, mottle=True)
+    # Tapered bow & armored deck (z=2..5)
+    _box(A, 3, 17, 3, 25, 2, 5, HULL_MAIN, mat=1, mottle=True)
+    _box(A, 5, 15, 25, 29, 2, 4, HULL_DARK, mat=2)
+    _box(A, 7, 13, 28, 30, 2, 4, TRIM_LIGHT, mat=2)
+    # Team color chevrons along port/starboard flanks
+    _box(A, 3, 5, 8, 22, 3, 5, TEAM_STRIPE, mat=1, team=0.95)
+    _box(A, 15, 17, 8, 22, 3, 5, TEAM_STRIPE, mat=1, team=0.95)
+    # Low-profile armored cockpit & twin forward autocannon turret (z=5..7 -> max Z = 7!)
+    _box(A, 6, 14, 11, 20, 5, 7, CANOPY, mat=5)
+    _box(A, 7, 13, 18, 24, 5, 7, HULL_DARK, mat=12)
+    _box(A, 9, 11, 23, 28, 5, 6, TRIM_LIGHT, mat=2)
+    # Rear twin emissive hover thrusters
+    _box(A, 4, 8, 2, 4, 2, 4, GLOW_CYAN, mat=15, emis=0.92)
+    _box(A, 12, 16, 2, 4, 2, 4, GLOW_CYAN, mat=15, emis=0.92)
+
+    sockets = [
+        {"id": "muzzle_0", "parent_id": "skiff-hull", "local_offset_px": [0.0, 14.0], "local_z_px": 5.5, "yaw_deg": 0.0, "kind": "muzzle", "fire_group": "cannon"},
+        {"id": "exhaust_0", "parent_id": "skiff-hull", "local_offset_px": [0.0, -13.0], "local_z_px": 3.0, "yaw_deg": 180.0, "kind": "exhaust", "fire_group": ""},
+    ]
+    return encode_vsvox(
+        parts=[
+            _to_part("skiff-hull", -1, A, (10.0, 15.0, 0.0), (0.0, 0.0, 0.0), sigma=0.8),
+        ],
+        canonical_size=(W, D, Z),
+        canonical_dz=1.0,
+        default_elev_deg=42.8,
+        sockets=sockets,
+        precompute_df="on",
+        has_true_underside=True,
+    )
+
+
 def main() -> None:
     out_dir = REPO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -737,6 +830,8 @@ def main() -> None:
         ("trooper.vsvox", build_trooper_v14),
         ("mech_walker.vsvox", build_mech_walker_v14),
         ("bridge_arch.vsvox", build_bridge_arch),
+        ("pine_tree.vsvox", build_pine_tree),
+        ("hover_skiff.vsvox", build_hover_skiff),
     ]:
         data = fn()
         target = out_dir / fname

@@ -1,0 +1,65 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "hover_skiff.vsvox",
+  "bytes": 5126,
+  "canonical_size": [
+    20,
+    30,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "has_ext_chunks": false,
+  "has_socket_deltas": false,
+  "has_attach_deltas": false,
+  "part_ids": [
+    "skiff-hull"
+  ],
+  "parts": [
+    {
+      "id": "skiff-hull",
+      "parent_id": null,
+      "grid_size": [
+        20,
+        30,
+        7
+      ],
+      "pivot_xyz": [
+        10.0,
+        15.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 1038,
+      "total_skin_count": 1038,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0",
+    "exhaust_0"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "skiff-hull",
+      "kind": "muzzle",
+      "fire_group": "cannon"
+    },
+    {
+      "id": "exhaust_0",
+      "parent_id": "skiff-hull",
+      "kind": "exhaust",
+      "fire_group": ""
+    }
+  ],
+  "clip_ids": [],
+  "clips": []
+}

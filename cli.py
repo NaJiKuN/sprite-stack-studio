@@ -859,10 +859,13 @@ def _run_install_sdk(argv: list[str]) -> int:
         tpl_dst = game_root / "rts_template"
         if tpl_src.is_dir():
             tpl_dst.mkdir(parents=True, exist_ok=True)
-            for tf in sorted(tpl_src.iterdir()):
-                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn"}:
-                    shutil.copy2(tf, tpl_dst / tf.name)
-                    copied.append(f"../rts_template/{tf.name}")
+            for tf in sorted(tpl_src.rglob("*")):
+                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn", ".json"}:
+                    rel_t = tf.relative_to(tpl_src)
+                    dst_t = tpl_dst / rel_t
+                    dst_t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(tf, dst_t)
+                    copied.append(f"../rts_template/{str(rel_t).replace(chr(92), '/')}")
         assets_src = STUDIO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
         assets_dst = game_root / "assets"
         if assets_src.is_dir():
