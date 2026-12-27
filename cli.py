@@ -853,6 +853,20 @@ def _run_install_sdk(argv: list[str]) -> int:
     )
     copied.append("STUDIO_CLI.json")
 
+    # Install Path A trio strictly into sibling `sprite_stack_2d/` (NEVER inside `voxel_path_b/`)
+    path_a_src_dir = STUDIO_ROOT / "adapters" / "godot"
+    path_a_dst_dir = out_dir.parent / "sprite_stack_2d"
+    if args.clean and path_a_dst_dir.exists():
+        shutil.rmtree(path_a_dst_dir)
+    path_a_files = ("SpriteStack2D.gd", "SpriteStackBatch2D.gd", "sprite_stack.gdshader")
+    if any((path_a_src_dir / fname).is_file() for fname in path_a_files):
+        path_a_dst_dir.mkdir(parents=True, exist_ok=True)
+        for fname in path_a_files:
+            src_pa = path_a_src_dir / fname
+            if src_pa.is_file():
+                shutil.copy2(src_pa, path_a_dst_dir / fname)
+                copied.append(f"../sprite_stack_2d/{fname}")
+
     if bool(getattr(args, "with_template", False)):
         game_root = out_dir.parent.parent if out_dir.parent.name == "addons" else out_dir.parent
         tpl_src = STUDIO_ROOT / "adapters" / "godot" / "rts_template"
@@ -1631,6 +1645,87 @@ def _run_validate_map(argv: list[str]) -> int:
     return 0 if report["ok"] else 1
 
 
+def _build_export_spritesheet_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py export-spritesheet",
+        description="Export a .vsvox asset to multi-direction spritesheet + Godot 4 SpriteFrames .tres + loop-seam audit.",
+    )
+    p.add_argument("vsvox_file", type=str, help="Input .vsvox file")
+    p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
+    p.add_argument("--dirs", type=int, default=16, help="Number of yaw directions around 360 deg (default: 16)")
+    p.add_argument("--shadow", type=str, choices=["projected", "oval", "none"], default="projected", help="Ground shadow mode")
+    p.add_argument("--outline", type=int, choices=[0, 1, 2], default=1, help="Silhouette outline: 0=off, 1=4n, 2=8n")
+    p.add_argument("--maps", type=str, default="", help="Comma-separated companion maps (normal,emissive,depth)")
+    p.add_argument("--godot-res-dir", type=str, default="", help="Optional Godot res:// directory prefix for .tres ext_resource paths")
+    p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    return p
+
+
+def _run_export_spritesheet(argv: list[str]) -> int:
+    from engine import spritesheet_exporter as engine_sheet
+
+    parser = _build_export_spritesheet_parser()
+    args = parser.parse_args(argv)
+    vp = Path(args.vsvox_file).expanduser().resolve()
+    if not vp.is_file():
+        print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
+        return 1
+    maps_list = [m.strip().lower() for m in str(args.maps or "").split(",") if m.strip()]
+    t0 = time.perf_counter()
+    meta = engine_sheet.export_vsvox_spritesheet(
+        vp,
+        args.out,
+        dirs=int(args.dirs),
+        shadow=str(args.shadow),
+        outline=int(args.outline),
+        maps=maps_list,
+        godot_res_dir=str(args.godot_res_dir or ""),
+        asset_id=args.asset_id,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[export-spritesheet] {vp.name} -> {Path(args.out).resolve() / meta['sheet_file']} "
+        f"({meta['sheet_size'][0]}x{meta['sheet_size'][1]}, {meta['dirs']} dirs, {ms:.1f} ms)"
+    )
+    return 0
+
+
+def _build_export_path_a_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py export-path-a",
+        description="Export an articulated .vsvox asset to unflattened Path A slice atlases + metadata.json.",
+    )
+    p.add_argument("vsvox_file", type=str, help="Input .vsvox file")
+    p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
+    p.add_argument("--scale", type=float, default=1.0, help="Horizontal export scale (default: 1.0)")
+    p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    return p
+
+
+def _run_export_path_a(argv: list[str]) -> int:
+    from engine import spritesheet_exporter as engine_sheet
+
+    parser = _build_export_path_a_parser()
+    args = parser.parse_args(argv)
+    vp = Path(args.vsvox_file).expanduser().resolve()
+    if not vp.is_file():
+        print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
+        return 1
+    t0 = time.perf_counter()
+    meta = engine_sheet.export_vsvox_to_path_a(
+        vp,
+        args.out,
+        export_scale=float(args.scale),
+        asset_id=args.asset_id,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[export-path-a] {vp.name} -> {Path(args.out).resolve() / 'metadata.json'} "
+        f"({len(meta.get('parts', []))} parts, {ms:.1f} ms)"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "generate-map":
@@ -1647,6 +1742,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_import_slices(raw_argv[1:])
     if raw_argv and raw_argv[0] == "export-aseprite":
         return _run_export_aseprite(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-spritesheet":
+        return _run_export_spritesheet(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-path-a":
+        return _run_export_path_a(raw_argv[1:])
     if raw_argv and raw_argv[0] == "install-sdk":
         return _run_install_sdk(raw_argv[1:])
     if raw_argv and raw_argv[0] == "build-csg":
@@ -1689,6 +1788,8 @@ def main(argv: list[str] | None = None) -> int:
         "  refine-ref  <model>        --ref <ref.png> --out <dir> [--split auto|parts.json|none]\n"
         "  import-slices <dir|png|ase> --out <dir> [--slice-size WxH] [--frames F] [--watch]\n"
         "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
+        "  export-spritesheet <in.vsvox> --out <dir> [--dirs 16] [--shadow projected] [--outline 1] [--maps normal,emissive,depth]\n"
+        "  export-path-a <in.vsvox> --out <dir> [--scale 1.0]\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
         "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template]\n"

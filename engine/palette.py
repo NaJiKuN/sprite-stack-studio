@@ -336,6 +336,28 @@ def rgb_u8_to_oklab(rgb_u8: np.ndarray) -> np.ndarray:
     return np.stack((L, a, b_), axis=1).astype(np.float32)
 
 
+def oklab_to_rgb_u8(oklab: np.ndarray) -> np.ndarray:
+    """Convert float32 Oklab `(L, a, b)` `(..., 3)` to uint8 sRGB matching `sprite_stack.gdshader`."""
+    arr = np.asarray(oklab, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros(arr.shape, dtype=np.uint8) if arr.ndim >= 2 else np.zeros((0, 3), dtype=np.uint8)
+    squeezed = arr.ndim == 1
+    if squeezed:
+        arr = arr.reshape((1, 3))
+    L, a, b_ = arr[..., 0], arr[..., 1], arr[..., 2]
+    l_ = L + np.float32(0.3963377774) * a + np.float32(0.2158037573) * b_
+    m_ = L - np.float32(0.1055613458) * a - np.float32(0.0638541728) * b_
+    s_ = L - np.float32(0.0894841775) * a - np.float32(1.2914855480) * b_
+    l, m, s = l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_
+    lin_r = np.maximum(np.float32(0.0), np.float32(4.0767416621) * l - np.float32(3.3077115913) * m + np.float32(0.2309699292) * s)
+    lin_g = np.maximum(np.float32(0.0), np.float32(-1.2684380046) * l + np.float32(2.6097574011) * m - np.float32(0.3413193965) * s)
+    lin_b = np.maximum(np.float32(0.0), np.float32(-0.0041960863) * l - np.float32(0.7034186147) * m + np.float32(1.7076147010) * s)
+    lin = np.clip(np.stack((lin_r, lin_g, lin_b), axis=-1), 0.0, 1.0)
+    srgb = np.where(lin <= np.float32(0.0031308), lin * np.float32(12.92), np.float32(1.055) * np.power(lin, np.float32(1.0 / 2.4)) - np.float32(0.055))
+    u8 = np.clip(np.round(srgb * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
+    return u8[0] if squeezed else u8
+
+
 def _non_special_mask(
     n: int,
     em_pts: np.ndarray | None,

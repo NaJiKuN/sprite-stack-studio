@@ -15,7 +15,7 @@ const EPS: float = 1e-6
 		if manifest_path == value:
 			return
 		manifest_path = value
-		if is_inside_tree() or Engine.is_editor_hint():
+		if not _loading_manifest and (is_inside_tree() or Engine.is_editor_hint()):
 			if not manifest_path.is_empty():
 				load_manifest(manifest_path)
 			else:
@@ -128,6 +128,62 @@ const EPS: float = 1e-6
 		outline_color = value
 		_mark_dirty()
 
+@export var use_shared_outline_batch: bool = false:
+	set(value):
+		if use_shared_outline_batch == value:
+			return
+		use_shared_outline_batch = value
+		if is_inside_tree():
+			var parent_node := get_parent()
+			if parent_node != null and parent_node.has_method("_sync_child_batch_binding"):
+				parent_node.call("_sync_child_batch_binding", self)
+			elif not use_shared_outline_batch and _external_outline_parent_rid.is_valid():
+				set_external_batch_targets(RID(), RID(), 1.0, true)
+
+@export_range(0, 128, 1) var yaw_snap_steps: int = 0:
+	set(value):
+		yaw_snap_steps = maxi(0, value)
+		_mark_dirty()
+
+@export_range(0.0, 1.0, 0.01) var z_clip: float = 1.0:
+	set(value):
+		z_clip = clampf(value, 0.0, 1.0)
+		_mark_dirty()
+
+@export var slice_shear_xy: Vector2 = Vector2.ZERO:
+	set(value):
+		slice_shear_xy = value
+		_mark_dirty()
+
+@export_range(0.5, 1.8, 0.01) var squash_stretch: float = 1.0:
+	set(value):
+		squash_stretch = clampf(value, 0.5, 1.8)
+		_mark_dirty()
+
+@export var phase_lag_wave: bool = false:
+	set(value):
+		phase_lag_wave = value
+		_mark_dirty()
+
+@export_range(0.0, 24.0, 0.1) var phase_lag_amp: float = 0.0:
+	set(value):
+		phase_lag_amp = maxf(0.0, value)
+		phase_lag_wave = phase_lag_amp > 0.001
+		_mark_dirty()
+
+@export_range(0.1, 16.0, 0.1) var phase_lag_freq: float = 2.5:
+	set(value):
+		phase_lag_freq = maxf(0.1, value)
+		_mark_dirty()
+
+@export var current_clip: String = "":
+	set(value):
+		if current_clip == value:
+			return
+		current_clip = value
+		_clip_time = 0.0
+		_mark_dirty()
+
 # Loaded manifest metadata
 var _asset_id: String = ""
 var _canonical_size: Vector3i = Vector3i(96, 96, 48)
@@ -147,11 +203,30 @@ var _palette_oklab: PackedVector3Array = PackedVector3Array()
 
 var _parts: Array[Dictionary] = []
 var _sockets: Array[Dictionary] = []
+var _clips: Dictionary = {}
+var _clip_order: Array[String] = []
+var _attach_deltas: Dictionary = {}
+var _socket_deltas: Dictionary = {}
 var _part_visibility: Dictionary = {}
 var _part_angles: Dictionary = {}
 
-# Per-instance animation, recoil, and alternating fire state (never shared across nodes)
+# Per-instance animation, recoil, kinetics, and alternating fire state (never shared across nodes)
 var _anim_time: float = 0.0
+var _clip_time: float = 0.0
+var _wave_time: float = 0.0
+var _ripple_active: bool = false
+var _ripple_dir: Vector2 = Vector2.RIGHT
+var _ripple_amp: float = 0.0
+var _ripple_freq: float = 18.0
+var _ripple_elapsed: float = 0.0
+var _ripple_duration: float = 0.32
+var _scatter_active: bool = false
+var _scatter_animating: bool = false
+var _scatter_time: float = 0.0
+var _scatter_impulse: float = 42.0
+var _scatter_gravity: float = 140.0
+var _scatter_seed: int = 1
+var _scatter_max_time: float = 2.0
 var _recoil_by_part: Dictionary = {}
 var _fire_cursor_by_key: Dictionary = {}
 
@@ -162,9 +237,15 @@ var _shadow_material: ShaderMaterial = null
 var _empty_tex: ImageTexture = null
 var _shadow_group: CanvasGroup = null
 var _stack_root_rid: RID
+var _shadow_root_rid: RID
 var _oval_shadow_rid: RID
 var _slice_rids: Array[RID] = []
 var _shadow_rids: Array[RID] = []
+
+var _external_outline_parent_rid: RID
+var _external_shadow_parent_rid: RID
+var _external_eff_scale: float = 1.0
+var _has_active_shadow: bool = false
 
 var _outline_viewport: SubViewport = null
 var _outline_vp_root: Node2D = null
@@ -172,6 +253,7 @@ var _outline_sprite: Sprite2D = null
 var _outline_material: ShaderMaterial = null
 
 var _dirty: bool = true
+var _loading_manifest: bool = false
 
 
 func _ready() -> void:
@@ -179,6 +261,7 @@ func _ready() -> void:
 	if not manifest_path.is_empty() and _parts.is_empty():
 		load_manifest(manifest_path)
 	_mark_dirty()
+	_sync_process()
 
 
 func _notification(what: int) -> void:
@@ -186,24 +269,123 @@ func _notification(what: int) -> void:
 		_free_render_rids()
 
 
+func _effective_wave_amp() -> float:
+	if not phase_lag_wave:
+		return 0.0
+	return phase_lag_amp if phase_lag_amp > 0.001 else 1.5
+
+
+func _is_phase_lag_active() -> bool:
+	return phase_lag_wave and _effective_wave_amp() > 0.001
+
+
+func _sync_process() -> void:
+	var active: bool = not _parts.is_empty() and (
+		auto_animate
+		or not _recoil_by_part.is_empty()
+		or _scatter_animating
+		or _ripple_active
+		or _is_phase_lag_active()
+	)
+	set_process(active)
+
+
 func _process(delta: float) -> void:
 	if _parts.is_empty():
+		_sync_process()
 		return
 	var needs_update: bool = _dirty
 	if auto_animate:
 		_anim_time += delta
+		_clip_time += delta
+		needs_update = true
+	if _is_phase_lag_active():
+		_wave_time += delta
+		needs_update = true
+	if _ripple_active:
+		_ripple_elapsed += delta
+		if _ripple_elapsed >= _ripple_duration:
+			_ripple_active = false
+			_ripple_elapsed = 0.0
+		needs_update = true
+	if _scatter_animating:
+		_scatter_time += delta
+		if _scatter_time >= _scatter_max_time:
+			_scatter_animating = false
 		needs_update = true
 	if not _recoil_by_part.is_empty():
 		_step_recoil(delta)
 		needs_update = true
 	if needs_update:
 		_render_stack()
+	_sync_process()
 
 
 func _mark_dirty() -> void:
 	_dirty = true
 	if is_inside_tree():
 		_render_stack()
+	_sync_process()
+
+
+func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: float, rebuild_standalone: bool = true) -> void:
+	if outline_rid.is_valid():
+		if _outline_viewport != null and is_instance_valid(_outline_viewport):
+			_outline_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+			if _outline_viewport.get_parent() == self:
+				remove_child(_outline_viewport)
+			_outline_viewport.queue_free()
+		_outline_viewport = null
+		_outline_vp_root = null
+		if _outline_sprite != null and is_instance_valid(_outline_sprite):
+			if _outline_sprite.get_parent() == self:
+				remove_child(_outline_sprite)
+			_outline_sprite.queue_free()
+		_outline_sprite = null
+		_outline_material = null
+		if shadow_rid.is_valid() and _shadow_group != null and is_instance_valid(_shadow_group):
+			_shadow_group.visible = false
+			if _shadow_group.get_parent() == self:
+				remove_child(_shadow_group)
+			_shadow_group.queue_free()
+			_shadow_group = null
+
+		_external_outline_parent_rid = outline_rid
+		_external_shadow_parent_rid = shadow_rid
+		_external_eff_scale = maxf(0.05, eff_scale)
+
+		if _stack_root_rid.is_valid():
+			RenderingServer.canvas_item_set_parent(_stack_root_rid, _external_outline_parent_rid)
+			RenderingServer.canvas_item_set_transform(_stack_root_rid, Transform2D.IDENTITY)
+		if _shadow_root_rid.is_valid():
+			if _external_shadow_parent_rid.is_valid():
+				RenderingServer.canvas_item_set_parent(_shadow_root_rid, _external_shadow_parent_rid)
+			elif is_inside_tree():
+				RenderingServer.canvas_item_set_parent(_shadow_root_rid, get_canvas_item())
+			RenderingServer.canvas_item_set_transform(_shadow_root_rid, Transform2D.IDENTITY)
+		_mark_dirty()
+		return
+
+	_hide_unused_rids(0, 0)
+	if _oval_shadow_rid.is_valid():
+		RenderingServer.canvas_item_set_visible(_oval_shadow_rid, false)
+	if _shadow_root_rid.is_valid():
+		RenderingServer.canvas_item_set_visible(_shadow_root_rid, false)
+		if is_inside_tree():
+			RenderingServer.canvas_item_set_parent(_shadow_root_rid, get_canvas_item())
+			RenderingServer.canvas_item_set_transform(_shadow_root_rid, Transform2D.IDENTITY)
+	if _stack_root_rid.is_valid() and is_inside_tree():
+		RenderingServer.canvas_item_set_parent(_stack_root_rid, get_canvas_item())
+		RenderingServer.canvas_item_set_transform(_stack_root_rid, Transform2D.IDENTITY)
+		RenderingServer.canvas_item_set_visible(_stack_root_rid, true)
+
+	_external_outline_parent_rid = RID()
+	_external_shadow_parent_rid = RID()
+	_external_eff_scale = 1.0
+
+	if rebuild_standalone and is_inside_tree() and not is_queued_for_deletion():
+		_ensure_render_scaffolding()
+		_mark_dirty()
 
 
 func _free_render_rids() -> void:
@@ -218,6 +400,9 @@ func _free_render_rids() -> void:
 	if _oval_shadow_rid.is_valid():
 		RenderingServer.free_rid(_oval_shadow_rid)
 		_oval_shadow_rid = RID()
+	if _shadow_root_rid.is_valid():
+		RenderingServer.free_rid(_shadow_root_rid)
+		_shadow_root_rid = RID()
 	if _stack_root_rid.is_valid():
 		RenderingServer.free_rid(_stack_root_rid)
 		_stack_root_rid = RID()
@@ -245,7 +430,7 @@ void fragment() {
 		_shadow_material = ShaderMaterial.new()
 		_shadow_material.shader = _shadow_shader
 
-	if _shadow_group == null and is_inside_tree():
+	if _shadow_group == null and is_inside_tree() and not _external_shadow_parent_rid.is_valid():
 		_shadow_group = CanvasGroup.new()
 		_shadow_group.name = "_ShadowGroup"
 		_shadow_group.z_index = -1
@@ -253,9 +438,20 @@ void fragment() {
 		_shadow_group.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 		add_child(_shadow_group, false, Node.INTERNAL_MODE_FRONT)
 
+	if not _shadow_root_rid.is_valid() and is_inside_tree():
+		_shadow_root_rid = RenderingServer.canvas_item_create()
+		var sh_root_parent: RID = _external_shadow_parent_rid if _external_shadow_parent_rid.is_valid() else (_shadow_group.get_canvas_item() if _shadow_group != null else get_canvas_item())
+		RenderingServer.canvas_item_set_parent(_shadow_root_rid, sh_root_parent)
+		RenderingServer.canvas_item_set_z_index(_shadow_root_rid, 0)
+		RenderingServer.canvas_item_set_default_texture_filter(
+			_shadow_root_rid,
+			RenderingServer.CANVAS_ITEM_TEXTURE_FILTER_NEAREST
+		)
+
 	if not _stack_root_rid.is_valid() and is_inside_tree():
 		_stack_root_rid = RenderingServer.canvas_item_create()
-		RenderingServer.canvas_item_set_parent(_stack_root_rid, get_canvas_item())
+		var st_root_parent: RID = _external_outline_parent_rid if _external_outline_parent_rid.is_valid() else get_canvas_item()
+		RenderingServer.canvas_item_set_parent(_stack_root_rid, st_root_parent)
 		RenderingServer.canvas_item_set_z_index(_stack_root_rid, 0)
 		RenderingServer.canvas_item_set_default_texture_filter(
 			_stack_root_rid,
@@ -304,15 +500,30 @@ func _load_texture_path(img_path: String) -> Texture2D:
 func _clear_loaded_asset() -> void:
 	_parts.clear()
 	_sockets.clear()
+	_clips.clear()
+	_clip_order.clear()
+	_attach_deltas.clear()
+	_socket_deltas.clear()
+	current_clip = ""
+	_clip_time = 0.0
+	_wave_time = 0.0
+	_ripple_active = false
+	_ripple_elapsed = 0.0
+	_scatter_active = false
+	_scatter_animating = false
+	_scatter_time = 0.0
 	_recoil_by_part.clear()
 	_fire_cursor_by_key.clear()
 	_part_visibility.clear()
 	_part_angles.clear()
 	_palette_rgb = PackedVector3Array()
 	_palette_oklab = PackedVector3Array()
+	_has_active_shadow = false
 	_hide_unused_rids(0, 0)
 	if _oval_shadow_rid.is_valid():
 		RenderingServer.canvas_item_clear(_oval_shadow_rid)
+	if _shadow_root_rid.is_valid():
+		RenderingServer.canvas_item_set_visible(_shadow_root_rid, false)
 
 
 func _resolve_atlas_origin(
@@ -443,7 +654,9 @@ func load_manifest(path: String) -> Error:
 
 	_ensure_render_scaffolding()
 	_clear_loaded_asset()
+	_loading_manifest = true
 	manifest_path = path
+	_loading_manifest = false
 
 	var meta: Dictionary = parsed
 	var base_dir: String = path.get_base_dir()
@@ -549,6 +762,15 @@ func load_manifest(path: String) -> Error:
 
 			var gs_arr: Array = p.get("grid_size", [_working_size.x, _working_size.y])
 			var tb_arr: Array = p.get("tight_box_xy", [0, 0, sw, sh])
+			var raw_tr: Variant = atlas_dict.get("tight_rects", [])
+			var tight_rects: Array[Vector4i] = []
+			if typeof(raw_tr) == TYPE_ARRAY:
+				for tr_item in raw_tr:
+					if typeof(tr_item) == TYPE_ARRAY and (tr_item as Array).size() >= 4:
+						var tr_arr: Array = tr_item
+						tight_rects.append(Vector4i(int(tr_arr[0]), int(tr_arr[1]), int(tr_arr[2]), int(tr_arr[3])))
+					else:
+						tight_rects.append(Vector4i(0, 0, sw, sh))
 
 			var part_entry: Dictionary = {
 				"id": pid,
@@ -598,6 +820,7 @@ func load_manifest(path: String) -> Error:
 					"stride_y": stride_y,
 					"origin_x": origin.x,
 					"origin_y": origin.y,
+					"tight_rects": tight_rects,
 				},
 				"color_tex": color_tex,
 				"normal_tex": normal_tex,
@@ -645,9 +868,150 @@ func load_manifest(path: String) -> Error:
 			_sockets.append(sock_entry)
 			idx += 1
 
+	var raw_clips: Variant = meta.get("clips", [])
+	if typeof(raw_clips) == TYPE_ARRAY:
+		for raw_c in raw_clips:
+			if typeof(raw_c) != TYPE_DICTIONARY:
+				continue
+			var c: Dictionary = raw_c
+			var cid: String = str(c.get("id", ""))
+			if cid.is_empty():
+				continue
+			_clips[cid] = {
+				"id": cid,
+				"start": maxi(0, int(c.get("start", 0))),
+				"count": maxi(1, int(c.get("count", 1))),
+				"fps": maxf(0.1, float(c.get("fps", 8.0))),
+				"loop": bool(c.get("loop", true)),
+				"shadow_stride": maxi(1, int(c.get("shadow_stride", 1))),
+			}
+			_clip_order.append(cid)
+	elif typeof(raw_clips) == TYPE_DICTIONARY:
+		for cid_key in (raw_clips as Dictionary).keys():
+			var c: Variant = (raw_clips as Dictionary)[cid_key]
+			if typeof(c) != TYPE_DICTIONARY:
+				continue
+			var cid: String = str(cid_key)
+			var cd: Dictionary = c
+			_clips[cid] = {
+				"id": cid,
+				"start": maxi(0, int(cd.get("start", 0))),
+				"count": maxi(1, int(cd.get("count", 1))),
+				"fps": maxf(0.1, float(cd.get("fps", 8.0))),
+				"loop": bool(cd.get("loop", true)),
+				"shadow_stride": maxi(1, int(cd.get("shadow_stride", 1))),
+			}
+			_clip_order.append(cid)
+
+	if not _clip_order.is_empty():
+		current_clip = "idle" if _clips.has("idle") else _clip_order[0]
+		_clip_time = 0.0
+
+	var raw_ad: Variant = meta.get("attach_deltas", [])
+	if typeof(raw_ad) == TYPE_ARRAY:
+		for raw_item in raw_ad:
+			if typeof(raw_item) != TYPE_DICTIONARY:
+				continue
+			var ad: Dictionary = raw_item
+			var pid: String = str(ad.get("part_id", ""))
+			if pid.is_empty() and ad.has("part_idx"):
+				var pi: int = int(ad["part_idx"])
+				if pi >= 0 and pi < _parts.size():
+					pid = str(_parts[pi]["id"])
+			if pid.is_empty():
+				continue
+			var pf_idx: int = int(ad.get("parent_frame_idx", ad.get("frame_idx", 0)))
+			var d_arr: Variant = ad.get("delta_xyz", [0.0, 0.0, 0.0])
+			var d_vec := Vector3.ZERO
+			if typeof(d_arr) == TYPE_ARRAY and (d_arr as Array).size() >= 3:
+				var a: Array = d_arr
+				d_vec = Vector3(float(a[0]), float(a[1]), float(a[2]))
+			if not _attach_deltas.has(pid):
+				_attach_deltas[pid] = {}
+			(_attach_deltas[pid] as Dictionary)[pf_idx] = d_vec
+	elif typeof(raw_ad) == TYPE_DICTIONARY:
+		for pid_key in (raw_ad as Dictionary).keys():
+			var pid: String = str(pid_key)
+			var frame_map: Variant = (raw_ad as Dictionary)[pid_key]
+			if typeof(frame_map) != TYPE_DICTIONARY:
+				continue
+			if not _attach_deltas.has(pid):
+				_attach_deltas[pid] = {}
+			for fk in (frame_map as Dictionary).keys():
+				var d_arr: Variant = (frame_map as Dictionary)[fk]
+				if typeof(d_arr) == TYPE_ARRAY and (d_arr as Array).size() >= 3:
+					var a: Array = d_arr
+					(_attach_deltas[pid] as Dictionary)[int(fk)] = Vector3(float(a[0]), float(a[1]), float(a[2]))
+
+	var raw_sd: Variant = meta.get("socket_deltas", [])
+	if typeof(raw_sd) == TYPE_ARRAY:
+		for raw_item in raw_sd:
+			if typeof(raw_item) != TYPE_DICTIONARY:
+				continue
+			var sd: Dictionary = raw_item
+			var sid: String = str(sd.get("socket_id", ""))
+			if sid.is_empty() and sd.has("socket_idx"):
+				var si: int = int(sd["socket_idx"])
+				if si >= 0 and si < _sockets.size():
+					sid = str(_sockets[si]["id"])
+			if sid.is_empty():
+				continue
+			var f_idx: int = int(sd.get("frame_idx", 0))
+			var doff_arr: Variant = sd.get("delta_offset_px", [0.0, 0.0])
+			var doff := Vector2.ZERO
+			if typeof(doff_arr) == TYPE_ARRAY and (doff_arr as Array).size() >= 2:
+				var a: Array = doff_arr
+				doff = Vector2(float(a[0]), float(a[1]))
+			if not _socket_deltas.has(sid):
+				_socket_deltas[sid] = {}
+			(_socket_deltas[sid] as Dictionary)[f_idx] = {
+				"delta_offset": doff,
+				"delta_z_px": float(sd.get("delta_z_px", 0.0)),
+				"delta_yaw_deg": float(sd.get("delta_yaw_deg", 0.0)),
+			}
+
 	_update_part_shader_uniforms()
 	_mark_dirty()
 	return OK
+
+
+func play_clip(clip_name: String, restart: bool = false) -> void:
+	if clip_name.is_empty() or not _clips.has(clip_name):
+		return
+	if current_clip != clip_name or restart:
+		current_clip = clip_name
+		_clip_time = 0.0
+		_mark_dirty()
+
+
+func slice_hit_ripple(dir_xy: Vector2 = Vector2.RIGHT, amp: float = 4.0, freq: float = 18.0, duration_sec: float = 0.32) -> void:
+	_ripple_dir = dir_xy.normalized() if dir_xy.length_squared() > 1e-6 else Vector2.RIGHT
+	_ripple_amp = maxf(0.0, amp)
+	_ripple_freq = maxf(0.1, freq)
+	_ripple_duration = maxf(0.05, duration_sec)
+	_ripple_elapsed = 0.0
+	_ripple_active = _ripple_amp > 0.001
+	_mark_dirty()
+
+
+func trigger_slice_scatter(impulse: float = 42.0, gravity: float = 140.0, seed_val: int = 1) -> void:
+	_scatter_impulse = maxf(0.0, impulse)
+	_scatter_gravity = maxf(1.0, gravity)
+	_scatter_seed = seed_val
+	_scatter_time = 0.0
+	var max_vz: float = _scatter_impulse * 1.3
+	var max_h: float = float(maxi(1, _max_z)) * maxf(0.1, _resolve_world_dz_per_slice()) * maxf(0.5, squash_stretch)
+	_scatter_max_time = (max_vz + sqrt(max_vz * max_vz + 2.0 * _scatter_gravity * max_h)) / _scatter_gravity + 0.05
+	_scatter_active = true
+	_scatter_animating = true
+	_mark_dirty()
+
+
+func reset_slice_scatter() -> void:
+	_scatter_active = false
+	_scatter_animating = false
+	_scatter_time = 0.0
+	_mark_dirty()
 
 
 func set_part_visible(part_id: String, is_visible: bool) -> void:
@@ -792,6 +1156,17 @@ static func _quantize_xy_angle_rad(angle_deg: float, sym_period: int, frame_coun
 	return deg_to_rad(snapped_deg)
 
 
+func _snap_angle_rad(ang_rad: float) -> float:
+	if yaw_snap_steps <= 0:
+		return ang_rad
+	var step: float = TAU / float(yaw_snap_steps)
+	return roundf(ang_rad / step) * step
+
+
+func _effective_yaw_rad() -> float:
+	return _snap_angle_rad(deg_to_rad(yaw_deg))
+
+
 func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 	var pid: String = str(part["id"])
 	var motion: Dictionary = part["motion"]
@@ -799,6 +1174,17 @@ func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 	var axis: String = str(motion["axis"])
 	var sym: int = int(motion["symmetry_period"])
 	var is_xy: bool = axis == "x" or axis == "y"
+
+	var clip_frame_idx: int = 0
+	if fc > 1 and not current_clip.is_empty() and _clips.has(current_clip):
+		var clip_d: Dictionary = _clips[current_clip]
+		var c_start: int = maxi(0, int(clip_d.get("start", 0)))
+		var c_count: int = maxi(1, int(clip_d.get("count", 1)))
+		var c_fps: float = maxf(0.1, float(clip_d.get("fps", 8.0)))
+		var c_loop: bool = bool(clip_d.get("loop", true))
+		var raw_step: int = int(floor(_clip_time * c_fps))
+		var local_step: int = posmod(raw_step, c_count) if c_loop else clampi(raw_step, 0, c_count - 1)
+		clip_frame_idx = posmod(c_start + local_step, fc)
 
 	if _part_angles.has(pid):
 		var ang_rad: float = float(_part_angles[pid])
@@ -810,11 +1196,11 @@ func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 				"xy_axis": axis,
 				"xy_angle_rad": _quantize_xy_angle_rad(ang_deg, sym, fc),
 			}
-		return {"yaw_rad": ang_rad, "frame_idx": 0, "xy_axis": "", "xy_angle_rad": 0.0}
+		return {"yaw_rad": ang_rad, "frame_idx": clip_frame_idx, "xy_axis": "", "xy_angle_rad": 0.0}
 
 	var mode: String = str(motion["mode"])
 	if mode == "static":
-		return {"yaw_rad": 0.0, "frame_idx": 0, "xy_axis": axis if is_xy else "", "xy_angle_rad": 0.0}
+		return {"yaw_rad": 0.0, "frame_idx": clip_frame_idx, "xy_axis": axis if is_xy else "", "xy_angle_rad": 0.0}
 
 	var manual_deg: float = turret_angle_deg
 	var manual_rad: float = deg_to_rad(manual_deg)
@@ -843,7 +1229,7 @@ func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 		out_yaw = (dir_s * speed_rad * _anim_time) if auto_animate else manual_rad
 	elif mode == "sweep":
 		out_yaw = (manual_rad + dir_s * sin(_anim_time * omega) * sweep_rad) if auto_animate else manual_rad
-	return {"yaw_rad": out_yaw, "frame_idx": 0, "xy_axis": "", "xy_angle_rad": 0.0}
+	return {"yaw_rad": out_yaw, "frame_idx": clip_frame_idx, "xy_axis": "", "xy_angle_rad": 0.0}
 
 
 func _resolve_part_hierarchy_transforms() -> Dictionary:
@@ -884,6 +1270,7 @@ func _resolve_one_part(
 			"anchor_world_x": 0.0,
 			"anchor_world_y": 0.0,
 			"eff_z_offset": eff_z_offset,
+			"dyn_z_delta": 0,
 			"frame_idx": 0,
 			"slices_per_frame": spf,
 			"xy_axis": "",
@@ -901,15 +1288,31 @@ func _resolve_one_part(
 	var p_world_x: float = 0.0
 	var p_world_y: float = 0.0
 	var p_yaw: float = 0.0
+	var p_frame_idx: int = 0
+	var p_dyn_z: int = 0
 	if not eff_pid.is_empty():
 		var p_node: Dictionary = _resolve_one_part(eff_pid, by_id, resolved, visiting)
 		if not p_node.is_empty():
 			p_world_x = float(p_node["world_x"])
 			p_world_y = float(p_node["world_y"])
 			p_yaw = float(p_node["world_yaw"])
+			p_frame_idx = int(p_node.get("frame_idx", 0))
+			p_dyn_z = int(p_node.get("dyn_z_delta", 0))
 
 	var att: Vector2 = part["attach_offset_xy"]
 	var anc: Vector2 = part["local_anchor_xy"]
+	var dz: float = 0.0
+	if not eff_pid.is_empty() and _attach_deltas.has(part_id):
+		var ad_frames: Dictionary = _attach_deltas[part_id]
+		if ad_frames.has(p_frame_idx):
+			var d_xyz: Vector3 = ad_frames[p_frame_idx]
+			att += Vector2(d_xyz.x, d_xyz.y)
+			dz = d_xyz.z
+
+	var dz_div: float = _canonical_dz if _canonical_dz > 0.0 else maxf(1e-4, _resolve_world_dz_per_slice())
+	var dyn_z: int = p_dyn_z + roundi(dz / maxf(1e-4, dz_div))
+	eff_z_offset += dyn_z
+
 	var cos_p: float = cos(p_yaw)
 	var sin_p: float = sin(p_yaw)
 
@@ -940,6 +1343,7 @@ func _resolve_one_part(
 		"anchor_world_x": anchor_world_x,
 		"anchor_world_y": anchor_world_y,
 		"eff_z_offset": eff_z_offset,
+		"dyn_z_delta": dyn_z,
 		"frame_idx": int(eval_res["frame_idx"]),
 		"slices_per_frame": spf,
 		"xy_axis": str(eval_res["xy_axis"]),
@@ -1122,21 +1526,80 @@ func _ensure_outline_pipeline(buf_w: int, buf_h: int, buf_cx: int, buf_cy: int) 
 	_outline_material.set_shader_parameter("outline_color", outline_color)
 
 
+static func _resolve_slice_rects(p: Dictionary, atlas: Dictionary, atlas_idx: int) -> Array[Rect2]:
+	var cols: int = int(atlas["cols"])
+	var col: int = atlas_idx % cols
+	var row: int = atlas_idx / cols
+	var cell_x: int = int(atlas["origin_x"]) + col * int(atlas["stride_x"])
+	var cell_y: int = int(atlas["origin_y"]) + row * int(atlas["stride_y"])
+	var sw: int = int(p["slice_w"])
+	var sh: int = int(p["slice_h"])
+	var piv: Vector2 = p["pivot_xy"]
+	var tight_rects: Array = atlas.get("tight_rects", [])
+	if atlas_idx >= 0 and atlas_idx < tight_rects.size():
+		var tr: Vector4i = tight_rects[atlas_idx]
+		if tr.z <= 0 or tr.w <= 0:
+			return []
+		return [
+			Rect2(float(cell_x + tr.x), float(cell_y + tr.y), float(tr.z), float(tr.w)),
+			Rect2(-piv + Vector2(float(tr.x), float(tr.y)), Vector2(float(tr.z), float(tr.w))),
+		]
+	return [
+		Rect2(float(cell_x), float(cell_y), float(sw), float(sh)),
+		Rect2(-piv, Vector2(float(sw), float(sh))),
+	]
+
+
+func _compute_kinetic_layer(z: int, min_z: int, dyn_max_z: int, wave_amp: float) -> Vector2:
+	var off := Vector2.ZERO
+	if slice_shear_xy.length_squared() > 1e-8:
+		var z_shear: float = maxf(0.0, float(z)) / maxf(1.0, float(dyn_max_z))
+		off += slice_shear_xy * z_shear
+	if wave_amp > 0.001:
+		var z_norm: float = clampf(float(z - min_z) / maxf(1.0, float(dyn_max_z - min_z)), 0.0, 1.0)
+		var ph: float = _wave_time * phase_lag_freq * TAU - z_norm * 2.4
+		off += Vector2(sin(ph) * wave_amp * z_norm, cos(ph * 0.7) * wave_amp * 0.35 * z_norm)
+	if _ripple_active:
+		var u_r: float = clampf(_ripple_elapsed / maxf(0.01, _ripple_duration), 0.0, 1.0)
+		var env_r: float = (1.0 - u_r) * (1.0 - u_r)
+		var z_norm_r: float = clampf(float(z - min_z) / maxf(1.0, float(dyn_max_z - min_z)), 0.0, 1.0)
+		var trv: float = sin((_ripple_elapsed * _ripple_freq) - z_norm_r * PI * 2.0)
+		off += _ripple_dir * (_ripple_amp * env_r * trv)
+	return off
+
+
+func _compute_scatter_slice(z: int, part_idx: int, z0_phys: float) -> Vector4:
+	var h: int = ((_scatter_seed * 73856093) ^ (z * 19349663) ^ (part_idx * 83492791)) & 0x7FFFFFFF
+	var ang: float = (float(h & 1023) / 1024.0) * TAU
+	var spd: float = _scatter_impulse * (0.45 + 0.55 * (float((h >> 10) & 255) / 255.0))
+	var vz0: float = _scatter_impulse * (0.65 + 0.65 * (float((h >> 18) & 255) / 255.0))
+	var vrot: float = ((float((h >> 26) & 31) / 15.5) - 1.0) * 6.0
+	var g: float = maxf(1.0, _scatter_gravity)
+	var t_hit: float = (vz0 + sqrt(maxf(0.0, vz0 * vz0 + 2.0 * g * maxf(0.0, z0_phys)))) / g
+	var t_eff: float = minf(_scatter_time, t_hit)
+	var dz_cur: float = maxf(0.0, z0_phys + vz0 * t_eff - 0.5 * g * t_eff * t_eff)
+	return Vector4(cos(ang) * spd * t_eff, sin(ang) * spd * t_eff, dz_cur, vrot * t_eff)
+
+
 func _render_stack() -> void:
 	_dirty = false
 	if not is_inside_tree() or _parts.is_empty():
 		return
 	_ensure_render_scaffolding()
 
-	var yaw_rad: float = deg_to_rad(yaw_deg)
+	var yaw_rad: float = _effective_yaw_rad()
 	var pitch_rad: float = deg_to_rad(clampf(pitch_deg, 15.0, 80.0))
 	var squash_y: float = sin(pitch_rad)
 	var cos_p: float = cos(pitch_rad)
 	var cos_y: float = cos(yaw_rad)
 	var sin_y: float = sin(yaw_rad)
 
+	var sq_s: float = clampf(squash_stretch, 0.5, 1.8)
+	var sq_xy_mul: float = 1.0 / sqrt(sq_s)
+	var wave_amp: float = _effective_wave_amp()
+
 	var world_dz_per_slice: float = _resolve_world_dz_per_slice()
-	var native_full_step: float = world_dz_per_slice * cos_p
+	var native_full_step: float = world_dz_per_slice * cos_p * sq_s
 	var native_eff_step: float = native_full_step * restack_spacing * slice_spread
 
 	var resolved_by_id: Dictionary = _resolve_part_hierarchy_transforms()
@@ -1166,7 +1629,7 @@ func _render_stack() -> void:
 			"sort_y": ry,
 			"anchor_sort_y": anchor_sort_y,
 			"world_yaw": w_yaw,
-			"angle": yaw_rad + w_yaw,
+			"angle": _snap_angle_rad(yaw_rad + w_yaw),
 			"eff_z_offset": int(node.get("eff_z_offset", p["z_offset"])),
 			"frame_idx": int(node.get("frame_idx", 0)),
 			"slices_per_frame": int(node.get("slices_per_frame", p["slices_per_frame"])),
@@ -1174,37 +1637,62 @@ func _render_stack() -> void:
 		})
 
 	if raw_entries.is_empty():
+		_has_active_shadow = false
 		_hide_unused_rids(0, 0)
+		if _shadow_root_rid.is_valid():
+			RenderingServer.canvas_item_set_visible(_shadow_root_rid, false)
 		if _shadow_group != null:
 			_shadow_group.visible = false
 		return
 
 	var part_cache: Array[Dictionary] = _sort_entries_ancestor_aware(raw_entries, resolved_by_id)
 	var min_z: int = 0
+	var dyn_max_z: int = _max_z
 	for entry in part_cache:
-		min_z = mini(min_z, int(entry["eff_z_offset"]))
+		var ez: int = int(entry["eff_z_offset"])
+		var spf_e: int = int(entry["slices_per_frame"])
+		min_z = mini(min_z, ez)
+		dyn_max_z = maxi(dyn_max_z, ez + spf_e)
 
-	var draw_max_z: int = _max_z if z_cutaway < 0 else mini(_max_z, z_cutaway)
-	draw_max_z = maxi(min_z + 1, draw_max_z)
+	var draw_max_z: int = dyn_max_z if z_cutaway < 0 else mini(dyn_max_z, z_cutaway)
+	if z_clip < 0.9999:
+		var clipped_z: int = min_z + int(round(float(maxi(0, draw_max_z - min_z)) * clampf(z_clip, 0.0, 1.0)))
+		draw_max_z = mini(draw_max_z, clipped_z)
+	if z_clip <= 0.0:
+		draw_max_z = min_z
+	else:
+		draw_max_z = maxi(min_z + 1, draw_max_z)
 
-	# 1. Ground Shadow Pass (Projected via CanvasGroup for zero double-darkening, Oval, or Off)
+	# 1. Ground Shadow Pass (Projected via CanvasGroup or Shared Batch ShadowGroup, Oval, or Off)
 	var used_shadows: int = 0
-	if _shadow_group != null:
-		if shadow_mode == 2 or shadow_color.a <= 0.001:
-			_shadow_group.visible = false
+	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001)
+	if _shadow_group != null or _external_shadow_parent_rid.is_valid():
+		var batched_sh: bool = _external_shadow_parent_rid.is_valid()
+		var sh_parent: RID = _shadow_root_rid if batched_sh else _shadow_group.get_canvas_item()
+		if batched_sh:
+			if _shadow_group != null:
+				_shadow_group.visible = false
+			if _shadow_root_rid.is_valid():
+				RenderingServer.canvas_item_set_parent(_shadow_root_rid, _external_shadow_parent_rid)
+				RenderingServer.canvas_item_set_visible(_shadow_root_rid, _has_active_shadow)
+
+		if not _has_active_shadow:
+			if not batched_sh and _shadow_group != null:
+				_shadow_group.visible = false
 			if _oval_shadow_rid.is_valid():
 				RenderingServer.canvas_item_set_visible(_oval_shadow_rid, false)
 		elif shadow_mode == 1:
-			_shadow_group.visible = true
-			_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_color.a)
+			if not batched_sh and _shadow_group != null:
+				_shadow_group.visible = true
+				_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_color.a)
 			if not _oval_shadow_rid.is_valid():
 				_oval_shadow_rid = RenderingServer.canvas_item_create()
-			RenderingServer.canvas_item_set_parent(_oval_shadow_rid, _shadow_group.get_canvas_item())
+			RenderingServer.canvas_item_set_parent(_oval_shadow_rid, sh_parent)
 			RenderingServer.canvas_item_set_visible(_oval_shadow_rid, true)
 			RenderingServer.canvas_item_clear(_oval_shadow_rid)
 
-			var rad_x: float = float(_working_size.x) * 0.46 * pixel_scale
-			var rad_y: float = float(_working_size.y) * 0.46 * pixel_scale
+			var rad_x: float = float(_working_size.x) * 0.46 * pixel_scale * sq_xy_mul
+			var rad_y: float = float(_working_size.y) * 0.46 * pixel_scale * sq_xy_mul
 			var pts := PackedVector2Array()
 			var segs: int = 28
 			for si in range(segs):
@@ -1217,8 +1705,9 @@ func _render_stack() -> void:
 			var solid_sh := Color(shadow_color.r, shadow_color.g, shadow_color.b, 1.0)
 			RenderingServer.canvas_item_add_polygon(_oval_shadow_rid, pts, PackedColorArray([solid_sh]))
 		else:
-			_shadow_group.visible = true
-			_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_color.a)
+			if not batched_sh and _shadow_group != null:
+				_shadow_group.visible = true
+				_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_color.a)
 			if _oval_shadow_rid.is_valid():
 				RenderingServer.canvas_item_set_visible(_oval_shadow_rid, false)
 			_shadow_material.set_shader_parameter("shadow_rgb", Vector3(shadow_color.r, shadow_color.g, shadow_color.b))
@@ -1226,35 +1715,39 @@ func _render_stack() -> void:
 			var throw_v: Dictionary = compute_shadow_throw_vector()
 			var k_x: float = float(throw_v["kX"])
 			var k_y: float = float(throw_v["kY"])
-			var sh_parent: RID = _shadow_group.get_canvas_item()
 
 			for z in range(min_z, draw_max_z):
-				var z_phys: float = float(z) * world_dz_per_slice * restack_spacing * slice_spread
-				for entry in part_cache:
+				var z_phys_base: float = float(z) * world_dz_per_slice * restack_spacing * slice_spread * sq_s
+				var kin_off: Vector2 = _compute_kinetic_layer(z, min_z, dyn_max_z, wave_amp)
+				for entry_idx in range(part_cache.size()):
+					var entry: Dictionary = part_cache[entry_idx]
 					var p: Dictionary = entry["part"]
 					var local_z: int = z - int(entry["eff_z_offset"])
 					var spf: int = int(entry["slices_per_frame"])
 					if local_z < 0 or local_z >= spf:
 						continue
 					var atlas_idx: int = int(entry["frame_idx"]) * spf + local_z
-					var atlas: Dictionary = p["atlas"]
-					var cols: int = int(atlas["cols"])
-					var col: int = atlas_idx % cols
-					var row: int = atlas_idx / cols
-					var sw: int = int(p["slice_w"])
-					var sh: int = int(p["slice_h"])
-					var src_rect := Rect2(
-						float(int(atlas["origin_x"]) + col * int(atlas["stride_x"])),
-						float(int(atlas["origin_y"]) + row * int(atlas["stride_y"])),
-						float(sw),
-						float(sh)
-					)
-					var dst_rect := Rect2(-Vector2(p["pivot_xy"]), Vector2(float(sw), float(sh)))
+					var rects: Array[Rect2] = _resolve_slice_rects(p, p["atlas"], atlas_idx)
+					if rects.is_empty():
+						continue
+					var src_rect: Rect2 = rects[0]
+					var dst_rect: Rect2 = rects[1]
+
+					var z_phys: float = z_phys_base
+					var sc_dx: float = 0.0
+					var sc_dy: float = 0.0
+					var sc_drot: float = 0.0
+					if _scatter_active:
+						var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z_phys_base)
+						sc_dx = sc_v.x
+						sc_dy = sc_v.y
+						z_phys = sc_v.z
+						sc_drot = sc_v.w
 
 					var sh_wx: float = float(entry["world_x"]) + z_phys * k_x
 					var sh_wy: float = float(entry["world_y"]) + z_phys * k_y
-					var sh_rx: float = sh_wx * cos_y - sh_wy * sin_y
-					var sh_ry: float = sh_wx * sin_y + sh_wy * cos_y
+					var sh_rx: float = sh_wx * cos_y - sh_wy * sin_y + kin_off.x + sc_dx
+					var sh_ry: float = sh_wx * sin_y + sh_wy * cos_y + kin_off.y / maxf(0.1, squash_y) + sc_dy
 
 					var s_rid: RID = _acquire_shadow_rid(used_shadows, sh_parent)
 					used_shadows += 1
@@ -1266,8 +1759,8 @@ func _render_stack() -> void:
 							roundf(sh_ry * squash_y),
 							pixel_scale,
 							squash_y,
-							float(entry["angle"]),
-							float(entry["scale_ratio"])
+							float(entry["angle"]) + sc_drot,
+							float(entry["scale_ratio"]) * sq_xy_mul
 						)
 					)
 					RenderingServer.canvas_item_add_texture_rect_region(
@@ -1277,10 +1770,15 @@ func _render_stack() -> void:
 						src_rect
 					)
 
-	# 2. Configure either direct RenderingServer stack or post-stack SubViewport outline pass
+	# 2. Configure shared batch target, post-stack SubViewport outline pass, or direct RenderingServer stack
 	var draw_scale: float = pixel_scale
 	var stack_parent: RID = get_canvas_item()
-	if outline_mode > 0:
+	if _external_outline_parent_rid.is_valid():
+		if _outline_sprite != null:
+			_outline_sprite.visible = false
+		stack_parent = _external_outline_parent_rid
+		draw_scale = pixel_scale / maxf(0.05, _external_eff_scale)
+	elif outline_mode > 0:
 		var max_r: float = Vector2(float(_working_size.x), float(_working_size.y)).length() * 0.5
 		for entry in part_cache:
 			var p: Dictionary = entry["part"]
@@ -1290,11 +1788,14 @@ func _render_stack() -> void:
 			var corner_r: float = Vector2(maxf(piv.x, sw_f - piv.x), maxf(piv.y, sh_f - piv.y)).length() * float(entry["scale_ratio"])
 			var total_r: float = Vector2(float(entry["world_x"]), float(entry["world_y"])).length() + corner_r
 			max_r = maxf(max_r, total_r)
+		var kin_pad_x: float = absf(slice_shear_xy.x) + wave_amp + (_ripple_amp if _ripple_active else 0.0) + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
+		var kin_pad_y: float = absf(slice_shear_xy.y) + wave_amp * 0.4 + (_ripple_amp if _ripple_active else 0.0) + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
+		var xy_pad_mul: float = maxf(1.0, sq_xy_mul)
 		var margin: int = 6
-		var half_w: int = int(ceilf(max_r)) + margin
-		var down_h: int = int(ceilf(max_r * squash_y + maxf(0.0, float(-min_z)) * native_eff_step)) + margin
-		var stack_span: float = maxf(0.0, float(draw_max_z - 1) * native_eff_step)
-		var up_h: int = int(ceilf(max_r * squash_y + stack_span)) + margin
+		var half_w: int = int(ceilf(max_r * xy_pad_mul + kin_pad_x)) + margin
+		var down_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + maxf(0.0, float(-min_z)) * native_eff_step + kin_pad_y)) + margin
+		var stack_span: float = maxf(0.0, float(draw_max_z - 1) * native_eff_step) * maxf(1.0, sq_s) + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
+		var up_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + stack_span + kin_pad_y)) + margin
 		_ensure_outline_pipeline(half_w * 2, up_h + down_h, half_w, up_h)
 		draw_scale = 1.0
 		stack_parent = _outline_vp_root.get_canvas_item()
@@ -1306,12 +1807,16 @@ func _render_stack() -> void:
 	# 3. Sub-slice fill prevents Venetian-blind gaps at low pitch; detaches smoothly during slice_spread
 	var spread_detach: float = clampf((slice_spread - 1.0) / 0.22, 0.0, 1.0)
 	var sub_fill_span: float = native_full_step * minf(1.0, restack_spacing) * (1.0 - spread_detach)
-	var sub_draws: int = clampi(int(ceilf(sub_fill_span / 0.85)), 1, 4) if sub_fill_span > 0.001 else 1
+	var max_sub_draws: int = 8 if (sq_s > 1.0 or z_scale > 1.25) else 4
+	var sub_draws: int = 1 if _scatter_active else (clampi(int(ceilf(sub_fill_span / 0.85)), 1, max_sub_draws) if sub_fill_span > 0.001 else 1)
 
 	var used_slices: int = 0
 	for z in range(min_z, draw_max_z):
-		var z_y: float = float(z) * native_eff_step
-		for entry in part_cache:
+		var z_y_base: float = float(z) * native_eff_step
+		var z0_phys: float = float(z) * world_dz_per_slice * restack_spacing * slice_spread * sq_s
+		var kin_off: Vector2 = _compute_kinetic_layer(z, min_z, dyn_max_z, wave_amp)
+		for entry_idx in range(part_cache.size()):
+			var entry: Dictionary = part_cache[entry_idx]
 			var p: Dictionary = entry["part"]
 			var local_z: int = z - int(entry["eff_z_offset"])
 			var spf: int = int(entry["slices_per_frame"])
@@ -1319,21 +1824,25 @@ func _render_stack() -> void:
 				continue
 
 			var atlas_idx: int = int(entry["frame_idx"]) * spf + local_z
-			var atlas: Dictionary = p["atlas"]
-			var cols: int = int(atlas["cols"])
-			var col: int = atlas_idx % cols
-			var row: int = atlas_idx / cols
-			var sw: int = int(p["slice_w"])
-			var sh: int = int(p["slice_h"])
-			var src_rect := Rect2(
-				float(int(atlas["origin_x"]) + col * int(atlas["stride_x"])),
-				float(int(atlas["origin_y"]) + row * int(atlas["stride_y"])),
-				float(sw),
-				float(sh)
-			)
-			var dst_rect := Rect2(-Vector2(p["pivot_xy"]), Vector2(float(sw), float(sh)))
-			var draw_x: float = roundf(float(entry["rx"]))
-			var by_base: float = float(entry["ry"]) * squash_y
+			var rects: Array[Rect2] = _resolve_slice_rects(p, p["atlas"], atlas_idx)
+			if rects.is_empty():
+				continue
+			var src_rect: Rect2 = rects[0]
+			var dst_rect: Rect2 = rects[1]
+
+			var sc_dx: float = 0.0
+			var sc_dy: float = 0.0
+			var sc_drot: float = 0.0
+			var z_y: float = z_y_base
+			if _scatter_active:
+				var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z0_phys)
+				sc_dx = sc_v.x
+				sc_dy = sc_v.y
+				z_y = sc_v.z * cos_p
+				sc_drot = sc_v.w
+
+			var draw_x: float = roundf(float(entry["rx"]) + kin_off.x + sc_dx)
+			var by_base: float = float(entry["ry"]) * squash_y + kin_off.y + sc_dy * squash_y
 			var last_draw_y: float = INF
 
 			for s in range(sub_draws):
@@ -1353,8 +1862,8 @@ func _render_stack() -> void:
 						draw_y,
 						draw_scale,
 						squash_y,
-						float(entry["angle"]),
-						float(entry["scale_ratio"])
+						float(entry["angle"]) + sc_drot,
+						float(entry["scale_ratio"]) * sq_xy_mul
 					)
 				)
 				RenderingServer.canvas_item_add_texture_rect_region(
@@ -1376,7 +1885,23 @@ func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -
 		var first_key: Variant = resolved_by_id.keys()[0]
 		parent_node = resolved_by_id[first_key]
 
+	var sd_ox: float = 0.0
+	var sd_oy: float = 0.0
+	var sd_z_px: float = 0.0
 	var socket_yaw_rad: float = deg_to_rad(float(socket.get("yaw_deg", 0.0)))
+	if not parent_node.is_empty():
+		var sock_id: String = str(socket.get("id", ""))
+		var p_frame: int = int(parent_node.get("frame_idx", 0))
+		if _socket_deltas.has(sock_id):
+			var sd_frames: Dictionary = _socket_deltas[sock_id]
+			if sd_frames.has(p_frame):
+				var sd: Dictionary = sd_frames[p_frame]
+				var sd_off: Vector2 = sd.get("delta_offset", Vector2.ZERO)
+				sd_ox = sd_off.x
+				sd_oy = sd_off.y
+				sd_z_px = float(sd.get("delta_z_px", 0.0))
+				socket_yaw_rad += deg_to_rad(float(sd.get("delta_yaw_deg", 0.0)))
+
 	var aim_lx: float = -sin(socket_yaw_rad)
 	var aim_ly: float = cos(socket_yaw_rad)
 	var aim_lz: float = 0.0
@@ -1396,6 +1921,7 @@ func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -
 
 	var world_dz_per_slice: float = maxf(1e-4, _resolve_world_dz_per_slice())
 	var dz_ref: float = _canonical_dz if _canonical_dz > 0.0 else world_dz_per_slice
+	var z_mul: float = 1.0 if _canonical_dz > 0.0 else z_scale
 	var parent_part: Dictionary = parent_node["part"]
 
 	var lx: float = 0.0
@@ -1410,7 +1936,7 @@ func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -
 			z_local = float(socket["local_z_slice"])
 		else:
 			var z_base: float = float(parent_part.get("z_base_local", 0.0))
-			z_local = z_base + (float(socket.get("local_z_px", 0.0)) * z_scale) / maxf(1e-4, dz_ref)
+			z_local = z_base + (float(socket.get("local_z_px", 0.0)) * z_mul) / maxf(1e-4, dz_ref)
 	else:
 		var off1x: Vector2 = socket["offset_1x_px"]
 		var part_baked_scale: float = float(parent_part.get("baked_layer_scale", 1.0))
@@ -1418,7 +1944,11 @@ func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -
 		lx = off1x.x * _scale_used * eff_layer_scale
 		ly = off1x.y * _scale_used * eff_layer_scale
 		var z_base: float = float(parent_part.get("z_base_local", 0.0))
-		z_local = z_base + (float(socket.get("z_1x_px", 0.0)) * _scale_used * part_baked_scale * z_scale) / maxf(1e-4, dz_ref)
+		z_local = z_base + (float(socket.get("z_1x_px", 0.0)) * _scale_used * part_baked_scale * z_mul) / maxf(1e-4, dz_ref)
+
+	lx += sd_ox
+	ly += sd_oy
+	z_local += sd_z_px / maxf(1e-4, dz_ref)
 
 	# Exact 3D X/Y rotation around local Z pivot in isotropic dz space
 	var xy_axis: String = str(parent_node.get("xy_axis", ""))
@@ -1587,21 +2117,23 @@ func _compute_socket_occlusion_ray_aabb(
 
 
 func _project_socket_dict(socket_world: Dictionary, resolved_by_id: Dictionary) -> Dictionary:
-	var yaw_rad: float = deg_to_rad(yaw_deg)
+	var yaw_rad: float = _effective_yaw_rad()
 	var pitch_rad: float = deg_to_rad(clampf(pitch_deg, 15.0, 80.0))
 	var cos_y: float = cos(yaw_rad)
 	var sin_y: float = sin(yaw_rad)
 	var sin_p: float = sin(pitch_rad)
 	var cos_p: float = cos(pitch_rad)
 
+	var sq_s: float = clampf(squash_stretch, 0.5, 1.8)
+	var sq_xy_mul: float = 1.0 / sqrt(sq_s)
 	var world_dz_per_slice: float = maxf(1e-4, _resolve_world_dz_per_slice())
-	var native_eff_step: float = world_dz_per_slice * cos_p * restack_spacing * slice_spread
+	var native_eff_step: float = world_dz_per_slice * cos_p * restack_spacing * slice_spread * sq_s
 
 	var wx: float = float(socket_world["world_x"])
 	var wy: float = float(socket_world["world_y"])
 	var zs: float = float(socket_world["z_slice"])
-	var rx: float = wx * cos_y - wy * sin_y
-	var ry: float = wx * sin_y + wy * cos_y
+	var rx: float = (wx * cos_y - wy * sin_y) * sq_xy_mul
+	var ry: float = (wx * sin_y + wy * cos_y) * sq_xy_mul
 
 	var local_pos := Vector2(
 		rx * pixel_scale,
@@ -1741,3 +2273,84 @@ func trigger_fire(part_id: String = "", fire_group: String = "") -> Array[Dictio
 
 	_mark_dirty()
 	return fired
+
+
+## Load an exported `<asset>_sheet.json` spritesheet + PNGs into a `SpriteFrames`
+## completely outside the Godot editor (via `Image.load_from_file()` + `CanvasTexture`
+## when `maps.normal` is present, requiring zero `.import` / `.ctex` files).
+static func load_spritesheet_as_spriteframes(sheet_json_path: String) -> SpriteFrames:
+	var sf := SpriteFrames.new()
+	if sheet_json_path.is_empty() or not FileAccess.file_exists(sheet_json_path):
+		push_error("SpriteStack2D.load_spritesheet_as_spriteframes: file not found: %s" % sheet_json_path)
+		return sf
+
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(sheet_json_path))
+	if typeof(parsed) != TYPE_DICTIONARY:
+		push_error("SpriteStack2D.load_spritesheet_as_spriteframes: invalid JSON: %s" % sheet_json_path)
+		return sf
+
+	var meta: Dictionary = parsed
+	var base_dir: String = sheet_json_path.get_base_dir()
+	var maps_dict: Dictionary = meta.get("maps", {}) if typeof(meta.get("maps", {})) == TYPE_DICTIONARY else {}
+	var diffuse_rel: String = str(meta.get("sheet_file", maps_dict.get("diffuse", "")))
+	if diffuse_rel.is_empty():
+		return sf
+
+	var diffuse_img := Image.load_from_file(base_dir.path_join(diffuse_rel))
+	if diffuse_img == null or diffuse_img.is_empty():
+		push_error("SpriteStack2D.load_spritesheet_as_spriteframes: failed to load sheet image: %s" % diffuse_rel)
+		return sf
+	var diffuse_tex := ImageTexture.create_from_image(diffuse_img)
+
+	var atlas_base_tex: Texture2D = diffuse_tex
+	var normal_rel: Variant = maps_dict.get("normal", null)
+	if normal_rel != null and not str(normal_rel).is_empty():
+		var norm_path: String = base_dir.path_join(str(normal_rel))
+		if FileAccess.file_exists(norm_path):
+			var norm_img := Image.load_from_file(norm_path)
+			if norm_img != null and not norm_img.is_empty():
+				var norm_tex := ImageTexture.create_from_image(norm_img)
+				var canvas_tex := CanvasTexture.new()
+				canvas_tex.diffuse_texture = diffuse_tex
+				canvas_tex.normal_texture = norm_tex
+				canvas_tex.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+				atlas_base_tex = canvas_tex
+
+	var animations: Variant = meta.get("animations", {})
+	if typeof(animations) != TYPE_DICTIONARY:
+		return sf
+
+	var anim_dict: Dictionary = animations
+	var anim_names: Array = anim_dict.keys()
+	anim_names.sort()
+	for anim_key in anim_names:
+		var anim_name := StringName(str(anim_key))
+		var anim_spec_v: Variant = anim_dict[anim_key]
+		if typeof(anim_spec_v) != TYPE_DICTIONARY:
+			continue
+		var anim_spec: Dictionary = anim_spec_v
+		if not sf.has_animation(anim_name):
+			sf.add_animation(anim_name)
+		sf.set_animation_speed(anim_name, maxf(0.1, float(anim_spec.get("fps", 8.0))))
+		sf.set_animation_loop(anim_name, bool(anim_spec.get("loop", true)))
+		var frames_v: Variant = anim_spec.get("frames", [])
+		if typeof(frames_v) != TYPE_ARRAY:
+			continue
+		for fr_v in (frames_v as Array):
+			if typeof(fr_v) != TYPE_DICTIONARY:
+				continue
+			var fr: Dictionary = fr_v
+			var atlas_tex := AtlasTexture.new()
+			atlas_tex.atlas = atlas_base_tex
+			atlas_tex.region = Rect2(
+				float(fr.get("x", 0)),
+				float(fr.get("y", 0)),
+				float(fr.get("w", 1)),
+				float(fr.get("h", 1))
+			)
+			sf.add_frame(anim_name, atlas_tex, 1.0)
+
+	if sf.has_animation(&"default") and sf.get_frame_count(&"default") == 0 and not anim_names.is_empty():
+		sf.remove_animation(&"default")
+
+	return sf

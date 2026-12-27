@@ -776,6 +776,7 @@ def compute_cast_shadow_mask_dda(
     origin_part_ids: np.ndarray,  # (N,) int32
     sun_dir_w: np.ndarray,  # (3,) unit vector toward sun
     canonical_dz: float = 1.0,
+    origin_bias: float = 1.15,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fast vectorized NumPy 3D DDA sun-ray caster (`<4 ms` for ~3,000 visible surface voxels).
 
@@ -789,8 +790,9 @@ def compute_cast_shadow_mask_dda(
 
     sd = np.asarray(sun_dir_w, dtype=np.float64)
     sd = sd / max(1e-9, float(np.linalg.norm(sd)))
-    # Offset slightly toward sun so origin voxel itself doesn't self-hit
-    start_w = np.asarray(origins_world_vs, dtype=np.float64) + sd[None, :] * 1.15
+    # Offset slightly toward sun so origin voxel itself doesn't self-hit (0.0 for ground-plane points)
+    bias = float(origin_bias)
+    start_w = np.asarray(origins_world_vs, dtype=np.float64) + (sd[None, :] * bias if bias != 0.0 else 0.0)
     inv_dz = 1.0 / max(1e-5, float(canonical_dz))
 
     for pi, cp in enumerate(parts):
