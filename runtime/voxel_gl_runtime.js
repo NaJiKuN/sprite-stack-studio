@@ -1465,6 +1465,16 @@ export class VoxelGLRenderer {
     const pointLightPosRad = new Float32Array(32 * 4);
     const pointLightColInt = new Float32Array(32 * 4);
     let pointLightCount = 0;
+    if (Array.isArray(lighting.pointLights)) {
+      for (const pl of lighting.pointLights) {
+        if (!pl || pointLightCount >= 32) break;
+        const dx = (Number(pl.x) || 0) - (pl.viewRelative ? 0 : camCenterX), dy = (Number(pl.y) || 0) - (pl.viewRelative ? 0 : camCenterY);
+        const rx = pl.viewRelative ? dx : (cosY * dx - sinY * dy), ry = pl.viewRelative ? dy : (sinY * dx + cosY * dy);
+        pointLightPosRad.set([rx, ry, Number(pl.z) || 0, Math.max(1, Number(pl.radius) || 120)], pointLightCount * 4);
+        pointLightColInt.set([Number(pl.r ?? 1), Number(pl.g ?? 1), Number(pl.b ?? 1), Number(pl.intensity ?? 1)], pointLightCount * 4);
+        pointLightCount++;
+      }
+    }
     let activeMatLut = null;
     let easeSum = 0, easeCount = 0;
 

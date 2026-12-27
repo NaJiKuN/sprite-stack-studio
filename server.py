@@ -3165,6 +3165,18 @@ def _serve_frontend_file(rel_path: str) -> Response:
     return FileResponse(target, media_type=media_type, headers=headers or None)
 
 
+from server_routers import csg_ref_router, maps_roster_router, spritesheet_router
+
+app.include_router(csg_ref_router)
+app.include_router(maps_roster_router)
+app.include_router(spritesheet_router)
+
+
+@app.get("/modules/{file_path:path}")
+def serve_frontend_modules(file_path: str) -> Response:
+    return _serve_frontend_file(f"modules/{file_path}")
+
+
 @app.get("/")
 def serve_index() -> Response:
     index_path = FRONTEND_DIR / "index.html"

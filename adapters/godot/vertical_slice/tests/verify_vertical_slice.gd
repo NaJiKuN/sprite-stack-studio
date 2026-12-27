@@ -1,6 +1,6 @@
 extends SceneTree
 
-## VoxelStack Studio v1.5.3 — Lean Gate Orchestrator (Gates G1–G21)
+## VoxelStack Studio v1.5.3 — Lean Gate Orchestrator (Gates G1–G22)
 ##
 ## Run headlessly:
 ##   godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
@@ -13,9 +13,10 @@ const _GatesEnv := preload("res://vertical_slice/tests/gates_env_g9_g14.gd")
 const _GatesRts := preload("res://vertical_slice/tests/gates_rts_g15_g18.gd")
 const _GatesV15 := preload("res://vertical_slice/tests/gates_v15_g19_g20.gd")
 const _GatesG21 := preload("res://vertical_slice/tests/verify_g21_rts.gd")
+const _GatesG22 := preload("res://vertical_slice/tests/verify_g22_v153.gd")
 
 var _failures: Array[String] = []
-var _module_scripts: Array[Script] = [_GatesCore, _GatesEnv, _GatesRts, _GatesV15, _GatesG21]
+var _module_scripts: Array[Script] = [_GatesCore, _GatesEnv, _GatesRts, _GatesV15, _GatesG21, _GatesG22]
 var _mod_idx: int = -1
 var _active_mod: RefCounted = null
 var _handover: Dictionary = {}
@@ -51,7 +52,7 @@ func _collect_primitive_metrics(mod: RefCounted) -> void:
 func _initialize() -> void:
 	_suite_t0_usec = Time.get_ticks_usec()
 	_baseline_orphans = int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.5.3 Verification (Gates G1-G21) ===")
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.5.3 Verification (Gates G1-G22) ===")
 	var assert_cb := Callable(self, "_assert_true")
 	for m_script in _module_scripts:
 		var mod: RefCounted = m_script.new()
@@ -109,7 +110,7 @@ func _print_handover_summary(total_ms: float) -> void:
 	var leaked_rids_s: String = "0 (orphans_delta=%d)" % orphans
 	var lockstep_hash: int = int(_handover.get("lockstep_hash", 0))
 	var sim_ms_avg: float = float(_handover.get("sim_ms_avg", 0.0))
-	print("--- Structured Gate Handover Summary (v1.5.3-s1) ---")
+	print("--- Structured Gate Handover Summary (v1.5.3) ---")
 	print("| Metric          | Value |")
 	print("|-----------------|-------|")
 	print("| Mode            | %s |" % ("Headless + Live Vulkan" if _ran_vulkan else "Headless (--quit)"))
@@ -130,7 +131,7 @@ func _finish_suite() -> void:
 	var total_ms: float = float(Time.get_ticks_usec() - _suite_t0_usec) / 1000.0
 	_print_handover_summary(total_ms)
 	if _failures.is_empty():
-		print("=== ALL GATES G1-G21 PASSED (0 FAILURES) ===")
+		print("=== ALL GATES G1-G22 PASSED (0 FAILURES) ===")
 		quit(0)
 	else:
 		print("=== VERIFICATION FAILED (%d failures) ===" % _failures.size())

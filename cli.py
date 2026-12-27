@@ -1726,6 +1726,147 @@ def _run_export_path_a(argv: list[str]) -> int:
     return 0
 
 
+def _build_look_round_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py look-round",
+        description="Render 6-pass Look-Round diagnostic strip (1x + 4x NEAREST) and 5-metric audit JSON.",
+    )
+    p.add_argument("source", type=str, help="Input .vsvox binary or vscsg/1|2 .json spec")
+    p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
+    p.add_argument("--yaw", type=float, default=45.0, help="Camera yaw degrees (default: 45.0)")
+    p.add_argument("--elev", type=float, default=None, help="Camera elevation degrees (default: from asset or 42.8)")
+    p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    return p
+
+
+def _run_look_round(argv: list[str]) -> int:
+    from engine import inverse_ref as engine_inv
+
+    parser = _build_look_round_parser()
+    args = parser.parse_args(argv)
+    src = Path(args.source).expanduser().resolve()
+    if not src.is_file():
+        print(f"[error] Source file not found: {src}", file=sys.stderr)
+        return 1
+    t0 = time.perf_counter()
+    res = engine_inv.render_look_round_strip(
+        src,
+        args.out,
+        yaw_deg=float(args.yaw),
+        elev_deg=args.elev,
+        asset_id=args.asset_id,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    aud = res["audit"]
+    ang = aud["angle_audit"]
+    print(
+        f"[look-round] {res['asset_id']} -> {res['strip_path']} "
+        f"(L_span={aud['oklab_l_span']:.3f}, flat={aud['flat_cutout_mass_ratio']:.3f}, "
+        f"gap28={ang['low_angle_gap_ratio_28deg']:.3f}, sub_draws={ang['recommended_sub_draws']}, {ms:.1f} ms)"
+    )
+    return 0
+
+
+def _build_export_single_html_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py export-single-html",
+        description="Export a .vsvox asset into a self-contained zero-CORS file:// WebGL2 HTML viewer.",
+    )
+    p.add_argument("vsvox_file", type=str, help="Input .vsvox file")
+    p.add_argument("--out", "-o", type=str, required=True, help="Output .html file path")
+    p.add_argument("--title", type=str, default=None, help="Optional viewer HTML title")
+    return p
+
+
+def _run_export_single_html(argv: list[str]) -> int:
+    from engine import html_exporter as engine_html
+
+    parser = _build_export_single_html_parser()
+    args = parser.parse_args(argv)
+    vp = Path(args.vsvox_file).expanduser().resolve()
+    if not vp.is_file():
+        print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
+        return 1
+    t0 = time.perf_counter()
+    res = engine_html.export_vsvox_single_html(vp, args.out, title=args.title)
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"[export-single-html] {vp.name} -> {res['file']} "
+        f"({res['bytes'] / 1024.0:.1f} KB, {res['parts']} parts, clips={res['clips']}, {ms:.1f} ms)"
+    )
+    return 0
+
+
+def _slice_doc_lines(path: Path, start_line: int, end_line: int) -> list[str]:
+    if not path.is_file():
+        return [f"[missing doc: {path}]"]
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lo = max(0, start_line - 1)
+    hi = min(len(lines), end_line)
+    return lines[lo:hi]
+
+
+def _run_doc_route(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="cli.py doc-route",
+        description="Read-only targeted documentation router for LLM agents (reduces context waste).",
+    )
+    parser.add_argument("topic", nargs="?", default=None, help="Topic: csg, aseprite, map, roster, vfx, spritesheet, skill, stacking")
+    parser.add_argument("--list", action="store_true", help="List available doc-route topics")
+    args = parser.parse_args(argv)
+
+    builder_doc = STUDIO_ROOT / "docs" / "AI_MODEL_BUILDER_CONTRACT.md"
+    godot_doc = STUDIO_ROOT / "adapters" / "godot" / "README_GODOT4.md"
+    readme_doc = STUDIO_ROOT / "README.md"
+    skill_doc = STUDIO_ROOT / "skills" / "voxelstack-sprite-stacking" / "SKILL.md"
+
+    topics: dict[str, str] = {
+        "csg": "CSG vscsg/1-2 primitives, material_id LUT, BODY_PLANS",
+        "aseprite": "Aseprite clips[], slices import/export & hot-watch",
+        "map": "Deterministic vsmap/1 Q22.10 maps & Q10-FIM validation",
+        "roster": "Asset role validation & vsroster/1 Dual-Atlas SB budget",
+        "vfx": "VoxelVfxDirector 5-axis GPU particle recipes",
+        "spritesheet": "Path A SpriteStack2D/Batch2D & 2D spritesheet .tres export",
+        "skill": "Official 2D Sprite-Stacking Craft SKILL.md",
+        "stacking": "Alias for 'skill' (SKILL.md)",
+    }
+
+    if args.list or not args.topic:
+        print("Available doc-route topics:")
+        for k, desc in topics.items():
+            print(f"  - {k:<12} {desc}")
+        return 0 if args.list else 1
+
+    topic = str(args.topic).strip().lower()
+    if topic not in topics:
+        print(f"[error] Unknown doc-route topic '{topic}'. Use --list to inspect valid topics.", file=sys.stderr)
+        return 1
+
+    if topic in ("skill", "stacking"):
+        if not skill_doc.is_file():
+            print(f"[error] SKILL.md not found: {skill_doc}", file=sys.stderr)
+            return 1
+        print(skill_doc.read_text(encoding="utf-8").rstrip())
+        return 0
+
+    if topic == "csg":
+        out = _slice_doc_lines(builder_doc, 1, 56)
+        out.append("\nBODY_PLANS: biped_trooper, quadruped_mech, tracked_hull, vtol_craft, turret_bunker")
+    elif topic == "aseprite":
+        out = _slice_doc_lines(builder_doc, 94, 145)
+    elif topic == "map":
+        out = _slice_doc_lines(readme_doc, 762, 803)
+    elif topic == "roster":
+        out = _slice_doc_lines(readme_doc, 690, 697) + [""] + _slice_doc_lines(readme_doc, 777, 787)
+    elif topic == "vfx":
+        out = _slice_doc_lines(builder_doc, 147, 162)
+    else:  # spritesheet
+        out = _slice_doc_lines(godot_doc, 11, 59)
+
+    print("\n".join(out[:58]).rstrip())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "generate-map":
@@ -1746,6 +1887,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_export_spritesheet(raw_argv[1:])
     if raw_argv and raw_argv[0] == "export-path-a":
         return _run_export_path_a(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "look-round":
+        return _run_look_round(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-single-html":
+        return _run_export_single_html(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "doc-route":
+        return _run_doc_route(raw_argv[1:])
     if raw_argv and raw_argv[0] == "install-sdk":
         return _run_install_sdk(raw_argv[1:])
     if raw_argv and raw_argv[0] == "build-csg":
@@ -1790,6 +1937,9 @@ def main(argv: list[str] | None = None) -> int:
         "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  export-spritesheet <in.vsvox> --out <dir> [--dirs 16] [--shadow projected] [--outline 1] [--maps normal,emissive,depth]\n"
         "  export-path-a <in.vsvox> --out <dir> [--scale 1.0]\n"
+        "  look-round  <in.vsvox|spec.json> --out <dir> [--yaw 45] [--elev 42.8]\n"
+        "  export-single-html <in.vsvox> --out <out.html> [--title <title>]\n"
+        "  doc-route   <topic|--list>\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
         "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template]\n"

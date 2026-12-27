@@ -585,6 +585,7 @@ void main() {
     vec4 matP = uMaterialLut[clamp(matId, 0, 15)];
     float roughness = matP.x;
     float specStr = matP.y;
+    float metallic = matP.z;
     float fresStr = matP.w;
 
     float ndotl = max(0.0, dot(nVR, uSunDirVR));
@@ -630,6 +631,8 @@ void main() {
             vec3 plC = uPointLightColInt[i].rgb * (uPointLightColInt[i].w * atten * pNdotL);
             ptAccum += plC;
             lit += rgb * plC;
+            vec3 pHalf = normalize(toL / max(1e-4, dist) + viewVR);
+            lit += mix(vec3(1.0), rgb, metallic) * uPointLightColInt[i].rgb * (pow(max(0.0, dot(nVR, pHalf)), specPow) * specStr * uPointLightColInt[i].w * atten * step(0.0, dot(nVR, toL)) * 0.65);
         }
     }
 

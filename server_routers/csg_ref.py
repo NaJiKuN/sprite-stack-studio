@@ -1,0 +1,466 @@
+"""FastAPI v2 Router: CSG Body-Plan Builder, Mode Grid-Snap Refinement, Look-Round 6-Pass Audit, & Asset Validation."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import io
+import json
+import math
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import numpy as np
+from fastapi import APIRouter, HTTPException, Request
+from PIL import Image
+
+from engine import csg_voxel as engine_csg
+from engine import distance_field as engine_df
+from engine import inverse_ref as engine_inv
+from engine import maps as engine_maps
+from engine import materials as engine_materials
+from engine import mesh_voxelizer as engine_mv
+from engine import palette as engine_palette
+from engine import presets as engine_presets
+from engine import roster_builder as engine_roster
+from engine import splitter as engine_splitter
+from engine import types as engine_types
+from engine import vox_importer as engine_vox
+from engine import vsvox as engine_vsvox
+
+from .security import (
+    EXPORTS_DIR,
+    STUDIO_ROOT,
+    close_uploads,
+    parse_bool_field,
+    parse_json_or_form,
+    pil_to_data_url,
+    png_bytes_to_data_url,
+    safe_resolve_path,
+    sanitize_id,
+)
+
+router = APIRouter(prefix="/api/v2", tags=["csg-ref"])
+
+
+def _render_preview_png_b64(parts: list[engine_csg.CompiledCsgPart], canonical_dz: float = 1.0, elev_deg: float = 42.8) -> str:
+    if not parts:
+        return pil_to_data_url(Image.new("RGBA", (64, 64), (16, 19, 24, 255)))
+    cb = engine_inv.camera_basis_vs(45.0, elev_deg)
+    pts: list[np.ndarray] = []
+    for cp in parts:
+        if not cp.occ.any():
+            continue
+        cz, cy, cx = np.nonzero(cp.occ)
+        wyr = math.radians(float(cp.world_yaw_deg))
+        cw, sw = math.cos(wyr), math.sin(wyr)
+        lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+        ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+        lz = (cz.astype(np.float64) + 0.5 - cp.pivot_xyz[2]) * float(canonical_dz)
+        wx = cp.world_pos_vs[0] + cw * lx - sw * ly
+        wy = cp.world_pos_vs[1] + sw * lx + cw * ly
+        wz = cp.world_pos_vs[2] + lz
+        pts.append(np.stack((wx, wy, wz), axis=-1))
+    if not pts:
+        return pil_to_data_url(Image.new("RGBA", (64, 64), (16, 19, 24, 255)))
+    ap = np.concatenate(pts, axis=0)
+    sx_a = ap @ cb["right"]
+    sy_a = ap @ cb["up"]
+    pad = 6
+    cx_px = float(math.ceil(-float(sx_a.min()) + pad))
+    cy_px = float(math.ceil(float(sy_a.max()) + pad))
+    W = max(32, int(math.ceil(cx_px + float(sx_a.max()) + pad)))
+    H = max(32, int(math.ceil(cy_px - float(sy_a.min()) + pad)))
+    rend = engine_inv.render_parts_orthographic_dda(
+        parts, canvas_hw=(H, W), yaw_deg=45.0, elev_deg=elev_deg,
+        canonical_dz=canonical_dz, screen_center_xy=(cx_px, cy_px), shaded=True,
+    )
+    rgba = rend.get("rgba")
+    if rgba is None:
+        return pil_to_data_url(Image.new("RGBA", (W, H), (16, 19, 24, 255)))
+    im = Image.fromarray(rgba, mode="RGBA")
+    if max(W, H) < 128:
+        scale_up = max(1, min(4, 160 // max(W, H)))
+        im = im.resize((W * scale_up, H * scale_up), Image.Resampling.NEAREST)
+    return pil_to_data_url(im)
+
+
+@router.post("/csg/build")
+async def api_v2_csg_build(request: Request) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    body, _ = await parse_json_or_form(request)
+
+    body_plan = body.get("body_plan")
+    raw_spec = body.get("spec") or body.get("csg_spec")
+    overrides = copy.deepcopy(body.get("overrides")) if isinstance(body.get("overrides"), dict) else {}
+
+    if body.get("asset_id"):
+        overrides.setdefault("asset_id", str(body["asset_id"]))
+    if body.get("palette"):
+        overrides.setdefault("palette", body["palette"])
+    if body.get("scale") is not None:
+        overrides.setdefault("scale", float(body["scale"]))
+    surf_pat = body.get("surface_patterns")
+    if surf_pat is not None:
+        overrides["surface_patterns"] = surf_pat
+
+    if body_plan:
+        try:
+            spec = engine_csg.build_csg_from_body_plan(str(body_plan), overrides=overrides or None)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=f"Unknown body_plan '{body_plan}': {exc}") from exc
+    elif isinstance(raw_spec, dict):
+        spec = copy.deepcopy(raw_spec)
+        if body.get("asset_id"):
+            spec["asset_id"] = str(body["asset_id"])
+    elif isinstance(body.get("parts"), list) and body.get("schema"):
+        spec = copy.deepcopy(body)
+    else:
+        raise HTTPException(status_code=400, detail="Provide either 'body_plan' or a valid 'vscsg/1'/'vscsg/2' 'spec'")
+
+    val = engine_csg.csg_validate(spec)
+    if not val["ok"]:
+        raise HTTPException(status_code=400, detail={"message": "Invalid CSG spec", "validation": val})
+
+    preset_name = str(body.get("preset", "armor"))
+    preset = copy.deepcopy(engine_presets.get_default_preset(preset_name))
+    ao_strength = float(body.get("ao_strength", preset.get("ao_strength", 0.35)))
+
+    bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(body.get("drop_floating", False)), strict=True)
+    # Apply procedural surface patterns when explicitly requested on raw spec
+    if not body_plan and surf_pat:
+        pat_names = surf_pat if isinstance(surf_pat, (list, tuple)) else ("panel_seams", "rivet_trim", "bayer_weathering")
+        pal_cols = bundle.get("palette") or engine_palette.resolve_active_palette_colors(preset) or None
+        seed_val = int(body.get("surface_pattern_seed", 1))
+        for pi, cp in enumerate(bundle["parts"]):
+            engine_csg.apply_procedural_surface_pattern(
+                cp, patterns=pat_names, palette_colors=pal_cols, max_delta_l=0.07, seed=seed_val + pi * 17
+            )
+
+    aid = sanitize_id(str(spec.get("asset_id") or body_plan or "csg_asset"))
+    uid = uuid.uuid4().hex[:8]
+    out_dir = (EXPORTS_DIR / f"v2_csg_{aid}_{uid}").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+        bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
+    )
+    vs_filename = f"{aid}_{uid}.vsvox"
+    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vsvox_bytes)
+    # Also place a flat downloadable copy in EXPORTS_DIR root for /api/download-export
+    (EXPORTS_DIR / vs_filename).write_bytes(vsvox_bytes)
+    manifest = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
+    preview_b64 = _render_preview_png_b64(bundle["parts"], canonical_dz=float(bundle["canonical_dz"]), elev_deg=float(bundle.get("default_elev_deg", 42.8)))
+
+    return {
+        "ok": True,
+        "asset_id": aid,
+        "spec": spec,
+        "validation": val,
+        "vsvox_path": str(vs_path),
+        "vsvox_rel_path": vs_path.relative_to(STUDIO_ROOT).as_posix(),
+        "download_url": f"/api/download-export/{quote(vs_filename)}",
+        "vsvox_b64": base64.b64encode(vsvox_bytes).decode("ascii"),
+        "bytes": len(vsvox_bytes),
+        "manifest": manifest,
+        "preview_png_b64": preview_b64,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+@router.post("/ref/refine")
+async def api_v2_ref_refine(request: Request) -> dict[str, Any]:
+    fields, files = await parse_json_or_form(request)
+    try:
+        return await _handle_ref_refine(fields, files)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_ref_refine(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+
+    ref_up = files.get("ref_file") or files.get("ref_image") or files.get("file")
+    ref_path_raw = fields.get("ref_path")
+    if ref_up is not None:
+        raw_bytes = await ref_up.read()
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            raw_rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+        ref_stem = Path(str(ref_up.filename or "ref")).stem
+    elif ref_path_raw:
+        ref_p = safe_resolve_path(str(ref_path_raw), must_exist=True)
+        with Image.open(ref_p) as im:
+            raw_rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+        ref_stem = ref_p.stem
+    else:
+        raise HTTPException(status_code=400, detail="Missing reference image ('ref_file'/'ref_image'/'file' or 'ref_path')")
+
+    mode_grid_snap = parse_bool_field(fields.get("mode_grid_snap"), default=True)
+    art_scale_raw = fields.get("art_scale")
+    art_scale = int(art_scale_raw) if (art_scale_raw not in (None, "", "null")) else None
+    yaw_deg = float(fields.get("yaw", 45.0))
+    elev_deg = float(fields.get("elev", 42.8))
+    strip_outline = str(fields.get("strip_outline", "auto"))
+    max_carve = int(fields.get("max_carve", 2))
+    mirror_x = parse_bool_field(fields.get("mirror_x"), default=True)
+    aid = sanitize_id(str(fields.get("asset_id") or ref_stem))
+
+    scale_info = (
+        {"scale": art_scale, "phase_y": 0, "phase_x": 0, "mean_block_std": 0.0}
+        if (art_scale is not None and art_scale >= 1)
+        else engine_inv.detect_pixel_art_scale(raw_rgba)
+    )
+    if mode_grid_snap:
+        snapped_rgba = engine_inv.snap_reference_grid_mode(
+            raw_rgba, scale=int(scale_info["scale"]),
+            phase_y=int(scale_info["phase_y"]), phase_x=int(scale_info["phase_x"]),
+        )
+        norm = engine_inv.normalize_reference_image(
+            snapped_rgba, art_scale=1, yaw_deg=yaw_deg, elev_deg=elev_deg, strip_outline=strip_outline,
+        )
+    else:
+        snapped_rgba = raw_rgba
+        norm = engine_inv.normalize_reference_image(
+            raw_rgba, art_scale=art_scale, yaw_deg=yaw_deg, elev_deg=elev_deg, strip_outline=strip_outline,
+        )
+
+    snapped_im = Image.fromarray(norm["rgba"], mode="RGBA")
+    snapped_b64 = pil_to_data_url(snapped_im)
+
+    resp: dict[str, Any] = {
+        "ok": True,
+        "asset_id": aid,
+        "mode_grid_snap": mode_grid_snap,
+        "grid_snap": {
+            **scale_info,
+            "tight_size_hw": list(norm["tight_size_hw"]),
+        },
+        "snapped_png_b64": snapped_b64,
+    }
+
+    # Optional full model/CSG refinement if model_file, model_path, or spec_json is provided
+    model_up = files.get("model_file")
+    model_path_raw = fields.get("model_path") or fields.get("vsvox_path")
+    spec_raw = fields.get("spec_json") or fields.get("spec")
+    if model_up is None and not model_path_raw and not spec_raw:
+        return resp
+
+    uid = uuid.uuid4().hex[:8]
+    out_dir = (EXPORTS_DIR / f"v2_ref_{aid}_{uid}").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    preset = copy.deepcopy(engine_presets.get_default_preset(str(fields.get("preset", "armor"))))
+    ref_rgba = norm["rgba"]
+    ref_alpha = norm["alpha"]
+
+    if spec_raw:
+        spec = json.loads(spec_raw) if isinstance(spec_raw, str) else dict(spec_raw)
+        val = engine_csg.csg_validate(spec)
+        if not val["ok"]:
+            raise HTTPException(status_code=400, detail={"message": "Invalid CSG spec", "validation": val})
+        bundle = engine_csg.compile_csg_spec(spec, strict=True)
+        can_dz = float(bundle["canonical_dz"])
+        pose = engine_inv.register_pose_huber_chamfer(
+            bundle["parts"], ref_alpha, canonical_dz=can_dz, init_yaw_deg=yaw_deg, init_elev_deg=elev_deg,
+        )
+        fit_res = engine_inv.fit_csg_spec_to_reference(
+            spec, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+            screen_center_xy=pose["screen_center_xy"],
+        )
+        bundle = fit_res["compiled"]
+        delight_meta = engine_inv.delight_and_project_albedo(
+            bundle["parts"], ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+            screen_center_xy=fit_res["screen_center_xy"], canonical_dz=can_dz,
+            ao_strength=float(preset.get("ao_strength", 0.35)), use_csg_tags=True,
+        )
+        sheet, audit = engine_inv.build_critic_sheet_and_audit(
+            bundle["parts"], ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+            screen_center_xy=fit_res["screen_center_xy"], canonical_dz=can_dz,
+            sun_dir_w=delight_meta["sun_dir"], csg_validation=val,
+        )
+        vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(bundle, precompute_df="on", has_true_underside=True)
+    else:
+        if model_up is not None:
+            ext = Path(str(model_up.filename or "model.vsvox")).suffix.lower() or ".vsvox"
+            src_p = out_dir / f"input{ext}"
+            src_p.write_bytes(await model_up.read())
+        else:
+            src_p = safe_resolve_path(str(model_path_raw), must_exist=True)
+            ext = src_p.suffix.lower()
+
+        can_dz = 1.0
+        if ext == ".vsvox":
+            dec = engine_vsvox.decode_vsvox(src_p.read_bytes(), build_gpu_grids=True)
+            p0 = dec["parts"][0]
+            occ = np.asarray(p0["occ"], dtype=bool)
+            Zp, Dp, Wp = occ.shape
+            base_rgb = np.zeros((Zp, Dp, Wp, 3), dtype=np.uint8)
+            base_rgb[occ] = np.asarray(p0.get("interior_rgb", (140, 140, 140)), dtype=np.uint8)
+            em_raw = np.zeros((Zp, Dp, Wp), dtype=np.float32)
+            sc = np.argwhere(engine_df.extract_skin_mask(occ))
+            if sc.shape[0] > 0:
+                base_rgb[sc[:, 0], sc[:, 1], sc[:, 2]] = np.asarray(p0["skin_tex0_rgb"], dtype=np.uint8)[: sc.shape[0]]
+                em_raw[sc[:, 0], sc[:, 1], sc[:, 2]] = (np.asarray(p0["skin_tex1_rgba"], dtype=np.uint8)[: sc.shape[0], 2] & 0x0F).astype(np.float32) / 15.0
+            can_dz = float(dec.get("canonical_dz", 1.0))
+        elif ext == ".vox":
+            vx = engine_vox.load_vox_volume(src_p, target_footprint_px=0, quality="bake", mirror_x=False)
+            occ = np.asarray(vx["occ"], dtype=bool)
+            base_rgb = np.asarray(vx["base_rgb"], dtype=np.uint8)
+            em_raw = np.asarray(vx.get("emissive_override", np.zeros(occ.shape, dtype=np.float32)), dtype=np.float32)
+        elif ext in (".glb", ".obj"):
+            mesh_dict, _ = engine_mv.load_mesh_parts(src_p)
+            verts_list = [v for (v, _f) in mesh_dict.values() if v.size]
+            if not verts_list:
+                raise HTTPException(status_code=400, detail="Mesh contains no geometry")
+            all_v = np.concatenate(verts_list, axis=0)
+            wmin, wmax = all_v.min(axis=0), all_v.max(axis=0)
+            span = np.maximum(wmax - wmin, 1e-4)
+            max_s = float(span.max())
+            W = max(8, int(round(36.0 * span[0] / max_s)))
+            D = max(8, int(round(36.0 * span[1] / max_s)))
+            Z = max(6, int(round(36.0 * span[2] / max_s)))
+            occ = np.zeros((Z, D, W), dtype=bool)
+            for verts, faces in mesh_dict.values():
+                if verts.size and faces.size:
+                    occ |= engine_mv.voxelize_mesh_to_grid(verts, faces, wmin, wmax, (Z, D, W))
+            base_rgb = np.full((Z, D, W, 3), 140, dtype=np.uint8)
+            em_raw = np.zeros((Z, D, W), dtype=np.float32)
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported model extension '{ext}'")
+
+        Z, D, W = occ.shape
+        x_sym = engine_inv.estimate_symmetry_x(occ)
+        cp = engine_csg.CompiledCsgPart(
+            part_id="base_hull", parent_id=None, parent_idx=-1,
+            occ=occ.copy(), rgb=base_rgb.copy(), albedo_ao_rgb=None,
+            color_tag_ids=np.zeros((Z, D, W), dtype=np.int16), color_tag_names=["mesh"],
+            team_mask=np.zeros((Z, D, W), dtype=np.float32), emissive_mask=em_raw.copy(),
+            material_ids=np.full((Z, D, W), -1, dtype=np.int16),
+            pivot_xyz=(float(x_sym), float(D) * 0.5, 0.0), attach_xyz=(0.0, 0.0, 0.0), mirror_x=mirror_x,
+        )
+        parts_work = [cp]
+        pose = engine_inv.register_pose_huber_chamfer(
+            parts_work, ref_alpha, canonical_dz=can_dz, init_yaw_deg=yaw_deg, init_elev_deg=elev_deg,
+        )
+        if max_carve > 0:
+            engine_inv.apply_per_part_stereo_carve(
+                parts_work, ref_alpha, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+                screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz, max_carve_depth=max_carve,
+            )
+        delight_meta = engine_inv.delight_and_project_albedo(
+            parts_work, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+            screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz,
+            ao_strength=float(preset.get("ao_strength", 0.35)), use_csg_tags=False,
+        )
+        sheet, audit = engine_inv.build_critic_sheet_and_audit(
+            parts_work, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+            screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz, sun_dir_w=delight_meta["sun_dir"],
+        )
+        vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+            {"parts": parts_work, "canonical_dz": can_dz, "default_elev_deg": elev_deg, "palette": [], "sockets": []},
+            precompute_df="on", has_true_underside=True,
+        )
+
+    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vsvox_bytes)
+    flat_name = f"{aid}_ref_{uid}.vsvox"
+    (EXPORTS_DIR / flat_name).write_bytes(vsvox_bytes)
+    manifest = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
+    sheet.save(out_dir / f"{aid}_critic_sheet.png")
+
+    resp.update({
+        "critic_sheet_b64": pil_to_data_url(sheet),
+        "diff_audit": audit,
+        "vsvox_path": str(vs_path),
+        "vsvox_rel_path": vs_path.relative_to(STUDIO_ROOT).as_posix(),
+        "download_url": f"/api/download-export/{quote(flat_name)}",
+        "manifest": manifest,
+    })
+    return resp
+
+
+@router.post("/ref/look-round")
+async def api_v2_look_round(request: Request) -> dict[str, Any]:
+    fields, files = await parse_json_or_form(request)
+    try:
+        return await _handle_look_round(fields, files)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_look_round(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+    uid = uuid.uuid4().hex[:8]
+    vsvox_up = files.get("vsvox_file") or files.get("file")
+    vsvox_path_raw = fields.get("vsvox_path")
+    spec_raw = fields.get("spec_json") or fields.get("spec")
+
+    yaw_deg = float(fields.get("yaw", 45.0))
+    elev_raw = fields.get("elev")
+    elev_deg = float(elev_raw) if elev_raw not in (None, "", "null") else None
+
+    aid_hint = fields.get("asset_id")
+    work_dir = (EXPORTS_DIR / f"v2_look_round_{uid}").resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    if vsvox_up is not None:
+        raw_bytes = await vsvox_up.read()
+        aid = sanitize_id(str(aid_hint or Path(str(vsvox_up.filename or "asset")).stem))
+        src_obj: Any = work_dir / f"{aid}.vsvox"
+        src_obj.write_bytes(raw_bytes)
+    elif vsvox_path_raw:
+        src_obj = safe_resolve_path(str(vsvox_path_raw), must_exist=True)
+        aid = sanitize_id(str(aid_hint or src_obj.stem))
+    elif spec_raw is not None:
+        spec = json.loads(spec_raw) if isinstance(spec_raw, str) else dict(spec_raw)
+        val = engine_csg.csg_validate(spec)
+        if not val["ok"]:
+            raise HTTPException(status_code=400, detail={"message": "Invalid CSG spec", "validation": val})
+        src_obj = spec
+        aid = sanitize_id(str(aid_hint or spec.get("asset_id") or "csg_asset"))
+    elif isinstance(fields.get("parts"), list) and fields.get("schema"):
+        src_obj = dict(fields)
+        aid = sanitize_id(str(aid_hint or fields.get("asset_id") or "csg_asset"))
+    else:
+        raise HTTPException(status_code=400, detail="Provide 'vsvox_path', 'vsvox_file', or 'spec'")
+
+    res = engine_inv.render_look_round_strip(
+        src_obj, work_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
+    )
+    strip_bytes = Path(res["strip_path"]).read_bytes()
+    return {
+        "ok": True,
+        "asset_id": res["asset_id"],
+        "strip_path": res["strip_path"],
+        "audit_path": res["audit_path"],
+        "strip_png_b64": png_bytes_to_data_url(strip_bytes),
+        "audit": res["audit"],
+    }
+
+
+@router.post("/validate-asset")
+async def api_v2_validate_asset(request: Request) -> dict[str, Any]:
+    fields, files = await parse_json_or_form(request)
+    try:
+        return await _handle_validate_asset(fields, files)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_validate_asset(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+    role = str(fields.get("role", "any")).lower()
+    vsvox_up = files.get("vsvox_file") or files.get("file")
+    vsvox_path_raw = fields.get("vsvox_path")
+
+    if vsvox_up is not None:
+        uid = uuid.uuid4().hex[:8]
+        tmp_dir = (EXPORTS_DIR / f"v2_val_{uid}").resolve()
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_p = tmp_dir / f"{sanitize_id(Path(str(vsvox_up.filename or 'asset')).stem)}.vsvox"
+        tmp_p.write_bytes(await vsvox_up.read())
+        target_p = tmp_p
+    elif vsvox_path_raw:
+        target_p = safe_resolve_path(str(vsvox_path_raw), must_exist=True)
+    else:
+        raise HTTPException(status_code=400, detail="Provide 'vsvox_path' or 'vsvox_file'")
+
+    return engine_roster.validate_vsvox_file(target_p, role=role)
