@@ -1,0 +1,965 @@
+@tool
+class_name RtsCommandJournal
+extends RefCounted
+
+## VoxelStack Studio v1.5.3 — Pure-int64 Deterministic Command Journal (`VSRJ` v1) & Binary Snapshot (`VSRS` v1)
+
+const _RtsFlowField := preload("RtsFlowField.gd")
+
+enum CmdType {
+	CMD_MOVE = 1,
+	CMD_ATTACK_MOVE = 2,
+	CMD_PATROL = 3,
+	CMD_STOP = 4,
+	CMD_HOLD_FIRE = 5,
+	CMD_SET_RALLY = 6,
+	CMD_QUEUE_UNIT = 7,
+	CMD_CANCEL_QUEUE = 8,
+	CMD_PLACE_BUILDING = 9,
+	CMD_HARVEST = 10,
+	CMD_STAMP_CRATER = 11,
+	CMD_CARVE_SPHERE = 12,
+	CMD_DETONATE_BLAST = 13,
+}
+
+const VSRJ_MAGIC := "VSRJ"
+const VSRJ_VERSION := 1
+const VSRS_MAGIC := "VSRS"
+const VSRS_VERSION := 1
+const MAX_SNAPSHOT_RAW_BYTES := 67108864
+
+var commands: Array[Dictionary] = []
+var final_tick: int = 0
+var final_hash_i64: int = 0
+
+
+static func fnv1a_32_bytes(data: PackedByteArray, offset: int = 0, length: int = -1) -> int:
+	var h: int = 0x811c9dc5
+	var end_i: int = data.size() if length < 0 else mini(data.size(), offset + length)
+	for i in range(maxi(0, offset), end_i):
+		h = ((h ^ int(data[i])) * 0x01000193) & 0xFFFFFFFF
+	return h
+
+
+static func _put_str(spb: StreamPeerBuffer, s: String) -> void:
+	var utf: PackedByteArray = s.to_utf8_buffer()
+	spb.put_u32(utf.size())
+	if utf.size() > 0:
+		spb.put_data(utf)
+
+
+static func _get_str(spb: StreamPeerBuffer) -> Dictionary:
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "val": ""}
+	var n: int = spb.get_u32()
+	if n < 0 or n > spb.get_available_bytes():
+		return {"ok": false, "val": ""}
+	if n == 0:
+		return {"ok": true, "val": ""}
+	var res: Array = spb.get_data(n)
+	if int(res[0]) != OK:
+		return {"ok": false, "val": ""}
+	var buf: PackedByteArray = res[1]
+	return {"ok": true, "val": buf.get_string_from_utf8()}
+
+
+static func make_command(tick: int, faction: int, cmd_type: int, args: PackedInt64Array = PackedInt64Array()) -> Dictionary:
+	return {
+		"tick": int(tick),
+		"faction": int(faction),
+		"cmd_type": int(cmd_type),
+		"args": args.duplicate(),
+	}
+
+
+func clear() -> void:
+	commands.clear()
+	final_tick = 0
+	final_hash_i64 = 0
+
+
+func record(cmd: Dictionary) -> void:
+	var raw_args = cmd.get("args", PackedInt64Array())
+	var packed := PackedInt64Array()
+	if raw_args is PackedInt64Array:
+		packed = (raw_args as PackedInt64Array).duplicate()
+	elif raw_args is Array:
+		for v in (raw_args as Array):
+			packed.append(int(v))
+	commands.append({
+		"tick": int(cmd.get("tick", 0)),
+		"faction": int(cmd.get("faction", 0)),
+		"cmd_type": int(cmd.get("cmd_type", 0)),
+		"args": packed,
+	})
+	final_tick = maxi(final_tick, int(cmd.get("tick", 0)))
+
+
+func get_commands_for_tick(tick: int) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for c in commands:
+		if int(c["tick"]) == tick:
+			out.append(c)
+	return out
+
+
+func encode_journal(p_final_tick: int = -1, p_final_hash: int = 0) -> PackedByteArray:
+	var use_tick: int = p_final_tick if p_final_tick >= 0 else final_tick
+	var use_hash: int = p_final_hash if p_final_tick >= 0 else final_hash_i64
+	final_tick = use_tick
+	final_hash_i64 = use_hash
+
+	var payload_spb := StreamPeerBuffer.new()
+	payload_spb.big_endian = false
+	for c in commands:
+		payload_spb.put_64(int(c["tick"]))
+		payload_spb.put_32(int(c["faction"]))
+		payload_spb.put_32(int(c["cmd_type"]))
+		var args: PackedInt64Array = c["args"]
+		payload_spb.put_u32(args.size())
+		for a in args:
+			payload_spb.put_64(int(a))
+	payload_spb.put_64(use_hash)
+
+	var payload: PackedByteArray = payload_spb.data_array
+	var chk: int = fnv1a_32_bytes(payload)
+
+	var hdr := StreamPeerBuffer.new()
+	hdr.big_endian = false
+	hdr.put_data(VSRJ_MAGIC.to_ascii_buffer())
+	hdr.put_u32(VSRJ_VERSION)
+	hdr.put_u32(commands.size())
+	hdr.put_u32(maxi(0, use_tick))
+	hdr.put_u32(chk)
+
+	var out: PackedByteArray = hdr.data_array
+	out.append_array(payload)
+	return out
+
+
+static func decode_journal(bytes: PackedByteArray) -> Dictionary:
+	if bytes.size() < 28:
+		return {"ok": false, "error": "VSRJ buffer too small"}
+	var magic: String = bytes.slice(0, 4).get_string_from_ascii()
+	if magic != VSRJ_MAGIC:
+		return {"ok": false, "error": "Invalid VSRJ magic: %s" % magic}
+	var spb := StreamPeerBuffer.new()
+	spb.big_endian = false
+	spb.data_array = bytes
+	spb.seek(4)
+	var ver: int = spb.get_u32()
+	if ver != VSRJ_VERSION:
+		return {"ok": false, "error": "Unsupported VSRJ version: %d" % ver}
+	var cmd_count: int = spb.get_u32()
+	var f_tick: int = spb.get_u32()
+	var fnv_expected: int = spb.get_u32()
+	var fnv_actual: int = fnv1a_32_bytes(bytes, 20, bytes.size() - 20)
+	if fnv_actual != fnv_expected:
+		return {"ok": false, "error": "VSRJ FNV-1a mismatch: expected=%d actual=%d" % [fnv_expected, fnv_actual]}
+
+	var cmds: Array[Dictionary] = []
+	for _i in range(cmd_count):
+		if spb.get_available_bytes() < 20:
+			return {"ok": false, "error": "Truncated VSRJ command header"}
+		var t: int = spb.get_64()
+		var fac: int = spb.get_32()
+		var ctype: int = spb.get_32()
+		var argc: int = spb.get_u32()
+		if argc < 0 or argc > 4096 or spb.get_available_bytes() < argc * 8 + 8:
+			return {"ok": false, "error": "Invalid VSRJ command args count: %d" % argc}
+		var args := PackedInt64Array()
+		args.resize(argc)
+		for ai in range(argc):
+			args[ai] = spb.get_64()
+		cmds.append({"tick": t, "faction": fac, "cmd_type": ctype, "args": args})
+
+	if spb.get_available_bytes() != 8:
+		return {"ok": false, "error": "VSRJ trailing byte count mismatch: %d" % spb.get_available_bytes()}
+	var f_hash: int = spb.get_64()
+	return {
+		"ok": true,
+		"error": "",
+		"version": ver,
+		"cmd_count": cmd_count,
+		"final_tick": f_tick,
+		"final_hash_i64": f_hash,
+		"commands": cmds,
+	}
+
+
+func save_journal_file(path: String, p_final_tick: int = -1, p_final_hash: int = 0) -> bool:
+	var bytes: PackedByteArray = encode_journal(p_final_tick, p_final_hash)
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_buffer(bytes)
+	f.close()
+	return true
+
+
+static func load_journal_file(path: String) -> Dictionary:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {"ok": false, "error": "Failed to open VSRJ file: %s" % path}
+	var bytes: PackedByteArray = f.get_buffer(f.get_length())
+	f.close()
+	return decode_journal(bytes)
+
+
+# ==================== VSRS v1 BINARY SNAPSHOT ====================
+static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> PackedByteArray:
+	if sim == null or sim.flow == null:
+		return PackedByteArray()
+	var fl: _RtsFlowField = sim.flow
+	var spb := StreamPeerBuffer.new()
+	spb.big_endian = false
+
+	# 1. Grid 6 dimensions + water + nav_spec
+	spb.put_32(fl.vert_w)
+	spb.put_32(fl.vert_d)
+	spb.put_64(fl.vert_cell_q10)
+	spb.put_64(fl.cell_q10)
+	spb.put_64(fl.half_w_q10)
+	spb.put_64(fl.half_d_q10)
+	spb.put_64(fl.water_level_q10)
+
+	spb.put_64(fl.slope_tan2_q20)
+	spb.put_64(fl.water_block_q10)
+	spb.put_32(fl.sun_az_bam)
+	spb.put_64(fl.sun_tan_el_q10)
+	spb.put_u32(fl.pier_block_ranges.size())
+	for pr in fl.pier_block_ranges:
+		spb.put_64(int(pr[0]))
+		spb.put_64(int(pr[1]))
+
+	# 2. Platforms (Layer-1 bridges)
+	spb.put_u32(fl.platforms_q10.size())
+	for pd in fl.platforms_q10:
+		_put_str(spb, str(pd.get("id", "span")))
+		spb.put_64(int(pd.get("min_x_q10", 0)))
+		spb.put_64(int(pd.get("max_x_q10", 0)))
+		spb.put_64(int(pd.get("min_y_q10", 0)))
+		spb.put_64(int(pd.get("max_y_q10", 0)))
+		spb.put_64(int(pd.get("deck_z_q10", 24576)))
+		spb.put_32(int(pd.get("axis", 0)))
+		spb.put_64(int(pd.get("pos_x_q10", 0)))
+		spb.put_64(int(pd.get("pos_y_q10", 0)))
+		spb.put_64(int(pd.get("pos_z_q10", -6144)))
+		spb.put_64(int(pd.get("scale_q10", 1280)))
+
+	# 3. road_cell_u8 (16384 bytes)
+	spb.put_u32(fl.road_cell_u8.size())
+	if fl.road_cell_u8.size() > 0:
+		spb.put_data(fl.road_cell_u8)
+
+	# 4. static_props[]
+	spb.put_u32(sim.static_props.size())
+	for sp in sim.static_props:
+		_put_str(spb, str(sp.get("id", "")))
+		_put_str(spb, str(sp.get("asset_id", "")))
+		var pvs: Vector3 = sp.get("pos_vs", Vector3.ZERO)
+		spb.put_float(pvs.x); spb.put_float(pvs.y); spb.put_float(pvs.z)
+		var qvs: Quaternion = sp.get("quat_vs", Quaternion.IDENTITY)
+		spb.put_float(qvs.x); spb.put_float(qvs.y); spb.put_float(qvs.z); spb.put_float(qvs.w)
+		spb.put_float(float(sp.get("scale", 1.0)))
+		spb.put_u8(1 if bool(sp.get("is_static_building", false)) else 0)
+		spb.put_u8(1 if bool(sp.get("is_overhang", false)) else 0)
+		spb.put_32(int(sp.get("caster_layer", 0)))
+		spb.put_u8(1 if bool(sp.get("is_elastic_prop", false)) else 0)
+		spb.put_32(int(sp.get("elastic_flex", 0)))
+
+	# 5. Optional terrain_wet_mask
+	var tref = terrain_opt if terrain_opt != null else sim._terrain_ref
+	var wm := PackedByteArray()
+	if tref != null and tref.get("wet_mask") is PackedByteArray:
+		wm = tref.get("wet_mask")
+	spb.put_u32(wm.size())
+	if wm.size() > 0:
+		spb.put_data(wm)
+
+	# 6. Sim core state, economy, resource_nodes, carve_history, ai_states
+	spb.put_64(sim.sim_tick)
+	spb.put_64(sim._next_uid)
+	spb.put_64(sim._accum_units)
+	spb.put_64(sim.move_marker_x_q10)
+	spb.put_64(sim.move_marker_y_q10)
+	spb.put_32(sim.move_marker_ticks)
+	spb.put_64(sim.rng_state_u64)
+	spb.put_64(int(sim.credits_i64[0]))
+	spb.put_64(int(sim.credits_i64[1]))
+	spb.put_64(int(sim.harvest_income_total_i64[0]))
+	spb.put_64(int(sim.harvest_income_total_i64[1]))
+
+	spb.put_u32(sim.resource_nodes.size())
+	for rn in sim.resource_nodes:
+		spb.put_64(int(rn.get("id", 0)))
+		spb.put_64(int(rn.get("x_q10", 0)))
+		spb.put_64(int(rn.get("y_q10", 0)))
+		spb.put_64(int(rn.get("remaining_i64", 0)))
+		spb.put_64(int(rn.get("max_i64", 0)))
+		spb.put_64(int(rn.get("rate_i64", 5)))
+
+	spb.put_u32(sim.carve_history.size())
+	for ch in sim.carve_history:
+		_put_str(spb, str(ch.get("entity_id", "")))
+		spb.put_64(int(ch.get("x_q10", 0)))
+		spb.put_64(int(ch.get("y_q10", 0)))
+		spb.put_64(int(ch.get("z_q10", 0)))
+		spb.put_64(int(ch.get("r_q10", 0)))
+
+	for f in range(2):
+		var ast: Dictionary = sim.ai_states[f] if f < sim.ai_states.size() else {}
+		spb.put_32(int(ast.get("phase", 0)))
+		spb.put_64(int(ast.get("next_eval_tick", 30)))
+		spb.put_32(int(ast.get("wave_count", 0)))
+		spb.put_64(int(ast.get("ai_rng_u64", 0x6A09E667F3BCC908)))
+
+	# 7. All unit fields
+	spb.put_u32(sim.units.size())
+	for u in sim.units:
+		_put_str(spb, str(u["id"]))
+		_put_str(spb, str(u["asset_id"]))
+		_put_str(spb, str(u.get("clip", "idle")))
+		var has_tint: bool = u.has("status_tint")
+		spb.put_u8(1 if has_tint else 0)
+		if has_tint:
+			_put_str(spb, str(u["status_tint"]))
+
+		spb.put_64(int(u["uid"]))
+		spb.put_32(int(u["faction"]))
+		spb.put_32(int(u["domain"]))
+		spb.put_u8(1 if bool(u["is_static_building"]) else 0)
+		spb.put_32(int(u["caster_layer"]))
+		spb.put_64(int(u["x_q10"]))
+		spb.put_64(int(u["y_q10"]))
+		spb.put_64(int(u["z_q10"]))
+		spb.put_64(int(u["vx_q10"]))
+		spb.put_64(int(u["vy_q10"]))
+		spb.put_64(int(u["tx_q10"]))
+		spb.put_64(int(u["ty_q10"]))
+		spb.put_32(int(u["yaw_bam"]))
+		spb.put_32(int(u["turret_bam"]))
+		spb.put_32(int(u["layer_id"]))
+		spb.put_32(int(u["layer_lock_ticks"]))
+		spb.put_32(int(u["span_id"]))
+		spb.put_64(int(u["hp_q10"]))
+		spb.put_64(int(u["max_hp_q10"]))
+		spb.put_64(int(u["speed_q10"]))
+		spb.put_64(int(u["vision_r_q10"]))
+		spb.put_64(int(u["range_r_q10"]))
+		spb.put_64(int(u["damage_q10"]))
+		spb.put_32(int(u["reload_base_ticks"]))
+		spb.put_32(int(u["reload_ticks"]))
+		spb.put_64(int(u["suppression_q10"]))
+		spb.put_32(int(u["reveal_ticks"]))
+		spb.put_32(int(u["hit_flash_ticks"]))
+		spb.put_32(int(u["restack_ticks"]))
+		spb.put_32(int(u["settle_ticks"]))
+		spb.put_64(int(u["radius_q10"]))
+		spb.put_32(int(u["tilt_pitch_bam"]))
+		spb.put_32(int(u["tilt_roll_bam"]))
+		spb.put_64(int(u["tilt_vp_q10"]))
+		spb.put_64(int(u["tilt_vr_q10"]))
+		spb.put_64(int(u["anim_tick"]))
+		spb.put_u8(1 if bool(u["selected"]) else 0)
+		spb.put_u8(1 if bool(u["alive"]) else 0)
+		spb.put_u8(1 if bool(u["use_stealth"]) else 0)
+		spb.put_u8(1 if bool(u["stealth_on"]) else 0)
+		spb.put_32(int(u.get("group_id", 1)))
+
+		spb.put_32(int(u.get("order_type", 0)))
+		spb.put_64(int(u.get("order_tx_q10", u["tx_q10"])))
+		spb.put_64(int(u.get("order_ty_q10", u["ty_q10"])))
+		spb.put_64(int(u.get("patrol_ax_q10", u["x_q10"])))
+		spb.put_64(int(u.get("patrol_ay_q10", u["y_q10"])))
+		spb.put_64(int(u.get("patrol_bx_q10", u["x_q10"])))
+		spb.put_64(int(u.get("patrol_by_q10", u["y_q10"])))
+		spb.put_32(int(u.get("patrol_leg", 0)))
+		spb.put_u8(1 if bool(u.get("hold_fire", false)) else 0)
+		spb.put_32(int(u.get("build_progress_ticks", 0)))
+		spb.put_64(int(u.get("rally_x_q10", u["x_q10"])))
+		spb.put_64(int(u.get("rally_y_q10", u["y_q10"])))
+		spb.put_64(int(u.get("harvest_target_id", -1)))
+		spb.put_64(int(u.get("cargo_i64", 0)))
+
+		var bq: Array = u.get("build_queue", [])
+		spb.put_u32(bq.size())
+		for q_item in bq:
+			_put_str(spb, str(q_item))
+
+	# 8. Flow time-distributed memory
+	spb.put_u32(fl.vert_h_q10.size())
+	for vh in fl.vert_h_q10:
+		spb.put_32(int(vh))
+
+	spb.put_u32(fl.brick_solid_mask_u16.size())
+	for bm in fl.brick_solid_mask_u16:
+		spb.put_u16(int(bm) & 0xFFFF)
+
+	spb.put_u32(fl.static_obs_u8.size())
+	if fl.static_obs_u8.size() > 0:
+		spb.put_data(fl.static_obs_u8)
+
+	# Active blasts (sparse node data)
+	spb.put_32(fl.active_blast_count)
+	spb.put_u32(fl.touched_blast_nodes.size())
+	for fidx in fl.touched_blast_nodes:
+		spb.put_32(int(fidx))
+		spb.put_32(int(fl.blast_pressure_q10[fidx]))
+		spb.put_32(int(fl.blast_max_p_q10[fidx]))
+		spb.put_32(int(fl.blast_max_src_i32[fidx]))
+		spb.put_8(int(fl.blast_dir_x_i8[fidx]))
+		spb.put_8(int(fl.blast_dir_y_i8[fidx]))
+
+	# Vision buckets & explored mask
+	for f in range(2):
+		for b in range(4):
+			var bv: PackedByteArray = fl._vis_buckets[f][b]
+			spb.put_data(bv)
+		var em: PackedByteArray = fl.explored_mask[f]
+		spb.put_data(em)
+
+	# Faction intel (total_nodes * u16)
+	var total_nodes: int = _RtsFlowField.GRID_CELLS + fl.bridge_count
+	spb.put_u32(total_nodes)
+	for f in range(2):
+		var fi: PackedInt32Array = fl.faction_intel_u16[f]
+		for ni in range(total_nodes):
+			spb.put_u16(int(fi[ni]) & 0xFFFF)
+
+	spb.put_64(int(fl.hazard_sector_mask_u64[0]))
+	spb.put_64(int(fl.hazard_sector_mask_u64[1]))
+	spb.put_64(fl._nav_ver)
+	spb.put_64(fl.dirty_sector_mask_u64)
+	spb.put_32(fl._sector_rr_cursor)
+
+	# Sector LRU & cache (signed bytes for fx[256], fy[256])
+	var valid_keys: Array[String] = []
+	for k in fl._sector_lru_order:
+		if fl._sector_cache.has(k):
+			valid_keys.append(k)
+	spb.put_u32(valid_keys.size())
+	for k in valid_keys:
+		var entry: Dictionary = fl._sector_cache[k]
+		_put_str(spb, k)
+		spb.put_64(int(entry.get("ver", fl._nav_ver)))
+		var fx: PackedInt32Array = entry["fx"]
+		var fy: PackedInt32Array = entry["fy"]
+		var bfx := PackedByteArray(); bfx.resize(256)
+		var bfy := PackedByteArray(); bfy.resize(256)
+		for idx in range(256):
+			bfx[idx] = int(fx[idx]) & 0xFF
+			bfy[idx] = int(fy[idx]) & 0xFF
+		spb.put_data(bfx)
+		spb.put_data(bfy)
+
+	# shadow_mask_u8 (total_nodes bytes)
+	spb.put_u32(fl.shadow_mask_u8.size())
+	if fl.shadow_mask_u8.size() > 0:
+		spb.put_data(fl.shadow_mask_u8)
+
+	var raw: PackedByteArray = spb.data_array
+	var chk: int = fnv1a_32_bytes(raw)
+	var comp: PackedByteArray = raw.compress(FileAccess.COMPRESSION_DEFLATE)
+
+	var hdr := StreamPeerBuffer.new()
+	hdr.big_endian = false
+	hdr.put_data(VSRS_MAGIC.to_ascii_buffer())
+	hdr.put_u32(VSRS_VERSION)
+	hdr.put_u32(raw.size())
+	hdr.put_u32(chk)
+	hdr.put_u32(comp.size())
+	var out: PackedByteArray = hdr.data_array
+	out.append_array(comp)
+	return out
+
+
+static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt: Node = null) -> Dictionary:
+	if sim == null:
+		return {"ok": false, "error": "Target sim is null"}
+	if bytes.size() < 20:
+		return {"ok": false, "error": "VSRS buffer too small"}
+	var magic: String = bytes.slice(0, 4).get_string_from_ascii()
+	if magic != VSRS_MAGIC:
+		return {"ok": false, "error": "Invalid VSRS magic: %s" % magic}
+
+	var hspb := StreamPeerBuffer.new()
+	hspb.big_endian = false
+	hspb.data_array = bytes
+	hspb.seek(4)
+	var ver: int = hspb.get_u32()
+	if ver != VSRS_VERSION:
+		return {"ok": false, "error": "Unsupported VSRS version: %d" % ver}
+	var expected_raw_len: int = hspb.get_u32()
+	var fnv_expected: int = hspb.get_u32()
+	var comp_len: int = hspb.get_u32()
+	if expected_raw_len <= 0 or expected_raw_len > MAX_SNAPSHOT_RAW_BYTES:
+		return {"ok": false, "error": "VSRS expected_raw_len out of bounds: %d" % expected_raw_len}
+	if comp_len <= 0 or comp_len != bytes.size() - 20:
+		return {"ok": false, "error": "VSRS comp_len mismatch"}
+
+	var comp: PackedByteArray = bytes.slice(20)
+	var raw: PackedByteArray = comp.decompress_dynamic(expected_raw_len + 1, FileAccess.COMPRESSION_DEFLATE)
+	if raw.size() != expected_raw_len:
+		return {"ok": false, "error": "VSRS decompression size mismatch: got=%d expected=%d" % [raw.size(), expected_raw_len]}
+	var fnv_actual: int = fnv1a_32_bytes(raw)
+	if fnv_actual != fnv_expected:
+		return {"ok": false, "error": "VSRS FNV-1a mismatch: expected=%d actual=%d" % [fnv_expected, fnv_actual]}
+
+	var spb := StreamPeerBuffer.new()
+	spb.big_endian = false
+	spb.data_array = raw
+
+	# 1. Grid 6 dims + water + nav_spec
+	var vert_w: int = spb.get_32()
+	var vert_d: int = spb.get_32()
+	var vert_cell_q10: int = spb.get_64()
+	var cell_q10: int = spb.get_64()
+	var half_w_q10: int = spb.get_64()
+	var half_d_q10: int = spb.get_64()
+	var water_level_q10: int = spb.get_64()
+
+	var slope_tan2_q20: int = spb.get_64()
+	var water_block_q10: int = spb.get_64()
+	var sun_az_bam: int = spb.get_32()
+	var sun_tan_el_q10: int = spb.get_64()
+	var pr_cnt: int = spb.get_u32()
+	var pier_ranges: Array = []
+	for _pi in range(pr_cnt):
+		pier_ranges.append([spb.get_64(), spb.get_64()])
+
+	# 2. Platforms
+	var plat_cnt: int = spb.get_u32()
+	var saved_platforms: Array = []
+	for _pli in range(plat_cnt):
+		var pid_r: Dictionary = _get_str(spb)
+		if not bool(pid_r["ok"]): return {"ok": false, "error": "VSRS platform id corrupt"}
+		var min_x: int = spb.get_64()
+		var max_x: int = spb.get_64()
+		var min_y: int = spb.get_64()
+		var max_y: int = spb.get_64()
+		var deck_z: int = spb.get_64()
+		var axis_i: int = spb.get_32()
+		var px: int = spb.get_64()
+		var py: int = spb.get_64()
+		var pz: int = spb.get_64()
+		var sc: int = spb.get_64()
+		saved_platforms.append({
+			"id": str(pid_r["val"]),
+			"min_x_q10": min_x, "max_x_q10": max_x,
+			"min_y_q10": min_y, "max_y_q10": max_y,
+			"deck_z_q10": deck_z, "axis": axis_i,
+			"ramp_axis": "x" if axis_i == 0 else "y",
+			"pos_x_q10": px, "pos_y_q10": py, "pos_z_q10": pz,
+			"scale_q10": sc,
+		})
+
+	# 3. road_cell_u8
+	var road_len: int = spb.get_u32()
+	var road_bytes := PackedByteArray()
+	if road_len > 0:
+		var r_res: Array = spb.get_data(road_len)
+		if int(r_res[0]) != OK: return {"ok": false, "error": "VSRS road_cell_u8 corrupt"}
+		road_bytes = r_res[1]
+
+	# 4. static_props[]
+	var sp_cnt: int = spb.get_u32()
+	var loaded_props: Array[Dictionary] = []
+	for _si in range(sp_cnt):
+		var id_r: Dictionary = _get_str(spb)
+		var aid_r: Dictionary = _get_str(spb)
+		if not bool(id_r["ok"]) or not bool(aid_r["ok"]):
+			return {"ok": false, "error": "VSRS static_prop string corrupt"}
+		var px_f: float = spb.get_float(); var py_f: float = spb.get_float(); var pz_f: float = spb.get_float()
+		var qx_f: float = spb.get_float(); var qy_f: float = spb.get_float(); var qz_f: float = spb.get_float(); var qw_f: float = spb.get_float()
+		var sc_f: float = spb.get_float()
+		var is_bld: bool = spb.get_u8() != 0
+		var is_ov: bool = spb.get_u8() != 0
+		var cl: int = spb.get_32()
+		var is_el: bool = spb.get_u8() != 0
+		var eflex: int = spb.get_32()
+		var prop_d := {
+			"id": str(id_r["val"]),
+			"asset_id": str(aid_r["val"]),
+			"pos_vs": Vector3(px_f, py_f, pz_f),
+			"quat_vs": Quaternion(qx_f, qy_f, qz_f, qw_f),
+			"is_static_building": is_bld,
+			"caster_layer": cl,
+		}
+		if is_ov:
+			prop_d["is_overhang"] = true
+			prop_d["scale"] = sc_f
+		if is_el:
+			prop_d["is_elastic_prop"] = true
+			prop_d["elastic_flex"] = eflex
+		loaded_props.append(prop_d)
+
+	# 5. terrain_wet_mask
+	var wm_len: int = spb.get_u32()
+	var saved_wet_mask := PackedByteArray()
+	if wm_len > 0:
+		var wm_res: Array = spb.get_data(wm_len)
+		if int(wm_res[0]) != OK: return {"ok": false, "error": "VSRS wet_mask corrupt"}
+		saved_wet_mask = wm_res[1]
+
+	# 6. Sim core state
+	var u_sim_tick: int = spb.get_64()
+	var u_next_uid: int = spb.get_64()
+	var u_accum_units: int = spb.get_64()
+	var u_mm_x: int = spb.get_64()
+	var u_mm_y: int = spb.get_64()
+	var u_mm_t: int = spb.get_32()
+	var u_rng: int = spb.get_64()
+	var cred0: int = spb.get_64()
+	var cred1: int = spb.get_64()
+	var hinc0: int = spb.get_64()
+	var hinc1: int = spb.get_64()
+
+	var rn_cnt: int = spb.get_u32()
+	var loaded_nodes: Array[Dictionary] = []
+	for _rni in range(rn_cnt):
+		loaded_nodes.append({
+			"id": spb.get_64(),
+			"x_q10": spb.get_64(),
+			"y_q10": spb.get_64(),
+			"remaining_i64": spb.get_64(),
+			"max_i64": spb.get_64(),
+			"rate_i64": spb.get_64(),
+		})
+
+	var ch_cnt: int = spb.get_u32()
+	var loaded_carves: Array[Dictionary] = []
+	for _chi in range(ch_cnt):
+		var ceid_r: Dictionary = _get_str(spb)
+		if not bool(ceid_r["ok"]): return {"ok": false, "error": "VSRS carve_history corrupt"}
+		loaded_carves.append({
+			"entity_id": str(ceid_r["val"]),
+			"x_q10": spb.get_64(),
+			"y_q10": spb.get_64(),
+			"z_q10": spb.get_64(),
+			"r_q10": spb.get_64(),
+		})
+
+	var loaded_ai: Array[Dictionary] = []
+	for _af in range(2):
+		loaded_ai.append({
+			"phase": spb.get_32(),
+			"next_eval_tick": spb.get_64(),
+			"wave_count": spb.get_32(),
+			"ai_rng_u64": spb.get_64(),
+		})
+
+	# 7. Units
+	var inv_q10: float = 1.0 / float(_RtsFlowField.Q10)
+	var u_cnt: int = spb.get_u32()
+	var loaded_units: Array[Dictionary] = []
+	for _ui in range(u_cnt):
+		var uid_sr: Dictionary = _get_str(spb)
+		var uaid_sr: Dictionary = _get_str(spb)
+		var uclip_sr: Dictionary = _get_str(spb)
+		if not bool(uid_sr["ok"]) or not bool(uaid_sr["ok"]) or not bool(uclip_sr["ok"]):
+			return {"ok": false, "error": "VSRS unit strings corrupt"}
+		var has_tint: bool = spb.get_u8() != 0
+		var tint_s: String = ""
+		if has_tint:
+			var tr: Dictionary = _get_str(spb)
+			if not bool(tr["ok"]): return {"ok": false, "error": "VSRS unit status_tint corrupt"}
+			tint_s = str(tr["val"])
+
+		var u_uid: int = spb.get_64()
+		var u_fac: int = spb.get_32()
+		var u_dom: int = spb.get_32()
+		var u_bld: bool = spb.get_u8() != 0
+		var u_cl: int = spb.get_32()
+		var ux: int = spb.get_64()
+		var uy: int = spb.get_64()
+		var uz: int = spb.get_64()
+		var uvx: int = spb.get_64()
+		var uvy: int = spb.get_64()
+		var utx: int = spb.get_64()
+		var uty: int = spb.get_64()
+		var uyaw: int = spb.get_32()
+		var utur: int = spb.get_32()
+		var ulay: int = spb.get_32()
+		var ulock: int = spb.get_32()
+		var uspan: int = spb.get_32()
+		var uhp: int = spb.get_64()
+		var umax_hp: int = spb.get_64()
+		var uspd: int = spb.get_64()
+		var uvis: int = spb.get_64()
+		var urng: int = spb.get_64()
+		var udmg: int = spb.get_64()
+		var urel_base: int = spb.get_32()
+		var urel: int = spb.get_32()
+		var usup: int = spb.get_64()
+		var urev: int = spb.get_32()
+		var uhflash: int = spb.get_32()
+		var urestack: int = spb.get_32()
+		var usettle: int = spb.get_32()
+		var urad: int = spb.get_64()
+		var utp: int = spb.get_32()
+		var utr: int = spb.get_32()
+		var utvp: int = spb.get_64()
+		var utvr: int = spb.get_64()
+		var uanim: int = spb.get_64()
+		var usel: bool = spb.get_u8() != 0
+		var ualive: bool = spb.get_u8() != 0
+		var uuse_st: bool = spb.get_u8() != 0
+		var ust_on: bool = spb.get_u8() != 0
+		var ugrp: int = spb.get_32()
+
+		var u_ord: int = spb.get_32()
+		var u_otx: int = spb.get_64()
+		var u_oty: int = spb.get_64()
+		var u_pax: int = spb.get_64()
+		var u_pay: int = spb.get_64()
+		var u_pbx: int = spb.get_64()
+		var u_pby: int = spb.get_64()
+		var u_pleg: int = spb.get_32()
+		var u_hf: bool = spb.get_u8() != 0
+		var u_bprog: int = spb.get_32()
+		var u_rx: int = spb.get_64()
+		var u_ry: int = spb.get_64()
+		var u_htid: int = spb.get_64()
+		var u_cargo: int = spb.get_64()
+
+		var bq_cnt: int = spb.get_u32()
+		var u_bq: Array[String] = []
+		for _bqi in range(bq_cnt):
+			var bqr: Dictionary = _get_str(spb)
+			if not bool(bqr["ok"]): return {"ok": false, "error": "VSRS build_queue corrupt"}
+			u_bq.append(str(bqr["val"]))
+
+		var u_dict := {
+			"uid": u_uid,
+			"id": str(uid_sr["val"]),
+			"asset_id": str(uaid_sr["val"]),
+			"faction": u_fac,
+			"team": "friendly" if u_fac == 0 else "enemy",
+			"domain": u_dom,
+			"is_static_building": u_bld,
+			"caster_layer": u_cl,
+			"x_q10": ux, "y_q10": uy, "z_q10": uz,
+			"vx_q10": uvx, "vy_q10": uvy,
+			"tx_q10": utx, "ty_q10": uty,
+			"yaw_bam": uyaw, "turret_bam": utur,
+			"layer_id": ulay, "layer_lock_ticks": ulock, "span_id": uspan,
+			"hp_q10": uhp, "max_hp_q10": umax_hp,
+			"speed_q10": uspd, "vision_r_q10": uvis, "range_r_q10": urng,
+			"damage_q10": udmg, "reload_base_ticks": urel_base,
+			"reload_ticks": urel, "suppression_q10": usup,
+			"reveal_ticks": urev, "hit_flash_ticks": uhflash,
+			"tilt_pitch_bam": utp, "tilt_roll_bam": utr,
+			"tilt_vp_q10": utvp, "tilt_vr_q10": utvr,
+			"anim_tick": uanim, "clip": str(uclip_sr["val"]),
+			"selected": usel, "alive": ualive,
+			"use_stealth": uuse_st, "stealth_on": ust_on,
+			"group_id": ugrp,
+			"restack_ticks": urestack, "settle_ticks": usettle,
+			"radius_q10": urad,
+			"order_type": u_ord, "order_tx_q10": u_otx, "order_ty_q10": u_oty,
+			"patrol_ax_q10": u_pax, "patrol_ay_q10": u_pay,
+			"patrol_bx_q10": u_pbx, "patrol_by_q10": u_pby,
+			"patrol_leg": u_pleg, "hold_fire": u_hf,
+			"build_queue": u_bq, "build_progress_ticks": u_bprog,
+			"rally_x_q10": u_rx, "rally_y_q10": u_ry,
+			"harvest_target_id": u_htid, "cargo_i64": u_cargo,
+			"pos_vs": Vector3(float(ux) * inv_q10, float(uy) * inv_q10, float(uz) * inv_q10),
+			"hp": float(uhp) * inv_q10,
+			"max_hp": float(umax_hp) * inv_q10,
+		}
+		if has_tint:
+			u_dict["status_tint"] = tint_s
+		loaded_units.append(u_dict)
+
+	# 8. Flow time-distributed memory
+	var vh_len: int = spb.get_u32()
+	var vert_h := PackedInt32Array(); vert_h.resize(vh_len)
+	for i in range(vh_len):
+		vert_h[i] = spb.get_32()
+
+	var bm_len: int = spb.get_u32()
+	var brick_m := PackedInt32Array(); brick_m.resize(bm_len)
+	for i in range(bm_len):
+		brick_m[i] = spb.get_u16()
+
+	var obs_len: int = spb.get_u32()
+	var obs_res: Array = spb.get_data(obs_len)
+	if int(obs_res[0]) != OK: return {"ok": false, "error": "VSRS static_obs_u8 corrupt"}
+	var obs_bytes: PackedByteArray = obs_res[1]
+
+	var blast_cnt: int = spb.get_32()
+	var tb_cnt: int = spb.get_u32()
+	var blast_nodes: Array[Dictionary] = []
+	for _bi in range(tb_cnt):
+		blast_nodes.append({
+			"fidx": spb.get_32(),
+			"p": spb.get_32(),
+			"max_p": spb.get_32(),
+			"src": spb.get_32(),
+			"dx": spb.get_8(),
+			"dy": spb.get_8(),
+		})
+
+	var vis_buckets: Array = []
+	var explored: Array[PackedByteArray] = []
+	for _f in range(2):
+		var b_arr: Array[PackedByteArray] = []
+		for _b in range(4):
+			var br: Array = spb.get_data(_RtsFlowField.GRID_CELLS)
+			if int(br[0]) != OK: return {"ok": false, "error": "VSRS vis_bucket corrupt"}
+			b_arr.append(br[1])
+		vis_buckets.append(b_arr)
+		var er: Array = spb.get_data(_RtsFlowField.GRID_CELLS)
+		if int(er[0]) != OK: return {"ok": false, "error": "VSRS explored_mask corrupt"}
+		explored.append(er[1])
+
+	var total_nodes: int = spb.get_u32()
+	var f_intel: Array[PackedInt32Array] = []
+	for _f in range(2):
+		var fi := PackedInt32Array(); fi.resize(total_nodes)
+		for ni in range(total_nodes):
+			fi[ni] = spb.get_u16()
+		f_intel.append(fi)
+
+	var hsec0: int = spb.get_64()
+	var hsec1: int = spb.get_64()
+	var nav_ver: int = spb.get_64()
+	var dirty_sec: int = spb.get_64()
+	var rr_cursor: int = spb.get_32()
+
+	var sc_cnt: int = spb.get_u32()
+	var lru_order: Array[String] = []
+	var sec_cache: Dictionary = {}
+	for _sci in range(sc_cnt):
+		var kr: Dictionary = _get_str(spb)
+		if not bool(kr["ok"]): return {"ok": false, "error": "VSRS sector key corrupt"}
+		var k_str: String = str(kr["val"])
+		var s_ver: int = spb.get_64()
+		var fxr: Array = spb.get_data(256)
+		var fyr: Array = spb.get_data(256)
+		if int(fxr[0]) != OK or int(fyr[0]) != OK:
+			return {"ok": false, "error": "VSRS sector vectors corrupt"}
+		var bfx: PackedByteArray = fxr[1]
+		var bfy: PackedByteArray = fyr[1]
+		var fx := PackedInt32Array(); fx.resize(256)
+		var fy := PackedInt32Array(); fy.resize(256)
+		for idx in range(256):
+			var bx_u8: int = int(bfx[idx])
+			var by_u8: int = int(bfy[idx])
+			fx[idx] = (bx_u8 - 256) if bx_u8 >= 128 else bx_u8
+			fy[idx] = (by_u8 - 256) if by_u8 >= 128 else by_u8
+		lru_order.append(k_str)
+		sec_cache[k_str] = {"fx": fx, "fy": fy, "ver": s_ver}
+
+	var sm_len: int = spb.get_u32()
+	var sm_res: Array = spb.get_data(sm_len)
+	if int(sm_res[0]) != OK: return {"ok": false, "error": "VSRS shadow_mask_u8 corrupt"}
+	var shd_bytes: PackedByteArray = sm_res[1]
+
+	# Commit to sim & flow in strict order!
+	if sim.flow == null:
+		sim.flow = _RtsFlowField.new()
+
+	sim.flow.rebuild_instantaneous_geometry_from_snapshot({
+		"vert_w": vert_w, "vert_d": vert_d,
+		"vert_cell_q10": vert_cell_q10, "cell_q10": cell_q10,
+		"half_w_q10": half_w_q10, "half_d_q10": half_d_q10,
+		"water_level_q10": water_level_q10,
+		"slope_tan2_q20": slope_tan2_q20, "water_block_q10": water_block_q10,
+		"sun_az_bam": sun_az_bam, "sun_tan_el_q10": sun_tan_el_q10,
+		"pier_block_ranges": pier_ranges,
+		"platforms": saved_platforms,
+		"road_cell_u8": road_bytes,
+		"vert_h_q10": vert_h,
+		"brick_solid_mask_u16": brick_m,
+		"static_obs_u8": obs_bytes,
+		"active_blast_count": blast_cnt,
+		"blast_nodes": blast_nodes,
+		"vis_buckets": vis_buckets,
+		"explored_mask": explored,
+		"faction_intel_u16": f_intel,
+		"hazard_sector_mask_u64": PackedInt64Array([hsec0, hsec1]),
+		"nav_ver": nav_ver,
+		"dirty_sector_mask_u64": dirty_sec,
+		"sector_rr_cursor": rr_cursor,
+		"sector_lru_order": lru_order,
+		"sector_cache": sec_cache,
+		"shadow_mask_u8": shd_bytes,
+	})
+
+	sim.units = loaded_units
+	sim.static_props = loaded_props
+	sim.sim_tick = u_sim_tick
+	sim._next_uid = u_next_uid
+	sim._accum_units = u_accum_units
+	sim.move_marker_x_q10 = u_mm_x
+	sim.move_marker_y_q10 = u_mm_y
+	sim.move_marker_ticks = u_mm_t
+	sim.rng_state_u64 = u_rng
+	sim.credits_i64 = PackedInt64Array([cred0, cred1])
+	sim.harvest_income_total_i64 = PackedInt64Array([hinc0, hinc1])
+	sim.resource_nodes = loaded_nodes
+	sim.carve_history = loaded_carves
+	sim.ai_states = loaded_ai
+	if sim.ai_factions.size() == 2:
+		for af in range(2):
+			if sim.ai_factions[af] != null and sim.ai_factions[af].has_method("import_state"):
+				sim.ai_factions[af].call("import_state", loaded_ai[af])
+
+	sim._rebuild_spatial_buffers_after_snapshot()
+
+	# Sync terrain_ref so subsequent crater/building deformations operate on restored heights & wet_mask!
+	var tref = terrain_opt if terrain_opt != null else sim._terrain_ref
+	if tref != null:
+		tref.heights_q10 = sim.flow.vert_h_q10.duplicate()
+		tref.water_level_q10 = sim.flow.water_level_q10
+		tref.water_level_z = float(tref.water_level_q10) / 1024.0
+		if tref.has_method("_sync_float_from_q10"):
+			tref.call("_sync_float_from_q10")
+		var gw_t: int = int(tref.get("grid_w"))
+		var gd_t: int = int(tref.get("grid_d"))
+		if saved_wet_mask.size() == gw_t * gd_t:
+			tref.wet_mask = saved_wet_mask.duplicate()
+		elif tref.has_method("recompute_river_wet_mask"):
+			tref.call("recompute_river_wet_mask", false)
+		if tref.get("wreck_mask") is PackedByteArray:
+			(tref.get("wreck_mask") as PackedByteArray).fill(0)
+		tref._terrain_ver = int(tref.get("_terrain_ver")) + 1
+		if tref.has_method("invalidate_hero_blocker"):
+			tref.call("invalidate_hero_blocker")
+		if tref.has_method("_rebuild_rg_cache_full"):
+			tref.call("_rebuild_rg_cache_full")
+		if bool(tref.get("_clipmap_mode")):
+			tref.set("_height_dirty", true)
+		elif tref.has_method("_sync_gpu_height_texture"):
+			tref.call("_sync_gpu_height_texture")
+
+	return {
+		"ok": true,
+		"error": "",
+		"sim_tick": sim.sim_tick,
+		"saved_wet_mask": saved_wet_mask,
+		"ai_states": loaded_ai,
+	}
+
+
+static func save_snapshot_file(path: String, sim: RefCounted, terrain_opt: Node = null) -> bool:
+	var bytes: PackedByteArray = encode_snapshot(sim, terrain_opt)
+	if bytes.is_empty():
+		return false
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_buffer(bytes)
+	f.close()
+	return true
+
+
+static func load_snapshot_file(path: String, sim: RefCounted, terrain_opt: Node = null) -> Dictionary:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {"ok": false, "error": "Failed to open VSRS file: %s" % path}
+	var bytes: PackedByteArray = f.get_buffer(f.get_length())
+	f.close()
+	return decode_snapshot(sim, bytes, terrain_opt)

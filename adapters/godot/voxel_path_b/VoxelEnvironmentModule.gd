@@ -1225,6 +1225,31 @@ func get_active_draw_calls() -> int:
 	return _dc_water + _dc_water_refl + _dc_grass + _dc_particles
 
 
+func clear_runtime_fx(terrain_ref = null) -> void:
+	if debris_rig != null:
+		debris_rig.call("clear", terrain_ref)
+	_needs_reset = true
+	_sim_accum_sec = 0.0
+	_active_particle_ttl = 0.0
+	_debris_stepped_this_frame = false
+	_active_continuous.clear()
+	_frame_continuous.clear()
+	_pending_impulses.clear()
+	_pending_spawns.clear()
+	_spawn_cursor = 0
+	if _rd != null and not _cleaned_up:
+		RenderingServer.call_on_render_thread(_clear_particles_rt)
+
+
+func _clear_particles_rt() -> void:
+	if _rd == null or _cleaned_up or not _rd_ready:
+		return
+	if _part_pos_rd.is_valid() and _rd.texture_is_valid(_part_pos_rd):
+		_rd.texture_clear(_part_pos_rd, Color(0.0, 0.0, -999.0, 0.0), 0, 1, 0, 1)
+	if _part_vel_rd.is_valid() and _rd.texture_is_valid(_part_vel_rd):
+		_rd.texture_clear(_part_vel_rd, Color(0.0, 0.0, 0.0, 0.0), 0, 1, 0, 1)
+
+
 func get_telemetry() -> Dictionary:
 	return {
 		"rd_ready": is_rd_ready(),

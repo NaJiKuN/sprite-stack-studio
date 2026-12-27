@@ -215,12 +215,52 @@ static func _eikonal_q4(a: int, b: int, w: int) -> int:
 	return (a + b + isqrt_i64(disc)) >> 1
 
 
-# ==================== INITIALIZATION & DUAL-CELL ALIGNMENT ====================
-func init_from_terrain(terrain: Node, map_data: Dictionary = {}) -> void:
+func _ensure_base_buffers() -> void:
 	cw = GRID_N
 	cd = GRID_N
 	_fim_scratch_d.resize(256)
 	_fim_scratch_c.resize(256)
+	_vis_dist_q10.clear()
+
+	cell_h_q10.resize(GRID_CELLS)
+	slab_floor_q10.resize(GRID_CELLS)
+	slab_roof_bot_q10.resize(GRID_CELLS); slab_roof_bot_q10.fill(NO_ROOF_Q10)
+	slab_roof_top_q10.resize(GRID_CELLS); slab_roof_top_q10.fill(NO_ROOF_Q10)
+	brick_solid_mask_u16.resize(GRID_CELLS); brick_solid_mask_u16.fill(0)
+	roof_cover_u8.resize(GRID_CELLS); roof_cover_u8.fill(0)
+	wet_cell_u8.resize(GRID_CELLS); wet_cell_u8.fill(0)
+	slope_ok_u8.resize(GRID_CELLS); slope_ok_u8.fill(1)
+	pier_blocked_u8.resize(GRID_CELLS); pier_blocked_u8.fill(0)
+	static_obs_u8.resize(GRID_CELLS); static_obs_u8.fill(0)
+	base_cost_l0.resize(GRID_CELLS); base_cost_l0.fill(COST_BASE)
+	road_cell_u8.resize(GRID_CELLS); road_cell_u8.fill(0)
+	bridge_cell_lut_u16.resize(GRID_CELLS); bridge_cell_lut_u16.fill(-1)
+	edge_trans_x_u8.resize(GRID_CELLS); edge_trans_x_u8.fill(255)
+	edge_trans_y_u8.resize(GRID_CELLS); edge_trans_y_u8.fill(255)
+	_vsc_stamp.resize(GRID_CELLS); _vsc_stamp.fill(0)
+	_vsc_stamp_gen = 1
+
+	explored_mask.clear()
+	vis_mask.clear()
+	_vis_buckets.clear()
+	faction_intel_u16.clear()
+	cell_flow_u8.clear()
+	_flow_touched.clear()
+	for _f in range(2):
+		var em := PackedByteArray(); em.resize(GRID_CELLS); em.fill(0); explored_mask.append(em)
+		var vm := PackedByteArray(); vm.resize(GRID_CELLS); vm.fill(0); vis_mask.append(vm)
+		var b_arr: Array[PackedByteArray] = []
+		for _b in range(4):
+			var bv := PackedByteArray(); bv.resize(GRID_CELLS); bv.fill(0); b_arr.append(bv)
+		_vis_buckets.append(b_arr)
+		faction_intel_u16.append(PackedInt32Array())
+		var cf := PackedByteArray(); cf.resize(GRID_CELLS); cf.fill(0x88); cell_flow_u8.append(cf)
+		_flow_touched.append(PackedInt32Array())
+
+
+# ==================== INITIALIZATION & DUAL-CELL ALIGNMENT ====================
+func init_from_terrain(terrain: Node, map_data: Dictionary = {}) -> void:
+	_ensure_base_buffers()
 
 	var gw: int = int(terrain.get("grid_w")) if terrain != null else 129
 	var gd: int = int(terrain.get("grid_d")) if terrain != null else 129
@@ -262,24 +302,6 @@ func init_from_terrain(terrain: Node, map_data: Dictionary = {}) -> void:
 	sun_tan_el_q10 = maxi(256, int(nspec.get("sun_tan_el_q10", 1547)))
 	_precompute_sun_ray()
 
-	# Allocate core 128x128 dual-cell arrays
-	cell_h_q10.resize(GRID_CELLS)
-	slab_floor_q10.resize(GRID_CELLS)
-	slab_roof_bot_q10.resize(GRID_CELLS); slab_roof_bot_q10.fill(NO_ROOF_Q10)
-	slab_roof_top_q10.resize(GRID_CELLS); slab_roof_top_q10.fill(NO_ROOF_Q10)
-	brick_solid_mask_u16.resize(GRID_CELLS); brick_solid_mask_u16.fill(0)
-	roof_cover_u8.resize(GRID_CELLS); roof_cover_u8.fill(0)
-	wet_cell_u8.resize(GRID_CELLS); wet_cell_u8.fill(0)
-	slope_ok_u8.resize(GRID_CELLS); slope_ok_u8.fill(1)
-	pier_blocked_u8.resize(GRID_CELLS); pier_blocked_u8.fill(0)
-	static_obs_u8.resize(GRID_CELLS); static_obs_u8.fill(0)
-	base_cost_l0.resize(GRID_CELLS); base_cost_l0.fill(COST_BASE)
-	road_cell_u8.resize(GRID_CELLS); road_cell_u8.fill(0)
-	bridge_cell_lut_u16.resize(GRID_CELLS); bridge_cell_lut_u16.fill(-1)
-	edge_trans_x_u8.resize(GRID_CELLS); edge_trans_x_u8.fill(255)
-	edge_trans_y_u8.resize(GRID_CELLS); edge_trans_y_u8.fill(255)
-	_vsc_stamp.resize(GRID_CELLS); _vsc_stamp.fill(0)
-
 	# Sample pure-integer splat_rgba8 B > 90 road bytes
 	var s_bytes: PackedByteArray = terrain.get("splat_rgba8") if (terrain != null and terrain.get("splat_rgba8") is PackedByteArray) else PackedByteArray()
 	var s_sz: int = int(terrain.get("_splat_size")) if terrain != null else 128
@@ -308,24 +330,9 @@ func init_from_terrain(terrain: Node, map_data: Dictionary = {}) -> void:
 	shadow_mask_u8.resize(total_nodes); shadow_mask_u8.fill(0)
 	_cbo_scratch_p.resize(total_nodes); _cbo_scratch_p.fill(0)
 	_cbo_scratch_vis.resize(total_nodes); _cbo_scratch_vis.fill(0)
-
-	# Init 2-faction FOW + merged faction_intel_u16[2] + Q10-ACL cell_flow_u8[2]
-	explored_mask.clear()
-	vis_mask.clear()
-	_vis_buckets.clear()
-	faction_intel_u16.clear()
-	cell_flow_u8.clear()
-	_flow_touched.clear()
 	for f in range(2):
-		var em := PackedByteArray(); em.resize(GRID_CELLS); em.fill(0); explored_mask.append(em)
-		var vm := PackedByteArray(); vm.resize(GRID_CELLS); vm.fill(0); vis_mask.append(vm)
-		var b_arr: Array[PackedByteArray] = []
-		for _b in range(4):
-			var bv := PackedByteArray(); bv.resize(GRID_CELLS); bv.fill(0); b_arr.append(bv)
-		_vis_buckets.append(b_arr)
-		var fi := PackedInt32Array(); fi.resize(total_nodes); fi.fill(0); faction_intel_u16.append(fi)
-		var cf := PackedByteArray(); cf.resize(GRID_CELLS); cf.fill(0x88); cell_flow_u8.append(cf) # (0+8)|(0+8<<4)
-		_flow_touched.append(PackedInt32Array())
+		faction_intel_u16[f].resize(total_nodes)
+		faction_intel_u16[f].fill(0)
 	hazard_sector_mask_u64 = PackedInt64Array([0, 0])
 
 	_sector_cache.clear()
@@ -359,7 +366,7 @@ func _init_platforms_from_meta(meta: Dictionary, terrain: Node) -> void:
 	var flat_axes: PackedByteArray = PackedByteArray()
 
 	var raw_plats: Array = []
-	if meta.has("platforms") and meta["platforms"] is Array and not (meta["platforms"] as Array).is_empty():
+	if meta.has("platforms") and meta["platforms"] is Array:
 		raw_plats = meta["platforms"]
 	elif terrain != null and terrain.has_method("get_platforms"):
 		for tp in (terrain.call("get_platforms") as Array):
@@ -389,8 +396,7 @@ func _init_platforms_from_meta(meta: Dictionary, terrain: Node) -> void:
 		var min_y: int = int(pd.get("min_y_q10", 0))
 		var max_y: int = int(pd.get("max_y_q10", 0))
 		var deck_z: int = int(pd.get("deck_z_q10", 24576))
-		var axis_s: String = str(pd.get("ramp_axis", "x")).to_lower()
-		var axis_i: int = 0 if axis_s == "x" else 1
+		var axis_i: int = int(pd["axis"]) if pd.has("axis") else (0 if str(pd.get("ramp_axis", "x")).to_lower() == "x" else 1)
 		var sc_q10: int = maxi(256, int(pd.get("scale_q10", 1280)))
 		var px_q10: int = int(pd.get("pos_x_q10", (min_x + max_x) >> 1))
 		var py_q10: int = int(pd.get("pos_y_q10", (min_y + max_y) >> 1))
@@ -568,14 +574,8 @@ func is_build_cell_valid_q10(cx_q10: int, cy_q10: int) -> bool:
 	return true
 
 
-# ==================== SINGLE ATOMIC MUTATION HOOK ====================
-## Re-derives dual-slabs, Q10-CBO faces/confinement, fused Q10-VSC down-sun strip, and SP-RFF dirty bits.
-func _on_bricks_mutated_rect(x0: int, y0: int, x1: int, y1: int) -> void:
-	var rx0: int = clampi(x0, 0, cw - 1)
-	var rx1: int = clampi(x1, 0, cw - 1)
-	var ry0: int = clampi(y0, 0, cd - 1)
-	var ry1: int = clampi(y1, 0, cd - 1)
-
+## Pure instantaneous dual-slab & Q10-CBO geometry rebuild (Parts 1 & 2 ONLY; preserves shadow_mask_u8, dirty_sector_mask_u64, and _nav_ver).
+func _rebuild_slabs_and_cbo_rect(rx0: int, ry0: int, rx1: int, ry1: int) -> void:
 	# 1. Dual-slabs (`slab_floor`, `slab_roof_bot`, `slab_roof_top`), `roof_cover_u8`, & `base_cost_l0`
 	for gy in range(ry0, ry1 + 1):
 		var row_o: int = gy * cw
@@ -662,6 +662,139 @@ func _on_bricks_mutated_rect(x0: int, y0: int, x1: int, y1: int) -> void:
 	# Layer 1 open bridge decks always vent freely (`C_q8 == 0`)
 	for b_i in range(bridge_count):
 		confine_u8[GRID_CELLS + b_i] = 0
+
+
+## Rebuilds instantaneous geometry from a VSRS snapshot in 3 strict steps without mutating time-distributed state.
+func rebuild_instantaneous_geometry_from_snapshot(snap: Dictionary) -> void:
+	# Step 1: Allocate base buffers, clear _vis_dist_q10, restore grid dims & nav_spec & platforms
+	_ensure_base_buffers()
+	vert_w = maxi(2, int(snap.get("vert_w", 129)))
+	vert_d = maxi(2, int(snap.get("vert_d", 129)))
+	vert_cell_q10 = maxi(1024, int(snap.get("vert_cell_q10", 8192)))
+	cell_q10 = maxi(1024, int(snap.get("cell_q10", 8192)))
+	half_w_q10 = int(snap.get("half_w_q10", 524288))
+	half_d_q10 = int(snap.get("half_d_q10", 524288))
+	water_level_q10 = int(snap.get("water_level_q10", -1022976))
+
+	slope_tan2_q20 = int(snap.get("slope_tan2_q20", 249438))
+	water_block_q10 = int(snap.get("water_block_q10", 1024))
+	sun_az_bam = int(snap.get("sun_az_bam", 3584)) & 4095
+	sun_tan_el_q10 = maxi(256, int(snap.get("sun_tan_el_q10", 1547)))
+	if snap.has("pier_block_ranges") and snap["pier_block_ranges"] is Array:
+		pier_block_ranges = (snap["pier_block_ranges"] as Array).duplicate(true)
+	_precompute_sun_ray()
+
+	pier_blocked_u8.fill(0)
+	var saved_plats: Array = snap.get("platforms", []) if snap.get("platforms") is Array else []
+	_init_platforms_from_meta({"platforms": saved_plats.duplicate(true)}, null)
+
+	# Step 2: Resize total_nodes arrays + ZERO-fill ALL 5 blast_* arrays & _cbo_scratch_* BEFORE unpacking
+	var total_nodes: int = GRID_CELLS + bridge_count
+	confine_u8.resize(total_nodes); confine_u8.fill(0)
+	blast_pressure_q10.resize(total_nodes); blast_pressure_q10.fill(0)
+	blast_max_p_q10.resize(total_nodes); blast_max_p_q10.fill(0)
+	blast_max_src_i32.resize(total_nodes); blast_max_src_i32.fill(0)
+	blast_dir_x_i8.resize(total_nodes); blast_dir_x_i8.fill(0)
+	blast_dir_y_i8.resize(total_nodes); blast_dir_y_i8.fill(0)
+	shadow_mask_u8.resize(total_nodes); shadow_mask_u8.fill(0)
+	_cbo_scratch_p.resize(total_nodes); _cbo_scratch_p.fill(0)
+	_cbo_scratch_vis.resize(total_nodes); _cbo_scratch_vis.fill(0)
+	_cbo_vis_gen = 1
+	touched_blast_nodes.clear()
+
+	if snap.has("vert_h_q10") and snap["vert_h_q10"] is PackedInt32Array:
+		vert_h_q10 = (snap["vert_h_q10"] as PackedInt32Array).duplicate()
+	if snap.has("brick_solid_mask_u16") and snap["brick_solid_mask_u16"] is PackedInt32Array:
+		var bm: PackedInt32Array = snap["brick_solid_mask_u16"]
+		if bm.size() == GRID_CELLS:
+			brick_solid_mask_u16 = bm.duplicate()
+	if snap.has("static_obs_u8") and snap["static_obs_u8"] is PackedByteArray:
+		var obs: PackedByteArray = snap["static_obs_u8"]
+		if obs.size() == GRID_CELLS:
+			static_obs_u8 = obs.duplicate()
+	if snap.has("road_cell_u8") and snap["road_cell_u8"] is PackedByteArray:
+		var rd: PackedByteArray = snap["road_cell_u8"]
+		if rd.size() == GRID_CELLS:
+			road_cell_u8 = rd.duplicate()
+
+	active_blast_count = int(snap.get("active_blast_count", 0))
+	var bnodes: Array = snap.get("blast_nodes", []) if snap.get("blast_nodes") is Array else []
+	for bn in bnodes:
+		if not (bn is Dictionary):
+			continue
+		var fidx: int = int(bn.get("fidx", -1))
+		if fidx >= 0 and fidx < total_nodes:
+			touched_blast_nodes.append(fidx)
+			blast_pressure_q10[fidx] = int(bn.get("p", 0))
+			blast_max_p_q10[fidx] = int(bn.get("max_p", 0))
+			blast_max_src_i32[fidx] = int(bn.get("src", 0))
+			blast_dir_x_i8[fidx] = int(bn.get("dx", 0))
+			blast_dir_y_i8[fidx] = int(bn.get("dy", 0))
+
+	if snap.has("shadow_mask_u8") and snap["shadow_mask_u8"] is PackedByteArray:
+		var sm: PackedByteArray = snap["shadow_mask_u8"]
+		for i in range(mini(total_nodes, sm.size())):
+			shadow_mask_u8[i] = sm[i]
+
+	var fi_src: Array = snap.get("faction_intel_u16", []) if snap.get("faction_intel_u16") is Array else []
+	for f in range(2):
+		faction_intel_u16[f].resize(total_nodes)
+		faction_intel_u16[f].fill(0)
+		if f < fi_src.size() and fi_src[f] is PackedInt32Array:
+			var arr_f: PackedInt32Array = fi_src[f]
+			for ni in range(mini(total_nodes, arr_f.size())):
+				faction_intel_u16[f][ni] = arr_f[ni]
+
+	var vb_src: Array = snap.get("vis_buckets", []) if snap.get("vis_buckets") is Array else []
+	var em_src: Array = snap.get("explored_mask", []) if snap.get("explored_mask") is Array else []
+	for f in range(2):
+		if f < vb_src.size() and vb_src[f] is Array:
+			for b in range(4):
+				if b < (vb_src[f] as Array).size() and vb_src[f][b] is PackedByteArray:
+					var bv: PackedByteArray = vb_src[f][b]
+					if bv.size() == GRID_CELLS:
+						_vis_buckets[f][b] = bv.duplicate()
+		if f < em_src.size() and em_src[f] is PackedByteArray:
+			var emv: PackedByteArray = em_src[f]
+			if emv.size() == GRID_CELLS:
+				explored_mask[f] = emv.duplicate()
+
+	if snap.has("hazard_sector_mask_u64") and snap["hazard_sector_mask_u64"] is PackedInt64Array:
+		hazard_sector_mask_u64 = (snap["hazard_sector_mask_u64"] as PackedInt64Array).duplicate()
+	_nav_ver = int(snap.get("nav_ver", 1))
+	dirty_sector_mask_u64 = int(snap.get("dirty_sector_mask_u64", 0))
+	_sector_rr_cursor = int(snap.get("sector_rr_cursor", 0)) & 63
+	_sector_lru_order.clear()
+	if snap.has("sector_lru_order") and snap["sector_lru_order"] is Array:
+		for sk in (snap["sector_lru_order"] as Array):
+			_sector_lru_order.append(str(sk))
+	_sector_cache.clear()
+	if snap.has("sector_cache") and snap["sector_cache"] is Dictionary:
+		var sc: Dictionary = snap["sector_cache"]
+		for k in sc.keys():
+			var ent: Dictionary = sc[k]
+			_sector_cache[str(k)] = {
+				"fx": (ent["fx"] as PackedInt32Array).duplicate(),
+				"fy": (ent["fy"] as PackedInt32Array).duplicate(),
+				"ver": int(ent.get("ver", _nav_ver)),
+			}
+
+	# Step 3: Rebuild dual-cells FIRST, then pure slabs & CBO (NO shadow_mask_u8, NO dirty_sector_mask_u64, NO _nav_ver mutation!) + vis_mask = OR(_vis_buckets)
+	_rebuild_dual_cells_from_vertices(0, 0, cw - 1, cd - 1)
+	_rebuild_slabs_and_cbo_rect(0, 0, cw - 1, cd - 1)
+	finalize_vision_masks(0)
+	finalize_vision_masks(1)
+
+
+# ==================== SINGLE ATOMIC MUTATION HOOK ====================
+## Re-derives dual-slabs, Q10-CBO faces/confinement, fused Q10-VSC down-sun strip, and SP-RFF dirty bits.
+func _on_bricks_mutated_rect(x0: int, y0: int, x1: int, y1: int) -> void:
+	var rx0: int = clampi(x0, 0, cw - 1)
+	var rx1: int = clampi(x1, 0, cw - 1)
+	var ry0: int = clampi(y0, 0, cd - 1)
+	var ry1: int = clampi(y1, 0, cd - 1)
+
+	_rebuild_slabs_and_cbo_rect(rx0, ry0, rx1, ry1)
 
 	# 3. Fused Single-March Q10-VSC on +-1-padded Down-Sun Dirty Strip (100% exact vs full rebuild!)
 	_recompute_vsc_down_sun_strip(rx0, ry0, rx1, ry1)
