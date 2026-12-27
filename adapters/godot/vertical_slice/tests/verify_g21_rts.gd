@@ -30,6 +30,8 @@ var _vk_strat_dc: int = 999
 var _vk_strat_vfx_dc: int = 999
 var _vk_strat_env_dc: int = 999
 var _vk_ent_count: int = 0
+var _last_sim_ms_avg: float = 0.0
+var _last_lockstep_hash: int = 0
 
 
 static func _build_312_sim(terr: MeshInstance3D) -> RefCounted:
@@ -106,12 +108,13 @@ static func _run_lockstep_hash(dt_units: int) -> int:
 	return h
 
 
-func run_headless_gates(assert_fn: Callable) -> void:
+func run_headless_gates(assert_fn: Callable, _root_node: Node = null) -> void:
 	# 1. Exact LCM=7200 Lockstep (20 / 60 / 144 Hz + Repeat) over 180 ticks on 312 entities
 	var h20: int = _run_lockstep_hash(360)
 	var h60: int = _run_lockstep_hash(120)
 	var h144: int = _run_lockstep_hash(50)
 	var hrep: int = _run_lockstep_hash(120)
+	_last_lockstep_hash = h60
 	assert_fn.call(h20 == h60 and h60 == h144 and h60 == hrep, "G21-RTS Lockstep hash mismatch: 20=%d 60=%d 144=%d rep=%d" % [h20, h60, h144, hrep])
 
 	# 2. Watertight 312-unit Bridge + Q10-FIM + Q10-ACL + OPRT-8 + H-SFA check
@@ -150,6 +153,7 @@ func run_headless_gates(assert_fn: Callable) -> void:
 				if absi(ux) <= 25600 and ((uy >= 8192 and uy <= 49152) or (uy >= -49152 and uy <= -8192)) and uz <= 1024:
 					skiffs_under[int(u["uid"])] = true
 	var sim_ms_avg: float = float(Time.get_ticks_usec() - t_sim0) / (240.0 * 1000.0)
+	_last_sim_ms_avg = sim_ms_avg
 	var acl_nonzero: int = 0
 	for b in sim.flow.cell_flow_u8[0]:
 		if b != 0: acl_nonzero += 1
@@ -301,6 +305,7 @@ func run_headless_gates(assert_fn: Callable) -> void:
 	assert_fn.call(filt.size() == 1 and str(filt[0]["id"]) == "f45", "G21 rotated 45° 4-inner-corner FOW check failed: got %d" % filt.size())
 	if rig_f.batch != null and rig_f.batch.rd_baker != null:
 		rig_f.batch.rd_baker.cleanup()
+	t2.cleanup_gpu(); terr.cleanup_gpu()
 	rig_f.free(); t2.free(); terr.free()
 
 	print("PASS G21-CPU: Lockstep(20/60/144/rep)=MATCH | 312u(over=%d,under=%d,viols=0,%.2fms/t) | Q10-FIM(open=%.2f%%,cor=%.2f%%,D4=0) | HBF+CBO(arch=%.2fx,vent=%d)+VSC(amb=%d) | VFX+4CornerFOW=OK" % [
@@ -397,3 +402,36 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 	if _vk_tick >= 18:
 		return true
 	return false
+
+
+func get_handover_metrics() -> Dictionary:
+	return {
+		"combat_dc": _vk_combat_dc,
+		"strat_dc": _vk_strat_dc,
+		"sim_ms_avg": _last_sim_ms_avg,
+		"lockstep_hash": _last_lockstep_hash,
+	}
+
+
+func cleanup() -> void:
+	if _vk_env != null and is_instance_valid(_vk_env) and _vk_env.has_method("cleanup"):
+		_vk_env.call("cleanup")
+	if _vk_terr != null and is_instance_valid(_vk_terr) and _vk_terr.has_method("cleanup_gpu"):
+		_vk_terr.call("cleanup_gpu")
+	if _vk_rig != null and is_instance_valid(_vk_rig):
+		var dm = _vk_rig.get("_destructible")
+		if dm != null:
+			dm.call("clear")
+			dm.set("_rig", null)
+			dm.set("_batch", null)
+			dm.set("_env_module", null)
+			_vk_rig.set("_destructible", null)
+		if _vk_rig.batch != null and _vk_rig.batch.rd_baker != null:
+			_vk_rig.batch.rd_baker.cleanup()
+		_vk_rig.queue_free()
+	_vk_rig = null
+	_vk_terr = null
+	_vk_env = null
+	_vk_fow = null
+	_vk_vfx = null
+	_vk_sim = null

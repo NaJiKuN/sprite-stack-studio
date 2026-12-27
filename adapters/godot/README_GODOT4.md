@@ -1,16 +1,27 @@
-# VoxelStack Studio — Godot 4.2+ Export Adapter (`SpriteStack2D`)
+# VoxelStack Studio — Godot 4.2+ / 4.3+ Reference (`v1.5.3`)
 
-محوّل تشغيل فوري لمحرك **Godot 4.2+** بدون أي إضافات خارجية: يدعم تكديس الشرائح الحقيقي، الظل الأرضي المُسقَط باتجاه الشمس (`Projected Ground Shadow`) بدون تغميق مزدوج، إضاءة `Normal-Map` الحية، التوهج (`Emissive`)، تبديل لون الفريق (`Team Color`)، قفل الباليت بالـ GPU عبر `Oklab` (`Oklab Palette Lock`)، الارتداد المستقل لكل وحدة، ونقاط الربط (`Sockets` + `Ray-AABB Occlusion`).
+المرجع التفصيلي لمحوّل **`Path A`** (`SpriteStack2D` / `SpriteStackBatch2D`)، وحزمة **`Path B`** (`voxel_path_b/` Spatial Ortho + `10` RD Compute Shaders)، وقالب الـ RTS الحتمي **`rts_template/`** (`int64` Lockstep + `Q10-*`)، وبوابات التحقق **`G1–G22`** في محرك **Godot 4**.
+
+> **Progressive Disclosure (الإفصاح التدريجي للعقود):**
+> - **تأليف الأصول وأدوات الـ CLI (`vscsg/1`, `vscsg/2`, `build-csg`, `validate-asset`, `import-slices --watch`, `export-aseprite`, `import-vox`, `refine-ref`, `generate-map`, `validate-map`, `build-roster`):** راجع [docs/AI_MODEL_BUILDER_CONTRACT.md](../../docs/AI_MODEL_BUILDER_CONTRACT.md) و[README.md](../../README.md) بدلاً من تكرارها هنا.
+> - **العقد المكثّف للوكلاء (`<= 145` سطراً):** راجع [voxel_path_b/LLM_CONTRACT.md](voxel_path_b/LLM_CONTRACT.md) قبل كتابة أي سكربت يستدعي `VoxelViewportRig` أو `VoxelWorldBatch3D`.
 
 ---
 
-## 30-Second Drop-In Guide (EN)
+## 1. Path A — 2D Sprite-Stacking (`SpriteStack2D.gd`, `sprite_stack.gdshader`, `SpriteStackBatch2D.gd`)
+
+محوّل تشغيل فوري لمحرك **Godot 4.2+** بدون أي إضافات خارجية: يدعم تكديس الشرائح الحقيقي، الظل الأرضي المُسقَط باتجاه الشمس (`Projected Ground Shadow`) بدون تغميق مزدوج، إضاءة `Normal-Map` الحية، التوهج (`Emissive`)، تبديل لون الفريق (`Team Color`)، قفل الباليت بالـ GPU عبر `Oklab` (`Oklab Palette Lock`)، الارتداد المستقل لكل وحدة، ونقاط الربط (`Sockets` + `Ray-AABB Occlusion`).
+
+### 30-Second Drop-In Guide (EN)
 
 1. Copy your exported asset folder (including `metadata.json`, slice atlases, and `godot/`) into your Godot project (e.g. `res://assets/tank/`).
-2. Add a **`SpriteStack2D`** node to your 2D scene (`Add Child Node -> SpriteStack2D`) — or attach `godot/SpriteStack2D.gd` to a `Node2D`.
-3. In the Inspector, set **Manifest Path** to `res://assets/tank/metadata.json`. Live `@tool` preview renders immediately in the 2D editor!
+2. Add a **`SpriteStack2D`** node to your 2D scene (`Add Child Node -> SpriteStack2D`) — or attach `SpriteStack2D.gd` (with `sprite_stack.gdshader`) to a `Node2D`.
+3. In the Inspector, set **Manifest Path** to `res://assets/tank/metadata.json`. Live `@tool` preview renders immediately in the 2D editor.
+4. **`v1.5.3` Batching & SpriteFrames:**
+   - Use **`SpriteStackBatch2D.gd`** (added in `v1.5.3`) to render `100+` sprite-stacked units inside **`1` shared `SubViewport`** with `y_sort_enabled = true` and `0` leaked `RIDs`.
+   - Use `SpriteStack2D.load_spritesheet_as_spriteframes(sheet_json_path)` or exported `<asset>_frames.tres` (`CanvasTexture` linking `diffuse_texture` + `normal_texture`) for zero-`.import` `AnimatedSprite2D` playback.
 
-### GDScript Usage Snippet
+### GDScript Usage Snippet (`SpriteStack2D`)
 
 ```gdscript
 extends Node2D
@@ -33,119 +44,88 @@ func _ready() -> void:
 	unit.shadow_mode = 0 # 0 = Projected, 1 = Oval, 2 = Off
 
 func _process(delta: float) -> void:
-	# Rotate the unit or aim its turret smoothly
 	unit.yaw_deg = fmod(unit.yaw_deg + 25.0 * delta, 360.0)
 
 func fire_weapon() -> void:
-	# 3. Fire muzzles (alternating/simultaneous) + trigger per-node recoil
 	var fired: Array[Dictionary] = unit.trigger_fire("", "main")
 	for hit in fired:
 		if not hit["occluded"]:
 			spawn_muzzle_flash(hit["position"], hit["screen_angle"])
 
-	# 4. Query any socket directly (exhaust, radar light, muzzle)
 	var exhaust := unit.get_socket_screen_pos("exhaust_l")
 	if not exhaust.is_empty():
 		update_smoke_emitter(exhaust["position"], exhaust["depth"], exhaust["occluded"])
 ```
 
----
+### دليل الإعداد السريع خلال 30 ثانية (AR)
 
-## دليل الإعداد السريع خلال 30 ثانية (AR)
-
-1. انسخ مجلد الأصل المُصدَّر (الذي يحتوي على `metadata.json` وأطالس الشرائح ومجلد `godot/`) إلى داخل مشروع Godot (مثلاً `res://assets/tank/`).
-2. أضف عقدة **`SpriteStack2D`** إلى مشهدك ثنائي الأبعاد (أو اربط السكربت `godot/SpriteStack2D.gd` بعقدة `Node2D`).
-3. من لوحة الخصائص (**Inspector**)، اختر ملف `metadata.json` في حقل **Manifest Path**؛ ستظهر المعاينة ثلاثية الأبعاد فوراً داخل المحرر بفضل `@tool`!
-
-### التحكم البرمجي (الارتداد، الفوهات، الشمس، ولون الفريق)
-
-- **`load_manifest(path)`**: تحميل ملف `metadata.json` وجميع خرائط `Color / Normal / Emissive / Team Mask` مع بناء جدول `palette_oklab` على الـ GPU.
-- **`trigger_fire(part_id, fire_group)`**: إطلاق النار مع تبديل الفوهات تلقائياً وتطبيق ارتداد مستقل لكل نسخة `SpriteStack2D` على الخريطة.
-- **`get_socket_screen_pos(socket_id)`**: إرجاع موقع الشاشة (`position`)، زاوية الاتجاه ثلاثي الأبعاد (`screen_angle`)، العمق (`depth`)، وحالة الحجب الهندسي (`occluded` عبر اختبار `Ray-AABB`).
-- **الظل المُسقَط ولون الفريق والشمس**: اضبط `shadow_mode` (`0 = مُسقَط باتجاه الشمس`، `1 = بيضاوي`، `2 = إيقاف`) و`use_team_color` / `team_color` و`sun_az_deg` / `sun_elev_deg` مباشرة من الـ Inspector أو الكود.
-- **حدود السيليويت (`outline_mode`)**: افتراضياً `0` (إيقاف) لأعلى أداء؛ عند ضبطه على `1` (`4n`) أو `2` (`8n`) يستخدم `SpriteStack2D` تمريرة `SubViewport` داخلية بدقة `1:1` لتطبيق شادر الحدود على الحواف الخارجية فقط دون خطوط بين الشرائح.
+1. انسخ مجلد الأصل المُصدَّر (`metadata.json` وأطالس الشرائح و`SpriteStack2D.gd` / `sprite_stack.gdshader`) إلى مشروع Godot (مثلاً `res://assets/tank/`).
+2. أضف عقدة **`SpriteStack2D`** (أو **`SpriteStackBatch2D`** في `v1.5.3` لتجميع `100+` وحدة داخل `SubViewport` واحد مع `y_sort_enabled = true`).
+3. اختر `metadata.json` في حقل **Manifest Path**؛ ستظهر المعاينة ثلاثية الأبعاد فوراً داخل المحرر بفضل `@tool`.
+4. **`outline_mode`**: افتراضياً `0` لأعلى أداء؛ وعند `1` (`4n`) أو `2` (`8n`) يستخدم تمريرة `SubViewport` بدقة `1:1` لتطبيق الحدود على الحواف الخارجية فقط.
 
 ---
 
-## Path B — Godot 4.3+ Spatial Ortho + RD Compute Drop-In SDK (`voxel_path_b/` — `v1.4.0`, `VSVX v1 + TLV ANIM`)
+## 2. Path B — Godot 4.3+ Spatial Ortho + RD Compute SDK (`voxel_path_b/` — `v1.5.3`, `VSVX v1 + TLV`)
 
-لمشاريع الـ RTS الثقيلة أو التي تتطلب **فيزياء 6-DOF حقيقية (منحدرات، تعليق، رفع سبطانات)**، و**عمق لكل بكسل (`DEPTH`) بلا أخطاء فرز**، و**رسوميات فوكسل حجمية مكدَّسة بالعمق (`VSVX v1 + TLV ANIM`)**، و**بيئة معركة حية (`8/9` انعكاسات ماء، أمواج، عشب، جسيمات، وحطام `6-DOF`)**، و**خبز حي على الـ GPU عبر `RenderingDevice` Compute Shaders (`Forward+ / Mobile`)**:
+لمشاريع الـ RTS الثقيلة التي تتطلب **فيزياء `6-DOF` حقيقية**، و**عمق لكل بكسل (`DEPTH`)**، و**أصول `.vsvox` (`VSVX v1 + TLV` مع `ANIM` للتحريك الحجمي)**، و**خبزاً حياً على GPU عبر `10` شيدرات `RenderingDevice` Compute (`Forward+ / Mobile`)**:
 
 > **تثبيت الحزمة داخل أي مشروع لعبة بأمر واحد:**
 > ```bash
-> python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean
+> python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean --with-template
 > ```
-> ينسخ الأمر تلقائياً محرك الرندر والفيزياء + **`LLM_CONTRACT.md`** + **`AI_MODEL_BUILDER_CONTRACT.md`** + **`STUDIO_CLI.json`** (مسار `cli.py` لبناء أصول `.vsvox` جديدة مباشرةً من مستودع اللعبة).
+> ينسخ الأمر محرك الرندر والفيزياء + `LLM_CONTRACT.md` + `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` + قالب `rts_template/` (مع `--with-template`).
 
-| الملف داخل `voxel_path_b/` | الدور (`v1.4.0`) |
+### المكونات الأساسية داخل `voxel_path_b/`
+
+| الملف / المجلد | الدور (`v1.5.0 – v1.5.3`) |
 | :--- | :--- |
-| `LLM_CONTRACT.md` | عقد الـ LLMs المكثّف (`<= 150` سطراً: `HARD INVARIANTS`، جداول `Schema`، بلوك `[rendering]`، مثال مشهد عامل، وأوامر التحقق `--headless` و`Vulkan` البصري). |
-| `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` | عقد تأليف المجسمات (`vscsg/1 + clips`, `import-slices --watch`, `import-vox`, `refine-ref`) ومسار `cli.py` المحفوظ تلقائياً عبر `install-sdk`. |
-| `VoxelViewportRig.gd` | **عقدة الغلاف الشاملة (`Control`)**: تدير Dual `SubViewport` بلا تأخر إطار (`EntityID` خطي HDR أولاً + `ArtPixel` مثبّت على مستوي الأرض `Texel-Snapped` + `Sharp-Bilinear AA`)، `VoxelOutlineCompositor`، `attach_terrain()`، `add_world_node()`، `enable_environment()`، `screen_to_ground_vs()`، `pick_entity_at_screen()`، **`compute_lockstep_hash()`** (`64-bit` FNV-1a)، **`capture_ai_diagnostic_sheet()`** (`2×2` QA PNG)، **`get_gpu_frame_timings()`** (5 تمريرات Vulkan)، و`run_scene_audit()`. |
-| `VoxelWorldBatch3D.gd` | منسّق المشهد الهجين (`20 floats/instance`، `18-bit` `MODEL_MATRIX[2]` مع `9-bit rel_yaw_384`)، ومجمّع فتحات **`EntityID` كسول `10-bit` آمن لـ `fp16` (`1..1,023` وحدة مرئية + بت تحديد `bit 10`)**، ودعم `clip / clip_time / frame_idx` و`Hip Bobbing` و`contact_ao` و`damage_level` و`prewarm_clip()` و`reload_vsvox_asset()` وتحذيرات `_warn_once()` (`asset_id`, `id`, `part_poses`, `recoil_by_part`, `only_part_id`, `hidden_parts`, `clip`, `sockets`). |
-| `VsvoxLoader.gd` | قراءة `.vsvox` (`VSVX v1 + TLV`) عبر `C++ zlib` (`< 4 ms` لـ `trooper`/`mech_walker`، `< 6 ms` لـ `power_factory_128`)، فحص `CHUNK_CRITICAL / ADVISORY`، وبناء `ImageTexture3D (W×D×(Z*F))` مكدَّس مع `SkinTable` و`frame_bounds` و`clips` و`socket_deltas` و`attach_deltas`. |
-| `VoxelAtlasLRU.gd` + `VoxelHandbackController.gd` | مدير `2048² Bucketed Slabs LRU` (`32 / 64 / 96 / 128 / 192 / 256 px` + **إعادة تدوير ذرّية للـ `Super-Blocks`** + أولوية `2 FIFO + 6 Top-Fanout`) + آلة حالات `IMPOSTOR ↔ RAY_MARCH ↔ HANDBACK_SLEW` بـ Hysteresis واستثناء `Pure-Yaw` والقفز الفوري `budget_defer_only`. |
-| `VoxelRDComputeBaker.gd` + `rd/*.glsl` | `7` شيدرات GLSL 450 Compute (`Impostor`, `Shadow`, **`16×16` Shared-Memory Tile-Binned Shadow + Night-Safe/Hill-Locked Contact AO**, `EnvSurf`, `EnvWave`, `Particles`, `Outline`) مع تنظيف `FIFO` آمن على خيط الرندر (`0` تسريب `RIDs`). |
-| `VoxelEnvironmentModule.gd` + `VoxelDebrisRig.gd` | بيئة المعركة الحية الاختيارية بسطر واحد (`rig.enable_environment()`): **`8/9` انعكاسات ماء متحركة (`det=+1`)**، `1024² @ 1:1` آثار جنازير وحفر، `512²` أمواج `Velocity-Verlet`، عشب عنقودي `8×8` (`1 DC`)، `2,048` جسيم فوكسل `19-bit` (`1 DC`)، وحطام أبراج `6-DOF` حتمي (`1/60 s` Lockstep + غطاء تكتيكي `wreck_mask`) مع نوم تلقائي عند زوم `9/9`. |
-| `VoxelOutlineCompositor.gd` + `voxel_entity_id.gdshader` | `CompositorEffect` لحدود `10-bit EntityID` الموجَّهة بالعمق (`1..1,023` وحدة، `Z=0` كامل، صفر خطوط داخلية، صفر خطوط شبحية لـ OBB على إطارات الانبطاح، وفصل نظيف داخل الأسراب المحدّدة). |
-| `voxel_strategic_icon.gdshader` | تمريرة `9/9 Strategic Zoom Icon Melt` الإجرائية (`0.32 s` مع Hysteresis `0.42/0.48`): تُذيب `150–462+` وحدة في **`1` Instanced Draw Call** (`<= 4` إجمالي). |
-| `HeightMapTerrain.gd` + `terrain_pixel.gdshader` + `ChassisSpringODE.gd` | تضاريس `RG32F` مزاحة على GPU (`stamp_crater < 0.25 ms` بلا `rebuild_mesh` + `is_flooded` / `get_passability_info`) + إضاءة `Oklab ΔL=0` و`32` PointLights + فيزياء تعليق مغلقة (`20/60/144 Hz` حتمي، `Squat & Dive`، ومثبّت برج `80%`). |
+| `LLM_CONTRACT.md` | عقد الـ LLMs المكثّف (`143` سطراً <= `145`: `HARD INVARIANTS`، جداول `Schema`، `[rendering]`، ومثال مشهد عامل). |
+| `VoxelViewportRig.gd` | عقدة الغلاف (`Control`): تدير Dual `SubViewport` بلا تأخر إطار (`EntityID` خطي HDR + `ArtPixel` مثبّت `Texel-Snapped` + `Sharp-Bilinear AA`)، `VoxelOutlineCompositor`، `VoxelPostFXCompositor`، `compute_lockstep_hash()`، `capture_ai_diagnostic_sheet()`، `capture_filmstrip_png()`، `get_gpu_frame_timings()`، و`run_scene_audit()`. |
+| `VoxelWorldBatch3D.gd` | منسّق المشهد الهجين (`20 floats/instance`، ترميز `15-bit` OBB `micro_code` في `INSTANCE_CUSTOM.w`، مجمّع فتحات **`10-bit` `fp16`-safe (`1..1021`؛ `1022/1023` للمخططات) + بت تحديد `bit 10`** + `13-bit` depth guard)، `1024×2 RGBA8` Gameplay FX LUT، دعم `clip / clip_time / frame_idx`، `IHES` (`16`-facing elastic bending)، و`reload_vsvox_asset()`. |
+| `VsvoxLoader.gd` | قراءة `.vsvox` (`VSVX v1 + TLV`) عبر `C++ zlib`، فحص `CHUNK_CRITICAL / ADVISORY`، وبناء `ImageTexture3D (W×D×(Z*F))` مع `SkinTable` و`frame_bounds` و`clips` و`socket_deltas` و`attach_deltas`. |
+| `VoxelAtlasLRU.gd` + `VoxelHandbackController.gd` | مدير `2048² Bucketed Slabs LRU` (`32..256 px` مع إعادة تدوير ذرّية للـ `Super-Blocks`) + آلة حالات `IMPOSTOR ↔ RAY_MARCH ↔ HANDBACK_SLEW` واستثناء `OPRT-8` (`±8°` في `1 DC`). |
+| `VoxelRDComputeBaker.gd` + `rd/*.glsl` (**`10`** شيدرات GLSL 450) | **`10` شيدرات RD Compute:** `voxel_bake_impostor.glsl`, `voxel_bake_shadow.glsl`, `voxel_shadow_compose.glsl`, `voxel_env_surf.glsl`, `voxel_env_wave.glsl`, `voxel_particles_sim.glsl`, `voxel_outline_comp.glsl`, `voxel_brick_carve.glsl`, `voxel_bloom_down.glsl`, `voxel_postfx_comp.glsl` مع تنظيف `FIFO` آمن (`0` تسريب `RIDs`). |
+| `VoxelOutlineCompositor.gd` + `VoxelPostFXCompositor.gd` | `VoxelOutlineCompositor` (`10-bit EntityID` + `13-bit` depth guard) + ترقيات `v1.5.0` في `VoxelPostFXCompositor` (`POST_OPAQUE` `OS-HAO` + `OSCS` + `OPED` + Valley Mist + odd-exact `textureGather` Bilateral Bloom). |
+| `VoxelDestructibleVolume.gd` + `VoxelFogOfWar.gd` + `VoxelVfxDirector.gd` | تدمير فوكسل `Copy-on-First-Carve` (`RGBA8` + `Brick-Graph BFS` عبر `voxel_brick_carve.glsl`)، ضباب حرب `128×128 RG8` 3D Shadowcasting (`VoxelFogOfWar`)، ومؤثرات `MultiMesh` أحادية الشادر (`<= 2` DCs). |
+| `VoxelEnvironmentModule.gd` + `VoxelDebrisRig.gd` | بيئة `rig.enable_environment()`: `8/9` انعكاسات ماء + Caustics، آثار `1024²`، أمواج `512²`، عشب `8×8`، `2,048` جسيم `19-bit`، وحطام `6-DOF` حتمي (`1/60 s` Lockstep + `wreck_mask`) ينام عند زوم `9/9`. |
+| `voxel_strategic_icon.gdshader` + `HeightMapTerrain.gd` + `ChassisSpringODE.gd` | ذوبان زوم `9/9` (`<= 4` DCs)، تضاريس `RG32F` + `4:1` Concentric Clipmap (`vsmap/1` `Q22.10`) + `256² R16F` 2D-DDA Hero PointLights + `SHAC`/`CH-BPP`/`STAM`، وتعليق `ChassisSpringODE` الحتمي (`20/60/144 Hz`). |
 
-### تشغيل المشهد التفاعلي واختبارات `G1–G14` (Headless + Live Vulkan البصري)
+---
+
+## 3. قالب الـ RTS الحتمي (`rts_template/` — `int64` Lockstep + `Q10-*`)
+
+يوفر `adapters/godot/rts_template/` بداية جاهزة لألعاب RTS حتمية بالكامل برياضيات **`int64` Fixed-Point (`Q22.10`)**:
+
+- **الملفات الأساسية (`v1.5.2`):**
+  - `RtsStarterScene.tscn` + `maps/skirmish_valley.vsmap.json`: مشهد الإقلاع وخريطة `vsmap/1` متعددة المناطق الحيوية والجسور.
+  - `RtsGameRoot.gd`: ربط المحاكاة الحتمية بـ `VoxelViewportRig`، الكاميرا، الإدخال، الفوهات، الالتقاط الدقيق، وتنظيف `idempotent` في `_exit_tree()`.
+  - `RtsUnitSim.gd`: محاكاة الوحدات، القتال، البناء، والحصاد مع **`Q10-VFC`** (`O(U)` Intrusive Spatial Hash + Predictive TTC + Bridge Zipper-Merge).
+  - `RtsFlowField.gd`: ملاحـة وتفاعـل بيئـي حتمـي يشمل **`Q10-HBF` / `SP-RFF + Q10-FIM`** (Upwind Eikonal `16×16` sectors)، **`Q10-CBO`** (تمدد الانفجار المحصور والضغط `<= 149`)، **`Q10-VSC`** (التمويه بالظل الحجمي في مسيرة شمسية واحدة)، و**`Q10-ACL`** (مسارات التدفق العكسي متباينة الاتجاه).
+  - `RtsHud.gd`: واجهة اختيار الوحدات، الموارد، وأوامر البناء.
+- **عقود `v1.5.3` المخططة ضمن `rts_template/`:**
+  - **الإعادة واللقطات الثنائية (`VSRJ` v1 / `VSRS` v1):** سجل أوامر ولقطات مضغوطة بـ `DEFLATE` متطابقة بتّاً ببت عبر `compute_sim_lockstep_hash()`.
+  - **الذكاء الاصطناعي التكتيكي (`Autopilot` / `RtsSkirmishAI`):** اقتصاد وحصاد، `build_queue` + `rally_point`، أوامر `Attack-Move / Patrol / Hold-Fire`، واحترام صارم لـ `FOW`.
+  - **الصوت التركيبي (`Synth Audio`):** توليد `16-bit PCM` (`FM + Noise + Env`)، كتم العدو خلف `FOW`، وتوزيع ستيريو/توهين نسبي لمركز الكاميرا.
+  - **طبقات التصحيح والخريطة المصغّرة (`F1–F6` Debug Overlays):** عرض `Flow / FOW / Blast / Nav / Perf` مع ميزانية `CombatDC <= 18` و`9/9 <= 4` عند إيقافها.
+
+---
+
+## 4. بوابات التحقق `G1–G22` (`Headless` + `Live Vulkan`)
+
+تم تفكيك حزمة الاختبارات في `adapters/godot/vertical_slice/tests/` إلى وحدات `RefCounted` معيارية يقودها المنسّق `verify_vertical_slice.gd` (`gates_core_g1_g8.gd`, `gates_env_g9_g14.gd`, `gates_rts_g15_g18.gd`, `gates_v15_g19_g20.gd`, `verify_g21_rts.gd`) مع طباعة **`Structured Gate Handover Summary`** (`CombatDC <= 18`, `9/9 DC <= 4`, `0` leaked `Vulkan RIDs`, `Lockstep Hashes`, `Sim ms/tick`):
+
+- **`G1–G21` (`v1.5.0 – v1.5.2`):** التضاريس، `ST-AN / MDF-HCR`، الشيدرات الـ `10` في `rd/`، الإطارات المكدسة `ANIM`، `Gameplay FX LUT`، `OS-HAO / OSCS / OPED`، `SHAC / CH-BPP / STAM`، التدمير الفوكسلي، `FOW`، فحص العقود في **`G12`** (`LLM_CONTRACT.md` `<= 150` سطراً في الكود / `<= 145` هدفاً، و`0` سلاسل `res://` في `voxel_path_b/*.gd`)، و**`G18-LLM`** (اختبار الوكيل المعزول للـ SDK بـ `0` تعديلات على الـ SDK)، و**`G21`** (`Q10-FIM / Q10-CBO / Q10-VSC / Q10-VFC` + `int64` Lockstep).
+- **`G22` (`v1.5.3` Target Gate):** `G22-REPLAY` (`VSRJ/VSRS` bit-exact)، `G22-ECON-AI`، `G22-AUDIO`، `G22-PATH-A` (`SpriteStackBatch2D` + `SpriteFrames`)، و`G22-RTS-VK` (`Autopilot` + Minimap + `CombatDC <= 18`، `0` تسريب `RIDs`).
 
 ```bash
-# فتح المشروع التفاعلي مباشرة في محرر Godot 4.3+ / 4.4+:
+# فتح المشروع التفاعلي في محرر Godot 4.3+ / 4.4+:
 godot --path adapters/godot
 
-# 1) التحقق المنطقي/العقدي السريع بدون واجهة رسومية (CI / Headless — لا يرسم صوراً):
+# 1) التحقق المنطقي/العقدي السريع بدون واجهة رسومية (Headless CI):
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
-# 2) التحقق البصري الحقيقي على Vulkan (يرسم الإطارات الفعلية ولوحة capture_ai_diagnostic_sheet حتى بلا شاشة أو GPU!):
+# 2) التحقق البصري الحقيقي على Vulkan (يرسم الإطارات الفعلية ولوحة capture_ai_diagnostic_sheet):
 xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
   godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
-```
-
-### مثال استخدام سريع لـ Path B عبر `VoxelViewportRig` (GDScript `v1.4.0`)
-
-```gdscript
-extends Control
-
-const _Rig := preload("res://addons/voxel_path_b/VoxelViewportRig.gd")
-const _Terrain := preload("res://addons/voxel_path_b/HeightMapTerrain.gd")
-
-var rig: Control
-var terrain: MeshInstance3D
-var elapsed: float = 0.0
-
-func _ready() -> void:
-	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	rig = _Rig.new()
-	add_child(rig)
-	terrain = _Terrain.new()
-	rig.attach_terrain(terrain)
-
-	# تسجيل الأصول وقراءة أسماء الأجزاء والـ Sockets والـ Clips الفعلية (بلا تخمين!)
-	rig.batch.register_vsvox_asset("grizzly", "res://assets/grizzly_v2.vsvox")
-	rig.batch.register_vsvox_asset("trooper", "res://assets/trooper.vsvox")
-	var schema := rig.batch.get_asset_schema("trooper")
-	print("Parts: ", schema["part_ids"], " Sockets: ", schema["socket_ids"], " Clips: ", schema["clips"])
-	rig.set_camera(Vector3.ZERO, 0.0, 1.0, 42.8)
-
-func _process(delta: float) -> void:
-	var dt := minf(delta, 0.05)
-	elapsed += dt
-	var units: Array[Dictionary] = [
-		{
-			"id": "tank_0", "asset_id": "grizzly",
-			"pos_vs": Vector3(-36.0, 0.0, terrain.sample_height(-36.0, 0.0)),
-			"use_team": true, "team_color": Color(0.95, 0.76, 0.16), "selected": true,
-		},
-		{
-			"id": "inf_0", "asset_id": "trooper",
-			"pos_vs": Vector3(24.0, 0.0, terrain.sample_height(24.0, 0.0)),
-			"clip": "walk", "clip_time": elapsed, "contact_ao": true,
-			"use_team": true, "team_color": Color(0.24, 0.72, 0.98),
-		},
-	]
-	rig.render_frame(units, {"sun_az_deg": 315.0, "sun_el_deg": 52.0, "shading_bands": 5, "hue_shift_strength": 0.38}, dt)
 ```

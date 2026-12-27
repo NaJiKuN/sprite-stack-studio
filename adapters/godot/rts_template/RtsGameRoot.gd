@@ -386,9 +386,25 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _exit_tree() -> void:
+	if rig != null and is_instance_valid(rig):
+		var dm = rig.get("_destructible")
+		if dm != null:
+			dm.call("clear")
+			dm.set("_rig", null)
+			dm.set("_batch", null)
+			dm.set("_env_module", null)
+			rig.set("_destructible", null)
 	if env != null and is_instance_valid(env) and env.has_method("cleanup"):
 		env.call("cleanup")
 	if terrain != null and is_instance_valid(terrain) and terrain.has_method("cleanup_gpu"):
 		terrain.call("cleanup_gpu")
-	if rig != null and is_instance_valid(rig) and rig.batch != null and rig.batch.rd_baker != null:
-		rig.batch.rd_baker.cleanup()
+	if rig != null and is_instance_valid(rig):
+		var b = rig.get("batch")
+		if b != null and is_instance_valid(b):
+			var baker = b.get("rd_baker")
+			if baker != null and baker.has_method("cleanup"):
+				baker.call("cleanup")
+	rig = null
+	env = null
+	terrain = null
+	fow = null
