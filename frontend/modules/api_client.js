@@ -1,0 +1,178 @@
+/**
+ * VoxelStack Studio v1.5.3 — API v2 Client Module
+ * Pure vanilla ES6 fetch wrapper supporting JSON and FormData payloads with
+ * uniform error extraction for all `/api/v2/*` endpoints.
+ */
+
+export class ApiV2Error extends Error {
+  constructor(message, status = 0, payload = null) {
+    super(message);
+    this.name = "ApiV2Error";
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+async function parseResponseBody(res) {
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    try {
+      return await res.json();
+    } catch (_) {
+      return null;
+    }
+  }
+  try {
+    const txt = await res.text();
+    if (!txt) return null;
+    try {
+      return JSON.parse(txt);
+    } catch (_) {
+      return { text: txt };
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
+function extractErrorMessage(res, data) {
+  if (data && typeof data === "object") {
+    if (typeof data.detail === "string" && data.detail) return data.detail;
+    if (Array.isArray(data.detail) && data.detail.length > 0) {
+      const first = data.detail[0];
+      if (typeof first === "string") return first;
+      if (first && typeof first.msg === "string") return first.msg;
+    }
+    if (typeof data.error === "string" && data.error) return data.error;
+    if (typeof data.message === "string" && data.message) return data.message;
+  }
+  return `HTTP ${res.status} ${res.statusText || ""}`.trim();
+}
+
+/**
+ * Perform a POST request to an `/api/v2/*` endpoint using JSON or FormData.
+ * @param {string} url
+ * @param {object|FormData} body
+ * @param {RequestInit} [options]
+ * @returns {Promise<any>}
+ */
+export async function postV2(url, body = {}, options = {}) {
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
+  const headers = { ...(options.headers || {}) };
+  let encodedBody;
+
+  if (isFormData) {
+    encodedBody = body;
+  } else {
+    if (!headers["Content-Type"] && !headers["content-type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    encodedBody = JSON.stringify(body ?? {});
+  }
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      ...options,
+      headers,
+      body: encodedBody
+    });
+  } catch (err) {
+    throw new ApiV2Error(err?.message || "Network request failed", 0, null);
+  }
+
+  const data = await parseResponseBody(res);
+  if (!res.ok) {
+    throw new ApiV2Error(extractErrorMessage(res, data), res.status, data);
+  }
+  return data;
+}
+
+/**
+ * Helper to build a FormData payload from plain fields + file entries.
+ * @param {Record<string, any>} fields
+ * @param {Record<string, File|Blob>} [files]
+ * @returns {FormData}
+ */
+export function buildFormData(fields = {}, files = {}) {
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(fields)) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === "object") {
+      fd.append(k, JSON.stringify(v));
+    } else {
+      fd.append(k, String(v));
+    }
+  }
+  for (const [k, f] of Object.entries(files)) {
+    if (f) fd.append(k, f);
+  }
+  return fd;
+}
+
+// ==================== CSG & REFERENCE ENDPOINTS ====================
+
+export function csgBuild(payload) {
+  return postV2("/api/v2/csg/build", payload);
+}
+
+export function refRefine(payload) {
+  return postV2("/api/v2/ref/refine", payload);
+}
+
+export function refLookRound(payload) {
+  return postV2("/api/v2/ref/look-round", payload);
+}
+
+export function validateAsset(payload) {
+  return postV2("/api/v2/validate-asset", payload);
+}
+
+// ==================== MAPS & ROSTER ENDPOINTS ====================
+
+export function mapsGenerate(payload) {
+  return postV2("/api/v2/maps/generate", payload);
+}
+
+export function mapsValidate(payload) {
+  return postV2("/api/v2/maps/validate", payload);
+}
+
+export function rosterBuild(payload) {
+  return postV2("/api/v2/roster/build", payload);
+}
+
+// ==================== UNIVERSAL EXPORT ENDPOINTS ====================
+
+export function exportSpritesheet(payload) {
+  return postV2("/api/v2/export/spritesheet", payload);
+}
+
+export function exportPathA(payload) {
+  return postV2("/api/v2/export/path-a", payload);
+}
+
+export function exportAseprite(payload) {
+  return postV2("/api/v2/export/aseprite", payload);
+}
+
+export function exportSingleHtml(payload) {
+  return postV2("/api/v2/export/single-html", payload);
+}
+
+export const apiV2 = {
+  postV2,
+  buildFormData,
+  csgBuild,
+  refRefine,
+  refLookRound,
+  validateAsset,
+  mapsGenerate,
+  mapsValidate,
+  rosterBuild,
+  exportSpritesheet,
+  exportPathA,
+  exportAseprite,
+  exportSingleHtml
+};

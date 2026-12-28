@@ -14,10 +14,11 @@ from typing import Any
 
 import numpy as np
 
+from .distance_field import extract_skin_mask
 from .kitbash import KITBASH_MACRO_TYPES, expand_kitbash_macros
 from .maps import compute_sdf_normals, compute_voxel_ao
 from .materials import classify_material_ids
-from .palette import parse_hex_palette, snap_rgb_pts_oklab
+from .palette import get_all_palettes, oklab_to_rgb_u8, parse_hex_palette, rgb_u8_to_oklab, snap_rgb_pts_oklab
 from .vsvox import VsvoxFrameData, VsvoxPartData, encode_vsvox
 
 CSG_SCHEMA = "vscsg/1"
@@ -2104,6 +2105,24 @@ def compile_csg_spec(
                         tm_pts=ef["team_mask"][ef["occ"]],
                     )
 
+    sp_cfg = spec.get("surface_patterns")
+    if sp_cfg:
+        sp_list = (
+            ("panel_seams", "rivet_trim", "bayer_weathering")
+            if sp_cfg is True
+            else tuple(str(p) for p in sp_cfg)
+        )
+        sp_seed = int(spec.get("surface_pattern_seed", 1))
+        sp_max_dl = float(spec.get("surface_pattern_max_delta_l", 0.07))
+        for idx_p, cp in enumerate(compiled):
+            apply_procedural_surface_pattern(
+                cp,
+                patterns=sp_list,
+                palette_colors=pal_hex or None,
+                max_delta_l=sp_max_dl,
+                seed=sp_seed + idx_p * 37,
+            )
+
     return {
         "validation": val,
         "asset_id": str(spec.get("asset_id", "csg_unit")),
@@ -2332,3 +2351,523 @@ def mutate_op_center_halfsize(
         return out
 
     return None
+
+
+def _apply_surface_pattern_to_frame(
+    occ: np.ndarray,
+    rgb: np.ndarray,
+    emissive_mask: np.ndarray,
+    team_mask: np.ndarray,
+    *,
+    patterns: tuple[str, ...],
+    pal_u8: np.ndarray | None,
+    pal_lab: np.ndarray | None,
+    max_delta_l: float,
+    seed: int,
+) -> np.ndarray:
+    """Apply deterministic Oklab-bounded surface detail patterns to a single voxel frame `(Z, D, W)`."""
+    occ_b = np.asarray(occ, dtype=bool)
+    out = np.asarray(rgb, dtype=np.uint8).copy()
+    if not occ_b.any() or not patterns:
+        return out
+
+    pat_set = {str(p).strip().lower() for p in patterns if str(p).strip()}
+    if not pat_set:
+        return out
+
+    max_dl = max(0.0, float(max_delta_l))
+    if max_dl <= 1e-6:
+        return out
+
+    skin_b = extract_skin_mask(occ_b)
+    protect = (np.asarray(emissive_mask, dtype=np.float32) > 0.15) | (
+        np.asarray(team_mask, dtype=np.float32) > 0.15
+    )
+    active_b = occ_b & skin_b & (~protect)
+    zz, yy, xx = np.nonzero(active_b)
+    if zz.size == 0:
+        return out
+
+    rng = np.random.default_rng(int(seed))
+    ox = int(rng.integers(0, 7))
+    oy = int(rng.integers(0, 7))
+    oz = int(rng.integers(0, 5))
+    scale = max_dl / 0.07
+
+    delta_l = np.zeros(zz.size, dtype=np.float32)
+
+    if "panel_seams" in pat_set:
+        seam = (((xx + ox) % 6 == 0) ^ ((yy + oy) % 6 == 0)) | ((zz + oz) % 5 == 0)
+        delta_l[seam] -= np.float32(0.042 * scale)
+
+    if "rivet_trim" in pat_set:
+        rivet = ((xx + ox + 2) % 4 == 0) & ((yy + oy + 2) % 4 == 0) & ((zz + oz) % 3 == 1)
+        delta_l[rivet] += np.float32(0.034 * scale)
+
+    if "bayer_weathering" in pat_set:
+        bvals = _BAYER_3D_4X4[zz & 3, yy & 3, xx & 3]  # in (0, 1)
+        noise = rng.uniform(-0.008, 0.008, size=zz.size).astype(np.float32)
+        delta_l += (bvals - np.float32(0.5)) * np.float32(0.046 * scale) + noise * np.float32(scale)
+
+    # Leave a small margin inside max_dl before uint8 quantization
+    safe_cap = np.float32(max_dl * 0.90)
+    delta_l = np.clip(delta_l, -safe_cap, safe_cap)
+
+    orig_u8 = out[zz, yy, xx]
+    orig_lab = rgb_u8_to_oklab(orig_u8)
+    new_lab = orig_lab.copy()
+    new_lab[:, 0] = np.clip(orig_lab[:, 0] + delta_l, 0.0, 1.0)
+    cand_u8 = oklab_to_rgb_u8(new_lab)
+
+    # Enforce strict post-quantization |ΔL| <= max_delta_l
+    actual_dl = np.abs(rgb_u8_to_oklab(cand_u8)[:, 0] - orig_lab[:, 0])
+    over = actual_dl > np.float32(max_dl)
+    if over.any():
+        retry_lab = orig_lab[over].copy()
+        retry_lab[:, 0] = np.clip(orig_lab[over, 0] + delta_l[over] * np.float32(0.75), 0.0, 1.0)
+        retry_u8 = oklab_to_rgb_u8(retry_lab)
+        still_over = np.abs(rgb_u8_to_oklab(retry_u8)[:, 0] - orig_lab[over, 0]) > np.float32(max_dl)
+        retry_u8[still_over] = orig_u8[over][still_over]
+        cand_u8[over] = retry_u8
+
+    if pal_u8 is not None and pal_lab is not None and pal_u8.shape[0] >= 2:
+        # Snap to palette while respecting |ΔL| <= max_delta_l for colors already near palette
+        orig_d2 = np.sum((orig_lab[:, None, :] - pal_lab[None, :, :]) ** 2, axis=2)
+        orig_nearest = np.argmin(orig_d2, axis=1)
+        orig_on_pal = np.min(orig_d2, axis=1) < np.float32(1e-4)
+
+        cand_lab = rgb_u8_to_oklab(cand_u8)
+        diff = cand_lab[:, None, :] - pal_lab[None, :, :]
+        dist2 = np.sum(diff * diff, axis=2)
+        l_ok = np.abs(pal_lab[None, :, 0] - orig_lab[:, None, 0]) <= np.float32(max_dl)
+        has_valid = l_ok.any(axis=1)
+        masked_d2 = np.where(l_ok, dist2, np.float32(1e9))
+        best_constrained = np.argmin(masked_d2, axis=1)
+        best_unconstrained = np.argmin(dist2, axis=1)
+        pick = np.where(
+            orig_on_pal & (~has_valid),
+            orig_nearest,
+            np.where(has_valid, best_constrained, best_unconstrained),
+        )
+        cand_u8 = pal_u8[pick]
+
+    out[zz, yy, xx] = cand_u8
+    return out
+
+
+def apply_procedural_surface_pattern(
+    part: CompiledCsgPart,
+    patterns: tuple[str, ...] | list[str] = ("panel_seams", "rivet_trim", "bayer_weathering"),
+    palette_colors: list[str] | np.ndarray | None = None,
+    max_delta_l: float = 0.07,
+    seed: int = 1,
+) -> CompiledCsgPart:
+    """Apply deterministic NumPy + `_BAYER_3D_4X4` Oklab surface patterning to `part` in-place.
+
+    Strictly bounds Oklab luminance delta `|ΔL| <= max_delta_l`, optionally locks to `palette_colors`,
+    and preserves `occ`, `emissive_mask`, and `team_mask` untouched (`0` geometry edits).
+    """
+    pat_tuple = tuple(str(p) for p in patterns) if isinstance(patterns, (list, tuple, set)) else (str(patterns),)
+    pal_u8: np.ndarray | None = None
+    pal_lab: np.ndarray | None = None
+    if palette_colors is not None:
+        if isinstance(palette_colors, np.ndarray):
+            arr = np.asarray(palette_colors, dtype=np.uint8)
+            if arr.ndim == 2 and arr.shape[0] >= 2 and arr.shape[1] >= 3:
+                pal_u8 = arr[:, :3]
+        else:
+            parsed = parse_hex_palette(palette_colors)
+            if len(parsed) >= 2:
+                pal_u8 = np.asarray(
+                    [(int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)) for h in parsed],
+                    dtype=np.uint8,
+                )
+        if pal_u8 is not None:
+            pal_lab = rgb_u8_to_oklab(pal_u8)
+
+    part.rgb = _apply_surface_pattern_to_frame(
+        part.occ,
+        part.rgb,
+        part.emissive_mask,
+        part.team_mask,
+        patterns=pat_tuple,
+        pal_u8=pal_u8,
+        pal_lab=pal_lab,
+        max_delta_l=max_delta_l,
+        seed=int(seed),
+    )
+    for fi, ef in enumerate(getattr(part, "extra_frames", ()) or ()):
+        ef["rgb"] = _apply_surface_pattern_to_frame(
+            ef["occ"],
+            ef["rgb"],
+            ef["emissive_mask"],
+            ef["team_mask"],
+            patterns=pat_tuple,
+            pal_u8=pal_u8,
+            pal_lab=pal_lab,
+            max_delta_l=max_delta_l,
+            seed=int(seed) + (fi + 1) * 131,
+        )
+    return part
+
+
+BODY_PLANS: dict[str, dict[str, Any]] = {
+    "biped_trooper": {
+        "label": "Biped Trooper",
+        "description": "Articulated infantry trooper with smooth_blend torso/limbs, visor, and walk clip.",
+        "spec": {
+            "schema": "vscsg/2",
+            "asset_id": "biped_trooper",
+            "canonical_dz": 1.0,
+            "default_elev_deg": 42.8,
+            "parts": [
+                {
+                    "id": "body",
+                    "parent_id": None,
+                    "ops": [
+                        {
+                            "type": "smooth_blend",
+                            "k": 1.4,
+                            "children": [
+                                {"type": "chamfer_box", "min": [-3.5, -2.2, 7.0], "max": [3.5, 2.2, 12.8], "chamfer_xy": 1.0, "color": "#4f5e40", "material_id": 0},
+                                {"type": "sphere", "center": [0.0, 0.0, 14.5], "radius": 2.3, "color": "#657851", "material_id": 1},
+                                {"type": "capsule", "p0": [1.8, 0.0, 7.5], "p1": [2.0, 0.0, 0.8], "radius": 1.35, "mirror_x": True, "bone": "leg", "bone_pivot": [1.8, 0.0, 7.5], "color": "#3b4731", "material_id": 0},
+                                {"type": "capsule", "p0": [3.6, 0.0, 12.0], "p1": [3.8, 1.5, 8.2], "radius": 1.1, "mirror_x": True, "bone": "arm", "bone_pivot": [3.6, 0.0, 12.0], "color": "#4f5e40", "material_id": 0},
+                            ],
+                        },
+                        {"type": "box", "min": [-1.5, 1.4, 14.0], "max": [1.5, 2.5, 15.1], "color": "#38e8ff", "emissive": 0.9, "material_id": 15},
+                        {"type": "box", "min": [-1.6, 1.5, 9.2], "max": [1.6, 2.6, 11.4], "color": "#3b82f6", "team": 0.9, "material_id": 1},
+                        {"type": "box", "min": [2.8, 1.2, 8.4], "max": [4.2, 6.4, 9.7], "bone": "arm_r", "bone_pivot": [3.6, 0.0, 12.0], "color": "#2f3842", "material_id": 12},
+                    ],
+                }
+            ],
+            "sockets": [
+                {"id": "muzzle_0", "parent_id": "body", "kind": "muzzle", "local_offset_px": [3.5, 6.6], "local_z_px": 9.0, "yaw_deg": 0.0, "fire_group": "rifle"}
+            ],
+            "clips": [
+                {
+                    "id": "walk",
+                    "part_id": "body",
+                    "fps": 8.0,
+                    "loop": True,
+                    "shadow_stride": 2,
+                    "frames": [
+                        {"hip_bob_z": 0.0, "bones": {"leg_l": {"rot_x": 0.0}, "leg_r": {"rot_x": 0.0}, "arm_l": {"rot_x": 0.0}, "arm_r": {"rot_x": 0.0}}},
+                        {"hip_bob_z": 0.6, "bones": {"leg_l": {"rot_x": 26.0}, "leg_r": {"rot_x": -26.0}, "arm_l": {"rot_x": -18.0}, "arm_r": {"rot_x": 12.0}}},
+                        {"hip_bob_z": 0.0, "bones": {"leg_l": {"rot_x": -26.0}, "leg_r": {"rot_x": 26.0}, "arm_l": {"rot_x": 18.0}, "arm_r": {"rot_x": -12.0}}},
+                    ],
+                }
+            ],
+        },
+    },
+    "quadruped_mech": {
+        "label": "Quadruped Mech",
+        "description": "Four-legged walker chassis with roof-locked sweeping torso and recoiling cannon.",
+        "spec": {
+            "schema": "vscsg/2",
+            "asset_id": "quadruped_mech",
+            "canonical_dz": 1.0,
+            "default_elev_deg": 42.8,
+            "parts": [
+                {
+                    "id": "legs",
+                    "parent_id": None,
+                    "ops": [
+                        {"type": "chamfer_box", "min": [-4.5, -5.5, 6.5], "max": [4.5, 5.5, 10.5], "chamfer_xy": 1.5, "color": "#46586b", "material_id": 1},
+                        {"type": "capsule", "p0": [4.0, 4.0, 8.2], "p1": [6.2, 5.2, 1.0], "radius": 1.5, "mirror_x": True, "bone": "leg_f", "bone_pivot": [4.0, 4.0, 8.2], "color": "#324050", "material_id": 12},
+                        {"type": "capsule", "p0": [4.0, -4.0, 8.2], "p1": [6.2, -5.2, 1.0], "radius": 1.5, "mirror_x": True, "bone": "leg_b", "bone_pivot": [4.0, -4.0, 8.2], "color": "#324050", "material_id": 12},
+                    ],
+                },
+                {
+                    "id": "torso",
+                    "parent_id": "legs",
+                    "attach_mode": "roof_locked",
+                    "attach_xyz": [0.0, 0.0, 10.5],
+                    "motion": {"mode": "sweep", "axis": "z", "sweep_deg": 45.0, "speed_deg_s": 30.0},
+                    "ops": [
+                        {"type": "chamfer_box", "min": [-5.0, -5.0, 0.0], "max": [5.0, 5.0, 6.8], "chamfer_xy": 1.5, "color": "#5d7287", "material_id": 1},
+                        {"type": "box", "min": [-2.2, 3.8, 2.8], "max": [2.2, 5.2, 5.0], "color": "#38e8ff", "emissive": 0.9, "material_id": 15},
+                        {"type": "box", "min": [-5.2, -2.5, 2.2], "max": [-4.2, 2.5, 4.4], "mirror_x": True, "color": "#3b82f6", "team": 0.9, "material_id": 1},
+                    ],
+                },
+                {
+                    "id": "gun",
+                    "parent_id": "torso",
+                    "attach_xyz": [5.5, 1.0, 3.6],
+                    "recoil": {"enabled": True, "distance_px": 2.0, "duration_ms": 160, "fire_mode": "simultaneous", "rpm": 120},
+                    "ops": [
+                        {"type": "box", "min": [-1.4, -2.0, -1.4], "max": [1.4, 2.0, 1.4], "color": "#324050", "material_id": 12},
+                        {"type": "tube", "p0": [0.0, 2.0, 0.0], "p1": [0.0, 8.5, 0.0], "radius": 0.9, "color": "#222c38", "material_id": 12},
+                    ],
+                },
+            ],
+            "sockets": [
+                {"id": "muzzle_0", "parent_id": "gun", "kind": "muzzle", "local_offset_px": [0.0, 9.0], "local_z_px": 0.0, "yaw_deg": 0.0, "fire_group": "main"}
+            ],
+            "clips": [
+                {
+                    "id": "walk",
+                    "part_id": "legs",
+                    "fps": 8.0,
+                    "loop": True,
+                    "shadow_stride": 2,
+                    "frames": [
+                        {"hip_bob_z": 0.0, "bones": {"leg_f_l": {"rot_x": 0.0}, "leg_f_r": {"rot_x": 0.0}, "leg_b_l": {"rot_x": 0.0}, "leg_b_r": {"rot_x": 0.0}}},
+                        {"hip_bob_z": 1.0, "bones": {"leg_f_l": {"rot_x": 20.0}, "leg_f_r": {"rot_x": -20.0}, "leg_b_l": {"rot_x": -20.0}, "leg_b_r": {"rot_x": 20.0}}},
+                        {"hip_bob_z": 0.0, "bones": {"leg_f_l": {"rot_x": -20.0}, "leg_f_r": {"rot_x": 20.0}, "leg_b_l": {"rot_x": 20.0}, "leg_b_r": {"rot_x": -20.0}}},
+                    ],
+                }
+            ],
+        },
+    },
+    "tracked_hull": {
+        "label": "Tracked Hull",
+        "description": "Heavy tracked armored hull with sloped glacis, roof-locked turret, and main cannon.",
+        "spec": {
+            "schema": "vscsg/2",
+            "asset_id": "tracked_hull",
+            "canonical_dz": 1.0,
+            "default_elev_deg": 42.8,
+            "parts": [
+                {
+                    "id": "hull",
+                    "parent_id": None,
+                    "ops": [
+                        {"type": "chamfer_box", "min": [-7.5, -11.5, 2.0], "max": [7.5, 10.5, 8.2], "chamfer_xy": 1.5, "color": "#4f5e40", "material_id": 0},
+                        {"type": "wedge", "min": [-7.0, 9.5, 2.0], "max": [7.0, 14.0, 8.0], "slope_axis": "+y", "color": "#4f5e40", "material_id": 0},
+                        {"type": "box", "min": [6.8, -12.5, 0.0], "max": [10.2, 12.5, 5.2], "mirror_x": True, "color": "#1f2937", "material_id": 5},
+                        {"type": "box", "min": [4.5, 11.5, 4.8], "max": [6.5, 13.0, 6.0], "mirror_x": True, "color": "#ffe89e", "emissive": 0.95, "material_id": 15},
+                        {"type": "box", "min": [-6.2, -9.0, 7.4], "max": [6.2, -5.0, 8.6], "color": "#3b82f6", "team": 1.0, "material_id": 1},
+                    ],
+                },
+                {
+                    "id": "turret",
+                    "parent_id": "hull",
+                    "attach_mode": "roof_locked",
+                    "attach_xyz": [0.0, -1.5, 8.2],
+                    "motion": {"mode": "sweep", "axis": "z", "sweep_deg": 75.0, "speed_deg_s": 36.0},
+                    "ops": [
+                        {"type": "chamfer_box", "min": [-5.2, -6.0, 0.0], "max": [5.2, 5.2, 5.2], "chamfer_xy": 1.8, "color": "#657851", "material_id": 0},
+                        {"type": "cylinder", "center": [2.0, -2.2, 5.0], "radius": 1.7, "height": 1.6, "axis": "z", "color": "#3b4731", "material_id": 1},
+                    ],
+                },
+                {
+                    "id": "gun",
+                    "parent_id": "turret",
+                    "attach_xyz": [0.0, 4.8, 2.6],
+                    "recoil": {"enabled": True, "distance_px": 3.0, "duration_ms": 180, "fire_mode": "simultaneous", "rpm": 60},
+                    "ops": [
+                        {"type": "box", "min": [-1.8, -1.4, -1.4], "max": [1.8, 1.4, 1.4], "color": "#3b4731", "material_id": 12},
+                        {"type": "tube", "p0": [0.0, 1.2, 0.0], "p1": [0.0, 11.5, 0.0], "radius": 1.0, "color": "#2f3842", "material_id": 12},
+                    ],
+                },
+            ],
+            "sockets": [
+                {"id": "muzzle_0", "parent_id": "gun", "kind": "muzzle", "local_offset_px": [0.0, 12.0], "local_z_px": 0.0, "yaw_deg": 0.0, "fire_group": "main"}
+            ],
+        },
+    },
+    "vtol_craft": {
+        "label": "VTOL Craft",
+        "description": "Elevated VTOL airframe with twin spinning tilt-rotors, glass canopy, and thruster glow.",
+        "spec": {
+            "schema": "vscsg/2",
+            "asset_id": "vtol_craft",
+            "canonical_dz": 1.0,
+            "default_elev_deg": 42.8,
+            "parts": [
+                {
+                    "id": "fuselage",
+                    "parent_id": None,
+                    "caster_layer_default": 1,
+                    "ops": [
+                        {"type": "chamfer_box", "min": [-4.2, -9.5, 0.0], "max": [4.2, 7.5, 5.8], "chamfer_xy": 1.4, "color": "#5d7287", "material_id": 1},
+                        {"type": "wedge", "min": [-3.8, 7.0, 0.4], "max": [3.8, 13.0, 5.2], "slope_axis": "+y", "color": "#5d7287", "material_id": 1},
+                        {"type": "ellipsoid", "center": [0.0, 3.8, 5.0], "radius": [2.6, 4.2, 2.0], "color": "#38bdf8", "material_id": 4},
+                        {"type": "box", "min": [3.8, -3.0, 2.2], "max": [11.5, 2.2, 4.2], "mirror_x": True, "color": "#46586b", "material_id": 1},
+                        {"type": "box", "min": [9.5, -4.5, 1.2], "max": [13.0, 3.2, 5.2], "mirror_x": True, "color": "#324050", "material_id": 12},
+                        {"type": "box", "min": [4.8, -2.2, 3.6], "max": [9.0, 1.4, 4.6], "mirror_x": True, "color": "#3b82f6", "team": 0.9, "material_id": 1},
+                        {"type": "box", "min": [10.4, -5.0, 2.2], "max": [12.2, -3.8, 4.2], "mirror_x": True, "color": "#ff8c38", "emissive": 0.95, "material_id": 15},
+                    ],
+                },
+                {
+                    "id": "rotor_l",
+                    "parent_id": "fuselage",
+                    "caster_layer_default": 1,
+                    "attach_xyz": [-11.2, -0.5, 5.2],
+                    "motion": {"mode": "spin", "axis": "z", "direction": 1, "speed_deg_s": 720.0},
+                    "ops": [
+                        {"type": "cylinder", "center": [0.0, 0.0, 0.0], "radius": 1.3, "height": 1.4, "axis": "z", "color": "#222c38", "material_id": 12},
+                        {"type": "box", "min": [-5.2, -0.7, 0.4], "max": [5.2, 0.7, 1.2], "color": "#9bb1c4", "material_id": 2},
+                        {"type": "box", "min": [-0.7, -5.2, 0.4], "max": [0.7, 5.2, 1.2], "color": "#9bb1c4", "material_id": 2},
+                    ],
+                },
+                {
+                    "id": "rotor_r",
+                    "parent_id": "fuselage",
+                    "caster_layer_default": 1,
+                    "attach_xyz": [11.2, -0.5, 5.2],
+                    "motion": {"mode": "spin", "axis": "z", "direction": -1, "speed_deg_s": 720.0},
+                    "ops": [
+                        {"type": "cylinder", "center": [0.0, 0.0, 0.0], "radius": 1.3, "height": 1.4, "axis": "z", "color": "#222c38", "material_id": 12},
+                        {"type": "box", "min": [-5.2, -0.7, 0.4], "max": [5.2, 0.7, 1.2], "color": "#9bb1c4", "material_id": 2},
+                        {"type": "box", "min": [-0.7, -5.2, 0.4], "max": [0.7, 5.2, 1.2], "color": "#9bb1c4", "material_id": 2},
+                    ],
+                },
+            ],
+            "sockets": [
+                {"id": "exhaust_l", "parent_id": "fuselage", "kind": "exhaust", "local_offset_px": [-11.2, -5.2], "local_z_px": 3.2, "yaw_deg": 180.0},
+                {"id": "exhaust_r", "parent_id": "fuselage", "kind": "exhaust", "local_offset_px": [11.2, -5.2], "local_z_px": 3.2, "yaw_deg": 180.0},
+            ],
+        },
+    },
+    "turret_bunker": {
+        "label": "Turret Bunker",
+        "description": "Fortified concrete bunker base with roof-locked sweeping turret and twin cannons.",
+        "spec": {
+            "schema": "vscsg/2",
+            "asset_id": "turret_bunker",
+            "canonical_dz": 1.0,
+            "default_elev_deg": 42.8,
+            "parts": [
+                {
+                    "id": "bunker",
+                    "parent_id": None,
+                    "ops": [
+                        {"type": "chamfer_box", "min": [-9.0, -9.0, 0.0], "max": [9.0, 9.0, 6.2], "chamfer_xy": 2.5, "color": "#6b7280", "material_id": 6},
+                        {"type": "chamfer_box", "min": [-7.2, -7.2, 5.8], "max": [7.2, 7.2, 9.2], "chamfer_xy": 2.0, "color": "#9ca3af", "material_id": 6},
+                        {"type": "box", "min": [-3.8, 6.8, 4.2], "max": [3.8, 9.2, 5.6], "color": "#38e8ff", "emissive": 0.85, "material_id": 15},
+                        {"type": "box", "min": [-4.5, -9.2, 2.0], "max": [4.5, -8.0, 4.8], "color": "#3b82f6", "team": 0.95, "material_id": 1},
+                    ],
+                },
+                {
+                    "id": "turret",
+                    "parent_id": "bunker",
+                    "attach_mode": "roof_locked",
+                    "attach_xyz": [0.0, 0.0, 9.2],
+                    "motion": {"mode": "sweep", "axis": "z", "sweep_deg": 90.0, "speed_deg_s": 40.0},
+                    "ops": [
+                        {"type": "cylinder", "center": [0.0, 0.0, 0.0], "radius": 4.6, "height": 4.4, "axis": "z", "color": "#475569", "material_id": 12},
+                        {"type": "box", "min": [1.8, -1.4, 4.0], "max": [3.6, 1.4, 5.6], "color": "#38e8ff", "emissive": 0.8, "material_id": 15},
+                    ],
+                },
+                {
+                    "id": "gun",
+                    "parent_id": "turret",
+                    "attach_xyz": [0.0, 4.0, 2.2],
+                    "recoil": {"enabled": True, "distance_px": 2.5, "duration_ms": 150, "fire_mode": "alternate", "rpm": 120},
+                    "ops": [
+                        {"type": "box", "min": [-2.2, -1.2, -1.2], "max": [2.2, 1.6, 1.2], "color": "#324050", "material_id": 12},
+                        {"type": "tube", "p0": [-1.4, 0.0, 0.0], "p1": [-1.4, 8.2, 0.0], "radius": 0.85, "color": "#1f2937", "material_id": 12},
+                        {"type": "tube", "p0": [1.4, 0.0, 0.0], "p1": [1.4, 8.2, 0.0], "radius": 0.85, "color": "#1f2937", "material_id": 12},
+                    ],
+                },
+            ],
+            "sockets": [
+                {"id": "muzzle_0", "parent_id": "gun", "kind": "muzzle", "local_offset_px": [0.0, 8.5], "local_z_px": 0.0, "yaw_deg": 0.0, "fire_group": "main"}
+            ],
+        },
+    },
+}
+
+
+def _scale_op_in_place(op: dict[str, Any], s: float) -> None:
+    """Scale CSG op geometry proportionally by scalar `s`."""
+    for key in ("min", "max", "center", "p0", "p1", "bone_pivot"):
+        if key in op and isinstance(op[key], (list, tuple)) and len(op[key]) >= 3:
+            op[key] = [round(float(v) * s, 3) for v in op[key][:3]]
+    if "radius" in op:
+        rad = op["radius"]
+        if isinstance(rad, (list, tuple)):
+            op["radius"] = [round(float(v) * s, 3) for v in rad[:3]]
+        else:
+            op["radius"] = round(float(rad) * s, 3)
+    if "height" in op:
+        op["height"] = round(float(op["height"]) * s, 3)
+    if "k" in op:
+        op["k"] = round(float(op["k"]) * s, 3)
+    for ckey in ("chamfer_xy", "chamfer_z", "chamfer_z_bottom"):
+        if ckey in op:
+            op[ckey] = round(float(op[ckey]) * s, 3)
+    for ch in op.get("children") or []:
+        if isinstance(ch, dict):
+            _scale_op_in_place(ch, s)
+
+
+def build_csg_from_body_plan(plan_name: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build a validated `vscsg/2` spec from a proportional `BODY_PLANS` template + optional overrides."""
+    key = str(plan_name or "").strip().lower()
+    if key not in BODY_PLANS:
+        raise ValueError(f"Unknown body plan '{plan_name}'. Valid plans: {sorted(BODY_PLANS.keys())}")
+
+    spec = copy.deepcopy(BODY_PLANS[key]["spec"])
+    ov = overrides if isinstance(overrides, dict) else {}
+
+    if ov.get("asset_id"):
+        spec["asset_id"] = str(ov["asset_id"]).strip()
+    if "canonical_dz" in ov:
+        spec["canonical_dz"] = max(0.25, float(ov["canonical_dz"]))
+    if "default_elev_deg" in ov:
+        spec["default_elev_deg"] = float(ov["default_elev_deg"])
+
+    pal = ov.get("palette")
+    if isinstance(pal, str) and pal.strip():
+        pal_entry = get_all_palettes().get(pal.strip())
+        if pal_entry and pal_entry.get("colors"):
+            spec["palette"] = list(pal_entry["colors"])
+        else:
+            parsed = parse_hex_palette(pal)
+            if parsed:
+                spec["palette"] = parsed
+    elif isinstance(pal, (list, tuple)):
+        parsed = parse_hex_palette(pal)
+        if parsed:
+            spec["palette"] = parsed
+
+    scale = float(ov.get("scale", 1.0)) if ov.get("scale") is not None else 1.0
+    if abs(scale - 1.0) > 1e-4 and scale > 0.25:
+        for p in spec.get("parts") or []:
+            if "attach_xyz" in p:
+                p["attach_xyz"] = [round(float(v) * scale, 3) for v in p["attach_xyz"][:3]]
+            for op in p.get("ops") or []:
+                _scale_op_in_place(op, scale)
+        for sock in spec.get("sockets") or []:
+            if "local_offset_px" in sock:
+                sock["local_offset_px"] = [round(float(v) * scale, 3) for v in sock["local_offset_px"][:2]]
+            if "local_z_px" in sock:
+                sock["local_z_px"] = round(float(sock["local_z_px"]) * scale, 3)
+        for clip in spec.get("clips") or []:
+            for fr in clip.get("frames") or []:
+                if "hip_bob_z" in fr:
+                    fr["hip_bob_z"] = round(float(fr["hip_bob_z"]) * scale, 3)
+
+    primary_col = ov.get("primary_color")
+    secondary_col = ov.get("secondary_color")
+    emissive_col = ov.get("emissive_color")
+    if primary_col or secondary_col or emissive_col:
+        def _recolor_op(op: dict[str, Any]) -> None:
+            if float(op.get("emissive", 0.0)) > 0.2 and emissive_col:
+                op["color"] = str(emissive_col)
+            elif float(op.get("team", 0.0)) <= 0.2:
+                if int(op.get("material_id", 0) or 0) in (12, 5, 2) and secondary_col:
+                    op["color"] = str(secondary_col)
+                elif primary_col and "color" in op:
+                    op["color"] = str(primary_col)
+            for ch in op.get("children") or []:
+                if isinstance(ch, dict):
+                    _recolor_op(ch)
+
+        for p in spec.get("parts") or []:
+            for op in p.get("ops") or []:
+                _recolor_op(op)
+
+    if "surface_patterns" in ov:
+        spec["surface_patterns"] = ov["surface_patterns"]
+    elif "patterns" in ov:
+        spec["surface_patterns"] = ov["patterns"]
+    if "surface_pattern_seed" in ov:
+        spec["surface_pattern_seed"] = int(ov["surface_pattern_seed"])
+    if "surface_pattern_max_delta_l" in ov:
+        spec["surface_pattern_max_delta_l"] = float(ov["surface_pattern_max_delta_l"])
+
+    return spec

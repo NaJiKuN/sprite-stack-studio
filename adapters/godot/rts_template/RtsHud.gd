@@ -1,20 +1,47 @@
 @tool
 extends Control
 
-## VoxelStack Studio v1.5.2 — Lean Texel-Snapped RTS HUD & Clickable Minimap (`RtsHud.gd`)
+## VoxelStack Studio v1.5.3 — Lean Texel-Snapped RTS HUD & Live Tactical Minimap (`RtsHud.gd`)
 
 signal minimap_clicked_vs(world_xy: Vector2)
 signal build_mode_toggled(active: bool)
+signal queue_unit_requested(asset_id: String)
+signal autopilot_toggled(enabled: bool)
+signal tactical_order_requested(order_name: String)
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
 var box_select_rect: Rect2 = Rect2()
 var show_box_select: bool = false
+
 var _hud_units: Array[Dictionary] = []
 var _minimap_rect: TextureRect = null
+var _minimap_overlay: Control = null
 var _status_label: Label = null
+var _economy_label: Label = null
+var _queue_label: Label = null
 var _build_btn: Button = null
+var _autopilot_btn: Button = null
+var _queue_bar: HBoxContainer = null
 var _minimap_sz: int = 136
+
+# Cached live minimap state (updated cleanly from sim in `update_hud_state`)
+var _mm_units: Array[Dictionary] = []
+var _mm_nodes: Array[Dictionary] = []
+var _mm_autopilot: bool = false
+var _mm_credits: int = 0
+var _mm_queue_text: String = "Queue: idle"
+var _mm_dragging: bool = false
+
+
+class _MinimapOverlay:
+	extends Control
+	var hud: Control = null
+
+	func _draw() -> void:
+		if hud == null or not hud.has_method("_draw_minimap_overlay"):
+			return
+		hud.call("_draw_minimap_overlay", self)
 
 
 func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
@@ -24,16 +51,62 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 	_status_label = Label.new()
-	_status_label.position = Vector2(14.0, 12.0)
-	_status_label.text = "VoxelStack RTS (v1.5.2) | LMB: Pick/Box | RMB: Move | 1-5: Squads | B: Build | R: Restart"
+	_status_label.position = Vector2(14.0, 10.0)
+	_status_label.text = "VoxelStack RTS (v1.5.3) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | B: Build | F5/F9: Save/Load | F8: Autopilot"
 	add_child(_status_label)
 
+	_economy_label = Label.new()
+	_economy_label.position = Vector2(14.0, 32.0)
+	_economy_label.text = "Credits: 0 | Autopilot: OFF"
+	add_child(_economy_label)
+
 	_build_btn = Button.new()
-	_build_btn.text = "Build Mode (B)"
+	_build_btn.text = "Build (B)"
 	_build_btn.toggle_mode = true
-	_build_btn.position = Vector2(14.0, 40.0)
+	_build_btn.position = Vector2(14.0, 56.0)
 	_build_btn.toggled.connect(func(on: bool) -> void: build_mode_toggled.emit(on))
 	add_child(_build_btn)
+
+	_autopilot_btn = Button.new()
+	_autopilot_btn.text = "Autopilot (F8): OFF"
+	_autopilot_btn.toggle_mode = true
+	_autopilot_btn.position = Vector2(104.0, 56.0)
+	_autopilot_btn.toggled.connect(func(on: bool) -> void:
+		set_autopilot_enabled(on)
+		autopilot_toggled.emit(on)
+	)
+	add_child(_autopilot_btn)
+
+	# Compact bottom-left factory queue & tactical order strip
+	var bottom_box := VBoxContainer.new()
+	bottom_box.anchor_left = 0.0; bottom_box.anchor_right = 0.0
+	bottom_box.anchor_top = 1.0; bottom_box.anchor_bottom = 1.0
+	bottom_box.offset_left = 14.0
+	bottom_box.offset_right = 420.0
+	bottom_box.offset_top = -66.0
+	bottom_box.offset_bottom = -12.0
+	bottom_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(bottom_box)
+
+	_queue_label = Label.new()
+	_queue_label.text = _mm_queue_text
+	bottom_box.add_child(_queue_label)
+
+	_queue_bar = HBoxContainer.new()
+	_queue_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for spec in [
+		["+Trooper", "trooper"],
+		["+Tank", "grizzly"],
+		["+Mech", "mech_walker"],
+		["+Skiff", "hover_skiff"],
+		["+Gunship", "gunship"],
+	]:
+		var btn := Button.new()
+		btn.text = spec[0]
+		var aid: String = spec[1]
+		btn.pressed.connect(func() -> void: queue_unit_requested.emit(aid))
+		_queue_bar.add_child(btn)
+	bottom_box.add_child(_queue_bar)
 
 	_minimap_rect = TextureRect.new()
 	_minimap_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
@@ -47,7 +120,28 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 	_minimap_rect.offset_bottom = -14.0
 	_minimap_rect.gui_input.connect(_on_minimap_input)
 	add_child(_minimap_rect)
+
+	_minimap_overlay = _MinimapOverlay.new()
+	_minimap_overlay.hud = self
+	_minimap_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_minimap_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_minimap_rect.add_child(_minimap_overlay)
+
 	refresh_minimap()
+
+
+func set_autopilot_enabled(on: bool) -> void:
+	_mm_autopilot = on
+	if _autopilot_btn != null:
+		_autopilot_btn.set_pressed_no_signal(on)
+		_autopilot_btn.text = "Autopilot (F8): %s" % ("ON" if on else "OFF")
+	if _economy_label != null:
+		_economy_label.text = "Credits: %d | Autopilot: %s" % [_mm_credits, "ON" if _mm_autopilot else "OFF"]
+
+
+func set_build_mode(on: bool) -> void:
+	if _build_btn != null:
+		_build_btn.set_pressed_no_signal(on)
 
 
 func refresh_minimap() -> void:
@@ -56,6 +150,61 @@ func refresh_minimap() -> void:
 	var img: Image = terrain.call("generate_minimap_image", 128)
 	if img != null and not img.is_empty():
 		_minimap_rect.texture = ImageTexture.create_from_image(img)
+	if _minimap_overlay != null:
+		_minimap_overlay.queue_redraw()
+
+
+func update_hud_state(sim: RefCounted, autopilot_on: bool = false) -> void:
+	if sim == null:
+		return
+	var cred_raw = sim.get("credits_i64")
+	if (cred_raw is PackedInt64Array or cred_raw is Array) and cred_raw.size() >= 1:
+		_mm_credits = int(cred_raw[0])
+	_mm_autopilot = autopilot_on
+	if _economy_label != null:
+		_economy_label.text = "Credits: %d | Autopilot: %s" % [_mm_credits, "ON" if _mm_autopilot else "OFF"]
+	if _autopilot_btn != null:
+		_autopilot_btn.set_pressed_no_signal(_mm_autopilot)
+		_autopilot_btn.text = "Autopilot (F8): %s" % ("ON" if _mm_autopilot else "OFF")
+
+	_mm_nodes.clear()
+	var rn_raw = sim.get("resource_nodes")
+	if rn_raw is Array:
+		for rn in rn_raw:
+			if rn is Dictionary and int(rn.get("remaining_i64", rn.get("amount_i64", 1))) > 0:
+				_mm_nodes.append({
+					"x": float(int(rn.get("x_q10", 0))) / 1024.0,
+					"y": float(int(rn.get("y_q10", 0))) / 1024.0,
+				})
+
+	_mm_units.clear()
+	var q_summary: String = "Queue: idle"
+	var u_raw = sim.get("units")
+	if u_raw is Array:
+		for u in u_raw:
+			if not (u is Dictionary) or not bool(u.get("alive", false)):
+				continue
+			var fac: int = int(u.get("faction", 0))
+			var x_q10: int = int(u.get("x_q10", 0))
+			var y_q10: int = int(u.get("y_q10", 0))
+			if fac != 0 and sim.has_method("is_world_visible_q10") and not bool(sim.is_world_visible_q10(0, x_q10, y_q10)):
+				continue
+			_mm_units.append({
+				"x": float(x_q10) / 1024.0,
+				"y": float(y_q10) / 1024.0,
+				"faction": fac,
+				"building": bool(u.get("is_static_building", false)),
+			})
+			if fac == 0 and bool(u.get("is_static_building", false)):
+				var bq = u.get("build_queue")
+				if bq is Array and not bq.is_empty():
+					var prog: int = int(u.get("build_progress_ticks", 0))
+					q_summary = "Factory Queue (%d/5): %s [%dt]" % [bq.size(), ", ".join(PackedStringArray(bq)), prog]
+	_mm_queue_text = q_summary
+	if _queue_label != null:
+		_queue_label.text = _mm_queue_text
+	if _minimap_overlay != null:
+		_minimap_overlay.queue_redraw()
 
 
 func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = "playing") -> void:
@@ -66,18 +215,63 @@ func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = 
 		elif match_state == "defeat":
 			_status_label.text = "DEFEAT! Press R to Restart"
 		else:
-			_status_label.text = "VoxelStack RTS (v1.5.2) | LMB: Pick/Box | RMB: Move | 1-5: Squads | B: Build | R: Restart"
+			_status_label.text = "VoxelStack RTS (v1.5.3) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | B: Build | F5/F9: Save/Load | F8: Autopilot"
 	queue_redraw()
+	if _minimap_overlay != null:
+		_minimap_overlay.queue_redraw()
+
+
+func _emit_minimap_pos(lp: Vector2) -> void:
+	if _minimap_rect == null:
+		return
+	var hw: float = float(terrain.get("world_half_w")) if terrain != null else 512.0
+	var hd: float = float(terrain.get("world_half_d")) if terrain != null else 512.0
+	var u: float = clampf(lp.x / maxf(1.0, _minimap_rect.size.x), 0.0, 1.0)
+	var v: float = clampf(lp.y / maxf(1.0, _minimap_rect.size.y), 0.0, 1.0)
+	minimap_clicked_vs.emit(Vector2((u * 2.0 - 1.0) * hw, ((1.0 - v) * 2.0 - 1.0) * hd))
 
 
 func _on_minimap_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
-		var lp: Vector2 = event.position
-		var hw: float = float(terrain.get("world_half_w")) if terrain != null else 512.0
-		var hd: float = float(terrain.get("world_half_d")) if terrain != null else 512.0
-		var u: float = clampf(lp.x / maxf(1.0, _minimap_rect.size.x), 0.0, 1.0)
-		var v: float = clampf(lp.y / maxf(1.0, _minimap_rect.size.y), 0.0, 1.0)
-		minimap_clicked_vs.emit(Vector2((u * 2.0 - 1.0) * hw, ((1.0 - v) * 2.0 - 1.0) * hd))
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		_mm_dragging = event.pressed
+		if event.pressed:
+			_emit_minimap_pos(event.position)
+	elif event is InputEventMouseMotion and _mm_dragging:
+		_emit_minimap_pos(event.position)
+
+
+func _world_to_minimap(wx: float, wy: float, sz: Vector2) -> Vector2:
+	var hw: float = float(terrain.get("world_half_w")) if terrain != null else 512.0
+	var hd: float = float(terrain.get("world_half_d")) if terrain != null else 512.0
+	var u: float = clampf((wx / maxf(1.0, hw)) * 0.5 + 0.5, 0.0, 1.0)
+	var v: float = clampf(1.0 - ((wy / maxf(1.0, hd)) * 0.5 + 0.5), 0.0, 1.0)
+	return Vector2(u * sz.x, v * sz.y)
+
+
+func _draw_minimap_overlay(ov: Control) -> void:
+	var sz: Vector2 = ov.size
+	if sz.x <= 1.0:
+		return
+	for rn in _mm_nodes:
+		var p: Vector2 = _world_to_minimap(float(rn["x"]), float(rn["y"]), sz)
+		ov.draw_rect(Rect2(p - Vector2(2.0, 2.0), Vector2(4.0, 4.0)), Color(1.0, 0.84, 0.20, 0.95), true)
+	for mu in _mm_units:
+		var p: Vector2 = _world_to_minimap(float(mu["x"]), float(mu["y"]), sz)
+		var col: Color = Color(0.26, 0.72, 1.0, 0.98) if int(mu["faction"]) == 0 else Color(0.98, 0.30, 0.24, 0.98)
+		var half_s: float = 2.5 if bool(mu["building"]) else 1.5
+		ov.draw_rect(Rect2(p - Vector2(half_s, half_s), Vector2(half_s * 2.0, half_s * 2.0)), col, true)
+
+	if rig != null and is_instance_valid(rig) and rig.has_method("get_world_view_size"):
+		var cc_raw = rig.get("cam_center_vs")
+		var cc: Vector3 = cc_raw if cc_raw is Vector3 else Vector3.ZERO
+		var wv: Vector2 = rig.call("get_world_view_size")
+		var elev_deg: float = float(rig.get("cam_elev_deg")) if rig.get("cam_elev_deg") != null else 42.8
+		var sin_e: float = maxf(0.25, sin(deg_to_rad(elev_deg)))
+		var half_w: float = wv.x * 0.5
+		var half_h: float = (wv.y * 0.5) / sin_e
+		var p_tl: Vector2 = _world_to_minimap(cc.x - half_w, cc.y + half_h, sz)
+		var p_br: Vector2 = _world_to_minimap(cc.x + half_w, cc.y - half_h, sz)
+		ov.draw_rect(Rect2(p_tl, (p_br - p_tl).abs()), Color(1.0, 1.0, 1.0, 0.85), false, 1.0)
 
 
 func _draw() -> void:

@@ -7,26 +7,29 @@
  * Plus Unified Layer Assembly, Structural-Sharing Undo/Redo, and Sculta 3D GLB support.
  */
 
-import { getLang, setLang, t } from "./i18n.js?v=267";
-import { SpriteStackViewport } from "./viewer3d.js?v=267";
-import { FourViewInspector } from "./editor4view.js?v=267";
-import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=267";
+import { getLang, setLang, t } from "./i18n.js?v=268";
+import { SpriteStackViewport } from "./viewer3d.js?v=268";
+import { FourViewInspector } from "./editor4view.js?v=268";
+import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=268";
 import {
   renderLayerKitbashControls,
   fetchKitbashItems,
   renderKitbashList,
   stampKitbashItem
-} from "./kitbash_module.js?v=267";
+} from "./kitbash_module.js?v=268";
 import {
   fetchPalettesLibrary,
   initPaletteControls,
   syncPaletteControls
-} from "./palette_module.js?v=267";
-import { initDesktopUx } from "./desktop_ux_module.js?v=267";
-import { createAtlasInspectorController } from "./atlas_inspector.js?v=267";
-import { createSliceEditorController } from "./slice_editor.js?v=267";
+} from "./palette_module.js?v=268";
+import { initDesktopUx } from "./desktop_ux_module.js?v=268";
+import { createAtlasInspectorController } from "./atlas_inspector.js?v=268";
+import { createSliceEditorController } from "./slice_editor.js?v=268";
 import { VoxelPathBStudioController } from "./viewer3d_gl.js";
 import { MaterialBrushController } from "./material_module.js";
+import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=268";
+import { initMapRosterTab } from "./modules/tab_map_roster.js?v=268";
+import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=268";
 
 let pathBViewport = null;
 let materialBrushCtrl = null;
@@ -9111,6 +9114,7 @@ async function init() {
   syncZRailUI();
   updateViewportPanelBadges();
   updateViewportInsets();
+  initStudioV153Drawer();
 
   // Initialize mobile-first viewport priority on <=1024px without altering >1024px desktop defaults
   const fourviewGrid = document.getElementById("fourview-grid");
@@ -9171,6 +9175,71 @@ async function init() {
   if (state.library.length > 0) {
     await selectAsset(state.library[0]);
   }
+}
+
+function initStudioV153Drawer() {
+  const toggleBtn = document.getElementById("btn-studio-v153");
+  const drawer = document.getElementById("studio-v153-drawer");
+  const closeBtn = document.getElementById("btn-studio-v153-close");
+  if (!toggleBtn || !drawer) return;
+
+  let mounted = false;
+  let csgApi = null;
+  let exportApi = null;
+
+  const ctx = {
+    showToast,
+    setActiveVsvoxPath(p) {
+      if (!p) return;
+      csgApi?.setAssetPath?.(p);
+      exportApi?.setAssetPath?.(p);
+    }
+  };
+
+  function ensureMounted() {
+    if (mounted) return;
+    mounted = true;
+    csgApi = initCsgRefTab(document.getElementById("v153-panel-csg"), ctx);
+    initMapRosterTab(document.getElementById("v153-panel-maps"), ctx);
+    exportApi = initUniversalExportTab(document.getElementById("v153-panel-export"), ctx);
+  }
+
+  function setOpen(isOpen) {
+    if (isOpen) ensureMounted();
+    drawer.hidden = !isOpen;
+    toggleBtn.setAttribute("aria-expanded", String(isOpen));
+    toggleBtn.classList.toggle("active", isOpen);
+  }
+
+  toggleBtn.addEventListener("click", () => setOpen(drawer.hidden));
+  closeBtn?.addEventListener("click", () => setOpen(false));
+
+  const tabBtns = drawer.querySelectorAll("#v153-main-tabs [data-v153-tab]");
+  const panels = {
+    csg: document.getElementById("v153-panel-csg"),
+    maps: document.getElementById("v153-panel-maps"),
+    export: document.getElementById("v153-panel-export")
+  };
+
+  tabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.v153Tab || "csg";
+      tabBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      for (const [key, panel] of Object.entries(panels)) {
+        if (panel) panel.hidden = key !== target;
+      }
+    });
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !drawer.hidden) {
+      setOpen(false);
+    }
+  });
 }
 
 document.addEventListener("DOMContentLoaded", init);

@@ -1,16 +1,28 @@
 @tool
 extends Control
 
-## VoxelStack Studio v1.5.2 — Canonical Production RTS Starter Root (`RtsGameRoot.gd`)
+## VoxelStack Studio v1.5.3 — Canonical Production RTS Starter Root (`RtsGameRoot.gd`)
 ##
 ## - Loads `maps/skirmish_valley.vsmap.json` FIRST -> passes `water_level_z = terrain.water_level_q10 / 1024.0`
 ##   to `enable_environment()` BEFORE `attach_terrain()` (zero water-level clobber!).
-## - Quantizes ALL player click/build inputs to integers BEFORE entering `RtsUnitSim.gd` (`step_fixed_units`).
-## - Consumes frozen fire snapshots (`@socket` one-way), carve events (`register_cover_on_rest: false`),
-##   FOW-gated env emitters/particles/blast lights, and visible-only HUD bars strictly inside `_process()`.
+## - Quantizes ALL player click/build/order inputs to int64 BEFORE entering `sim.apply_command()`.
+## - Drains VFX/Carve/Env queues and `RtsAudioBus.drain_and_play()` strictly inside `_process()`.
+## - Supports F1–F6 debug overlay, F5/F9 VSRS+VSRJ quick save/restore, F8 dual-AI Autopilot,
+##   A/P/S/H tactical orders, factory unit queuing, and `__destr_*` clone rebinding.
 
 const _RtsUnitSim := preload("RtsUnitSim.gd")
 const _RtsHud := preload("RtsHud.gd")
+const _RtsAudioBus := preload("RtsAudioBus.gd")
+const _RtsDebugOverlay := preload("RtsDebugOverlay.gd")
+const _RtsCommandJournal := preload("RtsCommandJournal.gd")
+
+const UNIT_CODE_BY_ASSET := {
+	"trooper": 0,
+	"grizzly": 1,
+	"mech_walker": 2,
+	"hover_skiff": 3,
+	"gunship": 4,
+}
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
@@ -18,6 +30,10 @@ var env: Node = null
 var fow: RefCounted = null
 var sim: RefCounted = null
 var hud: Control = null
+var audio_bus: Node2D = null
+var debug_overlay: Control = null
+
+var autopilot_enabled: bool = false
 
 var _sdk_dir: String = ""
 var _assets_dir: String = ""
@@ -26,12 +42,15 @@ var _cam_center := Vector3(0.0, 12.0, 0.0)
 var _cam_yaw: float = deg_to_rad(12.0)
 var _cam_zoom: float = 1.0
 var _build_mode: bool = false
+var _pending_order_mode: String = ""
 var _cursor_world_vs := Vector3(32.0, -48.0, 2.0)
 var _dragging_box: bool = false
 var _drag_start := Vector2.ZERO
 var _panning: bool = false
 var _last_entities: Array[Dictionary] = []
 var _transient_lights: Array[Dictionary] = []
+var _last_snapshot_bytes: PackedByteArray = PackedByteArray()
+var _last_journal_bytes: PackedByteArray = PackedByteArray()
 
 var lighting: Dictionary = {
 	"sun_az_deg": 315.0, "sun_el_deg": 56.5,
@@ -120,35 +139,252 @@ func _ready() -> void:
 
 	sim = _RtsUnitSim.new()
 	sim.init_sim(_sdk_dir, terrain, map_meta)
+	if sim.journal == null:
+		sim.journal = _RtsCommandJournal.new()
+	sim.set_replay_mode(false)
+	sim.autopilot_enabled = autopilot_enabled
 	if fow != null:
 		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
 		fow.commit_texture(1.0)
 
+	audio_bus = _RtsAudioBus.new()
+	audio_bus.name = "RtsAudioBus"
+	add_child(audio_bus)
+
 	hud = _RtsHud.new()
 	add_child(hud)
 	hud.setup_hud(rig, terrain)
+	hud.set_autopilot_enabled(autopilot_enabled)
 	hud.minimap_clicked_vs.connect(func(xy: Vector2) -> void:
 		_cam_center = Vector3(xy.x, xy.y, 0.0)
 		rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
 	)
 	hud.build_mode_toggled.connect(func(on: bool) -> void:
 		_build_mode = on
-		if not on:
+		if not on and rig != null:
 			rig.clear_build_grid()
 	)
+	hud.queue_unit_requested.connect(_on_hud_queue_unit)
+	hud.autopilot_toggled.connect(func(on: bool) -> void:
+		set_autopilot_enabled(on)
+	)
+	hud.tactical_order_requested.connect(_on_hud_tactical_order)
+
+	debug_overlay = _RtsDebugOverlay.new()
+	debug_overlay.name = "RtsDebugOverlay"
+	debug_overlay.consume_f5_key = false # Root owns F5 Quick-Save; Shift+F5 / F7 toggles ACL layer
+	add_child(debug_overlay)
+	debug_overlay.bind_context(rig, sim, audio_bus)
 
 
-func _restart_match() -> void:
-	if terrain != null and not _map_path.is_empty():
-		var lr: Dictionary = terrain.load_map(_map_path)
-		if sim != null:
-			sim.init_sim(_sdk_dir, terrain, lr.get("map", {}))
-		if hud != null:
-			hud.refresh_minimap()
+func set_autopilot_enabled(on: bool) -> void:
+	autopilot_enabled = on
+	if sim != null:
+		sim.autopilot_enabled = on
+	if hud != null:
+		hud.set_autopilot_enabled(on)
+	if debug_overlay != null:
+		debug_overlay.set_runtime_status(on)
+
+
+func _selected_friendly_uids(include_buildings: bool = false) -> PackedInt64Array:
+	var uids := PackedInt64Array()
+	if sim == null:
+		return uids
+	for u in sim.units:
+		if not bool(u["alive"]) or not bool(u["selected"]) or int(u["faction"]) != 0:
+			continue
+		if not include_buildings and bool(u["is_static_building"]):
+			continue
+		uids.append(int(u["uid"]))
+	return uids
+
+
+func _find_friendly_factory_uid() -> int:
+	if sim == null:
+		return -1
+	var fallback_uid: int = -1
+	for u in sim.units:
+		if not bool(u["alive"]) or int(u["faction"]) != 0 or not bool(u["is_static_building"]):
+			continue
+		var uid_i: int = int(u["uid"])
+		if bool(u["selected"]):
+			return uid_i
+		if fallback_uid < 0:
+			fallback_uid = uid_i
+	return fallback_uid
+
+
+func _issue_unit_order_at_q10(cmd_type: int, x_q10: int, y_q10: int) -> bool:
+	var uids: PackedInt64Array = _selected_friendly_uids(false)
+	if uids.is_empty():
+		return false
+	var args := PackedInt64Array([x_q10, y_q10])
+	args.append_array(uids)
+	return bool(sim.apply_command(_RtsCommandJournal.make_command(sim.sim_tick + 1, 0, cmd_type, args)))
+
+
+func _on_hud_queue_unit(asset_id: String) -> void:
+	if sim == null or not UNIT_CODE_BY_ASSET.has(asset_id):
+		return
+	var fac_uid: int = _find_friendly_factory_uid()
+	if fac_uid < 0:
+		return
+	var ucode: int = int(UNIT_CODE_BY_ASSET[asset_id])
+	sim.apply_command(_RtsCommandJournal.make_command(
+		sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([fac_uid, ucode])
+	))
+
+
+func _on_hud_tactical_order(order_name: String) -> void:
+	if sim == null:
+		return
+	match order_name:
+		"attack_move":
+			_pending_order_mode = "attack_move"
+		"patrol":
+			_pending_order_mode = "patrol"
+		"stop":
+			_pending_order_mode = ""
+			var uids_s: PackedInt64Array = _selected_friendly_uids(false)
+			if not uids_s.is_empty():
+				sim.apply_command(_RtsCommandJournal.make_command(
+					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_STOP, uids_s
+				))
+		"hold_fire":
+			_pending_order_mode = ""
+			var uids_h: PackedInt64Array = _selected_friendly_uids(false)
+			if not uids_h.is_empty():
+				var args_h := PackedInt64Array([-1])
+				args_h.append_array(uids_h)
+				sim.apply_command(_RtsCommandJournal.make_command(
+					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_HOLD_FIRE, args_h
+				))
+
+
+func save_snapshot_and_journal() -> Dictionary:
+	if sim == null:
+		return {"ok": false}
+	_last_snapshot_bytes = _RtsCommandJournal.encode_snapshot(sim, terrain)
+	if sim.journal == null:
+		sim.journal = _RtsCommandJournal.new()
+	_last_journal_bytes = sim.journal.encode_journal(sim.sim_tick, sim.compute_sim_lockstep_hash())
+	return {
+		"ok": not _last_snapshot_bytes.is_empty(),
+		"snapshot_bytes": _last_snapshot_bytes.size(),
+		"journal_bytes": _last_journal_bytes.size(),
+		"sim_tick": sim.sim_tick,
+	}
+
+
+func _post_restore_or_restart_sync(replay_carves: bool, saved_wet_mask: PackedByteArray = PackedByteArray()) -> void:
+	if terrain != null and sim != null and sim.flow != null:
+		terrain.water_level_q10 = sim.flow.water_level_q10
+		terrain.water_level_z = float(terrain.water_level_q10) / 1024.0
+		if terrain.get("wreck_mask") is PackedByteArray:
+			(terrain.get("wreck_mask") as PackedByteArray).fill(0)
+		terrain.heights_q10 = sim.flow.vert_h_q10.duplicate()
+		if terrain.has_method("_sync_float_from_q10"):
+			terrain.call("_sync_float_from_q10")
+		var gw_t: int = int(terrain.get("grid_w"))
+		var gd_t: int = int(terrain.get("grid_d"))
+		if saved_wet_mask.size() == gw_t * gd_t:
+			terrain.wet_mask = saved_wet_mask.duplicate()
+		elif terrain.has_method("recompute_river_wet_mask"):
+			terrain.call("recompute_river_wet_mask", false)
+		terrain._terrain_ver = int(terrain.get("_terrain_ver")) + 1
+		if terrain.has_method("invalidate_hero_blocker"):
+			terrain.call("invalidate_hero_blocker")
+		if terrain.has_method("_rebuild_rg_cache_full"):
+			terrain.call("_rebuild_rg_cache_full")
+		if bool(terrain.get("_clipmap_mode")):
+			terrain.set("_height_dirty", true)
+		elif terrain.has_method("_sync_gpu_height_texture"):
+			terrain.call("_sync_gpu_height_texture")
+
+	if hud != null:
+		hud.refresh_minimap()
+
+	_last_entities = sim.build_batch_entities() if sim != null else []
+
+	if replay_carves and sim != null and rig != null:
+		var ent_by_id: Dictionary = {}
+		for ent in _last_entities:
+			ent_by_id[str(ent.get("id", ""))] = ent
+		for ch in sim.carve_history:
+			var cid: String = str(ch.get("entity_id", ""))
+			if ent_by_id.has(cid):
+				var cpos := Vector3(
+					float(int(ch["x_q10"])) / 1024.0,
+					float(int(ch["y_q10"])) / 1024.0,
+					float(int(ch["z_q10"])) / 1024.0
+				)
+				rig.carve_entity_sphere(
+					ent_by_id[cid],
+					cpos,
+					float(int(ch["r_q10"])) / 1024.0,
+					{"register_cover_on_rest": false, "enable_structural_bfs": true}
+				)
+
+	if env != null and is_instance_valid(env) and env.has_method("clear_runtime_fx"):
+		env.call("clear_runtime_fx", terrain)
+	var vfx_dir = rig.get_vfx_director() if (rig != null and rig.has_method("get_vfx_director")) else null
+	if vfx_dir != null and vfx_dir.has_method("clear"):
+		vfx_dir.call("clear")
+	if fow != null and sim != null:
+		fow.reset_shroud()
+		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
+		fow.commit_texture(1.0)
 	_transient_lights.clear()
+	if sim != null:
+		sim.pending_vfx_events.clear()
+		sim.pending_carve_events.clear()
+		sim.pending_env_events.clear()
+		sim.pending_audio_events.clear()
 	if rig != null:
 		rig.clear_build_grid()
 	_build_mode = false
+	_pending_order_mode = ""
+	if hud != null:
+		hud.set_build_mode(false)
+		hud.update_hud_state(sim, autopilot_enabled)
+
+
+func restore_snapshot_bytes(bytes: PackedByteArray) -> Dictionary:
+	if sim == null or bytes.is_empty():
+		return {"ok": false, "error": "No snapshot bytes"}
+	if rig != null and is_instance_valid(rig):
+		var dm = rig.get("_destructible")
+		if dm != null:
+			dm.call("clear")
+	var res: Dictionary = _RtsCommandJournal.decode_snapshot(sim, bytes, terrain)
+	if not bool(res.get("ok", false)):
+		return res
+	sim.autopilot_enabled = autopilot_enabled
+	var saved_wet: PackedByteArray = res.get("saved_wet_mask", PackedByteArray())
+	_post_restore_or_restart_sync(true, saved_wet)
+	return res
+
+
+func _restart_match() -> void:
+	if rig != null and is_instance_valid(rig):
+		var dm = rig.get("_destructible")
+		if dm != null:
+			dm.call("clear")
+	var saved_wet := PackedByteArray()
+	if terrain != null and not _map_path.is_empty():
+		var lr: Dictionary = terrain.load_map(_map_path)
+		if terrain.get("wet_mask") is PackedByteArray:
+			saved_wet = (terrain.get("wet_mask") as PackedByteArray).duplicate()
+		if sim != null:
+			sim.init_sim(_sdk_dir, terrain, lr.get("map", {}))
+			if sim.journal == null:
+				sim.journal = _RtsCommandJournal.new()
+			else:
+				sim.journal.clear()
+			sim.set_replay_mode(false)
+			sim.autopilot_enabled = autopilot_enabled
+	_post_restore_or_restart_sync(false, saved_wet)
 
 
 func _physics_process(delta: float) -> void:
@@ -183,6 +419,15 @@ func _process(delta: float) -> void:
 	var inv_q10: float = 1.0 / 1024.0
 	_last_entities = sim.build_batch_entities()
 
+	# Rebind active destructible clones so carved volumes remain visible across frames!
+	var dm = rig.get("_destructible")
+	if dm != null:
+		for ent in _last_entities:
+			var cid_r: String = str(ent.get("id", ""))
+			if not cid_r.is_empty() and bool(dm.call("is_cloned", cid_r)):
+				ent["base_asset_id"] = ent["asset_id"]
+				ent["asset_id"] = "__destr_" + cid_r
+
 	# Push FOW-tagged continuous tread/downdraft emitters strictly on render thread
 	if env != null:
 		for u in sim.units:
@@ -204,7 +449,7 @@ func _process(delta: float) -> void:
 					"strength": 1.0, "type": 0, "fow_team": team_s,
 				})
 
-	# Drain one-way VFX, carve, and env queues strictly inside _process()!
+	# Drain one-way VFX, carve, env, and audio queues strictly inside `_process()`!
 	var vfx_dir = rig.get_vfx_director() if rig.has_method("get_vfx_director") else null
 	for ev in sim.drain_pending_vfx_events():
 		var kind: String = str(ev.get("kind", ""))
@@ -261,6 +506,9 @@ func _process(delta: float) -> void:
 						"damage_level": 1.0, "register_cover_on_rest": false,
 					})
 
+	if audio_bus != null:
+		audio_bus.call("drain_and_play", sim, _cam_center, _cam_yaw, rig)
+
 	# Build-grid preview strictly via integer `sim.is_build_cell_valid_q10()` (zero float passability!)
 	if _build_mode:
 		var gx_snap: int = int(floor(_cursor_world_vs.x / 16.0)) * 16 - 48
@@ -314,21 +562,47 @@ func _process(delta: float) -> void:
 		var uid_s: String = str(u["id"])
 		if vis_by_id.has(uid_s):
 			hud_items.append({"ent": vis_by_id[uid_s], "hp_frac": float(int(u["hp_q10"])) / maxf(1.0, float(int(u["max_hp_q10"])))})
+	hud.update_hud_state(sim, autopilot_enabled)
 	hud.update_hud_units(hud_items, sim.get_victory_state())
+
+	if debug_overlay != null and debug_overlay.visible:
+		var ai_arr: Array = sim.get("ai_factions") if sim.get("ai_factions") is Array else []
+		var p0_ph: int = int(ai_arr[0].get("phase")) if ai_arr.size() >= 1 and ai_arr[0] != null else 0
+		var p1_ph: int = int(ai_arr[1].get("phase")) if ai_arr.size() >= 2 and ai_arr[1] != null else 0
+		debug_overlay.set_runtime_status(autopilot_enabled, PackedInt32Array([p0_ph, p1_ph]))
+		debug_overlay.queue_redraw()
 
 
 func _unhandled_input(event: InputEvent) -> void:
 	if rig == null or sim == null:
 		return
 	if event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_B:
+		var ke := event as InputEventKey
+		if ke.keycode == KEY_B:
 			_build_mode = not _build_mode
+			if hud != null:
+				hud.set_build_mode(_build_mode)
 			if not _build_mode:
 				rig.clear_build_grid()
-		elif event.keycode == KEY_R:
+		elif ke.keycode == KEY_R:
 			_restart_match()
-		elif event.keycode >= KEY_1 and event.keycode <= KEY_5:
-			sim.select_control_group(event.keycode - KEY_0)
+		elif ke.keycode == KEY_A:
+			_on_hud_tactical_order("attack_move")
+		elif ke.keycode == KEY_P:
+			_on_hud_tactical_order("patrol")
+		elif ke.keycode == KEY_S:
+			_on_hud_tactical_order("stop")
+		elif ke.keycode == KEY_H:
+			_on_hud_tactical_order("hold_fire")
+		elif ke.keycode == KEY_F8:
+			set_autopilot_enabled(not autopilot_enabled)
+		elif ke.keycode == KEY_F5 and not ke.shift_pressed:
+			save_snapshot_and_journal()
+		elif ke.keycode == KEY_F9:
+			if not _last_snapshot_bytes.is_empty():
+				restore_snapshot_bytes(_last_snapshot_bytes)
+		elif ke.keycode >= KEY_1 and ke.keycode <= KEY_5:
+			sim.select_control_group(ke.keycode - KEY_0)
 	elif event is InputEventMouseButton:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
 			_cam_zoom = clampf(_cam_zoom * 1.12, 0.25, 2.5)
@@ -341,14 +615,26 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif event.button_index == MOUSE_BUTTON_LEFT:
 			if _build_mode and event.pressed:
 				var g_b: Vector3 = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
-				# Integer-quantized build coordinates BEFORE entering RtsUnitSim!
+				# Integer-quantized build coordinates BEFORE entering `sim.apply_command`!
 				var bx_q10: int = int(floor(g_b.x / 16.0)) * 16384
 				var by_q10: int = int(floor(g_b.y / 16.0)) * 16384
-				if sim.place_building_q10("power_factory", bx_q10, by_q10, 0) >= 0:
+				if sim.apply_command(_RtsCommandJournal.make_command(
+					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([0, bx_q10, by_q10])
+				)):
 					_build_mode = false
+					if hud != null:
+						hud.set_build_mode(false)
 					rig.clear_build_grid()
 					if hud != null:
 						hud.refresh_minimap()
+				return
+			if not _pending_order_mode.is_empty() and event.pressed:
+				var g_ord: Vector3 = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
+				var ox_q10: int = int(round(g_ord.x * 1024.0))
+				var oy_q10: int = int(round(g_ord.y * 1024.0))
+				var ctype: int = _RtsCommandJournal.CmdType.CMD_PATROL if _pending_order_mode == "patrol" else _RtsCommandJournal.CmdType.CMD_ATTACK_MOVE
+				_issue_unit_order_at_q10(ctype, ox_q10, oy_q10)
+				_pending_order_mode = ""
 				return
 			if event.pressed:
 				_dragging_box = true
@@ -371,8 +657,41 @@ func _unhandled_input(event: InputEvent) -> void:
 						u["selected"] = bool(u["alive"]) and sel_ids.has(str(u["id"])) and int(u["faction"]) == 0
 		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
 			var g_hit: Vector3 = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
-			# Integer-quantized move command at input boundary BEFORE entering RtsUnitSim!
-			sim.command_move_selected_q10(int(round(g_hit.x * 1024.0)), int(round(g_hit.y * 1024.0)))
+			var gx_q10: int = int(round(g_hit.x * 1024.0))
+			var gy_q10: int = int(round(g_hit.y * 1024.0))
+			if not _pending_order_mode.is_empty():
+				var ctype_r: int = _RtsCommandJournal.CmdType.CMD_PATROL if _pending_order_mode == "patrol" else _RtsCommandJournal.CmdType.CMD_ATTACK_MOVE
+				_issue_unit_order_at_q10(ctype_r, gx_q10, gy_q10)
+				_pending_order_mode = ""
+			else:
+				var sel_mobile: PackedInt64Array = _selected_friendly_uids(false)
+				if not sel_mobile.is_empty():
+					# Check if right-clicked near an active resource node -> CMD_HARVEST; otherwise CMD_MOVE
+					var hit_node_id: int = -1
+					var rn_raw = sim.get("resource_nodes")
+					if rn_raw is Array:
+						for rn in rn_raw:
+							if rn is Dictionary and int(rn.get("remaining_i64", 0)) > 0:
+								var dx_n: int = gx_q10 - int(rn.get("x_q10", 0))
+								var dy_n: int = gy_q10 - int(rn.get("y_q10", 0))
+								if dx_n * dx_n + dy_n * dy_n <= 24576 * 24576:
+									hit_node_id = int(rn.get("id", -1))
+									break
+					if hit_node_id >= 0:
+						var args_hv := PackedInt64Array([hit_node_id])
+						args_hv.append_array(sel_mobile)
+						sim.apply_command(_RtsCommandJournal.make_command(sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_HARVEST, args_hv))
+					else:
+						_issue_unit_order_at_q10(_RtsCommandJournal.CmdType.CMD_MOVE, gx_q10, gy_q10)
+				else:
+					var fac_uid: int = _find_friendly_factory_uid()
+					if fac_uid >= 0:
+						for u in sim.units:
+							if int(u["uid"]) == fac_uid and bool(u["selected"]):
+								sim.apply_command(_RtsCommandJournal.make_command(
+									sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_SET_RALLY, PackedInt64Array([fac_uid, gx_q10, gy_q10])
+								))
+								break
 	elif event is InputEventMouseMotion:
 		if _panning:
 			var pan: Vector2 = rig.screen_delta_to_world_pan(event.relative)
@@ -386,9 +705,19 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _exit_tree() -> void:
+	if rig != null and is_instance_valid(rig):
+		var dm = rig.get("_destructible")
+		if dm != null:
+			dm.call("clear")
+			dm.set("_rig", null)
+			dm.set("_batch", null)
+			dm.set("_env_module", null)
+			rig.set("_destructible", null)
 	if env != null and is_instance_valid(env) and env.has_method("cleanup"):
 		env.call("cleanup")
 	if terrain != null and is_instance_valid(terrain) and terrain.has_method("cleanup_gpu"):
 		terrain.call("cleanup_gpu")
-	if rig != null and is_instance_valid(rig) and rig.batch != null and rig.batch.rd_baker != null:
-		rig.batch.rd_baker.cleanup()
+	rig = null
+	env = null
+	terrain = null
+	fow = null

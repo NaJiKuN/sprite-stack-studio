@@ -776,6 +776,7 @@ def compute_cast_shadow_mask_dda(
     origin_part_ids: np.ndarray,  # (N,) int32
     sun_dir_w: np.ndarray,  # (3,) unit vector toward sun
     canonical_dz: float = 1.0,
+    origin_bias: float = 1.15,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fast vectorized NumPy 3D DDA sun-ray caster (`<4 ms` for ~3,000 visible surface voxels).
 
@@ -789,8 +790,9 @@ def compute_cast_shadow_mask_dda(
 
     sd = np.asarray(sun_dir_w, dtype=np.float64)
     sd = sd / max(1e-9, float(np.linalg.norm(sd)))
-    # Offset slightly toward sun so origin voxel itself doesn't self-hit
-    start_w = np.asarray(origins_world_vs, dtype=np.float64) + sd[None, :] * 1.15
+    # Offset slightly toward sun so origin voxel itself doesn't self-hit (0.0 for ground-plane points)
+    bias = float(origin_bias)
+    start_w = np.asarray(origins_world_vs, dtype=np.float64) + (sd[None, :] * bias if bias != 0.0 else 0.0)
     inv_dz = 1.0 / max(1e-5, float(canonical_dz))
 
     for pi, cp in enumerate(parts):
@@ -2206,3 +2208,450 @@ def build_critic_sheet_and_audit(
         audit.update(extra_meta)
 
     return sheet, audit
+
+
+# ---------------------------------------------------------------------------
+# Stage S4 (`v1.5.3`): Mode Grid-Snap, Look-Round 6-Pass Strip, & Stack Angle Audit
+# ---------------------------------------------------------------------------
+
+
+def snap_reference_grid_mode(
+    rgba: np.ndarray,
+    scale: int | None = None,
+    *,
+    phase_y: int | None = None,
+    phase_x: int | None = None,
+) -> np.ndarray:
+    """Snap a pixel-art reference image to its `k x k` grid using statistical mode RGB
+    over opaque pixels (`alpha >= 128`) and hard binary alpha (`0` or `255`).
+    """
+    arr = np.asarray(rgba, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError(f"Expected HxWx4 RGBA image, got shape {arr.shape}")
+    if arr.shape[2] == 3:
+        arr = np.concatenate([arr, np.full((*arr.shape[:2], 1), 255, dtype=np.uint8)], axis=2)
+
+    if scale is not None and int(scale) >= 1:
+        k = int(scale)
+        py = 0 if phase_y is None else int(phase_y)
+        px = 0 if phase_x is None else int(phase_x)
+    else:
+        sc_info = detect_pixel_art_scale(arr)
+        k = int(sc_info["scale"])
+        py = int(sc_info["phase_y"]) if phase_y is None else int(phase_y)
+        px = int(sc_info["phase_x"]) if phase_x is None else int(phase_x)
+
+    if k <= 1:
+        out = arr.copy()
+        out[..., 3] = np.where(out[..., 3] >= 128, np.uint8(255), np.uint8(0))
+        return out
+
+    h, w = arr.shape[:2]
+    bh = max(1, (h - py) // k)
+    bw = max(1, (w - px) // k)
+    sub = arr[py : py + bh * k, px : px + bw * k].reshape(bh, k, bw, k, 4)
+    # Transpose to (bh, bw, k*k, 4) for per-cell mode computation
+    cells = np.transpose(sub, (0, 2, 1, 3, 4)).reshape(bh, bw, k * k, 4)
+    opaque = cells[..., 3] >= 128
+    opp_count = opaque.sum(axis=-1)
+    cell_opaque = opp_count >= ((k * k + 1) // 2)
+
+    out = np.zeros((bh, bw, 4), dtype=np.uint8)
+    if not cell_opaque.any():
+        return out
+
+    if k * k <= 64:
+        rgb32 = cells[..., :3].astype(np.int32)
+        codes = (rgb32[..., 0] << 16) | (rgb32[..., 1] << 8) | rgb32[..., 2]
+        eq = (codes[:, :, :, None] == codes[:, :, None, :]) & opaque[:, :, :, None] & opaque[:, :, None, :]
+        counts = eq.sum(axis=-1)
+        best_idx = np.argmax(counts, axis=-1)
+        ys_o, xs_o = np.nonzero(cell_opaque)
+        out[ys_o, xs_o, :3] = cells[ys_o, xs_o, best_idx[ys_o, xs_o], :3]
+        out[ys_o, xs_o, 3] = 255
+    else:
+        ys_o, xs_o = np.nonzero(cell_opaque)
+        for y_i, x_i in zip(ys_o.tolist(), xs_o.tolist()):
+            pts = cells[y_i, x_i, opaque[y_i, x_i], :3]
+            uniq, cnts = np.unique(pts, axis=0, return_counts=True)
+            out[y_i, x_i, :3] = uniq[int(np.argmax(cnts))]
+            out[y_i, x_i, 3] = 255
+    return out
+
+
+def audit_stack_angles(
+    parts: list[CompiledCsgPart],
+    *,
+    canonical_dz: float = 1.0,
+    yaw_deg: float = 45.0,
+) -> dict[str, Any]:
+    """Compare flat-slice projection (1 draw/slice) vs DDA reference at `28°` low tilt
+    and record gameplay `42.8°` silhouette fill readability.
+    """
+    max_span = max([16] + [max(p.occ.shape) for p in parts])
+    pad = 12
+    H_c = max(32, max_span * 2 + pad * 2)
+    W_c = max(32, max_span * 2 + pad * 2)
+    sc_xy = (W_c * 0.5, H_c * 0.55)
+
+    dda_28 = render_parts_orthographic_dda(
+        parts, canvas_hw=(H_c, W_c), yaw_deg=yaw_deg, elev_deg=28.0,
+        canonical_dz=canonical_dz, screen_center_xy=sc_xy, silhouette_only=True,
+    )
+    ref_28 = dda_28["alpha"]
+
+    def _project_flat_slices(sub_draws: int) -> np.ndarray:
+        cov = np.zeros((H_c, W_c), dtype=bool)
+        cb = camera_basis_vs(yaw_deg, 28.0)
+        for cp in parts:
+            Zp, Dp, Wp = cp.occ.shape
+            if not cp.occ.any():
+                continue
+            cz, cy, cx = np.nonzero(cp.occ)
+            wyr = math.radians(float(cp.world_yaw_deg))
+            cw, sw = math.cos(wyr), math.sin(wyr)
+            lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+            ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+            wx = cp.world_pos_vs[0] + cw * lx - sw * ly
+            wy = cp.world_pos_vs[1] + sw * lx + cw * ly
+            sx = wx * cb["right"][0] + wy * cb["right"][1]
+            for sd_i in range(sub_draws):
+                z_frac = float(sd_i) / float(sub_draws)
+                lz = (cz.astype(np.float64) + 0.5 + z_frac - cp.pivot_xyz[2]) * float(canonical_dz)
+                wz = cp.world_pos_vs[2] + lz
+                sy_up = wx * cb["up"][0] + wy * cb["up"][1] + wz * cb["up"][2]
+                px = np.floor(sc_xy[0] + sx).astype(np.int32)
+                py = np.floor(sc_xy[1] - sy_up).astype(np.int32)
+                inb = (px >= 0) & (px < W_c) & (py >= 0) & (py < H_c)
+                cov[py[inb], px[inb]] = True
+        return cov
+
+    flat_1 = _project_flat_slices(1)
+    gap_28 = float((ref_28 & (~flat_1)).sum()) / float(max(1, int(ref_28.sum())))
+    rec_sub = 1
+    if gap_28 > 0.02:
+        for cand_sd in (2, 3, 4):
+            rec_sub = cand_sd
+            if float((ref_28 & (~_project_flat_slices(cand_sd))).sum()) / float(max(1, int(ref_28.sum()))) <= 0.02:
+                break
+
+    dda_42 = render_parts_orthographic_dda(
+        parts, canvas_hw=(H_c, W_c), yaw_deg=yaw_deg, elev_deg=42.8,
+        canonical_dz=canonical_dz, screen_center_xy=sc_xy, silhouette_only=True,
+    )
+    ref_42 = dda_42["alpha"]
+    if ref_42.any():
+        ys, xs = np.nonzero(ref_42)
+        bbox_area = max(1, (int(ys.max()) - int(ys.min()) + 1) * (int(xs.max()) - int(xs.min()) + 1))
+        fill_42 = float(ref_42.sum()) / float(bbox_area)
+    else:
+        fill_42 = 0.0
+
+    return {
+        "low_angle_deg": 28.0,
+        "low_angle_gap_ratio_28deg": round(gap_28, 4),
+        "recommended_sub_draws": int(rec_sub),
+        "gameplay_angle_deg": 42.8,
+        "silhouette_fill_ratio_42deg": round(fill_42, 4),
+    }
+
+
+def _compute_flat_cutout_metrics(
+    fg_mask: np.ndarray,
+    normal_u8: np.ndarray,
+    ao_u8: np.ndarray,
+) -> tuple[float, float, bool]:
+    """4-connected opaque components with `|dNormal_u8| <= 3` and `|dAO_u8| <= 4` exceeding 2.5%."""
+    n_fg = int(fg_mask.sum())
+    if n_fg == 0:
+        return (0.0, 0.0, False)
+    H, W = fg_mask.shape
+    visited = np.zeros((H, W), dtype=bool)
+    norm_i = normal_u8.astype(np.int16)
+    ao_i = ao_u8.astype(np.int16)
+    ys_fg, xs_fg = np.nonzero(fg_mask)
+    exceed_sum = 0
+    max_comp = 0
+    for y0, x0 in zip(ys_fg.tolist(), xs_fg.tolist()):
+        if visited[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        visited[y0, x0] = True
+        comp_size = 0
+        while stack:
+            cy, cx = stack.pop()
+            comp_size += 1
+            cn = norm_i[cy, cx]
+            ca = int(ao_i[cy, cx])
+            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                ny, nx = cy + dy, cx + dx
+                if 0 <= ny < H and 0 <= nx < W and fg_mask[ny, nx] and not visited[ny, nx]:
+                    if int(np.max(np.abs(norm_i[ny, nx] - cn))) <= 3 and abs(int(ao_i[ny, nx]) - ca) <= 4:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+        if comp_size > max_comp:
+            max_comp = comp_size
+        if float(comp_size) > 0.025 * float(n_fg):
+            exceed_sum += comp_size
+    mass_ratio = float(exceed_sum) / float(n_fg)
+    max_ratio = float(max_comp) / float(n_fg)
+    return (round(mass_ratio, 4), round(max_ratio, 4), bool(mass_ratio > 0.0))
+
+
+def _compute_orphan_speckle_ratio(fg_mask: np.ndarray, final_rgb: np.ndarray) -> float:
+    """Ratio of 1x opaque pixels differing in Oklab `dE > 0.08` from ALL 8 opaque neighbors."""
+    n_fg = int(fg_mask.sum())
+    if n_fg < 4:
+        return 0.0
+    lab = _img_to_oklab(final_rgb)
+    p_fg = np.pad(fg_mask, 1, mode="constant", constant_values=False)
+    p_lab = np.pad(lab, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    has_nbr = np.zeros_like(fg_mask, dtype=bool)
+    min_de = np.full(fg_mask.shape, 1e9, dtype=np.float32)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            y_sl = slice(1 + dy, 1 + dy + fg_mask.shape[0])
+            x_sl = slice(1 + dx, 1 + dx + fg_mask.shape[1])
+            n_fg_m = p_fg[y_sl, x_sl] & fg_mask
+            has_nbr |= n_fg_m
+            de = np.linalg.norm(p_lab[y_sl, x_sl] - lab, axis=-1)
+            min_de = np.where(n_fg_m, np.minimum(min_de, de), min_de)
+    orphans = fg_mask & has_nbr & (min_de > 0.08)
+    return round(float(orphans.sum()) / float(n_fg), 4)
+
+
+def render_look_round_strip(
+    source_path_or_spec: str | Any,
+    out_dir: str | Any,
+    *,
+    yaw_deg: float = 45.0,
+    elev_deg: float | None = None,
+    sun_dir_w: tuple[float, float, float] = (0.42, 0.48, 0.77),
+    asset_id: str | None = None,
+) -> dict[str, Any]:
+    """Render 6-pass Look-Round strip (`Albedo | Normal | Depth | Emissive | AO-Light | Final`)
+    with `1x` top row + `4x NEAREST` bottom row and compute all 5 automated audit metrics.
+    """
+    import json
+    from pathlib import Path
+    from .spritesheet_exporter import vsvox_decoded_to_compiled_parts
+    from .vsvox import decode_vsvox
+
+    out_path = Path(out_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(source_path_or_spec, dict):
+        spec = source_path_or_spec
+        source_kind = str(spec.get("schema") or "vscsg/2")
+        aid = str(asset_id or spec.get("asset_id") or "csg_asset")
+        bundle = compile_csg_spec(spec, strict=True)
+        parts = bundle["parts"]
+        can_dz = float(bundle["canonical_dz"])
+        eff_elev = float(elev_deg if elev_deg is not None else bundle.get("default_elev_deg", 42.8))
+        norms_by_part: list[np.ndarray] = []
+        for cp in parts:
+            n_loc = compute_sdf_normals(cp.occ, sigma=1.2, canonical_dz=can_dz)
+            wyr = math.radians(float(cp.world_yaw_deg))
+            cw, sw = math.cos(wyr), math.sin(wyr)
+            nw = np.stack((cw * n_loc[..., 0] - sw * n_loc[..., 1], sw * n_loc[..., 0] + cw * n_loc[..., 1], n_loc[..., 2]), axis=-1)
+            nlen = np.sqrt(np.sum(nw * nw, axis=-1, keepdims=True))
+            norms_by_part.append((nw / np.maximum(nlen, np.float32(1e-6))).astype(np.float32))
+    else:
+        src_p = Path(source_path_or_spec).expanduser().resolve()
+        if src_p.suffix.lower() == ".json":
+            spec = json.loads(src_p.read_text(encoding="utf-8"))
+            return render_look_round_strip(spec, out_path, yaw_deg=yaw_deg, elev_deg=elev_deg, sun_dir_w=sun_dir_w, asset_id=asset_id or src_p.stem)
+        dec = decode_vsvox(src_p.read_bytes())
+        source_kind = "vsvox"
+        aid = str(asset_id or src_p.stem)
+        can_dz = float(dec.get("canonical_dz", 1.0))
+        eff_elev = float(elev_deg if elev_deg is not None else dec.get("default_elev_deg", 42.8))
+        parts, norms_by_part = vsvox_decoded_to_compiled_parts(dec, frame_idx=0)
+
+    sun_v = np.asarray(sun_dir_w, dtype=np.float32)
+    sun_unit = sun_v / max(1e-6, float(np.linalg.norm(sun_v)))
+    cb = camera_basis_vs(yaw_deg, eff_elev)
+
+    # Compute projected canvas bounds
+    pts_all: list[np.ndarray] = []
+    ao_by_part: list[np.ndarray] = []
+    for cp in parts:
+        ao_by_part.append(compute_voxel_ao(cp.occ))
+        if not cp.occ.any():
+            continue
+        cz, cy, cx = np.nonzero(cp.occ)
+        wyr = math.radians(float(cp.world_yaw_deg))
+        cw, sw = math.cos(wyr), math.sin(wyr)
+        lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+        ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+        lz = (cz.astype(np.float64) + 0.5 - cp.pivot_xyz[2]) * can_dz
+        wx = cp.world_pos_vs[0] + cw * lx - sw * ly
+        wy = cp.world_pos_vs[1] + sw * lx + cw * ly
+        wz = cp.world_pos_vs[2] + lz
+        pts_all.append(np.stack((wx, wy, wz), axis=-1))
+
+    if pts_all:
+        ap = np.concatenate(pts_all, axis=0)
+        sx_a = ap @ cb["right"]
+        sy_a = ap @ cb["up"]
+        pad = 4
+        cx_px = float(math.ceil(-float(sx_a.min()) + pad))
+        cy_px = float(math.ceil(float(sy_a.max()) + pad))
+        W1 = max(16, int(math.ceil(cx_px + float(sx_a.max()) + pad)))
+        H1 = max(16, int(math.ceil(cy_px - float(sy_a.min()) + pad)))
+    else:
+        W1, H1, cx_px, cy_px = 32, 32, 16.0, 16.0
+
+    dda = render_parts_orthographic_dda(
+        parts, canvas_hw=(H1, W1), yaw_deg=yaw_deg, elev_deg=eff_elev,
+        canonical_dz=can_dz, screen_center_xy=(cx_px, cy_px), sun_dir_w=sun_unit, shaded=False,
+    )
+    fg = dda["alpha"]
+    hit_part = dda["hit_part"]
+    hit_vox = dda["hit_vox"]
+
+    albedo_img = np.full((H1, W1, 3), 18, dtype=np.uint8)
+    normal_img = np.full((H1, W1, 3), 18, dtype=np.uint8)
+    depth_img = np.full((H1, W1, 3), 18, dtype=np.uint8)
+    emissive_img = np.full((H1, W1, 3), 12, dtype=np.uint8)
+    ao_light_img = np.full((H1, W1, 3), 18, dtype=np.uint8)
+    final_img = np.full((H1, W1, 3), 18, dtype=np.uint8)
+
+    ndotl_fg_vals: list[np.ndarray] = []
+    albedo_y_vals: list[np.ndarray] = []
+    aolight_y_vals: list[np.ndarray] = []
+
+    if fg.any():
+        d_vals = dda["depth_dcam"][fg]
+        d_min, d_max = float(d_vals.min()), float(d_vals.max())
+        d_u8 = np.clip(np.round(((d_vals - d_min) / max(1e-4, d_max - d_min)) * 255.0), 0.0, 255.0).astype(np.uint8)
+        depth_img[fg] = np.stack((d_u8, d_u8, d_u8), axis=-1)
+
+        for pi, cp in enumerate(parts):
+            pm = fg & (hit_part == pi)
+            if not pm.any():
+                continue
+            hv = hit_vox[pm]
+            cz, cy, cx = hv[:, 0], hv[:, 1], hv[:, 2]
+            raw_rgb = cp.rgb[cz, cy, cx]
+            em_pts = cp.emissive_mask[cz, cy, cx]
+            nw = norms_by_part[pi][cz, cy, cx]
+            ao_pts = ao_by_part[pi][cz, cy, cx]
+
+            albedo_img[pm] = raw_rgb
+            nx2 = np.sum(nw * cb["right"][None, :], axis=-1)
+            ny2 = np.sum(nw * cb["up"][None, :], axis=-1)
+            nz2 = np.maximum(0.0, np.sum(nw * cb["to_cam"][None, :], axis=-1))
+            normal_img[pm] = np.clip(np.round((np.stack((nx2, ny2, nz2), axis=-1) * 0.5 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+
+            em_rgb = np.clip(np.round(raw_rgb.astype(np.float32) * em_pts[:, None]), 0.0, 255.0).astype(np.uint8)
+            emissive_img[pm] = np.where((em_pts > 0.02)[:, None], em_rgb, np.uint8(12))
+
+            ndotl = np.maximum(0.0, np.sum(nw * sun_unit[None, :], axis=-1))
+            eff_ao = 1.0 - (1.0 - np.clip(em_pts, 0.0, 1.0)) * 0.35 * (1.0 - np.clip(ao_pts, 0.0, 1.0))
+            shade_f = np.where(em_pts > 0.5, 1.0, (0.48 + 0.52 * ndotl) * eff_ao)
+            ao_u8 = np.clip(np.round(shade_f * 255.0), 0.0, 255.0).astype(np.uint8)
+            ao_light_img[pm] = np.stack((ao_u8, ao_u8, ao_u8), axis=-1)
+
+            if source_kind == "vsvox":
+                final_img[pm] = _shade_rgb(raw_rgb, nw, em_pts, sun_unit)
+            else:
+                alb_ao = linear_to_srgb_u8(srgb_u8_to_linear(raw_rgb) * eff_ao[:, None])
+                final_img[pm] = _shade_rgb(alb_ao, nw, em_pts, sun_unit)
+
+            non_em = em_pts <= 0.15
+            if non_em.any():
+                lin_a = srgb_u8_to_linear(raw_rgb[non_em])
+                albedo_y_vals.append(0.2126 * lin_a[:, 0] + 0.7152 * lin_a[:, 1] + 0.0722 * lin_a[:, 2])
+                ndotl_fg_vals.append(ndotl[non_em])
+                aolight_y_vals.append(shade_f[non_em])
+
+    # Compose 6-pass strip: 1x top row + 4x NEAREST bottom row
+    pass_names = ["Albedo", "Normal", "Depth", "Emissive", "AO-Light", "Final"]
+    pass_arrays = [albedo_img, normal_img, depth_img, emissive_img, ao_light_img, final_img]
+    pad_x, hdr_h, gap_y = 8, 16, 10
+    col_w = max(W1 * 4, 68)
+    strip_w = len(pass_names) * col_w + (len(pass_names) + 1) * pad_x
+    strip_h = hdr_h + H1 + gap_y + H1 * 4 + pad_x
+    strip_im = Image.new("RGB", (strip_w, strip_h), (14, 17, 22))
+    draw = ImageDraw.Draw(strip_im)
+    for idx, (pname, arr) in enumerate(zip(pass_names, pass_arrays)):
+        ox = pad_x + idx * (col_w + pad_x)
+        draw.text((ox, 2), pname, fill=(215, 225, 238))
+        p1 = Image.fromarray(arr, mode="RGB")
+        p4 = p1.resize((W1 * 4, H1 * 4), Image.Resampling.NEAREST)
+        strip_im.paste(p1, (ox, hdr_h))
+        strip_im.paste(p4, (ox, hdr_h + H1 + gap_y))
+
+    strip_path = out_path / "look_round_strip.png"
+    strip_im.save(strip_path, format="PNG")
+
+    # Compute all 5 audit metrics
+    # 1. baked_shadow_audit
+    baked_corr = 0.0
+    if albedo_y_vals:
+        ay = np.concatenate(albedo_y_vals)
+        ref_sig = np.concatenate(ndotl_fg_vals if source_kind == "vsvox" else aolight_y_vals)
+        if ay.size >= 12 and float(np.std(ay)) > 0.02 and float(np.std(ref_sig)) > 0.02:
+            c_mat = np.corrcoef(ay, ref_sig)
+            if np.isfinite(c_mat[0, 1]):
+                baked_corr = float(c_mat[0, 1])
+    baked_warn = bool(baked_corr > 0.65)
+
+    # 2. orphan_speckle_ratio (1x)
+    orphan_ratio = _compute_orphan_speckle_ratio(fg, final_img)
+
+    # 3. oklab_l_span (1x Final)
+    if fg.any():
+        l_vals = _img_to_oklab(final_img)[..., 0][fg]
+        l_span = float(np.percentile(l_vals, 95.0) - np.percentile(l_vals, 5.0))
+    else:
+        l_span = 0.0
+    l_span_warn = bool(l_span < 0.18)
+
+    # 4. flat_cutout_mass_ratio (1x)
+    flat_mass, flat_max, flat_warn = _compute_flat_cutout_metrics(fg, normal_img, ao_light_img[..., 0])
+
+    # 5. audit_stack_angles (28 deg + 42.8 deg)
+    angle_audit = audit_stack_angles(parts, canonical_dz=can_dz, yaw_deg=yaw_deg)
+
+    warnings: list[str] = []
+    if baked_warn:
+        warnings.append(f"baked_shadow_audit flagged (corr={baked_corr:.3f} > 0.65)")
+    if l_span_warn:
+        warnings.append(f"oklab_l_span low ({l_span:.3f} < 0.18)")
+    if flat_warn:
+        warnings.append(f"flat_cutout_mass_ratio={flat_mass:.3f} (max_region={flat_max:.3f} > 2.5%)")
+
+    audit_data: dict[str, Any] = {
+        "asset_id": aid,
+        "source_kind": source_kind,
+        "passes": pass_names,
+        "size_1x": [W1, H1],
+        "size_4x": [W1 * 4, H1 * 4],
+        "baked_shadow_audit": {
+            "mode": "vsvox_ndotl" if source_kind == "vsvox" else "vscsg_ao_light",
+            "baked_shadow_corr": round(baked_corr, 4),
+            "warning_flagged": baked_warn,
+        },
+        "orphan_speckle_ratio": orphan_ratio,
+        "oklab_l_span": round(l_span, 4),
+        "oklab_l_span_warning": l_span_warn,
+        "flat_cutout_mass_ratio": flat_mass,
+        "flat_cutout_max_region_ratio": flat_max,
+        "flat_cutout_warning": flat_warn,
+        "angle_audit": angle_audit,
+        "warnings": warnings,
+    }
+    audit_path = out_path / "look_round_audit.json"
+    audit_path.write_text(json.dumps(audit_data, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "asset_id": aid,
+        "strip_path": str(strip_path),
+        "audit_path": str(audit_path),
+        "audit": audit_data,
+    }
+

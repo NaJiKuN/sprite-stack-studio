@@ -218,6 +218,7 @@ def pack_slice_atlas(
     atlas = np.zeros((info["height"], info["width"], 4), dtype=np.uint8)
 
     need_resize = (sw != orig_w) or (sh != orig_h)
+    tight_rects: list[list[int]] = []
     for i in range(n):
         row = i // cols
         col = i % cols
@@ -225,7 +226,17 @@ def pack_slice_atlas(
         y0 = row * stride_y
         x0 = col * stride_x
         atlas[y0 : y0 + sh, x0 : x0 + sw] = sl
+        nz_y, nz_x = np.nonzero(sl[..., 3] > 0)
+        if nz_x.size > 0:
+            ox = int(nz_x.min())
+            oy = int(nz_y.min())
+            tw = int(nz_x.max()) - ox + 1
+            th = int(nz_y.max()) - oy + 1
+            tight_rects.append([ox, oy, tw, th])
+        else:
+            tight_rects.append([0, 0, 0, 0])
 
+    info["tight_rects"] = tight_rects
     img = Image.fromarray(atlas, mode="RGBA")
     return img, info
 
@@ -418,6 +429,7 @@ def export_asset_bundle(
         }
 
         atlas_info: dict[str, Any] | None = None
+        color_tight_rects: list[list[int]] | None = None
 
         if write_stack and maps_cfg["color"]:
             img, info = pack_slice_atlas(
@@ -431,6 +443,7 @@ def export_asset_bundle(
             img.save(part_dir / "slices.png", format="PNG", optimize=True)
             files["color"] = f"{rel_prefix}slices.png"
             atlas_info = info
+            color_tight_rects = info.get("tight_rects")
 
         if write_stack and maps_cfg["normal"]:
             img, info = pack_slice_atlas(
@@ -521,6 +534,19 @@ def export_asset_bundle(
         rec_dict = recoil_spec_to_dict(recoil_spec_from_dict(recoil_map.get(part.id)))
         rec_dict["distance_px"] = round(float(rec_dict["distance_px"]) * scale_used * export_scale, 4)
 
+        atlas_meta: dict[str, Any] = {
+            "layout": atlas_info["layout"],
+            "cols": int(atlas_info["cols"]),
+            "rows": int(atlas_info["rows"]),
+            "width": int(atlas_info["width"]),
+            "height": int(atlas_info["height"]),
+            "cell_padding": int(atlas_info["cell_padding"]),
+            "stride_x": int(atlas_info["stride_x"]),
+            "stride_y": int(atlas_info["stride_y"]),
+        }
+        if color_tight_rects is not None:
+            atlas_meta["tight_rects"] = color_tight_rects
+
         parts_meta.append(
             {
                 "id": part.id,
@@ -550,16 +576,7 @@ def export_asset_bundle(
                 "pivot_xy": scaled_pivot,
                 "attach_offset_xy": scaled_attach,
                 "recoil": rec_dict,
-                "atlas": {
-                    "layout": atlas_info["layout"],
-                    "cols": int(atlas_info["cols"]),
-                    "rows": int(atlas_info["rows"]),
-                    "width": int(atlas_info["width"]),
-                    "height": int(atlas_info["height"]),
-                    "cell_padding": int(atlas_info["cell_padding"]),
-                    "stride_x": int(atlas_info["stride_x"]),
-                    "stride_y": int(atlas_info["stride_y"]),
-                },
+                "atlas": atlas_meta,
                 "files": files,
             }
         )
@@ -592,7 +609,7 @@ def export_asset_bundle(
     godot_adapter_file: str | None = None
     if include_godot_adapter:
         godot_src_dir = STUDIO_ROOT / "adapters" / "godot"
-        godot_files = ("SpriteStack2D.gd", "sprite_stack.gdshader", "README_GODOT4.md")
+        godot_files = ("SpriteStack2D.gd", "SpriteStackBatch2D.gd", "sprite_stack.gdshader", "README_GODOT4.md")
         if godot_src_dir.is_dir() and (godot_src_dir / "SpriteStack2D.gd").is_file():
             godot_dst_dir = out_path / "godot"
             godot_dst_dir.mkdir(parents=True, exist_ok=True)

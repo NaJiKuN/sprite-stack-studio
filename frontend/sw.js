@@ -1,10 +1,14 @@
-/* VoxelStack Studio v0.01 — Lightweight Network-First PWA Service Worker */
-const CACHE_NAME = "voxelstack-shell-v267";
+/* VoxelStack Studio v1.5.3 — Lightweight Network-First PWA Service Worker */
+const CACHE_NAME = "voxelstack-shell-v268";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
-  "/icons/icon-512.png"
+  "/icons/icon-512.png",
+  "/modules/api_client.js",
+  "/modules/tab_csg_ref.js",
+  "/modules/tab_map_roster.js",
+  "/modules/tab_universal_export.js"
 ];
 
 self.addEventListener("install", (event) => {
