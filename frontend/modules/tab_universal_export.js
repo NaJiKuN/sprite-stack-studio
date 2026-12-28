@@ -109,9 +109,17 @@ export function initUniversalExportTab(container, ctx = {}) {
             <span>Export Scale</span>
             <input id="v153-pa-scale" class="cad-input" type="number" step="0.25" min="0.25" max="4.0" value="1.0" />
           </label>
+          <label class="v153-field v153-field-md">
+            <span>Scale2x Sizes (--scale2x-sizes)</span>
+            <input id="v153-pa-scale2x" class="cad-input" type="text" placeholder="e.g. 1.5,2 (optional)" />
+          </label>
+          <label class="v153-check v153-check-align">
+            <input id="v153-pa-dedup" class="cad-check" type="checkbox" checked />
+            <span>4-Map Dedup (z_remap_lut)</span>
+          </label>
           <label class="v153-check v153-check-align">
             <input id="v153-pa-godot" class="cad-check" type="checkbox" />
-            <span>Include Godot Adapter (SpriteStack2D + Batch2D)</span>
+            <span>Include Godot Adapter (SpriteStack2D + Batch2D + AngleCache2D)</span>
           </label>
         </div>
         <div class="v153-actions">
@@ -135,6 +143,21 @@ export function initUniversalExportTab(container, ctx = {}) {
           <label class="v153-field v153-field-grow">
             <span>Viewer Title (optional)</span>
             <input id="v153-html-title" class="cad-input" type="text" placeholder="VoxelStack Standalone Viewer" />
+          </label>
+          <label class="v153-field v153-field-md">
+            <span>Mode</span>
+            <select id="v153-html-mode" class="cad-select">
+              <option value="webgl2" selected>WebGL2 (Full DDA + Shaders)</option>
+              <option value="canvas2d">Canvas2D (Zero-WebGL Span-RLE)</option>
+            </select>
+          </label>
+          <label class="v153-field v153-field-sm" id="v153-html-steps-wrap" hidden>
+            <span>Yaw Steps</span>
+            <select id="v153-html-steps" class="cad-select">
+              <option value="32">32</option>
+              <option value="48" selected>48</option>
+              <option value="72">72</option>
+            </select>
           </label>
           <div class="v153-actions v153-actions-bottom">
             <button id="v153-btn-exp-html" class="btn btn-primary btn-sm" type="button">Export &amp; Preview Single HTML</button>
@@ -276,18 +299,28 @@ export function initUniversalExportTab(container, ctx = {}) {
     const src = getCommonSource();
     if (!src.vsvox_path) return notify("Enter a .vsvox asset path.", "warn");
     const scale = Number(container.querySelector("#v153-pa-scale").value) || 1.0;
+    const scale2x_sizes = container.querySelector("#v153-pa-scale2x").value.trim();
+    const dedup_slices = container.querySelector("#v153-pa-dedup").checked;
     const include_godot_adapter = container.querySelector("#v153-pa-godot").checked;
 
     btnPa.disabled = true;
     try {
-      const res = await exportPathA({ ...src, scale, include_godot_adapter });
+      const res = await exportPathA({
+        ...src,
+        scale,
+        dedup_slices,
+        include_godot_adapter,
+        ...(scale2x_sizes ? { scale2x_sizes } : {})
+      });
       const parts = Array.isArray(res.metadata?.parts) ? res.metadata.parts : [];
+      const variants = Array.isArray(res.size_variants) ? res.size_variants : [];
+      const varTags = variants.map((v) => esc(v.tag || `${v.scale}x`)).join(", ");
       paResult.hidden = false;
       paResult.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "PATH A READY", "ERR")}
           <strong>${esc(res.asset_id || "")}</strong>
-          <span class="v153-mono">parts=${esc(res.parts_count ?? parts.length)} · out=${esc(res.out_dir || "")}</span>
+          <span class="v153-mono">parts=${esc(res.parts_count ?? parts.length)}${varTags ? ` · scale2x=[${varTags}]` : ""} · out=${esc(res.out_dir || "")}</span>
           ${res.zip_url ? `<a class="btn btn-xs btn-teal" href="${esc(res.zip_url)}" download>Download ZIP</a>` : ""}
         </div>
         ${
@@ -346,6 +379,9 @@ export function initUniversalExportTab(container, ctx = {}) {
   // 4. Single-File HTML + Interactive Sandboxed iframe controlling window.VoxelViewer
   const btnHtml = container.querySelector("#v153-btn-exp-html");
   const htmlDl = container.querySelector("#v153-html-dl");
+  const htmlModeSel = container.querySelector("#v153-html-mode");
+  const htmlStepsWrap = container.querySelector("#v153-html-steps-wrap");
+  const htmlStepsSel = container.querySelector("#v153-html-steps");
   const htmlCtrls = container.querySelector("#v153-html-controls");
   const frameWrap = container.querySelector("#v153-html-frame-wrap");
   const clipSelect = container.querySelector("#v153-vv-clip");
@@ -355,6 +391,10 @@ export function initUniversalExportTab(container, ctx = {}) {
   const cursorLightChk = container.querySelector("#v153-vv-cursor-light");
   const metricsBar = container.querySelector("#v153-vv-metrics");
   const btnMetrics = container.querySelector("#v153-vv-metrics-btn");
+
+  htmlModeSel.addEventListener("change", () => {
+    htmlStepsWrap.hidden = htmlModeSel.value !== "canvas2d";
+  });
 
   let activeIframe = null;
 
@@ -368,7 +408,10 @@ export function initUniversalExportTab(container, ctx = {}) {
     if (m.activeClip && clipSelect.value !== m.activeClip) {
       clipSelect.value = m.activeClip;
     }
-    metricsBar.textContent = `Asset: ${m.assetId || "--"} | Clip: ${m.activeClip || "--"} (${fmtNum(m.clipTime, 2)}s) | Mood: ${m.mood || "--"} | Parts: ${m.partCount ?? "--"} | FPS: ${fmtNum(m.fps, 1)}`;
+    const extra2d = m.mode === "canvas2d"
+      ? ` | Mode: Canvas2D | Angles: ${m.cachedAngles ?? 0}/${m.turntableSteps ?? "--"} | Spans: ${m.spanCount ?? "--"}`
+      : "";
+    metricsBar.textContent = `Asset: ${m.assetId || "--"} | Clip: ${m.activeClip || "--"} (${fmtNum(m.clipTime, 2)}s) | Mood: ${m.mood || "--"} | Parts: ${m.partCount ?? "--"} | FPS: ${fmtNum(m.fps, 1)}${extra2d}`;
   }
 
   function sendViewerCommand(action, value) {
@@ -423,11 +466,15 @@ export function initUniversalExportTab(container, ctx = {}) {
     const src = getCommonSource();
     if (!src.vsvox_path) return notify("Enter a .vsvox asset path.", "warn");
     const title = container.querySelector("#v153-html-title").value.trim();
+    const mode = htmlModeSel.value || "webgl2";
+    const steps = Number(htmlStepsSel.value) || 48;
 
     btnHtml.disabled = true;
     try {
       const res = await exportSingleHtml({
         ...src,
+        mode,
+        ...(mode === "canvas2d" ? { steps } : {}),
         ...(title ? { title } : {})
       });
       if (res.download_url) {

@@ -25,12 +25,12 @@ class TestSimProbeV154(unittest.TestCase):
             check=False,
         )
 
-    def test_version_is_154(self) -> None:
+    def test_version_matches_app_version(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "1.5.4")
+        self.assertTrue(bool(version_text))
         import engine
 
-        self.assertEqual(engine.APP_VERSION, "1.5.4")
+        self.assertEqual(engine.APP_VERSION, version_text)
 
     def test_sim_probe_2p_determinism(self) -> None:
         proc1 = self._run_probe("--factions", "vanguard,synapse", "--ticks", "120", "--json")

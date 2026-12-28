@@ -214,6 +214,78 @@ enum RenderMode {
 		_clip_time = 0.0
 		_mark_dirty()
 
+@export_range(0.0, 1.0, 0.01) var ghost_opacity: float = 1.0:
+	set(value):
+		var nv: float = clampf(value, 0.0, 1.0)
+		if absf(ghost_opacity - nv) <= 1e-5:
+			return
+		ghost_opacity = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export var pusher_cutout_enabled: bool = false:
+	set(value):
+		if pusher_cutout_enabled == value:
+			return
+		pusher_cutout_enabled = value
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export var pusher_local_px: Vector2 = Vector2.ZERO:
+	set(value):
+		if pusher_local_px.is_equal_approx(value):
+			return
+		pusher_local_px = value
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export var pusher_body_half_xy: Vector2 = Vector2(11.0, 20.0):
+	set(value):
+		pusher_body_half_xy = Vector2(maxf(1.0, value.x), maxf(1.0, value.y))
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 64.0, 0.5) var pusher_body_up: float = 15.0:
+	set(value):
+		pusher_body_up = maxf(0.0, value)
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 16.0, 0.05) var emissive_blink_period: float = 0.0:
+	set(value):
+		emissive_blink_period = maxf(0.0, value)
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 1.0, 0.02) var emissive_blink_duty: float = 0.5:
+	set(value):
+		emissive_blink_duty = clampf(value, 0.0, 1.0)
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 1.0, 0.02) var emissive_blink_phase: float = 0.0:
+	set(value):
+		emissive_blink_phase = clampf(value, 0.0, 1.0)
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export var palette_row_enabled: bool = false:
+	set(value):
+		if palette_row_enabled == value:
+			return
+		palette_row_enabled = value
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0, 63, 1) var palette_row_index: int = 0:
+	set(value):
+		var nv: int = maxi(0, value)
+		if palette_row_index == nv:
+			return
+		palette_row_index = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
 # Loaded manifest metadata
 var _asset_id: String = ""
 var _canonical_size: Vector3i = Vector3i(96, 96, 48)
@@ -257,6 +329,16 @@ var _scatter_impulse: float = 42.0
 var _scatter_gravity: float = 140.0
 var _scatter_seed: int = 1
 var _scatter_max_time: float = 2.0
+var _build_active: bool = false
+var _build_elapsed: float = 0.0
+var _build_duration: float = 0.85
+var _build_drop_px: float = 42.0
+var _build_twist_rad: float = 0.65
+var _blink_time: float = 0.0
+var _palette_rows_tex: Texture2D = null
+var _palette_row_count: int = 0
+var _palette_row_cols: int = 0
+var _socket_decals: Dictionary = {}
 var _recoil_by_part: Dictionary = {}
 var _fire_cursor_by_key: Dictionary = {}
 
@@ -323,8 +405,10 @@ func _sync_process() -> void:
 		auto_animate
 		or not _recoil_by_part.is_empty()
 		or _scatter_animating
+		or _build_active
 		or _ripple_active
 		or _is_phase_lag_active()
+		or emissive_blink_period > 0.001
 	)
 	set_process(active)
 
@@ -341,11 +425,20 @@ func _process(delta: float) -> void:
 	if _is_phase_lag_active():
 		_wave_time += delta
 		needs_update = true
+	if emissive_blink_period > 0.001:
+		_blink_time += delta
+		needs_update = true
 	if _ripple_active:
 		_ripple_elapsed += delta
 		if _ripple_elapsed >= _ripple_duration:
 			_ripple_active = false
 			_ripple_elapsed = 0.0
+		needs_update = true
+	if _build_active:
+		_build_elapsed += delta
+		if _build_elapsed >= _build_duration:
+			_build_active = false
+			_build_elapsed = _build_duration
 		needs_update = true
 	if _scatter_animating:
 		_scatter_time += delta
@@ -461,6 +554,8 @@ func _free_render_rids() -> void:
 		RenderingServer.free_rid(_stack_root_rid)
 		_stack_root_rid = RID()
 	_parts.clear()
+	_socket_decals.clear()
+	_palette_rows_tex = null
 	_fast_shader = null
 	_shader = null
 	_shadow_shader = null
@@ -1265,6 +1360,147 @@ func reset_slice_scatter() -> void:
 	_mark_dirty()
 
 
+## Trigger bottom-to-top drop-in slice construction animation (with alternating Z twist).
+func trigger_slice_build(duration_sec: float = 0.85, drop_height_px: float = 42.0, twist_rad: float = 0.65) -> void:
+	_build_duration = maxf(0.05, duration_sec)
+	_build_drop_px = maxf(0.0, drop_height_px)
+	_build_twist_rad = twist_rad
+	_build_elapsed = 0.0
+	_build_active = true
+	_mark_dirty()
+
+
+func reset_slice_build() -> void:
+	_build_active = false
+	_build_elapsed = 0.0
+	_mark_dirty()
+
+
+## Map 2D movement velocity and acceleration/braking into automatic slice shear and squash-stretch.
+func apply_velocity_tilt(
+	vel_xy: Vector2,
+	accel_xy: Vector2 = Vector2.ZERO,
+	max_shear_px: float = 4.5,
+	max_squash_delta: float = 0.14,
+	vel_ref: float = 120.0,
+	accel_ref: float = 240.0
+) -> void:
+	var v_norm: Vector2 = vel_xy / maxf(1.0, vel_ref)
+	var a_norm: Vector2 = accel_xy / maxf(1.0, accel_ref)
+	var raw_shear: Vector2 = (v_norm * 0.65 + a_norm * 0.75) * maxf(0.0, max_shear_px)
+	var lim: float = maxf(0.0, max_shear_px)
+	if raw_shear.length() > lim and lim > 1e-5:
+		raw_shear = raw_shear.normalized() * lim
+	var yaw_rad: float = _effective_yaw_rad()
+	var fwd := Vector2(-sin(yaw_rad), cos(yaw_rad))
+	var accel_along: float = clampf(a_norm.dot(fwd), -1.0, 1.0)
+	var next_sq: float = clampf(1.0 + accel_along * clampf(max_squash_delta, 0.0, 0.45), 0.5, 1.8)
+	var changed: bool = (not slice_shear_xy.is_equal_approx(raw_shear)) or absf(squash_stretch - next_sq) > 1e-4
+	slice_shear_xy = raw_shear
+	squash_stretch = next_sq
+	if changed:
+		_mark_dirty()
+
+
+## Set pusher world position (auto-converted to stack-local art pixels) for dithered BODY cutout.
+func set_pusher_world_pos(world_pos: Vector2) -> void:
+	var ref_pos: Vector2 = global_position if is_inside_tree() else position
+	var inv_s: float = 1.0 / maxf(0.05, pixel_scale)
+	pusher_local_px = (world_pos - ref_pos) * inv_s
+
+
+## Bind a W x R RGBA8 palette-rows texture (row 0 = source palette, row k = replacement colors).
+func set_palette_rows_texture(tex: Texture2D, row_count: int = 0, col_count: int = 0) -> void:
+	_palette_rows_tex = tex
+	if tex != null:
+		var tw: int = tex.get_width()
+		var th: int = tex.get_height()
+		_palette_row_cols = col_count if col_count > 0 else tw
+		_palette_row_count = row_count if row_count > 0 else th
+	else:
+		_palette_row_cols = 0
+		_palette_row_count = 0
+	_update_part_shader_uniforms()
+	_mark_dirty()
+
+
+## Pin a crisp 2D CanvasItem (Sprite2D, Label, badge) to an articulated socket (Billboard-at-Socket).
+func attach_socket_decal(
+	socket_id: String,
+	node: CanvasItem,
+	offset_px: Vector2 = Vector2.ZERO,
+	hide_when_occluded: bool = true,
+	inherit_screen_angle: bool = false
+) -> bool:
+	if socket_id.is_empty() or node == null or not is_instance_valid(node):
+		return false
+	_socket_decals[socket_id] = {
+		"node": node,
+		"offset_px": offset_px,
+		"hide_when_occluded": hide_when_occluded,
+		"inherit_screen_angle": inherit_screen_angle,
+	}
+	if not _parts.is_empty():
+		var resolved_by_id: Dictionary = _resolve_part_hierarchy_transforms()
+		_sync_socket_decals(resolved_by_id)
+	return true
+
+
+func detach_socket_decal(socket_id: String) -> void:
+	_socket_decals.erase(socket_id)
+
+
+func clear_socket_decals() -> void:
+	_socket_decals.clear()
+
+
+func _sync_socket_decals(resolved_by_id: Dictionary) -> void:
+	if _socket_decals.is_empty():
+		return
+	var stale: Array[String] = []
+	for sid_key in _socket_decals.keys():
+		var sid: String = str(sid_key)
+		var entry: Dictionary = _socket_decals[sid]
+		var node_v: Variant = entry.get("node", null)
+		if node_v == null or not is_instance_valid(node_v):
+			stale.append(sid)
+			continue
+		var ci: CanvasItem = node_v as CanvasItem
+		var target_sock: Dictionary = {}
+		for s in _sockets:
+			if str(s["id"]) == sid:
+				target_sock = s
+				break
+		if target_sock.is_empty():
+			ci.visible = false
+			continue
+		var sw: Dictionary = _resolve_socket_world_pos(target_sock, resolved_by_id)
+		var proj: Dictionary = _project_socket_dict(sw, resolved_by_id)
+		var off: Vector2 = entry.get("offset_px", Vector2.ZERO)
+		var is_child_node: bool = ci.get_parent() == self
+		var p_snapped: Vector2 = ((proj["local_position"] as Vector2) + off).round() if is_child_node else ((proj["position"] as Vector2) + off).round()
+		if ci is Node2D:
+			var n2d: Node2D = ci as Node2D
+			if is_child_node:
+				n2d.position = p_snapped
+			else:
+				n2d.global_position = p_snapped
+			if bool(entry.get("inherit_screen_angle", false)):
+				n2d.rotation = float(proj["screen_angle"])
+		elif ci is Control:
+			var ctrl: Control = ci as Control
+			if is_child_node:
+				ctrl.position = p_snapped
+			else:
+				ctrl.global_position = p_snapped
+		if bool(entry.get("hide_when_occluded", true)):
+			ci.visible = not bool(proj["occluded"])
+		else:
+			ci.visible = true
+	for sid in stale:
+		_socket_decals.erase(sid)
+
+
 func set_part_visible(part_id: String, is_visible: bool) -> void:
 	_part_visibility[part_id] = is_visible
 	_mark_dirty()
@@ -1368,10 +1604,27 @@ func _update_part_shader_uniforms() -> void:
 			fast_mat.set_shader_parameter("shadow_only_pass", false)
 			fast_mat.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
 			fast_mat.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
+			fast_mat.set_shader_parameter("ghost_opacity", ghost_opacity)
+			fast_mat.set_shader_parameter("pusher_cutout_enabled", pusher_cutout_enabled)
+			fast_mat.set_shader_parameter("pusher_local_xy", pusher_local_px)
+			fast_mat.set_shader_parameter("pusher_body_half_xy", pusher_body_half_xy)
+			fast_mat.set_shader_parameter("pusher_body_up", pusher_body_up)
+			fast_mat.set_shader_parameter("emissive_blink_period", emissive_blink_period)
+			fast_mat.set_shader_parameter("emissive_blink_duty", emissive_blink_duty)
+			fast_mat.set_shader_parameter("emissive_blink_phase", emissive_blink_phase)
+			fast_mat.set_shader_parameter("emissive_blink_time", _blink_time)
+			fast_mat.set_shader_parameter("palette_row_enabled", palette_row_enabled and _palette_rows_tex != null and _palette_row_count > 1)
+			fast_mat.set_shader_parameter("palette_rows_tex", _palette_rows_tex if _palette_rows_tex != null else _empty_tex)
+			fast_mat.set_shader_parameter("palette_row_index", palette_row_index)
+			fast_mat.set_shader_parameter("palette_row_count", _palette_row_count)
+			fast_mat.set_shader_parameter("palette_row_cols", _palette_row_cols)
 		if fast_sh_mat != null:
 			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
 			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
 			fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
+			fast_sh_mat.set_shader_parameter("ghost_opacity", 1.0)
+			fast_sh_mat.set_shader_parameter("pusher_cutout_enabled", false)
+			fast_sh_mat.set_shader_parameter("palette_row_enabled", false)
 
 
 func _resolve_world_dz_per_slice() -> float:
@@ -1689,14 +1942,16 @@ func _sort_entries_ancestor_aware(entries: Array[Dictionary], resolved_by_id: Di
 			var id_i: String = str(ei["part"]["id"])
 			var id_j: String = str(ej["part"]["id"])
 			if _is_ancestor(id_i, id_j, resolved_by_id):
-				if float(ej["sort_y"]) >= float(ej["anchor_sort_y"]) - EPS:
+				var child_above: bool = (zj0 > zi0 and (zj1 > zi1 or zj0 * 2 >= zi0 + zi1))
+				if child_above or float(ej["sort_y"]) >= float(ej["anchor_sort_y"]) - EPS:
 					adj[i].append(j)
 					in_deg[j] += 1
 				else:
 					adj[j].append(i)
 					in_deg[i] += 1
 			elif _is_ancestor(id_j, id_i, resolved_by_id):
-				if float(ei["sort_y"]) >= float(ei["anchor_sort_y"]) - EPS:
+				var child_above_i: bool = (zi0 > zj0 and (zi1 > zj1 or zi0 * 2 >= zj0 + zj1))
+				if child_above_i or float(ei["sort_y"]) >= float(ei["anchor_sort_y"]) - EPS:
 					adj[j].append(i)
 					in_deg[i] += 1
 				else:
@@ -1883,6 +2138,19 @@ func _compute_scatter_slice(z: int, part_idx: int, z0_phys: float) -> Vector4:
 	return Vector4(cos(ang) * spd * t_eff, sin(ang) * spd * t_eff, dz_cur, vrot * t_eff)
 
 
+func _compute_build_slice(z: int, min_z: int, dyn_max_z: int) -> Vector3:
+	# Returns Vector3(visible_flag, extra_dz_px, rot_rad)
+	var span: float = maxf(1.0, float(dyn_max_z - min_z))
+	var z_norm: float = clampf(float(z - min_z) / span, 0.0, 1.0)
+	var u: float = clampf(_build_elapsed / maxf(0.05, _build_duration), 0.0, 1.0)
+	var l: float = (u - z_norm * 0.75) / 0.25
+	if l <= 0.0:
+		return Vector3(0.0, 0.0, 0.0)
+	var e: float = 0.0 if l >= 1.0 else pow(1.0 - l, 3.0)
+	var sign_z: float = 1.0 if ((z & 1) != 0) else -1.0
+	return Vector3(1.0, e * _build_drop_px, e * _build_twist_rad * sign_z)
+
+
 func _compute_pose_sig() -> int:
 	var h: int = 1469598103934665603
 	var state: Array = [
@@ -1894,6 +2162,10 @@ func _compute_pose_sig() -> int:
 		current_clip, shading_bands, hue_shift_strength, palette_lock_override,
 		self_shadow_strength, _anim_time, _clip_time, _wave_time,
 		_ripple_active, _ripple_elapsed, _scatter_active, _scatter_time,
+		_build_active, _build_elapsed, ghost_opacity,
+		pusher_cutout_enabled, pusher_local_px, pusher_body_half_xy, pusher_body_up,
+		emissive_blink_period, emissive_blink_duty, emissive_blink_phase, _blink_time,
+		palette_row_enabled, palette_row_index, _palette_row_count,
 		_external_eff_scale, _external_outline_parent_rid.get_id(),
 		_external_shadow_parent_rid.get_id(), _batch_encode_id_alpha, _batch_unit_id_5b,
 	]
@@ -1903,7 +2175,17 @@ func _compute_pose_sig() -> int:
 
 func _render_stack() -> void:
 	_dirty = false
-	if not is_inside_tree() or _parts.is_empty():
+	if _parts.is_empty():
+		return
+	if not is_inside_tree():
+		# Allow headless/off-tree callers (e.g. SceneTree._initialize tests) to keep uniforms & socket decals live
+		if emissive_blink_period > 0.001:
+			for p in _parts:
+				var fm: ShaderMaterial = p.get("fast_material", null)
+				if fm != null:
+					fm.set_shader_parameter("emissive_blink_time", _blink_time)
+		if not _socket_decals.is_empty():
+			_sync_socket_decals(_resolve_part_hierarchy_transforms())
 		return
 	var pose_sig: int = _compute_pose_sig()
 	if _has_pose_sig and pose_sig == _pose_sig_i64:
@@ -1992,6 +2274,7 @@ func _render_stack() -> void:
 		render_mode == RenderMode.SINGLE_QUAD_FAST
 		and _fast_shader != null
 		and not _scatter_active
+		and not _build_active
 	)
 
 	# 1. Ground Shadow Pass (Projected via CanvasGroup or Shared Batch ShadowGroup, Oval, or Off)
@@ -2100,6 +2383,14 @@ func _render_stack() -> void:
 
 			for z in range(min_z, draw_max_z):
 				var z_phys_base: float = float(z) * z_phys_step
+				var b_extra_z: float = 0.0
+				var b_rot: float = 0.0
+				if _build_active:
+					var bv: Vector3 = _compute_build_slice(z, min_z, dyn_max_z)
+					if bv.x < 0.5:
+						continue
+					b_extra_z = bv.y
+					b_rot = bv.z
 				var kin_off: Vector2 = _compute_kinetic_layer(z, min_z, dyn_max_z, wave_amp)
 				for entry_idx in range(part_cache.size()):
 					var entry: Dictionary = part_cache[entry_idx]
@@ -2115,10 +2406,10 @@ func _render_stack() -> void:
 					var src_rect: Rect2 = rects[0]
 					var dst_rect: Rect2 = rects[1]
 
-					var z_phys: float = z_phys_base
+					var z_phys: float = z_phys_base + b_extra_z
 					var sc_dx: float = 0.0
 					var sc_dy: float = 0.0
-					var sc_drot: float = 0.0
+					var sc_drot: float = b_rot
 					if _scatter_active:
 						var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z_phys_base)
 						sc_dx = sc_v.x
@@ -2238,6 +2529,14 @@ func _render_stack() -> void:
 		for z in range(min_z, draw_max_z):
 			var z_y_base: float = float(z) * native_eff_step
 			var z0_phys: float = float(z) * z_phys_step
+			var b_extra_y: float = 0.0
+			var b_rot_m: float = 0.0
+			if _build_active:
+				var bvm: Vector3 = _compute_build_slice(z, min_z, dyn_max_z)
+				if bvm.x < 0.5:
+					continue
+				b_extra_y = bvm.y * cos_p
+				b_rot_m = bvm.z
 			var kin_off: Vector2 = _compute_kinetic_layer(z, min_z, dyn_max_z, wave_amp)
 			for entry_idx in range(part_cache.size()):
 				var entry: Dictionary = part_cache[entry_idx]
@@ -2256,8 +2555,8 @@ func _render_stack() -> void:
 
 				var sc_dx: float = 0.0
 				var sc_dy: float = 0.0
-				var sc_drot: float = 0.0
-				var z_y: float = z_y_base
+				var sc_drot: float = b_rot_m
+				var z_y: float = z_y_base + b_extra_y
 				if _scatter_active:
 					var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z0_phys)
 					sc_dx = sc_v.x
@@ -2298,6 +2597,7 @@ func _render_stack() -> void:
 					)
 
 	_hide_unused_rids(used_slices, used_shadows)
+	_sync_socket_decals(resolved_by_id)
 
 
 func _sync_fast_part_uniforms(
@@ -2348,6 +2648,19 @@ func _sync_fast_part_uniforms(
 	if not is_shadow_pass:
 		fm.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
 		fm.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
+		fm.set_shader_parameter("ghost_opacity", ghost_opacity)
+		fm.set_shader_parameter("pusher_cutout_enabled", pusher_cutout_enabled)
+		fm.set_shader_parameter("pusher_local_xy", pusher_local_px)
+		fm.set_shader_parameter("pusher_body_half_xy", pusher_body_half_xy)
+		fm.set_shader_parameter("pusher_body_up", pusher_body_up)
+		fm.set_shader_parameter("emissive_blink_period", emissive_blink_period)
+		fm.set_shader_parameter("emissive_blink_duty", emissive_blink_duty)
+		fm.set_shader_parameter("emissive_blink_phase", emissive_blink_phase)
+		fm.set_shader_parameter("emissive_blink_time", _blink_time)
+		fm.set_shader_parameter("palette_row_enabled", palette_row_enabled and _palette_rows_tex != null and _palette_row_count > 1)
+		fm.set_shader_parameter("palette_row_index", palette_row_index)
+		fm.set_shader_parameter("palette_row_count", _palette_row_count)
+		fm.set_shader_parameter("palette_row_cols", _palette_row_cols)
 
 
 func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -> Dictionary:

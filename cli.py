@@ -858,7 +858,13 @@ def _run_install_sdk(argv: list[str]) -> int:
     path_a_dst_dir = out_dir.parent / "sprite_stack_2d"
     if args.clean and path_a_dst_dir.exists():
         shutil.rmtree(path_a_dst_dir)
-    path_a_files = ("SpriteStack2D.gd", "SpriteStackBatch2D.gd", "sprite_stack.gdshader", "sprite_stack_fast.gdshader")
+    path_a_files = (
+        "SpriteStack2D.gd",
+        "SpriteStackBatch2D.gd",
+        "SpriteStackAngleCache2D.gd",
+        "sprite_stack.gdshader",
+        "sprite_stack_fast.gdshader",
+    )
     if any((path_a_src_dir / fname).is_file() for fname in path_a_files):
         path_a_dst_dir.mkdir(parents=True, exist_ok=True)
         for fname in path_a_files:
@@ -1698,6 +1704,7 @@ def _build_export_path_a_parser() -> argparse.ArgumentParser:
     p.add_argument("vsvox_file", type=str, help="Input .vsvox file")
     p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
     p.add_argument("--scale", type=float, default=1.0, help="Horizontal export scale (default: 1.0)")
+    p.add_argument("--scale2x-sizes", type=str, default=None, help="Optional comma-separated crisp Scale2x (EPX) variant sizes, e.g. '1.5,2'")
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
     p.add_argument("--no-dedup", action="store_true", help="Disable 4-map composite slice deduplication (z_remap_lut)")
     return p
@@ -1712,6 +1719,9 @@ def _run_export_path_a(argv: list[str]) -> int:
     if not vp.is_file():
         print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
         return 1
+    scale2x_list: list[float] | None = None
+    if args.scale2x_sizes:
+        scale2x_list = [float(tok.strip()) for tok in str(args.scale2x_sizes).split(",") if tok.strip()]
     t0 = time.perf_counter()
     meta = engine_sheet.export_vsvox_to_path_a(
         vp,
@@ -1719,11 +1729,13 @@ def _run_export_path_a(argv: list[str]) -> int:
         export_scale=float(args.scale),
         asset_id=args.asset_id,
         dedup_slices=(not bool(args.no_dedup)),
+        scale2x_sizes=scale2x_list,
     )
     ms = (time.perf_counter() - t0) * 1000.0
+    var_cnt = len(meta.get("size_variants") or [])
     print(
         f"[export-path-a] {vp.name} -> {Path(args.out).resolve() / 'metadata.json'} "
-        f"({len(meta.get('parts', []))} parts, dedup={not args.no_dedup}, {ms:.1f} ms)"
+        f"({len(meta.get('parts', []))} parts, dedup={not args.no_dedup}, scale2x_variants={var_cnt}, {ms:.1f} ms)"
     )
     return 0
 
@@ -1930,11 +1942,13 @@ def _run_look_round(argv: list[str]) -> int:
 def _build_export_single_html_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cli.py export-single-html",
-        description="Export a .vsvox asset into a self-contained zero-CORS file:// WebGL2 HTML viewer.",
+        description="Export a .vsvox asset into a self-contained zero-CORS file:// HTML viewer (WebGL2 or lightweight Canvas2D).",
     )
     p.add_argument("vsvox_file", type=str, help="Input .vsvox file")
     p.add_argument("--out", "-o", type=str, required=True, help="Output .html file path")
     p.add_argument("--title", type=str, default=None, help="Optional viewer HTML title")
+    p.add_argument("--mode", choices=["webgl2", "canvas2d"], default="webgl2", help="Viewer runtime mode (default: webgl2)")
+    p.add_argument("--steps", type=int, default=48, help="Quantized turntable yaw steps for canvas2d mode (default: 48)")
     return p
 
 
@@ -1948,11 +1962,17 @@ def _run_export_single_html(argv: list[str]) -> int:
         print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
         return 1
     t0 = time.perf_counter()
-    res = engine_html.export_vsvox_single_html(vp, args.out, title=args.title)
+    res = engine_html.export_vsvox_single_html(
+        vp,
+        args.out,
+        title=args.title,
+        mode=str(args.mode),
+        turntable_steps=int(args.steps),
+    )
     ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[export-single-html] {vp.name} -> {res['file']} "
-        f"({res['bytes'] / 1024.0:.1f} KB, {res['parts']} parts, clips={res['clips']}, {ms:.1f} ms)"
+        f"(mode={res.get('mode', args.mode)}, {res['bytes'] / 1024.0:.1f} KB, {res['parts']} parts, clips={res['clips']}, {ms:.1f} ms)"
     )
     return 0
 

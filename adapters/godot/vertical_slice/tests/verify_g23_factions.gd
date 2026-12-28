@@ -72,7 +72,9 @@ static func _count_lru_sbs(lru: Object) -> int:
 	var total: int = 0
 	for row in (page_sbs as Array):
 		if row is Array:
-			total += (row as Array).size()
+			for t in (row as Array):
+				if int(t) > 0:
+					total += 1
 	return total
 
 
@@ -679,7 +681,7 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 			_g23_imp_sb = _count_lru_sbs(_rts_root.rig.batch.impostor_lru)
 			_g23_shd_sb = _count_lru_sbs(_rts_root.rig.batch.shadow_lru)
 			_assert_true(bool(aud.get("ok", false)) and _g23_combat_dc <= 18, "G23-VK-STREAMING CombatDC=%d > 18 issues=%s" % [_g23_combat_dc, str(aud.get("issues", []))])
-			_assert_true(_g23_imp_sb <= 64 and _g23_shd_sb <= 16, "G23-VK-STREAMING SB budget exceeded: imp=%d/64 shd=%d/16" % [_g23_imp_sb, _g23_shd_sb])
+			_assert_true(_g23_imp_sb > 0 and _g23_imp_sb <= 64 and _g23_shd_sb > 0 and _g23_shd_sb <= 16, "G23-VK-STREAMING SB budget exceeded: imp=%d/64 shd=%d/16" % [_g23_imp_sb, _g23_shd_sb])
 			_rts_root._cam_zoom = 0.25
 			_rts_root.rig.set_camera(_rts_root._cam_center, _rts_root._cam_yaw, 0.25, 42.8)
 			return false

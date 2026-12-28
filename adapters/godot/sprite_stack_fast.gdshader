@@ -71,6 +71,22 @@ uniform bool is_multimesh_swarm = false;
 uniform bool encode_batch_id_alpha = false;
 uniform int unit_id_5b = 0;
 
+// v1.5.5 Path A+ uniforms (all opt-in / neutral defaults)
+uniform float ghost_opacity = 1.0;
+uniform bool pusher_cutout_enabled = false;
+uniform vec2 pusher_local_xy = vec2(0.0);
+uniform vec2 pusher_body_half_xy = vec2(11.0, 20.0);
+uniform float pusher_body_up = 15.0;
+uniform float emissive_blink_period = 0.0;
+uniform float emissive_blink_duty = 0.5;
+uniform float emissive_blink_phase = 0.0;
+uniform float emissive_blink_time = 0.0;
+uniform bool palette_row_enabled = false;
+uniform sampler2D palette_rows_tex : filter_nearest;
+uniform int palette_row_index = 0;
+uniform int palette_row_count = 0;
+uniform int palette_row_cols = 0;
+
 varying vec2 v_local_px;
 varying vec4 v_modulate;
 
@@ -329,6 +345,33 @@ void fragment() {
 		discard;
 	}
 
+	if (!shadow_only_pass) {
+		// v1.5.5: Pusher BODY dithered cutout window (reads unit standing behind tall stacks)
+		if (pusher_cutout_enabled) {
+			float slice_lift = float(hit_local_z + eff_z_offset) * native_eff_step;
+			float up_from_feet = pusher_local_xy.y - v_local_px.y;
+			if (slice_lift > up_from_feet + 3.0) {
+				vec2 body_center = pusher_local_xy - vec2(0.0, pusher_body_up);
+				vec2 cd = (v_local_px - body_center) / max(vec2(1.0), pusher_body_half_xy);
+				float far2 = dot(cd, cd);
+				if (far2 < 1.0) {
+					ivec2 fp = ivec2(floor(v_local_px));
+					bool keep = (((fp.x + fp.y) & 1) == 0) && (far2 > 0.55 || ((fp.y & 1) == 0));
+					if (!keep) {
+						discard;
+					}
+				}
+			}
+		}
+
+		// v1.5.5: Evenly see-through front-surface pass (blend_disabled & batch-ID safe)
+		if (ghost_opacity < 0.999) {
+			if (ghost_opacity <= 0.001 || bayer4x4(ivec2(floor(v_local_px))) >= clamp(ghost_opacity, 0.0, 1.0)) {
+				discard;
+			}
+		}
+	}
+
 	if (shadow_only_pass) {
 		COLOR = vec4(shadow_rgb, 1.0);
 	} else {
@@ -339,7 +382,34 @@ void fragment() {
 
 		vec3 rgb = base_col.rgb;
 		float em_alpha = use_emissive ? em_s.a : 0.0;
+		if (em_alpha > 0.01 && emissive_blink_period > 0.001) {
+			float bph = fract(emissive_blink_time / emissive_blink_period + emissive_blink_phase);
+			if (bph >= clamp(emissive_blink_duty, 0.0, 1.0)) {
+				em_alpha = 0.0;
+			}
+		}
 		float tm_alpha = tm_s.a;
+
+		// v1.5.5: Zero-atlas-duplication Palette Row Swap (before sun shading & Oklab)
+		if (palette_row_enabled && palette_row_count > 1 && palette_row_cols > 0 && palette_row_index > 0) {
+			int tgt_row = clamp(palette_row_index, 0, palette_row_count - 1);
+			int max_c = min(palette_row_cols, 32);
+			int best_j = 0;
+			float best_d2 = 1e9;
+			for (int j = 0; j < 32; j++) {
+				if (j >= max_c) {
+					break;
+				}
+				vec3 c0 = texelFetch(palette_rows_tex, ivec2(j, 0), 0).rgb;
+				vec3 diff = rgb - c0;
+				float d2 = dot(diff, diff);
+				if (d2 < best_d2) {
+					best_d2 = d2;
+					best_j = j;
+				}
+			}
+			rgb = texelFetch(palette_rows_tex, ivec2(best_j, tgt_row), 0).rgb;
+		}
 
 		bool eff_use_team = is_multimesh_swarm ? (v_modulate.a > 0.5) : use_team_color;
 		vec3 eff_team_rgb = is_multimesh_swarm ? v_modulate.rgb : team_rgb;
