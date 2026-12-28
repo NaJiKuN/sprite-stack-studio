@@ -38,6 +38,102 @@ EXPORT_SCHEMA_VERSION = "3.0"
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _scale2x_masks_batch(vol_rgba: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact Eric's Pixel Expansion (`Scale2x` / `EPX`) 4-subpixel routing masks on `(N, H, W, 4)`."""
+    arr = np.asarray(vol_rgba, dtype=np.uint8)
+    pad = np.pad(arr, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0)
+    A = pad[:, :-2, 1:-1, :]  # up
+    B = pad[:, 1:-1, 2:, :]   # right
+    C = pad[:, 1:-1, :-2, :]  # left
+    D = pad[:, 2:, 1:-1, :]   # down
+
+    ca = np.all(C == A, axis=-1)
+    cd = np.all(C == D, axis=-1)
+    ab = np.all(A == B, axis=-1)
+    bd = np.all(B == D, axis=-1)
+
+    m0 = ca & (~cd) & (~ab)
+    m1 = ab & (~ca) & (~bd)
+    m2 = cd & (~bd) & (~ca)
+    m3 = bd & (~ab) & (~cd)
+    return m0, m1, m2, m3
+
+
+def _apply_scale2x_masks_batch(
+    vol_rgba: np.ndarray,
+    masks: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> np.ndarray:
+    arr = np.asarray(vol_rgba, dtype=np.uint8)
+    N, H, W, ch = arr.shape
+    pad = np.pad(arr, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0)
+    A = pad[:, :-2, 1:-1, :]
+    B = pad[:, 1:-1, 2:, :]
+    C = pad[:, 1:-1, :-2, :]
+    D = pad[:, 2:, 1:-1, :]
+    m0, m1, m2, m3 = masks
+    out = np.empty((N, H * 2, W * 2, ch), dtype=np.uint8)
+    out[:, 0::2, 0::2, :] = np.where(m0[..., None], A, arr)
+    out[:, 0::2, 1::2, :] = np.where(m1[..., None], B, arr)
+    out[:, 1::2, 0::2, :] = np.where(m2[..., None], C, arr)
+    out[:, 1::2, 1::2, :] = np.where(m3[..., None], D, arr)
+    return out
+
+
+def scale2x_slice_rgba(img_rgba: np.ndarray) -> np.ndarray:
+    """Pure-NumPy vectorized `Scale2x` (EPX) 2x pixel-art upscaler for a `(H, W, 4)` RGBA slice."""
+    arr = np.asarray(img_rgba, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 4:
+        raise ValueError(f"Expected (H, W, 4) RGBA slice, got shape {arr.shape}")
+    batch = arr[None, ...]
+    masks = _scale2x_masks_batch(batch)
+    return _apply_scale2x_masks_batch(batch, masks)[0]
+
+
+def scale2x_guided_volume(
+    color_vol: np.ndarray,
+    companion_vols: list[np.ndarray] | None = None,
+    *,
+    scale: float = 2.0,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Scale `(N, H, W, 4)` color + silhouette-locked companion volumes (`normal`, `emissive`, `team`)
+    via pure-NumPy `Scale2x` (EPX) passes followed by exact nearest index sampling for fractional scales
+    (e.g. `1.5`), guaranteeing zero blur and zero newly invented colors.
+    """
+    s = max(0.25, float(scale))
+    cur_c = np.asarray(color_vol, dtype=np.uint8)
+    if cur_c.ndim != 4 or cur_c.shape[3] != 4:
+        raise ValueError(f"Expected (N, H, W, 4) color volume, got {cur_c.shape}")
+    cur_extras = [np.asarray(v, dtype=np.uint8) for v in (companion_vols or [])]
+
+    _, h0, w0, _ = cur_c.shape
+    target_h = max(1, int(round(float(h0) * s)))
+    target_w = max(1, int(round(float(w0) * s)))
+
+    # Apply enough Scale2x 2x passes to meet or exceed target resolution (up to 4x)
+    passes = 0
+    if s > 1.001:
+        passes = 1 if s <= 2.001 else 2
+    for _ in range(passes):
+        masks = _scale2x_masks_batch(cur_c)
+        cur_c = _apply_scale2x_masks_batch(cur_c, masks)
+        cur_extras = [_apply_scale2x_masks_batch(ev, masks) for ev in cur_extras]
+
+    _, ch_cur, cw_cur, _ = cur_c.shape
+    if ch_cur != target_h or cw_cur != target_w:
+        iy = np.clip(np.floor((np.arange(target_h, dtype=np.float64) + 0.5) * (float(ch_cur) / float(target_h))).astype(np.int64), 0, ch_cur - 1)
+        ix = np.clip(np.floor((np.arange(target_w, dtype=np.float64) + 0.5) * (float(cw_cur) / float(target_w))).astype(np.int64), 0, cw_cur - 1)
+        cur_c = np.ascontiguousarray(cur_c[:, iy, :, :][:, :, ix, :])
+        cur_extras = [np.ascontiguousarray(ev[:, iy, :, :][:, :, ix, :]) for ev in cur_extras]
+
+    return cur_c, cur_extras
+
+
+def scale2x_volume_rgba(vol_rgba: np.ndarray, scale: float = 2.0) -> np.ndarray:
+    """Convenience wrapper applying pure-NumPy `Scale2x` to a single `(N, H, W, 4)` RGBA volume."""
+    out_c, _ = scale2x_guided_volume(vol_rgba, None, scale=scale)
+    return out_c
+
+
 def _part_frame_layout(part: BakedPart) -> tuple[int, int]:
     """Return `(frame_count, slices_per_frame)` safely for single- and multi-frame BakedParts."""
     total_n = int(part.color.shape[0])
@@ -649,6 +745,7 @@ def export_asset_bundle(
         godot_files = (
             "SpriteStack2D.gd",
             "SpriteStackBatch2D.gd",
+            "SpriteStackAngleCache2D.gd",
             "sprite_stack.gdshader",
             "sprite_stack_fast.gdshader",
             "README_GODOT4.md",

@@ -18,7 +18,7 @@ from PIL import Image
 
 from .csg_voxel import CompiledCsgPart
 from .distance_field import extract_skin_mask
-from .exporter import export_asset_bundle
+from .exporter import export_asset_bundle, scale2x_guided_volume
 from .inverse_ref import (
     _shade_rgb,
     camera_basis_vs,
@@ -771,6 +771,7 @@ def export_vsvox_to_path_a(
     include_godot_adapter: bool = False,
     include_runtime: bool = False,
     dedup_slices: bool = True,
+    scale2x_sizes: list[float] | None = None,
 ) -> dict[str, Any]:
     """Export an articulated `.vsvox` asset to unflattened Path A slice atlases + `metadata.json`.
 
@@ -1014,6 +1015,161 @@ def export_vsvox_to_path_a(
         for sd in (dec.get("socket_deltas") or [])
         if 0 <= int(sd.get("socket_idx", -1)) < len(sock_ids)
     ]
+
+    # Optional crisp Scale2x (EPX) multi-size sibling bundles
+    if scale2x_sizes:
+        size_variants: list[dict[str, Any]] = []
+        seen_tags: set[str] = set()
+        for raw_sv in scale2x_sizes:
+            sv = float(raw_sv)
+            if sv <= 0.05:
+                continue
+            tag = f"{int(round(sv))}x" if abs(sv - round(sv)) < 1e-4 else f"{sv:g}x"
+            if tag in seen_tags:
+                continue
+            seen_tags.add(tag)
+            var_rel = f"sizes/{aid}@{tag}"
+            var_dir = out_path / "sizes" / f"{aid}@{tag}"
+            var_dir.mkdir(parents=True, exist_ok=True)
+
+            scaled_parts: list[BakedPart] = []
+            for bp in baked_parts:
+                old_d, old_w = int(bp.color.shape[1]), int(bp.color.shape[2])
+                sc_col, sc_extras = scale2x_guided_volume(
+                    bp.color,
+                    [bp.normal, bp.emissive, bp.team_mask],
+                    scale=sv,
+                )
+                sc_norm, sc_em, sc_tm = sc_extras[0], sc_extras[1], sc_extras[2]
+                new_d, new_w = int(sc_col.shape[1]), int(sc_col.shape[2])
+                sx = float(new_w) / float(max(1, old_w))
+                sy = float(new_d) / float(max(1, old_d))
+                sbp = BakedPart(
+                    id=bp.id,
+                    name=bp.name,
+                    motion_type=bp.motion_type,
+                    color=sc_col,
+                    normal=sc_norm,
+                    emissive=sc_em,
+                    team_mask=sc_tm,
+                    ao=np.ones((sc_col.shape[0], new_d, new_w), dtype=np.float32),
+                    tight_box_xy=(0, 0, new_w, new_d),
+                    z_start=bp.z_start,
+                    z_end=bp.z_end,
+                    pivot_xy=(round(float(bp.pivot_xy[0]) * sx, 4), round(float(bp.pivot_xy[1]) * sy, 4)),
+                    attach_offset_xy=(round(float(bp.attach_offset_xy[0]) * sv, 4), round(float(bp.attach_offset_xy[1]) * sv, 4)),
+                    z_offset=bp.z_offset,
+                    parent_id=bp.parent_id,
+                    local_anchor_xy=(round(float(bp.local_anchor_xy[0]) * sv, 4), round(float(bp.local_anchor_xy[1]) * sv, 4)),
+                    motion=bp.motion,
+                    frame_count=bp.frame_count,
+                    slices_per_frame=bp.slices_per_frame,
+                    source_kind=bp.source_kind,
+                    grid_size=(new_w, new_d),
+                    baked_layer_scale=bp.baked_layer_scale,
+                    pivot_z_local=bp.pivot_z_local,
+                    z_base_local=bp.z_base_local,
+                    caster_layer_default=bp.caster_layer_default,
+                )
+                sbp.base_yaw_deg = float(getattr(bp, "base_yaw_deg", 0.0))  # type: ignore[attr-defined]
+                scaled_parts.append(sbp)
+
+            scaled_sockets: list[dict[str, Any]] = []
+            for sm in sockets_for_bundle:
+                sc_s = dict(sm)
+                sc_s["offset_1x_px"] = [
+                    round(float(sm["offset_1x_px"][0]) * sv, 4),
+                    round(float(sm["offset_1x_px"][1]) * sv, 4),
+                ]
+                scaled_sockets.append(sc_s)
+
+            scaled_recoil: dict[str, dict[str, Any]] = {}
+            for rpid, rcfg in recoil_by_part.items():
+                rc = dict(rcfg)
+                if "distance_px" in rc:
+                    rc["distance_px"] = round(float(rc["distance_px"]) * sv, 4)
+                scaled_recoil[rpid] = rc
+
+            sc_cw = max(1, int(round(float(cw) * sv)))
+            sc_cd = max(1, int(round(float(cd) * sv)))
+            sc_vb = ViewBundle(
+                views=[np.zeros((sc_cd, sc_cw, 4), dtype=np.uint8) for _ in range(4)],
+                W=sc_cw,
+                D=sc_cd,
+                H=ch,
+                orig_W=sc_cw,
+                orig_D=sc_cd,
+                orig_H=ch,
+                scale_used=1.0,
+                had_bg=False,
+                raw_bboxes=[(0, 0, sc_cw, sc_cd) for _ in range(4)],
+            )
+            sc_preset = dict(preset)
+            sc_preset["export_scale"] = 1.0
+            sc_meta = export_asset_bundle(
+                scaled_parts,
+                sc_vb,
+                sc_preset,
+                var_dir,
+                aid,
+                include_runtime=False,
+                include_godot_adapter=False,
+                sockets=scaled_sockets,
+                recoil_by_part=scaled_recoil,
+                export_format="stack",
+                dedup_slices=bool(dedup_slices),
+            )
+            sc_meta["canonical_dz"] = round(can_dz, 6)
+            sc_meta["scale2x_factor"] = round(sv, 4)
+            for sm in sc_meta.get("sockets") or []:
+                par_id = str(sm.get("parent_id", ""))
+                zb = z_base_by_id.get(par_id, 0.0)
+                zoff = z_offset_by_id.get(par_id, 0)
+                loc_z_sl = zb + float(sm.get("z_1x_px", 0.0)) / can_dz
+                sm["local_z_slice"] = round(loc_z_sl, 4)
+                sm["z_slice"] = round(float(zoff) + loc_z_sl, 4)
+            sc_meta["clips"] = [dict(c) for c in (dec.get("clips") or [])]
+            sc_meta["attach_deltas"] = [
+                {
+                    "part_id": id_by_idx[int(ad["part_idx"])],
+                    "parent_frame_idx": int(ad.get("parent_frame_idx", 0)),
+                    "delta_xyz": [
+                        round(float(ad["delta_xyz"][0]) * sv, 4),
+                        round(float(ad["delta_xyz"][1]) * sv, 4),
+                        round(float(ad["delta_xyz"][2]), 4),
+                    ],
+                }
+                for ad in (dec.get("attach_deltas") or [])
+                if 0 <= int(ad.get("part_idx", -1)) < len(id_by_idx)
+            ]
+            sc_meta["socket_deltas"] = [
+                {
+                    "socket_id": sock_ids[int(sd["socket_idx"])],
+                    "frame_idx": int(sd.get("frame_idx", 0)),
+                    "delta_offset_px": [
+                        round(float(sd["delta_offset_px"][0]) * sv, 4),
+                        round(float(sd["delta_offset_px"][1]) * sv, 4),
+                    ],
+                    "delta_z_px": round(float(sd.get("delta_z_px", 0.0)), 4),
+                    "delta_yaw_deg": round(float(sd.get("delta_yaw_deg", 0.0)), 4),
+                }
+                for sd in (dec.get("socket_deltas") or [])
+                if 0 <= int(sd.get("socket_idx", -1)) < len(sock_ids)
+            ]
+            (var_dir / "metadata.json").write_text(
+                json.dumps(sc_meta, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            size_variants.append(
+                {
+                    "scale": round(sv, 4),
+                    "tag": tag,
+                    "dir": var_rel,
+                    "manifest": f"{var_rel}/metadata.json",
+                }
+            )
+        if size_variants:
+            metadata["size_variants"] = size_variants
 
     (out_path / "metadata.json").write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",

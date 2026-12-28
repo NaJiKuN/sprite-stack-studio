@@ -1215,6 +1215,9 @@ def compile_ply_spec(
 
     resolve_part_world_transforms(compiled, canonical_dz=can_dz)
 
+    # Structural rig audit (ply2d-derived): FLOATING_PIVOT, GROUND_Z_DETACHED, SIBLING_REST_OVERLAP
+    diagnostics.extend(audit_rig_geometry(compiled, canonical_dz=can_dz, role=str(spec.get("role", "any"))))
+
     # Optional palette lock (exact Oklab snap, matching csg_voxel.py)
     pal_hex = parse_hex_palette(spec.get("palette"))
     if pal_hex:
@@ -1314,3 +1317,218 @@ def build_vsvox_from_ply(
         res["vsvox_path"] = str(vs_path)
         res["manifest"] = manifest
     return res
+
+
+def audit_rig_geometry(
+    parts: list[Any],
+    *,
+    canonical_dz: float = 1.0,
+    role: str = "any",
+    pivot_max_dist: float = 2.5,
+) -> list[dict[str, Any]]:
+    """Shared structural rig audit (works on `CompiledCsgPart[]` and decoded `.vsvox` part dicts).
+
+    Emits structured warning diagnostics (never mutating `errors: list[str]`):
+    - `FLOATING_PIVOT`: child joint pivot detached > 2.5 vox from parent or own geometry, or root pivot
+      detached > 2.5 vox outside its own 3D bounding box.
+    - `GROUND_Z_DETACHED`: non-aircraft ground-layer asset whose minimum world Z sits outside `[-0.5, +1.5]`.
+    - `SIBLING_REST_OVERLAP`: non-parent/child parts overlapping > `max(32, 35% of smaller part voxels)` at rest.
+    """
+    out: list[dict[str, Any]] = []
+    if not parts:
+        return out
+
+    can_dz = max(1e-5, float(canonical_dz))
+    role_l = str(role or "any").strip().lower()
+    n = len(parts)
+
+    def _get(p: Any, key: str, default: Any = None) -> Any:
+        if isinstance(p, dict):
+            return p.get(key, default)
+        return getattr(p, key, default)
+
+    # Normalize per-part descriptors
+    pids: list[str] = []
+    par_idxs: list[int] = []
+    layers: list[int] = []
+    occs: list[np.ndarray] = []
+    pivs: list[tuple[float, float, float]] = []
+    atts: list[tuple[float, float, float]] = []
+    byaws: list[float] = []
+    is_dict_mode = isinstance(parts[0], dict)
+
+    for i, p in enumerate(parts):
+        pid = str(_get(p, "part_id", None) or _get(p, "id", f"part_{i}"))
+        pids.append(pid)
+        par_idxs.append(int(_get(p, "parent_idx", -1)))
+        layers.append(int(_get(p, "caster_layer_default", 0)))
+        occs.append(np.asarray(_get(p, "occ"), dtype=bool))
+        pv = _get(p, "pivot_xyz", (0.0, 0.0, 0.0))
+        pivs.append((float(pv[0]), float(pv[1]), float(pv[2])))
+        av = _get(p, "attach_xyz", (0.0, 0.0, 0.0))
+        atts.append((float(av[0]), float(av[1]), float(av[2])))
+        byaws.append(float(_get(p, "base_yaw_deg", 0.0)))
+
+    # Resolve cumulative world pivot + yaw safely (any part order)
+    wpos: list[tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * n
+    wyaw: list[float] = [0.0] * n
+    done = [False] * n
+    visiting = [False] * n
+
+    def _resolve(idx: int) -> None:
+        if done[idx] or visiting[idx]:
+            return
+        visiting[idx] = True
+        par = par_idxs[idx]
+        ax, ay, az = atts[idx]
+        # In decoded .vsvox dicts attach_xyz[2] is already in physical Z; in CompiledCsgPart multiply by can_dz
+        az_phys = az if is_dict_mode else (az * can_dz)
+        if 0 <= par < n and par != idx:
+            _resolve(par)
+            rad = math.radians(wyaw[par])
+            c, s = math.cos(rad), math.sin(rad)
+            wpos[idx] = (
+                wpos[par][0] + ax * c - ay * s,
+                wpos[par][1] + ax * s + ay * c,
+                wpos[par][2] + az_phys,
+            )
+            wyaw[idx] = wyaw[par] + byaws[idx]
+        else:
+            wpos[idx] = (ax, ay, az_phys)
+            wyaw[idx] = byaws[idx]
+        visiting[idx] = False
+        done[idx] = True
+
+    for i in range(n):
+        _resolve(i)
+
+    # Compute world-space voxel point clouds per part
+    world_pts: list[np.ndarray] = []
+    world_keys: list[np.ndarray] = []
+    for i in range(n):
+        occ = occs[i]
+        if not occ.any():
+            world_pts.append(np.zeros((0, 3), dtype=np.float32))
+            world_keys.append(np.zeros((0,), dtype=np.int64))
+            continue
+        zs, ys, xs = np.nonzero(occ)
+        px, py, pz = pivs[i]
+        lx = xs.astype(np.float32) - np.float32(px)
+        ly = ys.astype(np.float32) - np.float32(py)
+        lz = (zs.astype(np.float32) - np.float32(pz)) * np.float32(can_dz)
+        rad = math.radians(wyaw[i])
+        c, s = np.float32(math.cos(rad)), np.float32(math.sin(rad))
+        wx = np.float32(wpos[i][0]) + lx * c - ly * s
+        wy = np.float32(wpos[i][1]) + lx * s + ly * c
+        wz = np.float32(wpos[i][2]) + lz
+        pts = np.stack([wx, wy, wz], axis=-1)
+        world_pts.append(pts)
+        # Packed integer world-voxel keys for exact sibling overlap
+        ix = np.clip(np.rint(wx).astype(np.int64) + 4096, 0, 8191)
+        iy = np.clip(np.rint(wy).astype(np.int64) + 4096, 0, 8191)
+        iz = np.clip(np.rint(wz).astype(np.int64) + 4096, 0, 8191)
+        world_keys.append(np.unique((ix << 26) | (iy << 13) | iz))
+
+    # 1. FLOATING_PIVOT check
+    for i in range(n):
+        pts = world_pts[i]
+        if pts.shape[0] == 0:
+            continue
+        pv = np.asarray(wpos[i], dtype=np.float32)
+        d_own = float(np.sqrt(np.min(np.sum((pts - pv) ** 2, axis=-1))))
+        par = par_idxs[i]
+        if 0 <= par < n and par != i:
+            par_pts = world_pts[par]
+            d_par = (
+                float(np.sqrt(np.min(np.sum((par_pts - pv) ** 2, axis=-1))))
+                if par_pts.shape[0] > 0
+                else 0.0
+            )
+            if d_par > pivot_max_dist or d_own > pivot_max_dist:
+                out.append(
+                    _diag(
+                        "FLOATING_PIVOT",
+                        (
+                            f"Part '{pids[i]}' joint pivot is detached "
+                            f"(dist_parent={d_par:.2f}, dist_own={d_own:.2f} > {pivot_max_dist:.1f} vox)."
+                        ),
+                        severity="warning",
+                        part_id=pids[i],
+                        dist_parent=round(d_par, 3),
+                        dist_own=round(d_own, 3),
+                        limit=pivot_max_dist,
+                    )
+                )
+        else:
+            # Root part: allow centered arch / split-limb pivots inside part AABB, flag outside-AABB detachment
+            pmin = pts.min(axis=0)
+            pmax = pts.max(axis=0)
+            dx = max(0.0, float(pmin[0] - pv[0]), float(pv[0] - pmax[0]))
+            dy = max(0.0, float(pmin[1] - pv[1]), float(pv[1] - pmax[1]))
+            dz = max(0.0, float(pmin[2] - pv[2]), float(pv[2] - pmax[2]))
+            d_aabb = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if d_aabb > pivot_max_dist:
+                out.append(
+                    _diag(
+                        "FLOATING_PIVOT",
+                        f"Root part '{pids[i]}' pivot lies {d_aabb:.2f} vox outside its own AABB (> {pivot_max_dist:.1f}).",
+                        severity="warning",
+                        part_id=pids[i],
+                        dist_aabb=round(d_aabb, 3),
+                        dist_own=round(d_own, 3),
+                        limit=pivot_max_dist,
+                    )
+                )
+
+    # 2. GROUND_Z_DETACHED check (non-aircraft assets with ground-layer parts)
+    if role_l != "aircraft":
+        ground_min_zs = [
+            float(world_pts[i][:, 2].min())
+            for i in range(n)
+            if layers[i] == 0 and world_pts[i].shape[0] > 0
+        ]
+        if ground_min_zs:
+            min_gz = min(ground_min_zs)
+            if min_gz > 1.5 or min_gz < -0.5:
+                out.append(
+                    _diag(
+                        "GROUND_Z_DETACHED",
+                        f"Ground-layer asset minimum world Z={min_gz:.2f} is outside [-0.5, +1.5] vox ground contact band.",
+                        severity="warning",
+                        part_id=pids[0],
+                        min_world_z=round(min_gz, 3),
+                    )
+                )
+
+    # 3. SIBLING_REST_OVERLAP check (non-parent/child part pairs)
+    for i in range(n):
+        ki = world_keys[i]
+        if ki.size == 0:
+            continue
+        for j in range(i + 1, n):
+            if par_idxs[i] == j or par_idxs[j] == i:
+                continue
+            kj = world_keys[j]
+            if kj.size == 0:
+                continue
+            # Fast AABB reject before set intersection
+            pi_min, pi_max = world_pts[i].min(axis=0), world_pts[i].max(axis=0)
+            pj_min, pj_max = world_pts[j].min(axis=0), world_pts[j].max(axis=0)
+            if bool(np.any(pi_max < pj_min - 1.0) or np.any(pj_max < pi_min - 1.0)):
+                continue
+            ov = int(np.intersect1d(ki, kj, assume_unique=True).size)
+            limit = max(32, int(0.35 * min(int(ki.size), int(kj.size))))
+            if ov > limit:
+                out.append(
+                    _diag(
+                        "SIBLING_REST_OVERLAP",
+                        f"Non-parent parts '{pids[i]}' and '{pids[j]}' overlap by {ov} voxels at rest (limit={limit}).",
+                        severity="warning",
+                        part_id=pids[i],
+                        other_part_id=pids[j],
+                        overlap_voxels=ov,
+                        limit=limit,
+                    )
+                )
+
+    return out

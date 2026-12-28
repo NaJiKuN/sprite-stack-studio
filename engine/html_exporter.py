@@ -14,11 +14,16 @@ from __future__ import annotations
 import base64
 import html as _html
 import json
+import math
 import os
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
+from .spritesheet_exporter import vsvox_decoded_to_compiled_parts
 from .vsvox import decode_vsvox
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
@@ -152,12 +157,647 @@ def _escape_script_close(js_src: str) -> str:
     return js_src.replace("</", "<\\/")
 
 
+def _encode_vsvox_canvas2d_payload(dec: dict[str, Any]) -> dict[str, Any]:
+    """Composite a decoded `.vsvox` into compact palette-indexed Span-RLE frames for zero-WebGL Canvas2D."""
+    raw_parts = list(dec.get("parts") or [])
+    can_dz = max(1e-5, float(dec.get("canonical_dz", 1.0)))
+    max_fc = max([1] + [max(1, int(p.get("frame_count", 1))) for p in raw_parts])
+
+    # Pass 1: gather world-space integer voxel coords & RGB across all frames to find unified bbox
+    frame_pts: list[tuple[np.ndarray, np.ndarray]] = []
+    min_xyz = np.array([1e9, 1e9, 1e9], dtype=np.float64)
+    max_xyz = np.array([-1e9, -1e9, -1e9], dtype=np.float64)
+
+    for fi in range(max_fc):
+        cparts, _ = vsvox_decoded_to_compiled_parts(dec, frame_idx=fi)
+        coords_list: list[np.ndarray] = []
+        rgbs_list: list[np.ndarray] = []
+        for cp in cparts:
+            if not cp.occ.any():
+                continue
+            zs, ys, xs = np.nonzero(cp.occ)
+            px, py, pz = cp.pivot_xyz
+            lx = xs.astype(np.float64) - float(px)
+            ly = ys.astype(np.float64) - float(py)
+            lz = zs.astype(np.float64) - float(pz)
+            rad = math.radians(float(cp.world_yaw_deg))
+            c, s = math.cos(rad), math.sin(rad)
+            wx = np.rint(float(cp.world_pos_vs[0]) + lx * c - ly * s).astype(np.int32)
+            wy = np.rint(float(cp.world_pos_vs[1]) + lx * s + ly * c).astype(np.int32)
+            wz = np.rint(float(cp.world_pos_vs[2]) / can_dz + lz).astype(np.int32)
+            pts = np.stack([wx, wy, wz], axis=-1)
+            coords_list.append(pts)
+            rgbs_list.append(cp.rgb[zs, ys, xs].astype(np.uint8))
+        if coords_list:
+            all_pts = np.concatenate(coords_list, axis=0)
+            all_rgb = np.concatenate(rgbs_list, axis=0)
+            min_xyz = np.minimum(min_xyz, all_pts.min(axis=0))
+            max_xyz = np.maximum(max_xyz, all_pts.max(axis=0))
+            frame_pts.append((all_pts, all_rgb))
+        else:
+            frame_pts.append((np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.uint8)))
+
+    if min_xyz[0] > max_xyz[0]:
+        min_xyz = np.array([0, 0, 0], dtype=np.int32)
+        max_xyz = np.array([0, 0, 0], dtype=np.int32)
+    ix0, iy0, iz0 = int(min_xyz[0]), int(min_xyz[1]), int(min_xyz[2])
+    ix1, iy1, iz1 = int(max_xyz[0]), int(max_xyz[1]), int(max_xyz[2])
+
+    raw_w = max(1, ix1 - ix0 + 1)
+    raw_d = max(1, iy1 - iy0 + 1)
+    raw_z = max(1, iz1 - iz0 + 1)
+    step = 1
+    while max(raw_w // step, raw_d // step, raw_z // step) > 250:
+        step += 1
+    W = max(1, (raw_w + step - 1) // step)
+    D = max(1, (raw_d + step - 1) // step)
+    Z = max(1, (raw_z + step - 1) // step)
+
+    # Build compact <= 254 color palette (0 = transparent)
+    all_rgb_cat = np.concatenate([r for _, r in frame_pts if r.size > 0], axis=0) if any(r.size > 0 for _, r in frame_pts) else np.zeros((0, 3), dtype=np.uint8)
+    palette_list: list[list[int]] = [[0, 0, 0]]
+    color_map: dict[int, int] = {}
+    pal_arr = np.zeros((1, 3), dtype=np.int32)
+
+    if all_rgb_cat.shape[0] > 0:
+        packed_all = (
+            (all_rgb_cat[:, 0].astype(np.int32) << 16)
+            | (all_rgb_cat[:, 1].astype(np.int32) << 8)
+            | all_rgb_cat[:, 2].astype(np.int32)
+        )
+        uniq_p, counts_p = np.unique(packed_all, return_counts=True)
+        if uniq_p.size > 254:
+            top_idx = np.argsort(-counts_p)[:254]
+            uniq_p = uniq_p[top_idx]
+        for idx_i, pk in enumerate(uniq_p.tolist(), start=1):
+            r, g, b = (pk >> 16) & 255, (pk >> 8) & 255, pk & 255
+            palette_list.append([r, g, b])
+            color_map[pk] = idx_i
+        pal_arr = np.asarray(palette_list[1:], dtype=np.int32)
+
+    def _map_rgb_to_idx(rgb_pts: np.ndarray) -> np.ndarray:
+        if rgb_pts.shape[0] == 0 or len(palette_list) <= 1:
+            return np.zeros((0,), dtype=np.uint8)
+        pk = (
+            (rgb_pts[:, 0].astype(np.int32) << 16)
+            | (rgb_pts[:, 1].astype(np.int32) << 8)
+            | rgb_pts[:, 2].astype(np.int32)
+        )
+        out = np.empty((pk.shape[0],), dtype=np.uint8)
+        miss_mask = np.zeros((pk.shape[0],), dtype=bool)
+        for i_v, val in enumerate(pk.tolist()):
+            ci = color_map.get(val)
+            if ci is not None:
+                out[i_v] = ci
+            else:
+                miss_mask[i_v] = True
+        if miss_mask.any():
+            m_rgb = rgb_pts[miss_mask].astype(np.int32)
+            # Nearest RGB in top-254 palette (chunked for low memory)
+            nearest = np.empty((m_rgb.shape[0],), dtype=np.uint8)
+            for s0 in range(0, m_rgb.shape[0], 1024):
+                blk = m_rgb[s0 : s0 + 1024]
+                diff = blk[:, None, :] - pal_arr[None, :, :]
+                d2 = np.sum(diff * diff, axis=-1)
+                nearest[s0 : s0 + 1024] = (np.argmin(d2, axis=1) + 1).astype(np.uint8)
+            out[miss_mask] = nearest
+        return out
+
+    # Encode each frame into byte Span-RLE: per slice z -> uint16 run_count + N*(y_u8, x0_u8, len_u8, col_u8)
+    buf = bytearray()
+    for pts, rgb_pts in frame_pts:
+        vol = np.zeros((Z, D, W), dtype=np.uint8)
+        if pts.shape[0] > 0:
+            vx = np.clip((pts[:, 0] - ix0) // step, 0, W - 1)
+            vy = np.clip((pts[:, 1] - iy0) // step, 0, D - 1)
+            vz = np.clip((pts[:, 2] - iz0) // step, 0, Z - 1)
+            vol[vz, vy, vx] = _map_rgb_to_idx(rgb_pts)
+        for z in range(Z):
+            sl = vol[z]
+            runs: list[tuple[int, int, int, int]] = []
+            if sl.any():
+                for y in range(D):
+                    row = sl[y]
+                    if not row.any():
+                        continue
+                    x = 0
+                    while x < W:
+                        c = int(row[x])
+                        if c == 0:
+                            x += 1
+                            continue
+                        x1 = x + 1
+                        while x1 < W and int(row[x1]) == c and (x1 - x) < 255:
+                            x1 += 1
+                        runs.append((y, x, x1 - x, c))
+                        x = x1
+            buf.extend(struct.pack("<H", len(runs)))
+            for r_y, r_x0, r_len, r_c in runs:
+                buf.append(r_y & 255)
+                buf.append(r_x0 & 255)
+                buf.append(r_len & 255)
+                buf.append(r_c & 255)
+
+    raw_clips = [
+        {
+            "id": str(c.get("id", "default")),
+            "start": max(0, int(c.get("start", 0))),
+            "count": max(1, int(c.get("count", 1))),
+            "fps": max(0.5, float(c.get("fps", 8.0))),
+            "loop": bool(c.get("loop", True)),
+        }
+        for c in (dec.get("clips") or [])
+    ]
+    if not raw_clips:
+        raw_clips = [{"id": "default", "start": 0, "count": max_fc, "fps": 8.0, "loop": True}]
+
+    return {
+        "w": W,
+        "d": D,
+        "z": Z,
+        "frameCount": max_fc,
+        "pivotX": round((-ix0) / float(step), 3),
+        "pivotY": round((-iy0) / float(step), 3),
+        "pivotZ": round((-iz0) / float(step), 3),
+        "canonicalDz": round(can_dz * float(step), 4),
+        "defaultElevDeg": round(float(dec.get("default_elev_deg", 42.8)), 3),
+        "partCount": len(raw_parts),
+        "clips": raw_clips,
+        "palette": palette_list,
+        "rleB64": base64.b64encode(bytes(buf)).decode("ascii"),
+    }
+
+
+def _export_vsvox_single_html_canvas2d(
+    dec: dict[str, Any],
+    out_p: Path,
+    *,
+    asset_id: str,
+    viewer_title: str,
+    turntable_steps: int = 48,
+) -> dict[str, Any]:
+    """Generate an ultra-light, zero-GPU standalone `file://` HTML viewer using Canvas2D Span-RLE turntable caching."""
+    steps = max(8, min(144, int(turntable_steps)))
+    payload = _encode_vsvox_canvas2d_payload(dec)
+    safe_title = _html.escape(viewer_title, quote=True)
+
+    js_runtime = f"""
+const __VS_ASSET_ID = {json.dumps(asset_id)};
+const __VS_DATA = {json.dumps(payload, separators=(",", ":"))};
+const __VS_TURNTABLE_STEPS = {steps};
+
+const MOODS = {{
+  noon: {{ bg: "#141a24", tint: [1.04, 1.01, 0.96], amb: [0.22, 0.25, 0.30], rim: [1.0, 0.88, 0.62], shadowAlpha: 0.36 }},
+  dusk: {{ bg: "#1a131f", tint: [1.08, 0.78, 0.56], amb: [0.18, 0.14, 0.24], rim: [1.0, 0.62, 0.32], shadowAlpha: 0.42 }},
+  "cyber-night": {{ bg: "#090d16", tint: [0.58, 0.74, 0.98], amb: [0.10, 0.14, 0.22], rim: [0.22, 0.92, 1.0], shadowAlpha: 0.32 }}
+}};
+
+function decodeRleFrames(b64, W, D, Z, frameCount) {{
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const frames = [];
+  let off = 0;
+  for (let fi = 0; fi < frameCount; fi++) {{
+    const slices = [];
+    for (let z = 0; z < Z; z++) {{
+      const runCount = bytes[off] | (bytes[off + 1] << 8);
+      off += 2;
+      const sl = new Uint8Array(W * D);
+      for (let r = 0; r < runCount; r++) {{
+        const y = bytes[off++];
+        const x0 = bytes[off++];
+        const len = bytes[off++];
+        const col = bytes[off++];
+        const rowOff = y * W;
+        for (let k = 0; k < len; k++) sl[rowOff + x0 + k] = col;
+      }}
+      slices.push(sl);
+    }}
+    frames.push(slices);
+  }}
+  return frames;
+}}
+
+function bakeSpanSprite(rgba, w, h) {{
+  const spans = [];
+  for (let y = 0; y < h; y++) {{
+    const rowBase = y * w * 4;
+    let x = 0;
+    while (x < w) {{
+      if (rgba[rowBase + x * 4 + 3] === 0) {{ x++; continue; }}
+      const x0 = x;
+      while (x < w && rgba[rowBase + x * 4 + 3] !== 0) x++;
+      spans.push(y, x0, x - x0);
+    }}
+  }}
+  return {{ spans, spanCount: spans.length / 3 }};
+}}
+
+function createTurntableCache(frames, data, steps, maxEntries) {{
+  const cache = new Map();
+  let clock = 0;
+  let hits = 0;
+  let misses = 0;
+  const W = data.w, D = data.d, Z = data.z;
+  const symCx = (W - 1) * 0.5;
+  const symCy = (D - 1) * 0.5;
+  const pal = data.palette;
+
+  function quantStep(yawRad) {{
+    const twoPi = Math.PI * 2;
+    const norm = ((yawRad % twoPi) + twoPi) % twoPi;
+    return Math.round((norm / twoPi) * steps) % steps;
+  }}
+
+  function bake(frameIdx, stepIdx, elevRad, moodName, cursorLight) {{
+    const yawRad = (stepIdx / steps) * Math.PI * 2;
+    const cosY = Math.cos(yawRad), sinY = Math.sin(yawRad);
+    const squashY = Math.max(0.18, Math.sin(elevRad));
+    const stepZ = Math.max(0.2, data.canonicalDz * Math.cos(elevRad));
+    const subDraws = Math.max(1, Math.min(3, Math.ceil(stepZ / 0.85)));
+    const mood = MOODS[moodName] || MOODS.noon;
+
+    const maxR = Math.hypot(W * 0.5, D * 0.5) + 2;
+    const shPad = Math.ceil(Z * 0.42) + 4;
+    const halfW = Math.ceil(maxR) + shPad + 4;
+    const upH = Math.ceil(maxR * squashY + Z * stepZ) + 6;
+    const downH = Math.ceil(maxR * squashY) + shPad + 4;
+    const bw = Math.max(8, halfW * 2);
+    const bh = Math.max(8, upH + downH);
+    const cx = halfW, cy = upH;
+
+    const rgba = new Uint8ClampedArray(bw * bh * 4);
+    const occ = new Uint8Array(bw * bh);
+    const shMask = new Uint8Array(bw * bh);
+    const slices = frames[frameIdx % frames.length];
+    const lightGain = cursorLight ? 1.08 : 0.96;
+
+    for (let z = 0; z < Z; z++) {{
+      const sl = slices[z];
+      const zFrac = Z > 1 ? (z / (Z - 1)) : 1.0;
+      const shade = (0.72 + 0.32 * zFrac) * lightGain;
+      const baseSy = cy - z * stepZ;
+      const minBx = Math.max(1, Math.floor(cx - maxR));
+      const maxBx = Math.min(bw - 2, Math.ceil(cx + maxR));
+      const minBy = Math.max(1, Math.floor(baseSy - maxR * squashY - stepZ));
+      const maxBy = Math.min(bh - 2, Math.ceil(baseSy + maxR * squashY + 1));
+
+      for (let s = 0; s < subDraws; s++) {{
+        const drawY = baseSy - (s / subDraws) * stepZ;
+        for (let py = minBy; py <= maxBy; py++) {{
+          const ry = (py - drawY) / squashY;
+          for (let px = minBx; px <= maxBx; px++) {{
+            const rx = px - cx;
+            const lx = Math.round(rx * cosY + ry * sinY + symCx);
+            const ly = Math.round(-rx * sinY + ry * cosY + symCy);
+            if (lx < 0 || ly < 0 || lx >= W || ly >= D) continue;
+            const ci = sl[ly * W + lx];
+            if (ci === 0) continue;
+            const rgb = pal[ci];
+            const idx4 = (py * bw + px) * 4;
+            const rimBoost = (z === Z - 1 && cursorLight) ? 14 : 0;
+            rgba[idx4] = Math.min(255, Math.round(rgb[0] * mood.tint[0] * shade + mood.amb[0] * 18 + mood.rim[0] * rimBoost));
+            rgba[idx4 + 1] = Math.min(255, Math.round(rgb[1] * mood.tint[1] * shade + mood.amb[1] * 18 + mood.rim[1] * rimBoost));
+            rgba[idx4 + 2] = Math.min(255, Math.round(rgb[2] * mood.tint[2] * shade + mood.amb[2] * 18 + mood.rim[2] * rimBoost));
+            rgba[idx4 + 3] = 255;
+            occ[py * bw + px] = 1;
+            if (s === 0) {{
+              const shx = Math.round(px + z * 0.35 + 2);
+              const shy = Math.round(cy + (py - drawY) + z * 0.18 + 2);
+              if (shx >= 0 && shx < bw && shy >= 0 && shy < bh) shMask[shy * bw + shx] = 1;
+            }}
+          }}
+        }}
+      }}
+    }}
+
+    // Non-double-darkened projected shadow strictly behind opaque pixels
+    const shA = Math.round(mood.shadowAlpha * 255);
+    for (let i = 0; i < bw * bh; i++) {{
+      if (occ[i] === 0 && shMask[i] !== 0) {{
+        const i4 = i * 4;
+        rgba[i4] = 8; rgba[i4 + 1] = 10; rgba[i4 + 2] = 16; rgba[i4 + 3] = shA;
+      }}
+    }}
+
+    // Crisp 1px 4-neighbor post-stack outline
+    for (let py = 1; py < bh - 1; py++) {{
+      const row = py * bw;
+      for (let px = 1; px < bw - 1; px++) {{
+        if (occ[row + px] !== 0) continue;
+        if (occ[row + px - 1] || occ[row + px + 1] || occ[row - bw + px] || occ[row + bw + px]) {{
+          const i4 = (row + px) * 4;
+          rgba[i4] = 11; rgba[i4 + 1] = 14; rgba[i4 + 2] = 20; rgba[i4 + 3] = 255;
+        }}
+      }}
+    }}
+
+    const spanInfo = bakeSpanSprite(rgba, bw, bh);
+    let offscreen = null;
+    if (typeof document !== "undefined") {{
+      offscreen = document.createElement("canvas");
+      offscreen.width = bw;
+      offscreen.height = bh;
+      const octx = offscreen.getContext("2d");
+      if (octx) octx.putImageData(new ImageData(rgba, bw, bh), 0, 0);
+    }}
+    return {{ canvas: offscreen, w: bw, h: bh, pivotX: cx, pivotY: cy, spanCount: spanInfo.spanCount, lastUsed: clock }};
+  }}
+
+  return {{
+    get(frameIdx, yawRad, elevRad, moodName, cursorLight) {{
+      clock++;
+      const stepIdx = quantStep(yawRad);
+      const elevQ = Math.round(elevRad * 20);
+      const key = `${{frameIdx}}:${{stepIdx}}:${{elevQ}}:${{moodName}}:${{cursorLight ? 1 : 0}}`;
+      const hit = cache.get(key);
+      if (hit) {{
+        hits++;
+        hit.lastUsed = clock;
+        return hit;
+      }}
+      misses++;
+      if (cache.size >= maxEntries) {{
+        let oldestK = null, oldestT = Infinity;
+        for (const [k, v] of cache.entries()) {{
+          if (v.lastUsed < oldestT) {{ oldestT = v.lastUsed; oldestK = k; }}
+        }}
+        if (oldestK !== null) cache.delete(oldestK);
+      }}
+      const entry = bake(frameIdx, stepIdx, elevRad, moodName, cursorLight);
+      cache.set(key, entry);
+      return entry;
+    }},
+    stats() {{
+      return {{ cachedAngles: cache.size, turntableSteps: steps, cacheHits: hits, cacheMisses: misses }};
+    }}
+  }};
+}}
+
+(function bootCanvas2DViewer() {{
+  if (typeof document === "undefined") return;
+  const canvas = document.getElementById("vx-canvas");
+  const ctx = canvas.getContext("2d");
+  const clipSel = document.getElementById("vx-clip");
+  const moodSel = document.getElementById("vx-mood");
+  const lightBtn = document.getElementById("vx-light");
+  const metaEl = document.getElementById("vx-meta");
+
+  const frames = decodeRleFrames(__VS_DATA.rleB64, __VS_DATA.w, __VS_DATA.d, __VS_DATA.z, __VS_DATA.frameCount);
+  const turntable = createTurntableCache(frames, __VS_DATA, __VS_TURNTABLE_STEPS, Math.max(72, __VS_TURNTABLE_STEPS * 2));
+  const clipList = __VS_DATA.clips || [{{ id: "default", start: 0, count: 1, fps: 8, loop: true }}];
+
+  const state = {{
+    assetId: __VS_ASSET_ID,
+    clips: clipList.map((c) => c.id),
+    activeClip: clipList[0].id,
+    clipTime: 0,
+    paused: false,
+    mood: "noon",
+    camYawRad: 0.785398,
+    elevRad: (__VS_DATA.defaultElevDeg * Math.PI) / 180,
+    pixelScale: 4,
+    cursorLight: true,
+    partCount: __VS_DATA.partCount,
+    fps: 0,
+    lastSpanCount: 0,
+    dragging: false,
+    lastX: 0,
+    lastY: 0
+  }};
+
+  clipSel.innerHTML = "";
+  for (const cid of state.clips) {{
+    const opt = document.createElement("option");
+    opt.value = cid;
+    opt.textContent = cid;
+    clipSel.appendChild(opt);
+  }}
+  clipSel.value = state.activeClip;
+
+  function activeFrameIndex() {{
+    const c = clipList.find((x) => x.id === state.activeClip) || clipList[0];
+    const cnt = Math.max(1, c.count | 0);
+    const raw = Math.floor(state.clipTime * Math.max(0.5, c.fps || 8));
+    const local = c.loop ? (raw % cnt) : Math.min(cnt - 1, raw);
+    return ((c.start | 0) + local) % frames.length;
+  }}
+
+  function resizeCanvas() {{
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const w = Math.max(128, Math.floor((canvas.clientWidth || window.innerWidth) * dpr));
+    const h = Math.max(128, Math.floor((canvas.clientHeight || window.innerHeight) * dpr));
+    if (canvas.width !== w || canvas.height !== h) {{
+      canvas.width = w;
+      canvas.height = h;
+    }}
+  }}
+  window.addEventListener("resize", resizeCanvas);
+  resizeCanvas();
+
+  function renderOnce() {{
+    resizeCanvas();
+    const moodCfg = MOODS[state.mood] || MOODS.noon;
+    ctx.fillStyle = moodCfg.bg;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const fi = activeFrameIndex();
+    const entry = turntable.get(fi, state.camYawRad, state.elevRad, state.mood, state.cursorLight);
+    state.lastSpanCount = entry.spanCount | 0;
+    if (entry.canvas) {{
+      ctx.imageSmoothingEnabled = false;
+      const sc = state.pixelScale;
+      const dx = Math.round(canvas.width * 0.5 - entry.pivotX * sc);
+      const dy = Math.round(canvas.height * 0.56 - entry.pivotY * sc);
+      ctx.drawImage(entry.canvas, dx, dy, entry.w * sc, entry.h * sc);
+    }}
+  }}
+
+  window.VoxelViewer = {{
+    setClip(clipId) {{
+      const target = String(clipId || "default");
+      if (state.clips.includes(target)) {{
+        state.activeClip = target;
+        state.clipTime = 0;
+        state.paused = false;
+        clipSel.value = target;
+        renderOnce();
+        return true;
+      }}
+      return false;
+    }},
+    seek(timeSec) {{
+      state.clipTime = Math.max(0, Number(timeSec) || 0);
+      state.paused = true;
+      renderOnce();
+      return state.clipTime;
+    }},
+    setMood(moodName) {{
+      const key = String(moodName || "noon").toLowerCase();
+      state.mood = MOODS[key] ? key : "noon";
+      moodSel.value = state.mood;
+      renderOnce();
+      return state.mood;
+    }},
+    getMetrics() {{
+      const st = turntable.stats();
+      return {{
+        assetId: state.assetId,
+        mode: "canvas2d",
+        clips: state.clips.slice(),
+        activeClip: state.activeClip,
+        clipTime: Number(state.clipTime.toFixed(4)),
+        mood: state.mood,
+        partCount: state.partCount,
+        fps: Math.round(state.fps),
+        cursorLight: state.cursorLight,
+        cachedAngles: st.cachedAngles,
+        turntableSteps: st.turntableSteps,
+        cacheHits: st.cacheHits,
+        cacheMisses: st.cacheMisses,
+        spanCount: state.lastSpanCount
+      }};
+    }}
+  }};
+
+  window.addEventListener("message", (ev) => {{
+    const msg = ev && ev.data;
+    if (!msg || msg.type !== "voxel-viewer:command") return;
+    if (msg.action === "setClip") window.VoxelViewer.setClip(msg.value);
+    else if (msg.action === "seek") window.VoxelViewer.seek(msg.value);
+    else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
+    else if (msg.action === "setCursorLight") {{
+      state.cursorLight = Boolean(msg.value);
+      lightBtn.classList.toggle("on", state.cursorLight);
+      lightBtn.textContent = state.cursorLight ? "Rim Light: ON" : "Rim Light: OFF";
+      renderOnce();
+    }}
+    if (ev.source && typeof ev.source.postMessage === "function") {{
+      ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
+    }}
+  }});
+
+  clipSel.addEventListener("change", (e) => window.VoxelViewer.setClip(e.target.value));
+  moodSel.addEventListener("change", (e) => window.VoxelViewer.setMood(e.target.value));
+  lightBtn.addEventListener("click", () => {{
+    state.cursorLight = !state.cursorLight;
+    lightBtn.classList.toggle("on", state.cursorLight);
+    lightBtn.textContent = state.cursorLight ? "Rim Light: ON" : "Rim Light: OFF";
+    renderOnce();
+  }});
+
+  canvas.addEventListener("pointerdown", (e) => {{
+    state.dragging = true;
+    state.lastX = e.clientX;
+    state.lastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  }});
+  canvas.addEventListener("pointermove", (e) => {{
+    if (!state.dragging) return;
+    state.camYawRad += (e.clientX - state.lastX) * 0.015;
+    state.elevRad = Math.max(0.32, Math.min(1.40, state.elevRad + (e.clientY - state.lastY) * 0.008));
+    state.lastX = e.clientX;
+    state.lastY = e.clientY;
+  }});
+  canvas.addEventListener("pointerup", () => {{ state.dragging = false; }});
+  canvas.addEventListener("wheel", (e) => {{
+    e.preventDefault();
+    state.pixelScale = Math.max(1, Math.min(8, state.pixelScale + (e.deltaY < 0 ? 1 : -1)));
+  }}, {{ passive: false }});
+
+  let prevMs = performance.now();
+  let fpsAccum = 0, fpsFrames = 0;
+  function tick(nowMs) {{
+    const dt = Math.min(0.1, Math.max(0.001, (nowMs - prevMs) * 0.001));
+    prevMs = nowMs;
+    if (!state.paused) state.clipTime += dt;
+    fpsAccum += dt;
+    fpsFrames += 1;
+    if (fpsAccum >= 0.4) {{
+      state.fps = fpsFrames / fpsAccum;
+      fpsAccum = 0;
+      fpsFrames = 0;
+      const st = turntable.stats();
+      metaEl.textContent = `${{state.partCount}} parts · Canvas2D · ${{st.cachedAngles}}/${{st.turntableSteps}} angles · ${{Math.round(state.fps)}} fps`;
+    }}
+    renderOnce();
+    requestAnimationFrame(tick);
+  }}
+  renderOnce();
+  requestAnimationFrame(tick);
+}})();
+"""
+    safe_script = _escape_script_close(js_runtime)
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_title}</title>
+  <style>
+    :root {{ --bg:#0d1016; --panel:rgba(15,20,28,0.88); --border:#2b3442; --cyan:#38e8ff; --amber:#f59e0b; --ink:#edf2f7; }}
+    * {{ box-sizing:border-box; }}
+    html,body {{ margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--ink); font-family:system-ui,-apple-system,sans-serif; font-size:12px; }}
+    #vx-canvas {{ width:100%; height:100%; display:block; cursor:grab; image-rendering:pixelated; }}
+    #vx-hud {{ position:fixed; top:10px; left:10px; right:10px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; pointer-events:none; }}
+    .vx-bar {{ pointer-events:auto; display:flex; flex-wrap:wrap; align-items:center; gap:8px; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:6px 10px; }}
+    .vx-badge {{ background:var(--cyan); color:#0b0f14; font-weight:700; padding:2px 6px; border-radius:4px; font-size:11px; }}
+    select,button {{ background:#1e293b; color:var(--ink); border:1px solid #3b4656; border-radius:5px; padding:4px 8px; font-size:11px; cursor:pointer; }}
+    button.on {{ border-color:var(--cyan); color:var(--cyan); background:rgba(56,232,255,0.12); }}
+    #vx-meta {{ color:#94a3b8; font-family:ui-monospace,Consolas,monospace; font-size:11px; }}
+  </style>
+</head>
+<body>
+  <canvas id="vx-canvas"></canvas>
+  <div id="vx-hud">
+    <div class="vx-bar">
+      <span class="vx-badge">2D-RLE</span>
+      <strong>{_html.escape(asset_id)}</strong>
+      <span id="vx-meta">{payload["partCount"]} parts · Canvas2D · drag=orbit · wheel=zoom</span>
+    </div>
+    <div class="vx-bar">
+      <label>Clip <select id="vx-clip"></select></label>
+      <label>Mood <select id="vx-mood">
+        <option value="noon" selected>Noon</option>
+        <option value="dusk">Dusk</option>
+        <option value="cyber-night">Cyber-Night</option>
+      </select></label>
+      <button id="vx-light" class="on">Rim Light: ON</button>
+    </div>
+  </div>
+  <script>
+(function() {{
+{safe_script}
+}})();
+  </script>
+</body>
+</html>
+"""
+    out_p.write_text(html_doc, encoding="utf-8")
+    return {
+        "file": str(out_p),
+        "bytes": out_p.stat().st_size,
+        "mode": "canvas2d",
+        "turntable_steps": steps,
+        "asset_id": asset_id,
+        "parts": payload["partCount"],
+        "clips": [str(c["id"]) for c in payload["clips"]],
+    }
+
+
 def export_vsvox_single_html(
     vsvox_path: str | os.PathLike[str],
     out_html_path: str | os.PathLike[str],
     title: str | None = None,
+    *,
+    mode: str = "webgl2",
+    turntable_steps: int = 48,
 ) -> dict[str, Any]:
-    """Bundle a `.vsvox` asset + WebGL2 runtime + GLSL shaders into one standalone `file://` HTML viewer."""
+    """Bundle a `.vsvox` asset into one standalone `file://` HTML viewer (`webgl2` or zero-GPU `canvas2d`)."""
+    mode_l = str(mode or "webgl2").strip().lower()
+    if mode_l not in ("webgl2", "canvas2d"):
+        raise ValueError(f"Unsupported HTML export mode '{mode}'. Expected 'webgl2' or 'canvas2d'.")
     vp = Path(vsvox_path).expanduser().resolve()
     if not vp.is_file():
         raise FileNotFoundError(f".vsvox file not found: {vp}")
@@ -168,6 +808,15 @@ def export_vsvox_single_html(
     dec = decode_vsvox(raw_vsvox, build_gpu_grids=False)
     asset_id = vp.stem
     viewer_title = str(title or f"VoxelStack Viewer — {asset_id}")
+
+    if mode_l == "canvas2d":
+        return _export_vsvox_single_html_canvas2d(
+            dec,
+            out_p,
+            asset_id=asset_id,
+            viewer_title=viewer_title,
+            turntable_steps=turntable_steps,
+        )
 
     # 1. Extract the 10 required symbols from sprite_stack_runtime.js & strip `export ` on every chunk
     ssr_src = (RUNTIME_DIR / "sprite_stack_runtime.js").read_text(encoding="utf-8")
@@ -519,6 +1168,7 @@ function _decodeB64ToBytes(b64) {{
     return {
         "file": str(out_p),
         "bytes": out_p.stat().st_size,
+        "mode": "webgl2",
         "asset_id": asset_id,
         "parts": len(dec.get("parts") or []),
         "clips": [str(c.get("id", "default")) for c in (dec.get("clips") or [])],

@@ -31,6 +31,7 @@ from engine import csg_voxel as engine_csg
 from engine import exporter as engine_exporter
 from engine import palette as engine_palette
 from engine import pipeline as engine_pipeline
+from engine import ply_dsl as engine_ply
 from engine import presets as engine_presets
 from engine import slice_importer as engine_slices
 from engine import vsvox as engine_vsvox
@@ -528,6 +529,23 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
 
     if not bool(dec.get("has_precomputed_df", False)):
         _add_warn("MISSING_PRECOMPUTED_DF", "Asset was encoded without precomputed Chebyshev L-inf DF (re-encode with --precompute-df on).")
+
+    # Structural rig checks (ply2d-derived): FLOATING_PIVOT, GROUND_Z_DETACHED, SIBLING_REST_OVERLAP
+    for rd in engine_ply.audit_rig_geometry(
+        parts,
+        canonical_dz=float(dec.get("canonical_dz", 1.0)),
+        role=role_l,
+    ):
+        extra_kw = {
+            k: v for k, v in rd.items()
+            if k not in ("code", "severity", "message", "part_id")
+        }
+        _add_warn(
+            str(rd.get("code", "RIG_WARNING")),
+            str(rd.get("message", "")),
+            part_id=str(rd.get("part_id") or ""),
+            **extra_kw,
+        )
 
     if total_skin > 58000 and role_l != "building":
         _add_err("ASSET_SKIN_BUDGET", f"Asset total_skin={total_skin} exceeds 58,000 RG8 budget.", value=total_skin, limit=58000)

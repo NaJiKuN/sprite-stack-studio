@@ -1,7 +1,7 @@
-# VoxelStack Studio — AI Model Builder Contract (`vscsg/1`, `vscsg/2` + Inverse Ref)
+# VoxelStack Studio — AI Model Builder Contract (`vscsg/1`, `vscsg/2`, `vsply/1` + Inverse Ref)
 
-> **Goal:** Turn a single reference image, 2D slice strip, `.aseprite`, or procedural `vscsg/1` / `vscsg/2` rig into a **360°-consistent, 6-DOF articulated (and optionally animated `TLV ANIM`) `.vsvox` + `.vsvox.json` + `.vscsg.json`** asset in `<= 2` VLM loops + `< 500 ms` NumPy parametric fitting.
-> **Division of Labor:** YOU author **semantic topology, hierarchy, and sockets** (`vscsg/1` or `vscsg/2` JSON). Let **`cli.py build-csg --fit`** snap exact voxel dimensions numerically — NEVER try to count pixels manually or emit raw voxel arrays!
+> **Goal:** Turn a single reference image, 2D slice strip, `.aseprite`, declarative `vsply/1` slice spec, or procedural `vscsg/1` / `vscsg/2` rig into a **360°-consistent, 6-DOF articulated (and optionally animated `TLV ANIM`) `.vsvox` + `.vsvox.json` + `.vscsg.json`** asset in `<= 2` VLM loops + `< 500 ms` NumPy parametric fitting.
+> **Division of Labor:** YOU author **semantic topology, hierarchy, and sockets** (`vscsg/1`, `vscsg/2`, or `vsply/1` JSON). Let **`cli.py build-csg --fit`**, **`cli.py build-ply`**, and **`cli.py author-check`** snap dimensions and return compact `<= 40`-line JSON diagnostics — NEVER try to count raw voxels manually! Fetch compact topic schemas anytime with `python3 cli.py doc-route <csg|ply|aseprite|map|roster|vfx|spritesheet|skill> --schema-json`.
 
 ---
 
@@ -13,6 +13,7 @@
 4. **Always Tag Materials (`color_tag` / `material_id`):** Assign distinct `color_tag` strings and explicit `material_id` (`0..15`) from the synced Section 3 LUT (e.g., `0` = Matte Armor, `1` = Painted Steel, `2` = Brushed Metal, `5` = Rubber / Treads, `12` = Dark Gunmetal, `15` = Energy / Emissive) so Linear-RGB de-lighting separates steel armor from dark rubber treads cleanly.
 5. **Define 3D `sockets[]` Upfront:** Attach `"muzzle_0"`, `"exhaust_l"`, `"headlight_l"` to the moving `parent_id` (e.g. `"gun"` for barrel recoil) so Godot 4 `resolve_sockets_world_vs()` works immediately.
 6. **Kinematic `clips[]` (`v1.4.0+`):** Author volumetric infantry/mech animations declaratively via `clips[]` (`fps`, `loop`, `shadow_stride`, `frames[]` with `bones` transforms using `mirror_x: true` auto-split into `<bone>_l` / `<bone>_r`, `socket_deltas`, and `hip_bob_z` / `attach_deltas`) — all frames pack automatically into one foot-anchored union box (`<= 28` vox / `<= 30×30 px` for `32 px` infantry slab tier!).
+7. **Shadow-Tier Budget Discipline for Large Multi-Faction Rosters (`v1.5.4`):** The Path B shadow LRU is `1` page (`16 SB`). Rotating vehicles/turrets (`48` facings) that cross `> 62 px` projected shadow diameter jump from the `64 px` tier (`0.75 SB` per 48-facing part) into the `96 px` tier (`1.92 SB` per part). For `3-FFA` armies with `18–30+` unique assets, keep dynamic vehicle/turret silhouettes compact (`<= 62 px` shadow footprint) and audit via `cli.py build-roster --json` (`budget_mode: "match_partitioned"`).
 
 ---
 
@@ -180,4 +181,13 @@ Unified LUT-free 1-shader `MultiMesh` (`COLOR` + `INSTANCE_CUSTOM`, sleeps when 
    python3 cli.py refine-ref mesh.glb --ref ref.png --out ./out --mirror-x --split auto
    ```
    *(Supply `--split parts.json` for non-standard articulated hierarchies; `splitter.py` runs AFTER de-lighting to keep under-turret roofs spotless.)*
-5. **Verify Live Drop-In Readiness:** Run `python3 cli.py validate-asset <id>.vsvox --role infantry|vehicle|aircraft|building` (objective structural/budget/26-conn/socket QA gate), then load `<id>.vsvox` inside `VoxelViewportRig` and confirm `godot --headless --quit-after 3` reports `run_scene_audit()["ok"] == true` with `0` warnings (or inspect `rig.capture_ai_diagnostic_sheet("diag.png")`).
+5. **Declarative `vsply/1` Slice Compiler & Closed-Loop `author-check` (`v1.5.4`, Preferred for Crisp Sprite-Stack Profiles):**
+   ```bash
+   # Inspect machine-readable vsply/1 JSON schema (ascii_grid w/ mirror_x/xy, extrude, taper/chamfer, loft, cut/engrave, anchor_pins, solid_interior)
+   python3 cli.py doc-route ply --schema-json
+   # Compile pure-NumPy vsply/1 -> .vsvox (zero eval) and run 1-shot closed-loop QA (<= 40-line JSON card w/ live vsvox_ndotl + diagnostics[])
+   python3 cli.py build-ply draft.vsply.json --out ./out
+   python3 cli.py author-check draft.vsply.json --out ./out_check
+   ```
+   *(Also accepts `vscsg/1` & `vscsg/2` specs in `author-check`, and runs via `POST /api/v2/ply/build` & `POST /api/v2/llm/author-check`.)*
+6. **Verify Live Drop-In Readiness:** Run `python3 cli.py validate-asset <id>.vsvox --role infantry|vehicle|aircraft|building` (returns backward-compatible `errors: list[str]` + structured `diagnostics: list[dict]`), then load `<id>.vsvox` inside `VoxelViewportRig` and confirm `godot --headless --quit-after 3` reports `run_scene_audit()["ok"] == true` with `0` warnings (or inspect `rig.capture_ai_diagnostic_sheet("diag.png")`).
