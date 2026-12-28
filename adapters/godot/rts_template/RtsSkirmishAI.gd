@@ -36,11 +36,12 @@ func _init(p_faction_id: int = 1) -> void:
 
 func reset(p_faction_id: int = -1) -> void:
 	if p_faction_id >= 0:
-		faction_id = clampi(p_faction_id, 0, 1)
+		faction_id = clampi(p_faction_id, 0, 2)
 	phase = Phase.PHASE_ECONOMY
 	next_eval_tick = 30
 	wave_count = 0
-	ai_rng_u64 = 0x6A09E667F3BCC908 if faction_id == 0 else (0x6A09E667F3BCC908 ^ 0x4E3779B97F4A7C15)
+	const SEEDS := [0x6A09E667F3BCC908, 0x6A09E667F3BCC908 ^ 0x4E3779B97F4A7C15, 0x6A09E667F3BCC908 ^ 0x2F6E2B1C5A8D3E41]
+	ai_rng_u64 = SEEDS[faction_id % SEEDS.size()]
 
 
 func export_state() -> Dictionary:
@@ -79,6 +80,95 @@ func _emit(sim: RefCounted, cmd_type: int, args: PackedInt64Array) -> void:
 	})
 
 
+func _find_build_spot_q10(sim: RefCounted, anchor_u: Dictionary) -> Vector2i:
+	var ax: int = int(anchor_u["x_q10"])
+	var ay: int = int(anchor_u["y_q10"])
+	const RINGS := [
+		[81920, 0], [-81920, 0], [0, 81920], [0, -81920],
+		[81920, 81920], [-81920, 81920], [81920, -81920], [-81920, -81920],
+		[114688, 0], [-114688, 0], [0, 114688], [0, -114688],
+		[114688, 65536], [-114688, -65536], [65536, -114688], [-65536, 114688],
+	]
+	for off in RINGS:
+		var cx: int = ((ax + int(off[0])) / 16384) * 16384
+		var cy: int = ((ay + int(off[1])) / 16384) * 16384
+		if sim.is_build_cell_valid_q10(cx, cy):
+			return Vector2i(cx, cy)
+	return Vector2i(2147483647, 2147483647)
+
+
+func _try_build_power_or_tech(sim: RefCounted, factories: Array[Dictionary], all_buildings: Array[Dictionary]) -> bool:
+	if sim.is_legacy_mode or factories.is_empty() or sim.faction_db == null:
+		return false
+	var arch: String = sim.get_faction_archetype(faction_id)
+	var b_defs: Array[Dictionary] = sim.faction_db.get_faction_buildings(arch)
+	var cred: int = int(sim.credits_i64[faction_id])
+	var p_margin: int = int(sim.power_gen_i64[faction_id]) - int(sim.power_drain_i64[faction_id])
+	var cur_tier: int = int(sim.tech_tier[faction_id])
+	var turret_cnt: int = 0
+	for b in all_buildings:
+		if str(b.get("role", "")) == "turret":
+			turret_cnt += 1
+
+	var want_spec: Dictionary = {}
+	if sim.is_faction_low_power(faction_id) or p_margin < 25:
+		for bd in b_defs:
+			if str(bd["role"]) == "power":
+				want_spec = bd
+				break
+	elif cur_tier < 2:
+		for bd in b_defs:
+			if str(bd["role"]) == "tech" and int(bd["tier"]) == 2 and sim.has_faction_prereqs(faction_id, bd["prereq_tags"]):
+				want_spec = bd
+				break
+	elif turret_cnt < 1:
+		for bd in b_defs:
+			if str(bd["role"]) == "turret" and sim.has_faction_prereqs(faction_id, bd["prereq_tags"]):
+				want_spec = bd
+				break
+	elif cur_tier < 3:
+		for bd in b_defs:
+			if str(bd["role"]) == "tech" and int(bd["tier"]) == 3 and sim.has_faction_prereqs(faction_id, bd["prereq_tags"]):
+				want_spec = bd
+				break
+
+	if want_spec.is_empty() or cred < int(want_spec["cost_i64"]):
+		return false
+	var spot: Vector2i = _find_build_spot_q10(sim, factories[0])
+	if spot.x == 2147483647:
+		return false
+	_emit(sim, _RtsCommandJournal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([int(want_spec["code"]), spot.x, spot.y]))
+	return true
+
+
+func _pick_affordable_unit_code(sim: RefCounted, prefer_cheap: bool) -> int:
+	if sim.faction_db == null:
+		return 0
+	var arch: String = sim.get_faction_archetype(faction_id)
+	var u_defs: Array[Dictionary] = sim.faction_db.get_faction_units(arch)
+	var cred: int = int(sim.credits_i64[faction_id])
+	var unlocked: Array[Dictionary] = []
+	for ud in u_defs:
+		if cred >= int(ud["cost_i64"]) and sim.has_faction_prereqs(faction_id, ud["prereq_tags"]):
+			unlocked.append(ud)
+	if unlocked.is_empty():
+		return -1
+	if prefer_cheap:
+		return int(unlocked[0]["code"])
+	# Prefer higher-tier unlocked units with deterministic roll
+	var best_t: int = 1
+	for ud in unlocked:
+		best_t = maxi(best_t, int(ud["tier"]))
+	var top_pool: Array[Dictionary] = []
+	for ud in unlocked:
+		if int(ud["tier"]) == best_t:
+			top_pool.append(ud)
+	var r: int = int((_next_rng_u64() >> 16) & 7)
+	if not top_pool.is_empty() and r < 5:
+		return int(top_pool[r % top_pool.size()]["code"])
+	return int(unlocked[r % unlocked.size()]["code"])
+
+
 func evaluate_tick(sim: RefCounted) -> void:
 	if replay_mode or not enabled or sim == null or sim.flow == null:
 		return
@@ -90,6 +180,7 @@ func evaluate_tick(sim: RefCounted) -> void:
 
 	var fl: _RtsFlowField = sim.flow
 	var factories: Array[Dictionary] = []
+	var all_buildings: Array[Dictionary] = []
 	var harvesters: Array[Dictionary] = []
 	var idle_collectors: Array[Dictionary] = []
 	var combat_units: Array[Dictionary] = []
@@ -101,7 +192,9 @@ func evaluate_tick(sim: RefCounted) -> void:
 		var uf: int = int(u["faction"])
 		if uf == faction_id:
 			if bool(u["is_static_building"]):
-				factories.append(u)
+				all_buildings.append(u)
+				if str(u.get("role", "factory")) == "factory":
+					factories.append(u)
 			else:
 				var ord_t: int = int(u.get("order_type", 0))
 				if ord_t == 5: # ORDER_HARVEST
@@ -117,10 +210,10 @@ func evaluate_tick(sim: RefCounted) -> void:
 			if fl.is_cell_visible_q10(faction_id, cidx):
 				visible_enemies.append(u)
 
-	# Threat check around own factories (strictly visible enemies only!)
+	# Threat check around own buildings (strictly visible enemies only!)
 	var base_threat: Dictionary = {}
 	var best_threat_d2: int = 184320 * 184320 # 180 vox radius around base
-	for fac in factories:
+	for fac in all_buildings:
 		var fx: int = int(fac["x_q10"])
 		var fy: int = int(fac["y_q10"])
 		for eu in visible_enemies:
@@ -146,7 +239,7 @@ func evaluate_tick(sim: RefCounted) -> void:
 	if phase == Phase.PHASE_DEFEND_BASE:
 		phase = Phase.PHASE_BUILD_ARMY
 
-	# Economy phase: assign 1 harvester & keep light factory production running
+	# Economy phase: assign 1 harvester, climb power/tech, & keep light factory production running
 	if phase == Phase.PHASE_ECONOMY:
 		if harvesters.is_empty() and not idle_collectors.is_empty() and not sim.resource_nodes.is_empty():
 			var ref_x: int = int(factories[0]["x_q10"]) if not factories.is_empty() else int(idle_collectors[0]["x_q10"])
@@ -182,36 +275,50 @@ func evaluate_tick(sim: RefCounted) -> void:
 				_emit(sim, _RtsCommandJournal.CmdType.CMD_HARVEST, PackedInt64Array([best_nid, int(worker["uid"])]))
 				combat_units.erase(worker)
 
+		_try_build_power_or_tech(sim, factories, all_buildings)
+
 		if not factories.is_empty():
 			var fac: Dictionary = factories[0]
 			var bq: Array = fac.get("build_queue", [])
-			if bq.size() < 2 and int(sim.credits_i64[faction_id]) >= 100:
-				var pick_code: int = 3 if (int(sim.credits_i64[faction_id]) >= 200 and (_next_rng_u64() & 1) == 1) else 0
-				_emit(sim, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([int(fac["uid"]), pick_code]))
+			if bq.size() < 2:
+				if sim.is_legacy_mode:
+					if int(sim.credits_i64[faction_id]) >= 100:
+						var pick_code: int = 3 if (int(sim.credits_i64[faction_id]) >= 200 and (_next_rng_u64() & 1) == 1) else 0
+						_emit(sim, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([int(fac["uid"]), pick_code]))
+				else:
+					var pcode: int = _pick_affordable_unit_code(sim, true)
+					if pcode >= 0:
+						_emit(sim, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([int(fac["uid"]), pcode]))
 		phase = Phase.PHASE_BUILD_ARMY
 
 	elif phase == Phase.PHASE_BUILD_ARMY:
-		var rally_x: int = -98304 if faction_id == 0 else 98304
-		var rally_y: int = 28672 if (wave_count & 1) == 0 else -28672
+		_try_build_power_or_tech(sim, factories, all_buildings)
+		var rally_x: int = -98304 if faction_id == 0 else (98304 if faction_id == 1 else 0)
+		var rally_y: int = (28672 if (wave_count & 1) == 0 else -28672) if faction_id < 2 else 114688
 		for fac in factories:
 			if int(fac.get("rally_x_q10", 0)) != rally_x or int(fac.get("rally_y_q10", 0)) != rally_y:
 				_emit(sim, _RtsCommandJournal.CmdType.CMD_SET_RALLY, PackedInt64Array([int(fac["uid"]), rally_x, rally_y]))
 			var bq: Array = fac.get("build_queue", [])
 			if bq.size() < 3:
-				var cred: int = int(sim.credits_i64[faction_id])
-				var roll: int = int((_next_rng_u64() >> 16) & 7)
-				var ucode: int = 0
-				var ucost: int = 100
-				if cred >= 400 and roll == 0:
-					ucode = 2; ucost = 400 # mech_walker
-				elif cred >= 350 and roll == 1:
-					ucode = 4; ucost = 350 # gunship
-				elif cred >= 300 and roll <= 4:
-					ucode = 1; ucost = 300 # grizzly
-				elif cred >= 200 and roll <= 6:
-					ucode = 3; ucost = 200 # hover_skiff
-				if cred >= ucost:
-					_emit(sim, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([int(fac["uid"]), ucode]))
+				if sim.is_legacy_mode:
+					var cred: int = int(sim.credits_i64[faction_id])
+					var roll: int = int((_next_rng_u64() >> 16) & 7)
+					var ucode: int = 0
+					var ucost: int = 100
+					if cred >= 400 and roll == 0:
+						ucode = 2; ucost = 400 # mech_walker
+					elif cred >= 350 and roll == 1:
+						ucode = 4; ucost = 350 # gunship
+					elif cred >= 300 and roll <= 4:
+						ucode = 1; ucost = 300 # grizzly
+					elif cred >= 200 and roll <= 6:
+						ucode = 3; ucost = 200 # hover_skiff
+					if cred >= ucost:
+						_emit(sim, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([int(fac["uid"]), ucode]))
+				else:
+					var ucode_d: int = _pick_affordable_unit_code(sim, false)
+					if ucode_d >= 0:
+						_emit(sim, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([int(fac["uid"]), ucode_d]))
 
 		var ready_cnt: int = 0
 		for cu in combat_units:
@@ -225,9 +332,9 @@ func evaluate_tick(sim: RefCounted) -> void:
 
 	elif phase == Phase.PHASE_ATTACK_WAVE:
 		wave_count += 1
-		var tx_q10: int = 245760 if faction_id == 0 else -204800
-		var ty_q10: int = -49152 if faction_id == 0 else 49152
-		if (wave_count & 1) == 1:
+		var tx_q10: int = 245760 if faction_id == 0 else (-204800 if faction_id == 1 else (204800 if (wave_count & 1) == 0 else -204800))
+		var ty_q10: int = -49152 if faction_id == 0 else (49152 if faction_id == 1 else 0)
+		if (wave_count & 1) == 1 and faction_id < 2:
 			ty_q10 = 28672 if faction_id == 0 else -28672
 		if not visible_enemies.is_empty():
 			var ref_cx: int = int(factories[0]["x_q10"]) if not factories.is_empty() else 0

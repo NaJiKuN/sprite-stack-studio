@@ -25,7 +25,7 @@ enum CmdType {
 const VSRJ_MAGIC := "VSRJ"
 const VSRJ_VERSION := 1
 const VSRS_MAGIC := "VSRS"
-const VSRS_VERSION := 1
+const VSRS_VERSION := 2
 const MAX_SNAPSHOT_RAW_BYTES := 67108864
 
 var commands: Array[Dictionary] = []
@@ -206,15 +206,16 @@ static func load_journal_file(path: String) -> Dictionary:
 	return decode_journal(bytes)
 
 
-# ==================== VSRS v1 BINARY SNAPSHOT ====================
+# ==================== VSRS v2 BINARY SNAPSHOT (V1 + V2 DECODE COMPAT) ====================
 static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> PackedByteArray:
 	if sim == null or sim.flow == null:
 		return PackedByteArray()
 	var fl: _RtsFlowField = sim.flow
+	var nf: int = clampi(int(sim.get("num_factions")) if sim.get("num_factions") != null else fl.num_factions, 2, 3)
 	var spb := StreamPeerBuffer.new()
 	spb.big_endian = false
 
-	# 1. Grid 6 dimensions + water + nav_spec
+	# 1. Grid 6 dimensions + water + VSRS v2 faction header + nav_spec
 	spb.put_32(fl.vert_w)
 	spb.put_32(fl.vert_d)
 	spb.put_64(fl.vert_cell_q10)
@@ -222,6 +223,13 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 	spb.put_64(fl.half_w_q10)
 	spb.put_64(fl.half_d_q10)
 	spb.put_64(fl.water_level_q10)
+
+	# VSRS v2 Multi-Faction header
+	spb.put_32(nf)
+	spb.put_u8(1 if bool(sim.get("is_legacy_mode")) else 0)
+	var arch_arr: Array = sim.get("faction_archetypes") if sim.get("faction_archetypes") is Array else []
+	for f in range(nf):
+		_put_str(spb, str(arch_arr[f]) if f < arch_arr.size() else "legacy_skirmish")
 
 	spb.put_64(fl.slope_tan2_q20)
 	spb.put_64(fl.water_block_q10)
@@ -277,7 +285,7 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 	if wm.size() > 0:
 		spb.put_data(wm)
 
-	# 6. Sim core state, economy, resource_nodes, carve_history, ai_states
+	# 6. Sim core state, economy, power/tech, resource_nodes, carve_history, ai_states
 	spb.put_64(sim.sim_tick)
 	spb.put_64(sim._next_uid)
 	spb.put_64(sim._accum_units)
@@ -285,10 +293,13 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 	spb.put_64(sim.move_marker_y_q10)
 	spb.put_32(sim.move_marker_ticks)
 	spb.put_64(sim.rng_state_u64)
-	spb.put_64(int(sim.credits_i64[0]))
-	spb.put_64(int(sim.credits_i64[1]))
-	spb.put_64(int(sim.harvest_income_total_i64[0]))
-	spb.put_64(int(sim.harvest_income_total_i64[1]))
+	for f in range(nf):
+		spb.put_64(int(sim.credits_i64[f]) if f < sim.credits_i64.size() else 0)
+		spb.put_64(int(sim.harvest_income_total_i64[f]) if f < sim.harvest_income_total_i64.size() else 0)
+		spb.put_64(int(sim.power_gen_i64[f]) if f < sim.power_gen_i64.size() else 0)
+		spb.put_64(int(sim.power_drain_i64[f]) if f < sim.power_drain_i64.size() else 0)
+		spb.put_u8(int(sim.low_power_u8[f]) if f < sim.low_power_u8.size() else 0)
+		spb.put_32(int(sim.tech_tier[f]) if f < sim.tech_tier.size() else 1)
 
 	spb.put_u32(sim.resource_nodes.size())
 	for rn in sim.resource_nodes:
@@ -307,7 +318,7 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 		spb.put_64(int(ch.get("z_q10", 0)))
 		spb.put_64(int(ch.get("r_q10", 0)))
 
-	for f in range(2):
+	for f in range(nf):
 		var ast: Dictionary = sim.ai_states[f] if f < sim.ai_states.size() else {}
 		spb.put_32(int(ast.get("phase", 0)))
 		spb.put_64(int(ast.get("next_eval_tick", 30)))
@@ -387,6 +398,55 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 		for q_item in bq:
 			_put_str(spb, str(q_item))
 
+		# VSRS v2 per-unit faction/combat/ability fields
+		_put_str(spb, str(u.get("spec_id", u["asset_id"])))
+		_put_str(spb, str(u.get("role", "factory" if bool(u["is_static_building"]) else "vehicle")))
+		_put_str(spb, str(u.get("ability_id", "")))
+		spb.put_32(int(u.get("tier", 1)))
+		spb.put_32(int(u.get("weapon_type", 0)))
+		spb.put_32(int(u.get("target_domains_mask", 7)))
+		spb.put_u8(1 if bool(u.get("requires_power", false)) else 0)
+		spb.put_64(int(u.get("power_output_i64", 0)))
+		spb.put_64(int(u.get("power_drain_i64", 0)))
+		spb.put_32(int(u.get("ability_cd_ticks", 0)))
+		spb.put_32(int(u.get("emp_stun_ticks", 0)))
+		spb.put_32(int(u.get("overcharge_ticks", 0)))
+		spb.put_32(int(u.get("smoke_ticks", 0)))
+
+	# 7b. VSRS v2 unified projectiles[] section (reserved in F1 with size=0; populated in F2!)
+	spb.put_64(int(sim.get("_next_proj_id")) if sim.get("_next_proj_id") != null else 1)
+	var proj_arr: Array = sim.get("projectiles") if sim.get("projectiles") is Array else []
+	spb.put_u32(proj_arr.size())
+	for pr in proj_arr:
+		spb.put_64(int(pr.get("pid", 0)))
+		spb.put_32(int(pr.get("kind", 0)))
+		spb.put_32(int(pr.get("faction", 0)))
+		spb.put_64(int(pr.get("shooter_uid", 0)))
+		spb.put_64(int(pr.get("target_uid", -1)))
+		spb.put_32(int(pr.get("target_layer", 0)))
+		spb.put_64(int(pr.get("x0_q10", 0)))
+		spb.put_64(int(pr.get("y0_q10", 0)))
+		spb.put_64(int(pr.get("z0_q10", 0)))
+		spb.put_64(int(pr.get("tx_q10", 0)))
+		spb.put_64(int(pr.get("ty_q10", 0)))
+		spb.put_64(int(pr.get("tz_q10", 0)))
+		spb.put_64(int(pr.get("x_q10", 0)))
+		spb.put_64(int(pr.get("y_q10", 0)))
+		spb.put_64(int(pr.get("z_q10", 0)))
+		spb.put_64(int(pr.get("vx_q10", 0)))
+		spb.put_64(int(pr.get("vy_q10", 0)))
+		spb.put_64(int(pr.get("vz_q10", 0)))
+		spb.put_64(int(pr.get("speed_q10", 0)))
+		spb.put_64(int(pr.get("arc_h_q10", 0)))
+		spb.put_32(int(pr.get("turn_blend_q10", 256)))
+		spb.put_32(int(pr.get("t_elapsed", 0)))
+		spb.put_32(int(pr.get("t_total", 1)))
+		spb.put_32(int(pr.get("ttl_ticks", 0)))
+		spb.put_64(int(pr.get("damage_q10", 0)))
+		spb.put_32(int(pr.get("splash_r_cells", 0)))
+		spb.put_64(int(pr.get("blast_p_q10", 0)))
+		spb.put_64(int(pr.get("crater_r_q10", 0)))
+
 	# 8. Flow time-distributed memory
 	spb.put_u32(fl.vert_h_q10.size())
 	for vh in fl.vert_h_q10:
@@ -412,7 +472,7 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 		spb.put_8(int(fl.blast_dir_y_i8[fidx]))
 
 	# Vision buckets & explored mask
-	for f in range(2):
+	for f in range(nf):
 		for b in range(4):
 			var bv: PackedByteArray = fl._vis_buckets[f][b]
 			spb.put_data(bv)
@@ -422,13 +482,13 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 	# Faction intel (total_nodes * u16)
 	var total_nodes: int = _RtsFlowField.GRID_CELLS + fl.bridge_count
 	spb.put_u32(total_nodes)
-	for f in range(2):
+	for f in range(nf):
 		var fi: PackedInt32Array = fl.faction_intel_u16[f]
 		for ni in range(total_nodes):
 			spb.put_u16(int(fi[ni]) & 0xFFFF)
 
-	spb.put_64(int(fl.hazard_sector_mask_u64[0]))
-	spb.put_64(int(fl.hazard_sector_mask_u64[1]))
+	for f in range(nf):
+		spb.put_64(int(fl.hazard_sector_mask_u64[f]) if f < fl.hazard_sector_mask_u64.size() else 0)
 	spb.put_64(fl._nav_ver)
 	spb.put_64(fl.dirty_sector_mask_u64)
 	spb.put_32(fl._sector_rr_cursor)
@@ -488,7 +548,7 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	hspb.data_array = bytes
 	hspb.seek(4)
 	var ver: int = hspb.get_u32()
-	if ver != VSRS_VERSION:
+	if ver != 1 and ver != VSRS_VERSION:
 		return {"ok": false, "error": "Unsupported VSRS version: %d" % ver}
 	var expected_raw_len: int = hspb.get_u32()
 	var fnv_expected: int = hspb.get_u32()
@@ -510,7 +570,7 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	spb.big_endian = false
 	spb.data_array = raw
 
-	# 1. Grid 6 dims + water + nav_spec
+	# 1. Grid 6 dims + water + optional VSRS v2 faction header + nav_spec
 	var vert_w: int = spb.get_32()
 	var vert_d: int = spb.get_32()
 	var vert_cell_q10: int = spb.get_64()
@@ -518,6 +578,19 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	var half_w_q10: int = spb.get_64()
 	var half_d_q10: int = spb.get_64()
 	var water_level_q10: int = spb.get_64()
+
+	var nf: int = 2
+	var loaded_legacy: bool = true
+	var loaded_archetypes: Array[String] = ["legacy_skirmish", "legacy_skirmish"]
+	if ver >= 2:
+		nf = clampi(spb.get_32(), 2, 3)
+		loaded_legacy = spb.get_u8() != 0
+		loaded_archetypes.clear()
+		for _f in range(nf):
+			var ar: Dictionary = _get_str(spb)
+			if not bool(ar["ok"]):
+				return {"ok": false, "error": "VSRS v2 faction_archetype corrupt"}
+			loaded_archetypes.append(str(ar["val"]))
 
 	var slope_tan2_q20: int = spb.get_64()
 	var water_block_q10: int = spb.get_64()
@@ -610,10 +683,25 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	var u_mm_y: int = spb.get_64()
 	var u_mm_t: int = spb.get_32()
 	var u_rng: int = spb.get_64()
-	var cred0: int = spb.get_64()
-	var cred1: int = spb.get_64()
-	var hinc0: int = spb.get_64()
-	var hinc1: int = spb.get_64()
+	var loaded_credits := PackedInt64Array(); loaded_credits.resize(nf)
+	var loaded_hinc := PackedInt64Array(); loaded_hinc.resize(nf)
+	var loaded_pgen := PackedInt64Array(); loaded_pgen.resize(nf); loaded_pgen.fill(0)
+	var loaded_pdrain := PackedInt64Array(); loaded_pdrain.resize(nf); loaded_pdrain.fill(0)
+	var loaded_lpow := PackedByteArray(); loaded_lpow.resize(nf); loaded_lpow.fill(0)
+	var loaded_tier := PackedInt32Array(); loaded_tier.resize(nf); loaded_tier.fill(1)
+	if ver == 1:
+		loaded_credits[0] = spb.get_64()
+		loaded_credits[1] = spb.get_64()
+		loaded_hinc[0] = spb.get_64()
+		loaded_hinc[1] = spb.get_64()
+	else:
+		for f in range(nf):
+			loaded_credits[f] = spb.get_64()
+			loaded_hinc[f] = spb.get_64()
+			loaded_pgen[f] = spb.get_64()
+			loaded_pdrain[f] = spb.get_64()
+			loaded_lpow[f] = spb.get_u8()
+			loaded_tier[f] = spb.get_32()
 
 	var rn_cnt: int = spb.get_u32()
 	var loaded_nodes: Array[Dictionary] = []
@@ -641,7 +729,7 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		})
 
 	var loaded_ai: Array[Dictionary] = []
-	for _af in range(2):
+	for _af in range(nf):
 		loaded_ai.append({
 			"phase": spb.get_32(),
 			"next_eval_tick": spb.get_64(),
@@ -730,10 +818,46 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			if not bool(bqr["ok"]): return {"ok": false, "error": "VSRS build_queue corrupt"}
 			u_bq.append(str(bqr["val"]))
 
+		var u_spec_id: String = str(uaid_sr["val"])
+		var u_role: String = "factory" if u_bld else "vehicle"
+		var u_ab_id: String = ""
+		var u_tier: int = 1
+		var u_wtype: int = 0
+		var u_tmask: int = 7
+		var u_rpow: bool = false
+		var u_pout: int = 100 if (u_bld and u_spec_id == "power_factory") else 0
+		var u_pdrn: int = 0
+		var u_abcd: int = 0
+		var u_emp: int = 0
+		var u_ovc: int = 0
+		var u_smk: int = 0
+		if ver >= 2:
+			var sr_sid: Dictionary = _get_str(spb)
+			var sr_rol: Dictionary = _get_str(spb)
+			var sr_ab: Dictionary = _get_str(spb)
+			if not bool(sr_sid["ok"]) or not bool(sr_rol["ok"]) or not bool(sr_ab["ok"]):
+				return {"ok": false, "error": "VSRS v2 unit metadata corrupt"}
+			u_spec_id = str(sr_sid["val"])
+			u_role = str(sr_rol["val"])
+			u_ab_id = str(sr_ab["val"])
+			u_tier = spb.get_32()
+			u_wtype = spb.get_32()
+			u_tmask = spb.get_32()
+			u_rpow = spb.get_u8() != 0
+			u_pout = spb.get_64()
+			u_pdrn = spb.get_64()
+			u_abcd = spb.get_32()
+			u_emp = spb.get_32()
+			u_ovc = spb.get_32()
+			u_smk = spb.get_32()
+
 		var u_dict := {
 			"uid": u_uid,
 			"id": str(uid_sr["val"]),
+			"spec_id": u_spec_id,
 			"asset_id": str(uaid_sr["val"]),
+			"role": u_role,
+			"tier": u_tier,
 			"faction": u_fac,
 			"team": "friendly" if u_fac == 0 else "enemy",
 			"domain": u_dom,
@@ -747,6 +871,10 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			"hp_q10": uhp, "max_hp_q10": umax_hp,
 			"speed_q10": uspd, "vision_r_q10": uvis, "range_r_q10": urng,
 			"damage_q10": udmg, "reload_base_ticks": urel_base,
+			"weapon_type": u_wtype, "target_domains_mask": u_tmask,
+			"requires_power": u_rpow, "power_output_i64": u_pout, "power_drain_i64": u_pdrn,
+			"ability_id": u_ab_id, "ability_cd_ticks": u_abcd,
+			"emp_stun_ticks": u_emp, "overcharge_ticks": u_ovc, "smoke_ticks": u_smk,
 			"reload_ticks": urel, "suppression_q10": usup,
 			"reveal_ticks": urev, "hit_flash_ticks": uhflash,
 			"tilt_pitch_bam": utp, "tilt_roll_bam": utr,
@@ -771,6 +899,36 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		if has_tint:
 			u_dict["status_tint"] = tint_s
 		loaded_units.append(u_dict)
+
+	# 7b. VSRS v2 projectiles[] section
+	var loaded_next_pid: int = 1
+	var loaded_projs: Array[Dictionary] = []
+	if ver >= 2:
+		loaded_next_pid = spb.get_64()
+		var pr_cnt2: int = spb.get_u32()
+		for _pri in range(pr_cnt2):
+			loaded_projs.append({
+				"pid": spb.get_64(),
+				"kind": spb.get_32(),
+				"faction": spb.get_32(),
+				"shooter_uid": spb.get_64(),
+				"target_uid": spb.get_64(),
+				"target_layer": spb.get_32(),
+				"x0_q10": spb.get_64(), "y0_q10": spb.get_64(), "z0_q10": spb.get_64(),
+				"tx_q10": spb.get_64(), "ty_q10": spb.get_64(), "tz_q10": spb.get_64(),
+				"x_q10": spb.get_64(), "y_q10": spb.get_64(), "z_q10": spb.get_64(),
+				"vx_q10": spb.get_64(), "vy_q10": spb.get_64(), "vz_q10": spb.get_64(),
+				"speed_q10": spb.get_64(),
+				"arc_h_q10": spb.get_64(),
+				"turn_blend_q10": spb.get_32(),
+				"t_elapsed": spb.get_32(),
+				"t_total": spb.get_32(),
+				"ttl_ticks": spb.get_32(),
+				"damage_q10": spb.get_64(),
+				"splash_r_cells": spb.get_32(),
+				"blast_p_q10": spb.get_64(),
+				"crater_r_q10": spb.get_64(),
+			})
 
 	# 8. Flow time-distributed memory
 	var vh_len: int = spb.get_u32()
@@ -803,7 +961,7 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 
 	var vis_buckets: Array = []
 	var explored: Array[PackedByteArray] = []
-	for _f in range(2):
+	for _f in range(nf):
 		var b_arr: Array[PackedByteArray] = []
 		for _b in range(4):
 			var br: Array = spb.get_data(_RtsFlowField.GRID_CELLS)
@@ -816,14 +974,15 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 
 	var total_nodes: int = spb.get_u32()
 	var f_intel: Array[PackedInt32Array] = []
-	for _f in range(2):
+	for _f in range(nf):
 		var fi := PackedInt32Array(); fi.resize(total_nodes)
 		for ni in range(total_nodes):
 			fi[ni] = spb.get_u16()
 		f_intel.append(fi)
 
-	var hsec0: int = spb.get_64()
-	var hsec1: int = spb.get_64()
+	var hsec := PackedInt64Array(); hsec.resize(nf)
+	for f in range(nf):
+		hsec[f] = spb.get_64()
 	var nav_ver: int = spb.get_64()
 	var dirty_sec: int = spb.get_64()
 	var rr_cursor: int = spb.get_32()
@@ -862,6 +1021,7 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		sim.flow = _RtsFlowField.new()
 
 	sim.flow.rebuild_instantaneous_geometry_from_snapshot({
+		"num_factions": nf,
 		"vert_w": vert_w, "vert_d": vert_d,
 		"vert_cell_q10": vert_cell_q10, "cell_q10": cell_q10,
 		"half_w_q10": half_w_q10, "half_d_q10": half_d_q10,
@@ -879,7 +1039,7 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		"vis_buckets": vis_buckets,
 		"explored_mask": explored,
 		"faction_intel_u16": f_intel,
-		"hazard_sector_mask_u64": PackedInt64Array([hsec0, hsec1]),
+		"hazard_sector_mask_u64": hsec,
 		"nav_ver": nav_ver,
 		"dirty_sector_mask_u64": dirty_sec,
 		"sector_rr_cursor": rr_cursor,
@@ -888,8 +1048,20 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		"shadow_mask_u8": shd_bytes,
 	})
 
+	sim.num_factions = nf
+	sim.is_legacy_mode = loaded_legacy
+	sim.faction_archetypes = loaded_archetypes
+	sim.power_gen_i64 = loaded_pgen
+	sim.power_drain_i64 = loaded_pdrain
+	sim.low_power_u8 = loaded_lpow
+	sim.tech_tier = loaded_tier
+	sim.unlocked_tags.clear()
+	for _f in range(nf):
+		sim.unlocked_tags.append({})
 	sim.units = loaded_units
 	sim.static_props = loaded_props
+	sim.projectiles = loaded_projs
+	sim._next_proj_id = loaded_next_pid
 	sim.sim_tick = u_sim_tick
 	sim._next_uid = u_next_uid
 	sim._accum_units = u_accum_units
@@ -897,13 +1069,13 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	sim.move_marker_y_q10 = u_mm_y
 	sim.move_marker_ticks = u_mm_t
 	sim.rng_state_u64 = u_rng
-	sim.credits_i64 = PackedInt64Array([cred0, cred1])
-	sim.harvest_income_total_i64 = PackedInt64Array([hinc0, hinc1])
+	sim.credits_i64 = loaded_credits
+	sim.harvest_income_total_i64 = loaded_hinc
 	sim.resource_nodes = loaded_nodes
 	sim.carve_history = loaded_carves
 	sim.ai_states = loaded_ai
-	if sim.ai_factions.size() == 2:
-		for af in range(2):
+	if sim.ai_factions.size() == nf:
+		for af in range(nf):
 			if sim.ai_factions[af] != null and sim.ai_factions[af].has_method("import_state"):
 				sim.ai_factions[af].call("import_state", loaded_ai[af])
 

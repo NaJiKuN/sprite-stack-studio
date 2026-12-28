@@ -51,6 +51,7 @@ var vert_cell_q10: int = 8192
 var vert_h_q10: PackedInt32Array = PackedInt32Array()
 
 # Dual-cell 128x128 spatial geometry
+var num_factions: int = 2
 var cw: int = GRID_N
 var cd: int = GRID_N
 var cell_q10: int = 8192
@@ -215,7 +216,11 @@ static func _eikonal_q4(a: int, b: int, w: int) -> int:
 	return (a + b + isqrt_i64(disc)) >> 1
 
 
-func _ensure_base_buffers() -> void:
+func _ensure_base_buffers(p_num_factions: int = -1) -> void:
+	if p_num_factions > 0:
+		num_factions = clampi(p_num_factions, 2, 3)
+	else:
+		num_factions = clampi(num_factions, 2, 3)
 	cw = GRID_N
 	cd = GRID_N
 	_fim_scratch_d.resize(256)
@@ -246,7 +251,9 @@ func _ensure_base_buffers() -> void:
 	faction_intel_u16.clear()
 	cell_flow_u8.clear()
 	_flow_touched.clear()
-	for _f in range(2):
+	hazard_sector_mask_u64.resize(num_factions)
+	hazard_sector_mask_u64.fill(0)
+	for _f in range(num_factions):
 		var em := PackedByteArray(); em.resize(GRID_CELLS); em.fill(0); explored_mask.append(em)
 		var vm := PackedByteArray(); vm.resize(GRID_CELLS); vm.fill(0); vis_mask.append(vm)
 		var b_arr: Array[PackedByteArray] = []
@@ -259,8 +266,8 @@ func _ensure_base_buffers() -> void:
 
 
 # ==================== INITIALIZATION & DUAL-CELL ALIGNMENT ====================
-func init_from_terrain(terrain: Node, map_data: Dictionary = {}) -> void:
-	_ensure_base_buffers()
+func init_from_terrain(terrain: Node, map_data: Dictionary = {}, p_num_factions: int = 2) -> void:
+	_ensure_base_buffers(p_num_factions)
 
 	var gw: int = int(terrain.get("grid_w")) if terrain != null else 129
 	var gd: int = int(terrain.get("grid_d")) if terrain != null else 129
@@ -330,10 +337,11 @@ func init_from_terrain(terrain: Node, map_data: Dictionary = {}) -> void:
 	shadow_mask_u8.resize(total_nodes); shadow_mask_u8.fill(0)
 	_cbo_scratch_p.resize(total_nodes); _cbo_scratch_p.fill(0)
 	_cbo_scratch_vis.resize(total_nodes); _cbo_scratch_vis.fill(0)
-	for f in range(2):
+	for f in range(num_factions):
 		faction_intel_u16[f].resize(total_nodes)
 		faction_intel_u16[f].fill(0)
-	hazard_sector_mask_u64 = PackedInt64Array([0, 0])
+	hazard_sector_mask_u64.resize(num_factions)
+	hazard_sector_mask_u64.fill(0)
 
 	_sector_cache.clear()
 	_sector_lru_order.clear()
@@ -667,7 +675,7 @@ func _rebuild_slabs_and_cbo_rect(rx0: int, ry0: int, rx1: int, ry1: int) -> void
 ## Rebuilds instantaneous geometry from a VSRS snapshot in 3 strict steps without mutating time-distributed state.
 func rebuild_instantaneous_geometry_from_snapshot(snap: Dictionary) -> void:
 	# Step 1: Allocate base buffers, clear _vis_dist_q10, restore grid dims & nav_spec & platforms
-	_ensure_base_buffers()
+	_ensure_base_buffers(clampi(int(snap.get("num_factions", 2)), 2, 3))
 	vert_w = maxi(2, int(snap.get("vert_w", 129)))
 	vert_d = maxi(2, int(snap.get("vert_d", 129)))
 	vert_cell_q10 = maxi(1024, int(snap.get("vert_cell_q10", 8192)))
@@ -737,7 +745,7 @@ func rebuild_instantaneous_geometry_from_snapshot(snap: Dictionary) -> void:
 			shadow_mask_u8[i] = sm[i]
 
 	var fi_src: Array = snap.get("faction_intel_u16", []) if snap.get("faction_intel_u16") is Array else []
-	for f in range(2):
+	for f in range(num_factions):
 		faction_intel_u16[f].resize(total_nodes)
 		faction_intel_u16[f].fill(0)
 		if f < fi_src.size() and fi_src[f] is PackedInt32Array:
@@ -747,7 +755,7 @@ func rebuild_instantaneous_geometry_from_snapshot(snap: Dictionary) -> void:
 
 	var vb_src: Array = snap.get("vis_buckets", []) if snap.get("vis_buckets") is Array else []
 	var em_src: Array = snap.get("explored_mask", []) if snap.get("explored_mask") is Array else []
-	for f in range(2):
+	for f in range(num_factions):
 		if f < vb_src.size() and vb_src[f] is Array:
 			for b in range(4):
 				if b < (vb_src[f] as Array).size() and vb_src[f][b] is PackedByteArray:
@@ -760,7 +768,11 @@ func rebuild_instantaneous_geometry_from_snapshot(snap: Dictionary) -> void:
 				explored_mask[f] = emv.duplicate()
 
 	if snap.has("hazard_sector_mask_u64") and snap["hazard_sector_mask_u64"] is PackedInt64Array:
-		hazard_sector_mask_u64 = (snap["hazard_sector_mask_u64"] as PackedInt64Array).duplicate()
+		var hs_in: PackedInt64Array = snap["hazard_sector_mask_u64"] as PackedInt64Array
+		hazard_sector_mask_u64.resize(num_factions)
+		hazard_sector_mask_u64.fill(0)
+		for f in range(mini(num_factions, hs_in.size())):
+			hazard_sector_mask_u64[f] = hs_in[f]
 	_nav_ver = int(snap.get("nav_ver", 1))
 	dirty_sector_mask_u64 = int(snap.get("dirty_sector_mask_u64", 0))
 	_sector_rr_cursor = int(snap.get("sector_rr_cursor", 0)) & 63
@@ -782,8 +794,8 @@ func rebuild_instantaneous_geometry_from_snapshot(snap: Dictionary) -> void:
 	# Step 3: Rebuild dual-cells FIRST, then pure slabs & CBO (NO shadow_mask_u8, NO dirty_sector_mask_u64, NO _nav_ver mutation!) + vis_mask = OR(_vis_buckets)
 	_rebuild_dual_cells_from_vertices(0, 0, cw - 1, cd - 1)
 	_rebuild_slabs_and_cbo_rect(0, 0, cw - 1, cd - 1)
-	finalize_vision_masks(0)
-	finalize_vision_masks(1)
+	for f in range(num_factions):
+		finalize_vision_masks(f)
 
 
 # ==================== SINGLE ATOMIC MUTATION HOOK ====================
@@ -1119,7 +1131,7 @@ func _recompute_vsc_cell(gx: int, gy: int, layer: int) -> void:
 
 # ==================== 3D RECURSIVE INTEGER SHADOWCASTING FOW + FACTION INTEL ====================
 func clear_vision_bucket(faction: int, bucket: int) -> void:
-	if faction < 0 or faction >= 2:
+	if faction < 0 or faction >= num_factions:
 		return
 	var bv: PackedByteArray = _vis_buckets[faction][bucket & 3]
 	bv.fill(0)
@@ -1136,7 +1148,7 @@ func _ensure_vis_luts() -> void:
 
 
 func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: int, radius_cells: int) -> void:
-	if faction < 0 or faction >= 2:
+	if faction < 0 or faction >= num_factions:
 		return
 	_ensure_vis_luts()
 	var r_c: int = clampi(radius_cells, 1, 18)
@@ -1255,7 +1267,7 @@ func _sync_faction_intel_cell(fi: PackedInt32Array, cidx: int) -> void:
 
 
 func finalize_vision_masks(faction: int) -> void:
-	if faction < 0 or faction >= 2:
+	if faction < 0 or faction >= num_factions:
 		return
 	var vm: PackedByteArray = vis_mask[faction]
 	var b0: PackedByteArray = _vis_buckets[faction][0]
@@ -1267,25 +1279,25 @@ func finalize_vision_masks(faction: int) -> void:
 
 
 func is_cell_visible_q10(faction: int, cidx: int) -> bool:
-	if faction < 0 or faction >= 2 or cidx < 0 or cidx >= GRID_CELLS:
+	if faction < 0 or faction >= num_factions or cidx < 0 or cidx >= GRID_CELLS:
 		return false
 	return vis_mask[faction][cidx] != 0
 
 
 func is_cell_explored_q10(faction: int, cidx: int) -> bool:
-	if faction < 0 or faction >= 2 or cidx < 0 or cidx >= GRID_CELLS:
+	if faction < 0 or faction >= num_factions or cidx < 0 or cidx >= GRID_CELLS:
 		return false
 	return explored_mask[faction][cidx] != 0
 
 
 func get_faction_known_conceal(faction: int, layer: int, cidx: int) -> int:
-	if faction < 0 or faction >= 2 or cidx < 0 or cidx >= GRID_CELLS:
+	if faction < 0 or faction >= num_factions or cidx < 0 or cidx >= GRID_CELLS:
 		return 0
 	return faction_intel_u16[faction][flat_node_idx(layer, cidx)] & 15
 
 
 func get_faction_cbo_hazard(faction: int, layer: int, cidx: int) -> int:
-	if faction < 0 or faction >= 2 or cidx < 0 or cidx >= GRID_CELLS:
+	if faction < 0 or faction >= num_factions or cidx < 0 or cidx >= GRID_CELLS:
 		return 0
 	return (faction_intel_u16[faction][flat_node_idx(layer, cidx)] >> 8) & 255
 
@@ -1584,7 +1596,7 @@ func _stamp_cbo_hazard_fow(layer: int, cidx: int, p_wave: int) -> void:
 		return
 	var fidx: int = flat_node_idx(layer, cidx)
 	var sec_bit: int = 1 << (((cidx / cw) / SECTOR_DIM) * SECTORS_SIDE + ((cidx % cw) / SECTOR_DIM))
-	for f in range(2):
+	for f in range(num_factions):
 		if vis_mask[f][cidx] == 0:
 			continue # Strict FOW isolation: zero hazard written into shroud or fog!
 		var cur_intel: int = faction_intel_u16[f][fidx]
@@ -1595,7 +1607,7 @@ func _stamp_cbo_hazard_fow(layer: int, cidx: int, p_wave: int) -> void:
 
 
 func decay_cbo_hazards_tick() -> void:
-	for f in range(2):
+	for f in range(num_factions):
 		var mask: int = hazard_sector_mask_u64[f]
 		if mask == 0:
 			continue
@@ -1635,7 +1647,7 @@ func eval_cbo_probe_q10(src_cell: int, src_layer: int, dst_cell: int, dst_layer:
 
 # ==================== Q10-ACL ANISOTROPIC COUNTER-FLOW FIELD ====================
 func clear_acl_flow() -> void:
-	for f in range(2):
+	for f in range(num_factions):
 		var cf: PackedByteArray = cell_flow_u8[f]
 		for cidx in _flow_touched[f]:
 			cf[cidx] = 0x88 # explicit positive bias +8 -> (0, 0)
@@ -1650,7 +1662,7 @@ func stamp_acl_unit_flow(faction: int, cidx: int, vx_q10: int, vy_q10: int) -> v
 	var qy: int = clampi(vy_q10 >> 6, -7, 7)
 	if qx == 0 and qy == 0:
 		return
-	for f in range(2):
+	for f in range(num_factions):
 		if f != faction and vis_mask[f][cidx] == 0:
 			continue # Strict FOW isolation!
 		var cf: PackedByteArray = cell_flow_u8[f]

@@ -16,13 +16,7 @@ const _RtsAudioBus := preload("RtsAudioBus.gd")
 const _RtsDebugOverlay := preload("RtsDebugOverlay.gd")
 const _RtsCommandJournal := preload("RtsCommandJournal.gd")
 
-const UNIT_CODE_BY_ASSET := {
-	"trooper": 0,
-	"grizzly": 1,
-	"mech_walker": 2,
-	"hover_skiff": 3,
-	"gunship": 4,
-}
+@export var match_factions: PackedStringArray = PackedStringArray()
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
@@ -34,6 +28,7 @@ var audio_bus: Node2D = null
 var debug_overlay: Control = null
 
 var autopilot_enabled: bool = false
+var _selected_build_code: int = 0
 
 var _sdk_dir: String = ""
 var _assets_dir: String = ""
@@ -138,7 +133,13 @@ func _ready() -> void:
 	rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
 
 	sim = _RtsUnitSim.new()
-	sim.init_sim(_sdk_dir, terrain, map_meta)
+	var m_cfg: Dictionary = {}
+	if not match_factions.is_empty():
+		var f_arr: Array[String] = []
+		for f_id in match_factions:
+			f_arr.append(str(f_id))
+		m_cfg["factions"] = f_arr
+	sim.init_sim(_sdk_dir, terrain, map_meta, m_cfg)
 	if sim.journal == null:
 		sim.journal = _RtsCommandJournal.new()
 	sim.set_replay_mode(false)
@@ -207,6 +208,8 @@ func _find_friendly_factory_uid() -> int:
 	for u in sim.units:
 		if not bool(u["alive"]) or int(u["faction"]) != 0 or not bool(u["is_static_building"]):
 			continue
+		if str(u.get("role", "factory")) != "factory":
+			continue
 		var uid_i: int = int(u["uid"])
 		if bool(u["selected"]):
 			return uid_i
@@ -224,13 +227,15 @@ func _issue_unit_order_at_q10(cmd_type: int, x_q10: int, y_q10: int) -> bool:
 	return bool(sim.apply_command(_RtsCommandJournal.make_command(sim.sim_tick + 1, 0, cmd_type, args)))
 
 
-func _on_hud_queue_unit(asset_id: String) -> void:
-	if sim == null or not UNIT_CODE_BY_ASSET.has(asset_id):
+func _on_hud_queue_unit(asset_or_spec_id: String) -> void:
+	if sim == null or sim.faction_db == null:
+		return
+	var ucode: int = sim.faction_db.get_unit_code_by_spec_or_asset(sim.get_faction_archetype(0), asset_or_spec_id)
+	if ucode < 0:
 		return
 	var fac_uid: int = _find_friendly_factory_uid()
 	if fac_uid < 0:
 		return
-	var ucode: int = int(UNIT_CODE_BY_ASSET[asset_id])
 	sim.apply_command(_RtsCommandJournal.make_command(
 		sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([fac_uid, ucode])
 	))
@@ -377,7 +382,13 @@ func _restart_match() -> void:
 		if terrain.get("wet_mask") is PackedByteArray:
 			saved_wet = (terrain.get("wet_mask") as PackedByteArray).duplicate()
 		if sim != null:
-			sim.init_sim(_sdk_dir, terrain, lr.get("map", {}))
+			var m_cfg_r: Dictionary = {}
+			if not match_factions.is_empty():
+				var f_arr_r: Array[String] = []
+				for f_id in match_factions:
+					f_arr_r.append(str(f_id))
+				m_cfg_r["factions"] = f_arr_r
+			sim.init_sim(_sdk_dir, terrain, lr.get("map", {}), m_cfg_r)
 			if sim.journal == null:
 				sim.journal = _RtsCommandJournal.new()
 			else:
@@ -428,24 +439,29 @@ func _process(delta: float) -> void:
 				ent["base_asset_id"] = ent["asset_id"]
 				ent["asset_id"] = "__destr_" + cid_r
 
-	# Push FOW-tagged continuous tread/downdraft emitters strictly on render thread
-	if env != null:
+	# Push FOW-tagged continuous tread/downdraft emitters strictly on render thread (data-driven via part_rig)
+	if env != null and sim.faction_db != null:
 		for u in sim.units:
 			if not bool(u["alive"]) or bool(u["is_static_building"]):
 				continue
 			var team_s: String = str(u["team"])
 			if int(u["faction"]) != 0 and not sim.is_world_visible_q10(0, int(u["x_q10"]), int(u["y_q10"])):
 				continue
+			var rig_e: Dictionary = sim.faction_db.get_part_rig(str(u["asset_id"]))
+			if not rig_e.has("env_emitter_type"):
+				continue
+			var etype: int = int(rig_e["env_emitter_type"])
+			var erad: float = float(int(rig_e.get("env_emitter_radius_q10", 9216))) * inv_q10
 			var p3 := Vector3(float(int(u["x_q10"])) * inv_q10, float(int(u["y_q10"])) * inv_q10, float(int(u["z_q10"])) * inv_q10)
-			if str(u["asset_id"]) == "gunship":
+			if etype == 2:
 				env.call("push_emitter", {
 					"id": str(u["id"]) + "_dw", "pos_vs": Vector3(p3.x, p3.y, 0.0),
-					"radius": 36.0, "dir_xy": Vector2.ZERO, "strength": 1.0, "type": 2, "fow_team": team_s,
+					"radius": erad, "dir_xy": Vector2.ZERO, "strength": 1.0, "type": 2, "fow_team": team_s,
 				})
-			elif str(u["asset_id"]) == "grizzly" and (int(u["vx_q10"]) != 0 or int(u["vy_q10"]) != 0) and int(u["layer_id"]) == 0:
+			elif etype == 0 and (int(u["vx_q10"]) != 0 or int(u["vy_q10"]) != 0) and int(u["layer_id"]) == 0:
 				env.call("push_emitter", {
 					"id": str(u["id"]) + "_tr", "pos_vs": p3,
-					"radius": 9.0, "dir_xy": Vector2(float(int(u["vx_q10"])), float(int(u["vy_q10"]))).normalized(),
+					"radius": erad, "dir_xy": Vector2(float(int(u["vx_q10"])), float(int(u["vy_q10"]))).normalized(),
 					"strength": 1.0, "type": 0, "fow_team": team_s,
 				})
 
@@ -501,7 +517,9 @@ func _process(delta: float) -> void:
 			elif ek == "tank_wreck":
 				if env.has_method("spawn_detached_part"):
 					env.call("spawn_detached_part", {
-						"id": str(eev["id"]) + "_turret_debris", "asset_id": "grizzly", "part_id": "grizzly-turret",
+						"id": str(eev["id"]) + "_turret_debris",
+						"asset_id": str(eev.get("asset_id", "grizzly")),
+						"part_id": str(eev.get("part_id", "grizzly-turret")),
 						"pos_vs": ep + Vector3(0, 0, 8), "vel_vs": Vector3(14.0, -10.0, 32.0), "ang_vel_vs": Vector3(3.0, -2.0, 2.5),
 						"damage_level": 1.0, "register_cover_on_rest": false,
 					})
@@ -528,8 +546,10 @@ func _process(delta: float) -> void:
 		rig.set_build_grid(grid_o, 6, 6, 16.0, mask_bits)
 		var bp_x: int = (gx_snap + 48) << 10
 		var bp_y: int = (gy_snap + 48) << 10
+		var bp_spec: Dictionary = sim.faction_db.get_building_spec_by_code(sim.get_faction_archetype(0), _selected_build_code) if sim.faction_db != null else {}
+		var bp_aid: String = str(bp_spec.get("asset_id", "power_factory"))
 		_last_entities.append({
-			"id": "__blueprint_preview", "asset_id": "power_factory",
+			"id": "__blueprint_preview", "asset_id": bp_aid,
 			"pos_vs": Vector3(float(bp_x) * inv_q10, float(bp_y) * inv_q10, float(sim.flow.sample_terrain_z_q10(bp_x, bp_y)) * inv_q10),
 			"quat_vs": Quaternion.IDENTITY, "scale": 0.65, "blueprint_mode": "valid" if all_ok else "invalid",
 		})
@@ -619,7 +639,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				var bx_q10: int = int(floor(g_b.x / 16.0)) * 16384
 				var by_q10: int = int(floor(g_b.y / 16.0)) * 16384
 				if sim.apply_command(_RtsCommandJournal.make_command(
-					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([0, bx_q10, by_q10])
+					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([_selected_build_code, bx_q10, by_q10])
 				)):
 					_build_mode = false
 					if hud != null:
