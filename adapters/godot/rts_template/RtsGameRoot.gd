@@ -1034,13 +1034,13 @@ func _post_restore_or_restart_sync(replay_carves: bool, saved_wet_mask: PackedBy
 func restore_snapshot_bytes(bytes: PackedByteArray) -> Dictionary:
 	if sim == null or bytes.is_empty():
 		return {"ok": false, "error": "No snapshot bytes"}
+	var res: Dictionary = _RtsCommandJournal.decode_snapshot(sim, bytes, terrain)
+	if not bool(res.get("ok", false)):
+		return res
 	if rig != null and is_instance_valid(rig):
 		var dm = rig.get("_destructible")
 		if dm != null:
 			dm.call("clear")
-	var res: Dictionary = _RtsCommandJournal.decode_snapshot(sim, bytes, terrain)
-	if not bool(res.get("ok", false)):
-		return res
 	sim.autopilot_enabled = autopilot_enabled
 	var saved_wet: PackedByteArray = res.get("saved_wet_mask", PackedByteArray())
 	_post_restore_or_restart_sync(true, saved_wet)

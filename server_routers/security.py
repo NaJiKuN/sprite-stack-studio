@@ -37,6 +37,14 @@ def is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def safe_rel_path(path: Path) -> str:
+    """Return POSIX path relative to `STUDIO_ROOT`, or basename when outside it."""
+    try:
+        return path.resolve().relative_to(STUDIO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
 def sanitize_id(raw: str | None, fallback: str = "asset") -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (raw or "").strip())
     if not cleaned or cleaned in {".", ".."} or not re.search(r"[a-zA-Z0-9]", cleaned):

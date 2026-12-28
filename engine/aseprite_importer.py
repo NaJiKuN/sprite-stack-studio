@@ -43,6 +43,10 @@ from .vsvox import (
 ASE_MAGIC = 0xA5E0
 ASE_FRAME_MAGIC = 0xF1FA
 
+MAX_PALETTE_SIZE = 65536
+MAX_CEL_DIM = 4096
+MAX_CEL_BYTES = 64 * 1024 * 1024
+
 CHUNK_OLD_PALETTE_4 = 0x0004
 CHUNK_OLD_PALETTE_11 = 0x0011
 CHUNK_LAYER = 0x2004
@@ -195,6 +199,7 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
         raise ValueError(f"Invalid Aseprite magic 0x{magic:04X} (expected 0xA5E0)")
     if color_depth not in (32, 16, 8):
         raise ValueError(f"Unsupported Aseprite color_depth={color_depth} (expected 32, 16, or 8)")
+    bpp = color_depth // 8
 
     pal_len = max(256, int(num_colors) if num_colors > 0 else 256)
     palette = np.zeros((pal_len, 4), dtype=np.uint8)
@@ -284,7 +289,16 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                 if data_start + 20 > data_end:
                     raise ValueError(f"Truncated Aseprite palette chunk in frame {f_idx} at offset {c_off}")
                 new_sz, first_i, last_i, _p_res = struct.unpack_from("<III8s", buf, data_start)
+                if new_sz > MAX_PALETTE_SIZE:
+                    raise ValueError("Aseprite palette size exceeds cap")
+                if new_sz > 0:
+                    if not (first_i <= last_i < new_sz):
+                        raise ValueError("Aseprite palette size exceeds cap")
+                elif not (first_i <= last_i < len(palette)):
+                    raise ValueError("Aseprite palette size exceeds cap")
                 need_len = max(len(palette), int(new_sz), int(last_i) + 1)
+                if need_len > MAX_PALETTE_SIZE:
+                    raise ValueError("Aseprite palette size exceeds cap")
                 if need_len > len(palette):
                     new_pal = np.zeros((need_len, 4), dtype=np.uint8)
                     new_pal[:, 3] = 255
@@ -362,7 +376,16 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                 c_body = data_start + _CEL_HDR_SIZE
                 if c_type == CEL_TYPE_RAW and c_body + 4 <= data_end:
                     cw, ch = struct.unpack_from("<HH", buf, c_body)
+                    if cw <= 0 or ch <= 0 or cw > MAX_CEL_DIM or ch > MAX_CEL_DIM:
+                        raise ValueError(f"Invalid Aseprite raw cel dimensions: {cw}x{ch} (max {MAX_CEL_DIM})")
+                    expected_len = int(cw) * int(ch) * bpp
+                    if expected_len > MAX_CEL_BYTES:
+                        raise ValueError(f"Aseprite raw cel byte size exceeds cap: {expected_len} > {MAX_CEL_BYTES}")
                     raw_px = buf[c_body + 4 : data_end]
+                    if len(raw_px) < expected_len:
+                        raise ValueError(
+                            f"Truncated raw Aseprite cel payload: got {len(raw_px)} B, expected >= {expected_len} B"
+                        )
                     f_cels[int(c_layer)] = AseCel(
                         frame_idx=f_idx,
                         layer_idx=int(c_layer),
@@ -387,10 +410,30 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                     )
                 elif c_type == CEL_TYPE_COMPRESSED and c_body + 4 <= data_end:
                     cw, ch = struct.unpack_from("<HH", buf, c_body)
+                    if cw <= 0 or ch <= 0 or cw > MAX_CEL_DIM or ch > MAX_CEL_DIM:
+                        raise ValueError(
+                            f"Invalid Aseprite compressed cel dimensions: {cw}x{ch} (max {MAX_CEL_DIM})"
+                        )
+                    expected_len = int(cw) * int(ch) * bpp
+                    if expected_len > MAX_CEL_BYTES:
+                        raise ValueError(
+                            f"Aseprite compressed cel byte size exceeds cap: {expected_len} > {MAX_CEL_BYTES}"
+                        )
+                    comp_slice = buf[c_body + 4 : data_end]
                     try:
-                        raw_px = zlib.decompress(buf[c_body + 4 : data_end])
+                        dobj = zlib.decompressobj()
+                        raw_px = dobj.decompress(comp_slice, expected_len + 1)
+                        if dobj.unconsumed_tail or len(raw_px) > expected_len:
+                            raise ValueError(
+                                f"Compressed Aseprite cel payload exceeds expected size ({expected_len} B)"
+                            )
+                        raw_px += dobj.flush()
                     except zlib.error as exc:
                         raise ValueError(f"Corrupt compressed Aseprite cel payload: {exc}") from exc
+                    if len(raw_px) != expected_len:
+                        raise ValueError(
+                            f"Compressed Aseprite cel payload size mismatch: got {len(raw_px)} B, expected {expected_len} B"
+                        )
                     f_cels[int(c_layer)] = AseCel(
                         frame_idx=f_idx,
                         layer_idx=int(c_layer),

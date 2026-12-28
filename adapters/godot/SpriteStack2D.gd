@@ -1032,6 +1032,7 @@ func load_manifest(path: String) -> Error:
 		_palette_lock = {"enabled": false, "palette_id": "", "colors": []}
 		palette_lock_override = false
 
+	var loaded_color_tex_count: int = 0
 	var raw_parts: Variant = meta.get("parts", [])
 	if typeof(raw_parts) == TYPE_ARRAY:
 		for raw_p in raw_parts:
@@ -1046,6 +1047,8 @@ func load_manifest(path: String) -> Error:
 			var team_rel: Variant = files_dict.get("team_mask", null)
 
 			var color_tex: Texture2D = _load_texture_path(base_dir.path_join(str(color_rel))) if color_rel != null else null
+			if color_tex != null:
+				loaded_color_tex_count += 1
 			var normal_tex: Texture2D = _load_texture_path(base_dir.path_join(str(normal_rel))) if normal_rel != null else null
 			var emissive_tex: Texture2D = _load_texture_path(base_dir.path_join(str(emissive_rel))) if emissive_rel != null else null
 			var team_tex: Texture2D = _load_texture_path(base_dir.path_join(str(team_rel))) if team_rel != null else null
@@ -1197,6 +1200,11 @@ func load_manifest(path: String) -> Error:
 			}
 			_parts.append(part_entry)
 			_part_visibility[pid] = true
+
+	if loaded_color_tex_count == 0:
+		push_error("SpriteStack2D: manifest failed to load any files.color PNG texture: %s" % path)
+		_clear_loaded_asset()
+		return ERR_FILE_NOT_FOUND
 
 	var raw_sockets: Variant = meta.get("sockets", [])
 	if typeof(raw_sockets) == TYPE_ARRAY:
