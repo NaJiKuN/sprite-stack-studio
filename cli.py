@@ -858,7 +858,7 @@ def _run_install_sdk(argv: list[str]) -> int:
     path_a_dst_dir = out_dir.parent / "sprite_stack_2d"
     if args.clean and path_a_dst_dir.exists():
         shutil.rmtree(path_a_dst_dir)
-    path_a_files = ("SpriteStack2D.gd", "SpriteStackBatch2D.gd", "sprite_stack.gdshader")
+    path_a_files = ("SpriteStack2D.gd", "SpriteStackBatch2D.gd", "sprite_stack.gdshader", "sprite_stack_fast.gdshader")
     if any((path_a_src_dir / fname).is_file() for fname in path_a_files):
         path_a_dst_dir.mkdir(parents=True, exist_ok=True)
         for fname in path_a_files:
@@ -1699,6 +1699,7 @@ def _build_export_path_a_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
     p.add_argument("--scale", type=float, default=1.0, help="Horizontal export scale (default: 1.0)")
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    p.add_argument("--no-dedup", action="store_true", help="Disable 4-map composite slice deduplication (z_remap_lut)")
     return p
 
 
@@ -1717,13 +1718,172 @@ def _run_export_path_a(argv: list[str]) -> int:
         args.out,
         export_scale=float(args.scale),
         asset_id=args.asset_id,
+        dedup_slices=(not bool(args.no_dedup)),
     )
     ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[export-path-a] {vp.name} -> {Path(args.out).resolve() / 'metadata.json'} "
-        f"({len(meta.get('parts', []))} parts, {ms:.1f} ms)"
+        f"({len(meta.get('parts', []))} parts, dedup={not args.no_dedup}, {ms:.1f} ms)"
     )
     return 0
+
+
+def _run_build_ply(argv: list[str]) -> int:
+    from engine import ply_dsl as engine_ply
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py build-ply",
+        description="Compile a declarative vsply/1 slice spec JSON to .vsvox + .vsvox.json.",
+    )
+    parser.add_argument("spec_json", type=str, help="Path to vsply/1 JSON specification")
+    parser.add_argument("--out", "-o", type=str, required=True, help="Output directory")
+    parser.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    parser.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
+    parser.add_argument("--drop-floating", action="store_true", help="Drop disconnected floating components")
+    parser.add_argument("--json", action="store_true", help="Print compact JSON output")
+    args = parser.parse_args(argv)
+
+    spec_path = Path(args.spec_json).expanduser().resolve()
+    if not spec_path.is_file():
+        print(f"[error] PLY spec not found: {spec_path}", file=sys.stderr)
+        return 1
+    t0 = time.perf_counter()
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    val = engine_ply.ply_validate(spec)
+    asset_id = _sanitize_id(args.asset_id or str(spec.get("asset_id") or spec_path.stem))
+    if not val["ok"]:
+        print(json.dumps({"ok": False, "asset_id": asset_id, "errors": val["errors"], "diagnostics": val["diagnostics"]}, indent=2))
+        return 2
+
+    preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
+    built = engine_ply.build_vsvox_from_ply(
+        spec,
+        out_dir=args.out,
+        asset_id=asset_id,
+        ao_strength=float(preset.get("ao_strength", 0.35)),
+        drop_floating=bool(args.drop_floating),
+        strict=True,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    if args.json:
+        print(json.dumps({
+            "ok": built["ok"],
+            "asset_id": built["asset_id"],
+            "vsvox_path": built["vsvox_path"],
+            "bytes": built["bytes"],
+            "parts": built["manifest"]["part_ids"],
+            "warnings": built["warnings"],
+            "diagnostics": built["diagnostics"],
+            "elapsed_ms": round(ms, 2),
+        }, indent=2))
+    else:
+        print(
+            f"[build-ply] {built['asset_id']} -> {built['vsvox_path']} "
+            f"({built['bytes'] / 1024.0:.2f} KB, {len(built['manifest']['part_ids'])} parts, "
+            f"warns={len(built['warnings'])}, {ms:.1f} ms)"
+        )
+    return 0
+
+
+def _run_author_check(argv: list[str]) -> int:
+    import tempfile
+    from engine import csg_voxel as engine_csg
+    from engine import inverse_ref as engine_inv
+    from engine import ply_dsl as engine_ply
+    from engine import roster_builder as engine_roster
+    from engine import vsvox as engine_vsvox
+
+    parser = argparse.ArgumentParser(
+        prog="cli.py author-check",
+        description="Closed LLM author check: builds .vsvox first, runs look-round (vsvox_ndotl) + validate-asset, prints <=40-line JSON.",
+    )
+    parser.add_argument("source", type=str, help="Input vsply/1 JSON, vscsg/1-2 JSON, or .vsvox binary")
+    parser.add_argument("--out", "-o", type=str, default=None, help="Output directory (defaults to a temp dir)")
+    parser.add_argument("--role", choices=["infantry", "vehicle", "aircraft", "building", "any"], default="any")
+    parser.add_argument("--yaw", type=float, default=45.0)
+    parser.add_argument("--elev", type=float, default=None)
+    parser.add_argument("--preset", type=str, default="armor")
+    parser.add_argument("--asset-id", type=str, default=None)
+    parser.add_argument("--drop-floating", action="store_true")
+    args = parser.parse_args(argv)
+
+    src = Path(args.source).expanduser().resolve()
+    if not src.is_file():
+        print(json.dumps({"ok": False, "error": f"Source not found: {src}"}, indent=2))
+        return 1
+
+    out_dir = Path(args.out).expanduser().resolve() if args.out else Path(tempfile.mkdtemp(prefix="vs_author_check_"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
+    ao_strength = float(preset.get("ao_strength", 0.35))
+    schema_tag = "vsvox"
+    build_diags: list[dict[str, Any]] = []
+
+    if src.suffix.lower() == ".json":
+        spec = json.loads(src.read_text(encoding="utf-8"))
+        schema_tag = str(spec.get("schema") or "vscsg/2")
+        aid = _sanitize_id(args.asset_id or str(spec.get("asset_id") or src.stem))
+        if schema_tag == engine_ply.PLY_SCHEMA:
+            val = engine_ply.ply_validate(spec)
+            if not val["ok"]:
+                print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
+                return 2
+            built = engine_ply.build_vsvox_from_ply(
+                spec, out_dir=str(out_dir), asset_id=aid,
+                ao_strength=ao_strength, drop_floating=bool(args.drop_floating), strict=True,
+            )
+            vs_path = Path(built["vsvox_path"])
+            build_diags = list(built["diagnostics"])
+        else:
+            val = engine_csg.csg_validate(spec)
+            if not val["ok"]:
+                print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
+                return 2
+            bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+            vs_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+                bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
+            )
+            vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vs_bytes)
+            engine_vsvox.write_vsvox_manifest(vs_path, vs_bytes)
+    else:
+        aid = _sanitize_id(args.asset_id or src.stem)
+        vs_path = src
+
+    # Pass built .vsvox path so look-round evaluates `vsvox_ndotl`
+    lr = engine_inv.render_look_round_strip(
+        str(vs_path), out_dir, yaw_deg=float(args.yaw), elev_deg=args.elev, asset_id=aid,
+    )
+    vr = engine_roster.validate_vsvox_file(vs_path, role=args.role)
+    aud = lr["audit"]
+    ang = aud["angle_audit"]
+    all_errs = list(vr.get("errors") or [])
+    all_warns = list(aud.get("warnings") or []) + list(vr.get("warnings") or [])
+    top_codes = [str(d.get("code", "")) for d in (build_diags + list(vr.get("diagnostics") or [])) if d.get("code")][:6]
+    ok = bool(vr.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"])
+
+    summary = {
+        "ok": ok,
+        "asset_id": aid,
+        "schema": schema_tag,
+        "vsvox": str(vs_path),
+        "strip": str(lr["strip_path"]),
+        "baked_mode": aud["baked_shadow_audit"]["mode"],
+        "baked_warn": bool(aud["baked_shadow_audit"]["warning_flagged"]),
+        "l_span": aud["oklab_l_span"],
+        "speckle": aud["orphan_speckle_ratio"],
+        "flat_cutout": aud["flat_cutout_mass_ratio"],
+        "gap28": ang["low_angle_gap_ratio_28deg"],
+        "sub_draws": ang["recommended_sub_draws"],
+        "parts": vr.get("part_count", len(vr.get("parts") or [])),
+        "bytes": int(vs_path.stat().st_size),
+        "error_count": len(all_errs),
+        "warn_count": len(all_warns),
+        "errors": all_errs[:3],
+        "warnings": all_warns[:3],
+        "diag_codes": top_codes,
+    }
+    print(json.dumps(summary, indent=2))
+    return 0 if ok else 1
 
 
 def _build_look_round_parser() -> argparse.ArgumentParser:
@@ -1811,8 +1971,9 @@ def _run_doc_route(argv: list[str]) -> int:
         prog="cli.py doc-route",
         description="Read-only targeted documentation router for LLM agents (reduces context waste).",
     )
-    parser.add_argument("topic", nargs="?", default=None, help="Topic: csg, aseprite, map, roster, vfx, spritesheet, skill, stacking")
+    parser.add_argument("topic", nargs="?", default=None, help="Topic: ply, csg, aseprite, map, roster, vfx, spritesheet, skill, stacking")
     parser.add_argument("--list", action="store_true", help="List available doc-route topics")
+    parser.add_argument("--schema-json", action="store_true", help="Emit compact machine-readable JSON schema for the topic")
     args = parser.parse_args(argv)
 
     builder_doc = STUDIO_ROOT / "docs" / "AI_MODEL_BUILDER_CONTRACT.md"
@@ -1821,6 +1982,7 @@ def _run_doc_route(argv: list[str]) -> int:
     skill_doc = STUDIO_ROOT / "skills" / "voxelstack-sprite-stacking" / "SKILL.md"
 
     topics: dict[str, str] = {
+        "ply": "Declarative slice DSL vsply/1 (ascii_grid, loft, cut, engrave, solid_interior)",
         "csg": "CSG vscsg/1-2 primitives, material_id LUT, BODY_PLANS",
         "aseprite": "Aseprite clips[], slices import/export & hot-watch",
         "map": "Deterministic vsmap/1 Q22.10 maps & Q10-FIM validation",
@@ -1832,6 +1994,9 @@ def _run_doc_route(argv: list[str]) -> int:
     }
 
     if args.list or not args.topic:
+        if args.schema_json:
+            print(json.dumps({"topics": list(topics.keys()), "descriptions": topics}, indent=2))
+            return 0
         print("Available doc-route topics:")
         for k, desc in topics.items():
             print(f"  - {k:<12} {desc}")
@@ -1842,11 +2007,61 @@ def _run_doc_route(argv: list[str]) -> int:
         print(f"[error] Unknown doc-route topic '{topic}'. Use --list to inspect valid topics.", file=sys.stderr)
         return 1
 
+    if args.schema_json:
+        if topic == "ply":
+            from engine import ply_dsl as engine_ply
+            print(json.dumps(engine_ply.get_ply_schema_json(), indent=2))
+            return 0
+        if topic == "csg":
+            print(json.dumps({
+                "schema": "vscsg/2",
+                "body_plans": ["biped_trooper", "quadruped_mech", "tracked_hull", "vtol_craft", "turret_bunker"],
+                "ops": ["box", "chamfer_box", "wedge", "cylinder", "tube", "capsule", "polygon_extrude", "sphere", "ellipsoid", "voxel_list", "smooth_blend"],
+                "cli": "python3 cli.py build-csg <spec.json> --out <dir> [--ref ref.png --fit]",
+            }, indent=2))
+            return 0
+        if topic == "roster":
+            print(json.dumps({
+                "schema": "vsroster/1",
+                "limits": {"impostor_sb": 64, "shadow_sb": 16},
+                "cli": "python3 cli.py build-roster <manifest.json> [--out <dir>]",
+            }, indent=2))
+            return 0
+        if topic == "map":
+            print(json.dumps({
+                "schema": "vsmap/1",
+                "cli": "python3 cli.py generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>",
+            }, indent=2))
+            return 0
+        if topic == "spritesheet":
+            print(json.dumps({
+                "topic": "spritesheet",
+                "path_a": "python3 cli.py export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]",
+                "sheet": "python3 cli.py export-spritesheet <in.vsvox> --out <dir> --dirs 16",
+            }, indent=2))
+            return 0
+        print(json.dumps({"topic": topic, "description": topics[topic]}, indent=2))
+        return 0
+
     if topic in ("skill", "stacking"):
         if not skill_doc.is_file():
             print(f"[error] SKILL.md not found: {skill_doc}", file=sys.stderr)
             return 1
         print(skill_doc.read_text(encoding="utf-8").rstrip())
+        return 0
+
+    if topic == "ply":
+        from engine import ply_dsl as engine_ply
+        sc = engine_ply.get_ply_schema_json()
+        lines = [
+            "# vsply/1 Declarative Slice DSL",
+            "CLI: python3 cli.py build-ply <spec.json> --out <dir>",
+            "Loop: python3 cli.py author-check <spec.json> --role <role>",
+            "Ops:",
+        ] + [f"  - {k}: {v}" for k, v in sc["ops"].items()] + [
+            "Guards: " + ", ".join(sc["guards"]),
+        ]
+        print("\n".join(lines))
         return 0
 
     if topic == "csg":
@@ -1897,6 +2112,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_install_sdk(raw_argv[1:])
     if raw_argv and raw_argv[0] == "build-csg":
         return _run_build_csg(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "build-ply":
+        return _run_build_ply(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "author-check":
+        return _run_author_check(raw_argv[1:])
     if raw_argv and raw_argv[0] == "refine-ref":
         return _run_refine_ref(raw_argv[1:])
     if raw_argv and raw_argv[0] == "validate-asset":
@@ -1932,14 +2151,16 @@ def main(argv: list[str] | None = None) -> int:
     print(
         "\nSubcommands:\n"
         "  build-csg   <spec.json>    --out <dir> [--ref ref.png --fit --project-colors]\n"
+        "  build-ply   <spec.json>    --out <dir> [--preset armor] [--json]\n"
+        "  author-check <spec|vsvox>  [--out <dir>] [--role any] [--yaw 45]\n"
         "  refine-ref  <model>        --ref <ref.png> --out <dir> [--split auto|parts.json|none]\n"
         "  import-slices <dir|png|ase> --out <dir> [--slice-size WxH] [--frames F] [--watch]\n"
         "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  export-spritesheet <in.vsvox> --out <dir> [--dirs 16] [--shadow projected] [--outline 1] [--maps normal,emissive,depth]\n"
-        "  export-path-a <in.vsvox> --out <dir> [--scale 1.0]\n"
+        "  export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]\n"
         "  look-round  <in.vsvox|spec.json> --out <dir> [--yaw 45] [--elev 42.8]\n"
         "  export-single-html <in.vsvox> --out <out.html> [--title <title>]\n"
-        "  doc-route   <topic|--list>\n"
+        "  doc-route   <topic|--list> [--schema-json]\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
         "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template]\n"

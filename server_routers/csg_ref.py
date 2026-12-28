@@ -24,6 +24,7 @@ from engine import maps as engine_maps
 from engine import materials as engine_materials
 from engine import mesh_voxelizer as engine_mv
 from engine import palette as engine_palette
+from engine import ply_dsl as engine_ply
 from engine import presets as engine_presets
 from engine import roster_builder as engine_roster
 from engine import splitter as engine_splitter
@@ -464,3 +465,191 @@ async def _handle_validate_asset(fields: dict[str, Any], files: dict[str, Any]) 
         raise HTTPException(status_code=400, detail="Provide 'vsvox_path' or 'vsvox_file'")
 
     return engine_roster.validate_vsvox_file(target_p, role=role)
+
+
+@router.post("/ply/build")
+async def api_v2_ply_build(request: Request) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    body, _ = await parse_json_or_form(request)
+
+    raw_spec = body.get("spec") or body.get("ply_spec")
+    if isinstance(raw_spec, str):
+        raw_spec = json.loads(raw_spec)
+    if isinstance(raw_spec, dict):
+        spec = copy.deepcopy(raw_spec)
+    elif isinstance(body.get("parts"), list) and body.get("schema") == engine_ply.PLY_SCHEMA:
+        spec = copy.deepcopy(body)
+    else:
+        raise HTTPException(status_code=400, detail="Provide a valid 'vsply/1' 'spec'")
+
+    if body.get("asset_id"):
+        spec["asset_id"] = str(body["asset_id"])
+
+    val = engine_ply.ply_validate(spec)
+    if not val["ok"]:
+        raise HTTPException(status_code=400, detail={"message": "Invalid PLY spec", "validation": val})
+
+    preset_name = str(body.get("preset", "armor"))
+    preset = copy.deepcopy(engine_presets.get_default_preset(preset_name))
+    ao_strength = float(body.get("ao_strength", preset.get("ao_strength", 0.35)))
+    aid = sanitize_id(str(spec.get("asset_id") or "ply_asset"))
+    uid = uuid.uuid4().hex[:8]
+    out_dir = (EXPORTS_DIR / f"v2_ply_{aid}_{uid}").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    built = engine_ply.build_vsvox_from_ply(
+        spec,
+        out_dir=str(out_dir),
+        asset_id=aid,
+        ao_strength=ao_strength,
+        precompute_df="on",
+        has_true_underside=True,
+        drop_floating=bool(body.get("drop_floating", False)),
+        strict=True,
+    )
+    vs_filename = f"{aid}_{uid}.vsvox"
+    (EXPORTS_DIR / vs_filename).write_bytes(built["vsvox_bytes"])
+    bundle = built["bundle"]
+    preview_b64 = _render_preview_png_b64(
+        bundle["parts"],
+        canonical_dz=float(bundle["canonical_dz"]),
+        elev_deg=float(bundle.get("default_elev_deg", 42.8)),
+    )
+
+    return {
+        "ok": True,
+        "schema": engine_ply.PLY_SCHEMA,
+        "asset_id": aid,
+        "spec": spec,
+        "validation": bundle["validation"],
+        "diagnostics": built["diagnostics"],
+        "errors": built["errors"],
+        "warnings": built["warnings"],
+        "vsvox_path": built["vsvox_path"],
+        "vsvox_rel_path": Path(built["vsvox_path"]).relative_to(STUDIO_ROOT).as_posix(),
+        "download_url": f"/api/download-export/{quote(vs_filename)}",
+        "vsvox_b64": base64.b64encode(built["vsvox_bytes"]).decode("ascii"),
+        "bytes": built["bytes"],
+        "manifest": built["manifest"],
+        "preview_png_b64": preview_b64,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+@router.post("/llm/author-check")
+async def api_v2_llm_author_check(request: Request) -> dict[str, Any]:
+    fields, files = await parse_json_or_form(request)
+    try:
+        return await _handle_llm_author_check(fields, files)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    uid = uuid.uuid4().hex[:8]
+    work_dir = (EXPORTS_DIR / f"v2_author_check_{uid}").resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    role = str(fields.get("role", "any")).lower()
+    yaw_deg = float(fields.get("yaw", 45.0))
+    elev_raw = fields.get("elev")
+    elev_deg = float(elev_raw) if elev_raw not in (None, "", "null") else None
+    preset = copy.deepcopy(engine_presets.get_default_preset(str(fields.get("preset", "armor"))))
+    ao_strength = float(fields.get("ao_strength", preset.get("ao_strength", 0.35)))
+    drop_floating = parse_bool_field(fields.get("drop_floating"), default=False)
+
+    vsvox_up = files.get("vsvox_file") or files.get("file")
+    vsvox_path_raw = fields.get("vsvox_path")
+    spec_raw = fields.get("spec_json") or fields.get("spec") or fields.get("ply_spec") or fields.get("csg_spec")
+    diagnostics: list[dict[str, Any]] = []
+    source_schema = "vsvox"
+
+    if vsvox_up is not None:
+        aid = sanitize_id(str(fields.get("asset_id") or Path(str(vsvox_up.filename or "asset")).stem))
+        vsvox_path = work_dir / f"{aid}.vsvox"
+        raw_bytes = await vsvox_up.read()
+        vsvox_path.write_bytes(raw_bytes)
+        engine_vsvox.write_vsvox_manifest(vsvox_path, raw_bytes)
+    elif vsvox_path_raw:
+        vsvox_path = safe_resolve_path(str(vsvox_path_raw), must_exist=True)
+        aid = sanitize_id(str(fields.get("asset_id") or vsvox_path.stem))
+    else:
+        if spec_raw is not None:
+            spec = json.loads(spec_raw) if isinstance(spec_raw, str) else dict(spec_raw)
+        elif isinstance(fields.get("parts"), list) and fields.get("schema"):
+            spec = dict(fields)
+        else:
+            raise HTTPException(status_code=400, detail="Provide 'spec', 'vsvox_path', or 'vsvox_file'")
+
+        source_schema = str(spec.get("schema") or "vscsg/2")
+        aid = sanitize_id(str(fields.get("asset_id") or spec.get("asset_id") or "asset"))
+        if source_schema == engine_ply.PLY_SCHEMA:
+            val = engine_ply.ply_validate(spec)
+            if not val["ok"]:
+                return {
+                    "ok": False,
+                    "asset_id": aid,
+                    "source_schema": source_schema,
+                    "errors": val["errors"],
+                    "warnings": val["warnings"],
+                    "diagnostics": val["diagnostics"],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            built = engine_ply.build_vsvox_from_ply(
+                spec, out_dir=str(work_dir), asset_id=aid,
+                ao_strength=ao_strength, drop_floating=drop_floating, strict=True,
+            )
+            vsvox_path = Path(built["vsvox_path"])
+            diagnostics = list(built["diagnostics"])
+        else:
+            val = engine_csg.csg_validate(spec)
+            if not val["ok"]:
+                return {
+                    "ok": False,
+                    "asset_id": aid,
+                    "source_schema": source_schema,
+                    "errors": val["errors"],
+                    "warnings": val["warnings"],
+                    "diagnostics": [{"code": "CSG_ERROR", "severity": "error", "message": e} for e in val["errors"]],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True)
+            vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+                bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
+            )
+            vsvox_path = engine_vsvox.write_vsvox_file(work_dir / f"{aid}.vsvox", vsvox_bytes)
+            engine_vsvox.write_vsvox_manifest(vsvox_path, vsvox_bytes)
+
+    # Always pass the built .vsvox path so look-round runs in `vsvox_ndotl` mode!
+    lr = engine_inv.render_look_round_strip(
+        str(vsvox_path), work_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
+    )
+    val_rep = engine_roster.validate_vsvox_file(vsvox_path, role=role)
+    aud = lr["audit"]
+    ang = aud["angle_audit"]
+    val_diags = list(val_rep.get("diagnostics") or [])
+    all_diags = diagnostics + val_diags
+
+    return {
+        "ok": bool(val_rep.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"]),
+        "asset_id": aid,
+        "source_schema": source_schema,
+        "vsvox_path": str(vsvox_path),
+        "strip_path": lr["strip_path"],
+        "audit_path": lr["audit_path"],
+        "audit_summary": {
+            "baked_mode": aud["baked_shadow_audit"]["mode"],
+            "baked_warn": bool(aud["baked_shadow_audit"]["warning_flagged"]),
+            "oklab_l_span": aud["oklab_l_span"],
+            "orphan_speckle_ratio": aud["orphan_speckle_ratio"],
+            "flat_cutout_mass_ratio": aud["flat_cutout_mass_ratio"],
+            "gap28": ang["low_angle_gap_ratio_28deg"],
+            "sub_draws": ang["recommended_sub_draws"],
+        },
+        "validation": val_rep,
+        "diagnostics": all_diags,
+        "errors": list(val_rep.get("errors") or []),
+        "warnings": list(aud.get("warnings") or []) + list(val_rep.get("warnings") or []),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }

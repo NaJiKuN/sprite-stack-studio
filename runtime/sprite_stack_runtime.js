@@ -1546,6 +1546,7 @@ function createNormalizedPart(partSpec, images) {
   const imgH = refImg ? refImg.naturalHeight || refImg.height : sliceH;
 
   const atlas = partSpec.atlas || null;
+  const zRemapLut = Array.isArray(atlas?.z_remap_lut) ? atlas.z_remap_lut : null;
   const gridCols = Math.max(1, Number(atlas?.cols ?? partSpec.grid_cols ?? 1));
   const gridRows = Math.max(1, Number(atlas?.rows ?? partSpec.grid_rows ?? 1));
   const cellPad = Math.max(0, Number(atlas?.cell_padding ?? partSpec.cell_padding ?? 0));
@@ -1650,6 +1651,7 @@ function createNormalizedPart(partSpec, images) {
     ],
     gridCols,
     gridRows,
+    zRemapLut,
     cellPadding: cellPad,
     geom,
     colorImg: colorImg || null,
@@ -3448,8 +3450,9 @@ export class SpriteStackRenderer {
         if (localZ < 0 || localZ >= entry.slicesPerFrame) continue;
 
         const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
-        const col = atlasSliceIdx % part.gridCols;
-        const row = Math.floor(atlasSliceIdx / part.gridCols);
+        const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
+        const col = physIdx % part.gridCols;
+        const row = Math.floor(physIdx / part.gridCols);
         const sxAtlas = part.geom.originX + col * part.geom.strideX;
         const syAtlas = part.geom.originY + row * part.geom.strideY;
         const bx = bufCx + entry.rx;
@@ -3534,8 +3537,9 @@ export class SpriteStackRenderer {
             if (localZ < 0 || localZ >= entry.slicesPerFrame) continue;
 
             const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
-            const col = atlasSliceIdx % part.gridCols;
-            const row = Math.floor(atlasSliceIdx / part.gridCols);
+            const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
+            const col = physIdx % part.gridCols;
+            const row = Math.floor(physIdx / part.gridCols);
             const sxAtlas = part.geom.originX + col * part.geom.strideX;
             const syAtlas = part.geom.originY + row * part.geom.strideY;
             const bx = bufCx + entry.rx;
@@ -3691,8 +3695,9 @@ export class SpriteStackRenderer {
         if (localZ < 0 || localZ >= entry.slicesPerFrame) continue;
 
         const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
-        const col = atlasSliceIdx % part.gridCols;
-        const row = Math.floor(atlasSliceIdx / part.gridCols);
+        const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
+        const col = physIdx % part.gridCols;
+        const row = Math.floor(physIdx / part.gridCols);
         const sxAtlas = part.geom.originX + col * part.geom.strideX;
         const syAtlas = part.geom.originY + row * part.geom.strideY;
 
@@ -3820,8 +3825,9 @@ export class SpriteStackRenderer {
     let lastDrawY = NaN;
     for (let localZ = 0; localZ < entry.slicesPerFrame; localZ++) {
       const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
-      const col = atlasSliceIdx % part.gridCols;
-      const row = Math.floor(atlasSliceIdx / part.gridCols);
+      const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
+      const col = physIdx % part.gridCols;
+      const row = Math.floor(physIdx / part.gridCols);
       const sxAtlas = part.geom.originX + col * part.geom.strideX;
       const syAtlas = part.geom.originY + row * part.geom.strideY;
 
@@ -3912,8 +3918,9 @@ export class SpriteStackRenderer {
     for (let localZ = 0; localZ < entry.slicesPerFrame; localZ++) {
       const zY = localZ * nativeStep;
       const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
-      const col = atlasSliceIdx % part.gridCols;
-      const row = Math.floor(atlasSliceIdx / part.gridCols);
+      const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
+      const col = physIdx % part.gridCols;
+      const row = Math.floor(physIdx / part.gridCols);
       const sxAtlas = part.geom.originX + col * part.geom.strideX;
       const syAtlas = part.geom.originY + row * part.geom.strideY;
 
@@ -3961,8 +3968,9 @@ export class SpriteStackRenderer {
       for (let localZ = 0; localZ < entry.slicesPerFrame; localZ += 2) {
         const zY = localZ * nativeStep;
         const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
-        const col = atlasSliceIdx % part.gridCols;
-        const row = Math.floor(atlasSliceIdx / part.gridCols);
+        const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
+        const col = physIdx % part.gridCols;
+        const row = Math.floor(physIdx / part.gridCols);
         const sxAtlas = part.geom.originX + col * part.geom.strideX;
         const syAtlas = part.geom.originY + row * part.geom.strideY;
         const drawY = crisp ? Math.round(bufCy - zY) : bufCy - zY;
