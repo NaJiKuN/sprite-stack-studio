@@ -25,6 +25,9 @@ from .security import (
     STUDIO_ROOT,
     close_uploads,
     parse_bool_field,
+    parse_float_field,
+    parse_int_field,
+    parse_json_field,
     parse_json_or_form,
     pil_to_data_url,
     safe_resolve_path,
@@ -93,25 +96,33 @@ async def api_v2_maps_generate(request: Request) -> dict[str, Any]:
     if biome not in engine_map.BIOME_CONFIGS:
         raise HTTPException(status_code=400, detail=f"Unsupported biome '{raw_biome}' (expected {sorted(engine_map.BIOME_CONFIGS)})")
 
-    players = int(body.get("players", 2))
-    seed = int(body.get("seed", 42))
-    grid_w = int(body.get("grid_w", 129))
-    grid_d = int(body.get("grid_d", grid_w))
-    cell_size = float(body.get("cell_size", 8.0))
-    splat_size = int(body.get("splat_size", 128))
+    players = parse_int_field(body.get("players"), "players", 2, min_val=2, max_val=8)
+    seed = parse_int_field(body.get("seed"), "seed", 42)
+    grid_w = parse_int_field(body.get("grid_w"), "grid_w", 129, min_val=33, max_val=513)
+    if (grid_w % 2) == 0:
+        raise HTTPException(status_code=400, detail=f"Field 'grid_w' must be an odd integer in [33, 513] (got {grid_w})")
+    grid_d = parse_int_field(body.get("grid_d"), "grid_d", grid_w, min_val=33, max_val=513)
+    if (grid_d % 2) == 0:
+        raise HTTPException(status_code=400, detail=f"Field 'grid_d' must be an odd integer in [33, 513] (got {grid_d})")
+    cell_size = parse_float_field(body.get("cell_size"), "cell_size", 8.0, min_val=4.0, max_val=32.0)
+    assert cell_size is not None
+    splat_size = parse_int_field(body.get("splat_size"), "splat_size", 128, min_val=64, max_val=512)
     map_name = sanitize_id(str(body.get("name") or f"{biome}_{players}p"))
 
-    mdata = engine_map.generate_rts_map(
-        name=map_name,
-        biome=biome,
-        players=players,
-        seed=seed,
-        grid_w=grid_w,
-        grid_d=grid_d,
-        cell_size=cell_size,
-        splat_size=splat_size,
-    )
-    val = engine_map.validate_rts_map(mdata)
+    try:
+        mdata = engine_map.generate_rts_map(
+            name=map_name,
+            biome=biome,
+            players=players,
+            seed=seed,
+            grid_w=grid_w,
+            grid_d=grid_d,
+            cell_size=cell_size,
+            splat_size=splat_size,
+        )
+        val = engine_map.validate_rts_map(mdata)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Map generation failed: {exc}") from exc
 
     uid = uuid.uuid4().hex[:8]
     map_filename = f"{map_name}_{uid}.vsmap.json"
@@ -142,20 +153,31 @@ async def api_v2_maps_validate(request: Request) -> dict[str, Any]:
 async def _handle_maps_validate(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
     map_up = files.get("map_file") or files.get("file")
     if map_up is not None:
-        mdata = json.loads((await map_up.read()).decode("utf-8"))
+        raw_bytes = await map_up.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded map file is empty")
+        mdata = parse_json_field(raw_bytes, "map_file")
     elif fields.get("map_path"):
         mp = safe_resolve_path(str(fields["map_path"]), must_exist=True)
-        mdata = engine_map.load_rts_map(mp)
+        try:
+            mdata = engine_map.load_rts_map(mp)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid or unreadable .vsmap.json: {exc}") from exc
     elif isinstance(fields.get("map"), dict):
         mdata = fields["map"]
-    elif isinstance(fields.get("map_json"), str):
-        mdata = json.loads(fields["map_json"])
+    elif fields.get("map_json") is not None:
+        mdata = parse_json_field(fields["map_json"], "map_json")
     elif fields.get("schema") == engine_map.VSMAP_SCHEMA:
         mdata = fields
     else:
         raise HTTPException(status_code=400, detail="Provide 'map', 'map_path', or 'map_file'")
 
-    return engine_map.validate_rts_map(mdata)
+    if not isinstance(mdata, dict):
+        raise HTTPException(status_code=400, detail="Map payload must be a JSON object")
+    try:
+        return engine_map.validate_rts_map(mdata)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid .vsmap.json structure: {exc}") from exc
 
 
 @router.post("/roster/build")
@@ -226,7 +248,12 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
 
     man_up = files.get("manifest_file") or files.get("file")
     if man_up is not None:
-        manifest = json.loads((await man_up.read()).decode("utf-8"))
+        raw_bytes = await man_up.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded roster manifest is empty")
+        manifest = parse_json_field(raw_bytes, "manifest_file")
+        if not isinstance(manifest, dict):
+            raise HTTPException(status_code=400, detail="Roster manifest root must be a JSON object")
     elif fields.get("manifest_path"):
         mp = safe_resolve_path(str(fields["manifest_path"]), must_exist=True)
         try:
@@ -246,8 +273,10 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
         return _enrich_roster_response(res, budget_mode)
     elif isinstance(fields.get("manifest"), dict):
         manifest = dict(fields["manifest"])
-    elif isinstance(fields.get("manifest_json"), str):
-        manifest = json.loads(fields["manifest_json"])
+    elif fields.get("manifest_json") is not None:
+        manifest = parse_json_field(fields["manifest_json"], "manifest_json")
+        if not isinstance(manifest, dict):
+            raise HTTPException(status_code=400, detail="Roster manifest root must be a JSON object")
     elif fields.get("schema") == engine_roster.ROSTER_SCHEMA:
         manifest = dict(fields)
     else:
@@ -256,9 +285,15 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
     budget_mode = _resolve_budget_mode_param(fields, manifest)
     engine_bm = "all_facings" if budget_mode == "global" else budget_mode
 
+    raw_units = manifest.get("units")
+    if raw_units is not None and not isinstance(raw_units, list):
+        raise HTTPException(status_code=400, detail="Roster manifest 'units' must be a list")
+
     # Resolve any relative unit source paths safely against STUDIO_ROOT before building from temp manifest
     resolved_units: list[dict[str, Any]] = []
-    for u in list(manifest.get("units") or []):
+    for idx, u in enumerate(list(raw_units or [])):
+        if not isinstance(u, dict):
+            raise HTTPException(status_code=400, detail=f"Roster manifest units[{idx}] must be an object")
         uc = dict(u)
         src_val = uc.get("source") or uc.get("path")
         if src_val:

@@ -79,7 +79,7 @@ func fire_weapon() -> void:
 
 ### المكونات الأساسية داخل `voxel_path_b/`
 
-| الملف / المجلد | الدور (`v1.5.0 – v1.5.4`) |
+| الملف / المجلد | الدور (`v1.5.0 – v1.5.6`) |
 | :--- | :--- |
 | `LLM_CONTRACT.md` | عقد الـ LLMs المكثّف (`143` سطراً <= `145`: `HARD INVARIANTS`، جداول `Schema`، `[rendering]`، ومثال مشهد عامل). |
 | `VoxelViewportRig.gd` | عقدة الغلاف (`Control`): تدير Dual `SubViewport` بلا تأخر إطار (`EntityID` خطي HDR + `ArtPixel` مثبّت `Texel-Snapped` + `Sharp-Bilinear AA`)، `VoxelOutlineCompositor`، `VoxelPostFXCompositor`، `compute_lockstep_hash()`، `capture_ai_diagnostic_sheet()`، `capture_filmstrip_png()`، `get_gpu_frame_timings()`، و`run_scene_audit()`. |

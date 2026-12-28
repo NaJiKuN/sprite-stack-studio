@@ -1,7 +1,7 @@
 @tool
 extends Control
 
-## VoxelStack Studio v1.5.3 — Canonical Production RTS Starter Root (`RtsGameRoot.gd`)
+## VoxelStack Studio v1.5.6 — Canonical Production RTS Starter Root (`RtsGameRoot.gd`)
 ##
 ## - Loads `maps/skirmish_valley.vsmap.json` FIRST -> passes `water_level_z = terrain.water_level_q10 / 1024.0`
 ##   to `enable_environment()` BEFORE `attach_terrain()` (zero water-level clobber!).
@@ -290,7 +290,7 @@ func _init_asset_loader() -> void:
 	for f_id in match_factions:
 		f_arr.append(str(f_id))
 	var manifests_dir: String = _assets_dir.path_join("match_manifests")
-	asset_loader.call("setup", rig, _assets_dir, sim.faction_db, f_arr, manifests_dir if DirAccess.dir_exists_absolute(manifests_dir) else null, true)
+	asset_loader.call("setup", rig, _assets_dir, sim.faction_db, f_arr, manifests_dir if (DirAccess.open(manifests_dir) != null) else null, true)
 	if sim.is_legacy_mode:
 		for pair in [
 			["trooper", "trooper.vsvox"],
@@ -623,10 +623,62 @@ static func _json_safe_dict(src: Variant) -> Dictionary:
 	return out
 
 
+static func _is_valid_replay_stem(raw_stem: String) -> bool:
+	var n: int = raw_stem.length()
+	if n < 1 or n > 96:
+		return false
+	if raw_stem.contains("..") or raw_stem.contains("/") or raw_stem.contains("\\"):
+		return false
+	for i in range(n):
+		var code: int = raw_stem.unicode_at(i)
+		var ok_char: bool = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 45 or code == 95
+		if not ok_char:
+			return false
+	return true
+
+
+func _validate_replay_meta(meta: Dictionary) -> Dictionary:
+	if meta.is_empty():
+		return {"ok": false, "error": "Empty replay metadata"}
+	var schema_raw: Variant = meta.get("schema", "")
+	if typeof(schema_raw) != TYPE_STRING or str(schema_raw) != "vsreplaymeta/1":
+		return {"ok": false, "error": "Unsupported replay schema"}
+	var mp_raw: Variant = meta.get("map_path", "")
+	if typeof(mp_raw) != TYPE_STRING:
+		return {"ok": false, "error": "Invalid map_path type"}
+	var map_p: String = str(mp_raw)
+	if map_p.is_empty() or map_p.contains("..") or not FileAccess.file_exists(map_p):
+		return {"ok": false, "error": "Missing or invalid map_path: %s" % map_p}
+	var facs_raw: Variant = meta.get("factions", null)
+	if not (facs_raw is Array):
+		return {"ok": false, "error": "Invalid factions array"}
+	var facs: Array = facs_raw as Array
+	if facs.size() < 2 or facs.size() > 3:
+		return {"ok": false, "error": "Invalid faction count: %d" % facs.size()}
+	if sim == null or sim.faction_db == null:
+		return {"ok": false, "error": "Sim faction DB unavailable"}
+	for fv in facs:
+		if typeof(fv) != TYPE_STRING:
+			return {"ok": false, "error": "Non-string faction entry"}
+		var fs: String = str(fv)
+		if not (sim.faction_db.has_faction(fs) or fs == "legacy_skirmish"):
+			return {"ok": false, "error": "Unknown faction: %s" % fs}
+	if not meta.has("sim_tick"):
+		return {"ok": false, "error": "Missing sim_tick"}
+	var st_raw: Variant = meta.get("sim_tick")
+	var st_type: int = typeof(st_raw)
+	if st_type != TYPE_INT and st_type != TYPE_FLOAT:
+		return {"ok": false, "error": "Invalid sim_tick type"}
+	var st_f: float = float(st_raw)
+	if not is_finite(st_f) or st_f != floor(st_f) or st_f < 0.0 or st_f > 1000000.0:
+		return {"ok": false, "error": "sim_tick out of range [0, 1000000]"}
+	return {"ok": true, "error": ""}
+
+
 func _read_replay_meta(stem: String) -> Dictionary:
-	var clean_stem: String = _sanitize_replay_stem(stem, 0)
-	if clean_stem.is_empty():
-		return {"ok": false, "error": "Invalid stem"}
+	if not _is_valid_replay_stem(stem):
+		return {"ok": false, "error": "Invalid replay stem"}
+	var clean_stem: String = stem
 	var abs_dir: String = ProjectSettings.globalize_path(replays_dir)
 	var meta_path: String = abs_dir.path_join(clean_stem + ".meta.json")
 	if not FileAccess.file_exists(meta_path):
@@ -783,9 +835,14 @@ func _build_init_cfg_from_meta(meta: Dictionary) -> Dictionary:
 
 
 func load_saved_snapshot(stem: String) -> Dictionary:
+	if not _is_valid_replay_stem(stem):
+		return {"ok": false, "error": "Invalid replay stem"}
 	var meta: Dictionary = _read_replay_meta(stem)
 	if not bool(meta.get("ok", false)):
 		return meta
+	var mv: Dictionary = _validate_replay_meta(meta)
+	if not bool(mv.get("ok", false)):
+		return mv
 	var clean_stem: String = str(meta["stem"])
 	var abs_dir: String = str(meta["_abs_dir"])
 	var vsrs_path: String = abs_dir.path_join(clean_stem + ".vsrs")
@@ -821,9 +878,14 @@ func load_saved_snapshot(stem: String) -> Dictionary:
 
 
 func play_saved_replay(stem: String) -> Dictionary:
+	if not _is_valid_replay_stem(stem):
+		return {"ok": false, "error": "Invalid replay stem"}
 	var meta: Dictionary = _read_replay_meta(stem)
 	if not bool(meta.get("ok", false)):
 		return meta
+	var mv: Dictionary = _validate_replay_meta(meta)
+	if not bool(mv.get("ok", false)):
+		return mv
 	var clean_stem: String = str(meta["stem"])
 	var abs_dir: String = str(meta["_abs_dir"])
 	var vsrj_path: String = abs_dir.path_join(clean_stem + ".vsrj")
@@ -1240,6 +1302,10 @@ func _unhandled_input(event: InputEvent) -> void:
 	if rig == null or sim == null:
 		return
 	if event is InputEventKey and event.pressed and not event.echo:
+		if get_viewport() != null:
+			var fo: Control = get_viewport().gui_get_focus_owner()
+			if fo is LineEdit or fo is TextEdit:
+				return
 		var ke := event as InputEventKey
 		if ke.keycode == KEY_L:
 			toggle_lobby()

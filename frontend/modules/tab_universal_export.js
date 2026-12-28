@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio v1.5.3 — Universal Exporter Tab
+ * VoxelStack Studio v1.5.6 — Universal Exporter Tab
  * Supports:
  * 1. Spritesheet (+ normal/emissive/depth maps, --godot-res-dir, Loop-Seam Audit badge table)
  * 2. Path A (Tight Rect + Articulated)
@@ -11,8 +11,9 @@ import {
   exportSpritesheet,
   exportPathA,
   exportAseprite,
-  exportSingleHtml
-} from "./api_client.js?v=269";
+  exportSingleHtml,
+  toPngDataUrl
+} from "./api_client.js?v=270";
 
 function esc(val) {
   return String(val ?? "")
@@ -280,7 +281,7 @@ export function initUniversalExportTab(container, ctx = {}) {
         }
         ${
           res.sheet_png_b64
-            ? `<div class="v153-preview-row"><img class="v153-pixel-img v153-sheet-img" src="data:image/png;base64,${res.sheet_png_b64}" alt="Spritesheet Preview" /></div>`
+            ? `<div class="v153-preview-row"><img class="v153-pixel-img v153-sheet-img" src="${toPngDataUrl(res.sheet_png_b64)}" alt="Spritesheet Preview" /></div>`
             : ""
         }
       `;

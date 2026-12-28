@@ -1,7 +1,7 @@
 @tool
 extends Control
 
-## VoxelStack Studio v1.5.3 — Lean Texel-Snapped RTS HUD & Live Tactical Minimap (`RtsHud.gd`)
+## VoxelStack Studio v1.5.6 — Lean Texel-Snapped RTS HUD & Live Tactical Minimap (`RtsHud.gd`)
 
 signal minimap_clicked_vs(world_xy: Vector2)
 signal build_mode_toggled(active: bool)
@@ -67,7 +67,7 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 
 	_status_label = Label.new()
 	_status_label.position = Vector2(14.0, 10.0)
-	_status_label.text = "VoxelStack RTS (v1.5.4) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | F5/F9: Save/Load | F8: Autopilot"
+	_status_label.text = "VoxelStack RTS (v1.5.6) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | L: Lobby | F5/F9: Save/Load | F8: Autopilot"
 	add_child(_status_label)
 
 	_economy_label = Label.new()
@@ -145,6 +145,7 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 	_minimap_rect.offset_right = -14.0
 	_minimap_rect.offset_top = -float(_minimap_sz + 14)
 	_minimap_rect.offset_bottom = -14.0
+	_minimap_rect.mouse_filter = Control.MOUSE_FILTER_STOP
 	_minimap_rect.gui_input.connect(_on_minimap_input)
 	add_child(_minimap_rect)
 
@@ -335,8 +336,10 @@ func _on_minimap_input(event: InputEvent) -> void:
 		_mm_dragging = event.pressed
 		if event.pressed:
 			_emit_minimap_pos(event.position)
+		_minimap_rect.accept_event()
 	elif event is InputEventMouseMotion and _mm_dragging:
 		_emit_minimap_pos(event.position)
+		_minimap_rect.accept_event()
 
 
 func _world_to_minimap(wx: float, wy: float, sz: Vector2) -> Vector2:

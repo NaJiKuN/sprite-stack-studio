@@ -315,24 +315,64 @@ def _import_path_a_metadata_dir(
         img_p = root_dir / img_rel
         if not img_p.is_file():
             return None
+        if sw <= 0 or sh <= 0:
+            raise ValueError(f"Invalid slice_size [{sw}, {sh}] for atlas '{img_rel}': dimensions must be > 0")
         rgba = _load_rgba_u8(img_p)
+        img_h, img_w = int(rgba.shape[0]), int(rgba.shape[1])
         cols = max(1, int(atlas.get("cols", 1)))
         ox0 = int(atlas.get("origin_x", 0))
         oy0 = int(atlas.get("origin_y", 0))
         sx = int(atlas.get("stride_x", sw))
         sy = int(atlas.get("stride_y", sh))
+        if sx <= 0 or sy <= 0:
+            raise ValueError(f"Invalid atlas stride ({sx}, {sy}) for '{img_rel}': stride_x and stride_y must be > 0")
+        cols_fit = max(0, (img_w - ox0 - sw) // sx + 1) if (img_w - ox0) >= sw else 0
+        rows_fit = max(0, (img_h - oy0 - sh) // sy + 1) if (img_h - oy0) >= sh else 0
+        unique_cell_count = min(cols, cols_fit) * rows_fit
+        if atlas.get("unique_slice_count") is not None:
+            declared_unique = int(atlas["unique_slice_count"])
+            if declared_unique <= 0:
+                raise ValueError(f"Invalid unique_slice_count ({declared_unique}) for '{img_rel}': must be > 0")
+            unique_cell_count = min(unique_cell_count, declared_unique)
+        expected_total = int(fc * spf)
         z_lut_raw = atlas.get("z_remap_lut")
-        z_lut = z_lut_raw if isinstance(z_lut_raw, list) and len(z_lut_raw) > 0 else None
+        z_lut: list[int] | None = None
+        if z_lut_raw is not None:
+            if not isinstance(z_lut_raw, list):
+                raise ValueError(f"Invalid z_remap_lut for '{img_rel}': expected list, got {type(z_lut_raw).__name__}")
+            if expected_total > 0:
+                if len(z_lut_raw) != expected_total:
+                    raise ValueError(
+                        f"Invalid z_remap_lut length {len(z_lut_raw)} for '{img_rel}': expected {expected_total}"
+                    )
+            elif len(z_lut_raw) == 0:
+                raise ValueError(f"Invalid z_remap_lut for '{img_rel}': list must not be empty")
+            validated_lut: list[int] = []
+            for pos, entry in enumerate(z_lut_raw):
+                if isinstance(entry, bool) or not isinstance(entry, int):
+                    raise ValueError(
+                        f"Invalid z_remap_lut[{pos}]={entry!r} for '{img_rel}': expected int (not bool)"
+                    )
+                if entry < 0 or entry >= unique_cell_count:
+                    raise ValueError(
+                        f"Invalid z_remap_lut[{pos}]={entry} for '{img_rel}': out of bounds [0, {unique_cell_count})"
+                    )
+                validated_lut.append(entry)
+            z_lut = validated_lut
         out_f: list[np.ndarray] = []
         for f in range(fc):
             slices = []
             for z in range(spf):
                 idx = f * spf + z
-                phys_idx = int(z_lut[idx]) if (z_lut is not None and idx < len(z_lut)) else idx
+                phys_idx = z_lut[idx] if z_lut is not None else idx
                 col = phys_idx % cols
                 row = phys_idx // cols
                 x = ox0 + col * sx
                 y = oy0 + row * sy
+                if x < 0 or y < 0 or x + sw > img_w or y + sh > img_h:
+                    raise ValueError(
+                        f"Atlas cell index {phys_idx} ({x},{y},{sw}x{sh}) out of bounds for '{img_rel}' ({img_w}x{img_h})"
+                    )
                 slices.append(rgba[y : y + sh, x : x + sw, :])
             out_f.append(np.stack(slices, axis=0))
         return out_f

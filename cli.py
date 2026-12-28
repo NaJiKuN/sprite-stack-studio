@@ -893,7 +893,7 @@ def _run_install_sdk(argv: list[str]) -> int:
             for af in sorted(assets_src.iterdir()):
                 if af.is_file() and (af.name.endswith(".vsvox") or af.name.endswith(".vsvox.json")):
                     dst_a = assets_dst / af.name
-                    if not dst_a.exists():
+                    if args.clean or not dst_a.exists():
                         shutil.copy2(af, dst_a)
                         copied.append(f"../assets/{af.name}")
             mm_src = assets_src / "match_manifests"
@@ -903,7 +903,7 @@ def _run_install_sdk(argv: list[str]) -> int:
                 for mf in sorted(mm_src.glob("*.json")):
                     if mf.is_file():
                         dst_m = mm_dst / mf.name
-                        if not dst_m.exists():
+                        if args.clean or not dst_m.exists():
                             shutil.copy2(mf, dst_m)
                             copied.append(f"../assets/match_manifests/{mf.name}")
         proj_file = game_root / "project.godot"

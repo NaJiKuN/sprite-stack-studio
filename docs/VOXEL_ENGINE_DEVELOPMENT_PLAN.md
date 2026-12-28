@@ -2,7 +2,7 @@
 ## استنباط وتحليل معمارية *Tiberian Worlds* وتصميم البنية الهجينة ثنائية الوضع (`Dual-Mode Voxel Engine`)
 
 > **الحالة:** **العقد الهندسي المجمّد وخطة التطوير (`Contract-Freeze v1.0-rc2`)** — تم إغلاق جميع الثغرات الرياضية والفيزيائية والعتادية السبع، وجاهز لـ `Atomic Contract Commit` وبدء خطة المرحلة `0A`.  
-> **نقطة الأساس في المستودع:** `VoxelStack Studio v0.01` (فرع `voxel_engine_development_plan`) — [README.md](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/README.md)  
+> **نقطة الأساس في المستودع:** `VoxelStack Studio v0.01` (فرع `voxel_engine_development_plan`) — [README.md](../README.md)  
 > **النطاق:** استوديو صناعة وخبز الأصول (`engine/` + `frontend/`) + حزمة تشغيل قابلة للدمج (`runtime/` WebGL2 + `adapters/godot/` Godot 4) + بيئة اختبار تفاعلية (`Sandbox`).
 
 ---
@@ -31,14 +31,14 @@
 
 | التكتشر | القناة | البتّات | المحتوى والدلالة |
 | :--- | :---: | :---: | :--- |
-| **`Tex0` (`RGBA8`)** | `R, G, B` | `24` | `Albedo × eff_AO` بفضاء sRGB (حيث `eff_AO = 1.0` للفوكسلات المضيئة `Emissive` تطابقاً مع [maps.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/maps.py#L753-L756)) |
+| **`Tex0` (`RGBA8`)** | `R, G, B` | `24` | `Albedo × eff_AO` بفضاء sRGB (حيث `eff_AO = 1.0` للفوكسلات المضيئة `Emissive` تطابقاً مع [maps.py](../engine/maps.py#L753-L756)) |
 | **`Tex0` (`RGBA8`)** | `A` | `8` | `Height_Lo[7:0]` — البتّات الثمانية الدنيا من الارتفاع المحلي `H12` |
 | **`Tex1` (`RGBA8`)** | `R, G` | `16` | **View-Relative Octahedral Unit Normal** ($\mathbf{N}_{\text{viewRel}} = R_z(\theta_{\text{rel}})\mathbf{N}_{\text{local}}$، `8+8` بت، دقة `< 0.5°` على كامل الكرة) |
 | **`Tex1` (`RGBA8`)** | `B` | `8` | `[7..4]: TeamMask (4-bit, 0..15)` \| `[3..0]: Emissive (4-bit, 0..15)` |
 | **`Tex1` (`RGBA8`)** | `A` | `8` | `[7..4]: MaterialID (4-bit, 0..15)` \| `[3..0]: Height_Hi[11:8]` |
 
 * **ميزة التخزين في الفضاء النسبي للكاميرا (`View-Relative Normal`):** بدلاً من تخزين الـ Normal في فضاء العالم (الذي يبطل `100%` من صفحات الـ `2048² LRU Atlas` عند كل دوران للكاميرا)، تُدوَّر متجهة الشمس $\mathbf{L}_{\text{sun}}$ ومواضع أضواء الـ `Sockets` النشطة (`≤ 32`) عكسياً بزاوية $-\psi_{\text{cam}}$ **مرة واحدة فقط لكل إطار على الـ CPU** قبل رفعها للـ `UBO`. كما يكتب الـ `Live Ray-Marcher` أيضاً $\mathbf{N}_{\text{viewRel}} = R_z(-\psi_{\text{cam}}) R(\mathbf{q}_{\text{world}}) \mathbf{N}_{\text{local}}$. النتيجة: **`0%` إبطال لصفحات الـ Impostor Atlas** (ولخلايا الظل المفهرسة بـ $\theta_{\text{world}} - \text{sunAz}$) عند دوران الكاميرا الحر.
-* **توثيق مقايضة `Emissive 4-bit` مقابل `v0.01`:** في المسار الكلاسيكي `v0.01` (`Path A`) تحمل خريطة `emissive.png` لون إشعاع مستقلاً (`RGB`)، بينما في `Path B (2×RGBA8)` يُخصّص `4-bit` لشدة الإشعاع التي تشعّ نفس لون البكسل `Tex0.RGB` (المعفى من الـ `AO` والتظليل الاتجاهي). ونظراً لأن [maps.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/maps.py#L776) يبني بالفعل `emissive_rgba.rgb = base_rgb * emissive_mask`، فإن **100% من أصول الاستوديو تتطابق تماماً**، مع بقاء `emissive.png` المستقلة متاحةً في `Path A` لمن يرغب في طلاء لون إشعاع مخالف للألبيدو.
+* **توثيق مقايضة `Emissive 4-bit` مقابل `v0.01`:** في المسار الكلاسيكي `v0.01` (`Path A`) تحمل خريطة `emissive.png` لون إشعاع مستقلاً (`RGB`)، بينما في `Path B (2×RGBA8)` يُخصّص `4-bit` لشدة الإشعاع التي تشعّ نفس لون البكسل `Tex0.RGB` (المعفى من الـ `AO` والتظليل الاتجاهي). ونظراً لأن [maps.py](../engine/maps.py#L776) يبني بالفعل `emissive_rgba.rgb = base_rgb * emissive_mask`، فإن **100% من أصول الاستوديو تتطابق تماماً**، مع بقاء `emissive.png` المستقلة متاحةً في `Path A` لمن يرغب في طلاء لون إشعاع مخالف للألبيدو.
 
 **فك الترميز المحمول (`WebGL2 GLSL ES 3.00` و `Godot 4 Shading Language`):**
 ```glsl
@@ -115,7 +115,7 @@ int   material_id  = (meta_a >> 4) & 15;
    $$\mathbf{d}_g = \operatorname{normalize}\!\left(\operatorname{diag}\!\left(1, 1, \frac{1}{\Delta z}\right) \cdot \left(R(\mathbf{q}_w)^{-1}\mathbf{D}_w\right)\right)$$
 2. لأن حقل المسافة $D_\infty(i,j,k) = \min_{(i',j',k')\in S}\max(|i-i'|,|j-j'|,|k-k'|)$ معرّف **حصراً في فضاء الفهارس**، فإنه عند أي خلية هواء $(i,j,k)$ ذات $d = D_\infty \ge 2$ يكون المكعب المستمر الآتي **خالياً برهانياً بنسبة 100%** من أي فوكسل صلب مهما كانت قيمة $\Delta z$ أو زاوية الميلان $\mathbf{q}_w$:
    $$B_{\text{empty}}(i,j,k,d) = [i - d + 1,\; i + d] \times [j - d + 1,\; j + d] \times [k - d + 1,\; k + d]$$
-3. **تصحيح الـ Normal الفيزيائي عند الخبز:** عند حساب `compute_sdf_normals` في [maps.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/maps.py#L64-L98)، يُقسم التدرج الرأسي $g_z$ على $\Delta z$ قبل التطبيع لتصبح المتجهات المحفوظة في `SkinTable` متجهات وحدة فيزيائية حقيقية لا تحتاج تصحيحاً متباين الخواص (`Inverse-Transpose`) داخل شيدر التشغيل.
+3. **تصحيح الـ Normal الفيزيائي عند الخبز:** عند حساب `compute_sdf_normals` في [maps.py](../engine/maps.py#L64-L98)، يُقسم التدرج الرأسي $g_z$ على $\Delta z$ قبل التطبيع لتصبح المتجهات المحفوظة في `SkinTable` متجهات وحدة فيزيائية حقيقية لا تحتاج تصحيحاً متباين الخواص (`Inverse-Transpose`) داخل شيدر التشغيل.
 
 #### 2.2 إلزام `Strict Single-Axis 3D DDA` وقفزة `L∞` الصحيحة (ضد ثغرة `45°` والانزلاق العائم)
 > [!WARNING]
@@ -160,7 +160,7 @@ int   material_id  = (meta_a >> 4) & 15;
 - تمنح هذه الصيغة الواحدة: (1) تطابقاً عمقياً تاماً مع `Live 3D DDA`، (2) إعادة بناء الموضع الثلاثي الأبعاد $\mathbf{p}_w = (X_w, Y_w, Z_w)$ لأضواء الـ `Socket Point Lights`، و (3) الارتفاع العالمي $Z_w = Z_{\text{pivot}} + \Delta z$ لفحص قناع الظلال.
 
 #### 3.2 محوّل العمق والإحداثيات المحايد (5 أسطر لكل محرك)
-* **اصطلاح المحاور الموحد في `.vsvox` (تطابقاً مع [types.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/types.py#L46-L52)):** `+X` يمين، `+Y` أمام/باتجاه الكاميرا، `+Z` أعلى ← التحويل إلى فضاء **Godot 4 (`Y-up`, Right-Handed)** بتبديل واحد ثابت: `(x, y, z)_vsvox → (x, z, y)_godot`.
+* **اصطلاح المحاور الموحد في `.vsvox` (تطابقاً مع [types.py](../engine/types.py#L46-L52)):** `+X` يمين، `+Y` أمام/باتجاه الكاميرا، `+Z` أعلى ← التحويل إلى فضاء **Godot 4 (`Y-up`, Right-Handed)** بتبديل واحد ثابت: `(x, y, z)_vsvox → (x, z, y)_godot`.
 * بفرض مدى عمق الكاميرا $[d_{\text{far}}, d_{\text{near}}]$ ونسبة العمق الخطية $u = \operatorname{clamp}\!\left(\frac{d_{\text{near}} - d_{\text{cam}}}{d_{\text{near}} - d_{\text{far}}},\; 0,\; 1\right)$:
   - **WebGL2 (`OpenGL Standard-Z`, `LESS`):** `gl_FragDepth = u;`
   - **Godot 4.3+ Forward+/Mobile (`Reversed-Z`, `GREATER`):** `DEPTH = 1.0 - u;` (مع كشف تلقائي لـ Compatibility عبر `u_reversed_z`).
@@ -168,7 +168,7 @@ int   material_id  = (meta_a >> 4) & 15;
 #### 3.3 قناع الظلال ثلاثي الأبعاد الموحّد (`Max-Height Shadow Map`)
 لضمان انطباق ظل الطائرات بدقة 1 بكسل فوق المباني المرتفعة ومنع الـ `Self-Shadowing Acne` وهدر الـ Fillrate:
 
-1. **إسقاط بكسل السطح على مستوي الأرض (متوافق إشارياً مع `computeShadowThrowVector` في [sprite_stack_runtime.js](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/runtime/sprite_stack_runtime.js#L2831-L2854)):**
+1. **إسقاط بكسل السطح على مستوي الأرض (متوافق إشارياً مع `computeShadowThrowVector` في [sprite_stack_runtime.js](../runtime/sprite_stack_runtime.js#L2831-L2854)):**
    $$\mathbf{k}_{\text{throw}} = \left(-\frac{l_x}{l_z},\; -\frac{l_y}{l_z}\right), \qquad (X_{\text{proj}}, Y_{\text{proj}}) = (X_w, Y_w) + Z_w \cdot \mathbf{k}_{\text{throw}}$$
    وبالإزاحة الشاشية الأورثوغرافية (بإحداثيات كانفاس `Y-down`، حيث `+Z` للأعلى):
    $$\Delta s_x = Z_w \cdot k_{x,\text{cam}}, \qquad \Delta s_y^{\text{down}} = Z_w \cdot \left(k_{y,\text{cam}}\sin E + \cos E\right)$$
@@ -218,7 +218,7 @@ flowchart LR
 تستخدم كل عقدة في شجرة الأجزاء (`Parent → Child`) دوران **Quaternion** $\mathbf{q}_{\text{local}}$ (مشتق من ترتيب صريح وثابت `Intrinsic Z-Y-X: Yaw(Z) → Pitch(Y) → Roll(X)`):
 $$\mathbf{q}_{\text{world}}^{(c)} = \mathbf{q}_{\text{world}}^{(p)} \otimes \mathbf{q}_{\text{local}}^{(c)}$$
 $$\mathbf{T}_{\text{world}}^{(c)} = \mathbf{T}_{\text{world}}^{(p)} + R(\mathbf{q}_{\text{world}}^{(p)})\,\mathbf{a}_{\text{attach}}^{(c)} + R(\mathbf{q}_{\text{world}}^{(c)})\,\mathbf{r}_{\text{recoil}}^{(c)}$$
-* حيث $\mathbf{r}_{\text{recoil}}^{(c)} = R_z(\theta_{\text{aim}})\cdot(0, -\text{offset\_px}, 0)$ في فضاء الجزء `c` المحلي (بما أن `+Y` للأمام في [SpriteStack2D.gd](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/adapters/godot/SpriteStack2D.gd#L888-L892) و [sprite_stack_runtime.js](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/runtime/sprite_stack_runtime.js#L1031-L1041))؛ فتتحرك السبطانة أو البرج دائماً على طول محورها ثلاثي الأبعاد الحقيقي مهما بلغ التفاف البرج أو ارتفاع السبطانة.
+* حيث $\mathbf{r}_{\text{recoil}}^{(c)} = R_z(\theta_{\text{aim}})\cdot(0, -\text{offset\_px}, 0)$ في فضاء الجزء `c` المحلي (بما أن `+Y` للأمام في [SpriteStack2D.gd](../adapters/godot/SpriteStack2D.gd#L888-L892) و [sprite_stack_runtime.js](../runtime/sprite_stack_runtime.js#L1031-L1041))؛ فتتحرك السبطانة أو البرج دائماً على طول محورها ثلاثي الأبعاد الحقيقي مهما بلغ التفاف البرج أو ارتفاع السبطانة.
 
 #### 4.2 آلة حالة الترقية والتسليم (`IMPOSTOR ↔ RAY_MARCH ↔ HANDBACK_SLEW`)
 ```mermaid
@@ -373,9 +373,9 @@ flowchart LR
    - اجتياز البوابتين **V1** (مطابقة `L∞ DF` ضد Brute-Force بصفر خطأ) و **V2** (`Zero-Tunneling` عند `z_scale ∈ {0.5, 1.0, 2.0}` والزاوية القطرية `45°`)، بالإضافة لاختبار Round-Trip لحاوية `.vsvox`، ودقة Octahedral Normal، وحجم وزمن فك `df_zlib` لمجسم `128×128×96`.
 
 #### المرحلة `0B` — الربط بالاستوديو والـ API والـ CLI (إضافياً بلا كسر لـ `v2.0`)
-1. تحديث [maps.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/maps.py#L64-L98): تمرير `canonical_dz` إلى `compute_sdf_normals` لإنتاج متجهات وحدة فيزيائية حقيقية، وإضافة قناع فرشاة `material` في [project.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/project.py#L46-L56).
-2. تحديث [types.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/types.py)، [exporter.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/exporter.py)، و [pipeline.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/engine/pipeline.py): ترقية `metadata.json` إلى `schema_version = "3.0"` بحقل `"vsvox"` إضافي لا يكسر قارئات `v2.0`.
-3. تحديث [server.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/server.py#L2334-L2595) لتخديم `.vsvox` الحي (مع LRU Cache مرتبط بـ `build_token`) وتحديث [cli.py](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/cli.py) لدعم `--format dual|stack|vsvox` و `--precompute-df auto|on|off`.
+1. تحديث [maps.py](../engine/maps.py#L64-L98): تمرير `canonical_dz` إلى `compute_sdf_normals` لإنتاج متجهات وحدة فيزيائية حقيقية، وإضافة قناع فرشاة `material` في [project.py](../engine/project.py#L46-L56).
+2. تحديث [types.py](../engine/types.py)، [exporter.py](../engine/exporter.py)، و [pipeline.py](../engine/pipeline.py): ترقية `metadata.json` إلى `schema_version = "3.0"` بحقل `"vsvox"` إضافي لا يكسر قارئات `v2.0`.
+3. تحديث [server.py](../server.py#L2334-L2595) لتخديم `.vsvox` الحي (مع LRU Cache مرتبط بـ `build_token`) وتحديث [cli.py](../cli.py) لدعم `--format dual|stack|vsvox` و `--precompute-df auto|on|off`.
 
 ---
 
@@ -425,7 +425,7 @@ flowchart LR
 **الهدف:** نقل العقد المختبر رياضياً إلى Godot 4 Spatial Ortho دون المساس بمحول `SpriteStack2D.gd` الحالي (Path A)، واجتياز البوابتين **V5 و V8**.
 
 1. **فصل نظيف بين المسارين في `adapters/godot/`:**
-   - يبقى [SpriteStack2D.gd](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/adapters/godot/SpriteStack2D.gd) و [sprite_stack.gdshader](file:///root/.gemini/antigravity-cli/worktrees/sprite_stack_studio/voxel_engine_development_plan/adapters/godot/sprite_stack.gdshader) كما هما لمشاريع `Node2D` الخفيفة (`Path A`).
+   - يبقى [SpriteStack2D.gd](../adapters/godot/SpriteStack2D.gd) و [sprite_stack.gdshader](../adapters/godot/sprite_stack.gdshader) كما هما لمشاريع `Node2D` الخفيفة (`Path A`).
    - إضافة وحدة `Path B` في `adapters/godot/voxel_path_b/`:
      - `VsvoxLoader.gd`: قراءة `.vsvox` وفك **`df_zlib`** عبر C++ `PackedByteArray.decompress()` في **`< 5 ms`** (اجتياز **V8** بلا `GDExtension`!) وبناء `ImageTexture3D` (`Image.FORMAT_RG8` / `FORMAT_RGBA8`) + `SkinTable`.
      - `VoxelWorldBatch3D.gd`: تشغيل `Low-Res 1:1 SubViewport` (تطابق `Zero Mixel Pop`)، إدارة `MultiMeshInstance3D` لكل من **Instanced Impostors** و **Instanced OBB Ray-Marching**، `Two-Stage Frustum Culling`، و `Hysteresis / Yaw-Slew`، مع قناع ظلال أرضي + `SubViewport` أورثوغرافي للمُسقِطات المرتفعة يكتب ارتفاعها في **Hardware Z-Buffer (24-bit)** و `Asymmetric Overscan`.

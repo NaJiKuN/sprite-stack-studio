@@ -15,7 +15,7 @@
     "gunship": {
       "rotor_part": "gunship-rotor",
       "rotor_blur": 0.85,
-      "muzzle_socket": "muzzle_0",
+      "muzzle_socket": "wing_l",
       "fire_audio_kind": "laser",
       "env_emitter_type": 2,
       "env_emitter_radius_vox": 36.0
@@ -36,7 +36,7 @@
       "fire_audio_kind": "fire"
     },
     "power_factory": {
-      "muzzle_socket": "muzzle_0",
+      "muzzle_socket": "",
       "fire_audio_kind": "fire"
     },
     "vg_power_plant": {

@@ -24,6 +24,14 @@ const LEGACY_IDS: Array[String] = [
 const LEGACY_PART_RIGS: Array[String] = [
 	"grizzly", "gunship", "mech_walker", "trooper", "hover_skiff", "power_factory",
 ]
+const LEGACY_VSVOX_FILES: Dictionary = {
+	"grizzly": "grizzly_v2.vsvox",
+	"gunship": "gunship.vsvox",
+	"mech_walker": "mech_walker.vsvox",
+	"trooper": "trooper.vsvox",
+	"hover_skiff": "hover_skiff.vsvox",
+	"power_factory": "power_factory_128.vsvox",
+}
 const LEGACY_CLIP_TABLES: Array[String] = ["trooper", "mech_walker"]
 
 var _assert_fn: Callable = Callable()
@@ -241,6 +249,16 @@ func _test_g25_cpu_unique_roster() -> void:
 				var np: String = str(np_raw).strip_edges()
 				_assert_true(part_ids.has(np), "G25-CPU-UNIQUE-ROSTER '%s' no_shadow_parts '%s' missing from .vsvox parts %s" % [aid, np, str(part_ids.keys())])
 
+		var sock_ids: Dictionary = {}
+		var socks_raw: Variant = dec.get("sockets", [])
+		if socks_raw is Array:
+			for s_raw in (socks_raw as Array):
+				if s_raw is Dictionary:
+					sock_ids[str((s_raw as Dictionary).get("id", ""))] = true
+		var mz_sock: String = str(rig_d.get("muzzle_socket", "")).strip_edges()
+		if not mz_sock.is_empty():
+			_assert_true(sock_ids.has(mz_sock), "G25-CPU-UNIQUE-ROSTER '%s' part_rig.muzzle_socket='%s' missing from .vsvox sockets %s" % [aid, mz_sock, str(sock_ids.keys())])
+
 		# Verify clip_tables frame ranges fit within decoded part frames
 		var clips_d: Dictionary = db.get_clip_table(aid)
 		for cname in clips_d.keys():
@@ -250,8 +268,29 @@ func _test_g25_cpu_unique_roster() -> void:
 			_assert_true(c_start >= 0 and c_count >= 1 and (c_start + c_count) <= max_frames, "G25-CPU-UNIQUE-ROSTER '%s' clip '%s' [%d..%d) exceeds max_frames=%d" % [aid, str(cname), c_start, c_start + c_count, max_frames])
 		decoded_ok += 1
 
+	# 4b. Verify legacy part_rigs muzzle_socket parity too (total 36 part_rigs!)
+	var legacy_sock_checked: int = 0
+	for lrig in LEGACY_PART_RIGS:
+		var lfile: String = str(LEGACY_VSVOX_FILES.get(lrig, ""))
+		var lv_p: String = ASSETS_DIR.path_join(lfile)
+		_assert_true(FileAccess.file_exists(lv_p), "G25-CPU-UNIQUE-ROSTER missing legacy binary for socket check: %s" % lv_p)
+		if not FileAccess.file_exists(lv_p):
+			continue
+		var ldec: Dictionary = _VsvoxLoader.load_vsvox(lv_p, false, false)
+		_assert_true(not ldec.is_empty(), "G25-CPU-UNIQUE-ROSTER failed to decode legacy binary: %s" % lv_p)
+		var l_sock_ids: Dictionary = {}
+		var l_socks_raw: Variant = ldec.get("sockets", [])
+		if l_socks_raw is Array:
+			for ls_raw in (l_socks_raw as Array):
+				if ls_raw is Dictionary:
+					l_sock_ids[str((ls_raw as Dictionary).get("id", ""))] = true
+		var l_mz: String = str(db.get_part_rig(lrig).get("muzzle_socket", "")).strip_edges()
+		if not l_mz.is_empty():
+			_assert_true(l_sock_ids.has(l_mz), "G25-CPU-UNIQUE-ROSTER legacy '%s' part_rig.muzzle_socket='%s' missing from .vsvox sockets %s" % [lrig, l_mz, str(l_sock_ids.keys())])
+		legacy_sock_checked += 1
+
 	_VsvoxLoader.clear_cache()
-	print("PASS G25-CPU-UNIQUE-ROSTER: %d/30 unique decoded | 0 legacy/shared | 6 legacy rigs + 2 clip tables | 4 manifests | parts/clips OK" % decoded_ok)
+	print("PASS G25-CPU-UNIQUE-ROSTER: %d/30 unique decoded | %d/6 legacy sockets OK | 0 legacy/shared | 6 legacy rigs + 2 clip tables | 4 manifests | parts/clips OK" % [decoded_ok, legacy_sock_checked])
 
 
 func _test_g25_cpu_lobby_replay() -> void:
@@ -361,6 +400,64 @@ func _test_g25_cpu_lobby_replay() -> void:
 		root_ctrl.sim.step_fixed_tick()
 	var rep_hash: int = root_ctrl.sim.compute_sim_lockstep_hash()
 	_assert_true(rep_hash == expected_hash, "G25-CPU-LOBBY-REPLAY replay hash mismatch (%d != %d)" % [rep_hash, expected_hash])
+
+	# 7b. Negative replay stem, metadata validation & lobby/debug input isolation regressions
+	var valid_vsrs: PackedByteArray = FileAccess.get_file_as_bytes(vsrs_p)
+	var valid_vsrj: PackedByteArray = FileAccess.get_file_as_bytes(vsrj_p)
+	var valid_meta: Dictionary = (JSON.parse_string(FileAccess.get_file_as_string(meta_p)) as Dictionary)
+	var bad_cases: Array[Dictionary] = [
+		{"stem": "evil", "meta": valid_meta.duplicate(true)},
+		{"stem": "empty_meta", "meta": {}},
+		{"stem": "bad_map", "meta": {"schema": "vsreplaymeta/1", "factions": ["vanguard", "synapse"], "map_path": "res://rts_template/maps/no_such_map.vsmap.json", "sim_tick": 5}},
+		{"stem": "dotdot_map", "meta": {"schema": "vsreplaymeta/1", "factions": ["vanguard", "synapse"], "map_path": "res://rts_template/maps/../maps/desert_canyon.vsmap.json", "sim_tick": 5}},
+		{"stem": "bad_facs", "meta": {"schema": "vsreplaymeta/1", "factions": ["bogus_faction", 123], "map_path": DESERT_MAP_PATH, "sim_tick": 5}},
+		{"stem": "neg_tick", "meta": {"schema": "vsreplaymeta/1", "factions": ["vanguard", "synapse"], "map_path": DESERT_MAP_PATH, "sim_tick": -50}},
+		{"stem": "huge_tick", "meta": {"schema": "vsreplaymeta/1", "factions": ["vanguard", "synapse"], "map_path": DESERT_MAP_PATH, "sim_tick": 999999999999}},
+	]
+	for bc in bad_cases:
+		var bs: String = str(bc["stem"])
+		var fm := FileAccess.open(tmp_dir.path_join(bs + ".meta.json"), FileAccess.WRITE)
+		fm.store_string(JSON.stringify(bc["meta"]))
+		fm.close()
+		var fs_w := FileAccess.open(tmp_dir.path_join(bs + ".vsrs"), FileAccess.WRITE)
+		fs_w.store_buffer(valid_vsrs)
+		fs_w.close()
+		var fj_w := FileAccess.open(tmp_dir.path_join(bs + ".vsrj"), FileAccess.WRITE)
+		fj_w.store_buffer(valid_vsrj)
+		fj_w.close()
+
+	# Traversal stem MUST be rejected even when evil.* exists in replays_dir
+	var tr_snap: Dictionary = root_ctrl.load_saved_snapshot("../evil")
+	var tr_rep: Dictionary = root_ctrl.play_saved_replay("../evil")
+	_assert_true(not bool(tr_snap.get("ok", false)) and not bool(tr_rep.get("ok", false)), "G25-CPU-LOBBY-REPLAY traversal stem '../evil' was not rejected")
+
+	for bs_check in ["empty_meta", "bad_map", "dotdot_map", "bad_facs", "neg_tick", "huge_tick"]:
+		var r_snap: Dictionary = root_ctrl.load_saved_snapshot(bs_check)
+		var r_rep: Dictionary = root_ctrl.play_saved_replay(bs_check)
+		_assert_true(not bool(r_snap.get("ok", false)), "G25-CPU-LOBBY-REPLAY load_saved_snapshot('%s') must fail" % bs_check)
+		_assert_true(not bool(r_rep.get("ok", false)), "G25-CPU-LOBBY-REPLAY play_saved_replay('%s') must fail" % bs_check)
+		_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY invalid bundle '%s' mutated active match" % bs_check)
+
+	# Keyboard focus & lobby isolation: KEY_F1 while lobby visible (and KEY_L when inside live SceneTree viewport)
+	root_ctrl.lobby.open_lobby(root_ctrl.list_saved_replays())
+	if root_ctrl.lobby._tabs != null:
+		root_ctrl.lobby._tabs.current_tab = 1
+	root_ctrl.debug_overlay.clear_layers()
+	var ev_f1 := InputEventKey.new()
+	ev_f1.keycode = KEY_F1
+	ev_f1.pressed = true
+	root_ctrl.debug_overlay._unhandled_input(ev_f1)
+	_assert_true(not root_ctrl.debug_overlay.visible, "G25-CPU-LOBBY-REPLAY KEY_F1 opened debug_overlay while lobby was visible")
+	if root_ctrl.is_inside_tree():
+		root_ctrl.lobby._tag_edit.grab_focus()
+		_assert_true(root_ctrl.lobby._tag_edit.has_focus(), "G25-CPU-LOBBY-REPLAY _tag_edit failed to grab focus")
+		var ev_l := InputEventKey.new()
+		ev_l.keycode = KEY_L
+		ev_l.pressed = true
+		root_ctrl._unhandled_input(ev_l)
+		_assert_true(root_ctrl.lobby.visible, "G25-CPU-LOBBY-REPLAY KEY_L closed lobby while _tag_edit had focus")
+		root_ctrl.lobby._tag_edit.release_focus()
+	root_ctrl.lobby.visible = false
 
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)
@@ -594,8 +691,23 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 			_vk_tick = 0
 		return false
 
-	# Phase 3: Render 3 frames with Lobby overlay visible, capture Showcase #2, clean up
+	# Phase 3: Render 3 frames with Lobby overlay visible, verify live focus/input isolation, capture Showcase #2, clean up
 	if _vk_phase == 3:
+		if _vk_tick == 1:
+			_rts_root.debug_overlay.clear_layers()
+			_rts_root.lobby._tag_edit.grab_focus()
+			_assert_true(_rts_root.lobby._tag_edit.has_focus(), "G25-VK-UNIQUE-3FFA _tag_edit failed to grab focus")
+			var ev_l_vk := InputEventKey.new()
+			ev_l_vk.keycode = KEY_L
+			ev_l_vk.pressed = true
+			_rts_root._unhandled_input(ev_l_vk)
+			_assert_true(_rts_root.lobby.visible, "G25-VK-UNIQUE-3FFA KEY_L closed lobby while _tag_edit had focus")
+			var ev_f1_vk := InputEventKey.new()
+			ev_f1_vk.keycode = KEY_F1
+			ev_f1_vk.pressed = true
+			_rts_root.debug_overlay._unhandled_input(ev_f1_vk)
+			_assert_true(not _rts_root.debug_overlay.visible, "G25-VK-UNIQUE-3FFA KEY_F1 opened debug_overlay while lobby was visible")
+			_rts_root.lobby._tag_edit.release_focus()
 		if _vk_tick == 3:
 			var img2: Image = _root_vp.get_texture().get_image()
 			_assert_true(img2 != null and not img2.is_empty(), "G25-VK-UNIQUE-3FFA failed to read lobby viewport image")
