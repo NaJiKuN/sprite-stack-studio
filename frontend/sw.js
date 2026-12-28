@@ -1,35 +1,49 @@
 /* VoxelStack Studio v1.5.6 — Lightweight Network-First PWA Service Worker */
-const CACHE_NAME = "voxelstack-shell-v270";
+const CACHE_NAME = "voxelstack-shell-v271";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/icon-maskable-512.png",
-  "/styles.css?v=270",
-  "/app.js?v=270",
-  "/i18n.js?v=270",
-  "/viewer3d.js?v=270",
-  "/viewer3d_gl.js?v=270",
-  "/editor4view.js?v=270",
-  "/footprint_module.js?v=270",
-  "/kitbash_module.js?v=270",
-  "/palette_module.js?v=270",
-  "/desktop_ux_module.js?v=270",
-  "/atlas_inspector.js?v=270",
-  "/slice_editor.js?v=270",
-  "/material_module.js?v=270",
-  "/modules/api_client.js?v=270",
-  "/modules/tab_csg_ref.js?v=270",
-  "/modules/tab_map_roster.js?v=270",
-  "/modules/tab_universal_export.js?v=270",
-  "/runtime/sprite_stack_runtime.js?v=270"
+  "/styles.css?v=271",
+  "/app.js?v=271",
+  "/i18n.js?v=271",
+  "/viewer3d.js?v=271",
+  "/viewer3d_gl.js?v=271",
+  "/editor4view.js?v=271",
+  "/footprint_module.js?v=271",
+  "/kitbash_module.js?v=271",
+  "/palette_module.js?v=271",
+  "/desktop_ux_module.js?v=271",
+  "/atlas_inspector.js?v=271",
+  "/slice_editor.js?v=271",
+  "/material_module.js?v=271",
+  "/modules/api_client.js?v=271",
+  "/modules/tab_csg_ref.js?v=271",
+  "/modules/tab_map_roster.js?v=271",
+  "/modules/tab_universal_export.js?v=271",
+  "/runtime/sprite_stack_runtime.js?v=271",
+  "/runtime/sprite_stack_runtime.js",
+  "/runtime/vsvox_loader.js?v=271",
+  "/runtime/vsvox_loader.js",
+  "/runtime/voxel_gl_runtime.js?v=271",
+  "/runtime/voxel_atlas_lru.js",
+  "/runtime/shaders/voxel_dda.glsl",
+  "/runtime/shaders/voxel_impostor.glsl",
+  "/runtime/shaders/voxel_post.glsl"
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_URLS).catch(() => {}))
+      .then((cache) =>
+        Promise.all(
+          SHELL_URLS.map((u) =>
+            cache.add(u).catch((err) => console.warn("[sw] precache miss:", u, err))
+          )
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });
@@ -62,6 +76,14 @@ self.addEventListener("fetch", (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((hit) => hit || caches.match("/")))
+      .catch(() =>
+        caches.match(req).then((hit) => {
+          if (hit) return hit;
+          if (req.mode === "navigate") {
+            return caches.match("/").then((shell) => shell || new Response("Offline", { status: 503, statusText: "Offline" }));
+          }
+          return new Response("Offline", { status: 503, statusText: "Offline" });
+        })
+      )
   );
 });

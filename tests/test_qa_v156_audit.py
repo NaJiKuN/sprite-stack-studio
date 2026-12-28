@@ -181,6 +181,236 @@ class TestQaV156Audit(unittest.TestCase):
                     self.assertLess(rgba.shape[0], 32)
                     self.assertLess(rgba.shape[1], 32)
 
+    def test_csg_validate_rejects_nonfinite_and_oversized_bounds(self) -> None:
+        from engine.csg_voxel import compile_csg_spec, csg_validate
+
+        def _base_spec(op: dict[str, object], **part_kw: object) -> dict[str, object]:
+            part: dict[str, object] = {"id": "hull", "parent_id": None, "ops": [op]}
+            part.update(part_kw)
+            return {"schema": "vscsg/2", "asset_id": "bad_csg", "parts": [part]}
+
+        cases = [
+            ("nan_min", _base_spec({"type": "box", "min": [float("nan"), 0, 0], "max": [2, 2, 2]})),
+            ("nan_cyl_radius", _base_spec({"type": "cylinder", "radius": float("nan"), "height": 4})),
+            ("inf_max", _base_spec({"type": "box", "min": [0, 0, 0], "max": [float("inf"), 2, 2]})),
+            ("huge_100k_box", _base_spec({"type": "box", "min": [0, 0, 0], "max": [100000, 100000, 100000]})),
+            ("attach_nan", _base_spec({"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}, attach_xyz=[float("nan"), 0, 0])),
+            ("bool_radius", _base_spec({"type": "cylinder", "radius": True, "height": 4})),
+            ("bad_voxel_size", {**_base_spec({"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}), "voxel_size": 0}),
+            ("huge_voxel_size", {**_base_spec({"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}), "voxel_size": 32}),
+            ("sum_part_overflow", {
+                "schema": "vscsg/2",
+                "asset_id": "wide_csg",
+                "parts": [{
+                    "id": "hull",
+                    "parent_id": None,
+                    "ops": [
+                        {"type": "box", "min": [-200, 0, 0], "max": [-190, 2, 2]},
+                        {"type": "box", "min": [190, 0, 0], "max": [200, 2, 2]},
+                    ],
+                }],
+            }),
+        ]
+        for name, spec in cases:
+            with self.subTest(case=name):
+                res = csg_validate(spec)
+                self.assertFalse(res["ok"], f"Expected ok=False for {name}")
+                self.assertGreater(len(res["errors"]), 0)
+        # Even with strict=False, oversized box raises clean ValueError (never MemoryError/OverflowError)
+        with self.assertRaises(ValueError):
+            compile_csg_spec(_base_spec({"type": "box", "min": [0, 0, 0], "max": [100000, 100000, 100000]}), strict=False)
+        with self.assertRaises(ValueError):
+            compile_csg_spec(_base_spec({"type": "box", "min": [0, 0, 0], "max": [float("inf"), 2, 2]}), strict=False)
+
+    def test_ply_validate_rejects_nonfinite_and_invalid_height(self) -> None:
+        from engine.ply_dsl import ply_validate
+
+        def _ply_spec(layer: dict[str, object], **part_kw: object) -> dict[str, object]:
+            part: dict[str, object] = {"id": "hull", "parent_id": None, "layers": [layer]}
+            part.update(part_kw)
+            return {"schema": "vsply/1", "asset_id": "bad_ply", "parts": [part]}
+
+        cases = [
+            ("height_100000", _ply_spec({"op": "extrude", "rect": [0, 0, 4, 4], "height": 100000})),
+            ("height_zero", _ply_spec({"op": "extrude", "rect": [0, 0, 4, 4], "height": 0})),
+            ("height_negative", _ply_spec({"op": "extrude", "rect": [0, 0, 4, 4], "height": -3})),
+            ("rect_inf", _ply_spec({"op": "extrude", "rect": [0, 0, float("inf"), 4], "height": 2})),
+            ("rect_huge", _ply_spec({"op": "extrude", "rect": [0, 0, 300, 4], "height": 2})),
+            ("attach_nan", _ply_spec({"op": "extrude", "rect": [0, 0, 4, 4], "height": 2}, attach_xyz=[float("nan"), 0, 0])),
+            ("attach_inf", _ply_spec({"op": "extrude", "rect": [0, 0, 4, 4], "height": 2}, attach_xyz=[float("inf"), 0, 0])),
+            ("bool_height", _ply_spec({"op": "extrude", "rect": [0, 0, 4, 4], "height": True})),
+        ]
+        for name, spec in cases:
+            with self.subTest(case=name):
+                res = ply_validate(spec)
+                self.assertFalse(res["ok"], f"Expected ok=False for {name}")
+                self.assertGreater(len(res["errors"]), 0)
+                for d in res["diagnostics"]:
+                    self.assertTrue(bool(d.get("repair_hint")), f"Missing repair_hint in {d}")
+
+    def test_aseprite_importer_rejects_corrupt_chunks_and_zlib(self) -> None:
+        import struct
+        from engine.aseprite_importer import (
+            ASE_FRAME_MAGIC,
+            ASE_MAGIC,
+            CEL_TYPE_COMPRESSED,
+            CHUNK_CEL,
+            _CEL_HDR_FMT,
+            _FRAME_HDR_FMT,
+            _HEADER_FMT,
+            read_aseprite,
+        )
+
+        def _make_ase(chunk_bytes: bytes) -> bytes:
+            frame_sz = 16 + len(chunk_bytes)
+            file_sz = 128 + frame_sz
+            hdr = struct.pack(
+                _HEADER_FMT,
+                file_sz, ASE_MAGIC, 1, 8, 8, 32, 1, 100, 0, 0, 0, b"\x00" * 3,
+                1, 1, 1, 0, 0, 8, 8, b"\x00" * 84,
+            )
+            fhdr = struct.pack(_FRAME_HDR_FMT, frame_sz, ASE_FRAME_MAGIC, 1, 100, b"\x00\x00", 1)
+            return hdr + fhdr + chunk_bytes
+
+        # chunk_sz < 6
+        with self.subTest(case="chunk_sz_lt_6"):
+            bad = _make_ase(struct.pack("<IH", 4, CHUNK_CEL))
+            with self.assertRaises(ValueError):
+                read_aseprite(bad)
+
+        # chunk_sz > frame_end
+        with self.subTest(case="chunk_sz_gt_frame"):
+            bad = _make_ase(struct.pack("<IH", 9999, CHUNK_CEL) + b"\x00" * 4)
+            with self.assertRaises(ValueError):
+                read_aseprite(bad)
+
+        # truncated cel header
+        with self.subTest(case="truncated_cel_header"):
+            bad = _make_ase(struct.pack("<IH", 10, CHUNK_CEL) + b"\x00" * 4)
+            with self.assertRaises(ValueError):
+                read_aseprite(bad)
+
+        # corrupt zlib payload
+        with self.subTest(case="corrupt_zlib_cel"):
+            cel_body = struct.pack(_CEL_HDR_FMT, 0, 0, 0, 255, CEL_TYPE_COMPRESSED, b"\x00" * 7)
+            cel_body += struct.pack("<HH", 2, 2) + b"not-valid-zlib-stream!!!"
+            chunk = struct.pack("<IH", 6 + len(cel_body), CHUNK_CEL) + cel_body
+            with self.assertRaises(ValueError):
+                read_aseprite(_make_ase(chunk))
+
+    def test_roster_builder_validates_duplicates_sources_and_units_schema(self) -> None:
+        from engine.roster_builder import ROSTER_SCHEMA, build_faction_roster
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            out_dir = tmp_dir / "out"
+            mpath = tmp_dir / "roster.json"
+
+            # 1. Duplicate asset_id
+            mpath.write_text(json.dumps({
+                "schema": ROSTER_SCHEMA,
+                "units": [
+                    {"asset_id": "dup_u", "source_type": "vsvox", "source": str(SAMPLE_VSVOX), "require_team_mask": False},
+                    {"asset_id": "dup_u", "source_type": "vsvox", "source": str(SAMPLE_VSVOX), "require_team_mask": False},
+                ],
+            }), encoding="utf-8")
+            rep_dup = build_faction_roster(mpath, out_dir=out_dir, force=True)
+            self.assertFalse(rep_dup["ok"])
+            self.assertTrue(any("Duplicate asset_id" in e for e in rep_dup["errors"]))
+
+            # 2. Directory source (must NOT raise IsADirectoryError)
+            mpath.write_text(json.dumps({
+                "schema": ROSTER_SCHEMA,
+                "units": [
+                    {"asset_id": "dir_u", "source_type": "vsvox", "source": str(tmp_dir), "require_team_mask": False},
+                ],
+            }), encoding="utf-8")
+            rep_dir = build_faction_roster(mpath, out_dir=out_dir, force=True)
+            self.assertFalse(rep_dir["ok"])
+
+            # 3. Missing source
+            mpath.write_text(json.dumps({
+                "schema": ROSTER_SCHEMA,
+                "units": [
+                    {"asset_id": "miss_u", "source_type": "vsvox", "source": str(tmp_dir / "nope.vsvox"), "require_team_mask": False},
+                ],
+            }), encoding="utf-8")
+            rep_miss = build_faction_roster(mpath, out_dir=out_dir, force=True)
+            self.assertFalse(rep_miss["ok"])
+
+            # 4. Invalid units type (not a list)
+            mpath.write_text(json.dumps({
+                "schema": ROSTER_SCHEMA,
+                "units": {"bad": "shape"},
+            }), encoding="utf-8")
+            rep_shape = build_faction_roster(mpath, out_dir=out_dir, force=True)
+            self.assertFalse(rep_shape["ok"])
+
+            # 5. Non-dict entry inside units list
+            mpath.write_text(json.dumps({
+                "schema": ROSTER_SCHEMA,
+                "units": ["not-a-dict"],
+            }), encoding="utf-8")
+            rep_item = build_faction_roster(mpath, out_dir=out_dir, force=True)
+            self.assertFalse(rep_item["ok"])
+
+    def test_spritesheet_exporter_validates_dirs_and_export_scale(self) -> None:
+        from engine.spritesheet_exporter import export_vsvox_spritesheet
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "exp"
+            for bad_dirs in (0, -4, 129, True):
+                with self.subTest(dirs=bad_dirs):
+                    with self.assertRaises(ValueError):
+                        export_vsvox_spritesheet(SAMPLE_VSVOX, out_dir, dirs=bad_dirs)  # type: ignore[arg-type]
+            for bad_scale in (0.0, -1.0, float("inf"), float("nan"), True):
+                with self.subTest(export_scale=bad_scale):
+                    with self.assertRaises(ValueError):
+                        export_vsvox_to_path_a(SAMPLE_VSVOX, out_dir, export_scale=bad_scale)  # type: ignore[arg-type]
+
+    def test_cli_exits_cleanly_without_tracebacks_on_corrupt_inputs(self) -> None:
+        cli_py = str(ROOT / "cli.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            bad_json = tmp_dir / "bad.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            bad_vsvox = tmp_dir / "corrupt.vsvox"
+            bad_vsvox.write_bytes(b"NOT_A_VSVOX_FILE")
+            out_dir = tmp_dir / "out"
+
+            cmds = [
+                ("build-ply", [sys.executable, cli_py, "build-ply", str(bad_json), "--out", str(out_dir)]),
+                ("build-ply-json", [sys.executable, cli_py, "build-ply", str(bad_json), "--out", str(out_dir), "--json"]),
+                ("build-csg", [sys.executable, cli_py, "build-csg", str(bad_json), "--out", str(out_dir)]),
+                ("author-check-json", [sys.executable, cli_py, "author-check", str(bad_json), "--out", str(out_dir)]),
+                ("author-check-vsvox", [sys.executable, cli_py, "author-check", str(bad_vsvox), "--out", str(out_dir)]),
+                ("export-spritesheet", [sys.executable, cli_py, "export-spritesheet", str(bad_vsvox), "--out", str(out_dir)]),
+                ("export-path-a", [sys.executable, cli_py, "export-path-a", str(bad_vsvox), "--out", str(out_dir)]),
+                ("export-single-html", [sys.executable, cli_py, "export-single-html", str(bad_vsvox), "--out", str(tmp_dir / "x.html")]),
+            ]
+            for label, cmd in cmds:
+                with self.subTest(cmd=label):
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 1, f"{label}: rc={res.returncode} out={res.stdout} err={res.stderr}")
+                    combined = res.stdout + res.stderr
+                    self.assertNotIn("Traceback (most recent call last)", combined, f"{label} leaked traceback:\n{combined}")
+
+    def test_maps_generate_handles_exports_dir_outside_studio_root(self) -> None:
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import server
+        import server_routers.maps_roster as maps_roster_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_exports = pathlib.Path(tmp) / "external_exports"
+            ext_exports.mkdir(parents=True, exist_ok=True)
+            with patch.object(maps_roster_mod, "EXPORTS_DIR", ext_exports):
+                client = TestClient(server.app)
+                resp = client.post("/api/v2/maps/generate", json={"biome": "temperate", "players": 2, "seed": 42})
+                self.assertEqual(resp.status_code, 200, resp.text)
+                data = resp.json()
+                self.assertEqual(data["map_rel_path"], pathlib.Path(data["map_path"]).name)
+
 
 if __name__ == "__main__":
     unittest.main()

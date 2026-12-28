@@ -986,8 +986,12 @@ def _run_build_csg(argv: list[str]) -> int:
         return 1
 
     t0 = time.perf_counter()
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    val = engine_csg.csg_validate(spec)
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        val = engine_csg.csg_validate(spec)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] Failed to read CSG spec '{spec_path.name}': {exc}", file=sys.stderr)
+        return 1
     out_dir = Path(args.out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     asset_id = _sanitize_id(args.asset_id or str(spec.get("asset_id") or spec_path.stem))
@@ -1000,7 +1004,11 @@ def _run_build_csg(argv: list[str]) -> int:
             print(f"  - {e}", file=sys.stderr)
         return 2
 
-    bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+    try:
+        bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+    except (ValueError, OSError, EOFError) as exc:
+        print(f"[error] CSG compile failed: {exc}", file=sys.stderr)
+        return 1
     preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
     can_dz = float(bundle["canonical_dz"])
 
@@ -1688,16 +1696,20 @@ def _run_export_spritesheet(argv: list[str]) -> int:
         return 1
     maps_list = [m.strip().lower() for m in str(args.maps or "").split(",") if m.strip()]
     t0 = time.perf_counter()
-    meta = engine_sheet.export_vsvox_spritesheet(
-        vp,
-        args.out,
-        dirs=int(args.dirs),
-        shadow=str(args.shadow),
-        outline=int(args.outline),
-        maps=maps_list,
-        godot_res_dir=str(args.godot_res_dir or ""),
-        asset_id=args.asset_id,
-    )
+    try:
+        meta = engine_sheet.export_vsvox_spritesheet(
+            vp,
+            args.out,
+            dirs=int(args.dirs),
+            shadow=str(args.shadow),
+            outline=int(args.outline),
+            maps=maps_list,
+            godot_res_dir=str(args.godot_res_dir or ""),
+            asset_id=args.asset_id,
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] export-spritesheet failed for '{vp.name}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[export-spritesheet] {vp.name} -> {Path(args.out).resolve() / meta['sheet_file']} "
@@ -1730,17 +1742,21 @@ def _run_export_path_a(argv: list[str]) -> int:
         print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
         return 1
     scale2x_list: list[float] | None = None
-    if args.scale2x_sizes:
-        scale2x_list = [float(tok.strip()) for tok in str(args.scale2x_sizes).split(",") if tok.strip()]
-    t0 = time.perf_counter()
-    meta = engine_sheet.export_vsvox_to_path_a(
-        vp,
-        args.out,
-        export_scale=float(args.scale),
-        asset_id=args.asset_id,
-        dedup_slices=(not bool(args.no_dedup)),
-        scale2x_sizes=scale2x_list,
-    )
+    try:
+        if args.scale2x_sizes:
+            scale2x_list = [float(tok.strip()) for tok in str(args.scale2x_sizes).split(",") if tok.strip()]
+        t0 = time.perf_counter()
+        meta = engine_sheet.export_vsvox_to_path_a(
+            vp,
+            args.out,
+            export_scale=float(args.scale),
+            asset_id=args.asset_id,
+            dedup_slices=(not bool(args.no_dedup)),
+            scale2x_sizes=scale2x_list,
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] export-path-a failed for '{vp.name}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     var_cnt = len(meta.get("size_variants") or [])
     print(
@@ -1770,22 +1786,36 @@ def _run_build_ply(argv: list[str]) -> int:
         print(f"[error] PLY spec not found: {spec_path}", file=sys.stderr)
         return 1
     t0 = time.perf_counter()
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    val = engine_ply.ply_validate(spec)
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        val = engine_ply.ply_validate(spec)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[error] Failed to read PLY spec '{spec_path.name}': {exc}", file=sys.stderr)
+        return 1
     asset_id = _sanitize_id(args.asset_id or str(spec.get("asset_id") or spec_path.stem))
     if not val["ok"]:
         print(json.dumps({"ok": False, "asset_id": asset_id, "errors": val["errors"], "diagnostics": val["diagnostics"]}, indent=2))
         return 2
 
     preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
-    built = engine_ply.build_vsvox_from_ply(
-        spec,
-        out_dir=args.out,
-        asset_id=asset_id,
-        ao_strength=float(preset.get("ao_strength", 0.35)),
-        drop_floating=bool(args.drop_floating),
-        strict=True,
-    )
+    try:
+        built = engine_ply.build_vsvox_from_ply(
+            spec,
+            out_dir=args.out,
+            asset_id=asset_id,
+            ao_strength=float(preset.get("ao_strength", 0.35)),
+            drop_floating=bool(args.drop_floating),
+            strict=True,
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "asset_id": asset_id, "error": str(exc)}, indent=2))
+        else:
+            print(f"[error] PLY build failed for '{asset_id}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     if args.json:
         print(json.dumps({
@@ -1841,41 +1871,45 @@ def _run_author_check(argv: list[str]) -> int:
     schema_tag = "vsvox"
     build_diags: list[dict[str, Any]] = []
 
-    if src.suffix.lower() == ".json":
-        spec = json.loads(src.read_text(encoding="utf-8"))
-        schema_tag = str(spec.get("schema") or "vscsg/2")
-        aid = _sanitize_id(args.asset_id or str(spec.get("asset_id") or src.stem))
-        if schema_tag == engine_ply.PLY_SCHEMA:
-            val = engine_ply.ply_validate(spec)
-            if not val["ok"]:
-                print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
-                return 2
-            built = engine_ply.build_vsvox_from_ply(
-                spec, out_dir=str(out_dir), asset_id=aid,
-                ao_strength=ao_strength, drop_floating=bool(args.drop_floating), strict=True,
-            )
-            vs_path = Path(built["vsvox_path"])
-            build_diags = list(built["diagnostics"])
+    try:
+        if src.suffix.lower() == ".json":
+            spec = json.loads(src.read_text(encoding="utf-8"))
+            schema_tag = str(spec.get("schema") or "vscsg/2")
+            aid = _sanitize_id(args.asset_id or str(spec.get("asset_id") or src.stem))
+            if schema_tag == engine_ply.PLY_SCHEMA:
+                val = engine_ply.ply_validate(spec)
+                if not val["ok"]:
+                    print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
+                    return 2
+                built = engine_ply.build_vsvox_from_ply(
+                    spec, out_dir=str(out_dir), asset_id=aid,
+                    ao_strength=ao_strength, drop_floating=bool(args.drop_floating), strict=True,
+                )
+                vs_path = Path(built["vsvox_path"])
+                build_diags = list(built["diagnostics"])
+            else:
+                val = engine_csg.csg_validate(spec)
+                if not val["ok"]:
+                    print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
+                    return 2
+                bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+                vs_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+                    bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
+                )
+                vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vs_bytes)
+                engine_vsvox.write_vsvox_manifest(vs_path, vs_bytes)
         else:
-            val = engine_csg.csg_validate(spec)
-            if not val["ok"]:
-                print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
-                return 2
-            bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
-            vs_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
-                bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
-            )
-            vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vs_bytes)
-            engine_vsvox.write_vsvox_manifest(vs_path, vs_bytes)
-    else:
-        aid = _sanitize_id(args.asset_id or src.stem)
-        vs_path = src
+            aid = _sanitize_id(args.asset_id or src.stem)
+            vs_path = src
 
-    # Pass built .vsvox path so look-round evaluates `vsvox_ndotl`
-    lr = engine_inv.render_look_round_strip(
-        str(vs_path), out_dir, yaw_deg=float(args.yaw), elev_deg=args.elev, asset_id=aid,
-    )
-    vr = engine_roster.validate_vsvox_file(vs_path, role=args.role)
+        # Pass built .vsvox path so look-round evaluates `vsvox_ndotl`
+        lr = engine_inv.render_look_round_strip(
+            str(vs_path), out_dir, yaw_deg=float(args.yaw), elev_deg=args.elev, asset_id=aid,
+        )
+        vr = engine_roster.validate_vsvox_file(vs_path, role=args.role)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 1
     aud = lr["audit"]
     ang = aud["angle_audit"]
     all_errs = list(vr.get("errors") or [])
@@ -1994,13 +2028,17 @@ def _run_export_single_html(argv: list[str]) -> int:
         print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
         return 1
     t0 = time.perf_counter()
-    res = engine_html.export_vsvox_single_html(
-        vp,
-        args.out,
-        title=args.title,
-        mode=str(args.mode),
-        turntable_steps=int(args.steps),
-    )
+    try:
+        res = engine_html.export_vsvox_single_html(
+            vp,
+            args.out,
+            title=args.title,
+            mode=str(args.mode),
+            turntable_steps=int(args.steps),
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] export-single-html failed for '{vp.name}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[export-single-html] {vp.name} -> {res['file']} "

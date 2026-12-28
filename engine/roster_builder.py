@@ -886,8 +886,13 @@ def _compile_unit_source(
     src_path = Path(str(src_raw))
     if not src_path.is_absolute():
         src_path = (manifest_dir / src_path).resolve()
-    if not src_path.exists():
-        raise FileNotFoundError(f"Source for unit '{asset_id}' ({src_type}) not found: {src_path}")
+    if src_type == "slices":
+        if not src_raw or not src_path.exists():
+            raise FileNotFoundError(f"Source for unit '{asset_id}' ({src_type}) not found: {src_path}")
+    elif not src_raw or not src_path.is_file():
+        raise FileNotFoundError(
+            f"Source file for unit '{asset_id}' ({src_type}) not found or is a directory: {src_path}"
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     target_vsvox = out_dir / f"{asset_id}.vsvox"
@@ -1231,8 +1236,17 @@ def build_faction_roster(
     elev_deg = float(manifest.get("elev_deg", 42.8))
     sun_el_deg = float(manifest.get("sun_el_deg", 56.5))
     factions = list(manifest.get("factions") or [])
-    units = list(manifest.get("units") or [])
-    effective_budget_mode = _resolve_budget_mode(budget_mode, manifest, units, factions)
+    errors: list[str] = []
+    warnings: list[str] = []
+    raw_units = manifest.get("units")
+    if raw_units is None:
+        units: list[dict[str, Any]] = []
+    elif not isinstance(raw_units, list):
+        errors.append("Roster manifest 'units' must be a list of objects.")
+        units = []
+    else:
+        units = raw_units
+    effective_budget_mode = _resolve_budget_mode(budget_mode, manifest, [u for u in units if isinstance(u, dict)], factions)
 
     cache_path = out_root / CACHE_FILENAME
     cache_data: dict[str, str] = {}
@@ -1244,9 +1258,6 @@ def build_faction_roster(
         except Exception:
             cache_data = {}
 
-    errors: list[str] = []
-    warnings: list[str] = []
-
     # 1. Rival Faction Oklab Separation (`dE >= 0.18`)
     oklab_pairs, oklab_errs = _check_rival_oklab_separation(factions)
     errors.extend(oklab_errs)
@@ -1257,6 +1268,7 @@ def build_faction_roster(
     unit_reports: list[dict[str, Any]] = []
     unit_budget_entries: list[dict[str, Any]] = []
     new_cache: dict[str, str] = {}
+    seen_asset_ids: set[str] = set()
 
     imp_cells_steady_tot: dict[int, int] = {t: 0 for t in SLAB_TIERS}
     imp_cells_peak_tot: dict[int, int] = {t: 0 for t in SLAB_TIERS}
@@ -1265,21 +1277,41 @@ def build_faction_roster(
     total_asset_gpu_bytes = 0
 
     for u in units:
+        if not isinstance(u, dict):
+            errors.append("Roster unit entry must be a JSON object.")
+            continue
         aid = str(u.get("asset_id") or u.get("id") or "").strip()
         if not aid:
             errors.append("Roster unit entry is missing 'asset_id'.")
             continue
+        if aid in seen_asset_ids:
+            errors.append(f"Duplicate asset_id '{aid}' in roster units.")
+            continue
+        seen_asset_ids.add(aid)
         role = str(u.get("role", "any")).lower()
         tier_i = max(1, min(3, int(u.get("tier", 1))))
         faction_s = str(u.get("faction", "neutral"))
-        src_raw = str(u.get("source") or u.get("path") or "")
+        src_type = str(u.get("source_type", "vsvox")).strip().lower()
+        src_raw = str(u.get("source") or u.get("path") or "").strip()
+        if not src_raw:
+            errors.append(f"Unit '{aid}' is missing 'source' path.")
+            continue
         src_path = Path(src_raw)
         if not src_path.is_absolute():
             src_path = (manifest_dir / src_path).resolve()
+        if src_type == "slices":
+            if not src_path.exists():
+                errors.append(f"Unit '{aid}' source not found: {src_path}")
+                continue
+        elif not src_path.is_file():
+            errors.append(
+                f"Unit '{aid}' source must be an existing file (not missing or directory): {src_path}"
+            )
+            continue
 
         # Deterministic SHA-256 cache key (unit config + source bytes)
         cfg_blob = json.dumps(u, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        src_hash = _sha256_path(src_path) if src_path.exists() else "MISSING"
+        src_hash = _sha256_path(src_path) if src_path.is_file() else "DIR"
         unit_hash = hashlib.sha256(cfg_blob + b"|" + src_hash.encode("utf-8")).hexdigest()
         target_vsvox = out_root / f"{aid}.vsvox"
 
@@ -1288,7 +1320,11 @@ def build_faction_roster(
             cached_count += 1
             was_rebuilt = False
         else:
-            target_vsvox, compile_info = _compile_unit_source(u, manifest_dir, out_root, aid)
+            try:
+                target_vsvox, compile_info = _compile_unit_source(u, manifest_dir, out_root, aid)
+            except (ValueError, OSError, json.JSONDecodeError) as exc:
+                errors.append(f"Unit '{aid}' failed to compile: {exc}")
+                continue
             rebuilt_count += 1
             was_rebuilt = True
         new_cache[aid] = unit_hash

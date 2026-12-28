@@ -959,13 +959,34 @@ func load_manifest(path: String) -> Error:
 		push_error("SpriteStack2D: invalid JSON in manifest: %s" % path)
 		return ERR_PARSE_ERROR
 
+	var meta: Dictionary = parsed
+	if str(meta.get("schema", "")).begins_with("vsvox-manifest"):
+		push_error("SpriteStack2D: Path B vsvox-manifest is not supported by Path A load_manifest(): %s" % path)
+		return ERR_INVALID_DATA
+	var raw_parts_check: Variant = meta.get("parts", [])
+	if typeof(raw_parts_check) != TYPE_ARRAY or (raw_parts_check as Array).is_empty():
+		push_error("SpriteStack2D: manifest has no Path A parts array: %s" % path)
+		return ERR_INVALID_DATA
+	var has_slice_atlas_part: bool = false
+	for raw_p_check in (raw_parts_check as Array):
+		if typeof(raw_p_check) != TYPE_DICTIONARY:
+			continue
+		var p_check: Dictionary = raw_p_check
+		var files_check: Variant = p_check.get("files", {})
+		var color_raw: Variant = (files_check as Dictionary).get("color", null) if typeof(files_check) == TYPE_DICTIONARY else null
+		if typeof(color_raw) == TYPE_STRING and not str(color_raw).strip_edges().is_empty():
+			has_slice_atlas_part = true
+			break
+	if not has_slice_atlas_part:
+		push_error("SpriteStack2D: manifest missing Path A slice-atlas files.color entries: %s" % path)
+		return ERR_INVALID_DATA
+
 	_ensure_render_scaffolding()
 	_clear_loaded_asset()
 	_loading_manifest = true
 	manifest_path = path
 	_loading_manifest = false
 
-	var meta: Dictionary = parsed
 	var base_dir: String = path.get_base_dir()
 
 	_asset_id = str(meta.get("asset_id", "stacked_asset"))

@@ -447,6 +447,8 @@ def export_vsvox_spritesheet(
     asset_id: str | None = None,
 ) -> dict[str, Any]:
     """Export a `.vsvox` asset to a multi-direction, multi-clip 2D spritesheet + Godot 4 `.tres` + loop-seam audit."""
+    if not isinstance(dirs, int) or isinstance(dirs, bool) or not (1 <= dirs <= 128):
+        raise ValueError(f"dirs must be an integer in [1, 128] (got {dirs!r}).")
     vp = Path(vsvox_path).expanduser().resolve()
     out_path = Path(out_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
@@ -455,7 +457,7 @@ def export_vsvox_spritesheet(
     aid = _safe_id(asset_id or vp.stem)
     can_dz = max(1e-5, float(dec.get("canonical_dz", 1.0)))
     eff_elev = float(elev_deg if elev_deg is not None else dec.get("default_elev_deg", 42.8))
-    n_dirs = max(1, int(dirs))
+    n_dirs = dirs
     shadow_mode = str(shadow or "projected").strip().lower()
     if shadow_mode not in ("none", "oval", "projected"):
         shadow_mode = "projected"
@@ -781,6 +783,8 @@ def export_vsvox_to_path_a(
     - Scales horizontal `(dx, dy)` by `export_scale` while keeping physical voxel `dz` / `delta_z_px`.
     - Packs `C·N·E·T` atlases with `tight_rects` via `export_asset_bundle()`.
     """
+    if isinstance(export_scale, bool) or not isinstance(export_scale, (int, float)) or not math.isfinite(float(export_scale)) or float(export_scale) <= 0.0:
+        raise ValueError(f"export_scale must be a finite positive number (got {export_scale!r}).")
     vp = Path(vsvox_path).expanduser().resolve()
     out_path = Path(out_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
@@ -789,7 +793,7 @@ def export_vsvox_to_path_a(
     aid = _safe_id(asset_id or vp.stem)
     raw_parts = list(dec.get("parts") or [])
     can_dz = max(1e-5, float(dec.get("canonical_dz", 1.0)))
-    scale = max(0.05, float(export_scale))
+    scale = float(export_scale)
     cw, cd, ch = (max(1, int(v)) for v in dec.get("canonical_size", (16, 16, 16)))
 
     # Cumulative world pivot Z across parent_idx chain (memoized for any part order)

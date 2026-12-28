@@ -7,29 +7,29 @@
  * Plus Unified Layer Assembly, Structural-Sharing Undo/Redo, and Sculta 3D GLB support.
  */
 
-import { getLang, setLang, t } from "./i18n.js?v=270";
-import { SpriteStackViewport } from "./viewer3d.js?v=270";
-import { FourViewInspector } from "./editor4view.js?v=270";
-import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=270";
+import { getLang, setLang, t } from "./i18n.js?v=271";
+import { SpriteStackViewport } from "./viewer3d.js?v=271";
+import { FourViewInspector } from "./editor4view.js?v=271";
+import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=271";
 import {
   renderLayerKitbashControls,
   fetchKitbashItems,
   renderKitbashList,
   stampKitbashItem
-} from "./kitbash_module.js?v=270";
+} from "./kitbash_module.js?v=271";
 import {
   fetchPalettesLibrary,
   initPaletteControls,
   syncPaletteControls
-} from "./palette_module.js?v=270";
-import { initDesktopUx } from "./desktop_ux_module.js?v=270";
-import { createAtlasInspectorController } from "./atlas_inspector.js?v=270";
-import { createSliceEditorController } from "./slice_editor.js?v=270";
-import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=270";
-import { MaterialBrushController } from "./material_module.js?v=270";
-import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=270";
-import { initMapRosterTab } from "./modules/tab_map_roster.js?v=270";
-import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=270";
+} from "./palette_module.js?v=271";
+import { initDesktopUx } from "./desktop_ux_module.js?v=271";
+import { createAtlasInspectorController } from "./atlas_inspector.js?v=271";
+import { createSliceEditorController } from "./slice_editor.js?v=271";
+import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=271";
+import { MaterialBrushController } from "./material_module.js?v=271";
+import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=271";
+import { initMapRosterTab } from "./modules/tab_map_roster.js?v=271";
+import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=271";
 
 let pathBViewport = null;
 let materialBrushCtrl = null;

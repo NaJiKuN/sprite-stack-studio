@@ -801,11 +801,14 @@ func list_saved_replays() -> Array[Dictionary]:
 	while not fn.is_empty():
 		if not da.current_is_dir() and fn.ends_with(".meta.json"):
 			var stem: String = fn.trim_suffix(".meta.json")
+			if not _is_valid_replay_stem(stem):
+				fn = da.get_next()
+				continue
 			var meta_p: String = abs_dir.path_join(fn)
 			var parsed = JSON.parse_string(FileAccess.get_file_as_string(meta_p))
 			if parsed is Dictionary:
 				var d: Dictionary = parsed
-				d["stem"] = str(d.get("stem", stem))
+				d["stem"] = stem
 				d["has_vsrs"] = FileAccess.file_exists(abs_dir.path_join(stem + ".vsrs"))
 				d["has_vsrj"] = FileAccess.file_exists(abs_dir.path_join(stem + ".vsrj"))
 				out.append(d)
@@ -853,6 +856,10 @@ func load_saved_snapshot(stem: String) -> Dictionary:
 		return {"ok": false, "error": "Failed to open VSRS file: %s" % vsrs_path}
 	var vsrs_bytes: PackedByteArray = f_vsrs.get_buffer(f_vsrs.get_length())
 	f_vsrs.close()
+
+	var vsrs_check: Dictionary = _RtsCommandJournal.validate_snapshot_bytes(vsrs_bytes)
+	if not bool(vsrs_check.get("ok", false)):
+		return vsrs_check
 
 	var f_arr: Array[String] = []
 	var mf_raw = meta.get("factions", [])

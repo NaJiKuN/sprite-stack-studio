@@ -210,6 +210,75 @@ def label_connected_components_3d(occ: np.ndarray, connectivity: int = 6) -> tup
     return remap[labels], comp_cnt
 
 
+CSG_MAX_COORD = 512.0
+CSG_MAX_EXTENT = 256.0
+CSG_MAX_AXIS_VOXELS = 256
+CSG_MAX_VOLUME_VOXELS = 256 * 256 * 256
+CSG_MAX_VOXEL_SIZE = 16.0
+
+
+def _check_finite_num(
+    val: Any,
+    label: str,
+    errors: list[str],
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    min_exclusive: bool = False,
+    max_exclusive: bool = False,
+) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
+        errors.append(f"{label} must be a finite number (got {val!r}).")
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        errors.append(f"{label} must be finite (got {val!r}).")
+        return None
+    if min_val is not None:
+        if (f <= min_val) if min_exclusive else (f < min_val):
+            op_s = ">" if min_exclusive else ">="
+            errors.append(f"{label} must be {op_s} {min_val} (got {f}).")
+            return None
+    if max_val is not None:
+        if (f >= max_val) if max_exclusive else (f > max_val):
+            op_s = "<" if max_exclusive else "<="
+            errors.append(f"{label} must be {op_s} {max_val} (got {f}).")
+            return None
+    return f
+
+
+def _check_finite_vec(
+    val: Any,
+    length: int,
+    label: str,
+    errors: list[str],
+    *,
+    max_abs: float | None = CSG_MAX_COORD,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    min_exclusive: bool = False,
+) -> list[float] | None:
+    if not isinstance(val, (list, tuple)) or len(val) < length:
+        errors.append(f"{label} must be an array of {length} finite numbers.")
+        return None
+    out: list[float] = []
+    ok = True
+    for i in range(length):
+        v = _check_finite_num(
+            val[i],
+            f"{label}[{i}]",
+            errors,
+            min_val=min_val if min_val is not None else (-max_abs if max_abs is not None else None),
+            max_val=max_val if max_val is not None else max_abs,
+            min_exclusive=min_exclusive,
+        )
+        if v is None:
+            ok = False
+        else:
+            out.append(v)
+    return out if ok else None
+
+
 def _validate_csg_op(
     op: Any,
     pid: str,
@@ -233,62 +302,137 @@ def _validate_csg_op(
     if mode not in ("add", "subtract"):
         errors.append(f"Part '{pid}' {label} invalid mode '{mode}' (expected 'add' or 'subtract').")
 
+    prefix = f"Part '{pid}' {label} ({otype})"
+
+    # Optional numeric fields shared across primitives
+    if "voxel_size" in op and op["voxel_size"] is not None:
+        _check_finite_num(
+            op["voxel_size"],
+            f"{prefix} voxel_size",
+            errors,
+            min_val=0.0,
+            max_val=CSG_MAX_VOXEL_SIZE,
+            min_exclusive=True,
+        )
+    if "attach_xyz" in op and op["attach_xyz"] is not None:
+        _check_finite_vec(op["attach_xyz"], 3, f"{prefix} attach_xyz", errors, max_abs=CSG_MAX_COORD)
+    if "pivot_xyz" in op and op["pivot_xyz"] is not None:
+        _check_finite_vec(op["pivot_xyz"], 3, f"{prefix} pivot_xyz", errors, max_abs=CSG_MAX_COORD)
+    if "z0" in op and op["z0"] is not None:
+        _check_finite_num(op["z0"], f"{prefix} z0", errors, min_val=-CSG_MAX_COORD, max_val=CSG_MAX_COORD)
+    if "z1" in op and op["z1"] is not None:
+        _check_finite_num(op["z1"], f"{prefix} z1", errors, min_val=-CSG_MAX_COORD, max_val=CSG_MAX_COORD)
+    if "size" in op and op["size"] is not None:
+        sz = op["size"]
+        if isinstance(sz, (list, tuple)):
+            _check_finite_vec(sz, min(3, max(1, len(sz))), f"{prefix} size", errors, max_abs=None, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+        else:
+            _check_finite_num(sz, f"{prefix} size", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+    if "inner_radius" in op and op["inner_radius"] is not None:
+        _check_finite_num(op["inner_radius"], f"{prefix} inner_radius", errors, min_val=0.0, max_val=CSG_MAX_EXTENT)
+    if "points" in op and op["points"] is not None:
+        pts_extra = op["points"]
+        if isinstance(pts_extra, list):
+            for idx_p, pt in enumerate(pts_extra):
+                if isinstance(pt, (list, tuple)):
+                    _check_finite_vec(pt, len(pt), f"{prefix} points[{idx_p}]", errors, max_abs=CSG_MAX_COORD)
+                else:
+                    _check_finite_num(pt, f"{prefix} points[{idx_p}]", errors, min_val=-CSG_MAX_COORD, max_val=CSG_MAX_COORD)
+
     if otype in ("box", "chamfer_box", "wedge"):
         if "min" not in op or "max" not in op:
-            errors.append(f"Part '{pid}' {label} ({otype}) requires 'min' and 'max' [x,y,z].")
+            errors.append(f"{prefix} requires 'min' and 'max' [x,y,z].")
         else:
-            mn = _vec3_f(op["min"])
-            mx = _vec3_f(op["max"])
-            for ax, an in enumerate(("x", "y", "z")):
-                if mn[ax] >= mx[ax]:
-                    errors.append(
-                        f"Part '{pid}' {label} ({otype}) has min.{an}={mn[ax]} >= max.{an}={mx[ax]}; fix so min < max."
-                    )
+            mn = _check_finite_vec(op["min"], 3, f"{prefix} min", errors, max_abs=CSG_MAX_COORD)
+            mx = _check_finite_vec(op["max"], 3, f"{prefix} max", errors, max_abs=CSG_MAX_COORD)
+            if mn is not None and mx is not None:
+                for ax, an in enumerate(("x", "y", "z")):
+                    if mn[ax] >= mx[ax]:
+                        errors.append(
+                            f"{prefix} has min.{an}={mn[ax]} >= max.{an}={mx[ax]}; fix so min < max."
+                        )
+                    elif (mx[ax] - mn[ax]) > CSG_MAX_EXTENT:
+                        errors.append(
+                            f"{prefix} extent along {an} ({mx[ax] - mn[ax]:.1f}) exceeds max {CSG_MAX_EXTENT}."
+                        )
     elif otype == "cylinder":
-        r = float(op.get("radius", 0.0))
-        h = float(op.get("height", 0.0))
-        if r <= 0.0:
-            errors.append(f"Part '{pid}' {label} (cylinder) requires radius > 0 (got {r}).")
-        if h <= 0.0:
-            errors.append(f"Part '{pid}' {label} (cylinder) requires height > 0 (got {h}).")
+        if "center" in op and op["center"] is not None:
+            _check_finite_vec(op["center"], 3, f"{prefix} center", errors, max_abs=CSG_MAX_COORD)
+        _check_finite_num(op.get("radius", 0.0), f"{prefix} radius", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+        _check_finite_num(op.get("height", 0.0), f"{prefix} height", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
         ax = str(op.get("axis", "z")).lower()
         if ax not in ("x", "y", "z"):
-            errors.append(f"Part '{pid}' {label} (cylinder) invalid axis '{ax}'.")
+            errors.append(f"{prefix} invalid axis '{ax}'.")
     elif otype in ("tube", "capsule"):
+        p0 = None
+        p1 = None
         if "p0" not in op or "p1" not in op:
-            errors.append(f"Part '{pid}' {label} ({otype}) requires 'p0' and 'p1' [x,y,z].")
-        r = float(op.get("radius", 0.0))
-        if r <= 0.0:
-            errors.append(f"Part '{pid}' {label} ({otype}) requires radius > 0 (got {r}).")
+            errors.append(f"{prefix} requires 'p0' and 'p1' [x,y,z].")
+        else:
+            p0 = _check_finite_vec(op["p0"], 3, f"{prefix} p0", errors, max_abs=CSG_MAX_COORD)
+            p1 = _check_finite_vec(op["p1"], 3, f"{prefix} p1", errors, max_abs=CSG_MAX_COORD)
+        _check_finite_num(op.get("radius", 0.0), f"{prefix} radius", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+        if p0 is not None and p1 is not None:
+            for ax, an in enumerate(("x", "y", "z")):
+                if abs(p1[ax] - p0[ax]) > CSG_MAX_EXTENT:
+                    errors.append(f"{prefix} span along {an} ({abs(p1[ax] - p0[ax]):.1f}) exceeds max {CSG_MAX_EXTENT}.")
     elif otype == "polygon_extrude":
         pts = op.get("points_2d")
         if not isinstance(pts, list) or len(pts) < 3:
-            errors.append(f"Part '{pid}' {label} (polygon_extrude) requires 'points_2d' with >= 3 vertices.")
-        t0 = float(op.get("t0", 0.0))
-        t1 = float(op.get("t1", 0.0))
-        if t0 >= t1:
-            errors.append(f"Part '{pid}' {label} (polygon_extrude) requires t0 < t1 (got {t0} >= {t1}).")
+            errors.append(f"{prefix} requires 'points_2d' with >= 3 vertices.")
+        else:
+            us: list[float] = []
+            vs: list[float] = []
+            for idx_p, pt in enumerate(pts):
+                vec = _check_finite_vec(pt, 2, f"{prefix} points_2d[{idx_p}]", errors, max_abs=CSG_MAX_COORD)
+                if vec is not None:
+                    us.append(vec[0])
+                    vs.append(vec[1])
+            if us and (max(us) - min(us)) > CSG_MAX_EXTENT:
+                errors.append(f"{prefix} points_2d U span exceeds max {CSG_MAX_EXTENT}.")
+            if vs and (max(vs) - min(vs)) > CSG_MAX_EXTENT:
+                errors.append(f"{prefix} points_2d V span exceeds max {CSG_MAX_EXTENT}.")
+        t0 = _check_finite_num(op.get("t0", 0.0), f"{prefix} t0", errors, min_val=-CSG_MAX_COORD, max_val=CSG_MAX_COORD)
+        t1 = _check_finite_num(op.get("t1", 0.0), f"{prefix} t1", errors, min_val=-CSG_MAX_COORD, max_val=CSG_MAX_COORD)
+        if t0 is not None and t1 is not None:
+            if t0 >= t1:
+                errors.append(f"{prefix} requires t0 < t1 (got {t0} >= {t1}).")
+            elif (t1 - t0) > CSG_MAX_EXTENT:
+                errors.append(f"{prefix} span (t1 - t0 = {t1 - t0:.1f}) exceeds max {CSG_MAX_EXTENT}.")
         ax = str(op.get("axis", "x")).lower()
         if ax not in ("x", "y", "z"):
-            errors.append(f"Part '{pid}' {label} (polygon_extrude) invalid axis '{ax}'.")
+            errors.append(f"{prefix} invalid axis '{ax}'.")
     elif otype in ("sphere", "ellipsoid"):
+        if "center" in op and op["center"] is not None:
+            _check_finite_vec(op["center"], 3, f"{prefix} center", errors, max_abs=CSG_MAX_COORD)
         rad = op.get("radius", 0.0)
         if isinstance(rad, (list, tuple)):
-            if len(rad) < 3 or any(float(v) <= 0.0 for v in rad[:3]):
-                errors.append(f"Part '{pid}' {label} ({otype}) requires 3 positive radii.")
-        elif float(rad) <= 0.0:
-            errors.append(f"Part '{pid}' {label} ({otype}) requires radius > 0.")
+            if len(rad) < 3:
+                errors.append(f"{prefix} requires 3 positive radii.")
+            else:
+                _check_finite_vec(rad, 3, f"{prefix} radius", errors, max_abs=None, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+        else:
+            _check_finite_num(rad, f"{prefix} radius", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
     elif otype == "voxel_list":
         vxs = op.get("voxels")
         if not isinstance(vxs, list) or len(vxs) == 0:
-            errors.append(f"Part '{pid}' {label} (voxel_list) requires non-empty 'voxels' list.")
+            errors.append(f"{prefix} requires non-empty 'voxels' list.")
+        else:
+            vxs_coords: list[list[float]] = []
+            for idx_v, vx in enumerate(vxs):
+                vec = _check_finite_vec(vx, 3, f"{prefix} voxels[{idx_v}]", errors, max_abs=CSG_MAX_COORD)
+                if vec is not None:
+                    vxs_coords.append(vec)
+            if vxs_coords:
+                for ax, an in enumerate(("x", "y", "z")):
+                    vals = [c[ax] for c in vxs_coords]
+                    if (max(vals) - min(vals)) > CSG_MAX_EXTENT:
+                        errors.append(f"{prefix} voxel span along {an} exceeds max {CSG_MAX_EXTENT}.")
     elif otype == "smooth_blend":
-        k_val = float(op.get("k", 2.0))
-        if k_val < 0.0:
-            errors.append(f"Part '{pid}' {label} (smooth_blend) requires k >= 0 (got {k_val}).")
+        _check_finite_num(op.get("k", 2.0), f"{prefix} k", errors, min_val=0.0, max_val=CSG_MAX_EXTENT)
         children = op.get("children")
         if not isinstance(children, list) or len(children) == 0:
-            errors.append(f"Part '{pid}' {label} (smooth_blend) requires non-empty 'children' array.")
+            errors.append(f"{prefix} requires non-empty 'children' array.")
         else:
             child_adds = 0
             sb_allowed = SMOOTH_BLEND_CHILD_TYPES | {"smooth_blend"}
@@ -296,16 +440,24 @@ def _validate_csg_op(
                 if _validate_csg_op(ch, pid, f"{label}.children[{ci}]", errors, warnings, allowed_types=sb_allowed):
                     child_adds += 1
             if child_adds == 0:
-                errors.append(f"Part '{pid}' {label} (smooth_blend) has no 'add' children.")
+                errors.append(f"{prefix} has no 'add' children.")
 
-    if "team" in op and not (0.0 <= float(op["team"]) <= 1.0):
-        warnings.append(f"Part '{pid}' {label} team={op['team']} outside [0, 1]; will clamp.")
-    if "emissive" in op and not (0.0 <= float(op["emissive"]) <= 1.0):
-        warnings.append(f"Part '{pid}' {label} emissive={op['emissive']} outside [0, 1]; will clamp.")
+    if "team" in op:
+        tv = _check_finite_num(op["team"], f"{prefix} team", errors)
+        if tv is not None and not (0.0 <= tv <= 1.0):
+            warnings.append(f"Part '{pid}' {label} team={op['team']} outside [0, 1]; will clamp.")
+    if "emissive" in op:
+        ev = _check_finite_num(op["emissive"], f"{prefix} emissive", errors)
+        if ev is not None and not (0.0 <= ev <= 1.0):
+            warnings.append(f"Part '{pid}' {label} emissive={op['emissive']} outside [0, 1]; will clamp.")
     if "material_id" in op and op["material_id"] is not None:
-        mid = int(op["material_id"])
-        if mid < 0 or mid > 15:
-            errors.append(f"Part '{pid}' {label} material_id={mid} out of [0..15].")
+        raw_mid = op["material_id"]
+        if isinstance(raw_mid, bool) or not isinstance(raw_mid, (int, np.integer)):
+            errors.append(f"{prefix} material_id={raw_mid!r} must be an integer in [0..15].")
+        else:
+            mid = int(raw_mid)
+            if mid < 0 or mid > 15:
+                errors.append(f"Part '{pid}' {label} material_id={mid} out of [0..15].")
 
     return mode == "add"
 
@@ -326,6 +478,10 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
         errors.append(
             f"Unsupported schema '{spec.get('schema')}'. Expected one of {sorted(SUPPORTED_CSG_SCHEMAS)}."
         )
+    if "voxel_size" in spec and spec["voxel_size"] is not None:
+        _check_finite_num(spec["voxel_size"], "Spec voxel_size", errors, min_val=0.0, max_val=CSG_MAX_VOXEL_SIZE, min_exclusive=True)
+    if "canonical_dz" in spec and spec["canonical_dz"] is not None:
+        _check_finite_num(spec["canonical_dz"], "Spec canonical_dz", errors, min_val=0.0, max_val=CSG_MAX_VOXEL_SIZE, min_exclusive=True)
     spec = expand_kitbash_macros(spec)
 
     parts = spec.get("parts")
@@ -354,6 +510,15 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
         if par_s is None:
             root_count += 1
 
+        if "attach_xyz" in p and p["attach_xyz"] is not None:
+            _check_finite_vec(p["attach_xyz"], 3, f"Part '{pid}' attach_xyz", errors, max_abs=CSG_MAX_COORD)
+        if "pivot_xyz" in p and p["pivot_xyz"] is not None:
+            _check_finite_vec(p["pivot_xyz"], 3, f"Part '{pid}' pivot_xyz", errors, max_abs=CSG_MAX_COORD)
+        if "base_yaw_deg" in p and p["base_yaw_deg"] is not None:
+            _check_finite_num(p["base_yaw_deg"], f"Part '{pid}' base_yaw_deg", errors)
+        if "voxel_size" in p and p["voxel_size"] is not None:
+            _check_finite_num(p["voxel_size"], f"Part '{pid}' voxel_size", errors, min_val=0.0, max_val=CSG_MAX_VOXEL_SIZE, min_exclusive=True)
+
         att_mode = str(p.get("attach_mode", "free")).strip().lower()
         if att_mode not in ("free", "roof_locked"):
             warnings.append(f"Part '{pid}' has unknown attach_mode '{att_mode}'; expected 'free' or 'roof_locked'.")
@@ -363,6 +528,7 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"Part '{pid}' must contain a non-empty 'ops' array.")
             continue
 
+        part_err_start = len(errors)
         add_ops = 0
         for oi, op in enumerate(ops):
             if _validate_csg_op(op, pid, f"ops[{oi}]", errors, warnings):
@@ -370,6 +536,28 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
 
         if add_ops == 0:
             errors.append(f"Part '{pid}' has no 'add' operations (would compile empty).")
+        elif len(errors) == part_err_start:
+            # Verify combined part bounding box fits voxel grid caps
+            bx0, by0, bz0 = 1e9, 1e9, 1e9
+            bx1, by1, bz1 = -1e9, -1e9, -1e9
+            for op in ops:
+                if str(op.get("mode", "add")).lower() != "add":
+                    continue
+                x0, x1, y0, y1, z0, z1 = _op_bounds_local(op, bool(op.get("mirror_x", False)))
+                bx0, bx1 = min(bx0, x0), max(bx1, x1)
+                by0, by1 = min(by0, y0), max(by1, y1)
+                bz0, bz1 = min(bz0, z0), max(bz1, z1)
+            if bx1 > bx0:
+                if not all(math.isfinite(v) for v in (bx0, bx1, by0, by1, bz0, bz1)):
+                    errors.append(f"Part '{pid}' bounds are non-finite.")
+                else:
+                    gw = max(1, int(math.ceil(bx1)) - int(math.floor(bx0)))
+                    gd = max(1, int(math.ceil(by1)) - int(math.floor(by0)))
+                    gz = max(1, int(math.ceil(bz1)) - int(math.floor(bz0)))
+                    if max(gw, gd, gz) > CSG_MAX_AXIS_VOXELS or (gw * gd * gz) > CSG_MAX_VOLUME_VOXELS:
+                        errors.append(
+                            f"Part '{pid}' grid bounds ({gw}x{gd}x{gz}) exceed max {CSG_MAX_AXIS_VOXELS} voxels/axis."
+                        )
 
     if root_count == 0:
         errors.append("Hierarchy has no root part (`parent_id: null`).")
@@ -719,6 +907,9 @@ def compile_csg_part(
     if bx1 <= bx0:
         bx0, bx1, by0, by1, bz0, bz1 = -1.0, 1.0, -1.0, 1.0, 0.0, 1.0
 
+    if not all(math.isfinite(v) for v in (bx0, bx1, by0, by1, bz0, bz1)):
+        raise ValueError(f"CSG part '{pid}' produced non-finite bounds.")
+
     ix0 = int(math.floor(bx0))
     ix1 = int(math.ceil(bx1))
     iy0 = int(math.floor(by0))
@@ -729,6 +920,10 @@ def compile_csg_part(
     W = max(1, ix1 - ix0)
     D = max(1, iy1 - iy0)
     Z = max(1, iz1 - iz0)
+    if max(W, D, Z) > CSG_MAX_AXIS_VOXELS or (W * D * Z) > CSG_MAX_VOLUME_VOXELS:
+        raise ValueError(
+            f"CSG part '{pid}' grid size ({W}x{D}x{Z}) exceeds limit ({CSG_MAX_AXIS_VOXELS} voxels/axis)."
+        )
 
     xs = np.arange(W, dtype=np.float32) + np.float32(ix0 + 0.5)
     ys = np.arange(D, dtype=np.float32) + np.float32(iy0 + 0.5)
@@ -1768,6 +1963,9 @@ def _compile_animated_csg_part(
         bx0, bx1, by0, by1, bz0, bz1 = -1.0, 1.0, -1.0, 1.0, 0.0, 1.0
         f0_bz0 = 0.0
 
+    if not all(math.isfinite(v) for v in (bx0, bx1, by0, by1, bz0, bz1)):
+        raise ValueError(f"Animated CSG part '{pid}' produced non-finite bounds.")
+
     ix0 = int(math.floor(bx0))
     ix1 = int(math.ceil(bx1))
     iy0 = int(math.floor(by0))
@@ -1775,6 +1973,10 @@ def _compile_animated_csg_part(
     iz0 = int(math.floor(bz0))
     iz1 = int(math.ceil(bz1))
     W, D, Z = max(1, ix1 - ix0), max(1, iy1 - iy0), max(1, iz1 - iz0)
+    if max(W, D, Z) > CSG_MAX_AXIS_VOXELS or (W * D * Z) > CSG_MAX_VOLUME_VOXELS:
+        raise ValueError(
+            f"Animated CSG part '{pid}' grid size ({W}x{D}x{Z}) exceeds limit ({CSG_MAX_AXIS_VOXELS} voxels/axis)."
+        )
 
     xs = np.arange(W, dtype=np.float32) + np.float32(ix0 + 0.5)
     ys = np.arange(D, dtype=np.float32) + np.float32(iy0 + 0.5)

@@ -338,6 +338,9 @@ func _on_minimap_input(event: InputEvent) -> void:
 			_emit_minimap_pos(event.position)
 		_minimap_rect.accept_event()
 	elif event is InputEventMouseMotion and _mm_dragging:
+		if (event.button_mask & MOUSE_BUTTON_MASK_LEFT) == 0:
+			_mm_dragging = false
+			return
 		_emit_minimap_pos(event.position)
 		_minimap_rect.accept_event()
 

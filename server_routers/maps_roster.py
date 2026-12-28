@@ -129,12 +129,17 @@ async def api_v2_maps_generate(request: Request) -> dict[str, Any]:
     out_path = engine_map.save_rts_map(mdata, EXPORTS_DIR / map_filename)
     preview_b64 = _render_map_preview_b64(mdata)
 
+    try:
+        map_rel_path = out_path.relative_to(STUDIO_ROOT).as_posix()
+    except ValueError:
+        map_rel_path = out_path.name
+
     return {
         "ok": bool(val["ok"]),
         "map": mdata,
         "validation": val,
         "map_path": str(out_path),
-        "map_rel_path": out_path.relative_to(STUDIO_ROOT).as_posix(),
+        "map_rel_path": map_rel_path,
         "download_url": f"/api/download-export/{quote(map_filename)}",
         "preview_png_b64": preview_b64,
         "bytes": out_path.stat().st_size,
