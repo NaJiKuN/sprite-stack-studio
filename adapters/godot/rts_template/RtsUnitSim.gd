@@ -292,7 +292,7 @@ func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}, match_
 		var default_anchors := [
 			{"x_q10": -204800, "y_q10": 65536, "yaw_bam": 0},
 			{"x_q10": 229376, "y_q10": -65536, "yaw_bam": 2048},
-			{"x_q10": 0, "y_q10": 229376, "yaw_bam": 1024},
+			{"x_q10": -294912, "y_q10": -294912, "yaw_bam": 512},
 		]
 		var custom_sp = match_cfg.get("spawn_points", [])
 		for f in range(num_factions):
@@ -445,7 +445,9 @@ func spawn_unit_q10(spec: Dictionary) -> int:
 	var max_hp: int = int(spec.get("max_hp_q10", spec.get("hp_q10", db_spec.get("hp_q10", 327680))))
 	var hp: int = int(spec.get("hp_q10", max_hp))
 	var rally_off_x: int = 49152 if faction == 0 else (-49152 if faction == 1 else 0)
-	var rally_off_y: int = -49152 if faction == 2 else 0
+	var rally_off_y: int = 49152 if faction == 2 else 0
+	var fp_half_val: int = int(spec.get("footprint_half_q10", db_spec.get("footprint_half_q10", 40960 if is_bld else 0)))
+	var min_rng_val: int = int(spec.get("min_range_q10", db_spec.get("min_range_q10", 0)))
 	var u := {
 		"uid": uid,
 		"id": str(spec.get("id", "u_%d" % uid)),
@@ -471,6 +473,8 @@ func spawn_unit_q10(spec: Dictionary) -> int:
 		"speed_q10": int(spec.get("speed_q10", db_spec.get("speed_q10", 0 if is_bld else 32768))),
 		"vision_r_q10": int(spec.get("vision_r_q10", db_spec.get("vision_r_q10", 131072))),
 		"range_r_q10": int(spec.get("range_r_q10", db_spec.get("range_r_q10", 0 if is_bld else 81920))),
+		"min_range_q10": min_rng_val,
+		"footprint_half_q10": fp_half_val,
 		"damage_q10": int(spec.get("damage_q10", db_spec.get("damage_q10", 20480))),
 		"reload_base_ticks": int(spec.get("reload_base_ticks", db_spec.get("reload_base_ticks", 24))),
 		"weapon_type": int(spec.get("weapon_type", db_spec.get("weapon_type", _RtsFactionDB.WEAPON_DIRECT))),
@@ -524,8 +528,11 @@ func spawn_unit_q10(spec: Dictionary) -> int:
 
 	if is_bld:
 		if bool(spec.get("register_bricks", true)):
-			var b_half_q10: int = int(spec.get("footprint_half_q10", db_spec.get("footprint_half_q10", 40960)))
-			flow.add_rect_obstacle_q10(x_q10, y_q10, b_half_q10, b_half_q10, true, 0x01FF) # 9 layers = 72 vox
+			var b_half_q10: int = int(u["footprint_half_q10"])
+			if role_s == "turret":
+				flow.add_rect_obstacle_q10(x_q10, y_q10, b_half_q10, b_half_q10, false, 0)
+			else:
+				flow.add_rect_obstacle_q10(x_q10, y_q10, b_half_q10, b_half_q10, true, 0x01FF) # 9 layers = 72 vox
 		recompute_faction_power_and_tech_q10(faction)
 	return uid
 
@@ -584,13 +591,17 @@ func is_build_cell_valid_q10(cx_q10: int, cy_q10: int) -> bool:
 	return flow.is_build_cell_valid_q10(cx_q10, cy_q10)
 
 
+func is_build_footprint_valid_q10(cx_q10: int, cy_q10: int, half_q10: int) -> bool:
+	return flow.is_build_footprint_valid_q10(cx_q10, cy_q10, half_q10)
+
+
 func place_building_q10(asset_or_spec_id: String, cx_q10: int, cy_q10: int, faction: int = 0) -> int:
-	if not is_build_cell_valid_q10(cx_q10, cy_q10):
-		return -1
 	ensure_faction_db()
 	var arch: String = get_faction_archetype(faction)
 	var bspec: Dictionary = faction_db.get_spec_by_id(arch, asset_or_spec_id)
 	var fp_half: int = int(bspec.get("footprint_half_q10", 40960))
+	if not is_build_footprint_valid_q10(cx_q10, cy_q10, fp_half):
+		return -1
 	var target_z: int = flow.sample_terrain_z_q10(cx_q10, cy_q10)
 	if _terrain_ref != null and _terrain_ref.has_method("flatten_footprint_q10"):
 		var dirty: Rect2i = _terrain_ref.call("flatten_footprint_q10", cx_q10, cy_q10, fp_half, fp_half, target_z, 8192)
@@ -650,6 +661,12 @@ func _rebuild_spatial_buffers_after_snapshot() -> void:
 		for _si in range(n_spans):
 			_span_units.append(PackedInt32Array())
 		_rebuild_vfc_spatial_hash_and_spans()
+	for u in units:
+		var arch_u: String = get_faction_archetype(int(u["faction"]))
+		var sp_u: Dictionary = faction_db.get_spec_by_id(arch_u, str(u.get("spec_id", u["asset_id"])))
+		var is_b: bool = bool(u["is_static_building"])
+		u["footprint_half_q10"] = int(sp_u.get("footprint_half_q10", 40960 if is_b else 0))
+		u["min_range_q10"] = int(sp_u.get("min_range_q10", 0))
 	recompute_all_factions_power_and_tech()
 	pending_audio_events.clear()
 	pending_vfx_events.clear()
@@ -875,10 +892,14 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 				return false
 			var bcost: int = int(bspec["cost_i64"])
 			var cx_q10: int = int(args[1]); var cy_q10: int = int(args[2])
-			if int(credits_i64[faction]) < bcost or not is_build_cell_valid_q10(cx_q10, cy_q10):
+			var fp_half: int = int(bspec.get("footprint_half_q10", 40960))
+			if int(credits_i64[faction]) < bcost or not is_build_footprint_valid_q10(cx_q10, cy_q10, fp_half):
+				return false
+			var placed_uid: int = place_building_q10(str(bspec["spec_id"]), cx_q10, cy_q10, faction)
+			if placed_uid < 0:
 				return false
 			credits_i64[faction] -= bcost
-			return place_building_q10(str(bspec["spec_id"]), cx_q10, cy_q10, faction) >= 0
+			return true
 
 		_RtsCommandJournal.CmdType.CMD_HARVEST:
 			if args.size() < 1:
@@ -925,7 +946,96 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 			detonate_blast_q10(int(args[0]), int(args[1]), int(args[2]), int(args[3]), r_cells, faction)
 			return true
 
+		_RtsCommandJournal.CmdType.CMD_USE_ABILITY:
+			if args.size() < 1:
+				return false
+			var caster_uid: int = int(args[0])
+			var tx_ab: int = int(args[1]) if args.size() >= 2 else -2147483647
+			var ty_ab: int = int(args[2]) if args.size() >= 3 else -2147483647
+			return _execute_ability_q10(faction, caster_uid, tx_ab, ty_ab)
+
 	return false
+
+
+func _execute_ability_q10(faction: int, caster_uid: int, req_tx_q10: int, req_ty_q10: int) -> bool:
+	var caster: Dictionary = _find_unit_by_uid(caster_uid)
+	if caster.is_empty() or not bool(caster["alive"]) or int(caster["faction"]) != faction:
+		return false
+	if int(caster.get("emp_stun_ticks", 0)) > 0:
+		return false
+	if bool(caster.get("requires_power", false)) and is_faction_low_power(faction):
+		return false
+	var ab_id: String = str(caster.get("ability_id", ""))
+	if ab_id.is_empty() or int(caster.get("ability_cd_ticks", 0)) > 0:
+		return false
+	var ab: Dictionary = faction_db.get_ability_spec(ab_id)
+	if ab.is_empty():
+		return false
+	var ux: int = int(caster["x_q10"]); var uy: int = int(caster["y_q10"]); var uz: int = int(caster["z_q10"])
+	var ab_range: int = int(ab.get("range_q10", 0))
+	var tx: int = ux if (ab_range <= 0 or req_tx_q10 == -2147483647) else req_tx_q10
+	var ty: int = uy if (ab_range <= 0 or req_ty_q10 == -2147483647) else req_ty_q10
+	if ab_range > 0:
+		var dx_r: int = tx - ux; var dy_r: int = ty - uy
+		var d2_r: int = dx_r * dx_r + dy_r * dy_r
+		if d2_r > ab_range * ab_range:
+			return false
+	var rad: int = maxi(1024, int(ab.get("radius_q10", 65536)))
+	var rad2: int = rad * rad
+	var dur: int = int(ab.get("duration_ticks", 180))
+	var heal_q10: int = int(ab.get("heal_q10", 0))
+
+	match ab_id:
+		"emp_pulse":
+			for tu in units:
+				if not bool(tu["alive"]) or int(tu["faction"]) == faction:
+					continue
+				if bool(tu["is_static_building"]) and str(tu.get("role", "")) != "turret":
+					continue
+				var dx_e: int = int(tu["x_q10"]) - tx; var dy_e: int = int(tu["y_q10"]) - ty
+				if dx_e * dx_e + dy_e * dy_e <= rad2:
+					tu["emp_stun_ticks"] = maxi(int(tu.get("emp_stun_ticks", 0)), dur)
+					tu["hit_flash_ticks"] = 8
+		"overcharge":
+			for tu in units:
+				if not bool(tu["alive"]) or int(tu["faction"]) != faction:
+					continue
+				var dx_o: int = int(tu["x_q10"]) - tx; var dy_o: int = int(tu["y_q10"]) - ty
+				if dx_o * dx_o + dy_o * dy_o <= rad2:
+					tu["overcharge_ticks"] = maxi(int(tu.get("overcharge_ticks", 0)), dur)
+		"smoke_screen":
+			for tu in units:
+				if not bool(tu["alive"]) or int(tu["faction"]) != faction or bool(tu["is_static_building"]):
+					continue
+				var dx_s: int = int(tu["x_q10"]) - tx; var dy_s: int = int(tu["y_q10"]) - ty
+				if dx_s * dx_s + dy_s * dy_s <= rad2:
+					tu["smoke_ticks"] = maxi(int(tu.get("smoke_ticks", 0)), dur)
+					tu["stealth_on"] = (int(tu["reveal_ticks"]) == 0)
+		"repair_pulse":
+			for tu in units:
+				if not bool(tu["alive"]) or int(tu["faction"]) != faction:
+					continue
+				var dx_h: int = int(tu["x_q10"]) - tx; var dy_h: int = int(tu["y_q10"]) - ty
+				if dx_h * dx_h + dy_h * dy_h <= rad2:
+					tu["hp_q10"] = mini(int(tu["max_hp_q10"]), int(tu["hp_q10"]) + heal_q10)
+					tu["hp"] = float(int(tu["hp_q10"])) / float(Q10)
+		_:
+			return false
+
+	caster["ability_cd_ticks"] = int(ab.get("cooldown_ticks", 300))
+	var az: int = flow.sample_terrain_z_q10(tx, ty) if (tx != ux or ty != uy) else uz
+	pending_vfx_events.append({
+		"kind": str(ab.get("vfx_kind", ab_id)),
+		"faction": faction,
+		"x_q10": tx, "y_q10": ty, "z_q10": az,
+		"radius_q10": rad,
+	})
+	pending_audio_events.append({
+		"kind": str(ab.get("audio_kind", "ability")),
+		"faction": faction,
+		"x_q10": tx, "y_q10": ty,
+	})
+	return true
 
 
 func _find_resource_node(nid: int) -> Dictionary:
@@ -1063,7 +1173,7 @@ func eval_air_strike_damage_q10(air_uid: int, target_uid: int, base_dmg_q10: int
 		return 0
 	var cidx: int = flow.world_to_cell_y(int(tgt["y_q10"])) * flow.cw + flow.world_to_cell_x(int(tgt["x_q10"]))
 	# Overhead stone bridge OR surviving building lintel shields Layer-0 target completely!
-	if int(tgt["layer_id"]) == 0 and (int(flow.roof_cover_u8[cidx]) & 3) != 0:
+	if int(tgt["layer_id"]) == 0 and int(tgt["domain"]) != _RtsFlowField.DOMAIN_AIR and (int(flow.roof_cover_u8[cidx]) & 3) != 0:
 		return 0
 	var air_u: Dictionary = _find_unit_by_uid(air_uid)
 	if not air_u.is_empty():
@@ -1087,9 +1197,19 @@ func refresh_all_vision_now() -> void:
 		var b: int = int(u["uid"]) & 3
 		var gx: int = flow.world_to_cell_x(int(u["x_q10"]))
 		var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
+		var is_solid_bld: bool = (not is_legacy_mode) and bool(u["is_static_building"]) and str(u.get("role", "")) != "turret"
+		var self_skip: int = 0
 		var eye_z: int = int(u["z_q10"]) + (32768 if int(u["domain"]) == _RtsFlowField.DOMAIN_AIR else _RtsFlowField.TURRET_EYE_Q10)
-		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 18)
-		flow.cast_3d_vision_q10(f, b, gx, gy, eye_z, r_cells)
+		if is_solid_bld:
+			var fp_h: int = int(u.get("footprint_half_q10", 40960))
+			var x0c: int = flow.world_to_cell_x(int(u["x_q10"]) - fp_h)
+			var x1c: int = flow.world_to_cell_x(int(u["x_q10"]) + fp_h)
+			var y0c: int = flow.world_to_cell_y(int(u["y_q10"]) - fp_h)
+			var y1c: int = flow.world_to_cell_y(int(u["y_q10"]) + fp_h)
+			self_skip = maxi(maxi(gx - x0c, x1c - gx), maxi(gy - y0c, y1c - gy))
+			eye_z = int(u["z_q10"]) + 32768
+		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 26)
+		flow.cast_3d_vision_q10(f, b, gx, gy, eye_z, r_cells, self_skip)
 	for f in range(num_factions):
 		flow.finalize_vision_masks(f)
 
@@ -1171,15 +1291,29 @@ func step_fixed_tick() -> void:
 		var f: int = int(u["faction"])
 		var gx: int = flow.world_to_cell_x(int(u["x_q10"]))
 		var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
+		var is_solid_bld: bool = (not is_legacy_mode) and bool(u["is_static_building"]) and str(u.get("role", "")) != "turret"
+		var self_skip: int = 0
 		var eye_z: int = int(u["z_q10"]) + (32768 if int(u["domain"]) == _RtsFlowField.DOMAIN_AIR else _RtsFlowField.TURRET_EYE_Q10)
-		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 18)
-		var dk: int = (f << 24) | ((gy >> 1) << 16) | ((gx >> 1) << 8) | ((clampi(eye_z >> 13, 0, 15) << 4) | (r_cells >> 1))
+		if is_solid_bld:
+			var fp_h: int = int(u.get("footprint_half_q10", 40960))
+			var x0c: int = flow.world_to_cell_x(int(u["x_q10"]) - fp_h)
+			var x1c: int = flow.world_to_cell_x(int(u["x_q10"]) + fp_h)
+			var y0c: int = flow.world_to_cell_y(int(u["y_q10"]) - fp_h)
+			var y1c: int = flow.world_to_cell_y(int(u["y_q10"]) + fp_h)
+			self_skip = maxi(maxi(gx - x0c, x1c - gx), maxi(gy - y0c, y1c - gy))
+			eye_z = int(u["z_q10"]) + 32768
+		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 26)
+		var dk: int = ((self_skip & 7) << 28) | (f << 24) | ((gy >> 1) << 16) | ((gx >> 1) << 8) | ((clampi(eye_z >> 13, 0, 15) << 4) | (r_cells >> 1))
 		if _vis_dedup.has(dk):
 			continue
 		_vis_dedup[dk] = true
-		flow.cast_3d_vision_q10(f, cur_bucket, gx, gy, eye_z, r_cells)
+		flow.cast_3d_vision_q10(f, cur_bucket, gx, gy, eye_z, r_cells, self_skip)
 	for f in range(num_factions):
 		flow.finalize_vision_masks(f)
+
+	# 2b. Step active pure-int64 ballistic projectiles (artillery arcs & homing AA missiles)
+	if not projectiles.is_empty():
+		_step_projectiles_q10()
 
 	# 3. Apply live Q10-CBO blast wave damage, suppression, and OPRT-8 impulse (O(1)/unit when active!)
 	if flow.active_blast_count > 0:
@@ -1202,14 +1336,25 @@ func step_fixed_tick() -> void:
 			u["layer_lock_ticks"] = int(u["layer_lock_ticks"]) - 1
 		if int(u["restack_ticks"]) > 0:
 			u["restack_ticks"] = int(u["restack_ticks"]) - 1
+		if int(u.get("ability_cd_ticks", 0)) > 0:
+			u["ability_cd_ticks"] = int(u["ability_cd_ticks"]) - 1
+		if int(u.get("emp_stun_ticks", 0)) > 0:
+			u["emp_stun_ticks"] = int(u["emp_stun_ticks"]) - 1
+		if int(u.get("overcharge_ticks", 0)) > 0:
+			u["overcharge_ticks"] = int(u["overcharge_ticks"]) - 1
+		if int(u.get("smoke_ticks", 0)) > 0:
+			u["smoke_ticks"] = int(u["smoke_ticks"]) - 1
 
 		var is_bld: bool = bool(u["is_static_building"])
 		if is_bld:
 			_step_factory_production_q10(u)
-		else:
+		elif int(u.get("emp_stun_ticks", 0)) <= 0:
 			_step_unit_orders_q10(u)
 			_step_unit_kinematics_q10(ui, u)
 			_step_unit_oprt8_spring_q10(u)
+		else:
+			u["vx_q10"] = 0
+			u["vy_q10"] = 0
 
 		# Q10-VSC shadow concealment & stealth_dither strictly for non-building, non-air units!
 		var dom: int = int(u["domain"])
@@ -1218,7 +1363,8 @@ func step_fixed_tick() -> void:
 			var gy: int = flow.world_to_cell_y(int(u["y_q10"]))
 			var sm: int = int(flow.shadow_mask_u8[flow.flat_node_idx(int(u["layer_id"]), gy * flow.cw + gx)])
 			var need_mask: int = 1 if bool(u.get("use_stealth", false)) else 3
-			u["stealth_on"] = ((sm & need_mask) == need_mask) and (int(u["reveal_ticks"]) == 0)
+			var in_smoke: bool = int(u.get("smoke_ticks", 0)) > 0
+			u["stealth_on"] = (((sm & need_mask) == need_mask) or in_smoke) and (int(u["reveal_ticks"]) == 0)
 		else:
 			u["stealth_on"] = false
 
@@ -1601,6 +1747,184 @@ func _step_unit_oprt8_spring_q10(u: Dictionary) -> void:
 	u["tilt_vp_q10"] = vp; u["tilt_vr_q10"] = vr
 
 
+func _spawn_projectile_q10(spec: Dictionary) -> int:
+	if projectiles.size() >= MAX_PROJECTILES:
+		return -1
+	var pid: int = _next_proj_id
+	_next_proj_id += 1
+	# Strictly the 28 serialized fields in RtsCommandJournal.gd:420-448
+	projectiles.append({
+		"pid": pid,
+		"kind": int(spec.get("kind", 0)),
+		"faction": int(spec.get("faction", 0)),
+		"shooter_uid": int(spec.get("shooter_uid", 0)),
+		"target_uid": int(spec.get("target_uid", -1)),
+		"target_layer": int(spec.get("target_layer", 0)),
+		"x0_q10": int(spec.get("x0_q10", 0)),
+		"y0_q10": int(spec.get("y0_q10", 0)),
+		"z0_q10": int(spec.get("z0_q10", 0)),
+		"tx_q10": int(spec.get("tx_q10", 0)),
+		"ty_q10": int(spec.get("ty_q10", 0)),
+		"tz_q10": int(spec.get("tz_q10", 0)),
+		"x_q10": int(spec.get("x_q10", 0)),
+		"y_q10": int(spec.get("y_q10", 0)),
+		"z_q10": int(spec.get("z_q10", 0)),
+		"vx_q10": int(spec.get("vx_q10", 0)),
+		"vy_q10": int(spec.get("vy_q10", 0)),
+		"vz_q10": int(spec.get("vz_q10", 0)),
+		"speed_q10": int(spec.get("speed_q10", 0)),
+		"arc_h_q10": int(spec.get("arc_h_q10", 0)),
+		"turn_blend_q10": int(spec.get("turn_blend_q10", 256)),
+		"t_elapsed": int(spec.get("t_elapsed", 0)),
+		"t_total": maxi(1, int(spec.get("t_total", 1))),
+		"ttl_ticks": int(spec.get("ttl_ticks", 0)),
+		"damage_q10": int(spec.get("damage_q10", 0)),
+		"splash_r_cells": int(spec.get("splash_r_cells", 0)),
+		"blast_p_q10": int(spec.get("blast_p_q10", 0)),
+		"crater_r_q10": int(spec.get("crater_r_q10", 0)),
+	})
+	return pid
+
+
+func _step_projectiles_q10() -> void:
+	var surviving: Array[Dictionary] = []
+	for pr in projectiles:
+		var kind: int = int(pr["kind"])
+		var fac: int = int(pr["faction"])
+		var t: int = int(pr["t_elapsed"]) + 1
+		pr["t_elapsed"] = t
+		var done: bool = false
+
+		if kind == _RtsFactionDB.WEAPON_ARTILLERY:
+			var t_tot: int = maxi(1, int(pr["t_total"]))
+			var x0: int = int(pr["x0_q10"]); var y0: int = int(pr["y0_q10"]); var z0: int = int(pr["z0_q10"])
+			var tx: int = int(pr["tx_q10"]); var ty: int = int(pr["ty_q10"]); var tz: int = int(pr["tz_q10"])
+			var t_clamp: int = mini(t, t_tot)
+			var t_q10: int = (t_clamp << 10) / t_tot
+			var nx: int = x0 + (((tx - x0) * t_clamp) / t_tot)
+			var ny: int = y0 + (((ty - y0) * t_clamp) / t_tot)
+			var z_lin: int = z0 + (((tz - z0) * t_clamp) / t_tot)
+			var arc_u: int = (t_q10 * (1024 - t_q10)) >> 8
+			var nz: int = z_lin + ((int(pr["arc_h_q10"]) * arc_u) >> 10)
+			var px: int = int(pr["x_q10"]); var py: int = int(pr["y_q10"]); var pz: int = int(pr["z_q10"])
+			pr["vx_q10"] = nx - px
+			pr["vy_q10"] = ny - py
+			pr["vz_q10"] = nz - pz
+			pr["x_q10"] = nx
+			pr["y_q10"] = ny
+			pr["z_q10"] = nz
+
+			var hit: bool = false
+			if t >= t_tot:
+				hit = true
+			elif t > 6 and t < t_tot - 1 and (t % 3) == 0:
+				var c_cur: int = flow.world_to_cell_y(ny) * flow.cw + flow.world_to_cell_x(nx)
+				if nz <= flow.get_cell_top_q10(c_cur):
+					hit = true
+
+			if hit:
+				done = true
+				var ix_q10: int = nx
+				var iy_q10: int = ny
+				var c_hit: int = flow.world_to_cell_y(iy_q10) * flow.cw + flow.world_to_cell_x(ix_q10)
+				var hit_layer: int = 1 if (int(pr["target_layer"]) == 1 and flow.bridge_cell_lut_u16[c_hit] >= 0) else 0
+				var blast_p: int = int(pr["blast_p_q10"])
+				var splash_r: int = maxi(1, int(pr["splash_r_cells"]))
+				if blast_p > 0:
+					detonate_blast_q10(ix_q10, iy_q10, hit_layer, blast_p, splash_r, fac)
+				var crater_r: int = int(pr["crater_r_q10"])
+				if hit_layer == 0 and flow.bridge_cell_lut_u16[c_hit] < 0 and crater_r > 0:
+					stamp_crater_q10(ix_q10, iy_q10, crater_r, 3072, 1024, fac)
+				var t_uid: int = int(pr["target_uid"])
+				if t_uid >= 0:
+					var tgt_a: Dictionary = _find_unit_by_uid(t_uid)
+					if not tgt_a.is_empty() and bool(tgt_a["alive"]) and int(tgt_a["domain"]) != _RtsFlowField.DOMAIN_AIR and int(tgt_a["layer_id"]) == hit_layer:
+						var ddx: int = int(tgt_a["x_q10"]) - ix_q10
+						var ddy: int = int(tgt_a["y_q10"]) - iy_q10
+						var sr_q10: int = splash_r * flow.cell_q10
+						if ddx * ddx + ddy * ddy <= sr_q10 * sr_q10:
+							tgt_a["hp_q10"] = maxi(0, int(tgt_a["hp_q10"]) - int(pr["damage_q10"]))
+							tgt_a["hit_flash_ticks"] = 10
+							if int(tgt_a["hp_q10"]) <= 0:
+								_kill_unit_q10(tgt_a)
+			elif (t & 1) == 0:
+				pending_vfx_events.append({
+					"kind": "projectile_trail", "proj_kind": kind, "faction": fac,
+					"x_q10": nx, "y_q10": ny, "z_q10": nz,
+					"prev_x_q10": nx - int(pr["vx_q10"]), "prev_y_q10": ny - int(pr["vy_q10"]), "prev_z_q10": nz - int(pr["vz_q10"]),
+				})
+
+		elif kind == _RtsFactionDB.WEAPON_AA_HOMING:
+			var ttl: int = int(pr["ttl_ticks"]) - 1
+			pr["ttl_ticks"] = ttl
+			var t_uid_m: int = int(pr["target_uid"])
+			var tgt_m: Dictionary = _find_unit_by_uid(t_uid_m) if t_uid_m >= 0 else {}
+			var tx_m: int = int(pr["tx_q10"]); var ty_m: int = int(pr["ty_q10"]); var tz_m: int = int(pr["tz_q10"])
+			if not tgt_m.is_empty() and bool(tgt_m["alive"]):
+				var sht_m: Dictionary = _find_unit_by_uid(int(pr["shooter_uid"]))
+				var tmask_m: int = int(sht_m.get("target_domains_mask", _RtsFactionDB.DOMAIN_MASK_ALL)) if not sht_m.is_empty() else _RtsFactionDB.DOMAIN_MASK_ALL
+				if (tmask_m & (1 << int(tgt_m["domain"]))) != 0:
+					tx_m = int(tgt_m["x_q10"]); ty_m = int(tgt_m["y_q10"]); tz_m = int(tgt_m["z_q10"]) + 6144
+					pr["tx_q10"] = tx_m; pr["ty_q10"] = ty_m; pr["tz_q10"] = tz_m
+					pr["target_layer"] = int(tgt_m["layer_id"])
+			var xm: int = int(pr["x_q10"]); var ym: int = int(pr["y_q10"]); var zm: int = int(pr["z_q10"])
+			var dxm: int = tx_m - xm; var dym: int = ty_m - ym; var dzm: int = tz_m - zm
+			var d_pre: int = _RtsFlowField.isqrt_i64(dxm * dxm + dym * dym + dzm * dzm)
+			if d_pre <= 10240:
+				done = true
+				_detonate_homing_q10(pr, xm, ym, zm, tgt_m)
+			elif ttl <= 0:
+				done = true
+			else:
+				var spd_m: int = maxi(256, int(pr["speed_q10"]))
+				var d_div: int = maxi(1, d_pre)
+				var dvx: int = (dxm * spd_m) / d_div
+				var dvy: int = (dym * spd_m) / d_div
+				var dvz: int = (dzm * spd_m) / d_div
+				var blend: int = clampi(int(pr["turn_blend_q10"]), 64, 512)
+				var inv_b: int = 1024 - blend
+				var nvx: int = (int(pr["vx_q10"]) * inv_b + dvx * blend) >> 10
+				var nvy: int = (int(pr["vy_q10"]) * inv_b + dvy * blend) >> 10
+				var nvz: int = (int(pr["vz_q10"]) * inv_b + dvz * blend) >> 10
+				var nmag: int = maxi(1, _RtsFlowField.isqrt_i64(nvx * nvx + nvy * nvy + nvz * nvz))
+				nvx = (nvx * spd_m) / nmag
+				nvy = (nvy * spd_m) / nmag
+				nvz = (nvz * spd_m) / nmag
+				var nxm: int = xm + nvx; var nym: int = ym + nvy; var nzm: int = zm + nvz
+				pr["vx_q10"] = nvx; pr["vy_q10"] = nvy; pr["vz_q10"] = nvz
+				pr["x_q10"] = nxm; pr["y_q10"] = nym; pr["z_q10"] = nzm
+				var dx2: int = tx_m - nxm; var dy2: int = ty_m - nym; var dz2: int = tz_m - nzm
+				if _RtsFlowField.isqrt_i64(dx2 * dx2 + dy2 * dy2 + dz2 * dz2) <= 10240:
+					done = true
+					_detonate_homing_q10(pr, nxm, nym, nzm, tgt_m)
+				elif (t & 1) == 0:
+					pending_vfx_events.append({
+						"kind": "projectile_trail", "proj_kind": kind, "faction": fac,
+						"x_q10": nxm, "y_q10": nym, "z_q10": nzm,
+						"prev_x_q10": nxm - nvx, "prev_y_q10": nym - nvy, "prev_z_q10": nzm - nvz,
+					})
+		else:
+			done = true
+
+		if not done:
+			surviving.append(pr)
+	projectiles = surviving
+
+
+func _detonate_homing_q10(pr: Dictionary, ix_q10: int, iy_q10: int, iz_q10: int, tgt_m: Dictionary) -> void:
+	var fac: int = int(pr["faction"])
+	if not tgt_m.is_empty() and bool(tgt_m["alive"]):
+		tgt_m["hp_q10"] = maxi(0, int(tgt_m["hp_q10"]) - int(pr["damage_q10"]))
+		tgt_m["hit_flash_ticks"] = 8
+		pending_audio_events.append({"kind": "hit", "faction": int(tgt_m["faction"]), "x_q10": int(tgt_m["x_q10"]), "y_q10": int(tgt_m["y_q10"])})
+		if int(tgt_m["hp_q10"]) <= 0:
+			_kill_unit_q10(tgt_m)
+	pending_vfx_events.append({
+		"kind": "shockwave", "x_q10": ix_q10, "y_q10": iy_q10, "z_q10": iz_q10,
+		"radius_q10": 14336, "faction": fac,
+	})
+
+
 func _try_fire_unit_q10(u: Dictionary) -> bool:
 	var my_f: int = int(u["faction"])
 	if bool(u.get("requires_power", false)) and is_faction_low_power(my_f):
@@ -1610,11 +1934,15 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 	var ux: int = int(u["x_q10"]); var uy: int = int(u["y_q10"]); var uz: int = int(u["z_q10"])
 	var rr: int = int(u["range_r_q10"])
 	var rr2: int = rr * rr
+	var min_r: int = int(u.get("min_range_q10", 0))
+	var min_r2: int = min_r * min_r
+	var wtype: int = int(u.get("weapon_type", _RtsFactionDB.WEAPON_DIRECT))
+	var exempt_det: bool = (wtype == _RtsFactionDB.WEAPON_ARTILLERY or wtype == _RtsFactionDB.WEAPON_AA_HOMING)
 	var tgt_mask: int = int(u.get("target_domains_mask", _RtsFactionDB.DOMAIN_MASK_ALL))
 	var best_tgt: Dictionary = {}
 	var best_score: int = 2147483647
 	var ux_c: int = flow.world_to_cell_x(ux); var uy_c: int = flow.world_to_cell_y(uy)
-	var r_cells: int = clampi(rr / flow.cell_q10 + 1, 2, 12)
+	var r_cells: int = clampi(rr / flow.cell_q10 + 1, 2, 24)
 	var is_air: bool = int(u["domain"]) == _RtsFlowField.DOMAIN_AIR
 
 	# Scan enemies strictly via O(1) Intrusive Spatial Hash `_cell_head_i16` over `[ux_c - r_cells .. ux_c + r_cells]`!
@@ -1633,9 +1961,12 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 						if flow.is_cell_visible_q10(my_f, ocidx):
 							var dx: int = int(ou["x_q10"]) - ux; var dy: int = int(ou["y_q10"]) - uy
 							var d2: int = dx * dx + dy * dy
-							if d2 <= rr2:
-								var det_r: int = eval_vsc_air_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"])) if is_air else eval_vsc_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"]))
-								if d2 <= det_r * det_r:
+							if d2 >= min_r2 and d2 <= rr2:
+								var det_ok: bool = exempt_det
+								if not det_ok:
+									var det_r: int = eval_vsc_air_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"])) if is_air else eval_vsc_detect_radius_q10(int(u["uid"]), ocidx, int(ou["layer_id"]))
+									det_ok = (d2 <= det_r * det_r)
+								if det_ok:
 									var conf_known: int = (flow.faction_intel_u16[my_f][flow.flat_node_idx(int(ou["layer_id"]), ocidx)] >> 4) & 15
 									var score: int = (d2 >> 10) - conf_known * 512
 									if score < best_score:
@@ -1646,6 +1977,111 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 	if best_tgt.is_empty():
 		return false
 
+	var overcharged: bool = int(u.get("overcharge_ticks", 0)) > 0
+	var sup_mul: int = 1024 + ((int(u["suppression_q10"]) * 410) >> 10)
+	var reload_v: int = maxi(10, (int(u["reload_base_ticks"]) * sup_mul) >> 10)
+	if overcharged:
+		reload_v = maxi(8, (reload_v * 819) >> 10)
+	var rig_d: Dictionary = faction_db.get_part_rig(str(u["asset_id"]))
+
+	if wtype == _RtsFactionDB.WEAPON_ARTILLERY:
+		if projectiles.size() >= MAX_PROJECTILES:
+			return false
+		var tx_p: int = int(best_tgt["x_q10"])
+		var ty_p: int = int(best_tgt["y_q10"])
+		var tz_p: int = int(best_tgt["z_q10"])
+		var dx_p: int = tx_p - ux; var dy_p: int = ty_p - uy
+		var dist_q10: int = _RtsFlowField.isqrt_i64(dx_p * dx_p + dy_p * dy_p)
+		var sp_w: Dictionary = faction_db.get_spec_by_id(get_faction_archetype(my_f), str(u.get("spec_id", u["asset_id"])))
+		var step_q10: int = maxi(256, maxi(1024, int(sp_w.get("proj_speed_q10", 98304))) / 60)
+		var t_total: int = clampi(dist_q10 / step_q10, 12, 240)
+		var arc_max: int = int(sp_w.get("arc_h_q10", 65536))
+		var arc_min: int = int(sp_w.get("arc_min_q10", 24576))
+		var arc_h: int = clampi((arc_max * dist_q10) / maxi(1024, rr), arc_min, arc_max)
+		var base_dmg_a: int = int(u["damage_q10"])
+		if overcharged:
+			base_dmg_a = (base_dmg_a * 1280) >> 10
+		var z0_p: int = uz + 8192
+		_spawn_projectile_q10({
+			"kind": _RtsFactionDB.WEAPON_ARTILLERY,
+			"faction": my_f,
+			"shooter_uid": int(u["uid"]),
+			"target_uid": int(best_tgt["uid"]),
+			"target_layer": int(best_tgt["layer_id"]),
+			"x0_q10": ux, "y0_q10": uy, "z0_q10": z0_p,
+			"tx_q10": tx_p, "ty_q10": ty_p, "tz_q10": tz_p,
+			"x_q10": ux, "y_q10": uy, "z_q10": z0_p,
+			"vx_q10": dx_p / t_total, "vy_q10": dy_p / t_total, "vz_q10": (tz_p - z0_p) / t_total,
+			"speed_q10": step_q10,
+			"arc_h_q10": arc_h,
+			"turn_blend_q10": 256,
+			"t_elapsed": 0,
+			"t_total": t_total,
+			"ttl_ticks": t_total + 30,
+			"damage_q10": base_dmg_a,
+			"splash_r_cells": int(sp_w.get("splash_r_cells", 4)),
+			"blast_p_q10": int(sp_w.get("blast_p_q10", 163840)),
+			"crater_r_q10": int(sp_w.get("crater_r_q10", 12288)),
+		})
+		u["reveal_ticks"] = 90
+		u["reload_ticks"] = reload_v
+		u["turret_bam"] = _RtsFlowField.atan2_bam(-(tx_p - ux), ty_p - uy)
+		var snap_a: Dictionary = _unit_to_batch_entity(u, true)
+		pending_vfx_events.append({
+			"kind": "fire", "faction": my_f, "shooter_snapshot": snap_a,
+			"socket_id": str(rig_d.get("muzzle_socket", "muzzle_0")),
+			"end_x_q10": ux + (dx_p >> 3), "end_y_q10": uy + (dy_p >> 3), "end_z_q10": z0_p + 12288,
+		})
+		pending_audio_events.append({"kind": "artillery", "faction": my_f, "x_q10": ux, "y_q10": uy})
+		return true
+
+	if wtype == _RtsFactionDB.WEAPON_AA_HOMING:
+		if projectiles.size() >= MAX_PROJECTILES:
+			return false
+		var tx_m: int = int(best_tgt["x_q10"])
+		var ty_m: int = int(best_tgt["y_q10"])
+		var tz_m: int = int(best_tgt["z_q10"]) + 6144
+		var z0_m: int = uz + 8192
+		var dx_m: int = tx_m - ux; var dy_m: int = ty_m - uy; var dz_m: int = tz_m - z0_m
+		var d_m: int = maxi(1, _RtsFlowField.isqrt_i64(dx_m * dx_m + dy_m * dy_m + dz_m * dz_m))
+		var sp_m: Dictionary = faction_db.get_spec_by_id(get_faction_archetype(my_f), str(u.get("spec_id", u["asset_id"])))
+		var step_m: int = maxi(256, maxi(1024, int(sp_m.get("proj_speed_q10", 147456))) / 60)
+		var base_dmg_m: int = int(u["damage_q10"])
+		if overcharged:
+			base_dmg_m = (base_dmg_m * 1280) >> 10
+		_spawn_projectile_q10({
+			"kind": _RtsFactionDB.WEAPON_AA_HOMING,
+			"faction": my_f,
+			"shooter_uid": int(u["uid"]),
+			"target_uid": int(best_tgt["uid"]),
+			"target_layer": int(best_tgt["layer_id"]),
+			"x0_q10": ux, "y0_q10": uy, "z0_q10": z0_m,
+			"tx_q10": tx_m, "ty_q10": ty_m, "tz_q10": tz_m,
+			"x_q10": ux, "y_q10": uy, "z_q10": z0_m,
+			"vx_q10": (dx_m * step_m) / d_m, "vy_q10": (dy_m * step_m) / d_m, "vz_q10": (dz_m * step_m) / d_m,
+			"speed_q10": step_m,
+			"arc_h_q10": 0,
+			"turn_blend_q10": clampi(int(sp_m.get("turn_blend_q10", 260)), 64, 512),
+			"t_elapsed": 0,
+			"t_total": clampi(d_m / step_m + 30, 30, 180),
+			"ttl_ticks": 180,
+			"damage_q10": base_dmg_m,
+			"splash_r_cells": int(sp_m.get("splash_r_cells", 0)),
+			"blast_p_q10": int(sp_m.get("blast_p_q10", 0)),
+			"crater_r_q10": 0,
+		})
+		u["reveal_ticks"] = 90
+		u["reload_ticks"] = reload_v
+		u["turret_bam"] = _RtsFlowField.atan2_bam(-(tx_m - ux), ty_m - uy)
+		var snap_m: Dictionary = _unit_to_batch_entity(u, true)
+		pending_vfx_events.append({
+			"kind": "fire", "faction": my_f, "shooter_snapshot": snap_m,
+			"socket_id": str(rig_d.get("muzzle_socket", "muzzle_0")),
+			"end_x_q10": ux + (dx_m >> 3), "end_y_q10": uy + (dy_m >> 3), "end_z_q10": z0_m + (dz_m >> 3),
+		})
+		pending_audio_events.append({"kind": "missile", "faction": my_f, "x_q10": ux, "y_q10": uy})
+		return true
+
 	# Unified K<=12 exact dual-slab DDA trigger-pull confirmation & impact clipping!
 	var los: Dictionary = flow.trace_los_q10(
 		ux, uy, uz + 8192, int(u["layer_id"]),
@@ -1654,7 +2090,12 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 	if bool(los["blocked"]):
 		return false
 
-	var dmg: int = eval_air_strike_damage_q10(int(u["uid"]), int(best_tgt["uid"]), int(u["damage_q10"])) if is_air else compute_direct_damage_q10(int(u["uid"]), int(best_tgt["uid"]), int(u["damage_q10"]))
+	var base_d: int = int(u["damage_q10"])
+	if overcharged:
+		base_d = (base_d * 1280) >> 10
+	var dmg: int = eval_air_strike_damage_q10(int(u["uid"]), int(best_tgt["uid"]), base_d) if is_air else compute_direct_damage_q10(int(u["uid"]), int(best_tgt["uid"]), base_d)
+	if dmg > 0 and int(best_tgt.get("smoke_ticks", 0)) > 0:
+		dmg = (dmg * 665) >> 10
 	if dmg > 0:
 		best_tgt["hp_q10"] = maxi(0, int(best_tgt["hp_q10"]) - dmg)
 		best_tgt["hit_flash_ticks"] = 8
@@ -1669,10 +2110,8 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 
 	# First-shot muzzle flash reveals ambusher for 90 ticks (1.5 s) & reloads with suppression penalty (+40% max)!
 	u["reveal_ticks"] = 90
-	var sup_mul: int = 1024 + ((int(u["suppression_q10"]) * 410) >> 10)
-	u["reload_ticks"] = maxi(10, (int(u["reload_base_ticks"]) * sup_mul) >> 10)
+	u["reload_ticks"] = reload_v
 	u["turret_bam"] = _RtsFlowField.atan2_bam(-(int(best_tgt["x_q10"]) - ux), int(best_tgt["y_q10"]) - uy)
-	var rig_d: Dictionary = faction_db.get_part_rig(str(u["asset_id"]))
 	var fire_clip: String = str(rig_d.get("fire_clip", ""))
 	if not fire_clip.is_empty():
 		u["clip"] = fire_clip
@@ -1721,11 +2160,13 @@ func _step_factory_production_q10(u: Dictionary) -> void:
 	bq.remove_at(0)
 	var fx: int = int(u["x_q10"]); var fy: int = int(u["y_q10"])
 	var sx: int = fx + (57344 if fac == 0 else (-57344 if fac == 1 else 0))
-	var sy: int = fy + (-57344 if fac == 2 else 0)
+	var sy: int = fy + (57344 if fac == 2 else 0)
 	var dom: int = int(found_spec.get("domain", _RtsFlowField.DOMAIN_GROUND))
 	if dom != _RtsFlowField.DOMAIN_AIR:
-		const OFFSETS := [[57344, 0], [-57344, 0], [0, 57344], [0, -57344], [57344, 57344], [-57344, -57344], [57344, -57344], [-57344, 57344]]
-		for off in OFFSETS:
+		var pref_dx: int = sx - fx
+		var pref_dy: int = sy - fy
+		var offsets := [[pref_dx, pref_dy], [57344, 0], [-57344, 0], [0, 57344], [0, -57344], [57344, 57344], [-57344, -57344], [57344, -57344], [-57344, 57344]]
+		for off in offsets:
 			var cx: int = clampi(fx + int(off[0]), -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
 			var cy: int = clampi(fy + int(off[1]), -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
 			var cidx: int = flow.world_to_cell_y(cy) * flow.cw + flow.world_to_cell_x(cx)
@@ -1744,7 +2185,7 @@ func _step_factory_production_q10(u: Dictionary) -> void:
 		"order_type": ORDER_MOVE if (rx != sx or ry != sy) else ORDER_NONE,
 		"order_tx_q10": rx,
 		"order_ty_q10": ry,
-		"yaw_bam": 0 if fac == 0 else (2048 if fac == 1 else 1024),
+		"yaw_bam": 0 if fac == 0 else (2048 if fac == 1 else 512),
 	})
 	if new_uid >= 0:
 		pending_audio_events.append({"kind": "build", "faction": fac, "x_q10": sx, "y_q10": sy})
@@ -1774,19 +2215,27 @@ func _step_unit_orders_q10(u: Dictionary) -> void:
 		var vr: int = int(u["vision_r_q10"])
 		if rr > 0 and not bool(u.get("hold_fire", false)) and ((sim_tick + int(u["uid"])) & 3) == 0:
 			var my_f: int = int(u["faction"])
-			var vr2: int = vr * vr
-			var best_ex: int = 0; var best_ey: int = 0; var best_d2: int = vr2 + 1
+			var scan_r: int = maxi(vr, rr)
+			var scan_r2: int = scan_r * scan_r
+			var min_r: int = int(u.get("min_range_q10", 0))
+			var min_r2: int = min_r * min_r
+			var tgt_mask: int = int(u.get("target_domains_mask", _RtsFactionDB.DOMAIN_MASK_ALL))
+			var best_ex: int = 0; var best_ey: int = 0; var best_d2: int = scan_r2 + 1
 			for eu in units:
 				if not bool(eu["alive"]) or int(eu["faction"]) == my_f:
+					continue
+				if (tgt_mask & (1 << int(eu["domain"]))) == 0:
 					continue
 				var ecidx: int = flow.world_to_cell_y(int(eu["y_q10"])) * flow.cw + flow.world_to_cell_x(int(eu["x_q10"]))
 				if not flow.is_cell_visible_q10(my_f, ecidx):
 					continue
 				var dx: int = int(eu["x_q10"]) - ux; var dy: int = int(eu["y_q10"]) - uy
 				var d2: int = dx * dx + dy * dy
+				if d2 < min_r2:
+					continue
 				if d2 < best_d2:
 					best_d2 = d2; best_ex = int(eu["x_q10"]); best_ey = int(eu["y_q10"])
-			if best_d2 <= vr2:
+			if best_d2 <= scan_r2:
 				if best_d2 <= rr * rr:
 					u["tx_q10"] = ux; u["ty_q10"] = uy
 				else:
@@ -1847,6 +2296,22 @@ func _kill_unit_q10(u: Dictionary) -> void:
 	u["vx_q10"] = 0; u["vy_q10"] = 0
 	var x: int = int(u["x_q10"]); var y: int = int(u["y_q10"])
 	if bool(u["is_static_building"]):
+		var fp_half: int = int(u.get("footprint_half_q10", 40960))
+		var is_tur: bool = str(u.get("role", "")) == "turret"
+		flow.remove_rect_obstacle_q10(x, y, fp_half, fp_half, not is_tur, is_tur)
+		var x0: int = x - fp_half; var x1: int = x + fp_half
+		var y0: int = y - fp_half; var y1: int = y + fp_half
+		for ou in units:
+			if not bool(ou["alive"]) or not bool(ou["is_static_building"]):
+				continue
+			var oh: int = int(ou.get("footprint_half_q10", 40960))
+			var ox: int = int(ou["x_q10"]); var oy: int = int(ou["y_q10"])
+			if (ox + oh) < x0 or (ox - oh) > x1 or (oy + oh) < y0 or (oy - oh) > y1:
+				continue
+			if str(ou.get("role", "")) == "turret":
+				flow.add_rect_obstacle_q10(ox, oy, oh, oh, false, 0)
+			else:
+				flow.add_rect_obstacle_q10(ox, oy, oh, oh, true, 0x01FF)
 		recompute_faction_power_and_tech_q10(int(u["faction"]))
 		return
 	if int(u["domain"]) == _RtsFlowField.DOMAIN_GROUND and int(u["layer_id"]) == 0:
@@ -1918,6 +2383,35 @@ func compute_sim_lockstep_hash() -> int:
 		h = _RtsFlowField.fnv1a_step(h, int(u.get("overcharge_ticks", 0)))
 		h = _RtsFlowField.fnv1a_step(h, int(u.get("smoke_ticks", 0)))
 	h = _RtsFlowField.fnv1a_step(h, projectiles.size())
+	for pr in projectiles:
+		h = _RtsFlowField.fnv1a_step(h, int(pr["pid"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["kind"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["faction"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["shooter_uid"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["target_uid"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["target_layer"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["x0_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["y0_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["z0_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["tx_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["ty_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["tz_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["x_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["y_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["z_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["vx_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["vy_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["vz_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["speed_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["arc_h_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["turn_blend_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["t_elapsed"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["t_total"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["ttl_ticks"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["damage_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["splash_r_cells"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["blast_p_q10"]))
+		h = _RtsFlowField.fnv1a_step(h, int(pr["crater_r_q10"]))
 	# Fold `shadow_mask_u8`, `brick_solid_mask_u16`, `vert_h_q10`, & blast/sector state deterministically
 	for i in range(0, flow.shadow_mask_u8.size(), 16):
 		h = _RtsFlowField.fnv1a_step(h, int(flow.shadow_mask_u8[i]))
@@ -1973,7 +2467,7 @@ func _unit_to_batch_entity(u: Dictionary, is_fire_snapshot: bool = false) -> Dic
 		"use_team": true,
 		"team_color": team_col,
 		"selected": bool(u["selected"]),
-		"is_static_building": bool(u["is_static_building"]),
+		"is_static_building": bool(u["is_static_building"]) and str(u.get("role", "")) != "turret",
 		"caster_layer": int(u["caster_layer"]),
 		"fow_team": "friendly" if is_ally else "enemy",
 		"damage_level": clampf(1.0 - float(int(u["hp_q10"])) / maxf(1.0, float(int(u["max_hp_q10"]))), 0.0, 1.0),

@@ -170,6 +170,8 @@ func _ready() -> void:
 		set_autopilot_enabled(on)
 	)
 	hud.tactical_order_requested.connect(_on_hud_tactical_order)
+	if hud.has_signal("ability_requested"):
+		hud.ability_requested.connect(_on_hud_ability_requested)
 
 	debug_overlay = _RtsDebugOverlay.new()
 	debug_overlay.name = "RtsDebugOverlay"
@@ -265,6 +267,29 @@ func _on_hud_tactical_order(order_name: String) -> void:
 				sim.apply_command(_RtsCommandJournal.make_command(
 					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_HOLD_FIRE, args_h
 				))
+
+
+func _on_hud_ability_requested() -> void:
+	if sim == null or sim.faction_db == null:
+		return
+	for u in sim.units:
+		if not bool(u["alive"]) or not bool(u["selected"]) or int(u["faction"]) != 0:
+			continue
+		var ab_id: String = str(u.get("ability_id", ""))
+		if ab_id.is_empty() or int(u.get("ability_cd_ticks", 0)) > 0:
+			continue
+		var ab_spec: Dictionary = sim.faction_db.get_ability_spec(ab_id)
+		var ab_r: int = int(ab_spec.get("range_q10", 0))
+		var tx_q10: int = int(u["x_q10"])
+		var ty_q10: int = int(u["y_q10"])
+		if ab_r > 0:
+			tx_q10 = int(round(_cursor_world_vs.x * 1024.0))
+			ty_q10 = int(round(_cursor_world_vs.y * 1024.0))
+		if sim.apply_command(_RtsCommandJournal.make_command(
+			sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_USE_ABILITY,
+			PackedInt64Array([int(u["uid"]), tx_q10, ty_q10])
+		)):
+			return
 
 
 func save_snapshot_and_journal() -> Dictionary:
@@ -490,6 +515,26 @@ func _process(delta: float) -> void:
 					"radius": _clamp_light_radius_to_fow(p_sw, 36.0),
 					"ttl": 0.24,
 				})
+		elif kind == "projectile_trail" and vfx_dir != null:
+			var px_q10: int = int(ev["x_q10"]); var py_q10: int = int(ev["y_q10"])
+			if int(ev.get("faction", 0)) == 0 or sim.is_world_visible_q10(0, px_q10, py_q10):
+				var p_cur := Vector3(float(px_q10) * inv_q10, float(py_q10) * inv_q10, float(int(ev["z_q10"])) * inv_q10)
+				var p_prev := Vector3(float(int(ev["prev_x_q10"])) * inv_q10, float(int(ev["prev_y_q10"])) * inv_q10, float(int(ev["prev_z_q10"])) * inv_q10)
+				var p_col := Color(1.0, 0.72, 0.24) if int(ev.get("proj_kind", 1)) == 1 else Color(0.92, 0.96, 1.0)
+				vfx_dir.call("spawn_beam", p_prev, p_cur, p_col, 2.0, 2.0, 0.09, 6.0)
+		elif kind in ["emp_pulse", "overcharge", "repair_pulse", "smoke_screen"] and vfx_dir != null:
+			var ax_q10: int = int(ev["x_q10"]); var ay_q10: int = int(ev["y_q10"])
+			if int(ev.get("faction", 0)) == 0 or sim.is_world_visible_q10(0, ax_q10, ay_q10):
+				var p_ab := Vector3(float(ax_q10) * inv_q10, float(ay_q10) * inv_q10, float(int(ev["z_q10"])) * inv_q10)
+				var rad_ab: float = float(int(ev.get("radius_q10", 65536))) * inv_q10
+				if kind == "smoke_screen":
+					vfx_dir.call("spawn_smoke_plume", p_ab, rad_ab, Color(0.46, 0.49, 0.54), 1.6, 0.76)
+				elif kind == "emp_pulse":
+					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.26, 0.84, 1.0), 1.8, 0.45, 11.0)
+				elif kind == "overcharge":
+					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(1.0, 0.76, 0.22), 1.7, 0.40, 10.0)
+				else:
+					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.28, 0.96, 0.56), 1.5, 0.42, 8.0)
 
 	for cev in sim.drain_pending_carve_events():
 		var cid: String = str(cev["entity_id"])
@@ -533,7 +578,6 @@ func _process(delta: float) -> void:
 		var gy_snap: int = int(floor(_cursor_world_vs.y / 16.0)) * 16 - 48
 		var grid_o := Vector2(float(gx_snap), float(gy_snap))
 		var mask_bits := PackedInt32Array([0, 0, 0, 0])
-		var all_ok: bool = true
 		for gy in range(6):
 			for gx in range(6):
 				var cx_q10: int = (gx_snap + gx * 16 + 8) << 10
@@ -541,12 +585,12 @@ func _process(delta: float) -> void:
 				if sim.is_build_cell_valid_q10(cx_q10, cy_q10):
 					var bi: int = gy * 6 + gx
 					mask_bits[bi >> 5] |= (1 << (bi & 31))
-				else:
-					all_ok = false
 		rig.set_build_grid(grid_o, 6, 6, 16.0, mask_bits)
 		var bp_x: int = (gx_snap + 48) << 10
 		var bp_y: int = (gy_snap + 48) << 10
 		var bp_spec: Dictionary = sim.faction_db.get_building_spec_by_code(sim.get_faction_archetype(0), _selected_build_code) if sim.faction_db != null else {}
+		var bp_half: int = int(bp_spec.get("footprint_half_q10", 40960))
+		var all_ok: bool = sim.is_build_footprint_valid_q10(bp_x, bp_y, bp_half)
 		var bp_aid: String = str(bp_spec.get("asset_id", "power_factory"))
 		_last_entities.append({
 			"id": "__blueprint_preview", "asset_id": bp_aid,
@@ -614,6 +658,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			_on_hud_tactical_order("stop")
 		elif ke.keycode == KEY_H:
 			_on_hud_tactical_order("hold_fire")
+		elif ke.keycode == KEY_Q:
+			_on_hud_ability_requested()
 		elif ke.keycode == KEY_F8:
 			set_autopilot_enabled(not autopilot_enabled)
 		elif ke.keycode == KEY_F5 and not ke.shift_pressed:
@@ -720,8 +766,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif _dragging_box:
 			hud.show_box_select = true
 			hud.box_select_rect = Rect2(_drag_start, event.position - _drag_start)
-		if _build_mode:
-			_cursor_world_vs = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
+		_cursor_world_vs = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
 
 
 func _exit_tree() -> void:

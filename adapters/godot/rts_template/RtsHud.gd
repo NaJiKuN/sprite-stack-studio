@@ -9,6 +9,7 @@ signal queue_unit_requested(asset_id: String)
 signal autopilot_toggled(enabled: bool)
 signal tactical_order_requested(order_name: String)
 signal building_code_selected(bcode: int)
+signal ability_requested()
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
@@ -23,6 +24,7 @@ var _economy_label: Label = null
 var _queue_label: Label = null
 var _build_btn: Button = null
 var _autopilot_btn: Button = null
+var _ability_btn: Button = null
 var _queue_bar: HBoxContainer = null
 var _minimap_sz: int = 136
 
@@ -60,7 +62,7 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 
 	_status_label = Label.new()
 	_status_label.position = Vector2(14.0, 10.0)
-	_status_label.text = "VoxelStack RTS (v1.5.3) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | B: Build | F5/F9: Save/Load | F8: Autopilot"
+	_status_label.text = "VoxelStack RTS (v1.5.4) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | F5/F9: Save/Load | F8: Autopilot"
 	add_child(_status_label)
 
 	_economy_label = Label.new()
@@ -84,6 +86,12 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 		autopilot_toggled.emit(on)
 	)
 	add_child(_autopilot_btn)
+
+	_ability_btn = Button.new()
+	_ability_btn.text = "Ability (Q)"
+	_ability_btn.position = Vector2(262.0, 56.0)
+	_ability_btn.pressed.connect(func() -> void: ability_requested.emit())
+	add_child(_ability_btn)
 
 	# Compact bottom-left factory queue & tactical order strip
 	var bottom_box := VBoxContainer.new()
@@ -269,7 +277,7 @@ func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = 
 		elif match_state == "defeat":
 			_status_label.text = "DEFEAT! Press R to Restart"
 		else:
-			_status_label.text = "VoxelStack RTS (v1.5.3) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | B: Build | F5/F9: Save/Load | F8: Autopilot"
+			_status_label.text = "VoxelStack RTS (v1.5.4) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | F5/F9: Save/Load | F8: Autopilot"
 	queue_redraw()
 	if _minimap_overlay != null:
 		_minimap_overlay.queue_redraw()

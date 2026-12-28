@@ -582,6 +582,47 @@ func is_build_cell_valid_q10(cx_q10: int, cy_q10: int) -> bool:
 	return true
 
 
+func is_build_footprint_valid_q10(cx_q10: int, cy_q10: int, half_q10: int) -> bool:
+	var h: int = maxi(0, half_q10)
+	if cx_q10 - h < -half_w_q10 or cx_q10 + h >= half_w_q10 or cy_q10 - h < -half_d_q10 or cy_q10 + h >= half_d_q10:
+		return false
+	var gx0: int = world_to_cell_x(cx_q10 - h)
+	var gx1: int = world_to_cell_x(cx_q10 + h)
+	var gy0: int = world_to_cell_y(cy_q10 - h)
+	var gy1: int = world_to_cell_y(cy_q10 + h)
+	for gy in range(gy0, gy1 + 1):
+		var row_o: int = gy * cw
+		for gx in range(gx0, gx1 + 1):
+			var cidx: int = row_o + gx
+			if slope_ok_u8[cidx] == 0 or pier_blocked_u8[cidx] != 0 or static_obs_u8[cidx] != 0:
+				return false
+			if bridge_cell_lut_u16[cidx] >= 0:
+				return false
+			if water_level_q10 > -921600 and cell_h_q10[cidx] < water_level_q10:
+				return false
+			if (brick_solid_mask_u16[cidx] & 0x03) != 0:
+				return false
+	return true
+
+
+func get_cell_top_q10(cidx: int) -> int:
+	if cidx < 0 or cidx >= GRID_CELLS:
+		return 0
+	var top_z: int = cell_h_q10[cidx]
+	if roof_cover_u8[cidx] != 0 and slab_roof_top_q10[cidx] != NO_ROOF_Q10:
+		top_z = maxi(top_z, slab_roof_top_q10[cidx])
+	var bmask: int = brick_solid_mask_u16[cidx]
+	if bmask != 0:
+		var hi_b: int = -1
+		for b in range(11, -1, -1):
+			if ((bmask >> b) & 1) != 0:
+				hi_b = b
+				break
+		if hi_b >= 0:
+			top_z = maxi(top_z, cell_h_q10[cidx] + ((hi_b + 1) << 13))
+	return top_z
+
+
 ## Pure instantaneous dual-slab & Q10-CBO geometry rebuild (Parts 1 & 2 ONLY; preserves shadow_mask_u8, dirty_sector_mask_u64, and _nav_ver).
 func _rebuild_slabs_and_cbo_rect(rx0: int, ry0: int, rx1: int, ry1: int) -> void:
 	# 1. Dual-slabs (`slab_floor`, `slab_roof_bot`, `slab_roof_top`), `roof_cover_u8`, & `base_cost_l0`
@@ -882,7 +923,22 @@ func add_rect_obstacle_q10(cx_q10: int, cy_q10: int, hw_q10: int, hd_q10: int, i
 			if is_solid_building and brick_mask_u16 != 0:
 				brick_solid_mask_u16[row_o + gx] = brick_mask_u16 & 0x0FFF
 			else:
-				static_obs_u8[row_o + gx] = 1
+				static_obs_u8[row_o + gx] = int(static_obs_u8[row_o + gx]) | 0x02
+	_on_bricks_mutated_rect(gx0, gy0, gx1, gy1)
+
+
+func remove_rect_obstacle_q10(cx_q10: int, cy_q10: int, hw_q10: int, hd_q10: int, clear_bricks: bool = true, clear_turret_obs: bool = true) -> void:
+	var gx0: int = world_to_cell_x(cx_q10 - hw_q10)
+	var gx1: int = world_to_cell_x(cx_q10 + hw_q10)
+	var gy0: int = world_to_cell_y(cy_q10 - hd_q10)
+	var gy1: int = world_to_cell_y(cy_q10 + hd_q10)
+	for gy in range(gy0, gy1 + 1):
+		var row_o: int = gy * cw
+		for gx in range(gx0, gx1 + 1):
+			if clear_bricks:
+				brick_solid_mask_u16[row_o + gx] = 0
+			if clear_turret_obs:
+				static_obs_u8[row_o + gx] = int(static_obs_u8[row_o + gx]) & 0xFD
 	_on_bricks_mutated_rect(gx0, gy0, gx1, gy1)
 
 
@@ -898,7 +954,7 @@ func add_circle_obstacle_q10(cx_q10: int, cy_q10: int, r_q10: int) -> void:
 		for gx in range(gx0, gx1 + 1):
 			var dx: int = cell_center_x_q10(gx) - cx_q10
 			if dx * dx + dy * dy <= r2:
-				static_obs_u8[row_o + gx] = 1
+				static_obs_u8[row_o + gx] = int(static_obs_u8[row_o + gx]) | 0x01
 	_on_bricks_mutated_rect(gx0, gy0, gx1, gy1)
 
 
@@ -1138,20 +1194,20 @@ func clear_vision_bucket(faction: int, bucket: int) -> void:
 
 
 func _ensure_vis_luts() -> void:
-	if _vis_dist_q10.size() == 325:
+	if _vis_dist_q10.size() == 677:
 		return
-	_vis_dist_q10.resize(325)
+	_vis_dist_q10.resize(677)
 	_vis_dist_q10[0] = cell_q10
-	for d2 in range(1, 325):
+	for d2 in range(1, 677):
 		_vis_dist_q10[d2] = maxi(cell_q10, isqrt_i64(d2) * cell_q10)
 	_vis_oct_scratch.resize(8)
 
 
-func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: int, radius_cells: int) -> void:
+func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: int, radius_cells: int, self_skip_cells: int = 0) -> void:
 	if faction < 0 or faction >= num_factions:
 		return
 	_ensure_vis_luts()
-	var r_c: int = clampi(radius_cells, 1, 18)
+	var r_c: int = clampi(radius_cells, 1, 26)
 	var r2: int = r_c * r_c
 	var bv: PackedByteArray = _vis_buckets[faction][bucket & 3]
 	var em: PackedByteArray = explored_mask[faction]
@@ -1175,7 +1231,8 @@ func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: 
 		_cast_octant_3d(
 			bv, em, fi, sx, sy, eye_z_q10, r_c, r2,
 			1, 1024, 0, _vis_oct_scratch,
-			OCT_XX[oct], OCT_XY[oct], OCT_YX[oct], OCT_YY[oct]
+			OCT_XX[oct], OCT_XY[oct], OCT_YX[oct], OCT_YY[oct],
+			self_skip_cells
 		)
 
 
@@ -1183,7 +1240,8 @@ func _cast_octant_3d(
 	bv: PackedByteArray, em: PackedByteArray, fi: PackedInt32Array,
 	sx: int, sy: int, eye_z: int, max_r: int, max_r2: int,
 	row_start: int, start_slope_q10: int, end_slope_q10: int, bin_elev_tan: PackedInt32Array,
-	xx: int, xy: int, yx: int, yy: int
+	xx: int, xy: int, yx: int, yy: int,
+	self_skip_cells: int = 0
 ) -> void:
 	if start_slope_q10 < end_slope_q10:
 		return
@@ -1231,13 +1289,14 @@ func _cast_octant_3d(
 
 			var bmask: int = brick_solid_mask_u16[cidx]
 			var hard_opaque: bool = false
-			if (bmask & 0x03) != 0:
-				if (((sf - eye_z) << 10) / dist_q10) > cur_elev_tan:
-					hard_opaque = true
-			else:
-				var ridge_tan: int = ((floor_z - eye_z) << 10) / dist_q10
-				if ridge_tan > cur_elev_tan:
-					bin_elev_tan[bin_i] = ridge_tan
+			if j > self_skip_cells:
+				if (bmask & 0x03) != 0 and sf > eye_z:
+					if (((sf - eye_z) << 10) / dist_q10) > cur_elev_tan:
+						hard_opaque = true
+				else:
+					var ridge_tan: int = ((floor_z - eye_z) << 10) / dist_q10
+					if ridge_tan > cur_elev_tan:
+						bin_elev_tan[bin_i] = ridge_tan
 
 			if blocked:
 				if hard_opaque:
@@ -1252,7 +1311,8 @@ func _cast_octant_3d(
 					_cast_octant_3d(
 						bv, em, fi, sx, sy, eye_z, max_r, max_r2,
 						j + 1, cur_start, l_slope, bin_elev_tan.duplicate(),
-						xx, xy, yx, yy
+						xx, xy, yx, yy,
+						self_skip_cells
 					)
 					next_start = r_slope
 		if blocked:

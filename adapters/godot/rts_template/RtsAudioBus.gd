@@ -23,6 +23,9 @@ const COOLDOWN_MS := {
 	"hit": 60,
 	"build": 120,
 	"ui": 40,
+	"artillery": 90,
+	"missile": 55,
+	"ability": 120,
 }
 
 const BASE_GAINS := {
@@ -32,6 +35,9 @@ const BASE_GAINS := {
 	"hit": 0.78,
 	"build": 0.65,
 	"ui": 0.55,
+	"artillery": 0.88,
+	"missile": 0.72,
+	"ability": 0.76,
 }
 
 var _streams: Dictionary = {}
@@ -104,6 +110,9 @@ func _synth_default_bank() -> void:
 	_streams["hit"] = _synthesize_signature("hit")
 	_streams["build"] = _synthesize_signature("build")
 	_streams["ui"] = _synthesize_signature("ui")
+	_streams["artillery"] = _synthesize_signature("artillery")
+	_streams["missile"] = _synthesize_signature("missile")
+	_streams["ability"] = _synthesize_signature("ability")
 
 
 func _synthesize_signature(kind: String) -> AudioStreamWAV:
@@ -121,6 +130,12 @@ func _synthesize_signature(kind: String) -> AudioStreamWAV:
 			duration_sec = 0.26
 		"ui":
 			duration_sec = 0.07
+		"artillery":
+			duration_sec = 0.36
+		"missile":
+			duration_sec = 0.28
+		"ability":
+			duration_sec = 0.34
 
 	var n_samples: int = maxi(64, int(round(duration_sec * float(MIX_RATE))))
 	var pcm := PackedByteArray()
@@ -203,6 +218,43 @@ func _synthesize_signature(kind: String) -> AudioStreamWAV:
 			var fm: float = sin(car_phase + mod_idx * sin(mod_phase))
 			var env: float = clampf(t_seg / 0.005, 0.0, 1.0) * exp(-t_seg * 12.0)
 			sample_f = 0.72 * fm * env
+
+		elif kind == "artillery":
+			# Heavy cannon boom + short low-mid breech thump
+			var f_car: float = 36.0 + 135.0 * exp(-t * 16.0)
+			var f_mod: float = f_car * 1.4
+			var mod_idx: float = 2.8 * exp(-t * 12.0)
+			mod_phase += TAU * f_mod * inv_sr
+			car_phase += TAU * f_car * inv_sr
+			var fm: float = sin(car_phase + mod_idx * sin(mod_phase))
+			lp_state += 0.16 * (noise - lp_state)
+			var env_b: float = atk * exp(-t * 7.5)
+			sample_f = (0.64 * fm + 0.62 * lp_state) * env_b
+
+		elif kind == "missile":
+			# Pressurized whoosh + rising ignition whine
+			var f_car: float = 320.0 + 480.0 * u
+			var f_mod: float = f_car * 0.5
+			var mod_idx: float = 1.3 * (1.0 - 0.5 * u)
+			mod_phase += TAU * f_mod * inv_sr
+			car_phase += TAU * f_car * inv_sr
+			var fm: float = sin(car_phase + mod_idx * sin(mod_phase))
+			lp_state += 0.30 * (noise - lp_state)
+			var bp_noise: float = lp_state - lp_prev
+			lp_prev = lp_state * 0.60
+			var env_m: float = clampf(t / 0.015, 0.0, 1.0) * exp(-t * 7.0)
+			sample_f = (0.36 * fm + 0.78 * bp_noise) * env_m
+
+		elif kind == "ability":
+			# Harmonic pulse shimmer sweep
+			var f_car: float = 240.0 + 620.0 * (1.0 - exp(-t * 8.0))
+			var f_mod: float = f_car * 1.5
+			var mod_idx: float = 2.1 * exp(-t * 5.0)
+			mod_phase += TAU * f_mod * inv_sr
+			car_phase += TAU * f_car * inv_sr
+			var fm: float = sin(car_phase + mod_idx * sin(mod_phase))
+			var env_a: float = clampf(t / 0.008, 0.0, 1.0) * exp(-t * 6.5)
+			sample_f = 0.74 * fm * env_a
 
 		else: # "ui"
 			# Clean ascending FM confirmation click

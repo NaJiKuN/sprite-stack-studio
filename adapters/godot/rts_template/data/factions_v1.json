@@ -109,9 +109,9 @@
       "team_color_rgb8": [61, 173, 234],
       "starting_credits": 1200,
       "starting_buildings": [
-        {"spec_id": "power_plant", "ox_vox": -56.0, "oy_vox": 56.0},
+        {"spec_id": "power_plant", "ox_vox": -88.0, "oy_vox": 88.0},
         {"spec_id": "war_factory", "ox_vox": 0.0, "oy_vox": 0.0},
-        {"spec_id": "radar_relay", "ox_vox": -56.0, "oy_vox": -56.0}
+        {"spec_id": "radar_relay", "ox_vox": -88.0, "oy_vox": -88.0}
       ],
       "starting_units": [
         {"spec_id": "vanguard_trooper", "ox_vox": 54.0, "oy_vox": -24.0},
@@ -131,6 +131,7 @@
           "power_output_i64": 100,
           "power_drain_i64": 0,
           "requires_power": false,
+          "footprint_half_vox": 24.0,
           "prereq_tags": [],
           "unlocks_tags": ["power"]
         },
@@ -161,6 +162,7 @@
           "power_output_i64": 0,
           "power_drain_i64": 25,
           "requires_power": true,
+          "footprint_half_vox": 24.0,
           "prereq_tags": ["factory"],
           "unlocks_tags": ["radar"]
         },
@@ -321,9 +323,9 @@
       "team_color_rgb8": [235, 71, 56],
       "starting_credits": 1200,
       "starting_buildings": [
-        {"spec_id": "fusion_core", "ox_vox": 56.0, "oy_vox": -56.0},
+        {"spec_id": "fusion_core", "ox_vox": 88.0, "oy_vox": -88.0},
         {"spec_id": "cyber_foundry", "ox_vox": 0.0, "oy_vox": 0.0},
-        {"spec_id": "sensor_spire", "ox_vox": 56.0, "oy_vox": 56.0}
+        {"spec_id": "sensor_spire", "ox_vox": 88.0, "oy_vox": 88.0}
       ],
       "starting_units": [
         {"spec_id": "synapse_trooper", "ox_vox": -54.0, "oy_vox": -24.0},
@@ -343,6 +345,7 @@
           "power_output_i64": 120,
           "power_drain_i64": 0,
           "requires_power": false,
+          "footprint_half_vox": 24.0,
           "prereq_tags": [],
           "unlocks_tags": ["power"]
         },
@@ -373,6 +376,7 @@
           "power_output_i64": 0,
           "power_drain_i64": 30,
           "requires_power": true,
+          "footprint_half_vox": 24.0,
           "prereq_tags": ["factory"],
           "unlocks_tags": ["radar"]
         },
@@ -531,14 +535,14 @@
       "team_color_rgb8": [232, 184, 40],
       "starting_credits": 1200,
       "starting_buildings": [
-        {"spec_id": "wind_turbine", "ox_vox": -56.0, "oy_vox": 0.0},
+        {"spec_id": "wind_turbine", "ox_vox": -88.0, "oy_vox": 0.0},
         {"spec_id": "motor_yard", "ox_vox": 0.0, "oy_vox": 0.0},
-        {"spec_id": "comms_mast", "ox_vox": 56.0, "oy_vox": 0.0}
+        {"spec_id": "comms_mast", "ox_vox": 88.0, "oy_vox": 0.0}
       ],
       "starting_units": [
-        {"spec_id": "nomad_raider", "ox_vox": -24.0, "oy_vox": -56.0},
-        {"spec_id": "nomad_raider", "ox_vox": 24.0, "oy_vox": -56.0},
-        {"spec_id": "dune_skiff", "ox_vox": 0.0, "oy_vox": -78.0}
+        {"spec_id": "nomad_raider", "ox_vox": -24.0, "oy_vox": 64.0},
+        {"spec_id": "nomad_raider", "ox_vox": 24.0, "oy_vox": 64.0},
+        {"spec_id": "dune_skiff", "ox_vox": 0.0, "oy_vox": 84.0}
       ],
       "buildings": [
         {
@@ -553,6 +557,7 @@
           "power_output_i64": 70,
           "power_drain_i64": 0,
           "requires_power": false,
+          "footprint_half_vox": 24.0,
           "prereq_tags": [],
           "unlocks_tags": ["power"]
         },
@@ -583,6 +588,7 @@
           "power_output_i64": 0,
           "power_drain_i64": 20,
           "requires_power": true,
+          "footprint_half_vox": 24.0,
           "prereq_tags": ["factory"],
           "unlocks_tags": ["radar"]
         },

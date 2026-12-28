@@ -20,6 +20,7 @@ enum CmdType {
 	CMD_STAMP_CRATER = 11,
 	CMD_CARVE_SPHERE = 12,
 	CMD_DETONATE_BLAST = 13,
+	CMD_USE_ABILITY = 14,
 }
 
 const VSRJ_MAGIC := "VSRJ"
@@ -806,6 +807,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		var u_pleg: int = spb.get_32()
 		var u_hf: bool = spb.get_u8() != 0
 		var u_bprog: int = spb.get_32()
+		if ver == 1:
+			u_bprog *= 2
 		var u_rx: int = spb.get_64()
 		var u_ry: int = spb.get_64()
 		var u_htid: int = spb.get_64()

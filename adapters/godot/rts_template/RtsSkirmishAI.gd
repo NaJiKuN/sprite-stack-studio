@@ -80,19 +80,20 @@ func _emit(sim: RefCounted, cmd_type: int, args: PackedInt64Array) -> void:
 	})
 
 
-func _find_build_spot_q10(sim: RefCounted, anchor_u: Dictionary) -> Vector2i:
+func _find_build_spot_q10(sim: RefCounted, anchor_u: Dictionary, half_q10: int) -> Vector2i:
 	var ax: int = int(anchor_u["x_q10"])
 	var ay: int = int(anchor_u["y_q10"])
 	const RINGS := [
-		[81920, 0], [-81920, 0], [0, 81920], [0, -81920],
-		[81920, 81920], [-81920, 81920], [81920, -81920], [-81920, -81920],
 		[114688, 0], [-114688, 0], [0, 114688], [0, -114688],
-		[114688, 65536], [-114688, -65536], [65536, -114688], [-65536, 114688],
+		[114688, 114688], [-114688, 114688], [114688, -114688], [-114688, -114688],
+		[147456, 0], [-147456, 0], [0, 147456], [0, -147456],
+		[147456, 81920], [-147456, -81920], [81920, -147456], [-81920, 147456],
+		[180224, 0], [-180224, 0], [0, 180224], [0, -180224],
 	]
 	for off in RINGS:
 		var cx: int = ((ax + int(off[0])) / 16384) * 16384
 		var cy: int = ((ay + int(off[1])) / 16384) * 16384
-		if sim.is_build_cell_valid_q10(cx, cy):
+		if sim.is_build_footprint_valid_q10(cx, cy, half_q10):
 			return Vector2i(cx, cy)
 	return Vector2i(2147483647, 2147483647)
 
@@ -134,7 +135,7 @@ func _try_build_power_or_tech(sim: RefCounted, factories: Array[Dictionary], all
 
 	if want_spec.is_empty() or cred < int(want_spec["cost_i64"]):
 		return false
-	var spot: Vector2i = _find_build_spot_q10(sim, factories[0])
+	var spot: Vector2i = _find_build_spot_q10(sim, factories[0], int(want_spec.get("footprint_half_q10", 40960)))
 	if spot.x == 2147483647:
 		return false
 	_emit(sim, _RtsCommandJournal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([int(want_spec["code"]), spot.x, spot.y]))
@@ -226,6 +227,7 @@ func evaluate_tick(sim: RefCounted) -> void:
 
 	if not base_threat.is_empty():
 		phase = Phase.PHASE_DEFEND_BASE
+		_try_use_ability_fow(sim, combat_units, visible_enemies, true)
 		var def_args := PackedInt64Array([int(base_threat["x_q10"]), int(base_threat["y_q10"])])
 		for cu in combat_units:
 			if int(cu.get("order_type", 0)) != 2: # ORDER_ATTACK_MOVE
@@ -293,8 +295,17 @@ func evaluate_tick(sim: RefCounted) -> void:
 
 	elif phase == Phase.PHASE_BUILD_ARMY:
 		_try_build_power_or_tech(sim, factories, all_buildings)
-		var rally_x: int = -98304 if faction_id == 0 else (98304 if faction_id == 1 else 0)
-		var rally_y: int = (28672 if (wave_count & 1) == 0 else -28672) if faction_id < 2 else 114688
+		var rally_x: int = -98304 if faction_id == 0 else 98304
+		var rally_y: int = 28672 if (wave_count & 1) == 0 else -28672
+		if faction_id == 2:
+			if not factories.is_empty():
+				rally_x = int(factories[0]["x_q10"]) + (-16384 if (wave_count & 1) == 0 else 16384)
+				rally_y = int(factories[0]["y_q10"]) + 73728
+			else:
+				rally_x = -294912
+				rally_y = -221184
+			rally_x = clampi(rally_x, -fl.half_w_q10 + 16384, fl.half_w_q10 - 16384)
+			rally_y = clampi(rally_y, -fl.half_d_q10 + 16384, fl.half_d_q10 - 16384)
 		for fac in factories:
 			if int(fac.get("rally_x_q10", 0)) != rally_x or int(fac.get("rally_y_q10", 0)) != rally_y:
 				_emit(sim, _RtsCommandJournal.CmdType.CMD_SET_RALLY, PackedInt64Array([int(fac["uid"]), rally_x, rally_y]))
@@ -354,7 +365,41 @@ func evaluate_tick(sim: RefCounted) -> void:
 			atk_args.append(int(cu["uid"]))
 		if atk_args.size() > 2:
 			_emit(sim, _RtsCommandJournal.CmdType.CMD_ATTACK_MOVE, atk_args)
+		_try_use_ability_fow(sim, combat_units, visible_enemies, false)
 		phase = Phase.PHASE_ECONOMY
 
 	if sim.ai_states is Array and faction_id < sim.ai_states.size():
 		sim.ai_states[faction_id] = export_state()
+
+
+func _try_use_ability_fow(sim: RefCounted, combat_units: Array[Dictionary], visible_enemies: Array[Dictionary], defending: bool) -> void:
+	if sim.is_legacy_mode or sim.faction_db == null:
+		return
+	for cu in combat_units:
+		var ab_id: String = str(cu.get("ability_id", ""))
+		if ab_id.is_empty() or int(cu.get("ability_cd_ticks", 0)) > 0 or int(cu.get("emp_stun_ticks", 0)) > 0:
+			continue
+		var ab_spec: Dictionary = sim.faction_db.get_ability_spec(ab_id)
+		if ab_spec.is_empty():
+			continue
+		var cx: int = int(cu["x_q10"]); var cy: int = int(cu["y_q10"])
+		var ab_r: int = int(ab_spec.get("range_q10", 0))
+		if ab_id == "emp_pulse" and not visible_enemies.is_empty():
+			var ab_r2: int = ab_r * ab_r
+			for eu in visible_enemies:
+				var dx: int = int(eu["x_q10"]) - cx; var dy: int = int(eu["y_q10"]) - cy
+				if dx * dx + dy * dy <= ab_r2:
+					_emit(sim, _RtsCommandJournal.CmdType.CMD_USE_ABILITY, PackedInt64Array([int(cu["uid"]), int(eu["x_q10"]), int(eu["y_q10"])]))
+					return
+		elif ab_id == "smoke_screen" and (defending or int(cu["hp_q10"]) * 4 < int(cu["max_hp_q10"]) * 3):
+			_emit(sim, _RtsCommandJournal.CmdType.CMD_USE_ABILITY, PackedInt64Array([int(cu["uid"]), cx, cy]))
+			return
+		elif ab_id == "overcharge" and not visible_enemies.is_empty():
+			for eu in visible_enemies:
+				var dx2: int = int(eu["x_q10"]) - cx; var dy2: int = int(eu["y_q10"]) - cy
+				if dx2 * dx2 + dy2 * dy2 <= 163840 * 163840:
+					_emit(sim, _RtsCommandJournal.CmdType.CMD_USE_ABILITY, PackedInt64Array([int(cu["uid"]), cx, cy]))
+					return
+		elif ab_id == "repair_pulse" and int(cu["hp_q10"]) * 5 < int(cu["max_hp_q10"]) * 4:
+			_emit(sim, _RtsCommandJournal.CmdType.CMD_USE_ABILITY, PackedInt64Array([int(cu["uid"]), cx, cy]))
+			return
