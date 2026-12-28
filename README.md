@@ -32,7 +32,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
   - [18. Multi-Faction RTS Gameplay, `130+` Roster Streaming, `vsply/1` & `Path A Turbo` (`v1.5.4`)](#18-multi-faction-rts-gameplay-130-roster-streaming-vsply1--path-a-turbo-v154)
   - [19. Path A+ Kinetics, Lazy Angle Cache, Zero-WebGL Canvas2D Viewer, `Scale2x` & Rig Audit (`v1.5.5`)](#19-path-a-kinetics-lazy-angle-cache-zero-webgl-canvas2d-viewer-scale2x--rig-audit-v155)
   - [20. Practical Per-Model Cookbook (`8` Shipped `.vsvox` Assets & WebGL2)](#20-practical-per-model-cookbook-8-shipped-vsvox-assets--webgl2)
-- [Live Studio & Vulkan `v1.5.4` Visual Showcase](#live-studio--vulkan-v154-visual-showcase)
+- [Live Studio & Vulkan `v1.5.5` Visual Showcase](#live-studio--vulkan-v155-visual-showcase)
 - [Verification & Automated Test Matrix](#verification--automated-test-matrix)
 - [Directory Structure](#directory-structure)
 - [Versioning Policy](#versioning-policy)
@@ -1163,9 +1163,15 @@ renderer.renderFrame({
 
 ---
 
-## Live Studio & Vulkan `v1.5.4` Visual Showcase
+## Live Studio & Vulkan `v1.5.5` Visual Showcase
 
 <table>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/media/v155_path_a_plus_showcase.png" alt="v1.5.5 Live Vulkan — Path A+ Showcase: Velocity Tilt + Billboard-at-Socket Decal, Front-Surface Bayer Ghost + Pusher Cutout, Palette Row Swap (0 Dup), Slice-Build Drop-In, SpriteStackAngleCache2D 6-Angle Turntable & Pure-NumPy Scale2x 2x" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.5.5</code> <code>Path A+</code> Showcase (<code>Gate G24</code>, <code>0</code> Leaked RIDs)</strong> — Velocity Tilt + Socket Decal · Front-Surface Bayer Ghost &amp; Pusher Cutout · Zero-Dup Palette Row Swap · Twisted Slice-Build Drop-In · <code>SpriteStackAngleCache2D</code> (<code>steps=48</code>, <code>0</code> Extra SubViewports) &amp; Pure-NumPy <code>Scale2x</code> 2×</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/media/v154_3faction_rts_showcase.png" alt="v1.5.4 Live Vulkan — 3-Faction Asymmetric RTS Showcase (Vanguard, Synapse, Nomad), Power/Tech HUD, Ability (Q), Twin Bridges, Shield/Shockwave VFX & Live Minimap" width="100%" /><br />
@@ -1348,7 +1354,7 @@ sprite_stack_studio/
 ├── docs/
 │   ├── AI_MODEL_BUILDER_CONTRACT.md        # Synced (183 lines) LLM contract for vscsg/1–vscsg/2 + 16/16 MaterialLUT + kitbash_* + validate-asset + VFX recipes
 │   ├── VOXEL_ENGINE_DEVELOPMENT_PLAN.md    # Frozen mathematical & hardware architecture specification
-│   └── media/                              # README showcase GIFs & live Vulkan v1.5.0–v1.5.4 screenshots
+│   └── media/                              # README showcase GIFs & live Vulkan v1.5.0–v1.5.5 screenshots
 └── tests/                                  # Python (84 tests across 16 suites), Node.js (9 tests) & Golden PNG baselines (tests/golden/)
 ```
 

@@ -1,6 +1,6 @@
-# VoxelStack Studio — Godot 4.2+ / 4.3+ Reference (`v1.5.4`)
+# VoxelStack Studio — Godot 4.2+ / 4.3+ Reference (`v1.5.5`)
 
-المرجع التفصيلي لمحوّل **`Path A` + `Path A Turbo`** (`SpriteStack2D` / `sprite_stack_fast.gdshader` / `SpriteStackBatch2D` `1-DC MultiMesh Swarm`)، وحزمة **`Path B`** (`voxel_path_b/` Spatial Ortho + `10` RD Compute Shaders)، وقالب الـ RTS الحتمي متعدد الفصائل **`rts_template/`** (`vsfactions/1` + `int64` Lockstep + `Q10-*` + `RtsMatchAssetLoader`)، وبوابات التحقق **`G1–G23`** في محرك **Godot 4**.
+المرجع التفصيلي لمحوّل **`Path A` + `Path A+ / Turbo`** (`SpriteStack2D` / `sprite_stack_fast.gdshader` / `SpriteStackAngleCache2D` / `SpriteStackBatch2D` `1-DC MultiMesh Swarm`)، وحزمة **`Path B`** (`voxel_path_b/` Spatial Ortho + `10` RD Compute Shaders)، وقالب الـ RTS الحتمي متعدد الفصائل **`rts_template/`** (`vsfactions/1` + `int64` Lockstep + `Q10-*` + `RtsMatchAssetLoader`)، وبوابات التحقق **`G1–G24`** في محرك **Godot 4**.
 
 > **Progressive Disclosure (الإفصاح التدريجي للعقود):**
 > - **تأليف الأصول وأدوات الـ CLI (`vscsg/1`, `vscsg/2`, `vsply/1`, `build-csg`, `build-ply`, `author-check`, `doc-route --schema-json`, `validate-asset`, `import-slices --watch`, `export-aseprite`, `import-vox`, `refine-ref`, `generate-map`, `validate-map`, `build-roster`, `sim-probe`):** راجع [docs/AI_MODEL_BUILDER_CONTRACT.md](../../docs/AI_MODEL_BUILDER_CONTRACT.md) و[skills/voxelstack-sprite-stacking/SKILL.md](../../skills/voxelstack-sprite-stacking/SKILL.md) و[README.md](../../README.md) بدلاً من تكرارها هنا.
@@ -8,7 +8,7 @@
 
 ---
 
-## 1. Path A & Path A Turbo — 2D Sprite-Stacking (`SpriteStack2D.gd`, `sprite_stack.gdshader`, `sprite_stack_fast.gdshader`, `SpriteStackBatch2D.gd`)
+## 1. Path A & Path A+ / Turbo — 2D Sprite-Stacking (`SpriteStack2D.gd`, `sprite_stack.gdshader`, `sprite_stack_fast.gdshader`, `SpriteStackBatch2D.gd`, `SpriteStackAngleCache2D.gd`)
 
 محوّل تشغيل فوري لمحرك **Godot 4.2+** بدون أي إضافات خارجية: يدعم تكديس الشرائح الحقيقي، الظل الأرضي المُسقَط باتجاه الشمس (`Projected Ground Shadow`) بدون تغميق مزدوج، إضاءة `Normal-Map` الحية، التوهج (`Emissive`)، تبديل لون الفريق (`Team Color`)، قفل الباليت بالـ GPU عبر `Oklab` (`Oklab Palette Lock`)، الارتداد المستقل لكل وحدة، ونقاط الربط (`Sockets` + `Ray-AABB Occlusion`).
 
@@ -17,10 +17,10 @@
 1. Copy your exported asset folder (including `metadata.json`, slice atlases, and `godot/`) into your Godot project (e.g. `res://assets/tank/`).
 2. Add a **`SpriteStack2D`** node to your 2D scene (`Add Child Node -> SpriteStack2D`) — or attach `SpriteStack2D.gd` (with `sprite_stack.gdshader`) to a `Node2D`.
 3. In the Inspector, set **Manifest Path** to `res://assets/tank/metadata.json`. Live `@tool` preview renders immediately in the 2D editor.
-4. **`v1.5.3–v1.5.4` Batching, `Path A Turbo` (`SingleQuadFast` / `1-DC MultiMesh Swarm`) & SpriteFrames:**
+4. **`v1.5.3–v1.5.5` Batching, `Path A+ / Turbo` (`SingleQuadFast`, FX/Kinetics, `AngleCache`, `1-DC MultiMesh Swarm`) & SpriteFrames:**
    - Use **`SpriteStackBatch2D.gd`** to render `100–200+` sprite-stacked units inside **`1` shared `SubViewport`** with `y_sort_enabled = true`, `Camera2D` frustum culling, zoom-adaptive `z_stride`, `1 px` `texelFetch` inner separation outlines (`outline_mode = 0` safe), and `0` leaked `RIDs`.
-   - Switch `SpriteStack2D.render_mode = SpriteStack2D.RenderMode.SINGLE_QUAD_FAST` (`sprite_stack_fast.gdshader`: `blend_disabled`, `12-bit RGBA32F slice_lut_tex`, `z_remap_lut`, safe `Z-Run Skip`, `1/2-Tap Self-Shadow`, dual permanent `fast_material` + `fast_shadow_material`, Dirty-Pose CPU sleep) — or use **`register_swarm_asset()` / `set_swarm_instances()`** for **`1-DC MultiMeshInstance2D Swarm Mode`** (`y_band_height = 0`, expanded `shadow_mesh`, synchronous `0`-orphan teardown).
-   - Use `SpriteStack2D.load_spritesheet_as_spriteframes(sheet_json_path)` or exported `<asset>_frames.tres` (`CanvasTexture` linking `diffuse_texture` + `normal_texture`) for zero-`.import` `AnimatedSprite2D` playback.
+   - Switch `SpriteStack2D.render_mode = SpriteStack2D.RenderMode.SINGLE_QUAD_FAST` (`sprite_stack_fast.gdshader`: `blend_disabled`, `12-bit RGBA32F slice_lut_tex`, `z_remap_lut`, safe `Z-Run Skip`, `1/2-Tap Self-Shadow`, dual permanent `fast_material` + `fast_shadow_material`, Dirty-Pose CPU sleep, plus `v1.5.5` **`pusher_cutout`**, front-surface Bayer **`ghost_opacity`**, **`emissive_blink_*`**, **`palette_row_*`** swaps, **`apply_velocity_tilt()`**, **`trigger_slice_build()`**, and **`attach_socket_decal()`**) — or use **`register_swarm_asset()` / `set_swarm_instances()`** for **`1-DC MultiMeshInstance2D Swarm Mode`**.
+   - For mobile/weak GPUs, use **`SpriteStackAngleCache2D.gd`** (lazy quantized-yaw `32/48/72` CPU `ImageTexture` LRU cache with `apply_to_sprite()`, `0` extra `SubViewports`, `0` leaked `RIDs`), or `SpriteStack2D.load_spritesheet_as_spriteframes(sheet_json_path)` / `<asset>_frames.tres` (`CanvasTexture`) for zero-`.import` `AnimatedSprite2D` playback.
 
 ### GDScript Usage Snippet (`SpriteStack2D`)
 
@@ -67,7 +67,7 @@ func fire_weapon() -> void:
 
 ---
 
-## 2. Path B — Godot 4.3+ Spatial Ortho + RD Compute SDK (`voxel_path_b/` — `v1.5.4`, `VSVX v1 + TLV`, `+0` LOC modified in `v1.5.4`)
+## 2. Path B — Godot 4.3+ Spatial Ortho + RD Compute SDK (`voxel_path_b/` — `v1.5.5`, `VSVX v1 + TLV`, `+0` LOC modified in `v1.5.4–v1.5.5`)
 
 لمشاريع الـ RTS الثقيلة التي تتطلب **فيزياء `6-DOF` حقيقية**، و**عمق لكل بكسل (`DEPTH`)**، و**أصول `.vsvox` (`VSVX v1 + TLV` مع `ANIM` للتحريك الحجمي)**، و**خبزاً حياً على GPU عبر `10` شيدرات `RenderingDevice` Compute (`Forward+ / Mobile`)**:
 
@@ -75,7 +75,7 @@ func fire_weapon() -> void:
 > ```bash
 > python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean --with-template
 > ```
-> ينسخ الأمر محرك الرندر والفيزياء + حزمة `addons/sprite_stack_2d/` (`SpriteStack2D.gd`, `SpriteStackBatch2D.gd`, `sprite_stack.gdshader`, `sprite_stack_fast.gdshader`) + `LLM_CONTRACT.md` + `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` + قالب `rts_template/` (مع `--with-template`).
+> ينسخ الأمر محرك الرندر والفيزياء + حزمة `addons/sprite_stack_2d/` (`SpriteStack2D.gd`, `SpriteStackBatch2D.gd`, `SpriteStackAngleCache2D.gd`, `sprite_stack.gdshader`, `sprite_stack_fast.gdshader`) + `LLM_CONTRACT.md` + `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` + قالب `rts_template/` (مع `--with-template`).
 
 ### المكونات الأساسية داخل `voxel_path_b/`
 
@@ -116,22 +116,23 @@ func fire_weapon() -> void:
 
 ---
 
-## 4. بوابات التحقق `G1–G23` (`Headless` + `Live Vulkan`) ومسبار التوازن `sim-probe`
+## 4. بوابات التحقق `G1–G24` (`Headless` + `Live Vulkan`) ومسبار التوازن `sim-probe`
 
-تم تفكيك حزمة الاختبارات في `adapters/godot/vertical_slice/tests/` إلى `8` وحدات `RefCounted` معيارية يقودها المنسّق `verify_vertical_slice.gd` (`gates_core_g1_g8.gd`, `gates_env_g9_g14.gd`, `gates_rts_g15_g18.gd`, `gates_v15_g19_g20.gd`, `verify_g21_rts.gd`, `verify_g22_v153.gd`, `verify_g23_factions.gd`, `verify_g23_path_a.gd`) مع دعم الفلترة السريعة `-- --gate=G23` (أو `--gate=G22,G23-PATH-A`) وطباعة **`Structured Gate Handover Summary`** (`CombatDC <= 18`, `9/9 DC <= 4`, `0` leaked `Vulkan RIDs`, `Lockstep Hashes`, `Sim ms/tick`):
+تم تفكيك حزمة الاختبارات في `adapters/godot/vertical_slice/tests/` إلى `9` وحدات `RefCounted` معيارية يقودها المنسّق `verify_vertical_slice.gd` (`gates_core_g1_g8.gd`, `gates_env_g9_g14.gd`, `gates_rts_g15_g18.gd`, `gates_v15_g19_g20.gd`, `verify_g21_rts.gd`, `verify_g22_v153.gd`, `verify_g23_factions.gd`, `verify_g23_path_a.gd`, `verify_g24_path_a_plus.gd`) مع دعم الفلترة السريعة `-- --gate=G24` (أو `--gate=G23,G24`) وطباعة **`Structured Gate Handover Summary`** (`CombatDC <= 18`, `9/9 DC <= 4`, `0` leaked `Vulkan RIDs`, `Lockstep Hashes`, `Sim ms/tick`):
 
 - **`G1–G22` (`v1.5.0 – v1.5.3`):** التضاريس، `ST-AN / MDF-HCR`، الشيدرات الـ `10` في `rd/`، الإطارات المكدسة `ANIM`، `Gameplay FX LUT`، `OS-HAO / OSCS / OPED`، `SHAC / CH-BPP / STAM`، التدمير الفوكسلي، `FOW`، فحص العقود (`LLM_CONTRACT.md = 143` و`0` مسارات `res://` في `voxel_path_b/*.gd`)، `G18-LLM`، `G21` (`Q10-*`)، و`G22` (`VSRJ/VSRS`, `AI`, `Audio`, `Path A 100u`).
 - **`G23` (`v1.5.4`):** `G23-CPU-TECH-POWER` (`3` فصائل، طاقة، رؤية `26c/23c`، `Slot 2` عند `(-288,-288)`، صفر حرق رصيد)، `G23-CPU-BALLISTICS-ABILITIES` (مدفعية + `AA_HOMING` + قدرات + بتّات `0x01/0x02`)، `G23-CPU-LOCKSTEP-VSRS` (`20/60/144 Hz` + `VSRS v1/v2`)، `G23-VK-STREAMING` (`RtsMatchAssetLoader` + `rebuild_match_rig()` + `F9` lazy carve + `CombatDC <= 18` + `SB` فعلي)، و`G23-PATH-A-PERF` (`200u SingleQuadFast` + `1-DC MultiMesh Swarm` + `z_remap_lut` + نوم CPU + `0` تسريب).
+- **`G24` (`v1.5.5`):** `G24-PATH-A-PLUS` (`Headless + Live Vulkan`) يتحقق من `ghost_opacity`، `pusher_cutout`، `emissive_blink_*`، `palette_row_*`، `apply_velocity_tilt()`، `trigger_slice_build()` (مع العودة لسبات المعالج)، `attach_socket_decal()`، حزمة `Scale2x` 2×، وكاش الزوايا `SpriteStackAngleCache2D` (`steps=48`, LRU eviction, `apply_to_sprite()`, `0` تسريب `orphans=0`).
 
 ```bash
 # فتح المشروع التفاعلي في محرر Godot 4.3+ / 4.4+:
 godot --path adapters/godot
 
-# 1) التحقق المنطقي/العقدي السريع بدون واجهة رسومية (كامل G1–G23 أو بوابة محددة خلال ~3–5 ثوانٍ):
+# 1) التحقق المنطقي/العقدي السريع بدون واجهة رسومية (كامل G1–G24 أو بوابة محددة خلال <1–5 ثوانٍ):
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
-godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G23
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G24
 
-# 2) التحقق البصري الحقيقي على Vulkan (G1–G23 كامل أو -- --gate=G23):
+# 2) التحقق البصري الحقيقي على Vulkan (G1–G24 كامل أو -- --gate=G24):
 xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
   godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
