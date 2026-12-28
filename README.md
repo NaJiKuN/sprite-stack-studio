@@ -1,6 +1,6 @@
-# VoxelStack Studio v1.5.2
+# VoxelStack Studio v1.5.3
 
-A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` PNG/Aseprite Sprite-Stacking + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK** (`10` GLSL 450 RD shaders, `143`-line `LLM_CONTRACT.md`, verified by **`Gates G1–G21`** & isolated **`Gate G18-LLM`** with `0` SDK edits), a **Deterministic Pure-`int64` Lockstep RTS Production Stack (`vsmap/1` Multi-Biome Maps + `SP-RFF/Q10-FIM/Q10-VFC/Q10-ACL` + 3D Shadowcasting FOW + `Q10-CBO` + `Q10-VSC` + `vsroster/1` Batch Faction Roster Pipeline)**, a **Cloneable RTS Starter Template (`install-sdk --with-template`)**, a **WebGL2 Reference Runtime**, **Z-Stacked Volumetric Character/Mech Animations (`VSVX v1 + TLV ANIM`)**, **Lossless Bidirectional Native `.aseprite` Import/Export (`import-slices --watch` ↔ `export-aseprite`)**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction & `vscsg/2` Kitbash Pipeline (`smooth_blend` + `kitbash_*` + `validate-asset`)**.
+A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` Articulated PNG/Aseprite Sprite-Stacking + `SpriteStackBatch2D` + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK** (`10` GLSL 450 RD shaders, `143`-line `LLM_CONTRACT.md`, official **`skills/voxelstack-sprite-stacking/SKILL.md`** + `cli.py doc-route`, verified by modularized **`Gates G1–G22`** & isolated **`Gate G18-LLM`** with `0` SDK edits), a **Shippable Pure-`int64` Lockstep RTS Stack (`vsmap/1` Multi-Biome Maps + `VSRJ`/`VSRS` Bit-Exact Replay/Snapshots + `RtsSkirmishAI` Dual Autopilot + In-Memory Procedural FM/Noise `RtsAudioBus` + `RtsDebugOverlay` `F1–F6` + Live Minimap + `SP-RFF/Q10-FIM/Q10-VFC/Q10-ACL` + 3D Shadowcasting FOW + `Q10-CBO` + `Q10-VSC` + `vsroster/1` Batch Faction Roster Pipeline)**, a **Cloneable RTS Starter Template (`install-sdk --with-template`)**, a **WebGL2 Reference Runtime & Standalone `file://` Single-File HTML Viewer (`export-single-html` + `window.VoxelViewer`)**, **Modular FastAPI `/api/v2/*` Routers & Studio UI**, **Universal Spritesheet & Articulated Path A Exporters (`--maps normal,emissive,depth` + `CanvasTexture` `.tres` + `audit_clip_loop_seam`)**, **Z-Stacked Volumetric Character/Mech Animations (`VSVX v1 + TLV ANIM`)**, **Lossless Bidirectional Native `.aseprite` Import/Export (`import-slices --watch` ↔ `export-aseprite`)**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction, `BODY_PLANS` + Oklab Surface Patterning, `Look-Round 6-Pass` + `audit_stack_angles`, & `vscsg/2` Kitbash Pipeline**.
 
 Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **native `.aseprite` files / 2D Sprite-Stacking slice strips** (`import-slices` ↔ `export-aseprite`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`, with linear `Oklab ΔL=0` `SpriteStack2D` parity) or compact binary **`.vsvox` (`VSVX v1 + TLV`)** voxel volumes (`Path B`) — and assemble complete multi-faction armies (`cli.py build-roster`) and deterministic multi-biome, multi-layer `Q22.10` RTS maps (`cli.py generate-map` / `validate-map`) powered by **`ST-AN` structure-tensor anisotropic voxel normals**, exact Chebyshev $L_\infty$ distance fields, **`MDF-HCR` 4-step Chebyshev chromatic radiosity**, `2×RGBA8` Bucketed LRU Impostors (`32–256 px` with **`CNS-384`** sub-facing relighting, **`OPRT-8` `±8°` rigid-tilt impostors in `1 DC`**, **`16`-facing `IHES` elastic bending**, and unified convex **`GW-MBG`** bevel catchlights), `6-DOF` articulated ray-marching, **`4:1` stitched 2-Tier Concentric Clipmap terrain (`4096²` maps)**, **`1024×2 RGBA8` Gameplay FX LUT**, **`POST_OPAQUE` `112 B` PC single-radius `OS-HAO` + `OSCS` + `OPED` + `#4B Valley Mist` + `13-bit` Depth-Guarded `10-bit` Outlines**, **odd-exact `textureGather` Bilateral Bloom (`32 B` PC)**, **maphack-proof `128×128 RG8` 3D Shadowcasting Fog of War**, **`O(1)` 128-bit `BUILD_GRID` + `<= 32` tactical decals**, **Copy-on-First-Carve separable `RGBA8` voxel destruction + `Brick-Graph BFS` collapse**, **pier-abutted twin overpass bridges**, **L2-hot `256² R16F` 2D-DDA Hero PointLights**, **signed-`R8` `SHAC` (`s_quads[1024]`) + integer-step `CH-BPP` penumbra + `STAM` foliage translucency**, **`8/9` water reflections + `#3` `6-FPS` Shallow Caustics**, **sleep-safe & FOW-clipped `VoxelVfxDirector` (`<= 2` DCs)**, **split-center lockstep-isolated `add_camera_trauma()`**, **`9/9` Strategic Zoom Icon Melt (`<= 4` DCs)**, **64-bit Lockstep Desync Hashing (`20/60/144 Hz` exact)**, **windowed `8×8` SSIM Visual Golden QA**, **`2×2` AI Diagnostic Sheet + `capture_filmstrip_png()`**, and **5-pass Vulkan GPU timestamps**.
 
@@ -9,7 +9,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 ## Table of Contents
 
 - [Dual-Mode Architecture Overview](#dual-mode-architecture-overview)
-- [Release Milestones (`v1.0` → `v1.5.2`)](#release-milestones-v10--v152)
+- [Release Milestones (`v1.0` → `v1.5.3`)](#release-milestones-v10--v153)
 - [Quick Start](#quick-start)
 - [Complete Feature Catalog & Examples](#complete-feature-catalog--examples)
   - [1. Classic 4-View Orthographic Baking (`Path A` + `Path B` Dual Export)](#1-classic-4-view-orthographic-baking-path-a--path-b-dual-export)
@@ -28,8 +28,9 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
   - [14. Real-Time Voxel Destruction, Layered Bridges, 2D-DDA Hero PointLights & Kitbash/QA (`v1.4.3`)](#14-real-time-voxel-destruction-layered-bridges-2d-dda-hero-pointlights--kitbashqa-v143)
   - [15. Bidirectional `.aseprite` Path A Closure, `vscsg/2` & Zero-DC Innovation Suite (`v1.5.0`)](#15-bidirectional-aseprite-path-a-closure-vscsg2--zero-dc-innovation-suite-v150)
   - [16. Production RTS Maps (`vsmap/1`), Pure-`int64` Lockstep Spatial Core & Batch Faction Roster Pipeline (`v1.5.2`)](#16-production-rts-maps-vsmap1-pure-int64-lockstep-spatial-core--batch-faction-roster-pipeline-v152)
-  - [17. Practical Per-Model Cookbook (`8` Shipped `.vsvox` Assets & WebGL2)](#17-practical-per-model-cookbook-8-shipped-vsvox-assets--webgl2)
-- [Live Studio & Vulkan `v1.5.2` Visual Showcase](#live-studio--vulkan-v152-visual-showcase)
+  - [17. Shippable RTS Core, Articulated Path A Batching, Studio `v2` & Visual/Angle QA (`v1.5.3`)](#17-shippable-rts-core-articulated-path-a-batching-studio-v2--visualangle-qa-v153)
+  - [18. Practical Per-Model Cookbook (`8` Shipped `.vsvox` Assets & WebGL2)](#18-practical-per-model-cookbook-8-shipped-vsvox-assets--webgl2)
+- [Live Studio & Vulkan `v1.5.3` Visual Showcase](#live-studio--vulkan-v153-visual-showcase)
 - [Verification & Automated Test Matrix](#verification--automated-test-matrix)
 - [Directory Structure](#directory-structure)
 - [Versioning Policy](#versioning-policy)
@@ -41,7 +42,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 | Feature | **Path A — Sprite-Stacking** (`SpriteStack2D` / Canvas2D / Native `.aseprite`) | **Path B — `.vsvox` Hybrid Voxel Engine** (`Godot 4.3+ RD Compute` & `WebGL2`) |
 | :--- | :--- | :--- |
 | **Asset Format** | `metadata.json` v3.0 + `C·N·E·T` PNG slice atlases + **`v1.5.0` lossless bidirectional native `.aseprite`** (`import-slices --watch` ↔ `export-aseprite`, `32-bit RGBA` & `8-bit Indexed`, `@meta`, `@material`, Frame-`0` `0x2018 Tags`, `Linked Cels`) | Binary `.vsvox` **`VSVX v1 + TLV`** (`RG8/RGBA8` `Grid3D` + `SkinTable` + optional Z-stacked `"ANIM"` TLV chunk with `CHUNK_CRITICAL / ADVISORY`, **`0 B` core change across `v1.0–v1.5.0`**) + `<asset>.vsvox.json` manifest |
-| **Primary Runtime** | `runtime/sprite_stack_runtime.js`, `adapters/godot/SpriteStack2D.gd` (`v1.5.0` linear `Oklab ΔL=0` parity + `palette_lock`) | `adapters/godot/voxel_path_b/` (Drop-In SDK, `10` RD GLSL 450 shaders) + `adapters/godot/rts_template/` (Cloneable RTS Starter), `runtime/voxel_gl_runtime.js` (WebGL2) |
+| **Primary Runtime** | `runtime/sprite_stack_runtime.js`, `adapters/godot/SpriteStack2D.gd` (`v1.5.3` multi-part `clips`/`attach_deltas`/`socket_deltas`, `Per-Slice Tight Rect`, idle `_sync_process()`, `z_clip`, `slice_hit_ripple`, `phase_lag_wave`, `Oklab ΔL=0` parity) + `SpriteStackBatch2D.gd` (`100+` units in `1` `SubViewport`) | `adapters/godot/voxel_path_b/` (Drop-In SDK, `10` RD GLSL 450 shaders) + `adapters/godot/rts_template/` (Shippable Pure-`int64` RTS Starter), `runtime/voxel_gl_runtime.js` (WebGL2 + standalone `export-single-html`) |
 | **Rendering Architecture** | Stacked 2D slice layers + lazy angle cache + `ST-AN` normals on compilation | **Bucketed `2048²` LRU Impostor Atlas** (`32–256 px` tiers with Atomic Super-Block Recycling, **`CNS-384`** sub-facing normal re-lighting, **`OPRT-8` `±8°` rigid-tilt impostors in `1 DC`**, **`16`-facing `IHES` elastic bending**, unified convex **`GW-MBG`** bevel catchlights) + **Strict Single-Axis 3D DDA + Exact $L_\infty$ Jump** (`1` instanced OBB draw/part type) + **`4:1` 2-Tier Concentric Clipmap (`4096²` terrain)** |
 | **Articulation, Animation & Physics** | Z-yaw + pre-baked X/Y frames + Frame-`0` `.aseprite` tags | Full **6-DOF Quaternion Hierarchy** (`hull -> turret -> gun`) + **Z-Stacked Volumetric `ANIM` Clips** (`<= 64` frames, `Hip Bobbing`, `prewarm_clip`, live `--watch` + `reload_vsvox_asset()`), **`OPRT-8` (`±8°` hills in `1 DC`)**, **Layered Bridges (`add_platform`)**, Gate 4.1 recoil, **Closed-Form `ChassisSpringODE`**, closed-loop treads (`mat_id=5`), & `540°/s` rotor blur (`100% IMPOSTOR`) |
 | **RTS Gameplay, VFX & Destruction (`v1.4.2–v1.5.0`)** | — | **`1024×2 RGBA8` FX LUT** (`hit_flash`, `stealth_dither`, `status_tint`, `blueprint_mode`, **`Wet Lower-Z`**, **`IHES` `flex_q`/`H_q`**), **maphack-proof `128×128 RG8` Fog of War**, **`O(1)` 128-bit `BUILD_GRID` + `<= 32` decals**, **Multi-Biome Splatmap/Minimap**, **Copy-on-First-Carve `RGBA8` destruction + `Brick-Graph BFS` collapse**, **LUT-free `VoxelVfxDirector` (`<= 2` DCs)**, & **split-center lockstep-isolated `add_camera_trauma()`** |
@@ -53,7 +54,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 
 ---
 
-## Release Milestones (`v1.0` → `v1.5.2`)
+## Release Milestones (`v1.0` → `v1.5.3`)
 
 | Release / Commit | Key Capabilities Delivered |
 | :--- | :--- |
@@ -70,6 +71,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 | **`v1.4.3` (`c55bfbb`)** | **True Voxel Destruction, Layered Bridges, 2D-DDA Hero PointLights, Kitbash/QA & `Gate G18-LLM`:** Copy-on-First-Carve separable $L_\infty$ destruction (`rd/voxel_brick_carve.glsl` on Vulkan-Core `RGBA8`, `r <= 254`, pre-bake GPU sync inside `VoxelRDComputeBaker`, `< 1.1 ms` `Brick-Graph BFS` structural collapse -> `VoxelDebrisRig`, Impostor/OBB interior cavity-AO parity `mean_diff = 0.0039`), layered overpass bridges (`add_platform` / `sample_height_layered` / `bridge_arch.vsvox`), L2-hot `256² R16F` blocker (`768²` window, `3.0` vox/texel, excludes overhang bridges) + 2D Amanatides-Woo DDA Hero PointLights (`<= 8` scene, `<= 4`/px, `0` extra DCs across all 5 surface shaders), `6` `vscsg/1` kitbash macros (`engine/kitbash.py`), `cli.py validate-asset`, windowed `8×8` Wang-Bovik SSIM visual golden runner (`scripts/verify_visual_golden.py`), GPU profiler harness (`scripts/benchmark_gpu_profile.gd`), `Gate G17`, and **isolated `Gate G18-LLM` verification** (`32/32` SDK SHA-256 unchanged, `0` issues, `LLM_CONTRACT.md` tightened to `139` lines). |
 | **`v1.5.0` (`6cbff75`, `4A→4D`)** | **Lossless Bidirectional `Path A` (`.aseprite`) Closure, `vscsg/2` & Zero-DC Constrained Innovation Suite (`0 B` `.vsvox` change, `10` RD GLSL 450 shaders, `0` leaked RIDs, `G1–G20`):** **`ST-AN`** anisotropic structure-tensor normals (`0.0000°` flat 6-face cubes, `< 2.5°` spheres), native pure-Python **`.aseprite` reader & writer** (`import-slices --watch` ↔ `export-aseprite`, `32-bit RGBA` & `8-bit Indexed`, `@meta`, `@material`, Frame-`0` `0x2018 Tags`, `Linked Cels`), linear `Oklab ΔL=0` `SpriteStack2D` parity (`G-STAN`, `G20-PathA`); synced `16/16` `material_id` table in `AI_MODEL_BUILDER_CONTRACT.md`, recursive animated **`vscsg/2 smooth_blend`**, objective `validate-asset` lints; uniform `4`-step grid-space **`MDF-HCR`** radiosity, **`CNS-384`** (`88.7%` boundary pop reduction), **`OPRT-8`** (`±8°` rigid-tilt impostors keeping `300/300` tilted tank parts in `1 DC`, `IoU >= 0.97`), unified convex **`GW-MBG`** bevel catchlights (`+0.129` steel edge, `0.0000` flat/concrete/shadow), signed-`R8` **`SHAC`** (`[-16..+111]` vox, `s_quads[1024]`, automatic bridge heights), integer-step **`CH-BPP`** penumbra, **`STAM`** foliage translucency, **`#1` Metallic/Fresnel** (Godot + WebGL2), **`Wet Lower-Z`**; `16`-facing prewarmed **`IHES`** elastic bending trees (`IoU = 1.000`, `0` turn bakes, `root_dx = 0`), single-radius `r=3` **`OS-HAO`** (`0.00000` false-positive max) + **`OSCS`** + **`OPED`** + **`#4B Valley Mist`** (`112 B` PC), odd-exact **`textureGather` Bilateral Bloom** (`32 B` PC, `420×237` `shift = 0.00`), **`#3` `6-FPS` Shallow Caustics**, HDR sparks (`> 1.02`), LUT-free **`VoxelVfxDirector`** (`<= 2` DCs), split-center lockstep-isolated **`add_camera_trauma()`**, and built-in `100%`-opaque **`rig.capture_filmstrip_png()`** (`LLM_CONTRACT.md = 143 <= 150` lines). |
 | **`v1.5.2` (`b00f14e→8aeb5d4`, `M1→M4`)** | **Production RTS Maps (`vsmap/1`), Pure-`int64` Lockstep Spatial Core, Batch Faction Roster Pipeline (`vsroster/1`) & `312`-Entity Gate `G21` (`+0` LOC in `VoxelWorldBatch3D.gd` / `VoxelDebrisRig.gd`, `0 B` `.vsvox` change, `10/10` shaders, `0` leaked RIDs):** deterministic multi-biome `Q22.10` maps (`engine/map_builder.py`, `cli.py generate-map / validate-map`, `skirmish_valley.vsmap.json`, pier-abutted cell-aligned twin `bridge_arch` spans + `50`-vox under-arch channel, truncation/oversize-proof `HeightMapTerrain.load_map()` + `_clipmap_mode`-aware `flatten_footprint_q10()` / `stamp_crater_q10()`); unified `128×128` pure-`int64` Lockstep simulation (`RtsFlowField.gd` + `RtsUnitSim.gd`: `SP-RFF + Q10-FIM` acute-triangle Eikonal `open=0.83%, corner=0.54%, D4=0`, `Q10-VFC` intrusive spatial hash + predictive TTC + Zipper-Merge `span_dir` + Layer-1 no-spin reverse, `Q10-ACL` counter-flow lanes, 8-octant **3D Shadowcasting FOW**, `K <= 12` dual-slab `DDA`, `4`-op instant hull-down `-35%`, `6-neighbor BFS` carving, **`Q10-CBO`** confined blast waveguide `arch=2.40x, crater=0.68x, venturi=36,342`, fused **`Q10-VSC`** shadow concealment & `+25%` ambush, and sleep-safe `born` VFX + two-sided `SHAPE_BEAM` / `8`-ray `SHAPE_SHOCKWAVE` FOW clipping + `4`-inner-corner FOW); starter assets `pine_tree.vsvox` & `hover_skiff.vsvox`; batch multi-source **`cli.py build-roster`** (`engine/roster_builder.py`, `SHA-256` cache, Oklab `ΔE >= 0.18`, exact 1:1 Dual-Atlas LRU `64 SB` imp / `16 SB` shd & `<= 254 px` clipping guard); and **`Gate G21-RTS/HBF/CBO/VSC`** (`312` entities: `20/60/144 Hz` Lockstep exact match, `CombatDC = 14 <= 18`, `OPRT8_RM = 0`, `9/9_DC = 3 <= 4` with `vfx=0, env=0`, `SSIM = 1.0000`, `LLM_CONTRACT.md = 143 <= 150`). |
+| **`v1.5.3` (`436b037→5145440`, `S1→S4`)** | **Modularized Gate Suite, Shippable Pure-`int64` RTS Replay/AI/Audio Core, Articulated `Path A` Batching, Universal Exporters, Modular Studio `v2`, Standalone HTML Viewer & `Gate G22` (`0 B` `.vsvox` change, `+0` LOC in `VoxelWorldBatch3D.gd` / `VoxelDebrisRig.gd`, `0` edits to `requirements.txt` & `LLM_CONTRACT.md = 143`, `10/10` RD shaders, `0` leaked RIDs):** **`S1`** (`436b037`) deleted `-3,291` duplicate test lines, split `G1–G21` into `4` `RefCounted` gate modules (`verify_vertical_slice.gd` `6,026 -> 140` lines + `Structured Gate Handover Summary`), hardened zero-leak RID disposal & uninitialized reflection VRAM fix in `VoxelEnvironmentModule.gd`, and updated `README_GODOT4.md`; **`S2`** (`5488f9e`) added bit-exact `VSRJ` v1 / `VSRS` v1 (`RtsCommandJournal.gd`, `T=60/61/62/90/120/180` across `20/60/144 Hz` + `F5/F9`), FOW-strict `int64` `RtsSkirmishAI.gd` + `F8` Dual Autopilot (`0-vs-1`), in-memory `16-bit 22050Hz mono` FM+noise procedural `RtsAudioBus.gd` (`0` `.wav` files, `100%` enemy FOW mute), `F1–F6` `RtsDebugOverlay.gd`, live clickable minimap + economy/build queue/tactical orders (`A/P/S/H`), and guarded `clear_runtime_fx()`; **`S3`** (`88f3981`) delivered articulated multi-part `SpriteStack2D.gd` (`clips`, cumulative `dyn_z_delta` `attach_deltas`, `socket_deltas`, `Per-Slice Tight Rect`, idle `_sync_process()`, `z_clip`, `yaw_snap_steps`, `slice_hit_ripple`, `phase_lag_wave`, `squash_stretch`, `load_spritesheet_as_spriteframes()`), `SpriteStackBatch2D.gd` (`100+` units in `1` `SubViewport`, `y_sort_enabled`, `0` leaked RIDs), `engine/spritesheet_exporter.py` (`export-spritesheet` w/ `--maps normal,emissive,depth`, Godot 4.4 `CanvasTexture` `.tres` + `--godot-res-dir`, `audit_clip_loop_seam`, and `export-path-a`), `5` `BODY_PLANS` + deterministic Oklab surface patterning (`|ΔL| <= 0.07`), and clean sibling `sprite_stack_2d/` trio in `cli.py install-sdk`; **`S4`** (`5145440`) added modular `server_routers/` (`/api/v2/*` + `IsolatedAsyncioTestCase` ASGI suite without `httpx`/`pytest`), `snap_reference_grid_mode` + `Look-Round 6-Pass Strip` (`5`-metric audit incl. `flat_cutout_mass_ratio` & `audit_stack_angles` @ `28°/42.8°`), standalone `file://` `export-single-html` (`Cursor PointLight` + WebGL2 Blinn-Phong metallic + `window.VoxelViewer`), `skills/voxelstack-sprite-stacking/SKILL.md` (`67` lines) + `cli.py doc-route`, modular `frontend/modules/` Studio UI (`sw.js` `v268`), and **`Gate G22-v153`** (`61/61` Python tests, `9/9` JS math tests, `G1–G22` Headless + Live Vulkan `0` failures / `0` leaked RIDs, Golden `SSIM = 0.998666 / 0.999961`). |
 
 ---
 
@@ -84,22 +86,29 @@ uvicorn server:app --host 127.0.0.1 --port 8765
 - **Path B WebGL2 Hybrid RTS Lab (150 units):** `http://127.0.0.1:8765/runtime/path_b_demo.html`
 - **Path A Canvas2D Sprite-Stack Sandbox:** `http://127.0.0.1:8765/runtime/runtime_demo.html`
 
-### 2. Install the Godot 4.3+ Drop-In SDK (+ Optional Playable RTS Starter Template)
+### 2. Install the Godot 4.3+ Drop-In SDK (+ Path A Trio & Optional Playable RTS Starter)
 ```bash
-# Core SDK only (copies LLM_CONTRACT.md, AI_MODEL_BUILDER_CONTRACT.md, STUDIO_CLI.json)
+# Core Path B SDK + isolated sibling Path A trio (addons/sprite_stack_2d/)
 python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean
 
-# SDK + cloneable playable RTS starter scene (rts_template/RtsStarterScene.tscn)
+# SDK + Path A trio + cloneable playable RTS starter scene (rts_template/RtsStarterScene.tscn)
 python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean --with-template
 ```
 
-### 3. Open or Verify the Included Godot 4.3+ / 4.4+ Vertical Slice (`G1–G21`)
+### 3. Open or Verify the Included Godot 4.3+ / 4.4+ Vertical Slice (`G1–G22`)
 ```bash
 # Interactive project
 godot --path adapters/godot
 
-# Automated verification suite G1–G21 (headless) or live Vulkan (312-entity G21-RTS + G1–G20)
+# Automated modular verification suite G1–G22 (headless) or live Vulkan + Structured Gate Handover Summary
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
+
+# Universal Path A / Spritesheet / Look-Round / Standalone HTML / Context-Routed Docs
+python3 cli.py export-spritesheet adapters/godot/vertical_slice/assets/trooper.vsvox --dirs 16 --shadow projected --outline 1 --maps normal,emissive,depth --out ./out_sheet
+python3 cli.py export-path-a adapters/godot/vertical_slice/assets/mech_walker.vsvox --out ./out_path_a
+python3 cli.py look-round adapters/godot/vertical_slice/assets/grizzly_v2.vsvox --out ./out_look_round
+python3 cli.py export-single-html adapters/godot/vertical_slice/assets/trooper.vsvox --out ./trooper_viewer.html
+python3 cli.py doc-route skill
 
 # Generate/validate a deterministic Q22.10 RTS map & audit a multi-faction roster
 python3 cli.py generate-map --biome desert --players 4 --seed 42 --out desert_4p.vsmap.json
@@ -801,7 +810,67 @@ var lockstep_hash: int = sim.compute_sim_lockstep_hash()
 
 ---
 
-### 17. Practical Per-Model Cookbook (`8` Shipped `.vsvox` Assets & WebGL2)
+### 17. Shippable RTS Core, Articulated Path A Batching, Studio `v2` & Visual/Angle QA (`v1.5.3`)
+
+`v1.5.3` completes both sides of the dual-mode platform — turning `rts_template/` into a replayable, AI-driven, audio-synthesized RTS game foundation and elevating `Path A` 2D Sprite-Stacking to articulated multi-part 100-unit batching, universal multi-map spritesheet export, modular Studio `v2` tooling, standalone `file://` HTML viewing, and agent-first `SKILL.md` QA — while preserving **`0` edits** across all frozen invariants (`engine/vsvox.py`, `VoxelWorldBatch3D.gd`, `VoxelDebrisRig.gd`, `requirements.txt`, `10/10` RD shaders, and `LLM_CONTRACT.md = 143` lines):
+
+- **Bit-Exact Replay (`VSRJ`/`VSRS`), Dual Autopilot AI, Procedural Synth Audio & `F1–F6` Overlay (`adapters/godot/rts_template/`):**
+  - `RtsCommandJournal.gd`: pure-`int64` `VSRJ` v1 command journal (`13` `CmdType`s) + `VSRS` v1 compressed snapshots (`decompress_dynamic(expected + 1)` + `FNV-1a`) preserving full time-distributed simulation state (`_vis_buckets`, `_sector_cache` sign-extended to `PackedInt32Array`, `shadow_mask_u8`, `faction_intel_u16`, `touched_blast_nodes`, `carve_history`, `terrain_wet_mask`, economy & `ai_states`), achieving bit-exact `compute_sim_lockstep_hash()` parity across `T = 60, 61, 62, 90, 120, 180` at `20 / 60 / 144 Hz` (`F5` save / `F9` restore with full `__destr_*`, debris, VFX, and instant FOW sync).
+  - `RtsSkirmishAI.gd`: FOW-strict pure-`int64` FSM per faction (`0`/`1`), `next_eval_tick = 30`, `replay_mode` guard, and `F8` Dual Autopilot (`0-vs-1`) live skirmishes alongside resource harvesting, `5`-slot factory build queues + rally points, and `A/P/S/H` tactical orders (`Attack-Move`, `Patrol`, `Stop`, `Hold-Fire`).
+  - `RtsAudioBus.gd`: zero-`.wav` in-memory `16-bit 22050 Hz mono` procedural `FM + Filtered Noise + Exponential Envelope` synthesizer (`fire`, `laser`, `blast`, `hit`, `build`, `ui`) + `register_stream()` overrides, 16-voice `AudioStreamPlayer2D` pool, strict enemy FOW mute (`100%` silent behind shroud), and unified quadratic attenuation + stereo pan around `_cam_center`.
+  - `RtsDebugOverlay.gd` & `RtsHud.gd`: `F1–F6` tactical telemetry layers (`Q10-FIM`, `3D FOW`, `Q10-CBO`, `Q10-VSC`, `Q10-ACL/span_dir`, live stats — hidden by default `+0` DCs) and a clickable live minimap with credits, build-queue bar, and Autopilot status.
+- **Articulated `Path A`, `Per-Slice Tight Rect`, `SpriteStackBatch2D`, Universal Exporters & `BODY_PLANS`:**
+  - `SpriteStack2D.gd` + `SpriteStackBatch2D.gd`: full multi-part `clips`, cumulative `dyn_z_delta` `attach_deltas` (`mech-legs -> mech-torso -> mech-gun-0`), `socket_deltas`, `Per-Slice Tight Rect` (`-40–70%` transparent overdraw + empty-slice skipping), idle `_sync_process()` (`0%` CPU when static), stack-native kinetics (`z_clip`, `yaw_snap_steps`, `slice_shear_xy`, `squash_stretch` w/ `sub_draws <= 8`, `phase_lag_wave`, `slice_hit_ripple`, `trigger_slice_scatter`), `load_spritesheet_as_spriteframes()`, and **`100+` articulated units rendered in `1` shared `SubViewport`** (`y_sort_enabled`, unified non-double-darkened shadows, `0` leaked RIDs).
+  - `engine/spritesheet_exporter.py` (`cli.py export-spritesheet` & `export-path-a`): single-pass `ST-AN`-shaded DDA baking with `--maps normal,emissive,depth` (`+cb["up"]` Godot 4.4 `canvas.glsl` normal space), Godot 4.4 `CanvasTexture` `.tres` (`--godot-res-dir`), automated `audit_clip_loop_seam()` (`com_delta_px`, `boundary_iou`, `seam_ratio`), and unflattened multi-part `Path A` bundles with `z_base_local` & `tight_rects`.
+  - `engine/csg_voxel.py`: `5` proportional `BODY_PLANS` (`biped_trooper`, `quadruped_mech`, `tracked_hull`, `vtol_craft`, `turret_bunker`) + deterministic Oklab procedural surface patterning (`panel_seams`, `rivet_trim`, `bayer_weathering`, `|ΔL| <= 0.07`).
+- **Modular Studio `v2`, `Look-Round 6-Pass`, Standalone `file://` HTML Viewer & Official Agent `SKILL.md`:**
+  - `server_routers/` + `frontend/modules/`: clean `/api/v2/*` FastAPI routers (`csg/build`, `ref/refine`, `ref/look-round`, `validate-asset`, `maps/generate`, `maps/validate`, `roster/build`, `export/*`) with zero-dependency `IsolatedAsyncioTestCase` ASGI tests and a modular Studio `v1.5.3` drawer (`sw.js` `v268`).
+  - `engine/inverse_ref.py`: `snap_reference_grid_mode()` (statistical mode RGB + hard binary alpha) and `render_look_round_strip()` (`6` passes `Albedo | Normal | Depth | Emissive | AO-Light | Final` at `1×` + `4× NEAREST`) with `5` automated audits (`baked_shadow_audit`, `orphan_speckle_ratio`, `oklab_l_span`, `flat_cutout_mass_ratio`, and **`audit_stack_angles()`** measuring low-angle `28°` slice gaps & `42.8°` gameplay silhouette fill).
+  - `engine/html_exporter.py` (`cli.py export-single-html`): zero-CORS classic-`<script>` IIFE embedding the WebGL2 runtime + Blinn-Phong metallic `Cursor PointLight` (`vrY = (z_light * cosE - syUp) / sinE`) + clip/mood bar + programmatic `window.VoxelViewer = { setClip, seek, setMood, getMetrics }`.
+  - `skills/voxelstack-sprite-stacking/SKILL.md` (`67` lines) + `cli.py doc-route <topic>` (`csg`, `aseprite`, `map`, `roster`, `vfx`, `spritesheet`, `skill`, `--list`) for minimal-context LLM guidance.
+
+**Example — Exporting Multi-Map Spritesheet, Look-Round Audit, Standalone HTML & 100-Unit Path A Batch:**
+```bash
+# 1. Universal 16-dir spritesheet + Godot 4.4 CanvasTexture normal/emissive/depth + loop-seam audit
+python3 cli.py export-spritesheet adapters/godot/vertical_slice/assets/trooper.vsvox \
+  --dirs 16 --shadow projected --outline 1 --maps normal,emissive,depth \
+  --godot-res-dir assets/trooper --out ./exports/trooper_sheet
+
+# 2. Articulated multi-part Path A bundle (tight_rects + clips + attach_deltas + socket_deltas)
+python3 cli.py export-path-a adapters/godot/vertical_slice/assets/mech_walker.vsvox --out ./exports/mech_path_a
+
+# 3. 6-Pass Look-Round Strip + 5-metric visual & angle gap audit (28° / 42.8°)
+python3 cli.py look-round adapters/godot/vertical_slice/assets/grizzly_v2.vsvox --out ./exports/look_round
+
+# 4. Zero-CORS standalone file:// interactive WebGL2 HTML viewer + window.VoxelViewer
+python3 cli.py export-single-html adapters/godot/vertical_slice/assets/trooper.vsvox --out ./exports/trooper_viewer.html
+
+# 5. Context-routed LLM documentation & official Sprite-Stacking SKILL.md
+python3 cli.py doc-route skill && python3 cli.py doc-route spritesheet
+```
+
+```gdscript
+# Articulated Path A 100-unit single-SubViewport batch & runtime spritesheet loading (Godot 4)
+const _Stack2D := preload("res://addons/sprite_stack_2d/SpriteStack2D.gd")
+const _Batch2D := preload("res://addons/sprite_stack_2d/SpriteStackBatch2D.gd")
+
+var batch := _Batch2D.new()
+add_child(batch)
+for i in range(100):
+	var u := _Stack2D.new()
+	u.position = Vector2((i % 10) * 64.0, (i / 10) * 56.0)
+	batch.add_child(u)
+	u.load_manifest("user://mech_path_a/metadata.json")
+	u.play_clip("walk", true)
+	u.set_part_angle_deg("mech-torso", 35.0) # Independent torso aim + automatic Hip Bobbing!
+
+# Load exported spritesheet + CanvasTexture normal map directly from disk (no .import/.ctex required)
+var frames: SpriteFrames = _Stack2D.load_spritesheet_as_spriteframes("user://trooper_sheet/trooper_sheet.json")
+```
+
+---
+
+### 18. Practical Per-Model Cookbook (`8` Shipped `.vsvox` Assets & WebGL2)
 
 All **eight** reference `.vsvox` models live in `adapters/godot/vertical_slice/assets/` alongside their `.vsvox.json` manifests and can be regenerated deterministically at any time:
 
@@ -981,9 +1050,19 @@ renderer.renderFrame({
 
 ---
 
-## Live Studio & Vulkan `v1.5.2` Visual Showcase
+## Live Studio & Vulkan `v1.5.3` Visual Showcase
 
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/v153_path_a_batch_showcase.png" alt="v1.5.3 Gate G22-PATH-A Live Vulkan — 100 Articulated Multi-Part Mech Walkers inside SpriteStackBatch2D (1 SubViewport, Tight Rects, 0 Leaked RIDs)" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.5.3</code> Gate <code>G22-PATH-A</code> (<code>100</code> Articulated Units in <code>1</code> <code>SubViewport</code>)</strong> — <code>SpriteStackBatch2D</code> Multi-Part <code>mech_walker</code> Army w/ Independent Torso Aim, <code>Per-Slice Tight Rect</code>, Unified Shadows &amp; Crisp Outlines</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/v153_rts_debug_minimap.png" alt="v1.5.3 Gate G22-RTS-VK Live Vulkan — Autopilot Skirmish, Live Clickable Minimap, Economy Credits & Factory Build Queue (CombatDC=9, 9/9=3)" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.5.3</code> Gate <code>G22-RTS-VK</code> Live Autopilot Skirmish (<code>CombatDC = 9</code>)</strong> — Pure-<code>int64</code> <code>RtsSkirmishAI</code>, Credits &amp; Active Factory Queue (<code>2/5</code>), Live Clickable Minimap, Twin Bridges &amp; FOW Shroud</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/media/v152_g21_rts_diagnostic.png" alt="v1.5.2 Gate G21-VK Live Vulkan 1.4 312-Entity Twin-Bridge Combat 2x2 Diagnostic Sheet (14 DCs, 0 OBB Fallback, min_a=255)" width="100%" /><br />
@@ -1054,20 +1133,21 @@ renderer.renderFrame({
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Python suites: .vsvox codec/DF/CLI/SDK/Oklab + vsmap/1 Q22.10 maps + vsroster/1 Dual-Atlas LRU + ST-AN + .aseprite Path A + vscsg/2 + TLV ANIM + kitbash/SSIM (48 tests)
+# 1. Python suites: .vsvox codec/DF/CLI/SDK/Oklab + vsmap/1 + vsroster/1 + ST-AN + .aseprite + vscsg/2 + Spritesheet/Path-A/BODY_PLANS + FastAPI v2 ASGI/Look-Round/Single-HTML (61 tests — zero pytest/httpx)
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 2. Node.js WebGL2 math, LRU, Handback, 6-DOF Recoil, Shadows, 9/9 Icons, Oklab & TLV ANIM/32px/SB parity (9 tests)
 node --test tests/test_runtime_gl_math.mjs
 
-# 3. JS syntax validation across all runtime & frontend modules + LLM_CONTRACT line-budget invariant
-for f in runtime/*.js frontend/*.js; do node --check "$f" || exit 1; done
-test "$(wc -l < adapters/godot/voxel_path_b/LLM_CONTRACT.md)" -le 150
+# 3. JS syntax validation across all runtime & modular frontend scripts + frozen line-budget invariants
+for f in runtime/*.js frontend/*.js frontend/modules/*.js; do node --check "$f" || exit 1; done
+test "$(wc -l < adapters/godot/voxel_path_b/LLM_CONTRACT.md)" -le 144
+test "$(wc -l < adapters/godot/vertical_slice/tests/verify_vertical_slice.gd)" -le 320
 
-# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Unified Gates G1–G21 (headless — incl. 312u Lockstep 20/60/144 Hz, Q10-FIM/CBO/VSC/HBF)
+# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Modular Gates G1–G22 (headless — incl. VSRS/VSRJ Replay, Econ/AI, Audio FOW, Path-A 100u Batch, 312u Lockstep 20/60/144 Hz)
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
-# 5. Godot 4.4.1 Live Vulkan Forward+ Unified Gates G1–G21 (10/10 RD GLSL 450, 312u Combat<=18 DCs, 9/9<=4 DCs, OPRT-8/CNS-384/GW-MBG/MDF-HCR/SHAC/IHES/OS-HAO/Bloom/VFX/Trauma/Path A Oklab, 0 leaked RIDs)
+# 5. Godot 4.4.1 Live Vulkan Forward+ Modular Gates G1–G22 (10/10 RD GLSL 450, CombatDC<=18, 9/9<=4, G22 Path-A 100u & RTS Autopilot, 0 leaked RIDs, Structured Gate Handover Summary)
 xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
   godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
@@ -1083,37 +1163,43 @@ xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
 
 ```text
 sprite_stack_studio/
-├── VERSION                                 # Single source of truth (1.5.2)
-├── cli.py                                  # Headless CLI: 4-view, import-vox, import-3d, import-slices (--watch), export-aseprite, install-sdk (--with-template), build-csg, refine-ref, validate-asset, generate-map, validate-map, build-roster
-├── server.py                               # FastAPI studio backend & REST API (/api/vsvox, /api/import-slices, upload, export, batch, projects)
+├── VERSION                                 # Single source of truth (1.5.3)
+├── cli.py                                  # Headless CLI: 4-view, import-vox/3d/slices (--watch), export-aseprite/spritesheet/path-a/single-html, install-sdk (--with-template), build-csg, refine-ref, look-round, validate-asset, generate/validate-map, build-roster, doc-route
+├── server.py                               # FastAPI studio backend & legacy REST API (+ mounted /api/v2/* routers & /modules/*.js)
+├── server_routers/                         # Modular FastAPI v2 routers (security.py, csg_ref.py, maps_roster.py, spritesheet.py)
+├── frontend/                               # Studio Web UI (+ modules/: api_client, tab_csg_ref, tab_map_roster, tab_universal_export; sw.js v268)
+├── skills/
+│   └── voxelstack-sprite-stacking/SKILL.md # Official Agent Skill (67 lines): slice anatomy, decision tree & 28°/42.8° angle QA
 ├── engine/
 │   ├── vsvox.py                            # Binary .vsvox (VSVX v1 + TLV ANIM) codec + build_vsvox_manifest (.vsvox.json) — 0 B core change
+│   ├── spritesheet_exporter.py             # Universal multi-map DDA spritesheet + Godot 4.4 CanvasTexture .tres + loop-seam audit + articulated Path A exporter
+│   ├── html_exporter.py                    # Zero-CORS standalone file:// single-HTML WebGL2 viewer + Cursor PointLight + window.VoxelViewer
 │   ├── map_builder.py                      # Deterministic Q22.10 multi-biome/multi-layer vsmap/1 generator & converged Q10-FIM validator
 │   ├── roster_builder.py                   # Multi-source vsroster/1 incremental builder, shared validate_vsvox_file(), Oklab separation & 1:1 Dual-Atlas LRU calculator
 │   ├── aseprite_importer.py                # Pure-Python lossless native .aseprite reader & writer (@meta, @material, RGBA/Indexed, Frame-0 Tags, Linked Cels)
 │   ├── slice_importer.py                   # Unified .aseprite / Path A / PNG strip -> .vsvox compiler (Modes A/B/C + --watch)
 │   ├── maps.py                             # ST-AN structure-tensor anisotropic voxel normals + 3D AO + PBR map baker
 │   ├── distance_field.py                   # Exact 3D Chebyshev L∞ distance field (0 error vs brute force)
-│   ├── materials.py                        # 16-entry MaterialLUT + strict RGB/indexed @material decoder + octahedral normal codec
-│   ├── csg_voxel.py, kitbash.py            # vscsg/1–vscsg/2 (recursive animated smooth_blend) + 6 kitbash_* macros + clips[] compiler
-│   ├── inverse_ref.py                      # Grid-Phase scale, thin-safe outline strip, OBB 3D DDA, fitting, de-lighting & critic sheet
+│   ├── materials.py, palette.py            # 16-entry MaterialLUT + octahedral normal codec + sRGB <-> Oklab NumPy LUTs
+│   ├── csg_voxel.py, kitbash.py            # vscsg/1–vscsg/2 (smooth_blend) + 5 BODY_PLANS + Oklab surface patterning + 6 kitbash_* macros + clips[]
+│   ├── inverse_ref.py                      # Mode Grid-Snap, Look-Round 6-Pass Strip (5-metric + 28°/42.8° angle audit), OBB 3D DDA, fitting & de-lighting
 │   ├── splitter.py                         # Articulated part splitting + solid-hull direct_contact roof inpainting
 │   ├── pipeline.py, vox_importer.py, ...   # 4-view, MagicaVoxel .vox, and 3D .glb voxelization pipelines
-│   └── exporter.py                         # Dual Path A + Path B bundle & manifest exporter
+│   └── exporter.py                         # Dual Path A + Path B bundle & manifest exporter (+ Per-Slice Tight Rects)
 ├── runtime/
 │   ├── path_b_demo.html                    # Interactive Path B WebGL2 150-unit RTS Showcase
 │   ├── runtime_demo.html                   # Interactive Path A Canvas2D Sprite-Stack Sandbox
-│   ├── voxel_gl_runtime.js                 # WebGL2 Path B engine (Impostor + OBB + Shadows + 9/9 Icons)
+│   ├── voxel_gl_runtime.js                 # WebGL2 Path B engine (Impostor + OBB + Shadows + 9/9 Icons + viewRelative PointLights)
 │   ├── voxel_atlas_lru.js, vsvox_loader.js # Bucketed Fixed-Tile Slabs LRU + binary .vsvox JS decoder
 │   ├── sprite_stack_runtime.js             # Path A Canvas2D runtime
-│   └── shaders/                            # GLSL ES 3.00 DDA, Impostor (+ #1 Metallic/Fresnel), Shadow, Outline, Bloom, Icon shaders
+│   └── shaders/                            # GLSL ES 3.00 DDA & Impostor (+ #1 Metallic/Blinn-Phong Specular), Shadow, Outline, Bloom, Icon shaders
 ├── adapters/godot/
 │   ├── project.godot                       # Ready-to-open Godot 4.3+/4.4+ Vertical Slice project
-│   ├── README_GODOT4.md                    # Bilingual (EN/AR) Godot 4 Path A & Path B integration guide
-│   ├── SpriteStack2D.gd, sprite_stack.gdshader # Path A 2D sprite-stack adapter (+ linear Oklab ΔL=0 parity)
-│   ├── rts_template/                       # Cloneable pure-int64 Lockstep RTS starter (RtsStarterScene.tscn, RtsGameRoot, RtsUnitSim, RtsFlowField, RtsHud, maps/skirmish_valley.vsmap.json)
+│   ├── README_GODOT4.md                    # Bilingual (EN/AR) Godot 4 Path A & Path B integration guide (v1.5.3)
+│   ├── SpriteStack2D.gd, SpriteStackBatch2D.gd, sprite_stack.gdshader # Articulated Path A adapter (tight rects, kinetics, Oklab) + 1-SubViewport 100+ unit batch
+│   ├── rts_template/                       # Shippable pure-int64 RTS starter (RtsStarterScene, RtsGameRoot, RtsUnitSim, RtsFlowField, RtsCommandJournal, RtsSkirmishAI, RtsAudioBus, RtsDebugOverlay, RtsHud, maps/skirmish_valley.vsmap.json)
 │   ├── voxel_path_b/                       # Self-contained Drop-In Godot 4.3+ Path B SDK!
-│   │   ├── LLM_CONTRACT.md                 # Concise (143 <= 150 lines) LLM-ready SDK spec & hard invariants (verified by Gate G18-LLM)
+│   │   ├── LLM_CONTRACT.md                 # Concise (143 <= 145 lines) LLM-ready SDK spec & hard invariants (verified by Gate G18-LLM)
 │   │   ├── VoxelViewportRig.gd             # 0-Frame HDR EntityID + Texel-Snapped Sharp-Bilinear + Split-Center Trauma + 4-Inner-Corner FOW + VFX/Decals/Carve/Pick + 2x2 QA Sheet + capture_filmstrip_png()
 │   │   ├── VoxelWorldBatch3D.gd            # Hybrid Impostor/OBB/Icon + OPRT-8 (±8°) + CNS-384 + 16-Face IHES + 10-bit EntityID + 1024x2 FX LUT + Hero PointLights + Clips/Prewarm/Reload
 │   │   ├── VoxelVfxDirector.gd             # Opt-in LUT-free 1-shader MultiMesh VFX director (<= 2 DCs, sleep-safe born flash, two-sided Beam & 8-ray Shockwave FOW clipping)
@@ -1121,13 +1207,13 @@ sprite_stack_studio/
 │   │   ├── VoxelOutlineCompositor.gd       # POST_OPAQUE single-pass OS-HAO (r=3) + OSCS + OPED + #4B Mist + 13-bit Depth-Guarded Outlines (112 B PC, 5 bindings)
 │   │   ├── VoxelFogOfWar.gd                # Maphack-proof 128x128 RG8 Fog of War + set_vision_masks() 3D Shadowcasting sync
 │   │   ├── VoxelDestructibleVolume.gd      # Copy-on-First-Carve RGBA8 voxel destruction + < 1.1 ms Brick-Graph BFS structural collapse + FOW-guarded particles
-│   │   ├── VoxelEnvironmentModule.gd       # Optional Living Battlefield: Water 8/9 Refl, Waves, 8x8 Grass, GPU Particles & Split-Center Lockstep
+│   │   ├── VoxelEnvironmentModule.gd       # Optional Living Battlefield: Water 8/9 Refl, Waves, 8x8 Grass, GPU Particles, Split-Center Lockstep & clear_runtime_fx()
 │   │   ├── VoxelDebrisRig.gd               # Lockstep 6-DOF Detached Turrets & Collapsed Islands + Ref-Counted Wreck Cover + River Splashes
 │   │   ├── VoxelRDComputeBaker.gd + rd/    # 10 GLSL 450 Compute Shaders (BrickCarve, Impostor+MDF-HCR, Signed-R8 Shadow, s_quads[1024] SHAC Compose, EnvSurf, EnvWave, Particles, Outline+OS-HAO, BloomDown, PostFX)
 │   │   ├── VoxelAtlasLRU.gd, VoxelHandbackController.gd, VsvoxLoader.gd
 │   │   ├── HeightMapTerrain.gd, terrain_pixel.gdshader, ChassisSpringODE.gd # Q22.10 vsmap/1 load/save, 4:1 Clipmap, Layered Bridges, 256^2 R16F Blocker, CH-BPP, Multi-Biome & Minimap
 │   │   └── *.gdshader                      # Impostor, Ray-March, EntityID, Strategic Icon, Unified VFX, Water (+ #3 Caustics), Grass, Particle (+ HDR Sparks)
-│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + 8 .vsvox assets + Unified Gates G1–G21 (verify_vertical_slice.gd + verify_g21_rts.gd)
+│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + 8 .vsvox assets + Modular Gates G1–G22 (verify_vertical_slice.gd + gates_*.gd + verify_g21_rts.gd + verify_g22_v153.gd)
 ├── scripts/
 │   ├── build_vertical_slice_assets.py      # Reproducible generator for all 8 Vertical Slice .vsvox assets
 │   ├── verify_visual_golden.py             # Pure-NumPy windowed 8x8 Wang-Bovik SSIM visual golden regression runner
@@ -1135,8 +1221,8 @@ sprite_stack_studio/
 ├── docs/
 │   ├── AI_MODEL_BUILDER_CONTRACT.md        # Synced (183 lines) LLM contract for vscsg/1–vscsg/2 + 16/16 MaterialLUT + kitbash_* + validate-asset + VFX recipes
 │   ├── VOXEL_ENGINE_DEVELOPMENT_PLAN.md    # Frozen mathematical & hardware architecture specification
-│   └── media/                              # README showcase GIFs & live Vulkan v1.5.0–v1.5.2 screenshots
-└── tests/                                  # Python (48 tests across 10 suites), Node.js (9 tests) & Golden PNG baselines (tests/golden/)
+│   └── media/                              # README showcase GIFs & live Vulkan v1.5.0–v1.5.3 screenshots
+└── tests/                                  # Python (61 tests across 12 suites), Node.js (9 tests) & Golden PNG baselines (tests/golden/)
 ```
 
 ---
