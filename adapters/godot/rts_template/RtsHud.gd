@@ -10,6 +10,7 @@ signal autopilot_toggled(enabled: bool)
 signal tactical_order_requested(order_name: String)
 signal building_code_selected(bcode: int)
 signal ability_requested()
+signal lobby_requested()
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
@@ -25,6 +26,7 @@ var _queue_label: Label = null
 var _build_btn: Button = null
 var _autopilot_btn: Button = null
 var _ability_btn: Button = null
+var _lobby_btn: Button = null
 var _queue_bar: HBoxContainer = null
 var _minimap_sz: int = 136
 
@@ -41,6 +43,9 @@ var _mm_radar_online: bool = true
 var _mm_arch_id: String = ""
 var _mm_queue_text: String = "Queue: idle"
 var _mm_dragging: bool = false
+var _mm_replay_mode: bool = false
+var _mm_replay_tick: int = 0
+var _mm_replay_target: int = 0
 var _queue_buttons: Array[Dictionary] = []
 
 
@@ -92,6 +97,12 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 	_ability_btn.position = Vector2(262.0, 56.0)
 	_ability_btn.pressed.connect(func() -> void: ability_requested.emit())
 	add_child(_ability_btn)
+
+	_lobby_btn = Button.new()
+	_lobby_btn.text = "Lobby (L)"
+	_lobby_btn.position = Vector2(356.0, 56.0)
+	_lobby_btn.pressed.connect(func() -> void: lobby_requested.emit())
+	add_child(_lobby_btn)
 
 	# Compact bottom-left factory queue & tactical order strip
 	var bottom_box := VBoxContainer.new()
@@ -182,6 +193,9 @@ func rebind_rig(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 	terrain = p_terrain
 	_hud_units.clear()
 	_mm_arch_id = ""
+	_mm_replay_mode = false
+	_mm_replay_tick = 0
+	_mm_replay_target = 0
 	if is_instance_valid(terrain):
 		refresh_minimap()
 	queue_redraw()
@@ -205,9 +219,12 @@ func _rebuild_queue_buttons_for_faction(sim: RefCounted, arch_id: String) -> voi
 		_queue_buttons.append({"btn": btn, "prereq_tags": ud.get("prereq_tags", [])})
 
 
-func update_hud_state(sim: RefCounted, autopilot_on: bool = false) -> void:
+func update_hud_state(sim: RefCounted, autopilot_on: bool = false, replay_target_tick: int = 0) -> void:
 	if sim == null:
 		return
+	_mm_replay_mode = bool(sim.get("replay_mode"))
+	_mm_replay_tick = int(sim.get("sim_tick"))
+	_mm_replay_target = replay_target_tick
 	var cred_raw = sim.get("credits_i64")
 	if (cred_raw is PackedInt64Array or cred_raw is Array) and cred_raw.size() >= 1:
 		_mm_credits = int(cred_raw[0])
@@ -281,15 +298,23 @@ func update_hud_state(sim: RefCounted, autopilot_on: bool = false) -> void:
 		_minimap_overlay.queue_redraw()
 
 
+func _format_status_text(match_state: String) -> String:
+	var base: String = ""
+	if match_state == "victory":
+		base = "VICTORY! Press R to Restart"
+	elif match_state == "defeat":
+		base = "DEFEAT! Press R to Restart"
+	else:
+		base = "VoxelStack RTS (v1.5.6) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | L: Lobby | F5/F9: Save/Load | F8: Autopilot"
+	if _mm_replay_mode:
+		return "[REPLAY T=%d/%d] %s" % [_mm_replay_tick, _mm_replay_target, base]
+	return base
+
+
 func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = "playing") -> void:
 	_hud_units = units_with_ents
 	if _status_label != null:
-		if match_state == "victory":
-			_status_label.text = "VICTORY! Press R to Restart"
-		elif match_state == "defeat":
-			_status_label.text = "DEFEAT! Press R to Restart"
-		else:
-			_status_label.text = "VoxelStack RTS (v1.5.4) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | F5/F9: Save/Load | F8: Autopilot"
+		_status_label.text = _format_status_text(match_state)
 	queue_redraw()
 	if _minimap_overlay != null:
 		_minimap_overlay.queue_redraw()

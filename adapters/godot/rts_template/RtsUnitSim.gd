@@ -50,12 +50,22 @@ var _accum_units: int = 0
 var _in_fixed_tick: bool = false
 
 var rng_state_u64: int = 0x517CC1B727220A95
+var initial_rng_seed_u64: int = 0x517CC1B727220A95
+var active_spawn_indices: Array[int] = []
+var last_match_cfg: Dictionary = {}
 var credits_i64: PackedInt64Array = PackedInt64Array([1000, 1000])
 var harvest_income_total_i64: PackedInt64Array = PackedInt64Array([0, 0])
 var power_gen_i64: PackedInt64Array = PackedInt64Array([0, 0])
 var power_drain_i64: PackedInt64Array = PackedInt64Array([0, 0])
 var low_power_u8: PackedByteArray = PackedByteArray([0, 0])
 var tech_tier: PackedInt32Array = PackedInt32Array([1, 1])
+# Pure-integer battle telemetry (NOT folded into compute_sim_lockstep_hash()!)
+# Note: units_spawned_by_faction counts ALL non-building unit spawns (starting + produced).
+var units_spawned_by_faction: PackedInt64Array = PackedInt64Array()
+var units_lost_by_faction: PackedInt64Array = PackedInt64Array()
+var damage_dealt_q10_by_faction: PackedInt64Array = PackedInt64Array()
+var first_t2_tick: PackedInt64Array = PackedInt64Array()
+var first_t3_tick: PackedInt64Array = PackedInt64Array()
 var unlocked_tags: Array[Dictionary] = [{}, {}]
 var resource_nodes: Array[Dictionary] = []
 var carve_history: Array[Dictionary] = []
@@ -130,6 +140,10 @@ func recompute_faction_power_and_tech_q10(f: int) -> void:
 	low_power_u8[f] = 1 if drain > gen else 0
 	tech_tier[f] = max_t
 	unlocked_tags[f] = tags
+	if f < first_t2_tick.size() and max_t >= 2 and int(first_t2_tick[f]) < 0:
+		first_t2_tick[f] = sim_tick
+	if f < first_t3_tick.size() and max_t >= 3 and int(first_t3_tick[f]) < 0:
+		first_t3_tick[f] = sim_tick
 
 
 func recompute_all_factions_power_and_tech() -> void:
@@ -206,7 +220,15 @@ func init_empty_sim(terrain: Node, map_data: Dictionary = {}, match_cfg: Diction
 	_accum_units = 0
 	_in_fixed_tick = false
 	move_marker_ticks = 0
-	rng_state_u64 = 0x517CC1B727220A95
+	rng_state_u64 = int(match_cfg["rng_seed_u64"]) if match_cfg.has("rng_seed_u64") else 0x517CC1B727220A95
+	initial_rng_seed_u64 = rng_state_u64
+	active_spawn_indices.clear()
+	last_match_cfg = {}
+	for mk in match_cfg.keys():
+		var mv = match_cfg[mk]
+		if mv is Object:
+			continue
+		last_match_cfg[mk] = mv.duplicate(true) if (mv is Dictionary or mv is Array) else mv
 
 	credits_i64.resize(num_factions)
 	harvest_income_total_i64.resize(num_factions); harvest_income_total_i64.fill(0)
@@ -214,6 +236,11 @@ func init_empty_sim(terrain: Node, map_data: Dictionary = {}, match_cfg: Diction
 	power_drain_i64.resize(num_factions); power_drain_i64.fill(0)
 	low_power_u8.resize(num_factions); low_power_u8.fill(0)
 	tech_tier.resize(num_factions); tech_tier.fill(1)
+	units_spawned_by_faction.resize(num_factions); units_spawned_by_faction.fill(0)
+	units_lost_by_faction.resize(num_factions); units_lost_by_faction.fill(0)
+	damage_dealt_q10_by_faction.resize(num_factions); damage_dealt_q10_by_faction.fill(0)
+	first_t2_tick.resize(num_factions); first_t2_tick.fill(-1)
+	first_t3_tick.resize(num_factions); first_t3_tick.fill(-1)
 	unlocked_tags.clear()
 	ai_states.clear()
 	ai_factions.clear()
@@ -279,14 +306,90 @@ func init_empty_sim(terrain: Node, map_data: Dictionary = {}, match_cfg: Diction
 				})
 
 
+func _is_dry_buildable_q10(x_q10: int, y_q10: int) -> bool:
+	return flow.sample_terrain_z_q10(x_q10, y_q10) > flow.water_level_q10 and is_build_cell_valid_q10(x_q10, y_q10)
+
+
+func _find_dry_valid_cell_q10(pref_x_q10: int, pref_y_q10: int, margin_q10: int = 24576, min_node_sep_q10: int = 0, existing_nodes: Array = []) -> Vector2i:
+	var min_x: int = -flow.half_w_q10 + margin_q10
+	var max_x: int = flow.half_w_q10 - margin_q10
+	var min_y: int = -flow.half_d_q10 + margin_q10
+	var max_y: int = flow.half_d_q10 - margin_q10
+	var bx: int = clampi(pref_x_q10, min_x, max_x)
+	var by: int = clampi(pref_y_q10, min_y, max_y)
+	var sep2: int = min_node_sep_q10 * min_node_sep_q10
+	if _is_dry_buildable_q10(bx, by) and _far_enough_from_nodes_q10(bx, by, sep2, existing_nodes):
+		return Vector2i(bx, by)
+	var step: int = 8192
+	for r in range(1, 25):
+		for dy in range(-r, r + 1):
+			for dx in range(-r, r + 1):
+				if absi(dx) != r and absi(dy) != r:
+					continue
+				var cx: int = clampi(bx + dx * step, min_x, max_x)
+				var cy: int = clampi(by + dy * step, min_y, max_y)
+				if _is_dry_buildable_q10(cx, cy) and _far_enough_from_nodes_q10(cx, cy, sep2, existing_nodes):
+					return Vector2i(cx, cy)
+	return Vector2i(bx, by)
+
+
+func _find_dry_valid_footprint_q10(pref_x_q10: int, pref_y_q10: int, fp_half_q10: int, margin_q10: int = 49152) -> Vector2i:
+	var min_x: int = -flow.half_w_q10 + margin_q10
+	var max_x: int = flow.half_w_q10 - margin_q10
+	var min_y: int = -flow.half_d_q10 + margin_q10
+	var max_y: int = flow.half_d_q10 - margin_q10
+	var bx: int = clampi(pref_x_q10, min_x, max_x)
+	var by: int = clampi(pref_y_q10, min_y, max_y)
+	if flow.sample_terrain_z_q10(bx, by) > flow.water_level_q10 and is_build_footprint_valid_q10(bx, by, fp_half_q10):
+		return Vector2i(bx, by)
+	var step: int = 8192
+	for r in range(1, 25):
+		for dy in range(-r, r + 1):
+			for dx in range(-r, r + 1):
+				if absi(dx) != r and absi(dy) != r:
+					continue
+				var cx: int = clampi(bx + dx * step, min_x, max_x)
+				var cy: int = clampi(by + dy * step, min_y, max_y)
+				if flow.sample_terrain_z_q10(cx, cy) > flow.water_level_q10 and is_build_footprint_valid_q10(cx, cy, fp_half_q10):
+					return Vector2i(cx, cy)
+	return _find_dry_valid_cell_q10(bx, by, margin_q10)
+
+
+func _far_enough_from_nodes_q10(cx: int, cy: int, min_sep2: int, existing_nodes: Array) -> bool:
+	if min_sep2 <= 0 or existing_nodes.is_empty():
+		return true
+	for rn in existing_nodes:
+		var dx: int = cx - int(rn["x_q10"])
+		var dy: int = cy - int(rn["y_q10"])
+		if dx * dx + dy * dy < min_sep2:
+			return false
+	return true
+
+
+func _record_damage_dealt_q10(attacker_f: int, prev_hp_q10: int, new_hp_q10: int) -> void:
+	var dealt: int = maxi(0, prev_hp_q10 - new_hp_q10)
+	if dealt > 0 and attacker_f >= 0 and attacker_f < damage_dealt_q10_by_faction.size():
+		damage_dealt_q10_by_faction[attacker_f] += dealt
+
+
 func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}, match_cfg: Dictionary = {}) -> void:
 	init_empty_sim(terrain, map_data, match_cfg)
-	resource_nodes = [
-		{"id": 0, "x_q10": -262144, "y_q10": 147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
-		{"id": 1, "x_q10": -229376, "y_q10": -147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
-		{"id": 2, "x_q10": 262144, "y_q10": -147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
-		{"id": 3, "x_q10": 229376, "y_q10": 147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
-	]
+	var eff_map: Dictionary = map_data
+	if eff_map.is_empty() and terrain != null and terrain.get("map_metadata") is Dictionary:
+		eff_map = terrain.get("map_metadata")
+	var raw_spawns = eff_map.get("spawns", [])
+	var custom_sp = match_cfg.get("spawn_points", [])
+	var has_custom_sp: bool = (custom_sp is Array and not (custom_sp as Array).is_empty())
+	var is_custom_map: bool = (not is_legacy_mode) and (str(eff_map.get("name", "")) != "skirmish_valley")
+	var use_map_spawns: bool = is_custom_map and (not has_custom_sp) and (raw_spawns is Array) and ((raw_spawns as Array).size() >= num_factions)
+
+	if not use_map_spawns:
+		resource_nodes = [
+			{"id": 0, "x_q10": -262144, "y_q10": 147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
+			{"id": 1, "x_q10": -229376, "y_q10": -147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
+			{"id": 2, "x_q10": 262144, "y_q10": -147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
+			{"id": 3, "x_q10": 229376, "y_q10": 147456, "remaining_i64": 5000, "max_i64": 5000, "rate_i64": 5},
+		]
 
 	if not is_legacy_mode:
 		var default_anchors := [
@@ -294,11 +397,43 @@ func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}, match_
 			{"x_q10": 229376, "y_q10": -65536, "yaw_bam": 2048},
 			{"x_q10": -294912, "y_q10": -294912, "yaw_bam": 512},
 		]
-		var custom_sp = match_cfg.get("spawn_points", [])
+		var selected_anchors: Array[Dictionary] = []
+		if use_map_spawns:
+			var sp_arr: Array = raw_spawns as Array
+			var req_idx = match_cfg.get("spawn_indices", [])
+			if req_idx is Array and (req_idx as Array).size() >= num_factions:
+				var valid_req: bool = true
+				var parsed_idx: Array[int] = []
+				for ri in range(num_factions):
+					var idx_v: int = int((req_idx as Array)[ri])
+					if idx_v < 0 or idx_v >= sp_arr.size():
+						valid_req = false
+						break
+					parsed_idx.append(idx_v)
+				if valid_req:
+					active_spawn_indices = parsed_idx
+			if active_spawn_indices.is_empty():
+				if num_factions == 2 and sp_arr.size() >= 4:
+					active_spawn_indices = [0, 2]
+				else:
+					for fi in range(num_factions):
+						active_spawn_indices.append(fi)
+			for fi in range(num_factions):
+				var entry_d: Dictionary = sp_arr[active_spawn_indices[fi]]
+				selected_anchors.append({
+					"x_q10": int(entry_d.get("x_q10", 0)),
+					"y_q10": int(entry_d.get("y_q10", 0)),
+					"yaw_bam": int(entry_d.get("facing_bam", entry_d.get("yaw_bam", 0))) & 4095,
+				})
+		else:
+			for fi in range(num_factions):
+				var anc_d: Dictionary = default_anchors[fi % default_anchors.size()]
+				if has_custom_sp and fi < (custom_sp as Array).size() and (custom_sp as Array)[fi] is Dictionary:
+					anc_d = (custom_sp as Array)[fi]
+				selected_anchors.append(anc_d)
+
 		for f in range(num_factions):
-			var anc: Dictionary = default_anchors[f % default_anchors.size()]
-			if custom_sp is Array and f < (custom_sp as Array).size() and (custom_sp as Array)[f] is Dictionary:
-				anc = (custom_sp as Array)[f]
+			var anc: Dictionary = selected_anchors[f]
 			var bx: int = int(anc.get("x_q10", 0))
 			var by: int = int(anc.get("y_q10", 0))
 			var byaw: int = int(anc.get("yaw_bam", 0)) & 4095
@@ -311,6 +446,11 @@ func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}, match_
 					continue
 				var sx: int = clampi(bx + int(sb.get("ox_q10", 0)), -flow.half_w_q10 + 49152, flow.half_w_q10 - 49152)
 				var sy: int = clampi(by + int(sb.get("oy_q10", 0)), -flow.half_d_q10 + 49152, flow.half_d_q10 - 49152)
+				if use_map_spawns:
+					var fp_h: int = int(sp_d.get("footprint_half_q10", 40960))
+					var safe_b: Vector2i = _find_dry_valid_footprint_q10(sx, sy, fp_h, 49152)
+					sx = safe_b.x
+					sy = safe_b.y
 				spawn_from_spec_q10(sp_d, f, sx, sy, {
 					"id": "f%d_%s_%d" % [f, sid, sb_idx],
 					"yaw_bam": byaw,
@@ -325,6 +465,10 @@ func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}, match_
 					continue
 				var ux: int = clampi(bx + int(su.get("ox_q10", 0)), -flow.half_w_q10 + 24576, flow.half_w_q10 - 24576)
 				var uy: int = clampi(by + int(su.get("oy_q10", 0)), -flow.half_d_q10 + 24576, flow.half_d_q10 - 24576)
+				if use_map_spawns and int(sp_u.get("domain", 0)) != _RtsFlowField.DOMAIN_AIR:
+					var safe_u: Vector2i = _find_dry_valid_cell_q10(ux, uy, 24576)
+					ux = safe_u.x
+					uy = safe_u.y
 				spawn_from_spec_q10(sp_u, f, ux, uy, {
 					"id": "f%d_%s_%d" % [f, sid_u, su_idx],
 					"yaw_bam": byaw,
@@ -332,6 +476,29 @@ func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}, match_
 					"group_id": 1 if int(sp_u.get("domain", 0)) == 0 else 2,
 				})
 				su_idx += 1
+
+		if use_map_spawns:
+			var sp_arr_rn: Array = raw_spawns as Array
+			resource_nodes.clear()
+			for ni in range(4):
+				var sp_rn: Dictionary = sp_arr_rn[ni % sp_arr_rn.size()]
+				var sp_x: int = int(sp_rn.get("x_q10", 0))
+				var sp_y: int = int(sp_rn.get("y_q10", 0))
+				var dx_c: int = -1 if sp_x > 0 else 1
+				var dy_c: int = -1 if sp_y > 0 else 1
+				var lap: int = ni / sp_arr_rn.size()
+				var off_x: int = dx_c * (98304 if (lap & 1) == 0 else 49152)
+				var off_y: int = dy_c * (49152 if (lap & 1) == 0 else 98304)
+				var safe_rn: Vector2i = _find_dry_valid_cell_q10(sp_x + off_x, sp_y + off_y, 24576, 32768, resource_nodes)
+				resource_nodes.append({
+					"id": ni,
+					"x_q10": safe_rn.x,
+					"y_q10": safe_rn.y,
+					"remaining_i64": 5000,
+					"max_i64": 5000,
+					"rate_i64": 5,
+				})
+
 		recompute_all_factions_power_and_tech()
 		refresh_all_vision_now()
 		return
@@ -534,6 +701,8 @@ func spawn_unit_q10(spec: Dictionary) -> int:
 			else:
 				flow.add_rect_obstacle_q10(x_q10, y_q10, b_half_q10, b_half_q10, true, 0x01FF) # 9 layers = 72 vox
 		recompute_faction_power_and_tech_q10(faction)
+	elif faction >= 0 and faction < units_spawned_by_faction.size():
+		units_spawned_by_faction[faction] += 1
 	return uid
 
 
@@ -1843,9 +2012,13 @@ func _step_projectiles_q10() -> void:
 						var ddy: int = int(tgt_a["y_q10"]) - iy_q10
 						var sr_q10: int = splash_r * flow.cell_q10
 						if ddx * ddx + ddy * ddy <= sr_q10 * sr_q10:
-							tgt_a["hp_q10"] = maxi(0, int(tgt_a["hp_q10"]) - int(pr["damage_q10"]))
+							var prev_hp_a: int = int(tgt_a["hp_q10"])
+							var new_hp_a: int = maxi(0, prev_hp_a - int(pr["damage_q10"]))
+							tgt_a["hp_q10"] = new_hp_a
+							if int(tgt_a["faction"]) != fac:
+								_record_damage_dealt_q10(fac, prev_hp_a, new_hp_a)
 							tgt_a["hit_flash_ticks"] = 10
-							if int(tgt_a["hp_q10"]) <= 0:
+							if new_hp_a <= 0:
 								_kill_unit_q10(tgt_a)
 			elif (t & 1) == 0:
 				pending_vfx_events.append({
@@ -1914,10 +2087,14 @@ func _step_projectiles_q10() -> void:
 func _detonate_homing_q10(pr: Dictionary, ix_q10: int, iy_q10: int, iz_q10: int, tgt_m: Dictionary) -> void:
 	var fac: int = int(pr["faction"])
 	if not tgt_m.is_empty() and bool(tgt_m["alive"]):
-		tgt_m["hp_q10"] = maxi(0, int(tgt_m["hp_q10"]) - int(pr["damage_q10"]))
+		var prev_hp_m: int = int(tgt_m["hp_q10"])
+		var new_hp_m: int = maxi(0, prev_hp_m - int(pr["damage_q10"]))
+		tgt_m["hp_q10"] = new_hp_m
+		if int(tgt_m["faction"]) != fac:
+			_record_damage_dealt_q10(fac, prev_hp_m, new_hp_m)
 		tgt_m["hit_flash_ticks"] = 8
 		pending_audio_events.append({"kind": "hit", "faction": int(tgt_m["faction"]), "x_q10": int(tgt_m["x_q10"]), "y_q10": int(tgt_m["y_q10"])})
-		if int(tgt_m["hp_q10"]) <= 0:
+		if new_hp_m <= 0:
 			_kill_unit_q10(tgt_m)
 	pending_vfx_events.append({
 		"kind": "shockwave", "x_q10": ix_q10, "y_q10": iy_q10, "z_q10": iz_q10,
@@ -2097,7 +2274,10 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 	if dmg > 0 and int(best_tgt.get("smoke_ticks", 0)) > 0:
 		dmg = (dmg * 665) >> 10
 	if dmg > 0:
-		best_tgt["hp_q10"] = maxi(0, int(best_tgt["hp_q10"]) - dmg)
+		var prev_hp_d: int = int(best_tgt["hp_q10"])
+		var new_hp_d: int = maxi(0, prev_hp_d - dmg)
+		best_tgt["hp_q10"] = new_hp_d
+		_record_damage_dealt_q10(my_f, prev_hp_d, new_hp_d)
 		best_tgt["hit_flash_ticks"] = 8
 		pending_audio_events.append({
 			"kind": "hit",
@@ -2105,7 +2285,7 @@ func _try_fire_unit_q10(u: Dictionary) -> bool:
 			"x_q10": int(best_tgt["x_q10"]),
 			"y_q10": int(best_tgt["y_q10"]),
 		})
-		if int(best_tgt["hp_q10"]) <= 0:
+		if new_hp_d <= 0:
 			_kill_unit_q10(best_tgt)
 
 	# First-shot muzzle flash reveals ambusher for 90 ticks (1.5 s) & reloads with suppression penalty (+40% max)!
@@ -2314,6 +2494,9 @@ func _kill_unit_q10(u: Dictionary) -> void:
 				flow.add_rect_obstacle_q10(ox, oy, oh, oh, true, 0x01FF)
 		recompute_faction_power_and_tech_q10(int(u["faction"]))
 		return
+	var lost_f: int = int(u["faction"])
+	if lost_f >= 0 and lost_f < units_lost_by_faction.size():
+		units_lost_by_faction[lost_f] += 1
 	if int(u["domain"]) == _RtsFlowField.DOMAIN_GROUND and int(u["layer_id"]) == 0:
 		var rig_d: Dictionary = faction_db.get_part_rig(str(u["asset_id"]))
 		var cr_r: int = int(rig_d.get("death_crater_r_q10", 0))

@@ -15,8 +15,12 @@ const _RtsHud := preload("RtsHud.gd")
 const _RtsAudioBus := preload("RtsAudioBus.gd")
 const _RtsDebugOverlay := preload("RtsDebugOverlay.gd")
 const _RtsCommandJournal := preload("RtsCommandJournal.gd")
+const _RtsMatchLobby := preload("RtsMatchLobby.gd")
 
 @export var match_factions: PackedStringArray = PackedStringArray()
+@export var show_lobby_on_start: bool = false
+
+var replays_dir: String = "user://replays"
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
@@ -26,10 +30,12 @@ var sim: RefCounted = null
 var hud: Control = null
 var audio_bus: Node2D = null
 var debug_overlay: Control = null
+var lobby: Control = null
 var asset_loader: RefCounted = null
 
 var autopilot_enabled: bool = false
 var _selected_build_code: int = 0
+var _replay_target_tick: int = 0
 
 var _sdk_dir: String = ""
 var _assets_dir: String = ""
@@ -98,15 +104,7 @@ func _ready() -> void:
 		var load_res: Dictionary = terrain.load_map(_map_path)
 		if bool(load_res.get("ok", false)):
 			map_meta = load_res.get("map", {})
-			var ml = map_meta.get("lighting", {})
-			if ml is Dictionary:
-				if ml.has("sun_az_deg"): lighting["sun_az_deg"] = float(ml["sun_az_deg"])
-				if ml.has("sun_el_deg"): lighting["sun_el_deg"] = float(ml["sun_el_deg"])
-				if ml.has("valley_mist_strength"): lighting["valley_mist_strength"] = float(ml["valley_mist_strength"])
-				if ml.has("valley_mist_max_z"): lighting["valley_mist_max_z"] = float(ml["valley_mist_max_z"])
-				if ml.has("valley_mist_color") and ml["valley_mist_color"] is Array:
-					var vc: Array = ml["valley_mist_color"]
-					lighting["valley_mist_color"] = Vector3(float(vc[0]), float(vc[1]), float(vc[2]))
+			_apply_map_lighting(map_meta)
 
 	# CRITICAL: Derive water_level_z from authoritative terrain.water_level_q10 BEFORE attach_terrain!
 	var wz_auth: float = float(terrain.water_level_q10) / 1024.0
@@ -129,7 +127,7 @@ func _ready() -> void:
 	sim.set_replay_mode(false)
 	sim.autopilot_enabled = autopilot_enabled
 	_init_asset_loader()
-	rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
+	_focus_camera_on_faction(0)
 	if fow != null:
 		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
 		fow.commit_texture(1.0)
@@ -158,12 +156,106 @@ func _ready() -> void:
 	hud.tactical_order_requested.connect(_on_hud_tactical_order)
 	if hud.has_signal("ability_requested"):
 		hud.ability_requested.connect(_on_hud_ability_requested)
+	if hud.has_signal("lobby_requested"):
+		hud.lobby_requested.connect(toggle_lobby)
 
 	debug_overlay = _RtsDebugOverlay.new()
 	debug_overlay.name = "RtsDebugOverlay"
 	debug_overlay.consume_f5_key = false # Root owns F5 Quick-Save; Shift+F5 / F7 toggles ACL layer
 	add_child(debug_overlay)
 	debug_overlay.bind_context(rig, sim, audio_bus)
+
+	lobby = _RtsMatchLobby.new()
+	lobby.name = "RtsMatchLobby"
+	add_child(lobby)
+	lobby.visible = show_lobby_on_start
+	lobby.launch_match_requested.connect(_on_lobby_launch_match)
+	lobby.save_replay_requested.connect(func(tag: String) -> void:
+		var res: Dictionary = save_replay_bundle_to_disk(tag)
+		if lobby != null and is_instance_valid(lobby):
+			if bool(res.get("ok", false)):
+				lobby.set_feedback("Saved %s (T=%d, #%s)" % [str(res.get("stem", "")), int(res.get("sim_tick", 0)), str(res.get("lockstep_hash", "")).substr(0, 8)])
+			else:
+				lobby.set_feedback("Save failed: %s" % str(res.get("error", "unknown")))
+			lobby.refresh_replays(list_saved_replays())
+	)
+	lobby.load_snapshot_requested.connect(func(stem: String) -> void:
+		var res: Dictionary = load_saved_snapshot(stem)
+		if not bool(res.get("ok", false)) and lobby != null and is_instance_valid(lobby):
+			lobby.set_feedback("Snapshot load failed: %s" % str(res.get("error", "unknown")))
+	)
+	lobby.play_replay_requested.connect(func(stem: String) -> void:
+		var res: Dictionary = play_saved_replay(stem)
+		if not bool(res.get("ok", false)) and lobby != null and is_instance_valid(lobby):
+			lobby.set_feedback("Replay load failed: %s" % str(res.get("error", "unknown")))
+	)
+	lobby.close_requested.connect(func() -> void:
+		if lobby != null and is_instance_valid(lobby):
+			lobby.visible = false
+	)
+	if show_lobby_on_start:
+		lobby.open_lobby(list_saved_replays())
+
+
+func _apply_map_lighting(map_meta: Dictionary) -> void:
+	var ml = map_meta.get("lighting", {})
+	if ml is Dictionary:
+		if ml.has("sun_az_deg"): lighting["sun_az_deg"] = float(ml["sun_az_deg"])
+		if ml.has("sun_el_deg"): lighting["sun_el_deg"] = float(ml["sun_el_deg"])
+		if ml.has("shadow_strength"): lighting["shadow_strength"] = float(ml["shadow_strength"])
+		if ml.has("shading_bands"): lighting["shading_bands"] = int(ml["shading_bands"])
+		if ml.has("hue_shift_strength"): lighting["hue_shift_strength"] = float(ml["hue_shift_strength"])
+		if ml.has("valley_mist_strength"): lighting["valley_mist_strength"] = float(ml["valley_mist_strength"])
+		if ml.has("valley_mist_max_z"): lighting["valley_mist_max_z"] = float(ml["valley_mist_max_z"])
+		for ck in ["sun_color", "ambient_color", "valley_mist_color"]:
+			if ml.has(ck) and ml[ck] is Array and (ml[ck] as Array).size() >= 3:
+				var vc: Array = ml[ck]
+				lighting[ck] = Vector3(float(vc[0]), float(vc[1]), float(vc[2]))
+	lighting["model_scale_mul"] = 1.0
+
+
+func _focus_camera_on_faction(slot: int = 0) -> void:
+	if sim == null or sim.is_legacy_mode:
+		_cam_center = Vector3(0.0, 12.0, 0.0)
+	else:
+		var found: bool = false
+		for u in sim.units:
+			if bool(u["alive"]) and int(u["faction"]) == slot and bool(u["is_static_building"]) and str(u.get("role", "")) == "factory":
+				_cam_center = Vector3(float(int(u["x_q10"])) / 1024.0, float(int(u["y_q10"])) / 1024.0, 0.0)
+				found = true
+				break
+		if not found:
+			for u in sim.units:
+				if bool(u["alive"]) and int(u["faction"]) == slot and bool(u["is_static_building"]):
+					_cam_center = Vector3(float(int(u["x_q10"])) / 1024.0, float(int(u["y_q10"])) / 1024.0, 0.0)
+					found = true
+					break
+		if not found:
+			for u in sim.units:
+				if bool(u["alive"]) and int(u["faction"]) == slot:
+					_cam_center = Vector3(float(int(u["x_q10"])) / 1024.0, float(int(u["y_q10"])) / 1024.0, 0.0)
+					found = true
+					break
+		if not found:
+			_cam_center = Vector3(0.0, 12.0, 0.0)
+	if rig != null and is_instance_valid(rig):
+		rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
+
+
+func toggle_lobby() -> void:
+	if lobby == null or not is_instance_valid(lobby):
+		return
+	if lobby.visible:
+		lobby.visible = false
+	else:
+		lobby.open_lobby(list_saved_replays())
+
+
+func _on_lobby_launch_match(factions: Array, map_path: String, autopilot: bool) -> void:
+	set_autopilot_enabled(autopilot)
+	rebuild_match_rig(factions, map_path)
+	if lobby != null and is_instance_valid(lobby):
+		lobby.visible = false
 
 
 func _init_asset_loader() -> void:
@@ -270,7 +362,7 @@ static func _dispose_rig(p_rig: Object, p_env: Object = null, p_terr: Object = n
 				VsvoxCls.call("clear_cache")
 
 
-func rebuild_match_rig(new_factions: Array) -> void:
+func rebuild_match_rig(new_factions: Array, new_map_path: String = "", extra_match_cfg: Dictionary = {}) -> void:
 	# Step 1: Capture old refs and immediately zero all state/refs BEFORE freeing
 	var old_rig: Control = rig
 	var old_env: Node = env
@@ -287,6 +379,7 @@ func rebuild_match_rig(new_factions: Array) -> void:
 	_build_mode = false
 	_selected_build_code = 0
 	_pending_order_mode = ""
+	_replay_target_tick = 0
 	_last_entities.clear()
 	_transient_lights.clear()
 	if hud != null:
@@ -298,7 +391,7 @@ func rebuild_match_rig(new_factions: Array) -> void:
 	# Step 2: Dispose old rig, env, terrain, and clear VsvoxLoader cache
 	_dispose_rig(old_rig, old_env, old_terrain, true, _sdk_dir)
 
-	# Step 3: Update match_factions and rebuild rig/terrain/env/fow/vfx/loader/sim/hud/debug
+	# Step 3: Update match_factions / map_path and rebuild rig/terrain/env/fow/vfx/loader/sim/hud/debug
 	var f_packed := PackedStringArray()
 	var f_arr: Array[String] = []
 	for f_id in new_factions:
@@ -307,6 +400,8 @@ func rebuild_match_rig(new_factions: Array) -> void:
 		f_arr.append(fs)
 	match_factions = f_packed
 
+	if not new_map_path.is_empty():
+		_map_path = new_map_path
 	if _sdk_dir.is_empty():
 		_sdk_dir = _resolve_sdk_dir()
 	if _assets_dir.is_empty():
@@ -327,6 +422,7 @@ func rebuild_match_rig(new_factions: Array) -> void:
 		var load_res: Dictionary = terrain.load_map(_map_path)
 		if bool(load_res.get("ok", false)):
 			map_meta = load_res.get("map", {})
+			_apply_map_lighting(map_meta)
 
 	var wz_auth: float = float(terrain.water_level_q10) / 1024.0
 	env = rig.enable_environment({"water_level_z": wz_auth, "water_reflections": true, "grass": true, "grass_density": 0.65, "particles": true})
@@ -338,7 +434,7 @@ func rebuild_match_rig(new_factions: Array) -> void:
 	move_child(rig, 0)
 	if sim == null:
 		sim = _RtsUnitSim.new()
-	var m_cfg: Dictionary = {}
+	var m_cfg: Dictionary = extra_match_cfg.duplicate(true)
 	if not f_arr.is_empty():
 		m_cfg["factions"] = f_arr
 	sim.init_sim(_sdk_dir, terrain, map_meta, m_cfg)
@@ -350,14 +446,14 @@ func rebuild_match_rig(new_factions: Array) -> void:
 	sim.autopilot_enabled = autopilot_enabled
 
 	_init_asset_loader()
-	rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
+	_focus_camera_on_faction(0)
 	if fow != null:
 		fow.reset_shroud()
 		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
 		fow.commit_texture(1.0)
 	if hud != null:
 		hud.rebind_rig(rig, terrain)
-		hud.update_hud_state(sim, autopilot_enabled)
+		hud.update_hud_state(sim, autopilot_enabled, _replay_target_tick)
 	if debug_overlay != null:
 		debug_overlay.bind_context(rig, sim, audio_bus)
 
@@ -474,6 +570,308 @@ func _on_hud_ability_requested() -> void:
 			return
 
 
+func _ensure_replays_dir() -> String:
+	var abs_dir: String = ProjectSettings.globalize_path(replays_dir)
+	DirAccess.make_dir_recursive_absolute(abs_dir)
+	return abs_dir
+
+
+static func _sanitize_replay_stem(raw_tag: String, fallback_tick: int) -> String:
+	var cleaned := ""
+	for i in range(raw_tag.length()):
+		var ch: String = raw_tag.substr(i, 1)
+		var code: int = ch.unicode_at(0)
+		var ok_char: bool = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 45 or code == 95
+		if ok_char:
+			cleaned += ch
+		elif ch == " " or ch == "." or ch == "/" or ch == "\\":
+			if not cleaned.ends_with("_"):
+				cleaned += "_"
+	cleaned = cleaned.strip_edges().trim_prefix("_").trim_suffix("_")
+	if cleaned.length() > 64:
+		cleaned = cleaned.substr(0, 64)
+	if cleaned.is_empty():
+		cleaned = "match_%d_t%d" % [int(Time.get_unix_time_from_system()), fallback_tick]
+	return cleaned
+
+
+static func _hash_hex(h: int) -> String:
+	return String.num_uint64(h, 16).lpad(16, "0")
+
+
+static func _json_safe_dict(src: Variant) -> Dictionary:
+	var out: Dictionary = {}
+	if not (src is Dictionary):
+		return out
+	for k in (src as Dictionary).keys():
+		var ks: String = str(k)
+		if ks == "faction_db":
+			continue
+		var v = (src as Dictionary)[k]
+		if v is Object:
+			continue
+		elif v is Dictionary:
+			out[ks] = _json_safe_dict(v)
+		elif v is Array or v is PackedInt32Array or v is PackedInt64Array or v is PackedStringArray:
+			var arr: Array = []
+			for el in v:
+				if not (el is Object):
+					arr.append(el)
+			out[ks] = arr
+		else:
+			out[ks] = v
+	return out
+
+
+func _read_replay_meta(stem: String) -> Dictionary:
+	var clean_stem: String = _sanitize_replay_stem(stem, 0)
+	if clean_stem.is_empty():
+		return {"ok": false, "error": "Invalid stem"}
+	var abs_dir: String = ProjectSettings.globalize_path(replays_dir)
+	var meta_path: String = abs_dir.path_join(clean_stem + ".meta.json")
+	if not FileAccess.file_exists(meta_path):
+		return {"ok": false, "error": "Missing meta file: %s" % meta_path}
+	var txt: String = FileAccess.get_file_as_string(meta_path)
+	var parsed = JSON.parse_string(txt)
+	if not (parsed is Dictionary):
+		return {"ok": false, "error": "Malformed meta JSON: %s" % meta_path}
+	var meta: Dictionary = parsed
+	meta["ok"] = true
+	meta["stem"] = clean_stem
+	meta["_abs_dir"] = abs_dir
+	return meta
+
+
+static func _decode_seed_from_meta(meta: Dictionary) -> int:
+	if meta.has("initial_rng_seed_hex"):
+		var hx: String = str(meta["initial_rng_seed_hex"]).strip_edges().to_lower()
+		if hx.begins_with("0x"):
+			hx = hx.substr(2)
+		if not hx.is_empty():
+			hx = hx.lpad(16, "0")
+			if hx.length() > 16:
+				hx = hx.substr(hx.length() - 16, 16)
+			var hi: int = ("0x" + hx.substr(0, 8)).hex_to_int()
+			var lo: int = ("0x" + hx.substr(8, 8)).hex_to_int()
+			return (hi << 32) | (lo & 0xFFFFFFFF)
+	if meta.has("initial_rng_seed"):
+		return int(meta["initial_rng_seed"])
+	return 0
+
+
+func save_replay_bundle_to_disk(tag: String = "") -> Dictionary:
+	if sim == null:
+		return {"ok": false, "error": "Sim not initialized"}
+	var snap_res: Dictionary = save_snapshot_and_journal()
+	if not bool(snap_res.get("ok", false)):
+		return {"ok": false, "error": "Failed to encode snapshot/journal"}
+
+	var abs_dir: String = _ensure_replays_dir()
+	var stem: String = _sanitize_replay_stem(tag, int(sim.sim_tick))
+	var vsrs_path: String = abs_dir.path_join(stem + ".vsrs")
+	var vsrj_path: String = abs_dir.path_join(stem + ".vsrj")
+	var meta_path: String = abs_dir.path_join(stem + ".meta.json")
+
+	var f_vsrs := FileAccess.open(vsrs_path, FileAccess.WRITE)
+	if f_vsrs == null:
+		return {"ok": false, "error": "Failed to write %s" % vsrs_path}
+	f_vsrs.store_buffer(_last_snapshot_bytes)
+	f_vsrs.close()
+
+	var f_vsrj := FileAccess.open(vsrj_path, FileAccess.WRITE)
+	if f_vsrj == null:
+		return {"ok": false, "error": "Failed to write %s" % vsrj_path}
+	f_vsrj.store_buffer(_last_journal_bytes)
+	f_vsrj.close()
+
+	var f_arr: Array[String] = []
+	var arch_raw = sim.get("faction_archetypes")
+	if arch_raw is Array and not (arch_raw as Array).is_empty():
+		for fa in (arch_raw as Array):
+			f_arr.append(str(fa))
+	else:
+		for mf in match_factions:
+			f_arr.append(str(mf))
+
+	var seed_raw = sim.get("initial_rng_seed_u64")
+	var seed_i64: int = int(seed_raw) if seed_raw != null else int(sim.rng_state_u64)
+	var sp_arr: Array[int] = []
+	var sp_raw = sim.get("active_spawn_indices")
+	if sp_raw is Array or sp_raw is PackedInt32Array or sp_raw is PackedInt64Array:
+		for si in sp_raw:
+			sp_arr.append(int(si))
+	var m_cfg_safe: Dictionary = _json_safe_dict(sim.get("last_match_cfg"))
+	var lock_hex: String = _hash_hex(sim.compute_sim_lockstep_hash())
+
+	var meta := {
+		"schema": "vsreplaymeta/1",
+		"stem": stem,
+		"factions": f_arr,
+		"map_path": _map_path,
+		"sim_tick": int(sim.sim_tick),
+		"lockstep_hash": lock_hex,
+		"autopilot": bool(autopilot_enabled),
+		"initial_rng_seed": seed_i64,
+		"initial_rng_seed_hex": _hash_hex(seed_i64),
+		"match_cfg": m_cfg_safe,
+		"spawn_indices": sp_arr,
+		"saved_unix": int(Time.get_unix_time_from_system()),
+	}
+
+	var f_meta := FileAccess.open(meta_path, FileAccess.WRITE)
+	if f_meta == null:
+		return {"ok": false, "error": "Failed to write %s" % meta_path}
+	f_meta.store_string(JSON.stringify(meta, "\t"))
+	f_meta.close()
+
+	return {
+		"ok": true,
+		"stem": stem,
+		"dir": abs_dir,
+		"vsrs_path": vsrs_path,
+		"vsrj_path": vsrj_path,
+		"meta_path": meta_path,
+		"sim_tick": int(sim.sim_tick),
+		"lockstep_hash": lock_hex,
+	}
+
+
+func list_saved_replays() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	var abs_dir: String = ProjectSettings.globalize_path(replays_dir)
+	if not DirAccess.dir_exists_absolute(abs_dir):
+		return out
+	var da := DirAccess.open(abs_dir)
+	if da == null:
+		return out
+	da.list_dir_begin()
+	var fn: String = da.get_next()
+	while not fn.is_empty():
+		if not da.current_is_dir() and fn.ends_with(".meta.json"):
+			var stem: String = fn.trim_suffix(".meta.json")
+			var meta_p: String = abs_dir.path_join(fn)
+			var parsed = JSON.parse_string(FileAccess.get_file_as_string(meta_p))
+			if parsed is Dictionary:
+				var d: Dictionary = parsed
+				d["stem"] = str(d.get("stem", stem))
+				d["has_vsrs"] = FileAccess.file_exists(abs_dir.path_join(stem + ".vsrs"))
+				d["has_vsrj"] = FileAccess.file_exists(abs_dir.path_join(stem + ".vsrj"))
+				out.append(d)
+		fn = da.get_next()
+	da.list_dir_end()
+	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var ta: int = int(a.get("saved_unix", 0))
+		var tb: int = int(b.get("saved_unix", 0))
+		if ta != tb:
+			return ta > tb
+		return str(a.get("stem", "")) > str(b.get("stem", ""))
+	)
+	return out
+
+
+func _build_init_cfg_from_meta(meta: Dictionary) -> Dictionary:
+	var init_cfg: Dictionary = _json_safe_dict(meta.get("match_cfg", {}))
+	if meta.has("initial_rng_seed_hex") or meta.has("initial_rng_seed"):
+		init_cfg["rng_seed_u64"] = _decode_seed_from_meta(meta)
+	var sp_raw = meta.get("spawn_indices", [])
+	if sp_raw is Array and not (sp_raw as Array).is_empty():
+		var sp_ints: Array[int] = []
+		for si in (sp_raw as Array):
+			sp_ints.append(int(si))
+		init_cfg["spawn_indices"] = sp_ints
+	return init_cfg
+
+
+func load_saved_snapshot(stem: String) -> Dictionary:
+	var meta: Dictionary = _read_replay_meta(stem)
+	if not bool(meta.get("ok", false)):
+		return meta
+	var clean_stem: String = str(meta["stem"])
+	var abs_dir: String = str(meta["_abs_dir"])
+	var vsrs_path: String = abs_dir.path_join(clean_stem + ".vsrs")
+	if not FileAccess.file_exists(vsrs_path):
+		return {"ok": false, "error": "Missing VSRS file: %s" % vsrs_path}
+	var f_vsrs := FileAccess.open(vsrs_path, FileAccess.READ)
+	if f_vsrs == null:
+		return {"ok": false, "error": "Failed to open VSRS file: %s" % vsrs_path}
+	var vsrs_bytes: PackedByteArray = f_vsrs.get_buffer(f_vsrs.get_length())
+	f_vsrs.close()
+
+	var f_arr: Array[String] = []
+	var mf_raw = meta.get("factions", [])
+	if mf_raw is Array:
+		for fv in (mf_raw as Array):
+			f_arr.append(str(fv))
+	var map_p: String = str(meta.get("map_path", ""))
+	var init_cfg: Dictionary = _build_init_cfg_from_meta(meta)
+	var saved_auto: bool = bool(meta.get("autopilot", false))
+
+	set_autopilot_enabled(saved_auto)
+	rebuild_match_rig(f_arr, map_p, init_cfg)
+	var res: Dictionary = restore_snapshot_bytes(vsrs_bytes)
+	if not bool(res.get("ok", false)):
+		return res
+	if lobby != null and is_instance_valid(lobby):
+		lobby.visible = false
+	return {
+		"ok": true,
+		"sim_tick": int(sim.sim_tick),
+		"lockstep_hash": _hash_hex(sim.compute_sim_lockstep_hash()),
+	}
+
+
+func play_saved_replay(stem: String) -> Dictionary:
+	var meta: Dictionary = _read_replay_meta(stem)
+	if not bool(meta.get("ok", false)):
+		return meta
+	var clean_stem: String = str(meta["stem"])
+	var abs_dir: String = str(meta["_abs_dir"])
+	var vsrj_path: String = abs_dir.path_join(clean_stem + ".vsrj")
+	if not FileAccess.file_exists(vsrj_path):
+		return {"ok": false, "error": "Missing VSRJ file: %s" % vsrj_path}
+	var f_vsrj := FileAccess.open(vsrj_path, FileAccess.READ)
+	if f_vsrj == null:
+		return {"ok": false, "error": "Failed to open VSRJ file: %s" % vsrj_path}
+	var vsrj_bytes: PackedByteArray = f_vsrj.get_buffer(f_vsrj.get_length())
+	f_vsrj.close()
+
+	var jres: Dictionary = _RtsCommandJournal.decode_journal(vsrj_bytes)
+	if not bool(jres.get("ok", false)):
+		return {"ok": false, "error": "VSRJ decode failed: %s" % str(jres.get("error", "corrupt"))}
+
+	var f_arr: Array[String] = []
+	var mf_raw = meta.get("factions", [])
+	if mf_raw is Array:
+		for fv in (mf_raw as Array):
+			f_arr.append(str(fv))
+	var map_p: String = str(meta.get("map_path", ""))
+	var init_cfg: Dictionary = _build_init_cfg_from_meta(meta)
+
+	# Disable live AI emission BEFORE rebuilding & entering strict replay mode
+	set_autopilot_enabled(false)
+	rebuild_match_rig(f_arr, map_p, init_cfg)
+	if sim.journal == null:
+		sim.journal = _RtsCommandJournal.new()
+	sim.journal.clear()
+	for cmd in (jres.get("commands", []) as Array):
+		sim.journal.record(cmd)
+	sim.journal.final_tick = int(jres.get("final_tick", 0))
+	sim.journal.final_hash_i64 = int(jres.get("final_hash_i64", 0))
+	sim.set_replay_mode(true)
+	_replay_target_tick = int(meta.get("sim_tick", jres.get("final_tick", 0)))
+	if hud != null:
+		var empty_hud_items: Array[Dictionary] = []
+		hud.update_hud_state(sim, autopilot_enabled, _replay_target_tick)
+		hud.update_hud_units(empty_hud_items, sim.get_victory_state())
+	if lobby != null and is_instance_valid(lobby):
+		lobby.visible = false
+	return {
+		"ok": true,
+		"target_tick": _replay_target_tick,
+		"expected_hash": str(meta.get("lockstep_hash", "")),
+	}
+
+
 func save_snapshot_and_journal() -> Dictionary:
 	if sim == null:
 		return {"ok": false}
@@ -558,9 +956,10 @@ func _post_restore_or_restart_sync(replay_carves: bool, saved_wet_mask: PackedBy
 		rig.clear_build_grid()
 	_build_mode = false
 	_pending_order_mode = ""
+	_replay_target_tick = 0
 	if hud != null:
 		hud.set_build_mode(false)
-		hud.update_hud_state(sim, autopilot_enabled)
+		hud.update_hud_state(sim, autopilot_enabled, _replay_target_tick)
 
 
 func restore_snapshot_bytes(bytes: PackedByteArray) -> Dictionary:
@@ -609,8 +1008,16 @@ func _restart_match() -> void:
 func _physics_process(delta: float) -> void:
 	if sim == null:
 		return
+	if sim.replay_mode and _replay_target_tick > 0 and sim.sim_tick >= _replay_target_tick:
+		return
 	var dt_units: int = clampi(int(round(delta * float(_RtsUnitSim.LCM_UNITS_PER_SEC))), 1, 720)
-	sim.step_fixed_units(dt_units)
+	if sim.replay_mode and _replay_target_tick > 0:
+		sim._accum_units += dt_units
+		while sim._accum_units >= _RtsUnitSim.FIXED_TICK_UNITS and sim.sim_tick < _replay_target_tick:
+			sim._accum_units -= _RtsUnitSim.FIXED_TICK_UNITS
+			sim.step_fixed_tick()
+	else:
+		sim.step_fixed_units(dt_units)
 	if fow != null:
 		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
 		fow.commit_texture(minf(delta, 0.05))
@@ -818,7 +1225,7 @@ func _process(delta: float) -> void:
 		var uid_s: String = str(u["id"])
 		if vis_by_id.has(uid_s):
 			hud_items.append({"ent": vis_by_id[uid_s], "hp_frac": float(int(u["hp_q10"])) / maxf(1.0, float(int(u["max_hp_q10"])))})
-	hud.update_hud_state(sim, autopilot_enabled)
+	hud.update_hud_state(sim, autopilot_enabled, _replay_target_tick)
 	hud.update_hud_units(hud_items, sim.get_victory_state())
 
 	if debug_overlay != null and debug_overlay.visible:
@@ -834,6 +1241,13 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		var ke := event as InputEventKey
+		if ke.keycode == KEY_L:
+			toggle_lobby()
+			return
+		if lobby != null and is_instance_valid(lobby) and lobby.visible:
+			if ke.keycode == KEY_ESCAPE:
+				lobby.visible = false
+			return
 		if ke.keycode == KEY_B:
 			_build_mode = not _build_mode
 			if hud != null:
@@ -862,6 +1276,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif ke.keycode >= KEY_1 and ke.keycode <= KEY_5:
 			sim.select_control_group(ke.keycode - KEY_0)
 	elif event is InputEventMouseButton:
+		if lobby != null and is_instance_valid(lobby) and lobby.visible:
+			return
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
 			_cam_zoom = clampf(_cam_zoom * 1.12, 0.25, 2.5)
 			rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
@@ -951,6 +1367,8 @@ func _unhandled_input(event: InputEvent) -> void:
 								))
 								break
 	elif event is InputEventMouseMotion:
+		if lobby != null and is_instance_valid(lobby) and lobby.visible:
+			return
 		if _panning:
 			var pan: Vector2 = rig.screen_delta_to_world_pan(event.relative)
 			_cam_center -= Vector3(pan.x, pan.y, 0.0)
@@ -981,3 +1399,4 @@ func _exit_tree() -> void:
 	env = null
 	terrain = null
 	fow = null
+	lobby = null
