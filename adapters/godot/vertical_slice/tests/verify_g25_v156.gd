@@ -171,6 +171,12 @@ func _test_g25_cpu_unique_roster() -> void:
 	for lclip in LEGACY_CLIP_TABLES:
 		_assert_true(db.clip_tables.has(lclip), "G25-CPU-UNIQUE-ROSTER missing legacy clip_table '%s'" % lclip)
 
+	# 1b. Verify Tier-3 heavy mech visual scale stays within [1.25, 1.35]
+	for mech_id in ["vg_siege_mech", "sy_aegis_walker"]:
+		var m_rig: Dictionary = db.get_part_rig(mech_id)
+		var m_sc: float = float(m_rig.get("model_scale", 1.0))
+		_assert_true(m_sc >= 1.25 and m_sc <= 1.35, "G25-CPU-UNIQUE-ROSTER '%s' model_scale=%.3f outside [1.25, 1.35]" % [mech_id, m_sc])
+
 	# 2. Verify match_manifests/*.json exist
 	for mname in ["vanguard", "synapse", "nomad", "shared"]:
 		var mp: String = MANIFESTS_DIR.path_join(mname + ".json")

@@ -2675,6 +2675,9 @@ func _unit_to_batch_entity(u: Dictionary, is_fire_snapshot: bool = false) -> Dic
 
 	var rel_turret_rad: float = float(_RtsFlowField.angle_diff_bam(int(u["turret_bam"]), int(u["yaw_bam"]))) * (TAU / 4096.0)
 	var rig_d: Dictionary = faction_db.get_part_rig(aid)
+	var m_scale: float = float(rig_d.get("model_scale", 1.0))
+	if absf(m_scale - 1.0) > 0.001:
+		ent["scale"] = m_scale
 	var poses: Dictionary = {}
 	var turret_p: String = str(rig_d.get("turret_part", ""))
 	if not turret_p.is_empty():

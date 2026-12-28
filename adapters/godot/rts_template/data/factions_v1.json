@@ -97,6 +97,7 @@
       "torso_part": "torso",
       "muzzle_socket": "muzzle_0",
       "no_shadow_parts": ["gun"],
+      "model_scale": 1.30,
       "fire_audio_kind": "laser"
     },
     "sy_fusion_core": {
@@ -147,6 +148,7 @@
       "torso_part": "torso",
       "muzzle_socket": "muzzle_0",
       "no_shadow_parts": ["gun"],
+      "model_scale": 1.30,
       "fire_audio_kind": "laser"
     },
     "nm_wind_turbine": {
