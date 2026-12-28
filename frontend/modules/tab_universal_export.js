@@ -13,7 +13,7 @@ import {
   exportAseprite,
   exportSingleHtml,
   toPngDataUrl
-} from "./api_client.js?v=270";
+} from "./api_client.js?v=271";
 
 function esc(val) {
   return String(val ?? "")

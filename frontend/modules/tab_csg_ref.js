@@ -11,7 +11,7 @@ import {
   validateAsset,
   buildFormData,
   toPngDataUrl
-} from "./api_client.js?v=270";
+} from "./api_client.js?v=271";
 
 const BODY_PLANS = [
   { id: "biped_trooper", label: "Biped Trooper (Infantry)" },

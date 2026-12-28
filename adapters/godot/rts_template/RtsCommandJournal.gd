@@ -535,9 +535,7 @@ static func encode_snapshot(sim: RefCounted, terrain_opt: Node = null) -> Packed
 	return out
 
 
-static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt: Node = null) -> Dictionary:
-	if sim == null:
-		return {"ok": false, "error": "Target sim is null"}
+static func _parse_and_verify_snapshot(bytes: PackedByteArray) -> Dictionary:
 	if bytes.size() < 20:
 		return {"ok": false, "error": "VSRS buffer too small"}
 	var magic: String = bytes.slice(0, 4).get_string_from_ascii()
@@ -566,6 +564,25 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	var fnv_actual: int = fnv1a_32_bytes(raw)
 	if fnv_actual != fnv_expected:
 		return {"ok": false, "error": "VSRS FNV-1a mismatch: expected=%d actual=%d" % [fnv_expected, fnv_actual]}
+
+	return {"ok": true, "ver": ver, "raw": raw}
+
+
+static func validate_snapshot_bytes(bytes: PackedByteArray) -> Dictionary:
+	var res: Dictionary = _parse_and_verify_snapshot(bytes)
+	if not bool(res.get("ok", false)):
+		return res
+	return {"ok": true}
+
+
+static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt: Node = null) -> Dictionary:
+	if sim == null:
+		return {"ok": false, "error": "Target sim is null"}
+	var parsed: Dictionary = _parse_and_verify_snapshot(bytes)
+	if not bool(parsed.get("ok", false)):
+		return parsed
+	var ver: int = int(parsed["ver"])
+	var raw: PackedByteArray = parsed["raw"]
 
 	var spb := StreamPeerBuffer.new()
 	spb.big_endian = false

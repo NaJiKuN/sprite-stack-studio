@@ -438,6 +438,52 @@ func _test_g25_cpu_lobby_replay() -> void:
 		_assert_true(not bool(r_rep.get("ok", false)), "G25-CPU-LOBBY-REPLAY play_saved_replay('%s') must fail" % bs_check)
 		_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY invalid bundle '%s' mutated active match" % bs_check)
 
+	# Corrupt .vsrs must fail atomically WITHOUT mutating the running match
+	var corrupt_vsrs: PackedByteArray = valid_vsrs.duplicate()
+	corrupt_vsrs[corrupt_vsrs.size() - 1] = corrupt_vsrs[corrupt_vsrs.size() - 1] ^ 0xFF
+	var vsrs_bad_cases: Array[Dictionary] = [
+		{"stem": "zero_vsrs", "bytes": PackedByteArray()},
+		{"stem": "corrupt_vsrs_crc", "bytes": corrupt_vsrs},
+	]
+	for vbc in vsrs_bad_cases:
+		var vs_stem: String = str(vbc["stem"])
+		var fm_v := FileAccess.open(tmp_dir.path_join(vs_stem + ".meta.json"), FileAccess.WRITE)
+		fm_v.store_string(JSON.stringify(valid_meta))
+		fm_v.close()
+		var fs_v := FileAccess.open(tmp_dir.path_join(vs_stem + ".vsrs"), FileAccess.WRITE)
+		fs_v.store_buffer(vbc["bytes"] as PackedByteArray)
+		fs_v.close()
+		var fj_v := FileAccess.open(tmp_dir.path_join(vs_stem + ".vsrj"), FileAccess.WRITE)
+		fj_v.store_buffer(valid_vsrj)
+		fj_v.close()
+		var vr_snap: Dictionary = root_ctrl.load_saved_snapshot(vs_stem)
+		_assert_true(not bool(vr_snap.get("ok", false)), "G25-CPU-LOBBY-REPLAY load_saved_snapshot('%s') must fail" % vs_stem)
+		_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY corrupt snapshot '%s' mutated active match (tick=%d hash=%d)" % [vs_stem, int(root_ctrl.sim.sim_tick), root_ctrl.sim.compute_sim_lockstep_hash()])
+
+	# Untrusted meta.json stem must NOT override the validated filename stem in list_saved_replays()
+	var poison_meta: Dictionary = valid_meta.duplicate(true)
+	poison_meta["stem"] = "../evil"
+	var fm_p := FileAccess.open(tmp_dir.path_join("poison_stem.meta.json"), FileAccess.WRITE)
+	fm_p.store_string(JSON.stringify(poison_meta))
+	fm_p.close()
+	var listed_after: Array[Dictionary] = root_ctrl.list_saved_replays()
+	var saw_poison_filename: bool = false
+	var saw_evil_stem: bool = false
+	for item_p in listed_after:
+		var item_stem: String = str(item_p.get("stem", ""))
+		if item_stem == "poison_stem":
+			saw_poison_filename = true
+		if item_stem == "../evil":
+			saw_evil_stem = true
+	_assert_true(saw_poison_filename and not saw_evil_stem, "G25-CPU-LOBBY-REPLAY list_saved_replays() trusted untrusted meta.stem ('../evil')")
+
+	# Path A SpriteStack2D must reject Path B vsvox-manifest/1 cleanly with ERR_INVALID_DATA
+	var SS2DCls: GDScript = load("res://SpriteStack2D.gd") as GDScript
+	var ss_tmp: Node2D = SS2DCls.new() as Node2D
+	var path_b_err: Error = ss_tmp.load_manifest("res://vertical_slice/assets/vg_grizzly.vsvox.json")
+	_assert_true(path_b_err == ERR_INVALID_DATA, "G25-CPU-LOBBY-REPLAY SpriteStack2D must reject Path B vsvox-manifest with ERR_INVALID_DATA (got %d)" % path_b_err)
+	ss_tmp.free()
+
 	# Keyboard focus & lobby isolation: KEY_F1 while lobby visible (and KEY_L when inside live SceneTree viewport)
 	root_ctrl.lobby.open_lobby(root_ctrl.list_saved_replays())
 	if root_ctrl.lobby._tabs != null:

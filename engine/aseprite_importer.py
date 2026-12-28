@@ -226,14 +226,25 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
 
         for _ in range(chunk_count):
             if c_off + 6 > frame_end:
-                break
+                raise ValueError(
+                    f"Truncated Aseprite chunk header in frame {f_idx} at offset {c_off} (frame_end {frame_end})"
+                )
             chunk_sz, chunk_type = struct.unpack_from("<IH", buf, c_off)
             if chunk_sz < 6:
-                break
+                raise ValueError(
+                    f"Invalid Aseprite chunk size {chunk_sz} (< 6) in frame {f_idx} at offset {c_off}"
+                )
+            if c_off + int(chunk_sz) > frame_end:
+                raise ValueError(
+                    f"Aseprite chunk size {chunk_sz} exceeds frame {f_idx} bounds "
+                    f"(offset {c_off}, frame_end {frame_end})"
+                )
             data_start = c_off + 6
-            data_end = min(frame_end, c_off + int(chunk_sz))
+            data_end = c_off + int(chunk_sz)
 
             if chunk_type == CHUNK_LAYER:
+                if data_start + 16 > data_end:
+                    raise ValueError(f"Truncated Aseprite layer chunk in frame {f_idx} at offset {c_off}")
                 l_flags, l_type, c_level, _dw, _dh, blend_mode, l_op, _l_res = struct.unpack_from(
                     "<HHHHHHB3s", buf, data_start
                 )
@@ -253,6 +264,8 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                 last_layer_idx = layer_idx
 
             elif chunk_type == CHUNK_USER_DATA:
+                if data_start + 4 > data_end:
+                    raise ValueError(f"Truncated Aseprite user data chunk in frame {f_idx} at offset {c_off}")
                 (ud_flags,) = struct.unpack_from("<I", buf, data_start)
                 u_off = data_start + 4
                 ud_text = ""
@@ -268,6 +281,8 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                     layers[last_layer_idx].user_data_color = ud_color
 
             elif chunk_type == CHUNK_PALETTE:
+                if data_start + 20 > data_end:
+                    raise ValueError(f"Truncated Aseprite palette chunk in frame {f_idx} at offset {c_off}")
                 new_sz, first_i, last_i, _p_res = struct.unpack_from("<III8s", buf, data_start)
                 need_len = max(len(palette), int(new_sz), int(last_i) + 1)
                 if need_len > len(palette):
@@ -286,6 +301,8 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                         _ename, p_off = _read_ase_str(buf, p_off)
 
             elif chunk_type in (CHUNK_OLD_PALETTE_4, CHUNK_OLD_PALETTE_11):
+                if data_start + 2 > data_end:
+                    raise ValueError(f"Truncated Aseprite old palette chunk in frame {f_idx} at offset {c_off}")
                 (n_pkts,) = struct.unpack_from("<H", buf, data_start)
                 p_off = data_start + 2
                 pal_cursor = 0
@@ -312,6 +329,8 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                         pal_cursor += 1
 
             elif chunk_type == CHUNK_TAGS and f_idx == 0:
+                if data_start + 10 > data_end:
+                    raise ValueError(f"Truncated Aseprite tags chunk in frame {f_idx} at offset {c_off}")
                 num_tags, _t_res = struct.unpack_from("<H8s", buf, data_start)
                 t_off = data_start + 10
                 for _ti in range(int(num_tags)):
@@ -335,6 +354,8 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                     )
 
             elif chunk_type == CHUNK_CEL:
+                if data_start + _CEL_HDR_SIZE > data_end:
+                    raise ValueError(f"Truncated Aseprite cel header in frame {f_idx} at offset {c_off}")
                 c_layer, c_x, c_y, c_op, c_type, _c_res = struct.unpack_from(
                     _CEL_HDR_FMT, buf, data_start
                 )
@@ -366,7 +387,10 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
                     )
                 elif c_type == CEL_TYPE_COMPRESSED and c_body + 4 <= data_end:
                     cw, ch = struct.unpack_from("<HH", buf, c_body)
-                    raw_px = zlib.decompress(buf[c_body + 4 : data_end])
+                    try:
+                        raw_px = zlib.decompress(buf[c_body + 4 : data_end])
+                    except zlib.error as exc:
+                        raise ValueError(f"Corrupt compressed Aseprite cel payload: {exc}") from exc
                     f_cels[int(c_layer)] = AseCel(
                         frame_idx=f_idx,
                         layer_idx=int(c_layer),

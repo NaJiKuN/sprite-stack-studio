@@ -108,6 +108,9 @@ REPAIR_HINTS: dict[str, str] = {
     "LOW_ANGLE_GAP": "Fill vertical side gaps or raise slice height to reduce 28 deg see-through.",
     "PLY_ERROR": "Fix vsply/1 schema fields, legend glyphs, layer ops, or parent references.",
     "CSG_ERROR": "Fix vscsg/1-2 primitive params, parent_id hierarchy, or socket references.",
+    "INVALID_NUMBER": "Use finite numeric values (no NaN/Inf/booleans) within allowed ranges.",
+    "INVALID_HEIGHT": "Set height/extrude/z_height to a finite positive value in (0, 256].",
+    "BOUNDS_EXCEEDED": "Keep coordinates in [-512, 512] and part/rect/canvas extents <= 256 voxels.",
 }
 
 
@@ -426,6 +429,108 @@ def _detect_thin_runs_2d(occ_z: np.ndarray) -> tuple[int, np.ndarray]:
     return int(thin.sum()), thin
 
 
+PLY_MAX_COORD = 512.0
+PLY_MAX_EXTENT = 256.0
+PLY_MAX_HEIGHT = 256.0
+PLY_MAX_AXIS_VOXELS = 256
+PLY_MAX_VOXEL_SIZE = 16.0
+
+
+def _ply_check_num(
+    val: Any,
+    label: str,
+    add_err_fn: Any,
+    *,
+    code: str = "INVALID_NUMBER",
+    part_id: str | None = None,
+    op_idx: int | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    min_exclusive: bool = False,
+) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
+        add_err_fn(code, f"{label} must be a finite number (got {val!r}).", part_id=part_id, op_idx=op_idx)
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        add_err_fn(code, f"{label} must be finite (got {val!r}).", part_id=part_id, op_idx=op_idx)
+        return None
+    if min_val is not None:
+        if (f <= min_val) if min_exclusive else (f < min_val):
+            op_s = ">" if min_exclusive else ">="
+            add_err_fn(code, f"{label} must be {op_s} {min_val} (got {f}).", part_id=part_id, op_idx=op_idx)
+            return None
+    if max_val is not None and f > max_val:
+        add_err_fn("BOUNDS_EXCEEDED" if code == "INVALID_NUMBER" else code, f"{label} must be <= {max_val} (got {f}).", part_id=part_id, op_idx=op_idx)
+        return None
+    return f
+
+
+def _ply_check_vec(
+    val: Any,
+    length: int,
+    label: str,
+    add_err_fn: Any,
+    *,
+    code: str = "INVALID_NUMBER",
+    part_id: str | None = None,
+    op_idx: int | None = None,
+    max_abs: float | None = PLY_MAX_COORD,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    min_exclusive: bool = False,
+) -> list[float] | None:
+    if not isinstance(val, (list, tuple)) or len(val) < length:
+        add_err_fn(code, f"{label} must be an array of {length} finite numbers.", part_id=part_id, op_idx=op_idx)
+        return None
+    out: list[float] = []
+    ok = True
+    lo = min_val if min_val is not None else (-max_abs if max_abs is not None else None)
+    hi = max_val if max_val is not None else max_abs
+    for i in range(length):
+        v = _ply_check_num(
+            val[i],
+            f"{label}[{i}]",
+            add_err_fn,
+            code=code,
+            part_id=part_id,
+            op_idx=op_idx,
+            min_val=lo,
+            max_val=hi,
+            min_exclusive=min_exclusive,
+        )
+        if v is None:
+            ok = False
+        else:
+            out.append(v)
+    return out if ok else None
+
+
+def _ply_validate_grid_dims(
+    grid: Any,
+    op: dict[str, Any],
+    label: str,
+    add_err_fn: Any,
+    part_id: str,
+    op_idx: int,
+) -> None:
+    if not isinstance(grid, list) or not grid:
+        return
+    h = len(grid)
+    w = max((len(str(r)) for r in grid), default=0)
+    if op.get("mirror_x") or op.get("mirror_xy"):
+        w = max(w, 2 * w - (1 if op.get("mirror_center") and w > 1 else 0))
+    if op.get("mirror_xy"):
+        h = max(h, 2 * h - (1 if op.get("mirror_center") and h > 1 else 0))
+    if w > PLY_MAX_AXIS_VOXELS or h > PLY_MAX_AXIS_VOXELS:
+        add_err_fn(
+            "BOUNDS_EXCEEDED",
+            f"{label} expanded grid ({w}x{h}) exceeds max {PLY_MAX_AXIS_VOXELS} voxels per axis.",
+            part_id=part_id,
+            op_idx=op_idx,
+        )
+
+
 def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
     """Validate a `vsply/1` specification and emit backward-compatible `errors` + structured `diagnostics`."""
     errors: list[str] = []
@@ -447,6 +552,12 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
     schema = str(spec.get("schema", "")).strip()
     if schema not in SUPPORTED_PLY_SCHEMAS:
         add_err("INVALID_SCHEMA", f"Unsupported schema '{schema}'. Expected '{PLY_SCHEMA}'.")
+    if "canonical_dz" in spec and spec["canonical_dz"] is not None:
+        _ply_check_num(spec["canonical_dz"], "Spec canonical_dz", add_err, min_val=0.0, max_val=PLY_MAX_VOXEL_SIZE, min_exclusive=True)
+    if "voxel_size" in spec and spec["voxel_size"] is not None:
+        _ply_check_num(spec["voxel_size"], "Spec voxel_size", add_err, min_val=0.0, max_val=PLY_MAX_VOXEL_SIZE, min_exclusive=True)
+    if "default_elev_deg" in spec and spec["default_elev_deg"] is not None:
+        _ply_check_num(spec["default_elev_deg"], "Spec default_elev_deg", add_err)
 
     parts = spec.get("parts")
     if not isinstance(parts, list) or len(parts) == 0:
@@ -477,6 +588,17 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
             root_count += 1
         pins_by_part[pid] = dict(p.get("anchor_pins") or {})
 
+        if "attach_xyz" in p and p["attach_xyz"] is not None:
+            _ply_check_vec(p["attach_xyz"], 3, f"Part '{pid}' attach_xyz", add_err, part_id=pid)
+        if "pivot_xyz" in p and p["pivot_xyz"] is not None:
+            _ply_check_vec(p["pivot_xyz"], 3, f"Part '{pid}' pivot_xyz", add_err, part_id=pid)
+        if "base_yaw_deg" in p and p["base_yaw_deg"] is not None:
+            _ply_check_num(p["base_yaw_deg"], f"Part '{pid}' base_yaw_deg", add_err, part_id=pid)
+        if "z_base" in p and p["z_base"] is not None:
+            _ply_check_num(p["z_base"], f"Part '{pid}' z_base", add_err, part_id=pid, min_val=-PLY_MAX_COORD, max_val=PLY_MAX_COORD)
+        if "voxel_size" in p and p["voxel_size"] is not None:
+            _ply_check_num(p["voxel_size"], f"Part '{pid}' voxel_size", add_err, part_id=pid, min_val=0.0, max_val=PLY_MAX_VOXEL_SIZE, min_exclusive=True)
+
         legend = _build_legend(root_legend, p.get("legend"))
         ops = p.get("layers") if p.get("layers") is not None else p.get("ops")
         if not isinstance(ops, list) or len(ops) == 0:
@@ -497,6 +619,74 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
                     op_idx=oi,
                 )
                 continue
+            lbl = f"Part '{pid}' layers[{oi}] ({op_name})"
+
+            # Validate shared numeric fields whenever present on an op
+            if "rect" in op and op["rect"] is not None:
+                rv = _ply_check_vec(op["rect"], 4, f"{lbl} rect", add_err, part_id=pid, op_idx=oi)
+                if rv is not None:
+                    if rv[0] >= rv[2] or rv[1] >= rv[3]:
+                        add_err("BOUNDS_EXCEEDED", f"{lbl} rect must satisfy x0 < x1 and y0 < y1 (got {rv}).", part_id=pid, op_idx=oi)
+                    elif (rv[2] - rv[0]) > PLY_MAX_EXTENT or (rv[3] - rv[1]) > PLY_MAX_EXTENT:
+                        add_err("BOUNDS_EXCEEDED", f"{lbl} rect extent exceeds max {PLY_MAX_EXTENT} voxels per axis.", part_id=pid, op_idx=oi)
+            if "box" in op and op["box"] is not None:
+                bv = _ply_check_vec(op["box"], 6, f"{lbl} box", add_err, part_id=pid, op_idx=oi)
+                if bv is not None:
+                    if bv[0] >= bv[3] or bv[1] >= bv[4] or bv[2] >= bv[5]:
+                        add_err("BOUNDS_EXCEEDED", f"{lbl} box must satisfy min < max on all axes (got {bv}).", part_id=pid, op_idx=oi)
+                    elif max(bv[3] - bv[0], bv[4] - bv[1], bv[5] - bv[2]) > PLY_MAX_EXTENT:
+                        add_err("BOUNDS_EXCEEDED", f"{lbl} box extent exceeds max {PLY_MAX_EXTENT} voxels per axis.", part_id=pid, op_idx=oi)
+            if "center" in op and op["center"] is not None:
+                cv = op["center"]
+                _ply_check_vec(cv, len(cv) if isinstance(cv, (list, tuple)) and len(cv) in (2, 3) else 3, f"{lbl} center", add_err, part_id=pid, op_idx=oi)
+            if "radius" in op and op["radius"] is not None:
+                rad = op["radius"]
+                if isinstance(rad, (list, tuple)):
+                    _ply_check_vec(rad, 3, f"{lbl} radius", add_err, part_id=pid, op_idx=oi, max_abs=None, min_val=0.0, max_val=PLY_MAX_EXTENT, min_exclusive=True)
+                else:
+                    _ply_check_num(rad, f"{lbl} radius", add_err, part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_EXTENT, min_exclusive=True)
+            if "inner_radius" in op and op["inner_radius"] is not None:
+                _ply_check_num(op["inner_radius"], f"{lbl} inner_radius", add_err, part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_EXTENT)
+            for z_key in ("z0", "z", "z_start"):
+                if z_key in op and op[z_key] is not None:
+                    _ply_check_num(op[z_key], f"{lbl} {z_key}", add_err, part_id=pid, op_idx=oi, min_val=-PLY_MAX_COORD, max_val=PLY_MAX_COORD)
+            for h_key in ("height", "extrude", "repeat", "z_height"):
+                if h_key in op and op[h_key] is not None:
+                    _ply_check_num(op[h_key], f"{lbl} {h_key}", add_err, code="INVALID_HEIGHT", part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_HEIGHT, min_exclusive=True)
+            for s_key in ("size", "dims"):
+                if s_key in op and op[s_key] is not None:
+                    sv = op[s_key]
+                    if isinstance(sv, (list, tuple)):
+                        _ply_check_vec(sv, max(1, len(sv)), f"{lbl} {s_key}", add_err, part_id=pid, op_idx=oi, max_abs=None, min_val=0.0, max_val=PLY_MAX_EXTENT, min_exclusive=True)
+                    else:
+                        _ply_check_num(sv, f"{lbl} {s_key}", add_err, part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_EXTENT, min_exclusive=True)
+            if "attach_xyz" in op and op["attach_xyz"] is not None:
+                _ply_check_vec(op["attach_xyz"], 3, f"{lbl} attach_xyz", add_err, part_id=pid, op_idx=oi)
+            if "pivot_xyz" in op and op["pivot_xyz"] is not None:
+                _ply_check_vec(op["pivot_xyz"], 3, f"{lbl} pivot_xyz", add_err, part_id=pid, op_idx=oi)
+            if "offset_xy" in op and op["offset_xy"] is not None:
+                _ply_check_vec(op["offset_xy"], 2, f"{lbl} offset_xy", add_err, part_id=pid, op_idx=oi)
+            if "voxel_size" in op and op["voxel_size"] is not None:
+                _ply_check_num(op["voxel_size"], f"{lbl} voxel_size", add_err, part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_VOXEL_SIZE, min_exclusive=True)
+            if "depth" in op and op["depth"] is not None:
+                _ply_check_num(op["depth"], f"{lbl} depth", add_err, code="INVALID_HEIGHT", part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_HEIGHT, min_exclusive=True)
+            if "z_range" in op and op["z_range"] is not None:
+                zr = op["z_range"]
+                if isinstance(zr, (list, tuple)):
+                    _ply_check_vec(zr, len(zr), f"{lbl} z_range", add_err, part_id=pid, op_idx=oi)
+                else:
+                    _ply_check_num(zr, f"{lbl} z_range", add_err, part_id=pid, op_idx=oi, min_val=-PLY_MAX_COORD, max_val=PLY_MAX_COORD)
+            for p_key in ("points", "points_2d"):
+                if p_key in op and op[p_key] is not None and isinstance(op[p_key], list):
+                    for idx_pt, pt in enumerate(op[p_key]):
+                        if isinstance(pt, (list, tuple)):
+                            _ply_check_vec(pt, len(pt), f"{lbl} {p_key}[{idx_pt}]", add_err, part_id=pid, op_idx=oi)
+                        else:
+                            _ply_check_num(pt, f"{lbl} {p_key}[{idx_pt}]", add_err, part_id=pid, op_idx=oi, min_val=-PLY_MAX_COORD, max_val=PLY_MAX_COORD)
+            for m_key in ("team", "emissive"):
+                if m_key in op and op[m_key] is not None:
+                    _ply_check_num(op[m_key], f"{lbl} {m_key}", add_err, part_id=pid, op_idx=oi)
+
             if op_name in ("ascii_grid", "extrude", "loft", "taper", "chamfer"):
                 additive_ops += 1
 
@@ -505,6 +695,7 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(grid, list) or len(grid) == 0:
                     add_err("MISSING_GRID", f"Part '{pid}' layers[{oi}] (ascii_grid) requires non-empty 'grid'.", part_id=pid, op_idx=oi)
                 else:
+                    _ply_validate_grid_dims(grid, op, lbl, add_err, pid, oi)
                     unknown_chars: set[str] = set()
                     for row in grid:
                         for ch in str(row):
@@ -523,17 +714,27 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
                 gb = op.get("grid_b", op.get("to"))
                 if not isinstance(ga, list) or not ga or not isinstance(gb, list) or not gb:
                     add_err("MISSING_LOFT_GRIDS", f"Part '{pid}' layers[{oi}] (loft) requires non-empty 'grid_a' and 'grid_b'.", part_id=pid, op_idx=oi)
-                zh = int(op.get("z_height", op.get("height", op.get("extrude", 2))))
-                if zh < 1:
-                    add_err("INVALID_HEIGHT", f"Part '{pid}' layers[{oi}] (loft) requires z_height >= 1.", part_id=pid, op_idx=oi)
+                else:
+                    _ply_validate_grid_dims(ga, op, f"{lbl} grid_a", add_err, pid, oi)
+                    _ply_validate_grid_dims(gb, op, f"{lbl} grid_b", add_err, pid, oi)
+                raw_zh = op.get("z_height", op.get("height", op.get("extrude", 2)))
+                if _ply_check_num(raw_zh, f"{lbl} z_height", add_err, code="INVALID_HEIGHT", part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_HEIGHT, min_exclusive=True) is not None:
+                    if int(raw_zh) < 1:
+                        add_err("INVALID_HEIGHT", f"Part '{pid}' layers[{oi}] (loft) requires z_height >= 1.", part_id=pid, op_idx=oi)
             elif op_name == "extrude":
                 has_src = bool(op.get("grid")) or bool(op.get("rect")) or bool(op.get("copy_prev"))
                 if not has_src:
                     add_err("MISSING_EXTRUDE_SOURCE", f"Part '{pid}' layers[{oi}] (extrude) requires 'grid', 'rect', or 'copy_prev: true'.", part_id=pid, op_idx=oi)
+                if op.get("grid"):
+                    _ply_validate_grid_dims(op["grid"], op, lbl, add_err, pid, oi)
+                raw_h = op.get("height", op.get("extrude", 1))
+                _ply_check_num(raw_h, f"{lbl} height", add_err, code="INVALID_HEIGHT", part_id=pid, op_idx=oi, min_val=0.0, max_val=PLY_MAX_HEIGHT, min_exclusive=True)
             elif op_name in ("cut", "engrave"):
                 has_shape = bool(op.get("grid")) or bool(op.get("rect")) or bool(op.get("box"))
                 if not has_shape:
                     add_err("MISSING_CUT_SHAPE", f"Part '{pid}' layers[{oi}] ({op_name}) requires 'grid', 'rect', or 'box'.", part_id=pid, op_idx=oi)
+                if op.get("grid"):
+                    _ply_validate_grid_dims(op["grid"], op, lbl, add_err, pid, oi)
 
         if additive_ops == 0:
             add_warn("NO_ADDITIVE_OPS", f"Part '{pid}' has no additive layers.", part_id=pid)
@@ -575,6 +776,12 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
         spid = str(s.get("parent_id", "")).strip()
         if spid and spid not in seen_ids:
             add_err("UNKNOWN_SOCKET_PARENT", f"Socket '{s.get('id', si)}' references unknown parent_id '{spid}'.", part_id=spid)
+        for sk in ("local_offset_px", "offset_1x_px"):
+            if sk in s and s[sk] is not None:
+                _ply_check_vec(s[sk], 2, f"Socket '{s.get('id', si)}' {sk}", add_err, part_id=spid or None, op_idx=si)
+        for sk in ("local_z_px", "z_1x_px"):
+            if sk in s and s[sk] is not None:
+                _ply_check_num(s[sk], f"Socket '{s.get('id', si)}' {sk}", add_err, part_id=spid or None, op_idx=si)
 
     return {
         "ok": len(errors) == 0,
@@ -825,7 +1032,13 @@ def _compile_ply_part(
         if solid_flag and occ_2d.any():
             _fill_solid_interior_2d(occ_2d, rgb_2d, mat_2d, part_int_rgb)
 
-        h = max(1, int(height))
+        h = int(height)
+        if h < 1 or h > int(PLY_MAX_HEIGHT):
+            raise ValueError(f"PLY part '{pid}' extrude height {h} out of allowed range [1, {int(PLY_MAX_HEIGHT)}].")
+        if occ_2d.shape[0] > PLY_MAX_AXIS_VOXELS or occ_2d.shape[1] > PLY_MAX_AXIS_VOXELS:
+            raise ValueError(
+                f"PLY part '{pid}' slice size ({occ_2d.shape[1]}x{occ_2d.shape[0]}) exceeds max {PLY_MAX_AXIS_VOXELS}."
+            )
         t_inset_total = 0
         if isinstance(taper_val, dict):
             t_inset_total = max(0, int(taper_val.get("inset", taper_val.get("inset_xy", 0))))
