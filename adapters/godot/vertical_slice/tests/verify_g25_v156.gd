@@ -1,0 +1,635 @@
+@tool
+extends RefCounted
+
+## VoxelStack Studio v1.5.6 — Gate G25-v156 (aliases G25, G25-V160) Verification
+## G25-CPU-UNIQUE-ROSTER, G25-CPU-LOBBY-REPLAY (Headless), and G25-VK-UNIQUE-3FFA (Live Vulkan + Captures).
+
+const _FactionDB := preload("res://rts_template/RtsFactionDB.gd")
+const _Journal := preload("res://rts_template/RtsCommandJournal.gd")
+const _VsvoxLoader := preload("res://voxel_path_b/VsvoxLoader.gd")
+
+const RTS_SCENE_PATH := "res://rts_template/RtsStarterScene.tscn"
+const LOBBY_SCENE_PATH := "res://rts_template/RtsMatchLobbyScene.tscn"
+const RTS_ROOT_SCRIPT_PATH := "res://rts_template/RtsGameRoot.gd"
+const DESERT_MAP_PATH := "res://rts_template/maps/desert_canyon.vsmap.json"
+const ARCTIC_MAP_PATH := "res://rts_template/maps/arctic_ridge.vsmap.json"
+const ASSETS_DIR := "res://vertical_slice/assets"
+const MANIFESTS_DIR := "res://vertical_slice/assets/match_manifests"
+
+const FACTIONS: Array[String] = ["vanguard", "synapse", "nomad"]
+const LEGACY_IDS: Array[String] = [
+	"grizzly", "gunship", "mech_walker", "trooper", "hover_skiff", "power_factory",
+	"grizzly_v2", "power_factory_128",
+]
+const LEGACY_PART_RIGS: Array[String] = [
+	"grizzly", "gunship", "mech_walker", "trooper", "hover_skiff", "power_factory",
+]
+const LEGACY_CLIP_TABLES: Array[String] = ["trooper", "mech_walker"]
+
+var _assert_fn: Callable = Callable()
+var _root_node: Node = null
+var _root_vp: Viewport = null
+
+var _vk_phase: int = 0
+var _vk_tick: int = 0
+var _rts_root: Control = null
+var _tmp_replay_dirs: Array[String] = []
+var _vk_replay_dir: String = ""
+var _vk_baseline_orphans: int = 0
+
+var _g25_combat_dc: int = 999
+var _g25_strat_dc: int = 999
+var _g25_imp_sb: int = 0
+var _g25_shd_sb: int = 0
+var _g25_lockstep_hash: int = 0
+var _g25_blue_px: int = 0
+var _g25_crimson_px: int = 0
+var _g25_gold_px: int = 0
+
+
+func _assert_true(cond: bool, msg: String) -> void:
+	if _assert_fn.is_valid():
+		_assert_fn.call(cond, msg)
+
+
+static func _rm_dir_recursive(abs_dir: String) -> void:
+	if abs_dir.is_empty() or not DirAccess.dir_exists_absolute(abs_dir):
+		return
+	var da := DirAccess.open(abs_dir)
+	if da == null:
+		return
+	da.list_dir_begin()
+	var fn: String = da.get_next()
+	while not fn.is_empty():
+		if fn != "." and fn != "..":
+			var p: String = abs_dir.path_join(fn)
+			if da.current_is_dir():
+				_rm_dir_recursive(p)
+			else:
+				DirAccess.remove_absolute(p)
+		fn = da.get_next()
+	da.list_dir_end()
+	DirAccess.remove_absolute(abs_dir)
+
+
+func _cleanup_tmp_dirs() -> void:
+	for d in _tmp_replay_dirs:
+		_rm_dir_recursive(d)
+	_tmp_replay_dirs.clear()
+	if not _vk_replay_dir.is_empty():
+		_rm_dir_recursive(_vk_replay_dir)
+		_vk_replay_dir = ""
+
+
+static func _count_lru_sbs(lru: Object) -> int:
+	if lru == null or not lru.has_method("get_telemetry"):
+		return 0
+	var tel: Dictionary = lru.call("get_telemetry")
+	var page_sbs: Variant = tel.get("page_super_blocks", [])
+	if not (page_sbs is Array):
+		return 0
+	var total: int = 0
+	for row in (page_sbs as Array):
+		if row is Array:
+			for t in (row as Array):
+				if int(t) > 0:
+					total += 1
+	return total
+
+
+static func _dispose_rts_root_node(r_node: Control) -> void:
+	if r_node == null or not is_instance_valid(r_node):
+		return
+	var old_rig: Object = r_node.rig
+	var old_env: Object = r_node.env
+	var old_terr: Object = r_node.terrain
+	if r_node.asset_loader != null:
+		r_node.asset_loader.call("clear")
+		r_node.asset_loader = null
+	if r_node.sim != null:
+		r_node.sim._terrain_ref = null
+	r_node.rig = null
+	r_node.env = null
+	r_node.fow = null
+	r_node.terrain = null
+	if old_rig != null and is_instance_valid(old_rig):
+		var dm = old_rig.get("_destructible")
+		if dm != null:
+			dm.call("clear")
+			dm.set("_rig", null)
+			dm.set("_batch", null)
+			dm.set("_env_module", null)
+			old_rig.set("_destructible", null)
+		var baker = old_rig.get("rd_baker")
+		if baker == null:
+			var b = old_rig.get("batch")
+			if b != null and is_instance_valid(b):
+				baker = b.get("rd_baker")
+		if baker != null and baker.has_method("cleanup"):
+			baker.call("cleanup")
+	if old_env != null and is_instance_valid(old_env) and old_env.has_method("cleanup"):
+		old_env.call("cleanup")
+	if old_terr != null and is_instance_valid(old_terr) and old_terr.has_method("cleanup_gpu"):
+		old_terr.call("cleanup_gpu")
+	if old_rig != null and is_instance_valid(old_rig) and old_rig is Node:
+		var rn: Node = old_rig as Node
+		if rn.get_parent() != null:
+			rn.get_parent().remove_child(rn)
+		old_rig.free()
+	if old_terr != null and is_instance_valid(old_terr) and old_terr is Node and (old_terr as Node).get_parent() == null:
+		old_terr.free()
+	if r_node.get_parent() != null:
+		r_node.get_parent().remove_child(r_node)
+	r_node.free()
+	_VsvoxLoader.clear_cache()
+
+
+func _dispose_rts_root_sync() -> void:
+	if _rts_root != null:
+		var r_node: Control = _rts_root
+		_rts_root = null
+		_dispose_rts_root_node(r_node)
+
+
+func run_headless_gates(assert_cb: Callable, root_node: Node) -> void:
+	_assert_fn = assert_cb
+	_root_node = root_node
+	_test_g25_cpu_unique_roster()
+	_test_g25_cpu_lobby_replay()
+	_cleanup_tmp_dirs()
+	_root_node = null
+	_assert_fn = Callable()
+
+
+func _test_g25_cpu_unique_roster() -> void:
+	var db := _FactionDB.new()
+	_assert_true(db.load_default(), "G25-CPU-UNIQUE-ROSTER failed to load factions_v1.json")
+
+	# 1. Verify all 6 legacy part_rigs and 2 legacy clip_tables remain intact
+	for lrig in LEGACY_PART_RIGS:
+		_assert_true(db.part_rigs.has(lrig), "G25-CPU-UNIQUE-ROSTER missing legacy part_rig '%s'" % lrig)
+	for lclip in LEGACY_CLIP_TABLES:
+		_assert_true(db.clip_tables.has(lclip), "G25-CPU-UNIQUE-ROSTER missing legacy clip_table '%s'" % lclip)
+
+	# 2. Verify match_manifests/*.json exist
+	for mname in ["vanguard", "synapse", "nomad", "shared"]:
+		var mp: String = MANIFESTS_DIR.path_join(mname + ".json")
+		_assert_true(FileAccess.file_exists(mp), "G25-CPU-UNIQUE-ROSTER missing manifest: %s" % mp)
+
+	# 3. Verify 30 unique asset_ids (10 per faction, 0 shared placeholders, 0 legacy IDs)
+	var seen_global: Dictionary = {}
+	var all_aids: Array[String] = []
+	for fid in FACTIONS:
+		_assert_true(db.has_faction(fid), "G25-CPU-UNIQUE-ROSTER missing faction '%s'" % fid)
+		var f_seen: Dictionary = {}
+		var fd: Dictionary = db.get_faction(fid)
+		var combined: Array = []
+		combined.append_array(fd.get("buildings", []) as Array)
+		combined.append_array(fd.get("units", []) as Array)
+		for spec_raw in combined:
+			var spec: Dictionary = spec_raw as Dictionary
+			var aid: String = str(spec.get("asset_id", "")).strip_edges()
+			_assert_true(not aid.is_empty(), "G25-CPU-UNIQUE-ROSTER empty asset_id in '%s'" % fid)
+			_assert_true(not LEGACY_IDS.has(aid), "G25-CPU-UNIQUE-ROSTER legacy asset_id '%s' found in '%s'" % [aid, fid])
+			_assert_true(not f_seen.has(aid), "G25-CPU-UNIQUE-ROSTER duplicate asset_id '%s' inside '%s'" % [aid, fid])
+			_assert_true(not seen_global.has(aid), "G25-CPU-UNIQUE-ROSTER shared placeholder asset_id '%s' across '%s' and '%s'" % [aid, str(seen_global.get(aid, "")), fid])
+			f_seen[aid] = true
+			seen_global[aid] = fid
+			all_aids.append(aid)
+		_assert_true(f_seen.size() == 10, "G25-CPU-UNIQUE-ROSTER faction '%s' expected 10 unique assets, got %d" % [fid, f_seen.size()])
+
+	_assert_true(all_aids.size() == 30 and seen_global.size() == 30, "G25-CPU-UNIQUE-ROSTER expected 30 distinct assets across 3 factions, got %d" % seen_global.size())
+
+	# 4. Verify all 30 .vsvox + .vsvox.json exist, decode cleanly, and match part_rigs + clip_tables
+	var decoded_ok: int = 0
+	for aid in all_aids:
+		var vsvox_p: String = ASSETS_DIR.path_join(aid + ".vsvox")
+		var json_p: String = ASSETS_DIR.path_join(aid + ".vsvox.json")
+		_assert_true(FileAccess.file_exists(vsvox_p), "G25-CPU-UNIQUE-ROSTER missing binary: %s" % vsvox_p)
+		_assert_true(FileAccess.file_exists(json_p), "G25-CPU-UNIQUE-ROSTER missing metadata: %s" % json_p)
+		if not FileAccess.file_exists(vsvox_p):
+			continue
+		var dec: Dictionary = _VsvoxLoader.load_vsvox(vsvox_p, false, false)
+		_assert_true(not dec.is_empty(), "G25-CPU-UNIQUE-ROSTER failed to decode: %s" % vsvox_p)
+		if dec.is_empty():
+			continue
+		var parts: Array = dec.get("parts", [])
+		_assert_true(parts.size() >= 1, "G25-CPU-UNIQUE-ROSTER '%s' has 0 parts" % aid)
+		var part_ids: Dictionary = {}
+		var max_frames: int = 1
+		for p_raw in parts:
+			var p: Dictionary = p_raw as Dictionary
+			part_ids[str(p.get("id", ""))] = int(p.get("frame_count", 1))
+			max_frames = maxi(max_frames, int(p.get("frame_count", 1)))
+
+		# Verify part_rigs references exist in decoded parts
+		var rig_d: Dictionary = db.get_part_rig(aid)
+		for ref_key in ["turret_part", "legs_part", "torso_part", "rotor_part"]:
+			if rig_d.has(ref_key):
+				var ref_part: String = str(rig_d[ref_key]).strip_edges()
+				if not ref_part.is_empty():
+					_assert_true(part_ids.has(ref_part), "G25-CPU-UNIQUE-ROSTER '%s' part_rig.%s='%s' missing from .vsvox parts %s" % [aid, ref_key, ref_part, str(part_ids.keys())])
+		var nsp: Variant = rig_d.get("no_shadow_parts", [])
+		if nsp is Array:
+			for np_raw in (nsp as Array):
+				var np: String = str(np_raw).strip_edges()
+				_assert_true(part_ids.has(np), "G25-CPU-UNIQUE-ROSTER '%s' no_shadow_parts '%s' missing from .vsvox parts %s" % [aid, np, str(part_ids.keys())])
+
+		# Verify clip_tables frame ranges fit within decoded part frames
+		var clips_d: Dictionary = db.get_clip_table(aid)
+		for cname in clips_d.keys():
+			var cd: Dictionary = clips_d[cname] as Dictionary
+			var c_start: int = int(cd.get("start", -1))
+			var c_count: int = int(cd.get("count", 0))
+			_assert_true(c_start >= 0 and c_count >= 1 and (c_start + c_count) <= max_frames, "G25-CPU-UNIQUE-ROSTER '%s' clip '%s' [%d..%d) exceeds max_frames=%d" % [aid, str(cname), c_start, c_start + c_count, max_frames])
+		decoded_ok += 1
+
+	_VsvoxLoader.clear_cache()
+	print("PASS G25-CPU-UNIQUE-ROSTER: %d/30 unique decoded | 0 legacy/shared | 6 legacy rigs + 2 clip tables | 4 manifests | parts/clips OK" % decoded_ok)
+
+
+func _test_g25_cpu_lobby_replay() -> void:
+	# 1. Verify scene defaults for RtsStarterScene vs RtsMatchLobbyScene
+	var starter_scn: PackedScene = ResourceLoader.load(RTS_SCENE_PATH) as PackedScene
+	var lobby_scn: PackedScene = ResourceLoader.load(LOBBY_SCENE_PATH) as PackedScene
+	_assert_true(starter_scn != null and lobby_scn != null, "G25-CPU-LOBBY-REPLAY failed to load starter/lobby scenes")
+	if starter_scn != null:
+		var starter_inst: Control = starter_scn.instantiate() as Control
+		_assert_true(starter_inst != null and bool(starter_inst.get("show_lobby_on_start")) == false, "G25-CPU-LOBBY-REPLAY RtsStarterScene must default show_lobby_on_start == false")
+		if starter_inst != null:
+			starter_inst.free()
+	if lobby_scn != null:
+		var lobby_inst: Control = lobby_scn.instantiate() as Control
+		_assert_true(lobby_inst != null and bool(lobby_inst.get("show_lobby_on_start")) == true, "G25-CPU-LOBBY-REPLAY RtsMatchLobbyScene must default show_lobby_on_start == true")
+		if lobby_inst != null:
+			lobby_inst.free()
+
+	if _root_node == null:
+		_assert_true(false, "G25-CPU-LOBBY-REPLAY requires root_node")
+		return
+
+	var orphans_base: int = int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
+	var tmp_dir: String = "/tmp/vs_g25_replays_%d" % Time.get_ticks_usec()
+	_tmp_replay_dirs.append(tmp_dir)
+	DirAccess.make_dir_recursive_absolute(tmp_dir)
+
+	var RootCls: GDScript = load(RTS_ROOT_SCRIPT_PATH) as GDScript
+	var root_ctrl: Control = RootCls.new() as Control
+	root_ctrl.replays_dir = tmp_dir
+	_root_node.add_child(root_ctrl)
+	if root_ctrl.lobby == null:
+		root_ctrl._ready()
+	root_ctrl.set_autopilot_enabled(false)
+
+	# 2. Launch 3-FFA on desert_canyon via lobby.configure_and_launch(...)
+	_assert_true(root_ctrl.lobby != null, "G25-CPU-LOBBY-REPLAY root_ctrl.lobby missing")
+	if root_ctrl.lobby == null:
+		_dispose_rts_root_node(root_ctrl)
+		_rm_dir_recursive(tmp_dir)
+		_tmp_replay_dirs.erase(tmp_dir)
+		return
+	root_ctrl.lobby.configure_and_launch(["vanguard", "synapse", "nomad"], DESERT_MAP_PATH, false)
+	_assert_true(root_ctrl.sim.num_factions == 3, "G25-CPU-LOBBY-REPLAY expected 3 factions after launch, got %d" % root_ctrl.sim.num_factions)
+	_assert_true(str(root_ctrl._map_path) == DESERT_MAP_PATH, "G25-CPU-LOBBY-REPLAY expected desert_canyon map, got %s" % str(root_ctrl._map_path))
+
+	# 3. Deterministic player CMD_MOVE + 60 fixed sim ticks
+	var mover_uid: int = -1
+	var mover_x: int = 0
+	var mover_y: int = 0
+	for u in root_ctrl.sim.units:
+		if bool(u["alive"]) and int(u["faction"]) == 0 and not bool(u["is_static_building"]):
+			mover_uid = int(u["uid"])
+			mover_x = int(u["x_q10"])
+			mover_y = int(u["y_q10"])
+			break
+	_assert_true(mover_uid >= 0, "G25-CPU-LOBBY-REPLAY no friendly mobile unit found for CMD_MOVE")
+	var moved_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+		root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_MOVE,
+		PackedInt64Array([mover_x + 49152, mover_y + 32768, mover_uid])
+	))
+	_assert_true(moved_ok, "G25-CPU-LOBBY-REPLAY deterministic CMD_MOVE failed")
+	for _t in range(60):
+		root_ctrl.sim.step_fixed_tick()
+
+	var expected_hash: int = root_ctrl.sim.compute_sim_lockstep_hash()
+	var expected_tick: int = int(root_ctrl.sim.sim_tick)
+	_g25_lockstep_hash = expected_hash
+
+	# 4. Save replay bundle to isolated temp dir and verify files + meta keys
+	var save_res: Dictionary = root_ctrl.save_replay_bundle_to_disk("g25_replay_check")
+	_assert_true(bool(save_res.get("ok", false)), "G25-CPU-LOBBY-REPLAY save_replay_bundle_to_disk failed: %s" % str(save_res.get("error", "")))
+	var vsrs_p: String = tmp_dir.path_join("g25_replay_check.vsrs")
+	var vsrj_p: String = tmp_dir.path_join("g25_replay_check.vsrj")
+	var meta_p: String = tmp_dir.path_join("g25_replay_check.meta.json")
+	_assert_true(FileAccess.file_exists(vsrs_p) and FileAccess.file_exists(vsrj_p) and FileAccess.file_exists(meta_p), "G25-CPU-LOBBY-REPLAY missing saved .vsrs/.vsrj/.meta.json in %s" % tmp_dir)
+	var meta_parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(meta_p)) if FileAccess.file_exists(meta_p) else null
+	_assert_true(meta_parsed is Dictionary, "G25-CPU-LOBBY-REPLAY malformed meta.json")
+	if meta_parsed is Dictionary:
+		var md: Dictionary = meta_parsed
+		_assert_true(md.has("initial_rng_seed") and md.has("match_cfg") and md.has("spawn_indices"), "G25-CPU-LOBBY-REPLAY meta.json missing required fields (keys=%s)" % str(md.keys()))
+
+	# 5. Switch to 1v1 [vanguard, nomad] on arctic_ridge; check diagonal [0, 2] spawns & list_saved_replays
+	root_ctrl.rebuild_match_rig(["vanguard", "nomad"], ARCTIC_MAP_PATH)
+	_assert_true(root_ctrl.sim.num_factions == 2, "G25-CPU-LOBBY-REPLAY expected 2 factions after rebuild")
+	var sp_arr: Array = root_ctrl.sim.active_spawn_indices
+	_assert_true(sp_arr.size() == 2 and int(sp_arr[0]) == 0 and int(sp_arr[1]) == 2, "G25-CPU-LOBBY-REPLAY expected diagonal [0, 2] spawns on arctic_ridge, got %s" % str(sp_arr))
+	var listed: Array[Dictionary] = root_ctrl.list_saved_replays()
+	var found_stem: bool = false
+	for item in listed:
+		if str(item.get("stem", "")) == "g25_replay_check":
+			found_stem = true
+			break
+	_assert_true(found_stem, "G25-CPU-LOBBY-REPLAY list_saved_replays() missing 'g25_replay_check'")
+
+	# 6. Restore snapshot (.vsrs) -> exact sim_tick + lockstep_hash
+	var snap_res: Dictionary = root_ctrl.load_saved_snapshot("g25_replay_check")
+	_assert_true(bool(snap_res.get("ok", false)), "G25-CPU-LOBBY-REPLAY load_saved_snapshot failed: %s" % str(snap_res.get("error", "")))
+	_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick, "G25-CPU-LOBBY-REPLAY snapshot tick mismatch (%d != %d)" % [int(root_ctrl.sim.sim_tick), expected_tick])
+	_assert_true(root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY snapshot hash mismatch (%d != %d)" % [root_ctrl.sim.compute_sim_lockstep_hash(), expected_hash])
+
+	# 7. Replay journal (.vsrj) from T=0 -> step expected_tick ticks -> exact lockstep_hash
+	var rep_res: Dictionary = root_ctrl.play_saved_replay("g25_replay_check")
+	_assert_true(bool(rep_res.get("ok", false)), "G25-CPU-LOBBY-REPLAY play_saved_replay failed: %s" % str(rep_res.get("error", "")))
+	_assert_true(int(root_ctrl.sim.sim_tick) == 0 and bool(root_ctrl.sim.replay_mode), "G25-CPU-LOBBY-REPLAY play_saved_replay did not reset to T=0 in replay_mode")
+	for _r in range(expected_tick):
+		root_ctrl.sim.step_fixed_tick()
+	var rep_hash: int = root_ctrl.sim.compute_sim_lockstep_hash()
+	_assert_true(rep_hash == expected_hash, "G25-CPU-LOBBY-REPLAY replay hash mismatch (%d != %d)" % [rep_hash, expected_hash])
+
+	# 8. Dispose cleanly + wipe temp directory
+	_dispose_rts_root_node(root_ctrl)
+	_rm_dir_recursive(tmp_dir)
+	_tmp_replay_dirs.erase(tmp_dir)
+	_assert_true(not DirAccess.dir_exists_absolute(tmp_dir), "G25-CPU-LOBBY-REPLAY failed to remove temp dir %s" % tmp_dir)
+	var orphans_d: int = maxi(0, int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - orphans_base)
+	_assert_true(orphans_d == 0, "G25-CPU-LOBBY-REPLAY orphan leak: delta=%d" % orphans_d)
+	print("PASS G25-CPU-LOBBY-REPLAY: scenes OK | 3-FFA->1v1 [0,2] | VSRS+VSRJ+meta exact hash=%d (T=%d) | orphans=%d | tmp cleaned" % [expected_hash, expected_tick, orphans_d])
+
+
+# ---------------------------------------------------------------------------
+# Live Vulkan Gate: G25-VK-UNIQUE-3FFA + Showcase Captures
+# ---------------------------------------------------------------------------
+
+func _reveal_all_fow(r_node: Control) -> void:
+	if r_node == null or r_node.sim == null or r_node.sim.flow == null:
+		return
+	var fl = r_node.sim.flow
+	fl.vis_mask[0].fill(1)
+	fl.explored_mask[0].fill(1)
+	if r_node.fow != null:
+		r_node.fow.set_vision_masks(fl.explored_mask[0], fl.vis_mask[0])
+		r_node.fow.commit_texture(1.0)
+
+
+func _spawn_showcase_diorama(r_node: Control) -> int:
+	var sim = r_node.sim
+	var db = sim.faction_db
+	sim.units.clear()
+	sim.projectiles.clear()
+	sim.pending_vfx_events.clear()
+	sim.pending_carve_events.clear()
+	sim.pending_env_events.clear()
+	sim.pending_audio_events.clear()
+	sim.autopilot_enabled = false
+
+	# Clean NW plateau on desert_canyon.vsmap.json: x in [-400, -136], y in [-384, -140], flat z = 18.0
+	var placements: Array[Array] = [
+		# Vanguard (slot 0 — Blue, West/SW wing facing East)
+		[0, "power_plant",     -384, -374, 0],
+		[0, "power_plant",     -384, -324, 0],
+		[0, "radar_relay",     -384, -270, 0],
+		[0, "war_factory",     -384, -210, 0],
+		[0, "tech_center",     -384, -152, 0],
+		[0, "heavy_armory",    -324, -152, 0],
+		[0, "flak_turret",     -324, -264, 0],
+		[0, "howitzer_spg",    -328, -310, 128],
+		[0, "grizzly_tank",    -316, -218, 0],
+		[0, "siege_mech",      -294, -198, 128],
+		[0, "vanguard_trooper",-300, -242, 64],
+		[0, "vanguard_trooper",-286, -234, 64],
+
+		# Synapse (slot 1 — Crimson, East/SE wing facing West)
+		[1, "fusion_core",     -150, -326, 0],
+		[1, "sensor_spire",    -150, -270, 0],
+		[1, "cyber_foundry",   -150, -210, 0],
+		[1, "neuro_nexus",     -150, -152, 0],
+		[1, "apex_conduit",    -210, -152, 0],
+		[1, "sam_battery",     -208, -268, 0],
+		[1, "interceptor_gunship", -196, -214, 2048],
+		[1, "pulse_skiff",     -220, -220, 2048],
+		[1, "aegis_walker",    -242, -198, 1920],
+		[1, "synapse_trooper", -238, -242, 1984],
+		[1, "synapse_trooper", -252, -234, 1984],
+
+		# Nomad (slot 2 — Gold, North wing facing South)
+		[2, "wind_turbine",    -324, -372, 0],
+		[2, "comms_mast",      -268, -374, 0],
+		[2, "motor_yard",      -212, -370, 0],
+		[2, "scrap_foundry",   -298, -320, 0],
+		[2, "citadel_works",   -238, -320, 0],
+		[2, "pillbox_gun",     -268, -284, 0],
+		[2, "dune_skiff",      -298, -274, 1024],
+		[2, "rocket_buggy",    -238, -274, 1024],
+		[2, "gunship_raider",  -268, -216, 1024],
+		[2, "nomad_raider",    -282, -262, 1024],
+		[2, "nomad_raider",    -254, -262, 1024],
+	]
+
+	var spawned_aids: Dictionary = {}
+	for row in placements:
+		var slot: int = int(row[0])
+		var spec_id: String = str(row[1])
+		var wx: int = int(row[2])
+		var wy: int = int(row[3])
+		var yaw_bam: int = int(row[4])
+		var arch: String = sim.get_faction_archetype(slot)
+		var spec: Dictionary = db.get_spec_by_id(arch, spec_id)
+		if spec.is_empty():
+			continue
+		var uid: int = sim.spawn_from_spec_q10(spec, slot, wx << 10, wy << 10, {"yaw_bam": yaw_bam})
+		if uid >= 0:
+			var u_ref: Dictionary = sim._find_unit_by_uid(uid)
+			if not u_ref.is_empty():
+				u_ref["yaw_bam"] = yaw_bam
+				u_ref["turret_yaw_bam"] = yaw_bam
+			var aid: String = str(spec.get("asset_id", ""))
+			spawned_aids[aid] = true
+			if r_node.asset_loader != null:
+				r_node.asset_loader.call("ensure_asset_registered_now", aid)
+
+	# Clear leftover build/env state and reveal the entire showcase arena
+	sim.recompute_all_factions_power_and_tech()
+	_reveal_all_fow(r_node)
+	r_node._last_entities = sim.build_batch_entities()
+	r_node._cam_center = Vector3(-246.0, -274.0, 18.0)
+	r_node._cam_yaw = 0.0
+	r_node._cam_zoom = 0.94
+	r_node.rig.set_camera(r_node._cam_center, r_node._cam_yaw, r_node._cam_zoom, 42.8)
+	return spawned_aids.size()
+
+
+func _measure_faction_pixels(img: Image) -> Dictionary:
+	var w: int = img.get_width()
+	var h: int = img.get_height()
+	var x0: int = int(round(w * 0.04))
+	var x1: int = int(round(w * 0.96))
+	var y0: int = int(round(h * 0.08))
+	var y1: int = int(round(h * 0.80))
+	var blue_cnt: int = 0
+	var crimson_cnt: int = 0
+	var gold_cnt: int = 0
+	for y in range(y0, y1):
+		for x in range(x0, x1):
+			var c: Color = img.get_pixel(x, y)
+			if c.b > 0.36 and (c.b - c.r) > 0.14 and (c.b - c.g) > 0.03:
+				blue_cnt += 1
+			elif c.r > 0.42 and (c.r - c.b) > 0.22 and (c.r - c.g) > 0.18:
+				crimson_cnt += 1
+			elif c.r > 0.72 and c.g > 0.60 and c.b < 0.48 and (c.r - c.b) > 0.38 and (c.g - c.b) > 0.28:
+				gold_cnt += 1
+	return {"blue": blue_cnt, "crimson": crimson_cnt, "gold": gold_cnt}
+
+
+func start_vulkan_gate(root_node: Node) -> void:
+	_root_node = root_node
+	_root_vp = root_node as Viewport
+	_vk_phase = 0
+	_vk_tick = 0
+	_vk_baseline_orphans = int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
+
+	_vk_replay_dir = "/tmp/vs_g25_vk_replays_%d" % Time.get_ticks_usec()
+	_tmp_replay_dirs.append(_vk_replay_dir)
+	DirAccess.make_dir_recursive_absolute(_vk_replay_dir)
+
+	var RootCls: GDScript = load(RTS_ROOT_SCRIPT_PATH) as GDScript
+	_rts_root = RootCls.new() as Control
+	_rts_root.match_factions = PackedStringArray(["vanguard", "synapse", "nomad"])
+	_rts_root.replays_dir = _vk_replay_dir
+	_rts_root.show_lobby_on_start = false
+	_root_node.add_child(_rts_root)
+	_rts_root.set_autopilot_enabled(false)
+	_rts_root.set_physics_process(false)
+
+
+func step_vulkan_gate(assert_fn: Callable) -> bool:
+	_assert_fn = assert_fn
+	_vk_tick += 1
+	if _rts_root == null:
+		return true
+
+	# Phase 0: Initialize diorama after _ready() has fired, then stabilize atlases (12 frames)
+	if _vk_phase == 0:
+		if _vk_tick == 1:
+			_rts_root.lobby.configure_and_launch(["vanguard", "synapse", "nomad"], DESERT_MAP_PATH, false)
+			_rts_root.set_physics_process(false)
+			var distinct_spawned: int = _spawn_showcase_diorama(_rts_root)
+			_assert_true(distinct_spawned == 30, "G25-VK-UNIQUE-3FFA expected 30 distinct faction assets spawned, got %d" % distinct_spawned)
+		_reveal_all_fow(_rts_root)
+		_rts_root.rig.render_frame(_rts_root._last_entities, _rts_root.lighting, 0.016)
+		if _vk_tick == 12:
+			var aud: Dictionary = _rts_root.rig.run_scene_audit(_rts_root._last_entities, _rts_root.lighting)
+			_g25_combat_dc = int(aud.get("draw_calls_total", 999))
+			_g25_imp_sb = _count_lru_sbs(_rts_root.rig.batch.impostor_lru)
+			_g25_shd_sb = _count_lru_sbs(_rts_root.rig.batch.shadow_lru)
+			_assert_true(bool(aud.get("ok", false)) and _g25_combat_dc <= 18, "G25-VK-UNIQUE-3FFA CombatDC=%d > 18 issues=%s" % [_g25_combat_dc, str(aud.get("issues", []))])
+			_assert_true(_g25_shd_sb > 0 and _g25_shd_sb <= 13, "G25-VK-UNIQUE-3FFA Shadow Atlas SB=%d > 13/16" % _g25_shd_sb)
+			_assert_true(_g25_imp_sb > 0 and _g25_imp_sb <= 64, "G25-VK-UNIQUE-3FFA Impostor Atlas SB=%d > 64/64" % _g25_imp_sb)
+
+			# Switch briefly to strategic 9/9 zoom 0.25 to measure StratDC
+			_rts_root._cam_zoom = 0.25
+			_rts_root.rig.set_camera(_rts_root._cam_center, _rts_root._cam_yaw, 0.25, 42.8)
+			_vk_phase = 1
+			_vk_tick = 0
+		return false
+
+	# Phase 1: Measure 9/9 StratDC over 4 frames at zoom 0.25
+	if _vk_phase == 1:
+		var tel9: Dictionary = _rts_root.rig.render_frame(_rts_root._last_entities, _rts_root.lighting, 0.05)
+		if _vk_tick == 4:
+			_g25_strat_dc = int(tel9.get("draw_calls_total", 999))
+			_assert_true(_g25_strat_dc <= 4, "G25-VK-UNIQUE-3FFA 9/9 StratDC=%d > 4" % _g25_strat_dc)
+			# Restore hero combat zoom for showcase capture
+			_rts_root._cam_zoom = 0.94
+			_rts_root.rig.set_camera(_rts_root._cam_center, _rts_root._cam_yaw, 0.94, 42.8)
+			_vk_phase = 2
+			_vk_tick = 0
+		return false
+
+	# Phase 2: Settle 4 frames at hero zoom, inspect faction pixels & capture Showcase #1
+	if _vk_phase == 2:
+		_reveal_all_fow(_rts_root)
+		_rts_root.rig.render_frame(_rts_root._last_entities, _rts_root.lighting, 0.016)
+		if _vk_tick == 4:
+			var img: Image = _root_vp.get_texture().get_image()
+			_assert_true(img != null and not img.is_empty(), "G25-VK-UNIQUE-3FFA failed to read viewport image")
+			if img != null and not img.is_empty():
+				var px: Dictionary = _measure_faction_pixels(img)
+				_g25_blue_px = int(px["blue"])
+				_g25_crimson_px = int(px["crimson"])
+				_g25_gold_px = int(px["gold"])
+				_assert_true(_g25_blue_px >= 120, "G25-VK-UNIQUE-3FFA insufficient Vanguard blue pixels (%d)" % _g25_blue_px)
+				_assert_true(_g25_crimson_px >= 120, "G25-VK-UNIQUE-3FFA insufficient Synapse crimson pixels (%d)" % _g25_crimson_px)
+				_assert_true(_g25_gold_px >= 120, "G25-VK-UNIQUE-3FFA insufficient Nomad gold pixels (%d)" % _g25_gold_px)
+
+				var all_ok: bool = (_g25_combat_dc <= 18) and (_g25_strat_dc <= 4) and (_g25_shd_sb <= 13) and (_g25_imp_sb <= 64) and (_g25_blue_px >= 120) and (_g25_crimson_px >= 120) and (_g25_gold_px >= 120)
+				if all_ok:
+					var out1: String = ProjectSettings.globalize_path("res://").path_join("../../docs/media/v156_unique_3faction_showcase.png").simplify_path()
+					DirAccess.make_dir_recursive_absolute(out1.get_base_dir())
+					img.save_png(out1)
+
+			# Save demo replay into isolated temp dir & open Match Lobby on Replays tab
+			var sr: Dictionary = _rts_root.save_replay_bundle_to_disk("v156_desert_3ffa_showcase")
+			_assert_true(bool(sr.get("ok", false)), "G25-VK-UNIQUE-3FFA demo replay save failed")
+			_rts_root.lobby.open_lobby(_rts_root.list_saved_replays())
+			if _rts_root.lobby._tabs != null:
+				_rts_root.lobby._tabs.current_tab = 1
+			_rts_root.lobby.set_feedback("Saved v156_desert_3ffa_showcase (.vsrs + .vsrj + .meta.json)")
+			_vk_phase = 3
+			_vk_tick = 0
+		return false
+
+	# Phase 3: Render 3 frames with Lobby overlay visible, capture Showcase #2, clean up
+	if _vk_phase == 3:
+		if _vk_tick == 3:
+			var img2: Image = _root_vp.get_texture().get_image()
+			_assert_true(img2 != null and not img2.is_empty(), "G25-VK-UNIQUE-3FFA failed to read lobby viewport image")
+			if img2 != null and not img2.is_empty():
+				var all_ok2: bool = (_g25_combat_dc <= 18) and (_g25_strat_dc <= 4) and (_g25_shd_sb <= 13) and (_g25_imp_sb <= 64) and (_g25_blue_px >= 120) and (_g25_crimson_px >= 120) and (_g25_gold_px >= 120)
+				if all_ok2:
+					var out2: String = ProjectSettings.globalize_path("res://").path_join("../../docs/media/v156_lobby_replay_showcase.png").simplify_path()
+					DirAccess.make_dir_recursive_absolute(out2.get_base_dir())
+					img2.save_png(out2)
+			_rts_root.lobby.visible = false
+			_dispose_rts_root_sync()
+			_cleanup_tmp_dirs()
+			var orphans_d: int = maxi(0, int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - _vk_baseline_orphans)
+			_assert_true(orphans_d == 0, "G25-VK-UNIQUE-3FFA orphan leak after dispose: delta=%d" % orphans_d)
+			print("PASS G25-VK-UNIQUE-3FFA: 30 unique assets | CombatDC=%d<=18 | 9/9=%d<=4 | ShdSB=%d/16 (<=13) | ImpSB=%d/64 | RGB(B=%d,R=%d,G=%d) | orphans=%d" % [
+				_g25_combat_dc, _g25_strat_dc, _g25_shd_sb, _g25_imp_sb,
+				_g25_blue_px, _g25_crimson_px, _g25_gold_px, orphans_d,
+			])
+			return true
+		return false
+
+	return true
+
+
+func get_handover_metrics() -> Dictionary:
+	return {
+		"g25_combat_dc": _g25_combat_dc,
+		"g25_strat_dc": _g25_strat_dc,
+		"g25_imp_sb": _g25_imp_sb,
+		"g25_shd_sb": _g25_shd_sb,
+		"g25_lockstep_hash": _g25_lockstep_hash,
+		"g25_blue_px": _g25_blue_px,
+		"g25_crimson_px": _g25_crimson_px,
+		"g25_gold_px": _g25_gold_px,
+	}
+
+
+func cleanup() -> void:
+	_dispose_rts_root_sync()
+	_cleanup_tmp_dirs()
+	_root_node = null
+	_root_vp = null
+	_assert_fn = Callable()

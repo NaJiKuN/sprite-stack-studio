@@ -1,6 +1,6 @@
-# VoxelStack Studio v1.5.5
+# VoxelStack Studio v1.5.6
 
-A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` Articulated PNG/Aseprite Sprite-Stacking + **`Path A+ / Turbo`** `sprite_stack_fast.gdshader` Dual-Material `SingleQuadFast`, `1-DC MultiMesh Swarm`, `pusher_cutout`, `ghost_opacity`, `emissive_blink`, `palette_row` swap, `apply_velocity_tilt()`, `trigger_slice_build()`, `Billboard-at-Socket` decals, & lazy `SpriteStackAngleCache2D` + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK** (`10` GLSL 450 RD shaders, `143`-line `LLM_CONTRACT.md`, official **`skills/voxelstack-sprite-stacking/SKILL.md`** + `cli.py doc-route --schema-json` + `author-check`, verified by modularized **`Gates G1–G24`** & isolated **`Gate G18-LLM`** with `0` SDK edits), a **Shippable Multi-Faction Pure-`int64` Lockstep RTS Stack (`vsfactions/1` 3-Faction Asymmetric Tech/Power Grid + Pure-`int64` Artillery/AA-Homing Ballistics, Turrets & Abilities + `130+`-Asset Partitioned Roster Streaming `RtsMatchAssetLoader` + `vsmap/1` Multi-Biome Maps + `VSRJ`/`VSRS v1–v2` Bit-Exact Replay/Snapshots + `RtsSkirmishAI` Multi-Faction Autopilot + `cli.py sim-probe` + In-Memory Procedural FM/Noise `RtsAudioBus` + `RtsDebugOverlay` `F1–F6` + Live Minimap + `SP-RFF/Q10-FIM/Q10-VFC/Q10-ACL` + 3D Shadowcasting FOW + `Q10-CBO` + `Q10-VSC` + `vsroster/1` Batch Faction Roster Pipeline)**, a **Cloneable RTS Starter Template (`install-sdk --with-template`)**, a **WebGL2 Reference Runtime & Standalone `file://` Single-File HTML Viewers (`export-single-html --mode webgl2|canvas2d` w/ Span-RLE `createTurntableCache` + `window.VoxelViewer`)**, **Modular FastAPI `/api/v2/*` Routers (`ply/build`, `llm/author-check`) & Studio UI**, **Universal Spritesheet & Articulated Path A Exporters (`4`-map composite `dedup_slices` + `z_remap_lut`, pure-NumPy `Scale2x`/EPX `--scale2x-sizes`, `--maps normal,emissive,depth` + `CanvasTexture` `.tres` + `audit_clip_loop_seam`)**, **Z-Stacked Volumetric Character/Mech Animations (`VSVX v1 + TLV ANIM`)**, **Lossless Bidirectional Native `.aseprite` Import/Export (`import-slices --watch` ↔ `export-aseprite`)**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction, Declarative `vsply/1` Slice Compiler, Structural Rig Audit (`FLOATING_PIVOT`, `GROUND_Z_DETACHED`, `SIBLING_REST_OVERLAP`), `BODY_PLANS` + Oklab Surface Patterning, `Look-Round 6-Pass` + `audit_stack_angles`, & `vscsg/2` Kitbash Pipeline**.
+A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` Articulated PNG/Aseprite Sprite-Stacking + **`Path A+ / Turbo`** `sprite_stack_fast.gdshader` Dual-Material `SingleQuadFast`, `1-DC MultiMesh Swarm`, `pusher_cutout`, `ghost_opacity`, `emissive_blink`, `palette_row` swap, `apply_velocity_tilt()`, `trigger_slice_build()`, `Billboard-at-Socket` decals, & lazy `SpriteStackAngleCache2D` + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK** (`10` GLSL 450 RD shaders, `143`-line `LLM_CONTRACT.md`, official **`skills/voxelstack-sprite-stacking/SKILL.md`** + `cli.py doc-route --schema-json` + `author-check`, verified by modularized **`Gates G1–G25`** & isolated **`Gate G18-LLM`** with `0` SDK edits), a **Shippable Multi-Faction Pure-`int64` Lockstep RTS Stack (`vsfactions/1` 3-Faction Asymmetric Tech/Power Grid with `30` Unique Roster Assets + Pure-`int64` Artillery/AA-Homing Ballistics, Turrets & Abilities + `RtsMatchLobby` / `RtsMatchLobbyScene.tscn` Replay Browser + `RtsMatchAssetLoader` + `5` Symmetric `vsmap/1` Biome Maps + `VSRJ`/`VSRS v1–v2` Bit-Exact Replay/Snapshots + `RtsSkirmishAI` Multi-Faction Autopilot + `cli.py sim-probe` + In-Memory Procedural FM/Noise `RtsAudioBus` + `RtsDebugOverlay` `F1–F6` + Live Minimap + `SP-RFF/Q10-FIM/Q10-VFC/Q10-ACL` + 3D Shadowcasting FOW + `Q10-CBO` + `Q10-VSC` + `vsroster/1` Batch Faction Roster Pipeline)**, a **Cloneable RTS Starter Template (`install-sdk --with-template`)**, a **WebGL2 Reference Runtime & Standalone `file://` Single-File HTML Viewers (`export-single-html --mode webgl2|canvas2d` w/ Span-RLE `createTurntableCache` + `window.VoxelViewer`)**, **Modular FastAPI `/api/v2/*` Routers (`ply/build`, `llm/author-check`, `sim/probe`, `doc-route`) & Studio UI**, **Universal Spritesheet & Articulated Path A Exporters (`4`-map composite `dedup_slices` + `z_remap_lut`, pure-NumPy `Scale2x`/EPX `--scale2x-sizes`, `--maps normal,emissive,depth` + `CanvasTexture` `.tres` + `audit_clip_loop_seam`)**, **Z-Stacked Volumetric Character/Mech Animations (`VSVX v1 + TLV ANIM`)**, **Lossless Bidirectional Native `.aseprite` Import/Export (`import-slices --watch` ↔ `export-aseprite`)**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction, Declarative `vsply/1` Slice Compiler, Structural Rig Audit (`FLOATING_PIVOT`, `GROUND_Z_DETACHED`, `SIBLING_REST_OVERLAP`), `BODY_PLANS` + Oklab Surface Patterning, `Look-Round 6-Pass` + `audit_stack_angles`, & `vscsg/2` Kitbash Pipeline**.
 
 Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **native `.aseprite` files / 2D Sprite-Stacking slice strips** (`import-slices` ↔ `export-aseprite`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`, with linear `Oklab ΔL=0` `SpriteStack2D` parity) or compact binary **`.vsvox` (`VSVX v1 + TLV`)** voxel volumes (`Path B`) — and assemble complete multi-faction armies (`cli.py build-roster`) and deterministic multi-biome, multi-layer `Q22.10` RTS maps (`cli.py generate-map` / `validate-map`) powered by **`ST-AN` structure-tensor anisotropic voxel normals**, exact Chebyshev $L_\infty$ distance fields, **`MDF-HCR` 4-step Chebyshev chromatic radiosity**, `2×RGBA8` Bucketed LRU Impostors (`32–256 px` with **`CNS-384`** sub-facing relighting, **`OPRT-8` `±8°` rigid-tilt impostors in `1 DC`**, **`16`-facing `IHES` elastic bending**, and unified convex **`GW-MBG`** bevel catchlights), `6-DOF` articulated ray-marching, **`4:1` stitched 2-Tier Concentric Clipmap terrain (`4096²` maps)**, **`1024×2 RGBA8` Gameplay FX LUT**, **`POST_OPAQUE` `112 B` PC single-radius `OS-HAO` + `OSCS` + `OPED` + `#4B Valley Mist` + `13-bit` Depth-Guarded `10-bit` Outlines**, **odd-exact `textureGather` Bilateral Bloom (`32 B` PC)**, **maphack-proof `128×128 RG8` 3D Shadowcasting Fog of War**, **`O(1)` 128-bit `BUILD_GRID` + `<= 32` tactical decals**, **Copy-on-First-Carve separable `RGBA8` voxel destruction + `Brick-Graph BFS` collapse**, **pier-abutted twin overpass bridges**, **L2-hot `256² R16F` 2D-DDA Hero PointLights**, **signed-`R8` `SHAC` (`s_quads[1024]`) + integer-step `CH-BPP` penumbra + `STAM` foliage translucency**, **`8/9` water reflections + `#3` `6-FPS` Shallow Caustics**, **sleep-safe & FOW-clipped `VoxelVfxDirector` (`<= 2` DCs)**, **split-center lockstep-isolated `add_camera_trauma()`**, **`9/9` Strategic Zoom Icon Melt (`<= 4` DCs)**, **64-bit Lockstep Desync Hashing (`20/60/144 Hz` exact)**, **windowed `8×8` SSIM Visual Golden QA**, **`2×2` AI Diagnostic Sheet + `capture_filmstrip_png()`**, and **5-pass Vulkan GPU timestamps**.
 
@@ -9,7 +9,8 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 ## Table of Contents
 
 - [Dual-Mode Architecture Overview](#dual-mode-architecture-overview)
-- [Release Milestones (`v1.0` → `v1.5.5`)](#release-milestones-v10--v155)
+- [What's New in v1.5.6](#whats-new-in-v156)
+- [Release Milestones (`v1.0` → `v1.5.6`)](#release-milestones-v10--v156)
 - [Quick Start](#quick-start)
 - [Complete Feature Catalog & Examples](#complete-feature-catalog--examples)
   - [1. Classic 4-View Orthographic Baking (`Path A` + `Path B` Dual Export)](#1-classic-4-view-orthographic-baking-path-a--path-b-dual-export)
@@ -32,7 +33,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
   - [18. Multi-Faction RTS Gameplay, `130+` Roster Streaming, `vsply/1` & `Path A Turbo` (`v1.5.4`)](#18-multi-faction-rts-gameplay-130-roster-streaming-vsply1--path-a-turbo-v154)
   - [19. Path A+ Kinetics, Lazy Angle Cache, Zero-WebGL Canvas2D Viewer, `Scale2x` & Rig Audit (`v1.5.5`)](#19-path-a-kinetics-lazy-angle-cache-zero-webgl-canvas2d-viewer-scale2x--rig-audit-v155)
   - [20. Practical Per-Model Cookbook (`8` Shipped `.vsvox` Assets & WebGL2)](#20-practical-per-model-cookbook-8-shipped-vsvox-assets--webgl2)
-- [Live Studio & Vulkan `v1.5.5` Visual Showcase](#live-studio--vulkan-v155-visual-showcase)
+- [Live Studio & Vulkan `v1.5.6` Visual Showcase](#live-studio--vulkan-v156-visual-showcase)
 - [Verification & Automated Test Matrix](#verification--automated-test-matrix)
 - [Directory Structure](#directory-structure)
 - [Versioning Policy](#versioning-policy)
@@ -56,7 +57,16 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 
 ---
 
-## Release Milestones (`v1.0` → `v1.5.5`)
+## What's New in v1.5.6
+
+- **30 Unique 3-Faction Roster Assets (`P1`):** `18 vsply/1` + `12 vscsg/2` assets across `vanguard`, `synapse`, and `nomad` (`Tier 1–3`, `10` unique `asset_id`s per faction, `0` shared placeholders, **`30/30 author-check PASS`**), with Tier-3 heavy mechs at `1.60x` height inside `T32`. All `6` legacy `part_rigs` and `2` legacy `clip_tables` remain intact. Verified `3-FFA` late steady budget: **`14 / 64 SB` Impostor** and **`12 / 16 SB` Shadow** (`<= 13/16`).
+- **5 Pre-Baked Symmetric Biome Maps, Match Lobby & Balance Probe (`P2`):** Shipped `skirmish_valley`, `desert_canyon`, `arctic_ridge`, `archipelago_straits`, and `urban_ruins` with diagonal `[0, 2]` 1v1 spawns and dry navigable resource nodes. Added `RtsMatchLobby` + `RtsMatchLobbyScene.tscn` (`Lobby (L)` hotkey) with `.vsrs/.vsrj/.meta.json` disk replay/snapshot persistence and browser, plus quantitative 12-match `sim-probe` balance calibration (`balance_report_v156.json`).
+- **Web Studio v2 Parity (`P3`):** Added `vsply/1` editor, unified `author-check` cards with `repair_hint` and `strip_png_b64`, `16 SB` `match_partitioned` matchup audit matrix, async `Semaphore(1)` `POST /api/v2/sim/probe` (`shell=False`, timeout/cancel `kill+wait`), Path A `dedup_summary` savings view, and `GET /api/v2/doc-route/{topic}` (`sw.js` `voxelstack-shell-v269`).
+- **Gate `G25-v156` Verification & Live Vulkan Showcases (`P4`):** Added `verify_g25_v156.gd` (aliases `G25`, `G25-V156`, `G25-V160`) covering roster decode/rig bounds, lobby/replay exact lockstep hash (`4025291557610109387`, `T=60`), and Live Vulkan 3-FFA showcase: **`CombatDC = 6 <= 18`**, **`9/9 StratDC = 3 <= 4`**, **`Shadow SB = 4 / 16 (<= 13)`**, **`Impostor SB = 4 / 64`**, **`0` leaked RIDs (`orphans_delta = 0`)**, and Golden `SSIM >= 0.992`.
+
+---
+
+## Release Milestones (`v1.0` → `v1.5.6`)
 
 | Release / Commit | Key Capabilities Delivered |
 | :--- | :--- |
@@ -76,6 +86,7 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 | **`v1.5.3` (`436b037→5145440`, `S1→S4`)** | **Modularized Gate Suite, Shippable Pure-`int64` RTS Replay/AI/Audio Core, Articulated `Path A` Batching, Universal Exporters, Modular Studio `v2`, Standalone HTML Viewer & `Gate G22` (`0 B` `.vsvox` change, `+0` LOC in `VoxelWorldBatch3D.gd` / `VoxelDebrisRig.gd`, `0` edits to `requirements.txt` & `LLM_CONTRACT.md = 143`, `10/10` RD shaders, `0` leaked RIDs):** **`S1`** (`436b037`) deleted `-3,291` duplicate test lines, split `G1–G21` into `4` `RefCounted` gate modules (`verify_vertical_slice.gd` `6,026 -> 140` lines + `Structured Gate Handover Summary`), hardened zero-leak RID disposal & uninitialized reflection VRAM fix in `VoxelEnvironmentModule.gd`, and updated `README_GODOT4.md`; **`S2`** (`5488f9e`) added bit-exact `VSRJ` v1 / `VSRS` v1 (`RtsCommandJournal.gd`, `T=60/61/62/90/120/180` across `20/60/144 Hz` + `F5/F9`), FOW-strict `int64` `RtsSkirmishAI.gd` + `F8` Dual Autopilot (`0-vs-1`), in-memory `16-bit 22050Hz mono` FM+noise procedural `RtsAudioBus.gd` (`0` `.wav` files, `100%` enemy FOW mute), `F1–F6` `RtsDebugOverlay.gd`, live clickable minimap + economy/build queue/tactical orders (`A/P/S/H`), and guarded `clear_runtime_fx()`; **`S3`** (`88f3981`) delivered articulated multi-part `SpriteStack2D.gd` (`clips`, cumulative `dyn_z_delta` `attach_deltas`, `socket_deltas`, `Per-Slice Tight Rect`, idle `_sync_process()`, `z_clip`, `yaw_snap_steps`, `slice_hit_ripple`, `phase_lag_wave`, `squash_stretch`, `load_spritesheet_as_spriteframes()`), `SpriteStackBatch2D.gd` (`100+` units in `1` `SubViewport`, `y_sort_enabled`, `0` leaked RIDs), `engine/spritesheet_exporter.py` (`export-spritesheet` w/ `--maps normal,emissive,depth`, Godot 4.4 `CanvasTexture` `.tres` + `--godot-res-dir`, `audit_clip_loop_seam`, and `export-path-a`), `5` `BODY_PLANS` + deterministic Oklab surface patterning (`|ΔL| <= 0.07`), and clean sibling `sprite_stack_2d/` trio in `cli.py install-sdk`; **`S4`** (`5145440`) added modular `server_routers/` (`/api/v2/*` + `IsolatedAsyncioTestCase` ASGI suite without `httpx`/`pytest`), `snap_reference_grid_mode` + `Look-Round 6-Pass Strip` (`5`-metric audit incl. `flat_cutout_mass_ratio` & `audit_stack_angles` @ `28°/42.8°`), standalone `file://` `export-single-html` (`Cursor PointLight` + WebGL2 Blinn-Phong metallic + `window.VoxelViewer`), `skills/voxelstack-sprite-stacking/SKILL.md` (`67` lines) + `cli.py doc-route`, modular `frontend/modules/` Studio UI (`sw.js` `v268`), and **`Gate G22-v153`** (`61/61` Python tests, `9/9` JS math tests, `G1–G22` Headless + Live Vulkan `0` failures / `0` leaked RIDs, Golden `SSIM = 0.998666 / 0.999961`). |
 | **`v1.5.4` (`040fc62→c39d5e8`, `F1→F5`)** | **Multi-Faction Asymmetric RTS Architecture, Pure-`int64` Ballistics & Abilities, `130+`-Asset Partitioned Streaming, Declarative `vsply/1` + Closed LLM Control Loop, `Path A Turbo` (`1-DC MultiMesh Swarm`), & `Gate G23` (`8/8` Frozen Invariants Clean: `0 B` `.vsvox`, `+0` LOC in `voxel_path_b/*`, `10/10` RD shaders, `LLM_CONTRACT.md = 143`, `SKILL.md = 79`, `0` new Python deps, `0` leaked RIDs):** **`F1`** (`040fc62`) introduced data-driven `vsfactions/1` (`factions_v1.json` + `RtsFactionDB.gd`: `vanguard`, `synapse`, `nomad` with Oklab `ΔE ∈ [0.250, 0.336]` + `"legacy_skirmish"` default), `num_factions ∈ {2, 3}`, power grid brownout (`+1` vs `+2` on `req_ticks * 2`) & tech prereqs, and unified `VSRS v2` (`28`-field `projectiles[]` + `VSRS v1` `u_bprog *= 2` decode compat); **`F2`** (`ceff201`) delivered pure-`int64` ballistics (`WEAPON_ARTILLERY` proportional parabolic arc, mid-flight wall impact `hit_layer=0`, bridge no-crater guard, min-range deadzone exclusion; `WEAPON_AA_HOMING` `isqrt_i64` tracking), rotating turrets (`48` facings, power/EMP freeze, separate `static_obs_u8` `0x01`/`0x02` bits), `CMD_USE_ABILITY=14` (`emp_pulse`, `overcharge`, `smoke_screen`, `repair_pulse` + `Q` hotkey), `+3` procedural audio profiles (`artillery`, `missile`, `ability`), zero-self-blindness `self_skip_cells` 26-cell radar vision (`sensor_spire`/`comms_mast`, preserving `18`-cell legacy cap for golden parity), full-footprint `CMD_PLACE_BUILDING` validation before credit deduction, and verified `0.0°`-slope `Slot 2` anchor `(-288,-288)`; **`F3`** (`84a8e13`) added `132`-asset `match_partitioned` Dual-Atlas LRU auditing (`1v1` & `3-FFA` × `3` phases, `match_manifests/*.json`, `diagnostics: list[dict]` in `validate_vsvox_file()`), proactive/lazy `RtsMatchAssetLoader.gd` (`0 B` non-participating factions, `<= 2`/frame staging, `ensure_asset_registered_now()` at all `5` render/carve/wreck/socket/preview sites), `RtsHud.rebind_rig()`, and leak-free `RtsGameRoot.rebuild_match_rig()`; **`F4`** (`b0bea57`) delivered pure-NumPy `vsply/1` slice compiler (`engine/ply_dsl.py`), `4`-map composite `dedup_slices` + `z_remap_lut` parity across `exporter.py`, `slice_importer.py`, `SpriteStack2D.gd`, and `sprite_stack_runtime.js`, `POST /api/v2/ply/build` & `/api/v2/llm/author-check` + `cli.py build-ply / author-check / doc-route --schema-json`, and **`Path A Turbo`** (`sprite_stack_fast.gdshader` `blend_disabled` + `12-bit RGBA32F slice_lut_tex` + safe `Z-Run Skip` + `1/2-Tap Self-Shadow`, dual permanent `fast_material`/`fast_shadow_material`, persistent batch ID encoding across `load_manifest()`, `texelFetch` `1 px` inner outlines, Dirty-Pose CPU sleep, and `1-DC MultiMesh Swarm` w/ expanded `shadow_mesh`); **`F5`** (`c39d5e8`) shipped deterministic `cli.py sim-probe` (`run_sim_probe.gd`), **`Gate G23-Factions`** + **`G23-PATH-A-PERF`** (`verify_g23_factions.gd` + `verify_g23_path_a.gd`), bumped `VERSION` to `1.5.4`, and passed **Live Vulkan `G1–G23` (`0` failures, `CombatDC = 14 <= 18`, `9/9 = 3 <= 4`, `0` leaked RIDs)**, **`79/79` Python tests**, and **Golden `SSIM = 0.998667` (`v142`) / `0.999961` (`v143`)**. |
 | **`v1.5.5` (`P1→P2`)** | **Path A+ Kinetics, Lazy Angle Cache, Zero-WebGL Span-RLE `Canvas2D` Viewer, Pure-NumPy `Scale2x` Multi-Size Export, Structural Rig Audit & `Gate G24` (`8/8` Frozen Invariants Clean: `0 B` `.vsvox`, `+0` LOC in `voxel_path_b/*`, `10/10` RD shaders, `LLM_CONTRACT.md = 143`, `SKILL.md = 78`, `0` new Python deps, `0` leaked RIDs):** **`P1`** expanded `sprite_stack_fast.gdshader` and `SpriteStack2D.gd` with dithered oval `pusher_cutout`, front-surface Bayer `ghost_opacity` (`blend_disabled`-safe), `emissive_blink_*` animation without extra frames, `palette_row_*` swaps (`0` atlas duplication), `apply_velocity_tilt()` automatic shear/squash-stretch, `trigger_slice_build()` drop-in construction with auto-sleep, and `attach_socket_decal()` (`Billboard-at-Socket` with Ray-AABB occlusion), plus new **`SpriteStackAngleCache2D.gd`** (lazy quantized-yaw `32/48/72` CPU `ImageTexture` LRU cache with cumulative `parent_id` chains, symmetric `pivot_xy - 0.5` sampling, non-double-darkened shadow, `4n`/`8n` outline, and `apply_to_sprite()`); **`P2`** added `--mode webgl2\|canvas2d --steps 48` to `export-single-html` (compact `< 45 KB` zero-WebGL Span-RLE `createTurntableCache` HTML viewer with full `window.VoxelViewer` + `postMessage` parity), pure-NumPy silhouette-locked `scale2x_slice_rgba()` / `scale2x_guided_volume()` + `--scale2x-sizes` on `export-path-a`, structural rig audit `audit_rig_geometry()` (`FLOATING_PIVOT`, `GROUND_Z_DETACHED`, `SIBLING_REST_OVERLAP`) wired into `build-ply`, `validate-asset`, and `author-check`, `install-sdk` & `include_godot_adapter` wiring for `SpriteStackAngleCache2D.gd`, and **`Gate G24-PATH-A-PLUS`** (`84/84` Python tests, `9/9` JS tests, Live Vulkan `G1–G24` `0` failures, `CombatDC = 14 <= 18`, `9/9 = 3 <= 4`, `0` leaked RIDs, Golden `SSIM = 0.999861 / 0.999959`). |
+| **`v1.5.6` (`P1→P4`)** | **30 Unique 3-Faction Roster Assets, 5 Symmetric Biome Maps, Match Lobby & Replay Browser, Web Studio v2 Parity & `Gate G25-v156` (Frozen Invariants Clean: `0 B` `engine/vsvox.py`, `+0` LOC `adapters/godot/voxel_path_b/*`, `LLM_CONTRACT.md = 143`, `0` new Python deps, `0` leaked RIDs):** `30` unique `vanguard`/`synapse`/`nomad` assets (`18 vsply/1` + `12 vscsg/2`, `30/30 author-check PASS`, Tier-3 mechs `1.60x` height inside `T32`, `3-FFA` late steady **`14/64 SB` Impostor** & **`12/16 SB` Shadow**); `5` pre-baked biome maps (`skirmish_valley`, `desert_canyon`, `arctic_ridge`, `archipelago_straits`, `urban_ruins`), diagonal `[0, 2]` 1v1 spawns, `RtsMatchLobby` + `RtsMatchLobbyScene.tscn` + `.vsrs/.vsrj/.meta.json` replay browser, and 12-match `balance_report_v156.json`; Web Studio v2 parity (`vsply/1` editor, `author-check` cards w/ `repair_hint` & `strip_png_b64`, `16 SB` matchup audit matrix, async `Semaphore(1)` `POST /api/v2/sim/probe`, Path A `dedup_summary`, `GET /api/v2/doc-route/{topic}`, `sw.js` `v269`); and **`Gate G25-v156`** (`G25`, `G25-V156`, `G25-V160`: `96/96` Python tests, Live Vulkan `CombatDC = 6 <= 18`, `9/9 StratDC = 3 <= 4`, `ShdSB = 4/16 <= 13`, `ImpSB = 4/64`, `0` leaked RIDs). |
 
 ---
 
@@ -99,14 +110,14 @@ python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean
 python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean --with-template
 ```
 
-### 3. Open or Verify the Included Godot 4.3+ / 4.4+ Vertical Slice (`G1–G24`)
+### 3. Open or Verify the Included Godot 4.3+ / 4.4+ Vertical Slice (`G1–G25`)
 ```bash
 # Interactive project
 godot --path adapters/godot
 
-# Automated modular verification suite G1–G24 (full or targeted --gate=G24 in <1s)
+# Automated modular verification suite G1–G25 (full or targeted --gate=G25 in <1s)
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
-godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G24
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G25
 
 # Deterministic 2P / 3-FFA skirmish balance probe (pure-int64 lockstep JSON telemetry)
 python3 cli.py sim-probe --factions vanguard,synapse,nomad --ticks 120 --json
@@ -1163,9 +1174,19 @@ renderer.renderFrame({
 
 ---
 
-## Live Studio & Vulkan `v1.5.5` Visual Showcase
+## Live Studio & Vulkan `v1.5.6` Visual Showcase
 
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/v156_unique_3faction_showcase.png" alt="v1.5.6 Live Vulkan — 30 Unique 3-Faction Roster Assets (Vanguard, Synapse, Nomad Tier 1-3) on desert_canyon with Twin Arch Bridges (CombatDC=6, ShdSB=4/16, ImpSB=4/64)" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.5.6</code> Gate <code>G25-v156</code> — 30 Unique 3-Faction Assets</strong> — <code>vanguard</code> (Blue), <code>synapse</code> (Crimson) &amp; <code>nomad</code> (Gold) Tier 1–3 on <code>desert_canyon</code> w/ <code>vg_siege_mech</code>, <code>sy_aegis_walker</code> &amp; twin bridges (<code>CombatDC = 6</code>, <code>9/9 = 3</code>, <code>ShdSB = 4/16</code>, <code>ImpSB = 4/64</code>, <code>0</code> Leaked RIDs)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/v156_lobby_replay_showcase.png" alt="v1.5.6 Live Vulkan — RtsMatchLobby Replays & Snapshots Overlay showing saved .vsrs/.vsrj/.meta.json bundle over desert_canyon 3-FFA" width="100%" /><br />
+      <sub><strong>Godot 4.4.1 Vulkan <code>v1.5.6</code> <code>RtsMatchLobby</code> Replay Browser</strong> — Saved <code>.vsrs/.vsrj/.meta.json</code> bundle (<code>v156_desert_3ffa_showcase</code>) w/ one-click <code>Load Snapshot</code> &amp; <code>Play Replay</code> over live <code>desert_canyon</code> 3-FFA</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" colspan="2">
       <img src="docs/media/v155_path_a_plus_showcase.png" alt="v1.5.5 Live Vulkan — Path A+ Showcase: Velocity Tilt + Billboard-at-Socket Decal, Front-Surface Bayer Ghost + Pusher Cutout, Palette Row Swap (0 Dup), Slice-Build Drop-In, SpriteStackAngleCache2D 6-Angle Turntable & Pure-NumPy Scale2x 2x" width="100%" /><br />
@@ -1262,7 +1283,7 @@ renderer.renderFrame({
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Python suites: .vsvox codec/DF/CLI/SDK/Oklab + vsmap/1 + vsroster/1 (132-asset) + ST-AN + .aseprite + vscsg/2 + vsply/1 + 4-map dedup + sim-probe + Canvas2D/Scale2x/RigAudit + FastAPI v2 ASGI (84 tests across 16 suites — zero pytest/httpx)
+# 1. Python suites: .vsvox codec/DF/CLI/SDK/Oklab + vsmap/1 + vsroster/1 (132-asset) + ST-AN + .aseprite + vscsg/2 + vsply/1 + 4-map dedup + sim-probe + Canvas2D/Scale2x/RigAudit + FastAPI v2 ASGI (96 tests — zero pytest/httpx)
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 2. Node.js WebGL2 math, LRU, Handback, 6-DOF Recoil, Shadows, 9/9 Icons, Oklab & TLV ANIM/32px/SB parity (9 tests)
@@ -1274,11 +1295,11 @@ test "$(wc -l < adapters/godot/voxel_path_b/LLM_CONTRACT.md)" -le 145
 test "$(wc -l < skills/voxelstack-sprite-stacking/SKILL.md)" -le 145
 test "$(wc -l < adapters/godot/vertical_slice/tests/verify_vertical_slice.gd)" -le 320
 
-# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Modular Gates G1–G24 (full or targeted --gate=G24 in <1s headless)
+# 4. Godot 4.4.1 Vertical Slice & Drop-In SDK Modular Gates G1–G25 (full or targeted --gate=G25 / G25-v156 / G25-v160)
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
-godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G24
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G25
 
-# 5. Godot 4.4.1 Live Vulkan Forward+ Modular Gates G1–G24 (10/10 RD GLSL 450, CombatDC=14<=18, 9/9=3<=4, G23 SB=4/64 & 4/16, 0 leaked RIDs; pass -- --gate=G24 for ~1s targeted run)
+# 5. Godot 4.4.1 Live Vulkan Forward+ Modular Gates G1–G25 (10/10 RD GLSL 450, CombatDC<=18, 9/9<=4, ShdSB<=13/16, 0 leaked RIDs)
 xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
   godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
@@ -1295,11 +1316,11 @@ xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
 
 ```text
 sprite_stack_studio/
-├── VERSION                                 # Single source of truth (1.5.5)
+├── VERSION                                 # Single source of truth (1.5.6)
 ├── cli.py                                  # Headless CLI: 4-view, import-vox/3d/slices (--watch), export-aseprite/spritesheet/path-a (--no-dedup, --scale2x-sizes)/single-html (--mode webgl2|canvas2d, --steps), install-sdk (--with-template), build-csg, build-ply, author-check, refine-ref, look-round, validate-asset, generate/validate-map, build-roster, sim-probe, doc-route (--schema-json)
 ├── server.py                               # FastAPI studio backend & legacy REST API (+ mounted /api/v2/* routers & /modules/*.js)
 ├── server_routers/                         # Modular FastAPI v2 routers (security.py, csg_ref.py [+ ply/build, llm/author-check], maps_roster.py, spritesheet.py)
-├── frontend/                               # Studio Web UI (+ modules/: api_client, tab_csg_ref, tab_map_roster, tab_universal_export; sw.js v268)
+├── frontend/                               # Studio Web UI (+ modules/: api_client, tab_csg_ref, tab_map_roster, tab_universal_export; sw.js v269)
 ├── skills/
 │   └── voxelstack-sprite-stacking/SKILL.md # Official Agent Skill (78 lines): vsply/1, author-check, Path A+ / AngleCache / Scale2x, rig diagnostics & 28°/42.8° angle QA
 ├── engine/
@@ -1346,7 +1367,7 @@ sprite_stack_studio/
 │   │   ├── VoxelAtlasLRU.gd, VoxelHandbackController.gd, VsvoxLoader.gd
 │   │   ├── HeightMapTerrain.gd, terrain_pixel.gdshader, ChassisSpringODE.gd # Q22.10 vsmap/1 load/save, 4:1 Clipmap, Layered Bridges, 256^2 R16F Blocker, CH-BPP, Multi-Biome & Minimap
 │   │   └── *.gdshader                      # Impostor, Ray-March, EntityID, Strategic Icon, Unified VFX, Water (+ #3 Caustics), Grass, Particle (+ HDR Sparks)
-│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + 8 .vsvox assets + Modular Gates G1–G24 (verify_vertical_slice.gd, gates_*.gd, verify_g21_rts.gd, verify_g22_v153.gd, verify_g23_factions.gd, verify_g23_path_a.gd, verify_g24_path_a_plus.gd, run_sim_probe.gd)
+│   └── vertical_slice/                     # Reference Physical RTS Vertical Slice + 8 core + 30 unique 3-faction .vsvox assets + Modular Gates G1–G25 (verify_vertical_slice.gd, gates_*.gd, verify_g21_rts.gd, verify_g22_v153.gd, verify_g23_factions.gd, verify_g23_path_a.gd, verify_g24_path_a_plus.gd, verify_g25_v156.gd, run_sim_probe.gd)
 ├── scripts/
 │   ├── build_vertical_slice_assets.py      # Reproducible generator for all 8 Vertical Slice .vsvox assets
 │   ├── verify_visual_golden.py             # Pure-NumPy windowed 8x8 Wang-Bovik SSIM visual golden regression runner
@@ -1354,8 +1375,8 @@ sprite_stack_studio/
 ├── docs/
 │   ├── AI_MODEL_BUILDER_CONTRACT.md        # Synced (183 lines) LLM contract for vscsg/1–vscsg/2 + 16/16 MaterialLUT + kitbash_* + validate-asset + VFX recipes
 │   ├── VOXEL_ENGINE_DEVELOPMENT_PLAN.md    # Frozen mathematical & hardware architecture specification
-│   └── media/                              # README showcase GIFs & live Vulkan v1.5.0–v1.5.5 screenshots
-└── tests/                                  # Python (84 tests across 16 suites), Node.js (9 tests) & Golden PNG baselines (tests/golden/)
+│   └── media/                              # README showcase GIFs & live Vulkan v1.5.0–v1.5.6 screenshots
+└── tests/                                  # Python (96 tests), Node.js (9 tests) & Golden PNG baselines (tests/golden/)
 ```
 
 ---

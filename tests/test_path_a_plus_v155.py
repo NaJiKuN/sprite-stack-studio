@@ -24,10 +24,10 @@ if str(REPO_ROOT) not in sys.path:
 class TestPathAPlusV155(unittest.TestCase):
     def test_version_and_doc_caps(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "1.5.5")
+        self.assertGreaterEqual(tuple(int(x) for x in version_text.split(".")), (1, 5, 5))
         import engine
 
-        self.assertEqual(engine.APP_VERSION, "1.5.5")
+        self.assertEqual(engine.APP_VERSION, version_text)
 
         skill_lines = (REPO_ROOT / "skills" / "voxelstack-sprite-stacking" / "SKILL.md").read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(skill_lines), 145, f"SKILL.md too long: {len(skill_lines)} lines")
