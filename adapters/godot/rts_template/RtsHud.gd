@@ -168,11 +168,23 @@ func set_build_mode(on: bool) -> void:
 
 
 func refresh_minimap() -> void:
-	if _minimap_rect == null or terrain == null or not terrain.has_method("generate_minimap_image"):
+	if _minimap_rect == null or terrain == null or not is_instance_valid(terrain) or not terrain.has_method("generate_minimap_image"):
 		return
 	var img: Image = terrain.call("generate_minimap_image", 128)
 	if img != null and not img.is_empty():
 		_minimap_rect.texture = ImageTexture.create_from_image(img)
+	if _minimap_overlay != null:
+		_minimap_overlay.queue_redraw()
+
+
+func rebind_rig(p_rig: Control, p_terrain: MeshInstance3D) -> void:
+	rig = p_rig
+	terrain = p_terrain
+	_hud_units.clear()
+	_mm_arch_id = ""
+	if is_instance_valid(terrain):
+		refresh_minimap()
+	queue_redraw()
 	if _minimap_overlay != null:
 		_minimap_overlay.queue_redraw()
 
@@ -286,8 +298,8 @@ func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = 
 func _emit_minimap_pos(lp: Vector2) -> void:
 	if _minimap_rect == null:
 		return
-	var hw: float = float(terrain.get("world_half_w")) if terrain != null else 512.0
-	var hd: float = float(terrain.get("world_half_d")) if terrain != null else 512.0
+	var hw: float = float(terrain.get("world_half_w")) if (terrain != null and is_instance_valid(terrain)) else 512.0
+	var hd: float = float(terrain.get("world_half_d")) if (terrain != null and is_instance_valid(terrain)) else 512.0
 	var u: float = clampf(lp.x / maxf(1.0, _minimap_rect.size.x), 0.0, 1.0)
 	var v: float = clampf(lp.y / maxf(1.0, _minimap_rect.size.y), 0.0, 1.0)
 	minimap_clicked_vs.emit(Vector2((u * 2.0 - 1.0) * hw, ((1.0 - v) * 2.0 - 1.0) * hd))
@@ -303,8 +315,8 @@ func _on_minimap_input(event: InputEvent) -> void:
 
 
 func _world_to_minimap(wx: float, wy: float, sz: Vector2) -> Vector2:
-	var hw: float = float(terrain.get("world_half_w")) if terrain != null else 512.0
-	var hd: float = float(terrain.get("world_half_d")) if terrain != null else 512.0
+	var hw: float = float(terrain.get("world_half_w")) if (terrain != null and is_instance_valid(terrain)) else 512.0
+	var hd: float = float(terrain.get("world_half_d")) if (terrain != null and is_instance_valid(terrain)) else 512.0
 	var u: float = clampf((wx / maxf(1.0, hw)) * 0.5 + 0.5, 0.0, 1.0)
 	var v: float = clampf(1.0 - ((wy / maxf(1.0, hd)) * 0.5 + 0.5), 0.0, 1.0)
 	return Vector2(u * sz.x, v * sz.y)
@@ -344,7 +356,7 @@ func _draw_minimap_overlay(ov: Control) -> void:
 
 
 func _draw() -> void:
-	if rig == null:
+	if rig == null or not is_instance_valid(rig):
 		return
 	for item in _hud_units:
 		var ent: Dictionary = item["ent"]
