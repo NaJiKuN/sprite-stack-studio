@@ -265,6 +265,73 @@ console.log(JSON.stringify({ frames: _f.length, w: e1.w, h: e1.h, spans1: e1.spa
             export_vsvox_to_path_a(ASSETS_DIR / "grizzly_v2.vsvox", pa_out, include_godot_adapter=True)
             self.assertTrue((pa_out / "godot" / "SpriteStackAngleCache2D.gd").is_file())
 
+    def test_api_v2_export_canvas2d_scale2x_and_frontend_js(self) -> None:
+        import asyncio
+        import server
+        from tests.test_studio_v153_api import _asgi_call
+
+        async def _post_json(path: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+            raw = json.dumps(payload).encode("utf-8")
+            st, _hdrs, body = await _asgi_call(
+                server.app,
+                "POST",
+                path,
+                body=raw,
+                headers=[(b"content-type", b"application/json"), (b"content-length", str(len(raw)).encode("ascii"))],
+            )
+            return st, json.loads(body.decode("utf-8"))
+
+        async def _run() -> None:
+            # 1. /api/v2/export/single-html with mode=canvas2d & steps=36
+            st1, d1 = await _post_json(
+                "/api/v2/export/single-html",
+                {
+                    "vsvox_path": "adapters/godot/vertical_slice/assets/grizzly_v2.vsvox",
+                    "mode": "canvas2d",
+                    "steps": 36,
+                },
+            )
+            self.assertEqual(st1, 200, msg=d1)
+            self.assertEqual(d1.get("mode"), "canvas2d")
+            self.assertEqual(d1.get("turntable_steps"), 36)
+            self.assertNotIn("webgl", str(d1.get("html", "")).lower())
+
+            # Invalid mode -> 400
+            st_bad, _ = await _post_json(
+                "/api/v2/export/single-html",
+                {"vsvox_path": "adapters/godot/vertical_slice/assets/grizzly_v2.vsvox", "mode": "bad_mode"},
+            )
+            self.assertEqual(st_bad, 400)
+
+            # 2. /api/v2/export/path-a with scale2x_sizes="1.5,2"
+            st2, d2 = await _post_json(
+                "/api/v2/export/path-a",
+                {
+                    "vsvox_path": "adapters/godot/vertical_slice/assets/grizzly_v2.vsvox",
+                    "scale2x_sizes": "1.5,2",
+                    "dedup_slices": True,
+                },
+            )
+            self.assertEqual(st2, 200, msg=d2)
+            tags = [v["tag"] for v in (d2.get("size_variants") or [])]
+            self.assertEqual(tags, ["1.5x", "2x"])
+
+            # Invalid scale2x_sizes -> 400
+            st_bad2, _ = await _post_json(
+                "/api/v2/export/path-a",
+                {"vsvox_path": "adapters/godot/vertical_slice/assets/grizzly_v2.vsvox", "scale2x_sizes": "abc"},
+            )
+            self.assertEqual(st_bad2, 400)
+
+        asyncio.run(_run())
+
+        # 3. Verify updated frontend/modules/tab_universal_export.js parses cleanly under node --check
+        node_bin = shutil.which("node")
+        if node_bin:
+            tab_js = REPO_ROOT / "frontend" / "modules" / "tab_universal_export.js"
+            chk = subprocess.run([node_bin, "--check", str(tab_js)], capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

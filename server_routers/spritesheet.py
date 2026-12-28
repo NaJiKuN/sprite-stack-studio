@@ -101,6 +101,20 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
 
     scale = float(fields.get("scale", 1.0))
     include_godot = parse_bool_field(fields.get("include_godot_adapter"), default=False)
+    dedup_slices = parse_bool_field(fields.get("dedup_slices"), default=True)
+
+    raw_s2x = fields.get("scale2x_sizes")
+    scale2x_list: list[float] | None = None
+    if isinstance(raw_s2x, list):
+        parsed_s2x = [float(v) for v in raw_s2x if str(v).strip()]
+        scale2x_list = parsed_s2x or None
+    elif raw_s2x not in (None, ""):
+        try:
+            parsed_s2x = [float(tok.strip()) for tok in str(raw_s2x).split(",") if tok.strip()]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid scale2x_sizes: {exc}") from exc
+        scale2x_list = parsed_s2x or None
+
     out_dir = work_dir / "out"
     meta = engine_sheet.export_vsvox_to_path_a(
         src,
@@ -109,6 +123,8 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
         asset_id=aid,
         include_godot_adapter=include_godot,
         include_runtime=False,
+        dedup_slices=dedup_slices,
+        scale2x_sizes=scale2x_list,
     )
     zip_name = f"{aid}_path_a_{uid}.zip"
     zip_directory(out_dir, EXPORTS_DIR / zip_name)
@@ -119,6 +135,7 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
         "out_dir": str(out_dir),
         "metadata": meta,
         "parts_count": len(meta.get("parts") or []),
+        "size_variants": meta.get("size_variants", []),
         "zip_url": f"/api/download-export/{quote(zip_name)}",
     }
 
@@ -155,16 +172,28 @@ async def api_v2_export_single_html(request: Request) -> dict[str, Any]:
     src, fields, aid = await _resolve_vsvox_source(request, work_dir)
 
     title = fields.get("title")
+    mode = str(fields.get("mode", "webgl2") or "webgl2").strip().lower()
+    if mode not in ("webgl2", "canvas2d"):
+        raise HTTPException(status_code=400, detail=f"Invalid mode '{mode}'. Expected 'webgl2' or 'canvas2d'.")
+    raw_steps = fields.get("steps", fields.get("turntable_steps", 48))
+    turntable_steps = max(8, min(144, int(raw_steps or 48)))
+
     html_name = f"{aid}_{uid}.html"
     out_html = EXPORTS_DIR / html_name
     info = engine_html.export_vsvox_single_html(
-        src, out_html, title=(str(title) if title else None),
+        src,
+        out_html,
+        title=(str(title) if title else None),
+        mode=mode,
+        turntable_steps=turntable_steps,
     )
     html_text = out_html.read_text(encoding="utf-8")
 
     return {
         "ok": True,
         "asset_id": info["asset_id"],
+        "mode": info.get("mode", mode),
+        "turntable_steps": info.get("turntable_steps"),
         "file": info["file"],
         "bytes": info["bytes"],
         "parts": info["parts"],
