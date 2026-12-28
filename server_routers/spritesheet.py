@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import struct
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -17,6 +19,8 @@ from .security import (
     EXPORTS_DIR,
     close_uploads,
     parse_bool_field,
+    parse_float_field,
+    parse_int_field,
     parse_json_or_form,
     png_bytes_to_data_url,
     safe_resolve_path,
@@ -25,6 +29,9 @@ from .security import (
 )
 
 router = APIRouter(prefix="/api/v2", tags=["export-v2"])
+
+_VSVOX_DECODE_EXCS = (ValueError, EOFError, KeyError, struct.error, zlib.error)
+_ALLOWED_SHADOW_MODES = frozenset({"projected", "oval", "none"})
 
 
 async def _resolve_vsvox_source(request: Request, work_dir: Path) -> tuple[Path, dict[str, Any], str]:
@@ -55,9 +62,14 @@ async def api_v2_export_spritesheet(request: Request) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     src, fields, aid = await _resolve_vsvox_source(request, work_dir)
 
-    dirs = max(1, int(fields.get("dirs", 16)))
-    shadow = str(fields.get("shadow", "projected")).strip().lower()
-    outline = max(0, min(2, int(fields.get("outline", 1))))
+    dirs = parse_int_field(fields.get("dirs"), "dirs", 16, min_val=1, max_val=64)
+    shadow = str(fields.get("shadow") if fields.get("shadow") is not None else "projected").strip().lower()
+    if shadow not in _ALLOWED_SHADOW_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid shadow mode '{shadow}'. Expected one of: {sorted(_ALLOWED_SHADOW_MODES)}",
+        )
+    outline = parse_int_field(fields.get("outline"), "outline", 1, min_val=0, max_val=2)
     godot_res_dir = str(fields.get("godot_res_dir", ""))
 
     raw_maps = fields.get("maps", "")
@@ -67,16 +79,19 @@ async def api_v2_export_spritesheet(request: Request) -> dict[str, Any]:
         maps_list = [m.strip().lower() for m in str(raw_maps or "").split(",") if m.strip()]
 
     out_dir = work_dir / "out"
-    meta = engine_sheet.export_vsvox_spritesheet(
-        src,
-        out_dir,
-        dirs=dirs,
-        shadow=shadow,
-        outline=outline,
-        maps=maps_list,
-        godot_res_dir=godot_res_dir,
-        asset_id=aid,
-    )
+    try:
+        meta = engine_sheet.export_vsvox_spritesheet(
+            src,
+            out_dir,
+            dirs=dirs,
+            shadow=shadow,
+            outline=outline,
+            maps=maps_list,
+            godot_res_dir=godot_res_dir,
+            asset_id=aid,
+        )
+    except _VSVOX_DECODE_EXCS as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
     zip_name = f"{aid}_spritesheet_{uid}.zip"
     zip_directory(out_dir, EXPORTS_DIR / zip_name)
     sheet_png_b64 = png_bytes_to_data_url((out_dir / meta["sheet_file"]).read_bytes())
@@ -99,33 +114,46 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     src, fields, aid = await _resolve_vsvox_source(request, work_dir)
 
-    scale = float(fields.get("scale", 1.0))
+    scale = parse_float_field(fields.get("scale"), "scale", 1.0, min_val=0.25, max_val=4.0)
+    assert scale is not None
     include_godot = parse_bool_field(fields.get("include_godot_adapter"), default=False)
     dedup_slices = parse_bool_field(fields.get("dedup_slices"), default=True)
 
     raw_s2x = fields.get("scale2x_sizes")
     scale2x_list: list[float] | None = None
     if isinstance(raw_s2x, list):
-        parsed_s2x = [float(v) for v in raw_s2x if str(v).strip()]
+        parsed_s2x: list[float] = []
+        for idx, v in enumerate(raw_s2x):
+            if isinstance(v, str) and not v.strip():
+                continue
+            fv = parse_float_field(v, f"scale2x_sizes[{idx}]", None, min_val=0.25, max_val=4.0)
+            assert fv is not None
+            parsed_s2x.append(fv)
         scale2x_list = parsed_s2x or None
     elif raw_s2x not in (None, ""):
-        try:
-            parsed_s2x = [float(tok.strip()) for tok in str(raw_s2x).split(",") if tok.strip()]
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid scale2x_sizes: {exc}") from exc
+        if not isinstance(raw_s2x, str):
+            raise HTTPException(status_code=400, detail="Field 'scale2x_sizes' must be a list or comma-separated string")
+        parsed_s2x = []
+        for idx, tok in enumerate(t.strip() for t in raw_s2x.split(",") if t.strip()):
+            fv = parse_float_field(tok, f"scale2x_sizes[{idx}]", None, min_val=0.25, max_val=4.0)
+            assert fv is not None
+            parsed_s2x.append(fv)
         scale2x_list = parsed_s2x or None
 
     out_dir = work_dir / "out"
-    meta = engine_sheet.export_vsvox_to_path_a(
-        src,
-        out_dir,
-        export_scale=scale,
-        asset_id=aid,
-        include_godot_adapter=include_godot,
-        include_runtime=False,
-        dedup_slices=dedup_slices,
-        scale2x_sizes=scale2x_list,
-    )
+    try:
+        meta = engine_sheet.export_vsvox_to_path_a(
+            src,
+            out_dir,
+            export_scale=scale,
+            asset_id=aid,
+            include_godot_adapter=include_godot,
+            include_runtime=False,
+            dedup_slices=dedup_slices,
+            scale2x_sizes=scale2x_list,
+        )
+    except _VSVOX_DECODE_EXCS as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
     zip_name = f"{aid}_path_a_{uid}.zip"
     zip_directory(out_dir, EXPORTS_DIR / zip_name)
 
@@ -180,7 +208,10 @@ async def api_v2_export_aseprite(request: Request) -> dict[str, Any]:
 
     ase_name = f"{aid}_{uid}.aseprite"
     out_ase = EXPORTS_DIR / ase_name
-    info = engine_aseprite.export_vsvox_to_aseprite(src, out_ase)
+    try:
+        info = engine_aseprite.export_vsvox_to_aseprite(src, out_ase)
+    except _VSVOX_DECODE_EXCS as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
 
     return {
         "ok": True,
@@ -206,18 +237,23 @@ async def api_v2_export_single_html(request: Request) -> dict[str, Any]:
     mode = str(fields.get("mode", "webgl2") or "webgl2").strip().lower()
     if mode not in ("webgl2", "canvas2d"):
         raise HTTPException(status_code=400, detail=f"Invalid mode '{mode}'. Expected 'webgl2' or 'canvas2d'.")
-    raw_steps = fields.get("steps", fields.get("turntable_steps", 48))
-    turntable_steps = max(8, min(144, int(raw_steps or 48)))
+    raw_steps = fields.get("steps")
+    if raw_steps is None or (isinstance(raw_steps, str) and not raw_steps.strip()):
+        raw_steps = fields.get("turntable_steps")
+    turntable_steps = parse_int_field(raw_steps, "steps", 48, min_val=8, max_val=144)
 
     html_name = f"{aid}_{uid}.html"
     out_html = EXPORTS_DIR / html_name
-    info = engine_html.export_vsvox_single_html(
-        src,
-        out_html,
-        title=(str(title) if title else None),
-        mode=mode,
-        turntable_steps=turntable_steps,
-    )
+    try:
+        info = engine_html.export_vsvox_single_html(
+            src,
+            out_html,
+            title=(str(title) if title else None),
+            mode=mode,
+            turntable_steps=turntable_steps,
+        )
+    except _VSVOX_DECODE_EXCS as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
     html_text = out_html.read_text(encoding="utf-8")
 
     return {

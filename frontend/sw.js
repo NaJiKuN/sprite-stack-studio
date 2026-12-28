@@ -1,14 +1,29 @@
-/* VoxelStack Studio v1.5.3 — Lightweight Network-First PWA Service Worker */
-const CACHE_NAME = "voxelstack-shell-v269";
+/* VoxelStack Studio v1.5.6 — Lightweight Network-First PWA Service Worker */
+const CACHE_NAME = "voxelstack-shell-v270";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
-  "/modules/api_client.js",
-  "/modules/tab_csg_ref.js",
-  "/modules/tab_map_roster.js",
-  "/modules/tab_universal_export.js"
+  "/icons/icon-maskable-512.png",
+  "/styles.css?v=270",
+  "/app.js?v=270",
+  "/i18n.js?v=270",
+  "/viewer3d.js?v=270",
+  "/viewer3d_gl.js?v=270",
+  "/editor4view.js?v=270",
+  "/footprint_module.js?v=270",
+  "/kitbash_module.js?v=270",
+  "/palette_module.js?v=270",
+  "/desktop_ux_module.js?v=270",
+  "/atlas_inspector.js?v=270",
+  "/slice_editor.js?v=270",
+  "/material_module.js?v=270",
+  "/modules/api_client.js?v=270",
+  "/modules/tab_csg_ref.js?v=270",
+  "/modules/tab_map_roster.js?v=270",
+  "/modules/tab_universal_export.js?v=270",
+  "/runtime/sprite_stack_runtime.js?v=270"
 ];
 
 self.addEventListener("install", (event) => {

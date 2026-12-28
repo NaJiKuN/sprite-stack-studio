@@ -90,6 +90,9 @@ func _unhandled_input(event: InputEvent) -> void:
 	var ke := event as InputEventKey
 	if not ke.pressed or ke.echo:
 		return
+	var p = get_parent()
+	if p != null and p.get("lobby") is Control and (p.get("lobby") as Control).visible:
+		return
 	var layer_hit: int = 0
 	match ke.keycode:
 		KEY_F1:
@@ -109,7 +112,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			layer_hit = LAYER_ACL
 	if layer_hit > 0:
 		toggle_layer(layer_hit)
-		get_viewport().set_input_as_handled()
+		var vp: Viewport = get_viewport()
+		if vp != null:
+			vp.set_input_as_handled()
 
 
 func _cell_to_world_vs(flow: RefCounted, gx: int, gy: int, z_q10: int) -> Vector3:

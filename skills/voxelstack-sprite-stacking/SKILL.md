@@ -1,9 +1,9 @@
 ---
 name: voxelstack-sprite-stacking
-description: Author, audit, and export crisp 2D Sprite-Stacked & 3D VSVX assets for VoxelStack Studio (v1.5.5) without cutout seams, pivot drift, or scale blur.
+description: Author, audit, and export crisp 2D Sprite-Stacked & 3D VSVX assets for VoxelStack Studio (v1.5.6) without cutout seams, pivot drift, or scale blur.
 ---
 
-# VoxelStack 2D Sprite-Stacking Craft Skill (`v1.5.5`)
+# VoxelStack 2D Sprite-Stacking Craft Skill (`v1.5.6`)
 
 ## 1. Slice Anatomy & Geometric Invariants
 
@@ -18,7 +18,7 @@ description: Author, audit, and export crisp 2D Sprite-Stacked & 3D VSVX assets 
 
 ---
 
-## 2. Authoring Decision Tree (`v1.5.5`)
+## 2. Authoring Decision Tree (`v1.5.6`)
 
 ```
 Need a new 3D / Sprite-Stacked RTS asset?

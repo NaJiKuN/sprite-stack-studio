@@ -559,6 +559,175 @@ class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
         self.assertIn("vanguard", res["per_faction"])
         self.assertIn("synapse", res["per_faction"])
 
+    async def test_08_fuzz_validation_zero_500s(self) -> None:
+        import io
+        from PIL import Image
+
+        vsvox_path = str(ASSETS_DIR / "trooper.vsvox")
+        valid_png_im = Image.new("RGBA", (12, 12), (0, 0, 0, 0))
+        for y in range(2, 10):
+            for x in range(2, 10):
+                valid_png_im.putpixel((x, y), (100, 120, 140, 255))
+        valid_png_buf = io.BytesIO()
+        valid_png_im.save(valid_png_buf, format="PNG")
+        valid_png = valid_png_buf.getvalue()
+
+        # 1) spritesheet / export endpoints
+        for payload in (
+            {"vsvox_path": vsvox_path, "dirs": 99999},
+            {"vsvox_path": vsvox_path, "dirs": 0},
+            {"vsvox_path": vsvox_path, "dirs": -1},
+            {"vsvox_path": vsvox_path, "dirs": "abc"},
+            {"vsvox_path": vsvox_path, "dirs": True},
+            {"vsvox_path": vsvox_path, "outline": "abc"},
+            {"vsvox_path": vsvox_path, "outline": 3},
+            {"vsvox_path": vsvox_path, "outline": -1},
+            {"vsvox_path": vsvox_path, "shadow": "invalid_shadow"},
+        ):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/export/spritesheet", payload)
+            self.assertEqual(st, 400, f"spritesheet {payload!r} -> {st}")
+
+        for payload in (
+            {"vsvox_path": vsvox_path, "scale": "nan"},
+            {"vsvox_path": vsvox_path, "scale": "inf"},
+            {"vsvox_path": vsvox_path, "scale": 0},
+            {"vsvox_path": vsvox_path, "scale": -5},
+            {"vsvox_path": vsvox_path, "scale": "abc"},
+            {"vsvox_path": vsvox_path, "scale2x_sizes": ["nan"]},
+            {"vsvox_path": vsvox_path, "scale2x_sizes": "0,1.0"},
+            {"vsvox_path": vsvox_path, "scale2x_sizes": "bad"},
+        ):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/export/path-a", payload)
+            self.assertEqual(st, 400, f"path-a {payload!r} -> {st}")
+
+        for payload in (
+            {"vsvox_path": vsvox_path, "steps": "abc"},
+            {"vsvox_path": vsvox_path, "steps": 0},
+            {"vsvox_path": vsvox_path, "steps": 7},
+            {"vsvox_path": vsvox_path, "steps": 145},
+            {"vsvox_path": vsvox_path, "mode": "bogus"},
+        ):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/export/single-html", payload)
+            self.assertEqual(st, 400, f"single-html {payload!r} -> {st}")
+
+        for endpoint in (
+            "/api/v2/export/spritesheet",
+            "/api/v2/export/path-a",
+            "/api/v2/export/aseprite",
+            "/api/v2/export/single-html",
+            "/api/v2/ref/look-round",
+            "/api/v2/validate-asset",
+            "/api/v2/llm/author-check",
+        ):
+            for fname, blob in (("empty.vsvox", b""), ("corrupt.vsvox", b"NOT_A_VSVOX_HEADER_BYTES")):
+                body, hdrs = _build_multipart(
+                    files={"vsvox_file": (fname, blob, "application/octet-stream")},
+                )
+                st, _, raw = await _asgi_call(server.app, "POST", endpoint, body=body, headers=hdrs)
+                self.assertEqual(st, 400, f"{endpoint} ({fname}) -> {st}: {raw[:160]!r}")
+
+        # 2) csg/build, ply/build, llm/author-check, ref/look-round
+        for payload in (
+            {"body_plan": "tracked_hull", "scale": "nan"},
+            {"body_plan": "tracked_hull", "scale": 0},
+            {"body_plan": "tracked_hull", "scale": -5},
+            {"body_plan": "tracked_hull", "ao_strength": "abc"},
+            {"body_plan": "tracked_hull", "ao_strength": -0.5},
+            {"body_plan": "tracked_hull", "ao_strength": 5.0},
+            {"body_plan": "tracked_hull", "surface_pattern_seed": "abc"},
+            {"spec": "{bad json"},
+        ):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/csg/build", payload)
+            self.assertEqual(st, 400, f"csg/build {payload!r} -> {st}")
+
+        for payload in (
+            {"spec": "{bad json"},
+            {"spec": "[]"},
+            {"spec": _minimal_ply_spec("fuzz_ply"), "ao_strength": "abc"},
+        ):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/ply/build", payload)
+            self.assertEqual(st, 400, f"ply/build {payload!r} -> {st}")
+
+        for endpoint in ("/api/v2/llm/author-check", "/api/v2/ref/look-round"):
+            for payload in (
+                {"spec_json": "{bad json"},
+                {"spec_json": "[]"},
+                {"vsvox_path": vsvox_path, "yaw": "abc"},
+                {"vsvox_path": vsvox_path, "elev": "inf"},
+                {"vsvox_path": vsvox_path, "elev": 2.0},
+                {"vsvox_path": vsvox_path, "elev": 95.0},
+            ):
+                st, _ = await _asgi_json(server.app, "POST", endpoint, payload)
+                self.assertEqual(st, 400, f"{endpoint} {payload!r} -> {st}")
+
+        # 3) ref/refine (empty/corrupt ref_file, bad numeric/json, corrupt model_file)
+        for fname, blob in (("empty.png", b""), ("corrupt.png", b"not-an-image")):
+            body, hdrs = _build_multipart(files={"ref_file": (fname, blob, "image/png")})
+            st, _, _ = await _asgi_call(server.app, "POST", "/api/v2/ref/refine", body=body, headers=hdrs)
+            self.assertEqual(st, 400, f"ref/refine ({fname}) -> {st}")
+
+        for extra_fields in (
+            {"yaw": "abc"},
+            {"elev": "inf"},
+            {"art_scale": "0"},
+            {"max_carve": "-1"},
+            {"spec_json": "{bad json"},
+        ):
+            body, hdrs = _build_multipart(
+                fields=extra_fields,
+                files={"ref_file": ("ref.png", valid_png, "image/png")},
+            )
+            st, _, _ = await _asgi_call(server.app, "POST", "/api/v2/ref/refine", body=body, headers=hdrs)
+            self.assertEqual(st, 400, f"ref/refine {extra_fields!r} -> {st}")
+
+        body_cm, hdrs_cm = _build_multipart(
+            files={
+                "ref_file": ("ref.png", valid_png, "image/png"),
+                "model_file": ("corrupt.vsvox", b"corrupt_vsvox_data", "application/octet-stream"),
+            },
+        )
+        st_cm, _, _ = await _asgi_call(server.app, "POST", "/api/v2/ref/refine", body=body_cm, headers=hdrs_cm)
+        self.assertEqual(st_cm, 400)
+
+        # 4) maps/generate, maps/validate, roster/build
+        for payload in (
+            {"players": 1},
+            {"players": 99},
+            {"players": "abc"},
+            {"players": True},
+            {"grid_w": 10},
+            {"grid_w": 64},
+            {"grid_d": 10},
+            {"seed": "abc"},
+            {"cell_size": "nan"},
+            {"cell_size": 0},
+            {"splat_size": 16},
+        ):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/maps/generate", payload)
+            self.assertEqual(st, 400, f"maps/generate {payload!r} -> {st}")
+
+        for payload in ({"map_json": "{bad"}, {"map_json": "[]"}):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/maps/validate", payload)
+            self.assertEqual(st, 400, f"maps/validate {payload!r} -> {st}")
+
+        for fname, blob in (("empty.vsmap.json", b""), ("bad.vsmap.json", b"{bad")):
+            body, hdrs = _build_multipart(files={"map_file": (fname, blob, "application/json")})
+            st, _, _ = await _asgi_call(server.app, "POST", "/api/v2/maps/validate", body=body, headers=hdrs)
+            self.assertEqual(st, 400, f"maps/validate ({fname}) -> {st}")
+
+        for payload in (
+            {"manifest_json": "{bad"},
+            {"manifest_json": "[]"},
+            {"manifest": {"schema": "vsroster/1", "units": "not-a-list"}},
+        ):
+            st, _ = await _asgi_json(server.app, "POST", "/api/v2/roster/build", payload)
+            self.assertEqual(st, 400, f"roster/build {payload!r} -> {st}")
+
+        for fname, blob in (("empty.vsroster.json", b""), ("bad.vsroster.json", b"{bad")):
+            body, hdrs = _build_multipart(files={"manifest_file": (fname, blob, "application/json")})
+            st, _, _ = await _asgi_call(server.app, "POST", "/api/v2/roster/build", body=body, headers=hdrs)
+            self.assertEqual(st, 400, f"roster/build ({fname}) -> {st}")
+
 
 if __name__ == "__main__":
     unittest.main()

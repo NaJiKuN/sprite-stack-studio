@@ -1,8 +1,8 @@
 /**
- * VoxelStack Studio v1.5.3 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
+ * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { mapsGenerate, mapsValidate, rosterBuild, simProbe } from "./api_client.js?v=269";
+import { mapsGenerate, mapsValidate, rosterBuild, simProbe, toPngDataUrl } from "./api_client.js?v=270";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -283,7 +283,7 @@ export function initMapRosterTab(container, ctx = {}) {
       lastGeneratedMap = res.map || null;
       if (res.preview_png_b64) {
         mapPreviewWrap.innerHTML = `
-          <img class="v153-map-img" src="data:image/png;base64,${res.preview_png_b64}" alt="RTS Map Preview" />
+          <img class="v153-map-img" src="${toPngDataUrl(res.preview_png_b64)}" alt="RTS Map Preview" />
         `;
       }
       renderMapValidation(res.validation || { ok: res.ok, name, biome, players, grid_w: grid, grid_d: grid }, res.download_url);

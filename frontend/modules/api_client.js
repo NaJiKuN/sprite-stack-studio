@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio v1.5.3 — API v2 Client Module
+ * VoxelStack Studio v1.5.6 — API v2 Client Module
  * Pure vanilla ES6 fetch wrapper supporting JSON and FormData payloads with
  * uniform error extraction for all `/api/v2/*` endpoints.
  */
@@ -121,6 +121,12 @@ export async function getV2(url, options = {}) {
  * @param {Record<string, File|Blob>} [files]
  * @returns {FormData}
  */
+export function toPngDataUrl(val) {
+  if (!val) return "";
+  const s = String(val).trim();
+  return s.startsWith("data:") ? s : `data:image/png;base64,${s}`;
+}
+
 export function buildFormData(fields = {}, files = {}) {
   const fd = new FormData();
   for (const [k, v] of Object.entries(fields)) {

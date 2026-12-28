@@ -1,5 +1,5 @@
 /**
- * VoxelStack Studio v1.5.3 — CSG Builder, Mode Grid-Snap Refine & Look-Round 6-Pass Strip Tab
+ * VoxelStack Studio v1.5.6 — CSG Builder, Mode Grid-Snap Refine & Look-Round 6-Pass Strip Tab
  */
 
 import {
@@ -9,8 +9,9 @@ import {
   refRefine,
   refLookRound,
   validateAsset,
-  buildFormData
-} from "./api_client.js?v=269";
+  buildFormData,
+  toPngDataUrl
+} from "./api_client.js?v=270";
 
 const BODY_PLANS = [
   { id: "biped_trooper", label: "Biped Trooper (Infantry)" },
@@ -199,12 +200,6 @@ function severityBadgeHtml(severity) {
   else if (sev === "WARN" || sev === "WARNING") cls = "v153-badge v153-badge-warn";
   else if (sev === "OK" || sev === "PASS") cls = "v153-badge v153-badge-pass";
   return `<span class="${cls}">${esc(sev)}</span>`;
-}
-
-function toPngDataUrl(b64) {
-  const s = String(b64 || "");
-  if (!s) return "";
-  return s.startsWith("data:") ? s : `data:image/png;base64,${s}`;
 }
 
 function renderDiagnosticCardsHtml(diagnostics) {
@@ -511,7 +506,7 @@ export function initCsgRefTab(container, ctx = {}) {
         ${outPath ? `<div class="v153-mono v153-path-line">${esc(outPath)}</div>` : ""}
         ${
           res.preview_png_b64
-            ? `<div class="v153-preview-row"><img class="v153-pixel-img" src="data:image/png;base64,${res.preview_png_b64}" alt="CSG Preview" /></div>`
+            ? `<div class="v153-preview-row"><img class="v153-pixel-img" src="${toPngDataUrl(res.preview_png_b64)}" alt="CSG Preview" /></div>`
             : ""
         }
       `;
@@ -743,8 +738,8 @@ export function initCsgRefTab(container, ctx = {}) {
           <span class="v153-mono">grid_snap=${res.mode_grid_snap ? "ON" : "OFF"} · scale=${esc(gs.scale ?? "--")} · phase=(${esc(gs.phase_x ?? 0)},${esc(gs.phase_y ?? 0)})</span>
         </div>
         <div class="v153-preview-row">
-          ${res.snapped_png_b64 ? `<img class="v153-pixel-img" src="data:image/png;base64,${res.snapped_png_b64}" alt="Snapped Ref" />` : ""}
-          ${res.critic_sheet_b64 ? `<img class="v153-pixel-img" src="data:image/png;base64,${res.critic_sheet_b64}" alt="Critic Sheet" />` : ""}
+          ${res.snapped_png_b64 ? `<img class="v153-pixel-img" src="${toPngDataUrl(res.snapped_png_b64)}" alt="Snapped Ref" />` : ""}
+          ${res.critic_sheet_b64 ? `<img class="v153-pixel-img" src="${toPngDataUrl(res.critic_sheet_b64)}" alt="Critic Sheet" />` : ""}
         </div>
       `;
       if (res.vsvox_rel_path || res.vsvox_path) {
@@ -838,7 +833,7 @@ export function initCsgRefTab(container, ctx = {}) {
       const res = await refLookRound(payload);
       if (res.strip_png_b64) {
         stripWrap.innerHTML = `
-          <img class="v153-strip-img" src="data:image/png;base64,${res.strip_png_b64}" alt="Look-Round 6-Pass Strip" />
+          <img class="v153-strip-img" src="${toPngDataUrl(res.strip_png_b64)}" alt="Look-Round 6-Pass Strip" />
         `;
       }
       renderAuditGauges(res.audit || {});

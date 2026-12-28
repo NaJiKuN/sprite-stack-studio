@@ -1320,7 +1320,7 @@ sprite_stack_studio/
 ├── cli.py                                  # Headless CLI: 4-view, import-vox/3d/slices (--watch), export-aseprite/spritesheet/path-a (--no-dedup, --scale2x-sizes)/single-html (--mode webgl2|canvas2d, --steps), install-sdk (--with-template), build-csg, build-ply, author-check, refine-ref, look-round, validate-asset, generate/validate-map, build-roster, sim-probe, doc-route (--schema-json)
 ├── server.py                               # FastAPI studio backend & legacy REST API (+ mounted /api/v2/* routers & /modules/*.js)
 ├── server_routers/                         # Modular FastAPI v2 routers (security.py, csg_ref.py [+ ply/build, llm/author-check], maps_roster.py, spritesheet.py)
-├── frontend/                               # Studio Web UI (+ modules/: api_client, tab_csg_ref, tab_map_roster, tab_universal_export; sw.js v269)
+├── frontend/                               # Studio Web UI (+ modules/: api_client, tab_csg_ref, tab_map_roster, tab_universal_export; sw.js v270)
 ├── skills/
 │   └── voxelstack-sprite-stacking/SKILL.md # Official Agent Skill (78 lines): vsply/1, author-check, Path A+ / AngleCache / Scale2x, rig diagnostics & 28°/42.8° angle QA
 ├── engine/
@@ -1352,7 +1352,7 @@ sprite_stack_studio/
 │   ├── README_GODOT4.md                    # Bilingual (EN/AR) Godot 4 Path A & Path B integration guide
 │   ├── SpriteStack2D.gd, SpriteStackBatch2D.gd, SpriteStackAngleCache2D.gd, sprite_stack.gdshader, sprite_stack_fast.gdshader # Path A+ / Turbo (SingleQuadFast FX, 12-bit slice_lut_tex, 1-DC MultiMesh Swarm, lazy 1-Quad AngleCache)
 │   ├── rts_template/                       # Shippable 3-faction pure-int64 RTS starter (data/factions_v1.json, RtsFactionDB, RtsMatchAssetLoader, RtsStarterScene, RtsGameRoot, RtsUnitSim, RtsFlowField, RtsCommandJournal, RtsSkirmishAI, RtsAudioBus, RtsDebugOverlay, RtsHud, maps/skirmish_valley.vsmap.json)
-│   ├── voxel_path_b/                       # Self-contained Drop-In Godot 4.3+ Path B SDK! (0 LOC modified in v1.5.4)
+│   ├── voxel_path_b/                       # Self-contained Drop-In Godot 4.3+ Path B SDK! (0 LOC modified in v1.5.4–v1.5.6)
 │   │   ├── LLM_CONTRACT.md                 # Concise (143 <= 145 lines) LLM-ready SDK spec & hard invariants (verified by Gate G18-LLM)
 │   │   ├── VoxelViewportRig.gd             # 0-Frame HDR EntityID + Texel-Snapped Sharp-Bilinear + Split-Center Trauma + 4-Inner-Corner FOW + VFX/Decals/Carve/Pick + 2x2 QA Sheet + capture_filmstrip_png()
 │   │   ├── VoxelWorldBatch3D.gd            # Hybrid Impostor/OBB/Icon + OPRT-8 (±8°) + CNS-384 + 16-Face IHES + 10-bit EntityID + 1024x2 FX LUT + Hero PointLights + Clips/Prewarm/Reload

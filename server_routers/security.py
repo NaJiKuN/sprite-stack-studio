@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import re
 import tempfile
@@ -155,3 +156,84 @@ def parse_bool_field(val: Any, default: bool = False) -> bool:
     if s in ("0", "false", "no", "off", ""):
         return False
     return default
+
+
+def parse_int_field(
+    val: Any,
+    name: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    """Parse an integer request field, rejecting bools, floats, non-ints, and out-of-range values."""
+    if val is None or (isinstance(val, str) and val.strip().lower() in ("", "null")):
+        return default
+    if isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be an integer, not boolean")
+    if isinstance(val, int):
+        parsed = val
+    elif isinstance(val, str):
+        s = val.strip()
+        try:
+            parsed = int(s, 10)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid integer for '{name}': {val!r}") from exc
+    else:
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be an integer, got {type(val).__name__}")
+
+    if min_val is not None and parsed < min_val:
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be >= {min_val} (got {parsed})")
+    if max_val is not None and parsed > max_val:
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be <= {max_val} (got {parsed})")
+    return parsed
+
+
+def parse_float_field(
+    val: Any,
+    name: str,
+    default: float | None,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    allow_none: bool = False,
+) -> float | None:
+    """Parse a finite float request field, rejecting bools, NaN/Inf, non-floats, and out-of-range values."""
+    if val is None or (isinstance(val, str) and val.strip().lower() in ("", "null")):
+        if default is None:
+            if allow_none:
+                return None
+            raise HTTPException(status_code=400, detail=f"Missing required numeric field '{name}'")
+        return float(default)
+    if isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be a finite number, not boolean")
+    if isinstance(val, (int, float, str)):
+        try:
+            parsed = float(val)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid number for '{name}': {val!r}") from exc
+    else:
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be a number, got {type(val).__name__}")
+
+    if not math.isfinite(parsed):
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be finite (got {val!r})")
+    if min_val is not None and parsed < min_val:
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be >= {min_val} (got {parsed})")
+    if max_val is not None and parsed > max_val:
+        raise HTTPException(status_code=400, detail=f"Field '{name}' must be <= {max_val} (got {parsed})")
+    return parsed
+
+
+def parse_json_field(val: Any, name: str) -> Any:
+    """Parse a JSON string field into Python data, raising HTTP 400 on malformed JSON."""
+    if isinstance(val, (bytes, bytearray)):
+        try:
+            val = val.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid UTF-8 in '{name}': {exc}") from exc
+    if isinstance(val, str):
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON in '{name}': {exc}") from exc
+    return val

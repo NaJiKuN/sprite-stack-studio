@@ -1056,6 +1056,7 @@ function _decodeB64ToBytes(b64) {{
     state.cursorLight = !state.cursorLight;
     lightBtn.classList.toggle("on", state.cursorLight);
     lightBtn.textContent = state.cursorLight ? "Cursor Light: ON" : "Cursor Light: OFF";
+    renderOnce(0.016);
   }});
 
   canvas.addEventListener("pointerdown", (e) => {{

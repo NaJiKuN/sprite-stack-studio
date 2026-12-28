@@ -381,12 +381,15 @@ def normalize_reference_image(
         if raw_rgba.ndim == 3 and raw_rgba.shape[2] == 3:
             raw_rgba = np.concatenate([raw_rgba, np.full((*raw_rgba.shape[:2], 1), 255, dtype=np.uint8)], axis=2)
     else:
-        im = img_or_arr if isinstance(img_or_arr, Image.Image) else Image.open(img_or_arr)
-        raw_rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+        if isinstance(img_or_arr, Image.Image):
+            raw_rgba = np.asarray(img_or_arr.convert("RGBA"), dtype=np.uint8)
+        else:
+            with Image.open(img_or_arr) as im:
+                raw_rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
 
     # Clean opaque background if image has no alpha cutout yet
     if int((raw_rgba[..., 3] < 200).sum()) < int(0.02 * raw_rgba.shape[0] * raw_rgba.shape[1]):
-        cleaned = clean_background(raw_rgba)
+        cleaned = np.asarray(clean_background(Image.fromarray(raw_rgba, mode="RGBA")).convert("RGBA"), dtype=np.uint8)
     else:
         cleaned = raw_rgba.copy()
 
