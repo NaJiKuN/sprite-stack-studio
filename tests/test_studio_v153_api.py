@@ -153,8 +153,11 @@ class TestStudioV153Api(unittest.IsolatedAsyncioTestCase):
                         p.unlink(missing_ok=True)
 
     def test_01_version_skill_and_mode_grid_snap(self) -> None:
+        import engine
+
         ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(ver, "1.5.3")
+        self.assertTrue(ver)
+        self.assertEqual(engine.APP_VERSION, ver)
 
         skill_path = REPO_ROOT / "skills" / "voxelstack-sprite-stacking" / "SKILL.md"
         self.assertTrue(skill_path.is_file())

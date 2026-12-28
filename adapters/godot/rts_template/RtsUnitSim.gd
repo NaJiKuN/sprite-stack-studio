@@ -1208,7 +1208,7 @@ func refresh_all_vision_now() -> void:
 			var y1c: int = flow.world_to_cell_y(int(u["y_q10"]) + fp_h)
 			self_skip = maxi(maxi(gx - x0c, x1c - gx), maxi(gy - y0c, y1c - gy))
 			eye_z = int(u["z_q10"]) + 32768
-		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 26)
+		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 18 if is_legacy_mode else 26)
 		flow.cast_3d_vision_q10(f, b, gx, gy, eye_z, r_cells, self_skip)
 	for f in range(num_factions):
 		flow.finalize_vision_masks(f)
@@ -1302,7 +1302,7 @@ func step_fixed_tick() -> void:
 			var y1c: int = flow.world_to_cell_y(int(u["y_q10"]) + fp_h)
 			self_skip = maxi(maxi(gx - x0c, x1c - gx), maxi(gy - y0c, y1c - gy))
 			eye_z = int(u["z_q10"]) + 32768
-		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 26)
+		var r_cells: int = clampi(int(u["vision_r_q10"]) / flow.cell_q10, 2, 18 if is_legacy_mode else 26)
 		var dk: int = ((self_skip & 7) << 28) | (f << 24) | ((gy >> 1) << 16) | ((gx >> 1) << 8) | ((clampi(eye_z >> 13, 0, 15) << 4) | (r_cells >> 1))
 		if _vis_dedup.has(dk):
 			continue

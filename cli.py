@@ -2082,6 +2082,155 @@ def _run_doc_route(argv: list[str]) -> int:
     return 0
 
 
+def _build_sim_probe_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py sim-probe",
+        description="Run a deterministic headless Godot skirmish balance probe and emit structured JSON.",
+    )
+    p.add_argument(
+        "--factions",
+        type=str,
+        default="vanguard,synapse",
+        help="Comma-separated list of 2 or 3 faction IDs (default: vanguard,synapse)",
+    )
+    p.add_argument(
+        "--ticks",
+        type=int,
+        default=600,
+        help="Maximum fixed simulation ticks to run (default: 600)",
+    )
+    p.add_argument(
+        "--map",
+        type=str,
+        default="res://rts_template/maps/skirmish_valley.vsmap.json",
+        help="Godot map resource path (default: res://rts_template/maps/skirmish_valley.vsmap.json)",
+    )
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=1337,
+        help="Deterministic probe RNG seed (default: 1337)",
+    )
+    p.add_argument(
+        "--godot",
+        type=str,
+        default="godot",
+        help="Path or executable name for Godot 4 binary (default: godot)",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON payload only",
+    )
+    return p
+
+
+def _run_sim_probe(argv: list[str]) -> int:
+    import subprocess
+
+    parser = _build_sim_probe_parser()
+    args = parser.parse_args(argv)
+
+    godot_bin = shutil.which(args.godot) or args.godot
+    if not godot_bin or (not Path(godot_bin).is_file() and shutil.which(godot_bin) is None):
+        err = {"ok": False, "error": f"Godot binary not found: {args.godot}"}
+        if args.json:
+            print(json.dumps(err, indent=2))
+        else:
+            print(f"[error] {err['error']}", file=sys.stderr)
+        return 1
+
+    godot_project_dir = STUDIO_ROOT / "adapters" / "godot"
+    cmd = [
+        godot_bin,
+        "--headless",
+        "--quit",
+        "--path",
+        str(godot_project_dir),
+        "--script",
+        "res://vertical_slice/tests/run_sim_probe.gd",
+        "--",
+        "--factions",
+        str(args.factions),
+        "--ticks",
+        str(int(args.ticks)),
+        "--map",
+        str(args.map),
+        "--seed",
+        str(int(args.seed)),
+    ]
+    env = dict(os.environ)
+    env["GODOT_SILENCE_ROOT_WARNING"] = "1"
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        err = {"ok": False, "error": "sim-probe timed out after 180s"}
+        if args.json:
+            print(json.dumps(err, indent=2))
+        else:
+            print(f"[error] {err['error']}", file=sys.stderr)
+        return 1
+
+    prefix = "SIM_PROBE_JSON:"
+    payload: dict[str, Any] | None = None
+    parse_error: str | None = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith(prefix):
+            raw_json = line[len(prefix):].strip()
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    payload = parsed
+                else:
+                    parse_error = f"Expected JSON object after {prefix}"
+            except json.JSONDecodeError as exc:
+                parse_error = f"Invalid JSON after {prefix}: {exc}"
+            break
+
+    if payload is None:
+        detail = parse_error or f"Missing {prefix} line in Godot output (rc={proc.returncode})"
+        err_out: dict[str, Any] = {"ok": False, "error": detail, "returncode": proc.returncode}
+        if args.json:
+            print(json.dumps(err_out, indent=2))
+        else:
+            print(f"[error] {detail}", file=sys.stderr)
+            tail = (proc.stderr or proc.stdout).strip().splitlines()[-10:]
+            for tline in tail:
+                print(tline, file=sys.stderr)
+        return proc.returncode if proc.returncode != 0 else 1
+
+    ok = bool(payload.get("ok", False)) and proc.returncode == 0
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    elif ok:
+        print(
+            f"[sim-probe] factions={','.join(payload.get('factions', []))} "
+            f"ticks={payload.get('ticks')} winner={payload.get('winner')} "
+            f"state={payload.get('victory_state')} hash={payload.get('lockstep_hash')} "
+            f"elapsed={payload.get('elapsed_ms')}ms"
+        )
+        for key, stats in (payload.get("per_faction") or {}).items():
+            tags = ",".join(stats.get("tech_tags") or [])
+            print(
+                f"  - {key:<10} units={stats.get('alive_units')} blds={stats.get('alive_buildings')} "
+                f"credits={stats.get('credits')} power={stats.get('power_net')} "
+                f"tier={stats.get('tech_tier')} tags=[{tags}]"
+            )
+    else:
+        print(f"[error] {payload.get('error', f'sim-probe failed (rc={proc.returncode})')}", file=sys.stderr)
+
+    if ok:
+        return 0
+    return proc.returncode if proc.returncode != 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "generate-map":
@@ -2120,6 +2269,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_refine_ref(raw_argv[1:])
     if raw_argv and raw_argv[0] == "validate-asset":
         return _run_validate_asset(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "sim-probe":
+        return _run_sim_probe(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -2166,7 +2317,8 @@ def main(argv: list[str] | None = None) -> int:
         "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template]\n"
         "  generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>\n"
         "  validate-map <file.vsmap.json>\n"
-        "  build-roster <manifest.json> [--out <dir>] [--force] [--json]"
+        "  build-roster <manifest.json> [--out <dir>] [--force] [--json]\n"
+        "  sim-probe   [--factions vanguard,synapse] [--ticks 600] [--map <res://...>] [--seed 1337] [--godot godot] [--json]"
     )
     return 1
 
