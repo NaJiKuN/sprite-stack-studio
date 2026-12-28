@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
+import os
+import shutil
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -162,6 +167,57 @@ async def api_v2_roster_build(request: Request) -> dict[str, Any]:
         await close_uploads(files)
 
 
+_ALLOWED_BUDGET_MODES = frozenset({"match_partitioned", "global"})
+_ALLOWED_SIM_FACTIONS = frozenset({"vanguard", "synapse", "nomad", "legacy_skirmish"})
+_RTS_MAPS_DIR = (STUDIO_ROOT / "adapters" / "godot" / "rts_template" / "maps").resolve()
+_GODOT_PROJECT_DIR = (STUDIO_ROOT / "adapters" / "godot").resolve()
+_SIM_PROBE_PREFIX = "SIM_PROBE_JSON:"
+_SIM_PROBE_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_sim_probe_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _SIM_PROBE_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _SIM_PROBE_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _resolve_budget_mode_param(fields: dict[str, Any], manifest: dict[str, Any]) -> str:
+    raw_bm = fields.get("budget_mode")
+    if raw_bm is None or str(raw_bm).strip() == "":
+        raw_bm = manifest.get("budget_mode")
+    if raw_bm is None or str(raw_bm).strip() == "":
+        return "match_partitioned"
+    bm = str(raw_bm).strip().lower()
+    if bm not in _ALLOWED_BUDGET_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid budget_mode '{bm}' (expected {sorted(_ALLOWED_BUDGET_MODES)})",
+        )
+    return bm
+
+
+def _enrich_roster_response(res: dict[str, Any], budget_mode: str) -> dict[str, Any]:
+    res["budget_mode"] = budget_mode
+    ab = res.get("atlas_budget")
+    if not isinstance(ab, dict):
+        ab = {}
+        res["atlas_budget"] = ab
+    ab["impostor_cap_sb"] = 64
+    ab["shadow_cap_sb"] = 16
+    audits = res.get("matchup_audits")
+    if not isinstance(audits, list):
+        audits = list(res.get("matchup_audit") or [])
+    res["matchup_audits"] = audits
+    mm = res.get("match_manifests")
+    res["match_manifests"] = dict(mm) if isinstance(mm, dict) else {}
+    return res
+
+
 async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
     force = parse_bool_field(fields.get("force"), default=False)
     uid = uuid.uuid4().hex[:8]
@@ -173,7 +229,21 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
         manifest = json.loads((await man_up.read()).decode("utf-8"))
     elif fields.get("manifest_path"):
         mp = safe_resolve_path(str(fields["manifest_path"]), must_exist=True)
-        return engine_roster.build_faction_roster(mp, out_dir=work_dir / "out", force=force)
+        try:
+            manifest_disk = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid roster manifest JSON: {exc}") from exc
+        if not isinstance(manifest_disk, dict):
+            raise HTTPException(status_code=400, detail="Roster manifest root must be an object")
+        budget_mode = _resolve_budget_mode_param(fields, manifest_disk)
+        engine_bm = "all_facings" if budget_mode == "global" else budget_mode
+        try:
+            res = engine_roster.build_faction_roster(
+                mp, out_dir=work_dir / "out", force=force, budget_mode=engine_bm
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Roster build failed: {exc}") from exc
+        return _enrich_roster_response(res, budget_mode)
     elif isinstance(fields.get("manifest"), dict):
         manifest = dict(fields["manifest"])
     elif isinstance(fields.get("manifest_json"), str):
@@ -182,6 +252,9 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
         manifest = dict(fields)
     else:
         raise HTTPException(status_code=400, detail="Provide 'manifest', 'manifest_path', or 'manifest_file'")
+
+    budget_mode = _resolve_budget_mode_param(fields, manifest)
+    engine_bm = "all_facings" if budget_mode == "global" else budget_mode
 
     # Resolve any relative unit source paths safely against STUDIO_ROOT before building from temp manifest
     resolved_units: list[dict[str, Any]] = []
@@ -197,6 +270,169 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
     man_path = work_dir / "roster.vsroster.json"
     man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     try:
-        return engine_roster.build_faction_roster(man_path, out_dir=work_dir / "out", force=force)
+        res = engine_roster.build_faction_roster(
+            man_path, out_dir=work_dir / "out", force=force, budget_mode=engine_bm
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Roster build failed: {exc}") from exc
+    return _enrich_roster_response(res, budget_mode)
+
+
+def _validate_sim_probe_request(body: dict[str, Any]) -> tuple[list[str], str, int, int, float]:
+    # 1. factions: 2..3 strings in allowlist
+    raw_factions = body.get("factions", ["vanguard", "synapse"])
+    if isinstance(raw_factions, str):
+        factions = [tok.strip().lower() for tok in raw_factions.split(",") if tok.strip()]
+    elif isinstance(raw_factions, list):
+        factions = [str(tok).strip().lower() for tok in raw_factions if str(tok).strip()]
+    else:
+        raise HTTPException(status_code=400, detail="'factions' must be a list or comma-separated string")
+    if len(factions) < 2 or len(factions) > 3:
+        raise HTTPException(status_code=400, detail=f"'factions' must contain 2..3 entries (got {len(factions)})")
+    bad_factions = [f for f in factions if f not in _ALLOWED_SIM_FACTIONS]
+    if bad_factions:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported faction(s): {bad_factions} (allowed: {sorted(_ALLOWED_SIM_FACTIONS)})",
+        )
+
+    # 2. map: bare filename or res://rts_template/maps/<name>.vsmap.json strictly inside _RTS_MAPS_DIR
+    raw_map = str(body.get("map") or "skirmish_valley.vsmap.json").strip()
+    if not raw_map or "\x00" in raw_map or "\\" in raw_map:
+        raise HTTPException(status_code=400, detail="Invalid 'map' parameter")
+    res_prefix = "res://rts_template/maps/"
+    map_name = raw_map[len(res_prefix):] if raw_map.startswith(res_prefix) else raw_map
+    if ".." in map_name or "/" in map_name or not map_name.endswith(".vsmap.json"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid 'map': must be a .vsmap.json filename inside rts_template/maps/",
+        )
+    map_path = (_RTS_MAPS_DIR / map_name).resolve()
+    if map_path.parent != _RTS_MAPS_DIR or not map_path.is_file():
+        raise HTTPException(status_code=400, detail=f"Map not found inside rts_template/maps/: {map_name}")
+    godot_map_res = f"{res_prefix}{map_name}"
+
+    # 3. ticks: int in [10, 2400]
+    raw_ticks = body.get("ticks", 600)
+    if isinstance(raw_ticks, bool):
+        raise HTTPException(status_code=400, detail="'ticks' must be an integer")
+    try:
+        ticks = int(raw_ticks)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid 'ticks': {exc}") from exc
+    if ticks < 10 or ticks > 2400:
+        raise HTTPException(status_code=400, detail=f"'ticks' must be in [10, 2400] (got {ticks})")
+
+    # 4. seed: int
+    raw_seed = body.get("seed", 1337)
+    if isinstance(raw_seed, bool):
+        raise HTTPException(status_code=400, detail="'seed' must be an integer")
+    try:
+        seed = int(raw_seed)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid 'seed': {exc}") from exc
+
+    # 5. timeout_sec: finite float clamped to [5.0, 60.0]
+    raw_timeout = body.get("timeout_sec", 45.0)
+    if isinstance(raw_timeout, bool):
+        raise HTTPException(status_code=400, detail="'timeout_sec' must be a number")
+    try:
+        timeout_val = float(raw_timeout)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid 'timeout_sec': {exc}") from exc
+    if not math.isfinite(timeout_val):
+        raise HTTPException(status_code=400, detail="'timeout_sec' must be finite")
+    timeout_sec = max(5.0, min(60.0, timeout_val))
+
+    return factions, godot_map_res, ticks, seed, timeout_sec
+
+
+@router.post("/sim/probe")
+async def api_v2_sim_probe(request: Request) -> dict[str, Any]:
+    body, _ = await parse_json_or_form(request)
+    factions, godot_map_res, ticks, seed, timeout_sec = _validate_sim_probe_request(body)
+
+    godot_bin = shutil.which("godot")
+    if not godot_bin:
+        raise HTTPException(status_code=503, detail="Godot 4 binary not found on PATH")
+
+    env = dict(os.environ)
+    env["GODOT_SILENCE_ROOT_WARNING"] = "1"
+
+    sem = _get_sim_probe_semaphore()
+    async with sem:
+        proc = await asyncio.create_subprocess_exec(
+            godot_bin,
+            "--headless",
+            "--quit",
+            "--path",
+            str(_GODOT_PROJECT_DIR),
+            "--script",
+            "res://vertical_slice/tests/run_sim_probe.gd",
+            "--",
+            "--factions",
+            ",".join(factions),
+            "--ticks",
+            str(ticks),
+            "--map",
+            godot_map_res,
+            "--seed",
+            str(seed),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            raise HTTPException(
+                status_code=504,
+                detail=f"Godot sim-probe timed out after {timeout_sec:.1f}s and was terminated",
+            ) from exc
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            raise
+
+    stdout_text = (stdout_bytes or b"").decode("utf-8", errors="replace")
+    stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace")
+
+    payload: dict[str, Any] | None = None
+    parse_error: str | None = None
+    for line in reversed(stdout_text.splitlines()):
+        if line.startswith(_SIM_PROBE_PREFIX):
+            raw_json = line[len(_SIM_PROBE_PREFIX):].strip()
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    payload = parsed
+                else:
+                    parse_error = f"Expected JSON object after {_SIM_PROBE_PREFIX}"
+            except json.JSONDecodeError as exc:
+                parse_error = f"Invalid JSON after {_SIM_PROBE_PREFIX}: {exc}"
+            break
+
+    if payload is None:
+        tail = (stderr_text or stdout_text).strip().splitlines()[-5:]
+        detail = parse_error or f"Missing {_SIM_PROBE_PREFIX} line in Godot output (rc={proc.returncode})"
+        if tail:
+            detail = f"{detail} | {' ; '.join(tail)}"
+        raise HTTPException(status_code=500, detail=detail)
+
+    if not bool(payload.get("ok", False)) or proc.returncode != 0:
+        raise HTTPException(
+            status_code=500,
+            detail=f"sim-probe failed (rc={proc.returncode}): {payload.get('error', 'unknown error')}",
+        )
+
+    return payload

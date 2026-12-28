@@ -90,6 +90,32 @@ export async function postV2(url, body = {}, options = {}) {
 }
 
 /**
+ * Perform a GET request to an `/api/v2/*` endpoint.
+ * @param {string} url
+ * @param {RequestInit} [options]
+ * @returns {Promise<any>}
+ */
+export async function getV2(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "GET",
+      ...options,
+      headers
+    });
+  } catch (err) {
+    throw new ApiV2Error(err?.message || "Network request failed", 0, null);
+  }
+
+  const data = await parseResponseBody(res);
+  if (!res.ok) {
+    throw new ApiV2Error(extractErrorMessage(res, data), res.status, data);
+  }
+  return data;
+}
+
+/**
  * Helper to build a FormData payload from plain fields + file entries.
  * @param {Record<string, any>} fields
  * @param {Record<string, File|Blob>} [files]
@@ -115,6 +141,19 @@ export function buildFormData(fields = {}, files = {}) {
 
 export function csgBuild(payload) {
   return postV2("/api/v2/csg/build", payload);
+}
+
+export function plyBuild(payload) {
+  return postV2("/api/v2/ply/build", payload);
+}
+
+export function llmAuthorCheck(payload) {
+  return postV2("/api/v2/llm/author-check", payload);
+}
+
+export function docRoute(topic, schemaJson = false) {
+  const flag = schemaJson ? "1" : "0";
+  return getV2(`/api/v2/doc-route/${encodeURIComponent(topic)}?schema_json=${flag}`);
 }
 
 export function refRefine(payload) {
@@ -143,6 +182,10 @@ export function rosterBuild(payload) {
   return postV2("/api/v2/roster/build", payload);
 }
 
+export function simProbe(payload) {
+  return postV2("/api/v2/sim/probe", payload);
+}
+
 // ==================== UNIVERSAL EXPORT ENDPOINTS ====================
 
 export function exportSpritesheet(payload) {
@@ -162,15 +205,20 @@ export function exportSingleHtml(payload) {
 }
 
 export const apiV2 = {
+  getV2,
   postV2,
   buildFormData,
   csgBuild,
+  plyBuild,
+  llmAuthorCheck,
+  docRoute,
   refRefine,
   refLookRound,
   validateAsset,
   mapsGenerate,
   mapsValidate,
   rosterBuild,
+  simProbe,
   exportSpritesheet,
   exportPathA,
   exportAseprite,

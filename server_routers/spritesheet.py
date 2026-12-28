@@ -129,6 +129,36 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
     zip_name = f"{aid}_path_a_{uid}.zip"
     zip_directory(out_dir, EXPORTS_DIR / zip_name)
 
+    per_part: list[dict[str, Any]] = []
+    total_unique = 0
+    total_logical = 0
+    for p in meta.get("parts") or []:
+        p_total = int(p.get("slice_count", 0))
+        atlas = p.get("atlas") if isinstance(p.get("atlas"), dict) else {}
+        p_unique = int(atlas.get("unique_slice_count", p_total))
+        p_saved = max(0, p_total - p_unique)
+        p_pct = round((p_saved / p_total) * 100.0, 2) if p_total > 0 else 0.0
+        total_logical += p_total
+        total_unique += p_unique
+        per_part.append(
+            {
+                "id": str(p.get("id", "")),
+                "unique_slices": p_unique,
+                "total_slices": p_total,
+                "saved_pct": p_pct,
+            }
+        )
+    total_saved = max(0, total_logical - total_unique)
+    saved_pct = round((total_saved / total_logical) * 100.0, 2) if total_logical > 0 else 0.0
+    dedup_summary = {
+        "dedup_slices": dedup_slices,
+        "unique_slices": total_unique,
+        "total_slices": total_logical,
+        "saved_slices": total_saved,
+        "saved_pct": saved_pct,
+        "per_part": per_part,
+    }
+
     return {
         "ok": True,
         "asset_id": aid,
@@ -136,6 +166,7 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
         "metadata": meta,
         "parts_count": len(meta.get("parts") or []),
         "size_variants": meta.get("size_variants", []),
+        "dedup_summary": dedup_summary,
         "zip_url": f"/api/download-export/{quote(zip_name)}",
     }
 

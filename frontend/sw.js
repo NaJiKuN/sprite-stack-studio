@@ -1,5 +1,5 @@
 /* VoxelStack Studio v1.5.3 — Lightweight Network-First PWA Service Worker */
-const CACHE_NAME = "voxelstack-shell-v268";
+const CACHE_NAME = "voxelstack-shell-v269";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",

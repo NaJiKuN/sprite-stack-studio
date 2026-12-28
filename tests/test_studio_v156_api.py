@@ -1,0 +1,564 @@
+"""Batch P3 (`v1.5.6-s3`) Web Studio Backend API & Fortification #4 Tests.
+
+Uses stdlib `unittest.IsolatedAsyncioTestCase` with raw ASGI scope + mocks
+(zero `pytest`, zero `httpx`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import server
+
+ASSETS_DIR = REPO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
+VANGUARD_SPEC_DIR = REPO_ROOT / "adapters" / "godot" / "rts_template" / "data" / "specs" / "vanguard"
+
+
+def _build_multipart(
+    fields: dict[str, str] | None = None,
+    files: dict[str, tuple[str, bytes, str]] | None = None,
+    boundary: str = "----VoxelStackBoundaryV156",
+) -> tuple[bytes, list[tuple[bytes, bytes]]]:
+    chunks: list[bytes] = []
+    b_bytes = boundary.encode("ascii")
+
+    for name, val in (fields or {}).items():
+        chunks.append(b"--" + b_bytes + b"\r\n")
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(val).encode("utf-8") + b"\r\n")
+
+    for name, (filename, data, ctype) in (files or {}).items():
+        chunks.append(b"--" + b_bytes + b"\r\n")
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode("utf-8")
+        )
+        chunks.append(f"Content-Type: {ctype}\r\n\r\n".encode("utf-8"))
+        chunks.append(data + b"\r\n")
+
+    chunks.append(b"--" + b_bytes + b"--\r\n")
+    body = b"".join(chunks)
+    headers = [
+        (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    return body, headers
+
+
+async def _asgi_call(
+    app: Any,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    headers: list[tuple[bytes, bytes]] | None = None,
+    query_string: bytes = b"",
+) -> tuple[int, dict[str, str], bytes]:
+    raw_headers = [(k.lower(), v) for (k, v) in (headers or [])]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": query_string,
+        "root_path": "",
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 51560),
+        "server": ("127.0.0.1", 8765),
+    }
+
+    sent_body = False
+    response_done = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await response_done.wait()
+        return {"type": "http.disconnect"}
+
+    status_code = 500
+    resp_headers: dict[str, str] = {}
+    resp_chunks: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code, resp_headers
+        mtype = message.get("type")
+        if mtype == "http.response.start":
+            status_code = int(message["status"])
+            resp_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in message.get("headers", [])
+            }
+        elif mtype == "http.response.body":
+            resp_chunks.append(message.get("body", b""))
+            if not message.get("more_body", False):
+                response_done.set()
+
+    await app(scope, receive, send)
+    response_done.set()
+    return status_code, resp_headers, b"".join(resp_chunks)
+
+
+async def _asgi_json(
+    app: Any,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    query_string: bytes = b"",
+) -> tuple[int, dict[str, Any]]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    hdrs = [(b"content-type", b"application/json")] if payload is not None else []
+    status, _rh, raw = await _asgi_call(
+        app, method, path, body=body, headers=hdrs, query_string=query_string
+    )
+    return status, json.loads(raw.decode("utf-8"))
+
+
+class _FakeSubprocess:
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int | None = 0) -> None:
+        self._stdout = stdout
+        self._stderr = stderr
+        self.returncode: int | None = returncode
+        self.killed = False
+        self.waited = False
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        return self._stdout, self._stderr
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    async def wait(self) -> int:
+        self.waited = True
+        if self.returncode is None:
+            self.returncode = -9
+        return self.returncode
+
+
+def _minimal_ply_spec(asset_id: str = "test_ply_bunker") -> dict[str, Any]:
+    return {
+        "schema": "vsply/1",
+        "asset_id": asset_id,
+        "solid_interior": True,
+        "legend": {
+            ".": None,
+            "S": {"color": "#7b8490", "material_id": 0},
+            "T": {"color": "#3dadea", "material_id": 1, "team": 1.0},
+            "G": {"color": "#55f0ff", "material_id": 15, "emissive": 0.9},
+        },
+        "parts": [
+            {
+                "id": "body",
+                "parent_id": None,
+                "layers": [
+                    {
+                        "op": "ascii_grid",
+                        "extrude": 6,
+                        "grid": [
+                            "SSSSSSSSSS",
+                            "STTTGGTTTS",
+                            "STSSSSSSTS",
+                            "STSSSSSSTS",
+                            "STSSSSSSTS",
+                            "STSSSSSSTS",
+                            "STTTGGTTTS",
+                            "SSSSSSSSSS",
+                        ],
+                    },
+                    {
+                        "op": "ascii_grid",
+                        "extrude": 3,
+                        "taper": 1,
+                        "grid": [
+                            "SSSSSSSSSS",
+                            "SSSTTTTSSS",
+                            "SSSTTTTSSS",
+                            "SSSSSSSSSS",
+                            "SSSSSSSSSS",
+                            "SSSTTTTSSS",
+                            "SSSTTTTSSS",
+                            "SSSSSSSSSS",
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+
+class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
+    _pre_exports: set[str] = set()
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        exp = REPO_ROOT / "exports"
+        cls._pre_exports = {p.name for p in exp.iterdir()} if exp.is_dir() else set()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        exp = REPO_ROOT / "exports"
+        if exp.is_dir():
+            for p in exp.iterdir():
+                if p.name not in cls._pre_exports:
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        p.unlink(missing_ok=True)
+
+    async def test_01_ply_build(self) -> None:
+        spec = _minimal_ply_spec("v156_ply_build_ok")
+        st, res = await _asgi_json(server.app, "POST", "/api/v2/ply/build", {"spec": spec})
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["schema"], "vsply/1")
+        self.assertTrue(Path(res["vsvox_path"]).is_file())
+        self.assertTrue(res["preview_png_b64"].startswith("data:image/png;base64,"))
+        self.assertGreater(res["bytes"], 64)
+
+        bad_spec = {"schema": "vsply/1", "asset_id": "bad_ply", "parts": []}
+        st_bad, _ = await _asgi_json(server.app, "POST", "/api/v2/ply/build", {"spec": bad_spec})
+        self.assertEqual(st_bad, 400)
+
+    async def test_02_llm_author_check_strip_and_repair_hints(self) -> None:
+        # 1) vsply/1 spec input
+        spec = _minimal_ply_spec("v156_ac_ply")
+        st, res = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/llm/author-check",
+            {"spec": spec, "role": "building"},
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["strip_png_b64"].startswith("data:image/png;base64,"))
+        self.assertIn("repair_hints", res)
+        self.assertIsInstance(res["repair_hints"], list)
+        for d in res["diagnostics"]:
+            self.assertTrue(str(d.get("repair_hint") or "").strip(), f"Missing repair_hint in {d}")
+
+        # 2) Flat boxy vscsg/2 spec triggers FLAT_CUTOUT diagnostic with repair_hint
+        flat_spec = {
+            "schema": "vscsg/2",
+            "asset_id": "v156_flat_slab",
+            "parts": [
+                {
+                    "id": "slab",
+                    "parent_id": None,
+                    "ops": [
+                        {
+                            "type": "box",
+                            "min": [-12, -12, 0],
+                            "max": [12, 12, 16],
+                            "color": "#64748b",
+                            "material_id": 0,
+                        }
+                    ],
+                }
+            ],
+        }
+        st_f, res_f = await _asgi_json(
+            server.app, "POST", "/api/v2/llm/author-check", {"spec": flat_spec, "role": "any"}
+        )
+        self.assertEqual(st_f, 200, res_f)
+        self.assertTrue(res_f["strip_png_b64"].startswith("data:image/png;base64,"))
+        codes_f = {d.get("code") for d in res_f["diagnostics"]}
+        self.assertIn("FLAT_CUTOUT", codes_f, f"Expected FLAT_CUTOUT in {codes_f}")
+        for d in res_f["diagnostics"]:
+            self.assertTrue(str(d.get("repair_hint") or "").strip(), f"Missing repair_hint in {d}")
+        self.assertGreater(len(res_f["repair_hints"]), 0)
+
+        # 3) .vsvox path & multipart upload receive audit_rig_geometry diagnostics + strip_png_b64
+        st_vp, res_vp = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/llm/author-check",
+            {"vsvox_path": str(ASSETS_DIR / "mech_walker.vsvox"), "role": "vehicle"},
+        )
+        self.assertEqual(st_vp, 200, res_vp)
+        self.assertTrue(res_vp["strip_png_b64"].startswith("data:image/png;base64,"))
+        self.assertEqual(res_vp["source_schema"], "vsvox")
+        for d in res_vp["diagnostics"]:
+            self.assertTrue(str(d.get("repair_hint") or "").strip(), f"Missing repair_hint in {d}")
+
+        body_up, hdrs_up = _build_multipart(
+            fields={"role": "infantry"},
+            files={"vsvox_file": ("trooper.vsvox", (ASSETS_DIR / "trooper.vsvox").read_bytes(), "application/octet-stream")},
+        )
+        st_up, _, raw_up = await _asgi_call(server.app, "POST", "/api/v2/llm/author-check", body=body_up, headers=hdrs_up)
+        self.assertEqual(st_up, 200, raw_up.decode("utf-8", errors="ignore"))
+        res_up = json.loads(raw_up.decode("utf-8"))
+        self.assertTrue(res_up["strip_png_b64"].startswith("data:image/png;base64,"))
+
+        # 4) Invalid vsply/1 returns repair_hints on diagnostics
+        st_bad, res_bad = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/llm/author-check",
+            {"spec": {"schema": "vsply/1", "asset_id": "invalid_ply", "parts": []}},
+        )
+        self.assertEqual(st_bad, 200, res_bad)
+        self.assertFalse(res_bad["ok"])
+        self.assertGreater(len(res_bad["repair_hints"]), 0)
+        for d in res_bad["diagnostics"]:
+            self.assertTrue(str(d.get("repair_hint") or "").strip())
+
+    async def test_03_doc_route_topics_and_errors(self) -> None:
+        st, res = await _asgi_json(
+            server.app, "GET", "/api/v2/doc-route/ply", query_string=b"schema_json=true"
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["topic"], "ply")
+        self.assertIsInstance(res["schema"], dict)
+        self.assertEqual(res["schema"].get("schema"), "vsply/1")
+        self.assertIn("vsply/1", res["text"])
+
+        for topic in ("list", "ply", "csg", "aseprite", "map", "roster", "vfx", "spritesheet", "skill", "stacking"):
+            st_t, res_t = await _asgi_json(server.app, "GET", f"/api/v2/doc-route/{topic}")
+            self.assertEqual(st_t, 200, f"topic={topic} failed: {res_t}")
+            self.assertTrue(res_t["ok"])
+            self.assertIsNone(res_t["schema"])
+            self.assertGreater(len(res_t["text"].strip()), 10)
+
+        st_bad, _ = await _asgi_json(server.app, "GET", "/api/v2/doc-route/nonexistent_topic")
+        self.assertEqual(st_bad, 400)
+
+    async def test_04_roster_build_budget_mode_and_matchup_audits(self) -> None:
+        manifest = {
+            "schema": "vsroster/1",
+            "factions": [
+                {"id": "vanguard", "team_color": "#3dadea"},
+                {"id": "synapse", "team_color": "#eb4738"},
+            ],
+            "units": [
+                {
+                    "asset_id": "trooper",
+                    "faction": "vanguard",
+                    "role": "infantry",
+                    "tier": 1,
+                    "source_type": "vsvox",
+                    "source": str(ASSETS_DIR / "trooper.vsvox"),
+                    "require_team_mask": False,
+                },
+                {
+                    "asset_id": "grizzly_v2",
+                    "faction": "synapse",
+                    "role": "vehicle",
+                    "tier": 1,
+                    "source_type": "vsvox",
+                    "source": str(ASSETS_DIR / "grizzly_v2.vsvox"),
+                    "require_team_mask": False,
+                },
+            ],
+        }
+        st_mp, res_mp = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/roster/build",
+            {"manifest": manifest, "budget_mode": "match_partitioned"},
+        )
+        self.assertEqual(st_mp, 200, res_mp)
+        self.assertTrue(res_mp["ok"])
+        self.assertEqual(res_mp["budget_mode"], "match_partitioned")
+        self.assertEqual(res_mp["atlas_budget"]["impostor_cap_sb"], 64)
+        self.assertEqual(res_mp["atlas_budget"]["shadow_cap_sb"], 16)
+        self.assertIsInstance(res_mp["matchup_audits"], list)
+        self.assertGreater(len(res_mp["matchup_audits"]), 0)
+        self.assertIsInstance(res_mp["match_manifests"], dict)
+        self.assertIn("vanguard", res_mp["match_manifests"])
+
+        st_gl, res_gl = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/roster/build",
+            {"manifest": manifest, "budget_mode": "global"},
+        )
+        self.assertEqual(st_gl, 200, res_gl)
+        self.assertEqual(res_gl["budget_mode"], "global")
+
+        st_bad, _ = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/roster/build",
+            {"manifest": manifest, "budget_mode": "invalid_mode"},
+        )
+        self.assertEqual(st_bad, 400)
+
+    async def test_05_export_path_a_dedup_summary(self) -> None:
+        st_on, res_on = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/export/path-a",
+            {"vsvox_path": str(ASSETS_DIR / "trooper.vsvox"), "dedup_slices": True},
+        )
+        self.assertEqual(st_on, 200, res_on)
+        self.assertIn("dedup_summary", res_on)
+        ds = res_on["dedup_summary"]
+        self.assertTrue(ds["dedup_slices"])
+        self.assertGreater(ds["total_slices"], 0)
+        self.assertGreater(ds["unique_slices"], 0)
+        self.assertLessEqual(ds["unique_slices"], ds["total_slices"])
+        self.assertEqual(ds["saved_slices"], ds["total_slices"] - ds["unique_slices"])
+        self.assertGreaterEqual(ds["saved_pct"], 0.0)
+        self.assertIsInstance(ds["per_part"], list)
+        self.assertGreater(len(ds["per_part"]), 0)
+        for pp in ds["per_part"]:
+            self.assertIn("id", pp)
+            self.assertIn("unique_slices", pp)
+            self.assertIn("total_slices", pp)
+            self.assertIn("saved_pct", pp)
+
+        st_off, res_off = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/export/path-a",
+            {"vsvox_path": str(ASSETS_DIR / "trooper.vsvox"), "dedup_slices": False},
+        )
+        self.assertEqual(st_off, 200, res_off)
+        ds_off = res_off["dedup_summary"]
+        self.assertFalse(ds_off["dedup_slices"])
+        self.assertEqual(ds_off["unique_slices"], ds_off["total_slices"])
+        self.assertEqual(ds_off["saved_slices"], 0)
+
+    async def test_06_sim_probe_security_and_cleanup(self) -> None:
+        # Path traversal & invalid map
+        for bad_map in (
+            "../../etc/passwd.vsmap.json",
+            "res://rts_template/maps/../skirmish_valley.vsmap.json",
+            "sub/desert_canyon.vsmap.json",
+            "/etc/passwd",
+            "does_not_exist.vsmap.json",
+            "skirmish_valley.json",
+        ):
+            st, _ = await _asgi_json(
+                server.app, "POST", "/api/v2/sim/probe", {"map": bad_map}
+            )
+            self.assertEqual(st, 400, f"Expected 400 for bad map={bad_map!r}, got {st}")
+
+        # Bad factions
+        for bad_factions in (
+            ["vanguard"],
+            ["vanguard", "synapse", "nomad", "legacy_skirmish"],
+            ["vanguard", "hacker_faction"],
+            "vanguard,evil",
+        ):
+            st, _ = await _asgi_json(
+                server.app, "POST", "/api/v2/sim/probe", {"factions": bad_factions}
+            )
+            self.assertEqual(st, 400, f"Expected 400 for bad factions={bad_factions!r}, got {st}")
+
+        # Out-of-range / invalid ticks
+        for bad_ticks in (9999, 5, -1, True, "abc"):
+            st, _ = await _asgi_json(
+                server.app, "POST", "/api/v2/sim/probe", {"ticks": bad_ticks}
+            )
+            self.assertEqual(st, 400, f"Expected 400 for bad ticks={bad_ticks!r}, got {st}")
+
+        # Missing godot -> 503
+        with patch("server_routers.maps_roster.shutil.which", return_value=None):
+            st_503, _ = await _asgi_json(
+                server.app, "POST", "/api/v2/sim/probe", {"factions": ["vanguard", "synapse"], "ticks": 60}
+            )
+            self.assertEqual(st_503, 503)
+
+        # Timeout -> proc.kill() + await proc.wait() + HTTP 504
+        fake_to = _FakeSubprocess(returncode=None)
+
+        async def _fake_create_to(*_args: Any, **_kwargs: Any) -> _FakeSubprocess:
+            return fake_to
+
+        async def _raise_timeout(coro: Any, **_kwargs: Any) -> Any:
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            raise asyncio.TimeoutError()
+
+        with (
+            patch("server_routers.maps_roster.shutil.which", return_value="/usr/local/bin/godot"),
+            patch("server_routers.maps_roster.asyncio.create_subprocess_exec", side_effect=_fake_create_to),
+            patch("server_routers.maps_roster.asyncio.wait_for", side_effect=_raise_timeout),
+        ):
+            st_504, _ = await _asgi_json(
+                server.app, "POST", "/api/v2/sim/probe", {"factions": ["vanguard", "synapse"], "ticks": 60}
+            )
+            self.assertEqual(st_504, 504)
+            self.assertTrue(fake_to.killed, "Subprocess must be killed on timeout")
+            self.assertTrue(fake_to.waited, "Subprocess must be reaped via wait() on timeout")
+
+        # CancelledError -> proc.kill() + await proc.wait() + re-raise
+        fake_cancel = _FakeSubprocess(returncode=None)
+
+        async def _fake_create_cancel(*_args: Any, **_kwargs: Any) -> _FakeSubprocess:
+            return fake_cancel
+
+        async def _raise_cancel(coro: Any, **_kwargs: Any) -> Any:
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            raise asyncio.CancelledError()
+
+        with (
+            patch("server_routers.maps_roster.shutil.which", return_value="/usr/local/bin/godot"),
+            patch("server_routers.maps_roster.asyncio.create_subprocess_exec", side_effect=_fake_create_cancel),
+            patch("server_routers.maps_roster.asyncio.wait_for", side_effect=_raise_cancel),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await _asgi_json(
+                    server.app, "POST", "/api/v2/sim/probe", {"factions": ["vanguard", "synapse"], "ticks": 60}
+                )
+            self.assertTrue(fake_cancel.killed, "Subprocess must be killed on cancellation")
+            self.assertTrue(fake_cancel.waited, "Subprocess must be reaped via wait() on cancellation")
+
+        # Malformed stdout -> HTTP 500
+        fake_bad_out = _FakeSubprocess(stdout=b"no json prefix here\n", stderr=b"", returncode=0)
+
+        async def _fake_create_bad(*_args: Any, **_kwargs: Any) -> _FakeSubprocess:
+            return fake_bad_out
+
+        with (
+            patch("server_routers.maps_roster.shutil.which", return_value="/usr/local/bin/godot"),
+            patch("server_routers.maps_roster.asyncio.create_subprocess_exec", side_effect=_fake_create_bad),
+        ):
+            st_500, _ = await _asgi_json(
+                server.app, "POST", "/api/v2/sim/probe", {"factions": ["vanguard", "synapse"], "ticks": 60}
+            )
+            self.assertEqual(st_500, 500)
+
+    async def test_07_sim_probe_live_when_godot_available(self) -> None:
+        if not shutil.which("godot"):
+            self.skipTest("godot binary not on PATH")
+        st, res = await _asgi_json(
+            server.app,
+            "POST",
+            "/api/v2/sim/probe",
+            {
+                "factions": ["vanguard", "synapse"],
+                "map": "desert_canyon.vsmap.json",
+                "ticks": 60,
+                "seed": 1337,
+                "timeout_sec": 30.0,
+            },
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ticks"], 60)
+        self.assertEqual(res["map"], "res://rts_template/maps/desert_canyon.vsmap.json")
+        self.assertRegex(str(res["lockstep_hash"]), r"^[0-9a-f]{16}$")
+        self.assertIn("vanguard", res["per_faction"])
+        self.assertIn("synapse", res["per_faction"])
+
+
+if __name__ == "__main__":
+    unittest.main()

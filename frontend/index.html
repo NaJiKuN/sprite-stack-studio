@@ -13,7 +13,25 @@
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
   <link rel="apple-touch-icon" href="icons/icon-192.png" />
   <title>VoxelStack Studio v0.01</title>
-  <link rel="stylesheet" href="styles.css?v=268" />
+  <link rel="stylesheet" href="styles.css?v=269" />
+  <style>
+    .v153-badge-error { background: var(--status-red-soft); color: var(--status-red); border-color: rgba(224, 82, 82, 0.5); }
+    .v153-badge-info { background: var(--accent-teal-soft); color: var(--accent-teal); border-color: rgba(56, 178, 172, 0.45); }
+    .v153-diag-list { display: flex; flex-direction: column; gap: 6px; }
+    .v153-diag-card { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-xs); padding: 7px 9px; display: flex; flex-direction: column; gap: 4px; }
+    .v153-diag-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .v153-diag-code { font-family: var(--font-mono); font-size: 11px; color: var(--ink-primary); font-weight: 600; }
+    .v153-diag-msg { font-size: var(--text-sm); color: var(--ink-secondary); }
+    .v153-repair-hint { background: rgba(56, 178, 172, 0.09); border-inline-start: 2px solid var(--accent-teal); padding: 4px 8px; border-radius: var(--radius-xs); font-size: var(--text-sm); color: var(--ink-primary); }
+    .v153-repair-hint strong { color: var(--accent-teal); }
+    .v153-metric-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+    .v153-metric-pill { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-xs); padding: 2px 7px; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-secondary); }
+    .v153-metric-pill.is-pass { border-color: rgba(56, 183, 120, 0.4); }
+    .v153-metric-pill.is-warn { border-color: rgba(229, 155, 50, 0.5); color: var(--accent-amber); }
+    .v153-ac-strip { max-height: 160px; object-fit: contain; }
+    .v153-span-full { grid-column: 1 / -1; }
+    .v153-section-lbl { font-size: var(--text-sm); font-weight: 600; color: var(--ink-muted); margin-top: 2px; }
+  </style>
 </head>
 <body>
   <div class="app-shell" data-mobile-sheet="none" data-sculta-no-4view="false">
@@ -1998,6 +2016,6 @@
   <!-- Toast Notification Stack -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="app.js?v=268"></script>
+  <script type="module" src="app.js?v=269"></script>
 </body>
 </html>

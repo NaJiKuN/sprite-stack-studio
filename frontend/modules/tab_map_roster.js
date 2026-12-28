@@ -2,7 +2,22 @@
  * VoxelStack Studio v1.5.3 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { mapsGenerate, mapsValidate, rosterBuild } from "./api_client.js?v=268";
+import { mapsGenerate, mapsValidate, rosterBuild, simProbe } from "./api_client.js?v=269";
+
+const SIM_FACTION_PRESETS = [
+  { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
+  { id: "vanguard,nomad", label: "1v1: Vanguard vs Nomad" },
+  { id: "synapse,nomad", label: "1v1: Synapse vs Nomad" },
+  { id: "vanguard,synapse,nomad", label: "3-FFA: Vanguard vs Synapse vs Nomad" }
+];
+
+const SIM_MAP_OPTIONS = [
+  { id: "skirmish_valley.vsmap.json", label: "Skirmish Valley (temperate)" },
+  { id: "desert_canyon.vsmap.json", label: "Desert Canyon (desert)" },
+  { id: "arctic_ridge.vsmap.json", label: "Arctic Ridge (arctic)" },
+  { id: "archipelago_straits.vsmap.json", label: "Archipelago Straits (archipelago)" },
+  { id: "urban_ruins.vsmap.json", label: "Urban Ruins (urban_ruins)" }
+];
 
 const BIOME_OPTIONS = [
   { id: "temperate", label: "Temperate Valley (temperate)" },
@@ -125,13 +140,13 @@ export function initMapRosterTab(container, ctx = {}) {
         <section class="v153-card v153-card-stretch">
           <header class="v153-card-head">
             <span class="v153-card-title">Dual-Atlas SB Roster Builder</span>
-            <span class="v153-mono">Budget Cap &lt;= 64 SB</span>
+            <span class="v153-mono">Impostor &lt;= 64 SB · Shadow &lt;= 16 SB</span>
           </header>
 
           <div class="v153-budget-panel" id="v153-sb-budget-panel">
             <div class="v153-budget-row">
               <div class="v153-budget-head">
-                <span>Impostor Atlas SB (Peak / Steady)</span>
+                <span>Impostor Atlas SB (Steady / LRU Peak)</span>
                 <span class="v153-mono" id="v153-sb-imp-text">0 / 64 SB</span>
               </div>
               <div class="v153-progress-track">
@@ -140,8 +155,8 @@ export function initMapRosterTab(container, ctx = {}) {
             </div>
             <div class="v153-budget-row">
               <div class="v153-budget-head">
-                <span>Shadow Atlas SB (Peak / Steady)</span>
-                <span class="v153-mono" id="v153-sb-shd-text">0 / 64 SB</span>
+                <span>Shadow Atlas SB (Steady / LRU Peak)</span>
+                <span class="v153-mono" id="v153-sb-shd-text">0 / 16 SB</span>
               </div>
               <div class="v153-progress-track">
                 <div class="v153-progress-fill" id="v153-sb-shd-bar" style="width:0%"></div>
@@ -159,6 +174,13 @@ export function initMapRosterTab(container, ctx = {}) {
               <span>Optional Manifest Path (overrides JSON if set)</span>
               <input id="v153-roster-path" class="cad-input" type="text" placeholder="e.g. exports/roster.json" />
             </label>
+            <label class="v153-field v153-field-md">
+              <span>Budget Mode</span>
+              <select id="v153-roster-budget-mode" class="cad-select">
+                <option value="match_partitioned" selected>match_partitioned (1v1 / 3-FFA)</option>
+                <option value="global">global (all units)</option>
+              </select>
+            </label>
             <label class="v153-check v153-check-align">
               <input id="v153-roster-force" class="cad-check" type="checkbox" />
               <span>Force Rebuild</span>
@@ -172,6 +194,43 @@ export function initMapRosterTab(container, ctx = {}) {
           <div id="v153-roster-result" class="v153-result-box" hidden></div>
         </section>
       </div>
+
+      <!-- FULL WIDTH: Headless Sim-Probe -->
+      <section class="v153-card v153-span-full">
+        <header class="v153-card-head">
+          <span class="v153-card-title">Headless Sim-Probe</span>
+          <span class="v153-mono">run_sim_probe.gd · deterministic lockstep</span>
+        </header>
+
+        <div class="v153-row v153-row-4">
+          <label class="v153-field">
+            <span>Preset / Factions</span>
+            <select id="v153-sim-factions" class="cad-select">
+              ${SIM_FACTION_PRESETS.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="v153-field">
+            <span>Map</span>
+            <select id="v153-sim-map" class="cad-select">
+              ${SIM_MAP_OPTIONS.map((m) => `<option value="${esc(m.id)}"${m.id === "desert_canyon.vsmap.json" ? " selected" : ""}>${esc(m.label)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="v153-field">
+            <span>Ticks (10–2400)</span>
+            <input id="v153-sim-ticks" class="cad-input" type="number" min="10" max="2400" step="10" value="600" />
+          </label>
+          <label class="v153-field">
+            <span>Seed</span>
+            <input id="v153-sim-seed" class="cad-input" type="number" min="0" max="2147483647" step="1" value="1337" />
+          </label>
+        </div>
+
+        <div class="v153-actions">
+          <button id="v153-btn-sim-probe" class="btn btn-teal btn-sm" type="button">Run Sim-Probe</button>
+        </div>
+
+        <div id="v153-sim-result" class="v153-result-box" hidden></div>
+      </section>
     </div>
   `;
 
@@ -255,18 +314,18 @@ export function initMapRosterTab(container, ctx = {}) {
     }
   });
 
-  // Budget Gauge Updater
-  function updateSbGauge(barEl, textEl, peak, steady, cap = 64) {
-    const effCap = Math.max(1, Number(cap) || 64);
-    const p = Number(peak) || 0;
+  // Budget Gauge Updater — fills and colors against Steady SB (LRU peak shown as context)
+  function updateSbGauge(barEl, textEl, steady, peak, cap) {
+    const effCap = Math.max(1, Number(cap) || 1);
     const s = Number(steady) || 0;
-    const pct = Math.min(100, Math.round((p / effCap) * 100));
+    const p = Number(peak) || 0;
+    const pct = Math.min(100, Math.round((s / effCap) * 100));
     barEl.style.width = `${pct}%`;
     barEl.classList.remove("is-ok", "is-warn", "is-over");
-    if (p > effCap) barEl.classList.add("is-over");
-    else if (p > effCap * 0.75) barEl.classList.add("is-warn");
+    if (s > effCap) barEl.classList.add("is-over");
+    else if (s > effCap * 0.75) barEl.classList.add("is-warn");
     else barEl.classList.add("is-ok");
-    textEl.textContent = `${p} peak / ${s} steady (cap ${effCap} SB)`;
+    textEl.textContent = `${s} steady / ${effCap} SB (LRU peak ${p})`;
   }
 
   // Build Roster
@@ -275,7 +334,8 @@ export function initMapRosterTab(container, ctx = {}) {
   btnRoster.addEventListener("click", async () => {
     const manifestPath = container.querySelector("#v153-roster-path").value.trim();
     const force = container.querySelector("#v153-roster-force").checked;
-    let payload = { force };
+    const budget_mode = container.querySelector("#v153-roster-budget-mode").value || "match_partitioned";
+    let payload = { force, budget_mode };
 
     if (manifestPath) {
       payload.manifest_path = manifestPath;
@@ -293,35 +353,64 @@ export function initMapRosterTab(container, ctx = {}) {
       const res = await rosterBuild(payload);
       const b = res.atlas_budget || {};
       const impCap = b.impostor_cap_sb ?? 64;
-      const shdCap = b.shadow_cap_sb ?? 64;
+      const shdCap = b.shadow_cap_sb ?? 16;
+      const impSteady = b.impostor_steady_sb ?? 0;
+      const shdSteady = b.shadow_steady_sb ?? 0;
       const impPeak = b.impostor_peak_sb ?? 0;
       const shdPeak = b.shadow_peak_sb ?? 0;
       updateSbGauge(
         container.querySelector("#v153-sb-imp-bar"),
         container.querySelector("#v153-sb-imp-text"),
+        impSteady,
         impPeak,
-        b.impostor_steady_sb ?? 0,
         impCap
       );
       updateSbGauge(
         container.querySelector("#v153-sb-shd-bar"),
         container.querySelector("#v153-sb-shd-text"),
+        shdSteady,
         shdPeak,
-        b.shadow_steady_sb ?? 0,
         shdCap
       );
 
-      const budgetOk = impPeak <= impCap && shdPeak <= shdCap;
+      const budgetOk = impSteady <= impCap && shdSteady <= shdCap;
       const errs = Array.isArray(res.errors) ? res.errors : [];
       const warns = Array.isArray(res.warnings) ? res.warnings : [];
       const units = Array.isArray(res.units) ? res.units : [];
+      const matchupAudits = Array.isArray(res.matchup_audits) ? res.matchup_audits : [];
 
       rosterBox.hidden = false;
       rosterBox.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok) && budgetOk && errs.length === 0, "BUDGET OK", "OVER BUDGET")}
+          <span class="v153-badge v153-badge-info">${esc(res.budget_mode || budget_mode)}</span>
           <span class="v153-mono">units=${esc(res.unit_count ?? units.length)} · rebuilt=${esc(res.rebuilt ?? 0)} · cached=${esc(res.cached ?? 0)} · ${fmtNum(res.elapsed_ms, 1)} ms</span>
         </div>
+        ${
+          matchupAudits.length
+            ? `<div class="v153-section-lbl">Matchup Audits (1v1 &amp; 3-FFA)</div>
+              <table class="v153-table">
+                <thead>
+                  <tr><th>Matchup</th><th>Phase</th><th>Assets</th><th>Imp SB</th><th>Shd SB</th><th>VRAM</th><th>Status</th></tr>
+                </thead>
+                <tbody>
+                  ${matchupAudits
+                    .map(
+                      (a) => `<tr>
+                        <td class="v153-mono">${esc(a.matchup || "--")}</td>
+                        <td>${esc(a.phase || "--")}</td>
+                        <td class="v153-mono">${esc(a.asset_count ?? "--")}</td>
+                        <td class="v153-mono">${esc(a.impostor_steady_sb ?? "--")} / ${esc(impCap)}</td>
+                        <td class="v153-mono">${esc(a.shadow_steady_sb ?? "--")} / ${esc(shdCap)}</td>
+                        <td class="v153-mono">${a.total_vram_mb != null ? `${fmtNum(a.total_vram_mb, 1)} / ${fmtNum(a.vram_cap_mb, 0)} MB` : "--"}</td>
+                        <td>${badgeHtml(Boolean(a.ok), "PASS", "FAIL")}</td>
+                      </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table>`
+            : ""
+        }
         ${
           units.length
             ? `<table class="v153-table">
@@ -348,6 +437,77 @@ export function initMapRosterTab(container, ctx = {}) {
       notify(`Roster build failed: ${err.message}`, "error");
     } finally {
       btnRoster.disabled = false;
+    }
+  });
+
+  // Headless Sim-Probe
+  const btnSim = container.querySelector("#v153-btn-sim-probe");
+  const simBox = container.querySelector("#v153-sim-result");
+  btnSim.addEventListener("click", async () => {
+    const factionsRaw = container.querySelector("#v153-sim-factions").value || "vanguard,synapse";
+    const factions = factionsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    const map = container.querySelector("#v153-sim-map").value;
+    const ticksVal = Math.round(Number(container.querySelector("#v153-sim-ticks").value));
+    const seedVal = Math.round(Number(container.querySelector("#v153-sim-seed").value));
+
+    if (!Number.isFinite(ticksVal) || ticksVal < 10 || ticksVal > 2400) {
+      notify("Ticks must be between 10 and 2400.", "warn");
+      return;
+    }
+    const seed = Number.isFinite(seedVal) ? seedVal : 1337;
+
+    btnSim.disabled = true;
+    try {
+      const res = await simProbe({ factions, map, ticks: ticksVal, seed });
+      const perFaction = res.per_faction && typeof res.per_faction === "object"
+        ? Object.entries(res.per_faction)
+        : [];
+      const outcomeLabel = res.winner ? `WINNER: ${res.winner}` : (res.victory_state || "COMPLETE");
+
+      simBox.hidden = false;
+      simBox.innerHTML = `
+        <div class="v153-res-row">
+          ${badgeHtml(Boolean(res.ok), outcomeLabel, "WARN")}
+          <span class="v153-mono">hash=${esc(res.lockstep_hash ?? "--")} · ${fmtNum(res.elapsed_ms, 1)} ms · ticks=${esc(res.ticks ?? ticksVal)} · seed=${esc(res.seed ?? seed)} · ${esc(res.map || map)}</span>
+        </div>
+        ${
+          perFaction.length
+            ? `<table class="v153-table">
+                <thead>
+                  <tr><th>Faction</th><th>Units</th><th>Blds</th><th>Credits</th><th>Power</th><th>Tier</th><th>Spawn/Lost</th><th>Damage</th></tr>
+                </thead>
+                <tbody>
+                  ${perFaction
+                    .map(([key, f]) => {
+                      const info = f || {};
+                      const tierTitle = [
+                        info.first_t2_tick != null ? `T2 @ ${info.first_t2_tick}` : "",
+                        info.first_t3_tick != null ? `T3 @ ${info.first_t3_tick}` : ""
+                      ].filter(Boolean).join(", ");
+                      return `<tr>
+                        <td class="v153-mono">${esc(info.faction || key)}</td>
+                        <td class="v153-mono">${esc(info.alive_units ?? 0)}</td>
+                        <td class="v153-mono">${esc(info.alive_buildings ?? 0)}</td>
+                        <td class="v153-mono">${esc(info.credits ?? 0)}</td>
+                        <td class="v153-mono">${esc(info.power_net ?? 0)}</td>
+                        <td class="v153-mono" title="${esc(tierTitle)}">T${esc(info.tech_tier ?? 1)}</td>
+                        <td class="v153-mono">${esc(info.units_spawned ?? 0)}/${esc(info.units_lost ?? 0)}</td>
+                        <td class="v153-mono">${esc(info.damage_dealt_vox ?? 0)}</td>
+                      </tr>`;
+                    })
+                    .join("")}
+                </tbody>
+              </table>`
+            : `<div class="v153-empty-hint">No per-faction metrics returned.</div>`
+        }
+      `;
+      notify(`Sim-Probe complete (${outcomeLabel}).`, "info");
+    } catch (err) {
+      simBox.hidden = false;
+      simBox.innerHTML = `<div class="v153-msg-err">Sim-Probe failed: ${esc(err.message)}</div>`;
+      notify(`Sim-Probe failed: ${err.message}`, "error");
+    } finally {
+      btnSim.disabled = false;
     }
   });
 
