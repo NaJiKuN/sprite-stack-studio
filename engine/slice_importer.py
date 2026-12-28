@@ -291,6 +291,7 @@ def _import_path_a_metadata_dir(
     root_dir = meta_path.parent
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     can_dz = float(meta.get("world_dz_per_slice", meta.get("canonical_dz", 1.0)) or 1.0)
+    exp_scale = max(0.05, float(meta.get("export_scale", 1.0) or 1.0))
     normal_conv = str(meta.get("normal_convention", "opengl"))
     eff_ao = 0.0 if ao_strength is None else float(ao_strength)
 
@@ -320,13 +321,16 @@ def _import_path_a_metadata_dir(
         oy0 = int(atlas.get("origin_y", 0))
         sx = int(atlas.get("stride_x", sw))
         sy = int(atlas.get("stride_y", sh))
+        z_lut_raw = atlas.get("z_remap_lut")
+        z_lut = z_lut_raw if isinstance(z_lut_raw, list) and len(z_lut_raw) > 0 else None
         out_f: list[np.ndarray] = []
         for f in range(fc):
             slices = []
             for z in range(spf):
                 idx = f * spf + z
-                col = idx % cols
-                row = idx // cols
+                phys_idx = int(z_lut[idx]) if (z_lut is not None and idx < len(z_lut)) else idx
+                col = phys_idx % cols
+                row = phys_idx // cols
                 x = ox0 + col * sx
                 y = oy0 + row * sy
                 slices.append(rgba[y : y + sh, x : x + sw, :])
@@ -335,8 +339,13 @@ def _import_path_a_metadata_dir(
 
     for i, p in enumerate(raw_parts):
         pid = str(p.get("id", f"part_{i}"))
-        sw = int(p.get("slice_w", 16))
-        sh = int(p.get("slice_h", 16))
+        ssz = p.get("slice_size")
+        if isinstance(ssz, (list, tuple)) and len(ssz) >= 2:
+            sw = int(ssz[0])
+            sh = int(ssz[1])
+        else:
+            sw = int(p.get("slice_w", 16))
+            sh = int(p.get("slice_h", 16))
         fc = max(1, min(MAX_ANIM_FRAMES, int(p.get("frame_count", 1) or 1)))
         total_slices = int(p.get("slice_count", p.get("slices_per_frame", 1)) or 1)
         spf = int(p.get("slices_per_frame", 0) or 0)
@@ -345,7 +354,7 @@ def _import_path_a_metadata_dir(
         max_fc = max(max_fc, fc)
 
         atlas = dict(p.get("atlas") or {})
-        maps = dict(p.get("maps") or {})
+        maps = dict(p.get("maps") or p.get("files") or {})
         color_frames = _extract_atlas_frames(maps.get("color") or p.get("color_atlas"), atlas, sw, sh, fc, spf)
         if not color_frames:
             raise ValueError(f"Missing color atlas for Path A part '{pid}' in {meta_path}")
@@ -402,25 +411,92 @@ def _import_path_a_metadata_dir(
             )
         )
 
-    ws = meta.get("working_size", [32, 32])
-    canon_z = max(int(p.occ.shape[0]) for p in vs_parts)
+    ws = meta.get("working_size") or meta.get("canonical_size") or [32, 32]
+    canon_w = max(1, int(round(float(ws[0]) * exp_scale)))
+    canon_d = max(1, int(round(float(ws[1]) * exp_scale)))
+    max_part_z = max(int(p.occ.shape[0]) for p in vs_parts)
+    if len(ws) >= 3:
+        canon_z = max(max_part_z, int(round(float(ws[2]))))
+    else:
+        canon_z = max_part_z
+
     clips_meta = list(meta.get("clips") or [])
     if not clips_meta and max_fc > 1:
         clips_meta = [{"id": "default", "start": 0, "count": max_fc, "fps": 10.0, "loop": True, "shadow_stride": 1}]
+
+    norm_sockets: list[dict[str, Any]] = []
+    sock_id_to_idx: dict[str, int] = {}
+    for si, raw_s in enumerate(meta.get("sockets") or []):
+        if not isinstance(raw_s, dict):
+            continue
+        s = dict(raw_s)
+        sid = str(s.get("id", f"sock_{si}"))
+        sock_id_to_idx[sid] = len(norm_sockets)
+        if "z_1x_px" in s and s["z_1x_px"] is not None:
+            s["local_z_px"] = float(s["z_1x_px"])
+        elif "local_z_px" in s and s["local_z_px"] is not None:
+            s["local_z_px"] = float(s["local_z_px"]) / exp_scale
+        norm_sockets.append(s)
+
+    norm_attach_deltas: list[dict[str, Any]] = []
+    for ad in meta.get("attach_deltas") or []:
+        if not isinstance(ad, dict):
+            continue
+        if "part_idx" in ad:
+            p_idx = int(ad["part_idx"])
+        else:
+            pid_ref = str(ad.get("part_id", ""))
+            if pid_ref not in id_to_idx:
+                continue
+            p_idx = id_to_idx[pid_ref]
+        if 0 <= p_idx < len(vs_parts):
+            dxyz = ad.get("delta_xyz") or (0.0, 0.0, 0.0)
+            norm_attach_deltas.append(
+                {
+                    "part_idx": p_idx,
+                    "parent_frame_idx": int(ad.get("parent_frame_idx", 0)),
+                    "delta_xyz": [float(dxyz[0]), float(dxyz[1]), float(dxyz[2])],
+                }
+            )
+
+    norm_socket_deltas: list[dict[str, Any]] = []
+    for sd in meta.get("socket_deltas") or []:
+        if not isinstance(sd, dict):
+            continue
+        if "socket_idx" in sd:
+            s_idx = int(sd["socket_idx"])
+        else:
+            sid_ref = str(sd.get("socket_id", ""))
+            if sid_ref not in sock_id_to_idx:
+                continue
+            s_idx = sock_id_to_idx[sid_ref]
+        if 0 <= s_idx < len(norm_sockets):
+            doff = sd.get("delta_offset_px") or (0.0, 0.0)
+            norm_socket_deltas.append(
+                {
+                    "socket_idx": s_idx,
+                    "frame_idx": int(sd.get("frame_idx", 0)),
+                    "delta_offset_px": [float(doff[0]), float(doff[1])],
+                    "delta_z_px": float(sd.get("delta_z_px", 0.0)),
+                    "delta_yaw_deg": float(sd.get("delta_yaw_deg", 0.0)),
+                }
+            )
 
     pal_raw = meta.get("palette_lock") if isinstance(meta.get("palette_lock"), dict) else {}
     pal_colors = pal_raw.get("colors") if pal_raw.get("enabled") else None
 
     payload = encode_vsvox(
         vs_parts,
-        canonical_size=(int(ws[0]), int(ws[1]), canon_z),
+        canonical_size=(canon_w, canon_d, canon_z),
         canonical_dz=can_dz,
         default_elev_deg=default_elev_deg,
-        sockets=list(meta.get("sockets") or []),
+        sockets=norm_sockets,
         palette_colors=pal_colors,
         precompute_df=precompute_df,
         has_true_underside=has_true_underside,
         clips=clips_meta or None,
+        socket_deltas=norm_socket_deltas or None,
+        attach_deltas=norm_attach_deltas or None,
     )
     return payload, {"mode": "path_a_metadata", "parts": len(vs_parts), "frames": max_fc, "clips": clips_meta}
 

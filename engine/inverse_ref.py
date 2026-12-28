@@ -2446,7 +2446,11 @@ def render_look_round_strip(
         spec = source_path_or_spec
         source_kind = str(spec.get("schema") or "vscsg/2")
         aid = str(asset_id or spec.get("asset_id") or "csg_asset")
-        bundle = compile_csg_spec(spec, strict=True)
+        if source_kind == "vsply/1":
+            from .ply_dsl import compile_ply_spec
+            bundle = compile_ply_spec(spec, strict=True)
+        else:
+            bundle = compile_csg_spec(spec, strict=True)
         parts = bundle["parts"]
         can_dz = float(bundle["canonical_dz"])
         eff_elev = float(elev_deg if elev_deg is not None else bundle.get("default_elev_deg", 42.8))

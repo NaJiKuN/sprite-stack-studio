@@ -385,6 +385,7 @@ def export_asset_bundle(
     export_format: str = "dual",
     precompute_df: bool | str = "auto",
     has_true_underside: bool = False,
+    dedup_slices: bool = False,
 ) -> dict[str, Any]:
     """Write per-part (or root for single-part) pure un-outlined PNG slice atlases, `.vsvox`, metadata.json v3.0, and optional runtime/Godot adapters."""
     out_path = Path(out_dir)
@@ -430,10 +431,40 @@ def export_asset_bundle(
 
         atlas_info: dict[str, Any] | None = None
         color_tight_rects: list[list[int]] | None = None
+        logical_slice_count = int(part.color.shape[0])
+        unique_idx_arr: np.ndarray | None = None
+        z_remap_lut: list[int] | None = None
+        unique_slice_count = logical_slice_count
+
+        if dedup_slices and write_stack and logical_slice_count > 0:
+            enabled_arrays: list[np.ndarray] = []
+            if maps_cfg["color"]:
+                enabled_arrays.append(np.ascontiguousarray(part.color, dtype=np.uint8))
+            if maps_cfg["normal"]:
+                enabled_arrays.append(np.ascontiguousarray(part.normal, dtype=np.uint8))
+            if maps_cfg["emissive"]:
+                enabled_arrays.append(np.ascontiguousarray(part.emissive, dtype=np.uint8))
+            if maps_cfg["team_mask"]:
+                enabled_arrays.append(np.ascontiguousarray(part.team_mask, dtype=np.uint8))
+            if enabled_arrays:
+                seen_keys: dict[bytes, int] = {}
+                unique_indices: list[int] = []
+                z_remap_lut = []
+                for i in range(logical_slice_count):
+                    key = b"".join(arr[i].tobytes() for arr in enabled_arrays)
+                    phys = seen_keys.get(key)
+                    if phys is None:
+                        phys = len(unique_indices)
+                        seen_keys[key] = phys
+                        unique_indices.append(i)
+                    z_remap_lut.append(phys)
+                unique_idx_arr = np.asarray(unique_indices, dtype=np.int32)
+                unique_slice_count = len(unique_indices)
 
         if write_stack and maps_cfg["color"]:
+            src_color = part.color[unique_idx_arr] if unique_idx_arr is not None else part.color
             img, info = pack_slice_atlas(
-                part.color,
+                src_color,
                 layout=layout,
                 max_tex_size=max_tex_size,
                 cell_padding=cell_padding,
@@ -446,8 +477,9 @@ def export_asset_bundle(
             color_tight_rects = info.get("tight_rects")
 
         if write_stack and maps_cfg["normal"]:
+            src_normal = part.normal[unique_idx_arr] if unique_idx_arr is not None else part.normal
             img, info = pack_slice_atlas(
-                part.normal,
+                src_normal,
                 layout=layout,
                 max_tex_size=max_tex_size,
                 cell_padding=cell_padding,
@@ -460,8 +492,9 @@ def export_asset_bundle(
                 atlas_info = info
 
         if write_stack and maps_cfg["emissive"]:
+            src_emissive = part.emissive[unique_idx_arr] if unique_idx_arr is not None else part.emissive
             img, info = pack_slice_atlas(
-                part.emissive,
+                src_emissive,
                 layout=layout,
                 max_tex_size=max_tex_size,
                 cell_padding=cell_padding,
@@ -474,8 +507,9 @@ def export_asset_bundle(
                 atlas_info = info
 
         if write_stack and maps_cfg["team_mask"]:
+            src_team = part.team_mask[unique_idx_arr] if unique_idx_arr is not None else part.team_mask
             img, info = pack_slice_atlas(
-                part.team_mask,
+                src_team,
                 layout=layout,
                 max_tex_size=max_tex_size,
                 cell_padding=cell_padding,
@@ -546,6 +580,9 @@ def export_asset_bundle(
         }
         if color_tight_rects is not None:
             atlas_meta["tight_rects"] = color_tight_rects
+        if z_remap_lut is not None:
+            atlas_meta["z_remap_lut"] = z_remap_lut
+            atlas_meta["unique_slice_count"] = int(unique_slice_count)
 
         parts_meta.append(
             {
@@ -609,7 +646,13 @@ def export_asset_bundle(
     godot_adapter_file: str | None = None
     if include_godot_adapter:
         godot_src_dir = STUDIO_ROOT / "adapters" / "godot"
-        godot_files = ("SpriteStack2D.gd", "SpriteStackBatch2D.gd", "sprite_stack.gdshader", "README_GODOT4.md")
+        godot_files = (
+            "SpriteStack2D.gd",
+            "SpriteStackBatch2D.gd",
+            "sprite_stack.gdshader",
+            "sprite_stack_fast.gdshader",
+            "README_GODOT4.md",
+        )
         if godot_src_dir.is_dir() and (godot_src_dir / "SpriteStack2D.gd").is_file():
             godot_dst_dir = out_path / "godot"
             godot_dst_dir.mkdir(parents=True, exist_ok=True)

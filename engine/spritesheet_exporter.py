@@ -770,6 +770,7 @@ def export_vsvox_to_path_a(
     asset_id: str | None = None,
     include_godot_adapter: bool = False,
     include_runtime: bool = False,
+    dedup_slices: bool = True,
 ) -> dict[str, Any]:
     """Export an articulated `.vsvox` asset to unflattened Path A slice atlases + `metadata.json`.
 
@@ -969,6 +970,7 @@ def export_vsvox_to_path_a(
         sockets=sockets_for_bundle,
         recoil_by_part=recoil_by_part,
         export_format="stack",
+        dedup_slices=bool(dedup_slices),
     )
 
     # Preserve exact .vsvox canonical_dz & socket Z slices and enrich with clips/attach_deltas/socket_deltas

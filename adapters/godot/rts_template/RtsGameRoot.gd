@@ -16,13 +16,7 @@ const _RtsAudioBus := preload("RtsAudioBus.gd")
 const _RtsDebugOverlay := preload("RtsDebugOverlay.gd")
 const _RtsCommandJournal := preload("RtsCommandJournal.gd")
 
-const UNIT_CODE_BY_ASSET := {
-	"trooper": 0,
-	"grizzly": 1,
-	"mech_walker": 2,
-	"hover_skiff": 3,
-	"gunship": 4,
-}
+@export var match_factions: PackedStringArray = PackedStringArray()
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
@@ -32,8 +26,10 @@ var sim: RefCounted = null
 var hud: Control = null
 var audio_bus: Node2D = null
 var debug_overlay: Control = null
+var asset_loader: RefCounted = null
 
 var autopilot_enabled: bool = false
+var _selected_build_code: int = 0
 
 var _sdk_dir: String = ""
 var _assets_dir: String = ""
@@ -120,29 +116,20 @@ func _ready() -> void:
 	if rig.has_method("enable_vfx"):
 		rig.enable_vfx()
 
-	for pair in [
-		["trooper", "trooper.vsvox"],
-		["mech_walker", "mech_walker.vsvox"],
-		["grizzly", "grizzly_v2.vsvox"],
-		["gunship", "gunship.vsvox"],
-		["power_factory", "power_factory_128.vsvox"],
-		["bridge_arch", "bridge_arch.vsvox"],
-		["pine_tree", "pine_tree.vsvox"],
-		["hover_skiff", "hover_skiff.vsvox"],
-	]:
-		var full_p: String = _assets_dir.path_join(pair[1])
-		if FileAccess.file_exists(full_p):
-			rig.batch.register_vsvox_asset(pair[0], full_p)
-
-	rig.batch.prewarm_clip("trooper", "walk", 42.8, 8)
-	rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
-
 	sim = _RtsUnitSim.new()
-	sim.init_sim(_sdk_dir, terrain, map_meta)
+	var m_cfg: Dictionary = {}
+	if not match_factions.is_empty():
+		var f_arr: Array[String] = []
+		for f_id in match_factions:
+			f_arr.append(str(f_id))
+		m_cfg["factions"] = f_arr
+	sim.init_sim(_sdk_dir, terrain, map_meta, m_cfg)
 	if sim.journal == null:
 		sim.journal = _RtsCommandJournal.new()
 	sim.set_replay_mode(false)
 	sim.autopilot_enabled = autopilot_enabled
+	_init_asset_loader()
+	rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
 	if fow != null:
 		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
 		fow.commit_texture(1.0)
@@ -169,12 +156,208 @@ func _ready() -> void:
 		set_autopilot_enabled(on)
 	)
 	hud.tactical_order_requested.connect(_on_hud_tactical_order)
+	if hud.has_signal("ability_requested"):
+		hud.ability_requested.connect(_on_hud_ability_requested)
 
 	debug_overlay = _RtsDebugOverlay.new()
 	debug_overlay.name = "RtsDebugOverlay"
 	debug_overlay.consume_f5_key = false # Root owns F5 Quick-Save; Shift+F5 / F7 toggles ACL layer
 	add_child(debug_overlay)
 	debug_overlay.bind_context(rig, sim, audio_bus)
+
+
+func _init_asset_loader() -> void:
+	if asset_loader != null:
+		asset_loader.call("clear")
+		asset_loader = null
+	if rig == null or sim == null:
+		return
+	var loader_path: String = "res://rts_template/RtsMatchAssetLoader.gd"
+	if not FileAccess.file_exists(loader_path):
+		for pair in [
+			["trooper", "trooper.vsvox"],
+			["mech_walker", "mech_walker.vsvox"],
+			["grizzly", "grizzly_v2.vsvox"],
+			["gunship", "gunship.vsvox"],
+			["power_factory", "power_factory_128.vsvox"],
+			["bridge_arch", "bridge_arch.vsvox"],
+			["pine_tree", "pine_tree.vsvox"],
+			["hover_skiff", "hover_skiff.vsvox"],
+		]:
+			var full_p: String = _assets_dir.path_join(pair[1])
+			if FileAccess.file_exists(full_p):
+				rig.batch.register_vsvox_asset(pair[0], full_p)
+		if rig.batch.has_method("prewarm_clip"):
+			rig.batch.prewarm_clip("trooper", "walk", 42.8, 8)
+		return
+	var LoaderCls: GDScript = load(loader_path)
+	if LoaderCls == null:
+		return
+	asset_loader = LoaderCls.new()
+	var f_arr: Array[String] = []
+	for f_id in match_factions:
+		f_arr.append(str(f_id))
+	var manifests_dir: String = _assets_dir.path_join("match_manifests")
+	asset_loader.call("setup", rig, _assets_dir, sim.faction_db, f_arr, manifests_dir if DirAccess.dir_exists_absolute(manifests_dir) else null, true)
+	if sim.is_legacy_mode:
+		for pair in [
+			["trooper", "trooper.vsvox"],
+			["mech_walker", "mech_walker.vsvox"],
+			["grizzly", "grizzly_v2.vsvox"],
+			["gunship", "gunship.vsvox"],
+			["power_factory", "power_factory_128.vsvox"],
+			["bridge_arch", "bridge_arch.vsvox"],
+			["pine_tree", "pine_tree.vsvox"],
+			["hover_skiff", "hover_skiff.vsvox"],
+		]:
+			asset_loader.call("ensure_asset_registered_now", pair[0])
+		if rig.batch.has_method("prewarm_clip"):
+			rig.batch.prewarm_clip("trooper", "walk", 42.8, 8)
+	elif bool(asset_loader.call("is_asset_registered", "trooper")) and rig.batch.has_method("prewarm_clip"):
+		rig.batch.prewarm_clip("trooper", "walk", 42.8, 8)
+
+
+func _ensure_asset_registered(asset_id: String) -> void:
+	if asset_loader == null or asset_id.is_empty() or asset_id.begins_with("__destr_"):
+		return
+	asset_loader.call("ensure_asset_registered_now", asset_id)
+
+
+static func _dispose_rig(p_rig: Object, p_env: Object = null, p_terr: Object = null, immediate: bool = false, sdk_dir: String = "") -> void:
+	if p_rig != null and is_instance_valid(p_rig):
+		var dm = p_rig.get("_destructible")
+		if dm != null:
+			dm.call("clear")
+			dm.set("_rig", null)
+			dm.set("_batch", null)
+			dm.set("_env_module", null)
+			p_rig.set("_destructible", null)
+	var t_ref = p_terr
+	if t_ref == null and p_rig != null and is_instance_valid(p_rig):
+		t_ref = p_rig.get("_terrain")
+	if p_env != null and is_instance_valid(p_env) and p_env.has_method("cleanup"):
+		p_env.call("cleanup")
+	if t_ref != null and is_instance_valid(t_ref) and t_ref.has_method("cleanup_gpu"):
+		t_ref.call("cleanup_gpu")
+	if p_rig != null and is_instance_valid(p_rig):
+		var baker = p_rig.get("rd_baker")
+		if baker == null:
+			var b = p_rig.get("batch")
+			if b != null and is_instance_valid(b):
+				baker = b.get("rd_baker")
+		if baker != null and baker.has_method("cleanup"):
+			baker.call("cleanup")
+		if immediate:
+			if p_rig is Node:
+				var rig_n: Node = p_rig as Node
+				if rig_n.get_parent() != null:
+					rig_n.get_parent().remove_child(rig_n)
+			p_rig.free()
+		else:
+			if p_rig is Node:
+				(p_rig as Node).queue_free()
+	if immediate and t_ref != null and is_instance_valid(t_ref) and (t_ref is Node) and (t_ref as Node).get_parent() == null:
+		t_ref.free()
+	elif (not immediate) and t_ref != null and is_instance_valid(t_ref) and (t_ref is Node) and (t_ref as Node).get_parent() == null:
+		(t_ref as Node).queue_free()
+	if immediate and not sdk_dir.is_empty():
+		var vsvox_p: String = sdk_dir.path_join("VsvoxLoader.gd")
+		if ResourceLoader.exists(vsvox_p) or FileAccess.file_exists(vsvox_p):
+			var VsvoxCls = load(vsvox_p)
+			if VsvoxCls != null and VsvoxCls.has_method("clear_cache"):
+				VsvoxCls.call("clear_cache")
+
+
+func rebuild_match_rig(new_factions: Array) -> void:
+	# Step 1: Capture old refs and immediately zero all state/refs BEFORE freeing
+	var old_rig: Control = rig
+	var old_env: Node = env
+	var old_terrain: MeshInstance3D = terrain
+	if sim != null:
+		sim._terrain_ref = null
+	rig = null
+	env = null
+	fow = null
+	terrain = null
+	if asset_loader != null:
+		asset_loader.call("clear")
+		asset_loader = null
+	_build_mode = false
+	_selected_build_code = 0
+	_pending_order_mode = ""
+	_last_entities.clear()
+	_transient_lights.clear()
+	if hud != null:
+		hud.set_build_mode(false)
+		hud.rebind_rig(null, null)
+	if debug_overlay != null:
+		debug_overlay.bind_context(null, null, audio_bus)
+
+	# Step 2: Dispose old rig, env, terrain, and clear VsvoxLoader cache
+	_dispose_rig(old_rig, old_env, old_terrain, true, _sdk_dir)
+
+	# Step 3: Update match_factions and rebuild rig/terrain/env/fow/vfx/loader/sim/hud/debug
+	var f_packed := PackedStringArray()
+	var f_arr: Array[String] = []
+	for f_id in new_factions:
+		var fs: String = str(f_id)
+		f_packed.append(fs)
+		f_arr.append(fs)
+	match_factions = f_packed
+
+	if _sdk_dir.is_empty():
+		_sdk_dir = _resolve_sdk_dir()
+	if _assets_dir.is_empty():
+		_assets_dir = _resolve_assets_dir()
+	if _map_path.is_empty():
+		_map_path = _resolve_map_path()
+
+	var RigCls: GDScript = load(_sdk_dir.path_join("VoxelViewportRig.gd"))
+	var TerrCls: GDScript = load(_sdk_dir.path_join("HeightMapTerrain.gd"))
+
+	rig = RigCls.new()
+	add_child(rig)
+	rig.ensure_initialized()
+
+	terrain = TerrCls.new()
+	var map_meta: Dictionary = {}
+	if not _map_path.is_empty():
+		var load_res: Dictionary = terrain.load_map(_map_path)
+		if bool(load_res.get("ok", false)):
+			map_meta = load_res.get("map", {})
+
+	var wz_auth: float = float(terrain.water_level_q10) / 1024.0
+	env = rig.enable_environment({"water_level_z": wz_auth, "water_reflections": true, "grass": true, "grass_density": 0.65, "particles": true})
+	rig.attach_terrain(terrain)
+	fow = rig.enable_fog_of_war({"world_half_w": terrain.world_half_w, "world_half_d": terrain.world_half_d, "grid_size": 128})
+	if rig.has_method("enable_vfx"):
+		rig.enable_vfx()
+
+	move_child(rig, 0)
+	if sim == null:
+		sim = _RtsUnitSim.new()
+	var m_cfg: Dictionary = {}
+	if not f_arr.is_empty():
+		m_cfg["factions"] = f_arr
+	sim.init_sim(_sdk_dir, terrain, map_meta, m_cfg)
+	if sim.journal == null:
+		sim.journal = _RtsCommandJournal.new()
+	else:
+		sim.journal.clear()
+	sim.set_replay_mode(false)
+	sim.autopilot_enabled = autopilot_enabled
+
+	_init_asset_loader()
+	rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
+	if fow != null:
+		fow.reset_shroud()
+		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
+		fow.commit_texture(1.0)
+	if hud != null:
+		hud.rebind_rig(rig, terrain)
+		hud.update_hud_state(sim, autopilot_enabled)
+	if debug_overlay != null:
+		debug_overlay.bind_context(rig, sim, audio_bus)
 
 
 func set_autopilot_enabled(on: bool) -> void:
@@ -207,6 +390,8 @@ func _find_friendly_factory_uid() -> int:
 	for u in sim.units:
 		if not bool(u["alive"]) or int(u["faction"]) != 0 or not bool(u["is_static_building"]):
 			continue
+		if str(u.get("role", "factory")) != "factory":
+			continue
 		var uid_i: int = int(u["uid"])
 		if bool(u["selected"]):
 			return uid_i
@@ -224,13 +409,15 @@ func _issue_unit_order_at_q10(cmd_type: int, x_q10: int, y_q10: int) -> bool:
 	return bool(sim.apply_command(_RtsCommandJournal.make_command(sim.sim_tick + 1, 0, cmd_type, args)))
 
 
-func _on_hud_queue_unit(asset_id: String) -> void:
-	if sim == null or not UNIT_CODE_BY_ASSET.has(asset_id):
+func _on_hud_queue_unit(asset_or_spec_id: String) -> void:
+	if sim == null or sim.faction_db == null:
+		return
+	var ucode: int = sim.faction_db.get_unit_code_by_spec_or_asset(sim.get_faction_archetype(0), asset_or_spec_id)
+	if ucode < 0:
 		return
 	var fac_uid: int = _find_friendly_factory_uid()
 	if fac_uid < 0:
 		return
-	var ucode: int = int(UNIT_CODE_BY_ASSET[asset_id])
 	sim.apply_command(_RtsCommandJournal.make_command(
 		sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([fac_uid, ucode])
 	))
@@ -260,6 +447,29 @@ func _on_hud_tactical_order(order_name: String) -> void:
 				sim.apply_command(_RtsCommandJournal.make_command(
 					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_HOLD_FIRE, args_h
 				))
+
+
+func _on_hud_ability_requested() -> void:
+	if sim == null or sim.faction_db == null:
+		return
+	for u in sim.units:
+		if not bool(u["alive"]) or not bool(u["selected"]) or int(u["faction"]) != 0:
+			continue
+		var ab_id: String = str(u.get("ability_id", ""))
+		if ab_id.is_empty() or int(u.get("ability_cd_ticks", 0)) > 0:
+			continue
+		var ab_spec: Dictionary = sim.faction_db.get_ability_spec(ab_id)
+		var ab_r: int = int(ab_spec.get("range_q10", 0))
+		var tx_q10: int = int(u["x_q10"])
+		var ty_q10: int = int(u["y_q10"])
+		if ab_r > 0:
+			tx_q10 = int(round(_cursor_world_vs.x * 1024.0))
+			ty_q10 = int(round(_cursor_world_vs.y * 1024.0))
+		if sim.apply_command(_RtsCommandJournal.make_command(
+			sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_USE_ABILITY,
+			PackedInt64Array([int(u["uid"]), tx_q10, ty_q10])
+		)):
+			return
 
 
 func save_snapshot_and_journal() -> Dictionary:
@@ -314,6 +524,7 @@ func _post_restore_or_restart_sync(replay_carves: bool, saved_wet_mask: PackedBy
 		for ch in sim.carve_history:
 			var cid: String = str(ch.get("entity_id", ""))
 			if ent_by_id.has(cid):
+				_ensure_asset_registered(str(ent_by_id[cid].get("asset_id", "")))
 				var cpos := Vector3(
 					float(int(ch["x_q10"])) / 1024.0,
 					float(int(ch["y_q10"])) / 1024.0,
@@ -377,7 +588,13 @@ func _restart_match() -> void:
 		if terrain.get("wet_mask") is PackedByteArray:
 			saved_wet = (terrain.get("wet_mask") as PackedByteArray).duplicate()
 		if sim != null:
-			sim.init_sim(_sdk_dir, terrain, lr.get("map", {}))
+			var m_cfg_r: Dictionary = {}
+			if not match_factions.is_empty():
+				var f_arr_r: Array[String] = []
+				for f_id in match_factions:
+					f_arr_r.append(str(f_id))
+				m_cfg_r["factions"] = f_arr_r
+			sim.init_sim(_sdk_dir, terrain, lr.get("map", {}), m_cfg_r)
 			if sim.journal == null:
 				sim.journal = _RtsCommandJournal.new()
 			else:
@@ -418,6 +635,11 @@ func _process(delta: float) -> void:
 		return
 	var inv_q10: float = 1.0 / 1024.0
 	_last_entities = sim.build_batch_entities()
+	if asset_loader != null:
+		asset_loader.call("update_tech_staging", sim)
+		asset_loader.call("step_streaming_budget", 2)
+		for ent_reg in _last_entities:
+			_ensure_asset_registered(str(ent_reg.get("asset_id", "")))
 
 	# Rebind active destructible clones so carved volumes remain visible across frames!
 	var dm = rig.get("_destructible")
@@ -428,24 +650,29 @@ func _process(delta: float) -> void:
 				ent["base_asset_id"] = ent["asset_id"]
 				ent["asset_id"] = "__destr_" + cid_r
 
-	# Push FOW-tagged continuous tread/downdraft emitters strictly on render thread
-	if env != null:
+	# Push FOW-tagged continuous tread/downdraft emitters strictly on render thread (data-driven via part_rig)
+	if env != null and sim.faction_db != null:
 		for u in sim.units:
 			if not bool(u["alive"]) or bool(u["is_static_building"]):
 				continue
 			var team_s: String = str(u["team"])
 			if int(u["faction"]) != 0 and not sim.is_world_visible_q10(0, int(u["x_q10"]), int(u["y_q10"])):
 				continue
+			var rig_e: Dictionary = sim.faction_db.get_part_rig(str(u["asset_id"]))
+			if not rig_e.has("env_emitter_type"):
+				continue
+			var etype: int = int(rig_e["env_emitter_type"])
+			var erad: float = float(int(rig_e.get("env_emitter_radius_q10", 9216))) * inv_q10
 			var p3 := Vector3(float(int(u["x_q10"])) * inv_q10, float(int(u["y_q10"])) * inv_q10, float(int(u["z_q10"])) * inv_q10)
-			if str(u["asset_id"]) == "gunship":
+			if etype == 2:
 				env.call("push_emitter", {
 					"id": str(u["id"]) + "_dw", "pos_vs": Vector3(p3.x, p3.y, 0.0),
-					"radius": 36.0, "dir_xy": Vector2.ZERO, "strength": 1.0, "type": 2, "fow_team": team_s,
+					"radius": erad, "dir_xy": Vector2.ZERO, "strength": 1.0, "type": 2, "fow_team": team_s,
 				})
-			elif str(u["asset_id"]) == "grizzly" and (int(u["vx_q10"]) != 0 or int(u["vy_q10"]) != 0) and int(u["layer_id"]) == 0:
+			elif etype == 0 and (int(u["vx_q10"]) != 0 or int(u["vy_q10"]) != 0) and int(u["layer_id"]) == 0:
 				env.call("push_emitter", {
 					"id": str(u["id"]) + "_tr", "pos_vs": p3,
-					"radius": 9.0, "dir_xy": Vector2(float(int(u["vx_q10"])), float(int(u["vy_q10"]))).normalized(),
+					"radius": erad, "dir_xy": Vector2(float(int(u["vx_q10"])), float(int(u["vy_q10"]))).normalized(),
 					"strength": 1.0, "type": 0, "fow_team": team_s,
 				})
 
@@ -456,6 +683,7 @@ func _process(delta: float) -> void:
 		if kind == "fire" and vfx_dir != null:
 			var snap: Dictionary = ev["shooter_snapshot"]
 			var aid_s: String = str(snap.get("asset_id", ""))
+			_ensure_asset_registered(aid_s)
 			var sock: Dictionary = rig.batch.get_socket_world_vs(aid_s, snap, str(ev.get("socket_id", "muzzle_0")))
 			var start_vs: Vector3 = sock.get("world_pos_vs", snap.get("pos_vs", Vector3.ZERO))
 			var end_vs := Vector3(float(int(ev["end_x_q10"])) * inv_q10, float(int(ev["end_y_q10"])) * inv_q10, float(int(ev["end_z_q10"])) * inv_q10)
@@ -474,6 +702,26 @@ func _process(delta: float) -> void:
 					"radius": _clamp_light_radius_to_fow(p_sw, 36.0),
 					"ttl": 0.24,
 				})
+		elif kind == "projectile_trail" and vfx_dir != null:
+			var px_q10: int = int(ev["x_q10"]); var py_q10: int = int(ev["y_q10"])
+			if int(ev.get("faction", 0)) == 0 or sim.is_world_visible_q10(0, px_q10, py_q10):
+				var p_cur := Vector3(float(px_q10) * inv_q10, float(py_q10) * inv_q10, float(int(ev["z_q10"])) * inv_q10)
+				var p_prev := Vector3(float(int(ev["prev_x_q10"])) * inv_q10, float(int(ev["prev_y_q10"])) * inv_q10, float(int(ev["prev_z_q10"])) * inv_q10)
+				var p_col := Color(1.0, 0.72, 0.24) if int(ev.get("proj_kind", 1)) == 1 else Color(0.92, 0.96, 1.0)
+				vfx_dir.call("spawn_beam", p_prev, p_cur, p_col, 2.0, 2.0, 0.09, 6.0)
+		elif kind in ["emp_pulse", "overcharge", "repair_pulse", "smoke_screen"] and vfx_dir != null:
+			var ax_q10: int = int(ev["x_q10"]); var ay_q10: int = int(ev["y_q10"])
+			if int(ev.get("faction", 0)) == 0 or sim.is_world_visible_q10(0, ax_q10, ay_q10):
+				var p_ab := Vector3(float(ax_q10) * inv_q10, float(ay_q10) * inv_q10, float(int(ev["z_q10"])) * inv_q10)
+				var rad_ab: float = float(int(ev.get("radius_q10", 65536))) * inv_q10
+				if kind == "smoke_screen":
+					vfx_dir.call("spawn_smoke_plume", p_ab, rad_ab, Color(0.46, 0.49, 0.54), 1.6, 0.76)
+				elif kind == "emp_pulse":
+					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.26, 0.84, 1.0), 1.8, 0.45, 11.0)
+				elif kind == "overcharge":
+					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(1.0, 0.76, 0.22), 1.7, 0.40, 10.0)
+				else:
+					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.28, 0.96, 0.56), 1.5, 0.42, 8.0)
 
 	for cev in sim.drain_pending_carve_events():
 		var cid: String = str(cev["entity_id"])
@@ -500,8 +748,12 @@ func _process(delta: float) -> void:
 					env.call("spawn_particles", {"count": 14, "pos_vs": ep + Vector3(0, 0, 3), "speed": 32.0, "spread_z": 30.0, "life": 1.0, "size": 2, "emissive_spark": true, "color": Color(1.0, 0.72, 0.24)})
 			elif ek == "tank_wreck":
 				if env.has_method("spawn_detached_part"):
+					var wreck_aid: String = str(eev.get("asset_id", "grizzly"))
+					_ensure_asset_registered(wreck_aid)
 					env.call("spawn_detached_part", {
-						"id": str(eev["id"]) + "_turret_debris", "asset_id": "grizzly", "part_id": "grizzly-turret",
+						"id": str(eev["id"]) + "_turret_debris",
+						"asset_id": wreck_aid,
+						"part_id": str(eev.get("part_id", "grizzly-turret")),
 						"pos_vs": ep + Vector3(0, 0, 8), "vel_vs": Vector3(14.0, -10.0, 32.0), "ang_vel_vs": Vector3(3.0, -2.0, 2.5),
 						"damage_level": 1.0, "register_cover_on_rest": false,
 					})
@@ -515,7 +767,6 @@ func _process(delta: float) -> void:
 		var gy_snap: int = int(floor(_cursor_world_vs.y / 16.0)) * 16 - 48
 		var grid_o := Vector2(float(gx_snap), float(gy_snap))
 		var mask_bits := PackedInt32Array([0, 0, 0, 0])
-		var all_ok: bool = true
 		for gy in range(6):
 			for gx in range(6):
 				var cx_q10: int = (gx_snap + gx * 16 + 8) << 10
@@ -523,13 +774,16 @@ func _process(delta: float) -> void:
 				if sim.is_build_cell_valid_q10(cx_q10, cy_q10):
 					var bi: int = gy * 6 + gx
 					mask_bits[bi >> 5] |= (1 << (bi & 31))
-				else:
-					all_ok = false
 		rig.set_build_grid(grid_o, 6, 6, 16.0, mask_bits)
 		var bp_x: int = (gx_snap + 48) << 10
 		var bp_y: int = (gy_snap + 48) << 10
+		var bp_spec: Dictionary = sim.faction_db.get_building_spec_by_code(sim.get_faction_archetype(0), _selected_build_code) if sim.faction_db != null else {}
+		var bp_half: int = int(bp_spec.get("footprint_half_q10", 40960))
+		var all_ok: bool = sim.is_build_footprint_valid_q10(bp_x, bp_y, bp_half)
+		var bp_aid: String = str(bp_spec.get("asset_id", "power_factory"))
+		_ensure_asset_registered(bp_aid)
 		_last_entities.append({
-			"id": "__blueprint_preview", "asset_id": "power_factory",
+			"id": "__blueprint_preview", "asset_id": bp_aid,
 			"pos_vs": Vector3(float(bp_x) * inv_q10, float(bp_y) * inv_q10, float(sim.flow.sample_terrain_z_q10(bp_x, bp_y)) * inv_q10),
 			"quat_vs": Quaternion.IDENTITY, "scale": 0.65, "blueprint_mode": "valid" if all_ok else "invalid",
 		})
@@ -594,6 +848,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			_on_hud_tactical_order("stop")
 		elif ke.keycode == KEY_H:
 			_on_hud_tactical_order("hold_fire")
+		elif ke.keycode == KEY_Q:
+			_on_hud_ability_requested()
 		elif ke.keycode == KEY_F8:
 			set_autopilot_enabled(not autopilot_enabled)
 		elif ke.keycode == KEY_F5 and not ke.shift_pressed:
@@ -619,7 +875,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				var bx_q10: int = int(floor(g_b.x / 16.0)) * 16384
 				var by_q10: int = int(floor(g_b.y / 16.0)) * 16384
 				if sim.apply_command(_RtsCommandJournal.make_command(
-					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([0, bx_q10, by_q10])
+					sim.sim_tick + 1, 0, _RtsCommandJournal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([_selected_build_code, bx_q10, by_q10])
 				)):
 					_build_mode = false
 					if hud != null:
@@ -700,11 +956,13 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif _dragging_box:
 			hud.show_box_select = true
 			hud.box_select_rect = Rect2(_drag_start, event.position - _drag_start)
-		if _build_mode:
-			_cursor_world_vs = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
+		_cursor_world_vs = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
 
 
 func _exit_tree() -> void:
+	if asset_loader != null:
+		asset_loader.call("clear")
+		asset_loader = null
 	if rig != null and is_instance_valid(rig):
 		var dm = rig.get("_destructible")
 		if dm != null:

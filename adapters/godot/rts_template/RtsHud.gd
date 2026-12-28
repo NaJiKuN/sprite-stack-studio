@@ -8,6 +8,8 @@ signal build_mode_toggled(active: bool)
 signal queue_unit_requested(asset_id: String)
 signal autopilot_toggled(enabled: bool)
 signal tactical_order_requested(order_name: String)
+signal building_code_selected(bcode: int)
+signal ability_requested()
 
 var rig: Control = null
 var terrain: MeshInstance3D = null
@@ -22,6 +24,7 @@ var _economy_label: Label = null
 var _queue_label: Label = null
 var _build_btn: Button = null
 var _autopilot_btn: Button = null
+var _ability_btn: Button = null
 var _queue_bar: HBoxContainer = null
 var _minimap_sz: int = 136
 
@@ -30,8 +33,15 @@ var _mm_units: Array[Dictionary] = []
 var _mm_nodes: Array[Dictionary] = []
 var _mm_autopilot: bool = false
 var _mm_credits: int = 0
+var _mm_power_gen: int = 0
+var _mm_power_drain: int = 0
+var _mm_low_power: bool = false
+var _mm_tier: int = 1
+var _mm_radar_online: bool = true
+var _mm_arch_id: String = ""
 var _mm_queue_text: String = "Queue: idle"
 var _mm_dragging: bool = false
+var _queue_buttons: Array[Dictionary] = []
 
 
 class _MinimapOverlay:
@@ -52,7 +62,7 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 
 	_status_label = Label.new()
 	_status_label.position = Vector2(14.0, 10.0)
-	_status_label.text = "VoxelStack RTS (v1.5.3) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | B: Build | F5/F9: Save/Load | F8: Autopilot"
+	_status_label.text = "VoxelStack RTS (v1.5.4) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | F5/F9: Save/Load | F8: Autopilot"
 	add_child(_status_label)
 
 	_economy_label = Label.new()
@@ -76,6 +86,12 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 		autopilot_toggled.emit(on)
 	)
 	add_child(_autopilot_btn)
+
+	_ability_btn = Button.new()
+	_ability_btn.text = "Ability (Q)"
+	_ability_btn.position = Vector2(262.0, 56.0)
+	_ability_btn.pressed.connect(func() -> void: ability_requested.emit())
+	add_child(_ability_btn)
 
 	# Compact bottom-left factory queue & tactical order strip
 	var bottom_box := VBoxContainer.new()
@@ -130,13 +146,20 @@ func setup_hud(p_rig: Control, p_terrain: MeshInstance3D) -> void:
 	refresh_minimap()
 
 
+func _format_economy_text() -> String:
+	var p_state: String = "LOW POWER" if _mm_low_power else "OK"
+	if _mm_arch_id.is_empty() or _mm_arch_id == "legacy_skirmish":
+		return "Credits: %d | Power: +%d/-%d (%s) | Autopilot: %s" % [_mm_credits, _mm_power_gen, _mm_power_drain, p_state, "ON" if _mm_autopilot else "OFF"]
+	return "Credits: %d | Power: +%d/-%d (%s) | Tier %d | Autopilot: %s" % [_mm_credits, _mm_power_gen, _mm_power_drain, p_state, _mm_tier, "ON" if _mm_autopilot else "OFF"]
+
+
 func set_autopilot_enabled(on: bool) -> void:
 	_mm_autopilot = on
 	if _autopilot_btn != null:
 		_autopilot_btn.set_pressed_no_signal(on)
 		_autopilot_btn.text = "Autopilot (F8): %s" % ("ON" if on else "OFF")
 	if _economy_label != null:
-		_economy_label.text = "Credits: %d | Autopilot: %s" % [_mm_credits, "ON" if _mm_autopilot else "OFF"]
+		_economy_label.text = _format_economy_text()
 
 
 func set_build_mode(on: bool) -> void:
@@ -145,7 +168,7 @@ func set_build_mode(on: bool) -> void:
 
 
 func refresh_minimap() -> void:
-	if _minimap_rect == null or terrain == null or not terrain.has_method("generate_minimap_image"):
+	if _minimap_rect == null or terrain == null or not is_instance_valid(terrain) or not terrain.has_method("generate_minimap_image"):
 		return
 	var img: Image = terrain.call("generate_minimap_image", 128)
 	if img != null and not img.is_empty():
@@ -154,15 +177,66 @@ func refresh_minimap() -> void:
 		_minimap_overlay.queue_redraw()
 
 
+func rebind_rig(p_rig: Control, p_terrain: MeshInstance3D) -> void:
+	rig = p_rig
+	terrain = p_terrain
+	_hud_units.clear()
+	_mm_arch_id = ""
+	if is_instance_valid(terrain):
+		refresh_minimap()
+	queue_redraw()
+	if _minimap_overlay != null:
+		_minimap_overlay.queue_redraw()
+
+
+func _rebuild_queue_buttons_for_faction(sim: RefCounted, arch_id: String) -> void:
+	if _queue_bar == null or sim == null or sim.get("faction_db") == null:
+		return
+	for child in _queue_bar.get_children():
+		child.queue_free()
+	_queue_buttons.clear()
+	var u_defs: Array = sim.faction_db.get_faction_units(arch_id)
+	for ud in u_defs:
+		var sid: String = str(ud["spec_id"])
+		var btn := Button.new()
+		btn.text = "+%s" % str(ud.get("display_name", sid))
+		btn.pressed.connect(func() -> void: queue_unit_requested.emit(sid))
+		_queue_bar.add_child(btn)
+		_queue_buttons.append({"btn": btn, "prereq_tags": ud.get("prereq_tags", [])})
+
+
 func update_hud_state(sim: RefCounted, autopilot_on: bool = false) -> void:
 	if sim == null:
 		return
 	var cred_raw = sim.get("credits_i64")
 	if (cred_raw is PackedInt64Array or cred_raw is Array) and cred_raw.size() >= 1:
 		_mm_credits = int(cred_raw[0])
+	var pg_raw = sim.get("power_gen_i64")
+	var pd_raw = sim.get("power_drain_i64")
+	var lp_raw = sim.get("low_power_u8")
+	var tr_raw = sim.get("tech_tier")
+	if (pg_raw is PackedInt64Array or pg_raw is Array) and pg_raw.size() >= 1:
+		_mm_power_gen = int(pg_raw[0])
+	if (pd_raw is PackedInt64Array or pd_raw is Array) and pd_raw.size() >= 1:
+		_mm_power_drain = int(pd_raw[0])
+	if (lp_raw is PackedByteArray or lp_raw is Array) and lp_raw.size() >= 1:
+		_mm_low_power = int(lp_raw[0]) != 0
+	if (tr_raw is PackedInt32Array or tr_raw is Array) and tr_raw.size() >= 1:
+		_mm_tier = int(tr_raw[0])
+	_mm_radar_online = bool(sim.call("faction_has_radar", 0)) if sim.has_method("faction_has_radar") else true
+	if sim.has_method("get_faction_archetype"):
+		var cur_arch: String = str(sim.call("get_faction_archetype", 0))
+		if cur_arch != _mm_arch_id:
+			_mm_arch_id = cur_arch
+			_rebuild_queue_buttons_for_faction(sim, cur_arch)
+	for qb in _queue_buttons:
+		var b: Button = qb["btn"]
+		if b != null and is_instance_valid(b) and sim.has_method("has_faction_prereqs"):
+			b.disabled = not bool(sim.call("has_faction_prereqs", 0, qb["prereq_tags"]))
+
 	_mm_autopilot = autopilot_on
 	if _economy_label != null:
-		_economy_label.text = "Credits: %d | Autopilot: %s" % [_mm_credits, "ON" if _mm_autopilot else "OFF"]
+		_economy_label.text = _format_economy_text()
 	if _autopilot_btn != null:
 		_autopilot_btn.set_pressed_no_signal(_mm_autopilot)
 		_autopilot_btn.text = "Autopilot (F8): %s" % ("ON" if _mm_autopilot else "OFF")
@@ -195,10 +269,10 @@ func update_hud_state(sim: RefCounted, autopilot_on: bool = false) -> void:
 				"faction": fac,
 				"building": bool(u.get("is_static_building", false)),
 			})
-			if fac == 0 and bool(u.get("is_static_building", false)):
+			if fac == 0 and bool(u.get("is_static_building", false)) and str(u.get("role", "factory")) == "factory":
 				var bq = u.get("build_queue")
 				if bq is Array and not bq.is_empty():
-					var prog: int = int(u.get("build_progress_ticks", 0))
+					var prog: int = int(u.get("build_progress_ticks", 0)) >> 1
 					q_summary = "Factory Queue (%d/5): %s [%dt]" % [bq.size(), ", ".join(PackedStringArray(bq)), prog]
 	_mm_queue_text = q_summary
 	if _queue_label != null:
@@ -215,7 +289,7 @@ func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = 
 		elif match_state == "defeat":
 			_status_label.text = "DEFEAT! Press R to Restart"
 		else:
-			_status_label.text = "VoxelStack RTS (v1.5.3) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | B: Build | F5/F9: Save/Load | F8: Autopilot"
+			_status_label.text = "VoxelStack RTS (v1.5.4) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | F5/F9: Save/Load | F8: Autopilot"
 	queue_redraw()
 	if _minimap_overlay != null:
 		_minimap_overlay.queue_redraw()
@@ -224,8 +298,8 @@ func update_hud_units(units_with_ents: Array[Dictionary], match_state: String = 
 func _emit_minimap_pos(lp: Vector2) -> void:
 	if _minimap_rect == null:
 		return
-	var hw: float = float(terrain.get("world_half_w")) if terrain != null else 512.0
-	var hd: float = float(terrain.get("world_half_d")) if terrain != null else 512.0
+	var hw: float = float(terrain.get("world_half_w")) if (terrain != null and is_instance_valid(terrain)) else 512.0
+	var hd: float = float(terrain.get("world_half_d")) if (terrain != null and is_instance_valid(terrain)) else 512.0
 	var u: float = clampf(lp.x / maxf(1.0, _minimap_rect.size.x), 0.0, 1.0)
 	var v: float = clampf(lp.y / maxf(1.0, _minimap_rect.size.y), 0.0, 1.0)
 	minimap_clicked_vs.emit(Vector2((u * 2.0 - 1.0) * hw, ((1.0 - v) * 2.0 - 1.0) * hd))
@@ -241,8 +315,8 @@ func _on_minimap_input(event: InputEvent) -> void:
 
 
 func _world_to_minimap(wx: float, wy: float, sz: Vector2) -> Vector2:
-	var hw: float = float(terrain.get("world_half_w")) if terrain != null else 512.0
-	var hd: float = float(terrain.get("world_half_d")) if terrain != null else 512.0
+	var hw: float = float(terrain.get("world_half_w")) if (terrain != null and is_instance_valid(terrain)) else 512.0
+	var hd: float = float(terrain.get("world_half_d")) if (terrain != null and is_instance_valid(terrain)) else 512.0
 	var u: float = clampf((wx / maxf(1.0, hw)) * 0.5 + 0.5, 0.0, 1.0)
 	var v: float = clampf(1.0 - ((wy / maxf(1.0, hd)) * 0.5 + 0.5), 0.0, 1.0)
 	return Vector2(u * sz.x, v * sz.y)
@@ -256,10 +330,17 @@ func _draw_minimap_overlay(ov: Control) -> void:
 		var p: Vector2 = _world_to_minimap(float(rn["x"]), float(rn["y"]), sz)
 		ov.draw_rect(Rect2(p - Vector2(2.0, 2.0), Vector2(4.0, 4.0)), Color(1.0, 0.84, 0.20, 0.95), true)
 	for mu in _mm_units:
+		var mf: int = int(mu["faction"])
+		if mf != 0 and not _mm_radar_online:
+			continue
 		var p: Vector2 = _world_to_minimap(float(mu["x"]), float(mu["y"]), sz)
-		var col: Color = Color(0.26, 0.72, 1.0, 0.98) if int(mu["faction"]) == 0 else Color(0.98, 0.30, 0.24, 0.98)
+		var col: Color = Color(0.26, 0.72, 1.0, 0.98) if mf == 0 else (Color(0.98, 0.30, 0.24, 0.98) if mf == 1 else Color(0.94, 0.76, 0.18, 0.98))
 		var half_s: float = 2.5 if bool(mu["building"]) else 1.5
 		ov.draw_rect(Rect2(p - Vector2(half_s, half_s), Vector2(half_s * 2.0, half_s * 2.0)), col, true)
+
+	if not _mm_radar_online:
+		ov.draw_rect(Rect2(Vector2.ZERO, sz), Color(0.06, 0.04, 0.04, 0.42), true)
+		ov.draw_rect(Rect2(Vector2(4.0, sz.y * 0.5 - 10.0), Vector2(sz.x - 8.0, 20.0)), Color(0.55, 0.10, 0.08, 0.85), true)
 
 	if rig != null and is_instance_valid(rig) and rig.has_method("get_world_view_size"):
 		var cc_raw = rig.get("cam_center_vs")
@@ -275,7 +356,7 @@ func _draw_minimap_overlay(ov: Control) -> void:
 
 
 func _draw() -> void:
-	if rig == null:
+	if rig == null or not is_instance_valid(rig):
 		return
 	for item in _hud_units:
 		var ent: Dictionary = item["ent"]

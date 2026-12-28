@@ -10,6 +10,36 @@ extends Node2D
 
 const EPS: float = 1e-6
 
+enum RenderMode {
+	LEGACY_PER_SLICE = 0,
+	SINGLE_QUAD_FAST = 1,
+}
+
+@export_enum("LegacyPerSlice:0", "SingleQuadFast:1") var render_mode: int = RenderMode.LEGACY_PER_SLICE:
+	set(value):
+		var nv: int = RenderMode.SINGLE_QUAD_FAST if value == RenderMode.SINGLE_QUAD_FAST else RenderMode.LEGACY_PER_SLICE
+		if render_mode == nv:
+			return
+		render_mode = nv
+		_mark_dirty()
+
+@export_range(1, 8, 1) var z_stride: int = 1:
+	set(value):
+		var nv: int = clampi(value, 1, 8)
+		if z_stride == nv:
+			return
+		z_stride = nv
+		_mark_dirty()
+
+@export_range(0.0, 1.0, 0.05) var self_shadow_strength: float = 0.0:
+	set(value):
+		var nv: float = clampf(value, 0.0, 1.0)
+		if absf(self_shadow_strength - nv) <= 1e-5:
+			return
+		self_shadow_strength = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
 @export_file("*.json") var manifest_path: String = "":
 	set(value):
 		if manifest_path == value:
@@ -232,6 +262,7 @@ var _fire_cursor_by_key: Dictionary = {}
 
 # Rendering resources & pooled RenderingServer canvas items
 var _shader: Shader = null
+var _fast_shader: Shader = null
 var _shadow_shader: Shader = null
 var _shadow_material: ShaderMaterial = null
 var _empty_tex: ImageTexture = null
@@ -246,6 +277,14 @@ var _external_outline_parent_rid: RID
 var _external_shadow_parent_rid: RID
 var _external_eff_scale: float = 1.0
 var _has_active_shadow: bool = false
+
+# Persistent batch-ID encoding state (survives _clear_loaded_asset() / load_manifest())
+var _batch_encode_id_alpha: bool = false
+var _batch_unit_id_5b: int = 0
+
+# Dirty-pose CPU sleep signature
+var _pose_sig_i64: int = 0
+var _has_pose_sig: bool = false
 
 var _outline_viewport: SubViewport = null
 var _outline_vp_root: Node2D = null
@@ -321,6 +360,20 @@ func _process(delta: float) -> void:
 	_sync_process()
 
 
+func set_render_mode(mode: int) -> void:
+	render_mode = mode
+
+
+func set_batch_id_encoding(encode_alpha: bool, uid_5b: int) -> void:
+	var clamped_uid: int = clampi(uid_5b, 0, 30)
+	if _batch_encode_id_alpha == encode_alpha and _batch_unit_id_5b == clamped_uid:
+		return
+	_batch_encode_id_alpha = encode_alpha
+	_batch_unit_id_5b = clamped_uid
+	_has_pose_sig = false
+	_update_part_shader_uniforms()
+
+
 func _mark_dirty() -> void:
 	_dirty = true
 	if is_inside_tree():
@@ -382,6 +435,7 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 	_external_outline_parent_rid = RID()
 	_external_shadow_parent_rid = RID()
 	_external_eff_scale = 1.0
+	_has_pose_sig = false
 
 	if rebuild_standalone and is_inside_tree() and not is_queued_for_deletion():
 		_ensure_render_scaffolding()
@@ -406,6 +460,11 @@ func _free_render_rids() -> void:
 	if _stack_root_rid.is_valid():
 		RenderingServer.free_rid(_stack_root_rid)
 		_stack_root_rid = RID()
+	_parts.clear()
+	_fast_shader = null
+	_shader = null
+	_shadow_shader = null
+	_shadow_material = null
 
 
 func _ensure_render_scaffolding() -> void:
@@ -416,6 +475,9 @@ func _ensure_render_scaffolding() -> void:
 
 	if _shader == null:
 		_shader = _load_stack_shader()
+
+	if _fast_shader == null:
+		_fast_shader = _load_fast_shader()
 
 	if _shadow_shader == null:
 		_shadow_shader = Shader.new()
@@ -483,6 +545,155 @@ func _load_stack_shader() -> Shader:
 	return null
 
 
+func _load_fast_shader() -> Shader:
+	var candidates: Array[String] = []
+	var script_obj: Script = get_script() as Script
+	if script_obj != null and not script_obj.resource_path.is_empty():
+		candidates.append(script_obj.resource_path.get_base_dir().path_join("sprite_stack_fast.gdshader"))
+	if not manifest_path.is_empty():
+		candidates.append(manifest_path.get_base_dir().path_join("godot/sprite_stack_fast.gdshader"))
+	candidates.append("res://adapters/godot/sprite_stack_fast.gdshader")
+	candidates.append("res://godot/sprite_stack_fast.gdshader")
+
+	for cand in candidates:
+		if ResourceLoader.exists(cand):
+			var res := ResourceLoader.load(cand)
+			if res is Shader:
+				return res
+		if FileAccess.file_exists(cand):
+			var code: String = FileAccess.get_file_as_string(cand)
+			if not code.is_empty():
+				var sh := Shader.new()
+				sh.code = code
+				return sh
+	return null
+
+
+static func _pack_12b(lo: int, hi: int) -> float:
+	var l_c: int = clampi(lo, 0, 4095)
+	var h_c: int = clampi(hi, 0, 4095)
+	return float(l_c | (h_c << 12))
+
+
+static func _build_slice_lut_tex(
+	sw: int,
+	sh: int,
+	fc: int,
+	spf: int,
+	atlas: Dictionary
+) -> ImageTexture:
+	var total: int = maxi(1, fc * spf)
+	var cols: int = int(atlas["cols"])
+	var origin_x: int = int(atlas["origin_x"])
+	var origin_y: int = int(atlas["origin_y"])
+	var stride_x: int = int(atlas["stride_x"])
+	var stride_y: int = int(atlas["stride_y"])
+	var tight_rects: Array = atlas.get("tight_rects", [])
+	var lut: PackedInt32Array = atlas.get("z_remap_lut", PackedInt32Array())
+
+	var src_xs := PackedInt32Array(); src_xs.resize(total)
+	var src_ys := PackedInt32Array(); src_ys.resize(total)
+	var tr_xs := PackedInt32Array(); tr_xs.resize(total)
+	var tr_ys := PackedInt32Array(); tr_ys.resize(total)
+	var tr_ws := PackedInt32Array(); tr_ws.resize(total)
+	var tr_hs := PackedInt32Array(); tr_hs.resize(total)
+	var empties := PackedByteArray(); empties.resize(total)
+
+	for aidx in range(total):
+		var phys_idx: int = lut[aidx] if (aidx < lut.size()) else aidx
+		var col: int = phys_idx % cols
+		var row: int = phys_idx / cols
+		src_xs[aidx] = origin_x + col * stride_x
+		src_ys[aidx] = origin_y + row * stride_y
+		var tx: int = 0
+		var ty: int = 0
+		var tw: int = sw
+		var th: int = sh
+		if phys_idx >= 0 and phys_idx < tight_rects.size():
+			var tr: Vector4i = tight_rects[phys_idx]
+			tx = tr.x
+			ty = tr.y
+			tw = tr.z
+			th = tr.w
+		tr_xs[aidx] = tx
+		tr_ys[aidx] = ty
+		tr_ws[aidx] = maxi(0, tw)
+		tr_hs[aidx] = maxi(0, th)
+		empties[aidx] = 1 if (tw <= 0 or th <= 0) else 0
+
+	var img := Image.create(total, 1, false, Image.FORMAT_RGBAF)
+	for f in range(maxi(1, fc)):
+		var base_idx: int = f * spf
+		var prev_run: int = 0
+		for lz in range(spf):
+			var idx: int = base_idx + lz
+			if idx >= total:
+				break
+			var is_emp: int = empties[idx]
+			var run_len: int = 1
+			if lz > 0:
+				var prev: int = idx - 1
+				if is_emp != 0 and empties[prev] != 0:
+					run_len = mini(4095, prev_run + 1)
+				elif (
+					is_emp == 0 and empties[prev] == 0
+					and tr_xs[idx] == tr_xs[prev] and tr_ys[idx] == tr_ys[prev]
+					and tr_ws[idx] == tr_ws[prev] and tr_hs[idx] == tr_hs[prev]
+				):
+					run_len = mini(4095, prev_run + 1)
+			prev_run = run_len
+			img.set_pixel(idx, 0, Color(
+				_pack_12b(src_xs[idx], src_ys[idx]),
+				_pack_12b(tr_xs[idx], tr_ys[idx]),
+				_pack_12b(tr_ws[idx], tr_hs[idx]),
+				_pack_12b(run_len, is_emp)
+			))
+	return ImageTexture.create_from_image(img)
+
+
+static func compute_quad_bounds_for_part(
+	sw: int,
+	sh: int,
+	piv: Vector2,
+	world_pos: Vector2,
+	sr_eff: float,
+	squash_y: float,
+	z0_e: int,
+	z1_e: int,
+	native_eff_step: float,
+	world_dz_per_slice: float,
+	restack_mul: float,
+	k_x: float,
+	k_y: float,
+	kin_pad_x: float = 0.0,
+	kin_pad_y: float = 0.0,
+	margin: float = 2.0
+) -> Dictionary:
+	var corner_r: float = Vector2(maxf(piv.x, float(sw) - piv.x), maxf(piv.y, float(sh) - piv.y)).length() * sr_eff
+	var part_r: float = world_pos.length() + corner_r
+	var half_w: float = ceilf(part_r + kin_pad_x) + margin
+	var down_h: float = ceilf(part_r * squash_y + maxf(0.0, float(-z0_e)) * native_eff_step + kin_pad_y) + margin
+	var up_h: float = ceilf(part_r * squash_y + maxf(0.0, float(maxi(0, z1_e - 1))) * native_eff_step + kin_pad_y) + margin
+	var max_z_abs: float = maxf(absf(float(z0_e)), float(maxi(0, z1_e - 1)))
+	var max_z_phys: float = max_z_abs * world_dz_per_slice * restack_mul
+	var sh_pad: float = max_z_phys * sqrt(k_x * k_x + k_y * k_y)
+	var main_rect := Rect2(-half_w, -up_h, 2.0 * half_w, up_h + down_h)
+	var sh_rect := Rect2(
+		-(half_w + sh_pad),
+		-(down_h + sh_pad * squash_y),
+		2.0 * (half_w + sh_pad),
+		2.0 * (down_h + sh_pad * squash_y)
+	)
+	return {
+		"half_w": half_w,
+		"up_h": up_h,
+		"down_h": down_h,
+		"sh_pad": sh_pad,
+		"main_rect": main_rect,
+		"shadow_rect": sh_rect,
+	}
+
+
 func _load_texture_path(img_path: String) -> Texture2D:
 	if img_path.is_empty():
 		return null
@@ -519,6 +730,7 @@ func _clear_loaded_asset() -> void:
 	_palette_rgb = PackedVector3Array()
 	_palette_oklab = PackedVector3Array()
 	_has_active_shadow = false
+	_has_pose_sig = false
 	_hide_unused_rids(0, 0)
 	if _oval_shadow_rid.is_valid():
 		RenderingServer.canvas_item_clear(_oval_shadow_rid)
@@ -772,6 +984,54 @@ func load_manifest(path: String) -> Error:
 					else:
 						tight_rects.append(Vector4i(0, 0, sw, sh))
 
+			var z_remap_lut := PackedInt32Array()
+			var raw_lut: Variant = atlas_dict.get("z_remap_lut", [])
+			if typeof(raw_lut) == TYPE_ARRAY:
+				for lut_item in (raw_lut as Array):
+					z_remap_lut.append(int(lut_item))
+
+			var atlas_meta: Dictionary = {
+				"layout": str(atlas_dict.get("layout", "grid")),
+				"cols": cols,
+				"rows": rows,
+				"width": tex_w,
+				"height": tex_h,
+				"cell_padding": pad,
+				"stride_x": stride_x,
+				"stride_y": stride_y,
+				"origin_x": origin.x,
+				"origin_y": origin.y,
+				"tight_rects": tight_rects,
+				"z_remap_lut": z_remap_lut,
+			}
+			var slice_lut_tex: ImageTexture = _build_slice_lut_tex(sw, sh, fc, spf, atlas_meta)
+
+			# Allocate TWO independent ShaderMaterials per part for SingleQuadFast:
+			# fast_material (shadow_only_pass=false permanently) and
+			# fast_shadow_material (shadow_only_pass=true permanently).
+			var fast_mat := ShaderMaterial.new()
+			var fast_sh_mat := ShaderMaterial.new()
+			if _fast_shader != null:
+				fast_mat.shader = _fast_shader
+				fast_sh_mat.shader = _fast_shader
+			for fm in [fast_mat, fast_sh_mat]:
+				fm.set_shader_parameter("color_tex", color_tex if color_tex != null else _empty_tex)
+				fm.set_shader_parameter("normal_tex", normal_tex if normal_tex != null else _empty_tex)
+				fm.set_shader_parameter("emissive_tex", emissive_tex if emissive_tex != null else _empty_tex)
+				fm.set_shader_parameter("team_tex", team_tex if team_tex != null else _empty_tex)
+				fm.set_shader_parameter("slice_lut_tex", slice_lut_tex)
+				fm.set_shader_parameter("lut_count", maxi(1, fc * spf))
+				fm.set_shader_parameter("slice_size", Vector2(float(sw), float(sh)))
+				fm.set_shader_parameter("pivot_xy", Vector2(
+					float(piv_arr[0]) if piv_arr.size() > 0 else sw * 0.5,
+					float(piv_arr[1]) if piv_arr.size() > 1 else sh * 0.5
+				))
+				fm.set_shader_parameter("is_multimesh_swarm", false)
+			fast_mat.set_shader_parameter("shadow_only_pass", false)
+			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
+			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
+			fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
+
 			var part_entry: Dictionary = {
 				"id": pid,
 				"name": str(p.get("name", pid)),
@@ -809,24 +1069,15 @@ func load_manifest(path: String) -> Error:
 					float(att_arr[1]) if att_arr.size() > 1 else 0.0
 				),
 				"recoil": _normalize_recoil_spec(p.get("recoil", null)),
-				"atlas": {
-					"layout": str(atlas_dict.get("layout", "grid")),
-					"cols": cols,
-					"rows": rows,
-					"width": tex_w,
-					"height": tex_h,
-					"cell_padding": pad,
-					"stride_x": stride_x,
-					"stride_y": stride_y,
-					"origin_x": origin.x,
-					"origin_y": origin.y,
-					"tight_rects": tight_rects,
-				},
+				"atlas": atlas_meta,
+				"slice_lut_tex": slice_lut_tex,
 				"color_tex": color_tex,
 				"normal_tex": normal_tex,
 				"emissive_tex": emissive_tex,
 				"team_tex": team_tex,
 				"material": mat,
+				"fast_material": fast_mat,
+				"fast_shadow_material": fast_sh_mat,
 			}
 			_parts.append(part_entry)
 			_part_visibility[pid] = true
@@ -1062,29 +1313,65 @@ func _update_part_shader_uniforms() -> void:
 	var sun_v: Vector3 = _compute_sun_dir()
 	var flip_y: bool = _normal_convention == "directx"
 	var team_v := Vector3(team_color.r, team_color.g, team_color.b)
+	var sh_rgb := Vector3(shadow_color.r, shadow_color.g, shadow_color.b)
 	var pal_count: int = mini(64, _palette_rgb.size())
 	var pal_active: bool = palette_lock_override and pal_count >= 2
 
 	for p in _parts:
+		var use_ns: bool = dynamic_sun and p["normal_tex"] != null
+		var use_tc: bool = use_team_color and p["team_tex"] != null
+		var use_em: bool = p["emissive_tex"] != null
+
 		var mat: ShaderMaterial = p["material"]
-		if mat == null:
-			continue
-		mat.set_shader_parameter("use_normal_sun", dynamic_sun and p["normal_tex"] != null)
-		mat.set_shader_parameter("flip_normal_y", flip_y)
-		mat.set_shader_parameter("sun_dir", sun_v)
-		mat.set_shader_parameter("use_team_color", use_team_color and p["team_tex"] != null)
-		mat.set_shader_parameter("team_rgb", team_v)
-		mat.set_shader_parameter("use_emissive", p["emissive_tex"] != null)
-		mat.set_shader_parameter("emissive_boost", 0.34)
-		mat.set_shader_parameter("palette_lock_enabled", pal_active)
-		mat.set_shader_parameter("palette_count", pal_count)
-		if pal_count > 0:
-			mat.set_shader_parameter("palette_rgb", _palette_rgb)
-			mat.set_shader_parameter("palette_oklab", _palette_oklab)
-		mat.set_shader_parameter("outline_mode", 0)
-		mat.set_shader_parameter("cell_uv_bounds", Vector4(0.0, 0.0, 1.0, 1.0))
-		mat.set_shader_parameter("shading_bands", shading_bands)
-		mat.set_shader_parameter("hue_shift_strength", hue_shift_strength)
+		if mat != null:
+			mat.set_shader_parameter("use_normal_sun", use_ns)
+			mat.set_shader_parameter("flip_normal_y", flip_y)
+			mat.set_shader_parameter("sun_dir", sun_v)
+			mat.set_shader_parameter("use_team_color", use_tc)
+			mat.set_shader_parameter("team_rgb", team_v)
+			mat.set_shader_parameter("use_emissive", use_em)
+			mat.set_shader_parameter("emissive_boost", 0.34)
+			mat.set_shader_parameter("palette_lock_enabled", pal_active)
+			mat.set_shader_parameter("palette_count", pal_count)
+			if pal_count > 0:
+				mat.set_shader_parameter("palette_rgb", _palette_rgb)
+				mat.set_shader_parameter("palette_oklab", _palette_oklab)
+			mat.set_shader_parameter("outline_mode", 0)
+			mat.set_shader_parameter("cell_uv_bounds", Vector4(0.0, 0.0, 1.0, 1.0))
+			mat.set_shader_parameter("shading_bands", shading_bands)
+			mat.set_shader_parameter("hue_shift_strength", hue_shift_strength)
+
+		var fast_mat: ShaderMaterial = p.get("fast_material", null)
+		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+		for fm in [fast_mat, fast_sh_mat]:
+			if fm == null:
+				continue
+			fm.set_shader_parameter("use_normal_sun", use_ns)
+			fm.set_shader_parameter("flip_normal_y", flip_y)
+			fm.set_shader_parameter("sun_dir", sun_v)
+			fm.set_shader_parameter("self_shadow_strength", self_shadow_strength)
+			fm.set_shader_parameter("use_team_color", use_tc)
+			fm.set_shader_parameter("team_rgb", team_v)
+			fm.set_shader_parameter("use_emissive", use_em)
+			fm.set_shader_parameter("emissive_boost", 0.34)
+			fm.set_shader_parameter("palette_lock_enabled", pal_active)
+			fm.set_shader_parameter("palette_count", pal_count)
+			if pal_count > 0:
+				fm.set_shader_parameter("palette_rgb", _palette_rgb)
+				fm.set_shader_parameter("palette_oklab", _palette_oklab)
+			fm.set_shader_parameter("shading_bands", shading_bands)
+			fm.set_shader_parameter("hue_shift_strength", hue_shift_strength)
+			fm.set_shader_parameter("shadow_rgb", sh_rgb)
+			fm.set_shader_parameter("z_stride", z_stride)
+		if fast_mat != null:
+			# Unconditionally apply persistent batch-ID encoding state (survives load_manifest())
+			fast_mat.set_shader_parameter("shadow_only_pass", false)
+			fast_mat.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
+			fast_mat.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
+		if fast_sh_mat != null:
+			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
+			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
+			fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
 
 
 func _resolve_world_dz_per_slice() -> float:
@@ -1386,6 +1673,19 @@ func _sort_entries_ancestor_aware(entries: Array[Dictionary], resolved_by_id: Di
 		for j in range(i + 1, n):
 			var ei: Dictionary = entries[i]
 			var ej: Dictionary = entries[j]
+			var zi0: int = int(ei["eff_z_offset"])
+			var zi1: int = zi0 + int(ei["slices_per_frame"])
+			var zj0: int = int(ej["eff_z_offset"])
+			var zj1: int = zj0 + int(ej["slices_per_frame"])
+			# Z-Disjoint Dominance: strictly lower Z-range part always draws before strictly higher part
+			if zi1 <= zj0:
+				adj[i].append(j)
+				in_deg[j] += 1
+				continue
+			if zj1 <= zi0:
+				adj[j].append(i)
+				in_deg[i] += 1
+				continue
 			var id_i: String = str(ei["part"]["id"])
 			var id_j: String = str(ej["part"]["id"])
 			if _is_ancestor(id_i, id_j, resolved_by_id):
@@ -1527,17 +1827,19 @@ func _ensure_outline_pipeline(buf_w: int, buf_h: int, buf_cx: int, buf_cy: int) 
 
 
 static func _resolve_slice_rects(p: Dictionary, atlas: Dictionary, atlas_idx: int) -> Array[Rect2]:
+	var lut: PackedInt32Array = atlas.get("z_remap_lut", PackedInt32Array())
+	var phys_idx: int = lut[atlas_idx] if (atlas_idx >= 0 and atlas_idx < lut.size()) else atlas_idx
 	var cols: int = int(atlas["cols"])
-	var col: int = atlas_idx % cols
-	var row: int = atlas_idx / cols
+	var col: int = phys_idx % cols
+	var row: int = phys_idx / cols
 	var cell_x: int = int(atlas["origin_x"]) + col * int(atlas["stride_x"])
 	var cell_y: int = int(atlas["origin_y"]) + row * int(atlas["stride_y"])
 	var sw: int = int(p["slice_w"])
 	var sh: int = int(p["slice_h"])
 	var piv: Vector2 = p["pivot_xy"]
 	var tight_rects: Array = atlas.get("tight_rects", [])
-	if atlas_idx >= 0 and atlas_idx < tight_rects.size():
-		var tr: Vector4i = tight_rects[atlas_idx]
+	if phys_idx >= 0 and phys_idx < tight_rects.size():
+		var tr: Vector4i = tight_rects[phys_idx]
 		if tr.z <= 0 or tr.w <= 0:
 			return []
 		return [
@@ -1581,10 +1883,33 @@ func _compute_scatter_slice(z: int, part_idx: int, z0_phys: float) -> Vector4:
 	return Vector4(cos(ang) * spd * t_eff, sin(ang) * spd * t_eff, dz_cur, vrot * t_eff)
 
 
+func _compute_pose_sig() -> int:
+	var h: int = 1469598103934665603
+	var state: Array = [
+		render_mode, z_stride, yaw_deg, pitch_deg, pixel_scale, z_scale,
+		restack_spacing, slice_spread, z_cutaway, z_clip, shadow_mode, shadow_color,
+		sun_az_deg, sun_elev_deg, dynamic_sun, use_team_color, team_color,
+		turret_angle_deg, outline_mode, outline_color, yaw_snap_steps,
+		slice_shear_xy, squash_stretch, phase_lag_wave, phase_lag_amp, phase_lag_freq,
+		current_clip, shading_bands, hue_shift_strength, palette_lock_override,
+		self_shadow_strength, _anim_time, _clip_time, _wave_time,
+		_ripple_active, _ripple_elapsed, _scatter_active, _scatter_time,
+		_external_eff_scale, _external_outline_parent_rid.get_id(),
+		_external_shadow_parent_rid.get_id(), _batch_encode_id_alpha, _batch_unit_id_5b,
+	]
+	h = hash([h, state, _recoil_by_part, _part_visibility, _part_angles])
+	return h
+
+
 func _render_stack() -> void:
 	_dirty = false
 	if not is_inside_tree() or _parts.is_empty():
 		return
+	var pose_sig: int = _compute_pose_sig()
+	if _has_pose_sig and pose_sig == _pose_sig_i64:
+		return
+	_pose_sig_i64 = pose_sig
+	_has_pose_sig = true
 	_ensure_render_scaffolding()
 
 	var yaw_rad: float = _effective_yaw_rad()
@@ -1663,9 +1988,24 @@ func _render_stack() -> void:
 	else:
 		draw_max_z = maxi(min_z + 1, draw_max_z)
 
+	var use_fast_quad: bool = (
+		render_mode == RenderMode.SINGLE_QUAD_FAST
+		and _fast_shader != null
+		and not _scatter_active
+	)
+
 	# 1. Ground Shadow Pass (Projected via CanvasGroup or Shared Batch ShadowGroup, Oval, or Off)
 	var used_shadows: int = 0
 	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001)
+	var throw_v: Dictionary = compute_shadow_throw_vector()
+	var k_x: float = float(throw_v["kX"])
+	var k_y: float = float(throw_v["kY"])
+	var sh_rgb_v := Vector3(shadow_color.r, shadow_color.g, shadow_color.b)
+	var restack_mul: float = restack_spacing * slice_spread * sq_s
+	var z_phys_step: float = world_dz_per_slice * restack_mul
+	var kin_pad_x: float = absf(slice_shear_xy.x) + wave_amp + (_ripple_amp if _ripple_active else 0.0)
+	var kin_pad_y: float = absf(slice_shear_xy.y) + wave_amp * 0.4 + (_ripple_amp if _ripple_active else 0.0)
+
 	if _shadow_group != null or _external_shadow_parent_rid.is_valid():
 		var batched_sh: bool = _external_shadow_parent_rid.is_valid()
 		var sh_parent: RID = _shadow_root_rid if batched_sh else _shadow_group.get_canvas_item()
@@ -1704,20 +2044,62 @@ func _render_stack() -> void:
 				pts.append(Vector2(rx_p, ry_p + 2.0 * pixel_scale * 0.5))
 			var solid_sh := Color(shadow_color.r, shadow_color.g, shadow_color.b, 1.0)
 			RenderingServer.canvas_item_add_polygon(_oval_shadow_rid, pts, PackedColorArray([solid_sh]))
+		elif use_fast_quad:
+			if not batched_sh and _shadow_group != null:
+				_shadow_group.visible = true
+				_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_color.a)
+			if _oval_shadow_rid.is_valid():
+				RenderingServer.canvas_item_set_visible(_oval_shadow_rid, false)
+			for entry in part_cache:
+				var p: Dictionary = entry["part"]
+				var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+				if fast_sh_mat == null:
+					continue
+				var eff_z_off: int = int(entry["eff_z_offset"])
+				var spf: int = int(entry["slices_per_frame"])
+				var z0_e: int = maxi(min_z, eff_z_off)
+				var z1_e: int = mini(draw_max_z, eff_z_off + spf)
+				if z1_e <= z0_e:
+					continue
+				var sr_eff: float = float(entry["scale_ratio"]) * sq_xy_mul
+				var bounds: Dictionary = compute_quad_bounds_for_part(
+					int(p["slice_w"]),
+					int(p["slice_h"]),
+					p["pivot_xy"],
+					Vector2(float(entry["world_x"]), float(entry["world_y"])),
+					sr_eff,
+					squash_y,
+					z0_e,
+					z1_e,
+					native_eff_step,
+					world_dz_per_slice,
+					restack_mul,
+					k_x,
+					k_y,
+					kin_pad_x,
+					kin_pad_y
+				)
+				var sh_rect: Rect2 = bounds["shadow_rect"]
+				_sync_fast_part_uniforms(
+					fast_sh_mat, entry, yaw_rad, squash_y, sr_eff,
+					native_eff_step, z_phys_step, min_z, draw_max_z, dyn_max_z,
+					wave_amp, k_x, k_y, sh_rgb_v, true
+				)
+				var s_rid: RID = _acquire_shadow_rid(used_shadows, sh_parent)
+				used_shadows += 1
+				RenderingServer.canvas_item_set_material(s_rid, fast_sh_mat.get_rid())
+				RenderingServer.canvas_item_set_transform(s_rid, Transform2D(0.0, Vector2(pixel_scale, pixel_scale), 0.0, Vector2.ZERO))
+				RenderingServer.canvas_item_add_texture_rect(s_rid, sh_rect, (p["color_tex"] as Texture2D).get_rid())
 		else:
 			if not batched_sh and _shadow_group != null:
 				_shadow_group.visible = true
 				_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_color.a)
 			if _oval_shadow_rid.is_valid():
 				RenderingServer.canvas_item_set_visible(_oval_shadow_rid, false)
-			_shadow_material.set_shader_parameter("shadow_rgb", Vector3(shadow_color.r, shadow_color.g, shadow_color.b))
-
-			var throw_v: Dictionary = compute_shadow_throw_vector()
-			var k_x: float = float(throw_v["kX"])
-			var k_y: float = float(throw_v["kY"])
+			_shadow_material.set_shader_parameter("shadow_rgb", sh_rgb_v)
 
 			for z in range(min_z, draw_max_z):
-				var z_phys_base: float = float(z) * world_dz_per_slice * restack_spacing * slice_spread * sq_s
+				var z_phys_base: float = float(z) * z_phys_step
 				var kin_off: Vector2 = _compute_kinetic_layer(z, min_z, dyn_max_z, wave_amp)
 				for entry_idx in range(part_cache.size()):
 					var entry: Dictionary = part_cache[entry_idx]
@@ -1788,14 +2170,14 @@ func _render_stack() -> void:
 			var corner_r: float = Vector2(maxf(piv.x, sw_f - piv.x), maxf(piv.y, sh_f - piv.y)).length() * float(entry["scale_ratio"])
 			var total_r: float = Vector2(float(entry["world_x"]), float(entry["world_y"])).length() + corner_r
 			max_r = maxf(max_r, total_r)
-		var kin_pad_x: float = absf(slice_shear_xy.x) + wave_amp + (_ripple_amp if _ripple_active else 0.0) + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
-		var kin_pad_y: float = absf(slice_shear_xy.y) + wave_amp * 0.4 + (_ripple_amp if _ripple_active else 0.0) + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
+		var out_kin_pad_x: float = kin_pad_x + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
+		var out_kin_pad_y: float = kin_pad_y + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
 		var xy_pad_mul: float = maxf(1.0, sq_xy_mul)
 		var margin: int = 6
-		var half_w: int = int(ceilf(max_r * xy_pad_mul + kin_pad_x)) + margin
-		var down_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + maxf(0.0, float(-min_z)) * native_eff_step + kin_pad_y)) + margin
+		var half_w: int = int(ceilf(max_r * xy_pad_mul + out_kin_pad_x)) + margin
+		var down_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + maxf(0.0, float(-min_z)) * native_eff_step + out_kin_pad_y)) + margin
 		var stack_span: float = maxf(0.0, float(draw_max_z - 1) * native_eff_step) * maxf(1.0, sq_s) + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
-		var up_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + stack_span + kin_pad_y)) + margin
+		var up_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + stack_span + out_kin_pad_y)) + margin
 		_ensure_outline_pipeline(half_w * 2, up_h + down_h, half_w, up_h)
 		draw_scale = 1.0
 		stack_parent = _outline_vp_root.get_canvas_item()
@@ -1811,69 +2193,161 @@ func _render_stack() -> void:
 	var sub_draws: int = 1 if _scatter_active else (clampi(int(ceilf(sub_fill_span / 0.85)), 1, max_sub_draws) if sub_fill_span > 0.001 else 1)
 
 	var used_slices: int = 0
-	for z in range(min_z, draw_max_z):
-		var z_y_base: float = float(z) * native_eff_step
-		var z0_phys: float = float(z) * world_dz_per_slice * restack_spacing * slice_spread * sq_s
-		var kin_off: Vector2 = _compute_kinetic_layer(z, min_z, dyn_max_z, wave_amp)
-		for entry_idx in range(part_cache.size()):
-			var entry: Dictionary = part_cache[entry_idx]
+	if use_fast_quad:
+		for entry in part_cache:
 			var p: Dictionary = entry["part"]
-			var local_z: int = z - int(entry["eff_z_offset"])
+			var fast_mat: ShaderMaterial = p.get("fast_material", null)
+			if fast_mat == null:
+				continue
+			var eff_z_off: int = int(entry["eff_z_offset"])
 			var spf: int = int(entry["slices_per_frame"])
-			if local_z < 0 or local_z >= spf:
+			var z0_e: int = maxi(min_z, eff_z_off)
+			var z1_e: int = mini(draw_max_z, eff_z_off + spf)
+			if z1_e <= z0_e:
 				continue
-
-			var atlas_idx: int = int(entry["frame_idx"]) * spf + local_z
-			var rects: Array[Rect2] = _resolve_slice_rects(p, p["atlas"], atlas_idx)
-			if rects.is_empty():
-				continue
-			var src_rect: Rect2 = rects[0]
-			var dst_rect: Rect2 = rects[1]
-
-			var sc_dx: float = 0.0
-			var sc_dy: float = 0.0
-			var sc_drot: float = 0.0
-			var z_y: float = z_y_base
-			if _scatter_active:
-				var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z0_phys)
-				sc_dx = sc_v.x
-				sc_dy = sc_v.y
-				z_y = sc_v.z * cos_p
-				sc_drot = sc_v.w
-
-			var draw_x: float = roundf(float(entry["rx"]) + kin_off.x + sc_dx)
-			var by_base: float = float(entry["ry"]) * squash_y + kin_off.y + sc_dy * squash_y
-			var last_draw_y: float = INF
-
-			for s in range(sub_draws):
-				var sub_offset: float = (float(s) / float(sub_draws)) * sub_fill_span
-				var draw_y: float = roundf(by_base - z_y - sub_offset)
-				if draw_y == last_draw_y:
+			var sr_eff: float = float(entry["scale_ratio"]) * sq_xy_mul
+			var bounds: Dictionary = compute_quad_bounds_for_part(
+				int(p["slice_w"]),
+				int(p["slice_h"]),
+				p["pivot_xy"],
+				Vector2(float(entry["world_x"]), float(entry["world_y"])),
+				sr_eff,
+				squash_y,
+				z0_e,
+				z1_e,
+				native_eff_step,
+				world_dz_per_slice,
+				restack_mul,
+				k_x,
+				k_y,
+				kin_pad_x,
+				kin_pad_y
+			)
+			var main_rect: Rect2 = bounds["main_rect"]
+			_sync_fast_part_uniforms(
+				fast_mat, entry, yaw_rad, squash_y, sr_eff,
+				native_eff_step, z_phys_step, min_z, draw_max_z, dyn_max_z,
+				wave_amp, k_x, k_y, sh_rgb_v, false
+			)
+			var rid: RID = _acquire_slice_rid(used_slices, _stack_root_rid)
+			used_slices += 1
+			RenderingServer.canvas_item_set_material(rid, fast_mat.get_rid())
+			RenderingServer.canvas_item_set_transform(rid, Transform2D(0.0, Vector2(draw_scale, draw_scale), 0.0, Vector2.ZERO))
+			RenderingServer.canvas_item_add_texture_rect(rid, main_rect, (p["color_tex"] as Texture2D).get_rid())
+	else:
+		for z in range(min_z, draw_max_z):
+			var z_y_base: float = float(z) * native_eff_step
+			var z0_phys: float = float(z) * z_phys_step
+			var kin_off: Vector2 = _compute_kinetic_layer(z, min_z, dyn_max_z, wave_amp)
+			for entry_idx in range(part_cache.size()):
+				var entry: Dictionary = part_cache[entry_idx]
+				var p: Dictionary = entry["part"]
+				var local_z: int = z - int(entry["eff_z_offset"])
+				var spf: int = int(entry["slices_per_frame"])
+				if local_z < 0 or local_z >= spf:
 					continue
-				last_draw_y = draw_y
 
-				var rid: RID = _acquire_slice_rid(used_slices, _stack_root_rid)
-				used_slices += 1
-				RenderingServer.canvas_item_set_material(rid, (p["material"] as ShaderMaterial).get_rid())
-				RenderingServer.canvas_item_set_transform(
-					rid,
-					_make_slice_xform(
-						draw_x,
-						draw_y,
-						draw_scale,
-						squash_y,
-						float(entry["angle"]) + sc_drot,
-						float(entry["scale_ratio"]) * sq_xy_mul
+				var atlas_idx: int = int(entry["frame_idx"]) * spf + local_z
+				var rects: Array[Rect2] = _resolve_slice_rects(p, p["atlas"], atlas_idx)
+				if rects.is_empty():
+					continue
+				var src_rect: Rect2 = rects[0]
+				var dst_rect: Rect2 = rects[1]
+
+				var sc_dx: float = 0.0
+				var sc_dy: float = 0.0
+				var sc_drot: float = 0.0
+				var z_y: float = z_y_base
+				if _scatter_active:
+					var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z0_phys)
+					sc_dx = sc_v.x
+					sc_dy = sc_v.y
+					z_y = sc_v.z * cos_p
+					sc_drot = sc_v.w
+
+				var draw_x: float = roundf(float(entry["rx"]) + kin_off.x + sc_dx)
+				var by_base: float = float(entry["ry"]) * squash_y + kin_off.y + sc_dy * squash_y
+				var last_draw_y: float = INF
+
+				for s in range(sub_draws):
+					var sub_offset: float = (float(s) / float(sub_draws)) * sub_fill_span
+					var draw_y: float = roundf(by_base - z_y - sub_offset)
+					if draw_y == last_draw_y:
+						continue
+					last_draw_y = draw_y
+
+					var rid: RID = _acquire_slice_rid(used_slices, _stack_root_rid)
+					used_slices += 1
+					RenderingServer.canvas_item_set_material(rid, (p["material"] as ShaderMaterial).get_rid())
+					RenderingServer.canvas_item_set_transform(
+						rid,
+						_make_slice_xform(
+							draw_x,
+							draw_y,
+							draw_scale,
+							squash_y,
+							float(entry["angle"]) + sc_drot,
+							float(entry["scale_ratio"]) * sq_xy_mul
+						)
 					)
-				)
-				RenderingServer.canvas_item_add_texture_rect_region(
-					rid,
-					dst_rect,
-					(p["color_tex"] as Texture2D).get_rid(),
-					src_rect
-				)
+					RenderingServer.canvas_item_add_texture_rect_region(
+						rid,
+						dst_rect,
+						(p["color_tex"] as Texture2D).get_rid(),
+						src_rect
+					)
 
 	_hide_unused_rids(used_slices, used_shadows)
+
+
+func _sync_fast_part_uniforms(
+	fm: ShaderMaterial,
+	entry: Dictionary,
+	yaw_rad: float,
+	squash_y: float,
+	sr_eff: float,
+	native_eff_step: float,
+	z_phys_step: float,
+	min_z: int,
+	draw_max_z: int,
+	dyn_max_z: int,
+	wave_amp: float,
+	k_x: float,
+	k_y: float,
+	sh_rgb_v: Vector3,
+	is_shadow_pass: bool
+) -> void:
+	fm.set_shader_parameter("part_world_xy", Vector2(float(entry["world_x"]), float(entry["world_y"])))
+	fm.set_shader_parameter("part_rx_ry", Vector2(float(entry["rx"]), float(entry["ry"])))
+	fm.set_shader_parameter("part_angle", float(entry["angle"]))
+	fm.set_shader_parameter("part_world_yaw", float(entry["world_yaw"]))
+	fm.set_shader_parameter("view_yaw", yaw_rad)
+	fm.set_shader_parameter("sr_eff", sr_eff)
+	fm.set_shader_parameter("squash_y", squash_y)
+	fm.set_shader_parameter("native_eff_step", native_eff_step)
+	fm.set_shader_parameter("z_phys_step", z_phys_step)
+	fm.set_shader_parameter("min_z", min_z)
+	fm.set_shader_parameter("draw_max_z", draw_max_z)
+	fm.set_shader_parameter("dyn_max_z", dyn_max_z)
+	fm.set_shader_parameter("eff_z_offset", int(entry["eff_z_offset"]))
+	fm.set_shader_parameter("frame_idx", int(entry["frame_idx"]))
+	fm.set_shader_parameter("slices_per_frame", int(entry["slices_per_frame"]))
+	fm.set_shader_parameter("z_stride", z_stride)
+	fm.set_shader_parameter("slice_shear_xy", slice_shear_xy)
+	fm.set_shader_parameter("wave_amp", wave_amp)
+	fm.set_shader_parameter("wave_time", _wave_time)
+	fm.set_shader_parameter("wave_freq", phase_lag_freq)
+	fm.set_shader_parameter("ripple_dir", _ripple_dir)
+	fm.set_shader_parameter("ripple_amp", _ripple_amp if _ripple_active else 0.0)
+	fm.set_shader_parameter("ripple_freq", _ripple_freq)
+	fm.set_shader_parameter("ripple_elapsed", _ripple_elapsed)
+	fm.set_shader_parameter("ripple_duration", _ripple_duration)
+	fm.set_shader_parameter("shadow_k", Vector2(k_x, k_y))
+	fm.set_shader_parameter("shadow_rgb", sh_rgb_v)
+	fm.set_shader_parameter("shadow_only_pass", is_shadow_pass)
+	if not is_shadow_pass:
+		fm.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
+		fm.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
 
 
 func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -> Dictionary:

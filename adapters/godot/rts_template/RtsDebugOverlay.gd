@@ -128,10 +128,10 @@ func _on_screen(p: Vector2, vp_sz: Vector2) -> bool:
 
 
 func _draw() -> void:
-	if not visible or active_layers == 0 or rig == null or sim == null:
+	if not visible or active_layers == 0 or not is_instance_valid(rig) or sim == null or not is_instance_valid(sim):
 		return
 	var flow: RefCounted = sim.get("flow")
-	if flow == null:
+	if flow == null or not is_instance_valid(flow):
 		return
 	var vp_sz: Vector2 = size if size.x > 1.0 else Vector2(1280.0, 720.0)
 	var font: Font = ThemeDB.fallback_font
@@ -367,8 +367,9 @@ func _draw_metrics_panel(_flow: RefCounted, vp_sz: Vector2, font: Font) -> void:
 			else:
 				alive_1 += 1
 
-	var aud_played: int = int(audio_bus.get("played_count")) if audio_bus != null else 0
-	var aud_muted: int = int(audio_bus.get("fow_muted_count")) if audio_bus != null else 0
+	var aud_ok: bool = audio_bus != null and is_instance_valid(audio_bus)
+	var aud_played: int = int(audio_bus.get("played_count")) if aud_ok else 0
+	var aud_muted: int = int(audio_bus.get("fow_muted_count")) if aud_ok else 0
 
 	var lines := [
 		"DEBUG [F1-F6] | Tick: %d" % tick_i,

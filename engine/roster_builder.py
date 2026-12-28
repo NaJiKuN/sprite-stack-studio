@@ -48,8 +48,62 @@ MAX_IMPOSTOR_SUPER_BLOCKS = 64  # 4 pages * 16 SB/page
 MAX_SHADOW_SUPER_BLOCKS = 16    # 1 page  * 16 SB/page (max_pages = 1!)
 MAX_ATLAS_CELL_INNER_PX = 254   # 256 - 2 * GUTTER_PX
 
+VALID_BUDGET_MODES: tuple[str, ...] = ("auto", "all_facings", "match_partitioned")
+MATCH_MANIFESTS_DIRNAME = "match_manifests"
+MATCH_MANIFEST_SCHEMA = "vsmatchmanifest/1"
+MAX_VRAM_BYTES_1V1 = 64 * 1024 * 1024      # 64 MB cap for 1v1 matchups
+MAX_VRAM_BYTES_3FFA = 96 * 1024 * 1024     # 96 MB cap for 3-FFA matchups
+IMPOSTOR_BYTES_PER_SB = SUPER_BLOCK_SIZE * SUPER_BLOCK_SIZE * 8  # 2x RGBA8_UNORM (Tex0 + Tex1)
+SHADOW_BYTES_PER_SB = SUPER_BLOCK_SIZE * SUPER_BLOCK_SIZE * 1    # R8_UNORM
+
 MIN_RIVAL_OKLAB_DE = 0.18
 MIN_TEAM_MASK_RATIO = 0.01
+
+
+def _diag(
+    code: str,
+    severity: str,
+    message: str,
+    part_id: str = "",
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a structured diagnostic dict for automated QA and LLM closed loops."""
+    d: dict[str, Any] = {
+        "code": str(code),
+        "severity": str(severity),
+        "part_id": str(part_id),
+        "message": str(message),
+    }
+    if extra:
+        d.update(extra)
+    return d
+
+
+def _estimate_decoded_gpu_bytes(dec: dict[str, Any]) -> int:
+    """Estimate exact GPU resident bytes for a decoded `.vsvox` (`grid_3d` + `skin_tex0/1`)."""
+    total = 0
+    for pt in dec.get("parts") or []:
+        gsz = pt.get("grid_size") or [0, 0, 0]
+        w, d, z = int(gsz[0]), int(gsz[1]), int(gsz[2])
+        fc = max(1, int(pt.get("frame_count", 1)))
+        gm = int(pt.get("grid_mode", 0))
+        bpp = 4 if gm == 1 else 2  # RGBA8 vs RG8
+        sc = int(pt.get("total_skin_count", pt.get("skin_count", 0)))
+        total += w * d * (z * fc) * bpp + sc * 8  # skin_tex0 (RGBA8) + skin_tex1 (RGBA8)
+    return int(total)
+
+
+def _resolve_budget_mode(budget_mode: str, manifest: dict[str, Any], units: list[dict[str, Any]], factions: list[dict[str, Any]]) -> str:
+    mode = str(budget_mode or "auto").strip().lower()
+    if mode == "auto":
+        mode = str(manifest.get("budget_mode", "auto")).strip().lower()
+    if mode not in VALID_BUDGET_MODES:
+        raise ValueError(f"Unsupported budget_mode '{mode}'. Expected one of {VALID_BUDGET_MODES}.")
+    if mode == "auto":
+        if len(units) > 24 or (len(factions) >= 3 and len(units) > 16):
+            return "match_partitioned"
+        return "all_facings"
+    return mode
 
 
 def select_slab_tier(cell_w: float, cell_h: float) -> int:
@@ -295,7 +349,15 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
     """Automated objective QA gate for a `.vsvox` asset (shared by `cli.py validate-asset` & `build-roster`)."""
     p = Path(path).expanduser().resolve()
     if not p.is_file():
-        return {"ok": False, "file": str(p), "role": str(role).lower(), "errors": [f"File not found: {p}"], "warnings": []}
+        msg = f"File not found: {p}"
+        return {
+            "ok": False,
+            "file": str(p),
+            "role": str(role).lower(),
+            "errors": [msg],
+            "warnings": [],
+            "diagnostics": [_diag("FILE_NOT_FOUND", "error", msg)],
+        }
 
     t0 = time.perf_counter()
     raw = p.read_bytes()
@@ -304,6 +366,16 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
 
     errors: list[str] = []
     warnings: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
+
+    def _add_err(code: str, msg: str, part_id: str = "", **extra: Any) -> None:
+        errors.append(msg)
+        diagnostics.append(_diag(code, "error", msg, part_id=part_id, **extra))
+
+    def _add_warn(code: str, msg: str, part_id: str = "", **extra: Any) -> None:
+        warnings.append(msg)
+        diagnostics.append(_diag(code, "warning", msg, part_id=part_id, **extra))
+
     role_l = str(role or "any").lower()
     parts = dec.get("parts") or []
     part_ids = [str(pt.get("id", pt.get("part_id", ""))) for pt in parts]
@@ -311,7 +383,7 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
     sockets = dec.get("sockets") or []
 
     if not parts:
-        errors.append("Asset contains 0 parts.")
+        _add_err("NO_PARTS", "Asset contains 0 parts.")
 
     total_skin = 0
     total_team_skin = 0
@@ -327,7 +399,7 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
     if mat_lut is not None:
         mat_lut_arr = np.asarray(mat_lut, dtype=np.float32)
         if mat_lut_arr.shape != (16, 4) or not np.isfinite(mat_lut_arr).all():
-            errors.append(f"Invalid material_lut shape/values: {mat_lut_arr.shape}.")
+            _add_err("INVALID_MATERIAL_LUT", f"Invalid material_lut shape/values: {mat_lut_arr.shape}.")
 
     for pt in parts:
         pid = str(pt.get("id", pt.get("part_id", "")))
@@ -337,18 +409,22 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
         max_frames = max(max_frames, fc)
         max_dim = max(max_dim, W, D, Z)
         if W < 1 or D < 1 or Z < 1 or max(W, D, Z) > 256:
-            errors.append(f"Part '{pid}' slab dimensions {[W, D, Z]} out of [1..256] bounds.")
+            _add_err("PART_DIMS_OUT_OF_RANGE", f"Part '{pid}' slab dimensions {[W, D, Z]} out of [1..256] bounds.", part_id=pid, dims=[W, D, Z])
         if Z * fc > int(engine_vsvox.MAX_STACKED_Z):
-            errors.append(
-                f"Part '{pid}' stacked height Z*frames={Z * fc} exceeds MAX_STACKED_Z={engine_vsvox.MAX_STACKED_Z}."
+            _add_err(
+                "PART_STACKED_Z_OVERFLOW",
+                f"Part '{pid}' stacked height Z*frames={Z * fc} exceeds MAX_STACKED_Z={engine_vsvox.MAX_STACKED_Z}.",
+                part_id=pid,
+                value=Z * fc,
+                limit=int(engine_vsvox.MAX_STACKED_Z),
             )
         if not occ.any():
-            errors.append(f"Part '{pid}' frame 0 occupancy is empty.")
+            _add_err("PART_EMPTY_OCC", f"Part '{pid}' frame 0 occupancy is empty.", part_id=pid)
 
         sc = int(pt.get("total_skin_count", pt.get("skin_count", 0)))
         total_skin += sc
         if sc > 58000:
-            errors.append(f"Part '{pid}' skin_count={sc} exceeds 58,000 RG8 budget.")
+            _add_err("PART_SKIN_BUDGET", f"Part '{pid}' skin_count={sc} exceeds 58,000 RG8 budget.", part_id=pid, value=sc, limit=58000)
         gm = int(pt.get("grid_mode", 0))
         if gm == 1:
             has_rgba8 = True
@@ -362,7 +438,7 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
         if s1.size > 0:
             mids = (s1[:, 3] >> 4).astype(np.int32)
             if bool(((mids < 0) | (mids > 15)).any()):
-                errors.append(f"Part '{pid}' contains out-of-range material_id outside 0..15.")
+                _add_err("INVALID_MATERIAL_ID", f"Part '{pid}' contains out-of-range material_id outside 0..15.", part_id=pid)
             material_ids_used.update(int(m) for m in np.unique(mids))
             # Exact channel layout from engine/vsvox.py:191: skin_tex1[:, 2] = (tm4 << 4) | em4
             tm4 = (s1[:, 2] >> 4).astype(np.uint8)
@@ -373,8 +449,12 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
             _, n_cc = engine_csg.label_connected_components_3d(occ, connectivity=26)
             if n_cc > 1:
                 flt += n_cc - 1
-                warnings.append(
-                    f"Part '{pid}' has {n_cc - 1} disconnected 26-connected component(s) on frame 0."
+                _add_warn(
+                    "FLOATING_COMPONENT",
+                    f"Part '{pid}' has {n_cc - 1} disconnected 26-connected component(s) on frame 0.",
+                    part_id=pid,
+                    frame_idx=0,
+                    disconnected_count=n_cc - 1,
                 )
         for fi_e, ef in enumerate(pt.get("extra_frames") or [], start=1):
             ef_occ = np.asarray(ef.get("occ"), dtype=bool)
@@ -382,8 +462,12 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
                 _, n_cc_e = engine_csg.label_connected_components_3d(ef_occ, connectivity=26)
                 if n_cc_e > 1:
                     flt += n_cc_e - 1
-                    warnings.append(
-                        f"Part '{pid}' has {n_cc_e - 1} disconnected 26-connected component(s) on frame {fi_e}."
+                    _add_warn(
+                        "FLOATING_COMPONENT",
+                        f"Part '{pid}' has {n_cc_e - 1} disconnected 26-connected component(s) on frame {fi_e}.",
+                        part_id=pid,
+                        frame_idx=fi_e,
+                        disconnected_count=n_cc_e - 1,
                     )
         floating_total += flt
         parts_report.append(
@@ -404,55 +488,70 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
         sid = str(s.get("id", "")).strip()
         spid = str(s.get("parent_id", "")).strip()
         if not sid:
-            errors.append(f"Socket[{si}] is missing non-empty 'id'.")
+            _add_err("SOCKET_MISSING_ID", f"Socket[{si}] is missing non-empty 'id'.", part_id=spid, socket_idx=si)
         elif sid in seen_sock_ids:
-            errors.append(f"Duplicate socket id '{sid}'.")
+            _add_err("SOCKET_DUPLICATE_ID", f"Duplicate socket id '{sid}'.", part_id=spid, socket_id=sid)
         seen_sock_ids.add(sid)
         if not spid or spid not in part_id_set:
-            errors.append(f"Socket '{sid or si}' references missing parent_id '{spid}' (valid: {part_ids}).")
+            _add_err(
+                "SOCKET_BAD_PARENT",
+                f"Socket '{sid or si}' references missing parent_id '{spid}' (valid: {part_ids}).",
+                part_id=spid,
+                socket_id=sid,
+            )
         skind = str(s.get("kind", "custom")).lower()
         if skind not in valid_kinds:
-            errors.append(f"Socket '{sid or si}' has invalid kind '{skind}'.")
+            _add_err("SOCKET_INVALID_KIND", f"Socket '{sid or si}' has invalid kind '{skind}'.", part_id=spid, socket_id=sid)
         off_xy = s.get("local_offset_px", [0.0, 0.0])
         if not isinstance(off_xy, (list, tuple)) or len(off_xy) < 2 or not all(
             np.isfinite(float(v)) for v in (off_xy[0], off_xy[1], s.get("local_z_px", 0.0), s.get("yaw_deg", 0.0))
         ):
-            errors.append(f"Socket '{sid or si}' has invalid/non-finite local offset or yaw.")
+            _add_err(
+                "SOCKET_INVALID_TRANSFORM",
+                f"Socket '{sid or si}' has invalid/non-finite local offset or yaw.",
+                part_id=spid,
+                socket_id=sid,
+            )
 
     for sd in dec.get("socket_deltas") or []:
         s_idx = int(sd.get("socket_idx", -1))
         f_idx = int(sd.get("frame_idx", -1))
         if s_idx < 0 or s_idx >= len(sockets):
-            errors.append(f"socket_delta references out-of-range socket_idx={s_idx}.")
+            _add_err("SOCKET_DELTA_OOB", f"socket_delta references out-of-range socket_idx={s_idx}.", socket_idx=s_idx)
         if f_idx < 0 or f_idx >= max_frames:
-            errors.append(f"socket_delta references out-of-range frame_idx={f_idx} (max_frames={max_frames}).")
+            _add_err(
+                "SOCKET_DELTA_FRAME_OOB",
+                f"socket_delta references out-of-range frame_idx={f_idx} (max_frames={max_frames}).",
+                frame_idx=f_idx,
+                limit=max_frames,
+            )
 
     if not bool(dec.get("has_precomputed_df", False)):
-        warnings.append("Asset was encoded without precomputed Chebyshev L-inf DF (re-encode with --precompute-df on).")
+        _add_warn("MISSING_PRECOMPUTED_DF", "Asset was encoded without precomputed Chebyshev L-inf DF (re-encode with --precompute-df on).")
 
     if total_skin > 58000 and role_l != "building":
-        errors.append(f"Asset total_skin={total_skin} exceeds 58,000 RG8 budget.")
+        _add_err("ASSET_SKIN_BUDGET", f"Asset total_skin={total_skin} exceeds 58,000 RG8 budget.", value=total_skin, limit=58000)
 
     if role_l == "infantry":
         if max_dim > 28:
-            errors.append(f"Infantry max_dim={max_dim} exceeds 28 vox (breaks 32 px Slab Tier 4x capacity!).")
+            _add_err("INFANTRY_MAX_DIM", f"Infantry max_dim={max_dim} exceeds 28 vox (breaks 32 px Slab Tier 4x capacity!).", value=max_dim, limit=28)
         if total_skin > 8000:
-            warnings.append(f"Infantry total_skin={total_skin} is high for 32px slab infantry (<=8000 recommended).")
+            _add_warn("INFANTRY_HIGH_SKIN", f"Infantry total_skin={total_skin} is high for 32px slab infantry (<=8000 recommended).", value=total_skin, limit=8000)
     elif role_l == "vehicle":
         if max_dim > 64:
-            errors.append(f"Vehicle max_dim={max_dim} exceeds 64 vox budget.")
+            _add_err("VEHICLE_MAX_DIM", f"Vehicle max_dim={max_dim} exceeds 64 vox budget.", value=max_dim, limit=64)
         if total_skin > 24000:
-            warnings.append(f"Vehicle total_skin={total_skin} exceeds 24,000 recommended budget.")
+            _add_warn("VEHICLE_HIGH_SKIN", f"Vehicle total_skin={total_skin} exceeds 24,000 recommended budget.", value=total_skin, limit=24000)
     elif role_l == "aircraft":
         if 1 not in caster_layers:
-            errors.append("Aircraft role requires at least one part with caster_layer_default == 1.")
+            _add_err("AIRCRAFT_MISSING_LAYER1", "Aircraft role requires at least one part with caster_layer_default == 1.")
         if not bool(dec.get("has_true_underside", False)):
-            warnings.append("Aircraft lacks has_true_underside=True (won't reflect in 8/9 water reflections!).")
+            _add_warn("AIRCRAFT_NO_UNDERSIDE", "Aircraft lacks has_true_underside=True (won't reflect in 8/9 water reflections!).")
     elif role_l == "building":
         if total_skin > 58000:
-            errors.append(f"Building total_skin={total_skin} exceeds RG8 58,000 skin budget (promotes to 2x VRAM RGBA8).")
+            _add_err("BUILDING_SKIN_BUDGET", f"Building total_skin={total_skin} exceeds RG8 58,000 skin budget (promotes to 2x VRAM RGBA8).", value=total_skin, limit=58000)
         if has_rgba8:
-            warnings.append("Building uses RGBA8 Grid3D instead of compact RG8.")
+            _add_warn("BUILDING_RGBA8", "Building uses RGBA8 Grid3D instead of compact RG8.")
 
     team_ratio = float(total_team_skin) / float(max(1, total_skin))
     return {
@@ -475,6 +574,7 @@ def validate_vsvox_file(path: str | Path, role: str = "any") -> dict[str, Any]:
         "parts": parts_report,
         "errors": errors,
         "warnings": warnings,
+        "diagnostics": diagnostics,
     }
 
 
@@ -531,7 +631,9 @@ def compute_asset_atlas_budget(
     has_anim_tlv = _decoded_has_anim_tlv(dec)
 
     sc = max(0.05, float(cfg.get("scale", 1.0)))
-    is_static = bool(cfg.get("is_static_building", False))
+    role_l = str(cfg.get("role", "")).strip().lower()
+    # Rotating turrets (`role == "turret"`) MUST use dynamic 48-facing budgeting to protect the 16 SB shadow atlas.
+    is_static = bool(cfg.get("is_static_building", False)) and (role_l != "turret")
     is_elastic = bool(cfg.get("is_elastic_prop", False) or float(cfg.get("elastic_flex", 0.0)) > 0.0)
     ent_cast_shadow = bool(cfg.get("cast_shadow", True))
     cast_shadow_parts = cfg.get("cast_shadow_parts") or {}
@@ -853,10 +955,215 @@ def _compile_unit_source(
     raise ValueError(f"Unsupported unit source_type '{src_type}' for unit '{asset_id}'")
 
 
+def _is_shared_faction(fid: str) -> bool:
+    return str(fid or "neutral").strip().lower() in ("neutral", "shared", "")
+
+
+def _collect_unlock_tiers_for_unit(u: dict[str, Any]) -> list[int]:
+    out: set[int] = set()
+    ut = u.get("unlocks_tier")
+    if ut is not None:
+        try:
+            ti = int(ut)
+            if ti in (2, 3):
+                out.add(ti)
+        except (TypeError, ValueError):
+            pass
+    for tag in u.get("unlocks_tags") or []:
+        tl = str(tag).strip().lower()
+        if tl in ("tech_t2", "tier2", "t2"):
+            out.add(2)
+        elif tl in ("tech_t3", "tier3", "t3"):
+            out.add(3)
+    role_l = str(u.get("role", "")).strip().lower()
+    if role_l == "tech" and not out:
+        tier_i = max(1, min(3, int(u.get("tier", 1))))
+        if tier_i in (2, 3):
+            out.add(tier_i)
+    return sorted(out)
+
+
+def _audit_matchup_phases(
+    factions: list[dict[str, Any]],
+    unit_budget_entries: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Audit all pairwise `1v1` matchups + `3-FFA` across `early` (T1), `mid` (T1-2), and `late` (T1-3)."""
+    fids = [str(f.get("id", "")).strip() for f in factions if str(f.get("id", "")).strip()]
+    matchups: list[tuple[str, list[str], int]] = []
+    for i in range(len(fids)):
+        for j in range(i + 1, len(fids)):
+            matchups.append((f"{fids[i]}_vs_{fids[j]}", [fids[i], fids[j]], MAX_VRAM_BYTES_1V1))
+    if len(fids) >= 3:
+        matchups.append((f"{len(fids)}ffa", list(fids[:3]), MAX_VRAM_BYTES_3FFA))
+    if not matchups:
+        return [], [], []
+
+    phases: list[tuple[str, int]] = [("early", 1), ("mid", 2), ("late", 3)]
+    results: list[dict[str, Any]] = []
+    errs: list[str] = []
+    warns: list[str] = []
+
+    for m_name, m_factions, vram_cap_bytes in matchups:
+        m_set = set(m_factions)
+        for phase_name, max_tier in phases:
+            imp_s: dict[int, int] = {t: 0 for t in SLAB_TIERS}
+            imp_p: dict[int, int] = {t: 0 for t in SLAB_TIERS}
+            shd_s: dict[int, int] = {t: 0 for t in SLAB_TIERS}
+            shd_p: dict[int, int] = {t: 0 for t in SLAB_TIERS}
+            asset_gpu_bytes = 0
+            asset_count = 0
+            for ent in unit_budget_entries:
+                efid = str(ent["faction"])
+                if not (_is_shared_faction(efid) or efid in m_set):
+                    continue
+                if int(ent["tier"]) > max_tier:
+                    continue
+                asset_count += 1
+                asset_gpu_bytes += int(ent["gpu_bytes"])
+                b = ent["budget"]
+                for t in SLAB_TIERS:
+                    imp_s[t] += b["imp_cells_steady"][t]
+                    imp_p[t] += b["imp_cells_peak"][t]
+                    shd_s[t] += b["shd_cells_steady"][t]
+                    shd_p[t] += b["shd_cells_peak"][t]
+
+            imp_sb_s, imp_tiers_s = _pack_tier_super_blocks(imp_s)
+            imp_sb_p, _ = _pack_tier_super_blocks(imp_p)
+            shd_sb_s, shd_tiers_s = _pack_tier_super_blocks(shd_s)
+            shd_sb_p, _ = _pack_tier_super_blocks(shd_p)
+            imp_atlas_bytes = imp_sb_s * IMPOSTOR_BYTES_PER_SB
+            shd_atlas_bytes = shd_sb_s * SHADOW_BYTES_PER_SB
+            total_vram_bytes = asset_gpu_bytes + imp_atlas_bytes + shd_atlas_bytes
+            vram_cap_mb = round(vram_cap_bytes / (1024.0 * 1024.0), 2)
+            total_vram_mb = round(total_vram_bytes / (1024.0 * 1024.0), 3)
+
+            m_errs: list[str] = []
+            if imp_sb_s > MAX_IMPOSTOR_SUPER_BLOCKS:
+                m_errs.append(
+                    f"Matchup '{m_name}' phase '{phase_name}': Impostor {imp_sb_s} SB > {MAX_IMPOSTOR_SUPER_BLOCKS} SB cap."
+                )
+            if shd_sb_s > MAX_SHADOW_SUPER_BLOCKS:
+                m_errs.append(
+                    f"Matchup '{m_name}' phase '{phase_name}': Shadow {shd_sb_s} SB > {MAX_SHADOW_SUPER_BLOCKS} SB cap."
+                )
+            if total_vram_bytes > vram_cap_bytes:
+                m_errs.append(
+                    f"Matchup '{m_name}' phase '{phase_name}': VRAM {total_vram_mb:.2f} MB > {vram_cap_mb:.2f} MB cap."
+                )
+            if imp_sb_p > MAX_IMPOSTOR_SUPER_BLOCKS:
+                warns.append(
+                    f"Matchup '{m_name}' phase '{phase_name}': Impostor peak reaches {imp_sb_p} SB (> {MAX_IMPOSTOR_SUPER_BLOCKS} SB; LRU evicts non-visible facings)."
+                )
+            errs.extend(m_errs)
+            results.append(
+                {
+                    "matchup": m_name,
+                    "factions": m_factions,
+                    "phase": phase_name,
+                    "max_tier": max_tier,
+                    "asset_count": asset_count,
+                    "impostor_steady_sb": imp_sb_s,
+                    "impostor_peak_sb": imp_sb_p,
+                    "shadow_steady_sb": shd_sb_s,
+                    "shadow_peak_sb": shd_sb_p,
+                    "impostor_steady_tiers": imp_tiers_s,
+                    "shadow_steady_tiers": shd_tiers_s,
+                    "asset_gpu_bytes": asset_gpu_bytes,
+                    "impostor_atlas_bytes": imp_atlas_bytes,
+                    "shadow_atlas_bytes": shd_atlas_bytes,
+                    "total_vram_bytes": total_vram_bytes,
+                    "total_vram_mb": total_vram_mb,
+                    "vram_cap_mb": vram_cap_mb,
+                    "ok": len(m_errs) == 0,
+                    "errors": m_errs,
+                }
+            )
+    return results, errs, warns
+
+
+def _emit_match_manifests(
+    out_root: Path,
+    factions: list[dict[str, Any]],
+    unit_budget_entries: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Emit `match_manifests/<faction_id>.json` and `match_manifests/shared.json` with tier lists & `tech_unlock_buildings`."""
+    mm_dir = out_root / MATCH_MANIFESTS_DIRNAME
+    mm_dir.mkdir(parents=True, exist_ok=True)
+    fac_meta: dict[str, dict[str, Any]] = {
+        str(f.get("id", "")).strip(): f for f in factions if str(f.get("id", "")).strip()
+    }
+
+    buckets: dict[str, list[dict[str, Any]]] = {"shared": []}
+    for fid in fac_meta:
+        buckets[fid] = []
+    for ent in unit_budget_entries:
+        efid = str(ent["faction"])
+        key = "shared" if _is_shared_faction(efid) else efid
+        buckets.setdefault(key, []).append(ent)
+
+    emitted: dict[str, str] = {}
+    for bucket_id, entries in buckets.items():
+        tiers: dict[str, list[str]] = {"1": [], "2": [], "3": []}
+        tier_gpu_bytes: dict[str, int] = {"1": 0, "2": 0, "3": 0}
+        tech_unlock_buildings: dict[str, list[str]] = {}
+        assets_map: dict[str, dict[str, Any]] = {}
+
+        if bucket_id in fac_meta:
+            raw_tub = fac_meta[bucket_id].get("tech_unlock_buildings")
+            if isinstance(raw_tub, dict):
+                for tk, tv in raw_tub.items():
+                    if isinstance(tv, list):
+                        tech_unlock_buildings[str(tk)] = [str(x) for x in tv]
+
+        for ent in entries:
+            aid = str(ent["asset_id"])
+            tier_i = max(1, min(3, int(ent["tier"])))
+            t_key = str(tier_i)
+            if aid not in tiers[t_key]:
+                tiers[t_key].append(aid)
+            tier_gpu_bytes[t_key] += int(ent["gpu_bytes"])
+            unlock_tiers = list(ent.get("unlocks_tiers") or [])
+            for ut in unlock_tiers:
+                ut_k = str(ut)
+                lst = tech_unlock_buildings.setdefault(ut_k, [])
+                if aid not in lst:
+                    lst.append(aid)
+                spec_id = str(ent.get("spec_id") or "")
+                if spec_id and spec_id not in lst:
+                    lst.append(spec_id)
+            assets_map[aid] = {
+                "file": f"{aid}.vsvox",
+                "role": str(ent["role"]),
+                "tier": tier_i,
+                "bytes": int(ent["file_bytes"]),
+                "gpu_bytes": int(ent["gpu_bytes"]),
+                "is_static_building": bool(ent["effective_is_static_building"]),
+                "unlocks_tiers": unlock_tiers,
+                "unlocks_tags": list(ent.get("unlocks_tags") or []),
+            }
+
+        payload: dict[str, Any] = {
+            "schema": MATCH_MANIFEST_SCHEMA,
+            "faction_id": bucket_id,
+            "is_shared": (bucket_id == "shared"),
+            "tiers": tiers,
+            "tier_gpu_bytes": tier_gpu_bytes,
+            "tech_unlock_buildings": tech_unlock_buildings,
+            "assets": assets_map,
+        }
+        if bucket_id in fac_meta and fac_meta[bucket_id].get("team_color") is not None:
+            payload["team_color"] = str(fac_meta[bucket_id]["team_color"])
+        out_p = mm_dir / f"{bucket_id}.json"
+        out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        emitted[bucket_id] = str(out_p)
+    return emitted
+
+
 def build_faction_roster(
     manifest_path: str | Path,
     out_dir: str | Path | None = None,
     force: bool = False,
+    budget_mode: str = "auto",
 ) -> dict[str, Any]:
     """Build, validate, and audit a complete multi-faction `vsroster/1` RTS roster."""
     t0 = time.perf_counter()
@@ -873,6 +1180,7 @@ def build_faction_roster(
     sun_el_deg = float(manifest.get("sun_el_deg", 56.5))
     factions = list(manifest.get("factions") or [])
     units = list(manifest.get("units") or [])
+    effective_budget_mode = _resolve_budget_mode(budget_mode, manifest, units, factions)
 
     cache_path = out_root / CACHE_FILENAME
     cache_data: dict[str, str] = {}
@@ -895,12 +1203,14 @@ def build_faction_roster(
     rebuilt_count = 0
     cached_count = 0
     unit_reports: list[dict[str, Any]] = []
+    unit_budget_entries: list[dict[str, Any]] = []
     new_cache: dict[str, str] = {}
 
     imp_cells_steady_tot: dict[int, int] = {t: 0 for t in SLAB_TIERS}
     imp_cells_peak_tot: dict[int, int] = {t: 0 for t in SLAB_TIERS}
     shd_cells_steady_tot: dict[int, int] = {t: 0 for t in SLAB_TIERS}
     shd_cells_peak_tot: dict[int, int] = {t: 0 for t in SLAB_TIERS}
+    total_asset_gpu_bytes = 0
 
     for u in units:
         aid = str(u.get("asset_id") or u.get("id") or "").strip()
@@ -908,6 +1218,8 @@ def build_faction_roster(
             errors.append("Roster unit entry is missing 'asset_id'.")
             continue
         role = str(u.get("role", "any")).lower()
+        tier_i = max(1, min(3, int(u.get("tier", 1))))
+        faction_s = str(u.get("faction", "neutral"))
         src_raw = str(u.get("source") or u.get("path") or "")
         src_path = Path(src_raw)
         if not src_path.is_absolute():
@@ -944,6 +1256,8 @@ def build_faction_roster(
         dec = engine_vsvox.decode_vsvox(target_vsvox.read_bytes(), build_gpu_grids=False)
         sc = max(0.05, float(u.get("scale", 1.0)))
         parts = dec.get("parts") or []
+        gpu_bytes = _estimate_decoded_gpu_bytes(dec)
+        total_asset_gpu_bytes += gpu_bytes
 
         # Footprint audit (`+-tolerance_vox`)
         if u.get("footprint_vox") is not None and parts:
@@ -959,6 +1273,8 @@ def build_faction_roster(
 
         budget = compute_asset_atlas_budget(dec, unit_cfg=u, elev_deg=elev_deg, sun_el_deg=sun_el_deg)
         unit_errors.extend(budget["clipping_errors"])
+        eff_static = bool(u.get("is_static_building", False)) and (role != "turret")
+        unlocks_tiers = _collect_unlock_tiers_for_unit(u)
 
         for t in SLAB_TIERS:
             imp_cells_steady_tot[t] += budget["imp_cells_steady"][t]
@@ -966,21 +1282,40 @@ def build_faction_roster(
             shd_cells_steady_tot[t] += budget["shd_cells_steady"][t]
             shd_cells_peak_tot[t] += budget["shd_cells_peak"][t]
 
+        unit_budget_entries.append(
+            {
+                "asset_id": aid,
+                "spec_id": str(u.get("spec_id") or ""),
+                "faction": faction_s,
+                "role": role,
+                "tier": tier_i,
+                "file_bytes": int(val.get("bytes", 0)),
+                "gpu_bytes": gpu_bytes,
+                "effective_is_static_building": eff_static,
+                "unlocks_tiers": unlocks_tiers,
+                "unlocks_tags": [str(tg) for tg in (u.get("unlocks_tags") or [])],
+                "budget": budget,
+            }
+        )
+
         errors.extend(unit_errors)
         warnings.extend(unit_warnings)
         unit_reports.append(
             {
                 "asset_id": aid,
-                "faction": u.get("faction", "neutral"),
+                "faction": faction_s,
                 "role": role,
+                "tier": tier_i,
                 "source_type": str(u.get("source_type", "vsvox")).lower(),
                 "rebuilt": was_rebuilt,
                 "file": str(target_vsvox),
                 "bytes": int(val.get("bytes", 0)),
+                "gpu_bytes": gpu_bytes,
                 "team_mask_ratio": float(val.get("team_mask_ratio", 0.0)),
                 "validation_ok": len(unit_errors) == 0,
                 "errors": unit_errors,
                 "warnings": unit_warnings,
+                "diagnostics": list(val.get("diagnostics") or []),
                 "atlas_parts": budget["parts"],
             }
         )
@@ -991,22 +1326,31 @@ def build_faction_roster(
     shd_sb_steady, shd_tiers_steady = _pack_tier_super_blocks(shd_cells_steady_tot)
     shd_sb_peak, shd_tiers_peak = _pack_tier_super_blocks(shd_cells_peak_tot)
 
-    if imp_sb_steady > MAX_IMPOSTOR_SUPER_BLOCKS:
-        errors.append(
-            f"Impostor steady working-set uses {imp_sb_steady} Super-Blocks > {MAX_IMPOSTOR_SUPER_BLOCKS} SB cap (4 pages x 16 SB)."
-        )
-    if shd_sb_steady > MAX_SHADOW_SUPER_BLOCKS:
-        errors.append(
-            f"Shadow steady working-set uses {shd_sb_steady} Super-Blocks > {MAX_SHADOW_SUPER_BLOCKS} SB cap (max_pages=1 x 16 SB)."
-        )
-    if imp_sb_peak > MAX_IMPOSTOR_SUPER_BLOCKS:
-        warnings.append(
-            f"Impostor live-turn peak (384 static facings + die clips) reaches {imp_sb_peak} SB (> {MAX_IMPOSTOR_SUPER_BLOCKS} SB; LRU evicts non-visible static facings)."
-        )
-    if shd_sb_peak > MAX_SHADOW_SUPER_BLOCKS:
-        warnings.append(
-            f"Shadow live-turn peak reaches {shd_sb_peak} SB (> {MAX_SHADOW_SUPER_BLOCKS} SB; LRU evicts non-visible facings)."
-        )
+    matchup_audit: list[dict[str, Any]] = []
+    match_manifests: dict[str, str] = {}
+
+    if effective_budget_mode == "match_partitioned":
+        matchup_audit, m_errs, m_warns = _audit_matchup_phases(factions, unit_budget_entries)
+        errors.extend(m_errs)
+        warnings.extend(m_warns)
+        match_manifests = _emit_match_manifests(out_root, factions, unit_budget_entries)
+    else:
+        if imp_sb_steady > MAX_IMPOSTOR_SUPER_BLOCKS:
+            errors.append(
+                f"Impostor steady working-set uses {imp_sb_steady} Super-Blocks > {MAX_IMPOSTOR_SUPER_BLOCKS} SB cap (4 pages x 16 SB)."
+            )
+        if shd_sb_steady > MAX_SHADOW_SUPER_BLOCKS:
+            errors.append(
+                f"Shadow steady working-set uses {shd_sb_steady} Super-Blocks > {MAX_SHADOW_SUPER_BLOCKS} SB cap (max_pages=1 x 16 SB)."
+            )
+        if imp_sb_peak > MAX_IMPOSTOR_SUPER_BLOCKS:
+            warnings.append(
+                f"Impostor live-turn peak (384 static facings + die clips) reaches {imp_sb_peak} SB (> {MAX_IMPOSTOR_SUPER_BLOCKS} SB; LRU evicts non-visible static facings)."
+            )
+        if shd_sb_peak > MAX_SHADOW_SUPER_BLOCKS:
+            warnings.append(
+                f"Shadow live-turn peak reaches {shd_sb_peak} SB (> {MAX_SHADOW_SUPER_BLOCKS} SB; LRU evicts non-visible facings)."
+            )
 
     cache_path.write_text(json.dumps(new_cache, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -1015,6 +1359,7 @@ def build_faction_roster(
         "ok": len(errors) == 0,
         "manifest": str(mpath),
         "out_dir": str(out_root),
+        "budget_mode": effective_budget_mode,
         "elev_deg": elev_deg,
         "sun_el_deg": sun_el_deg,
         "unit_count": len(unit_reports),
@@ -1023,9 +1368,13 @@ def build_faction_roster(
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "faction_oklab_pairs": oklab_pairs,
         "atlas_budget": {
+            "budget_mode": effective_budget_mode,
             "impostor_cap_sb": MAX_IMPOSTOR_SUPER_BLOCKS,
             "shadow_cap_sb": MAX_SHADOW_SUPER_BLOCKS,
+            "vram_cap_1v1_mb": MAX_VRAM_BYTES_1V1 / (1024.0 * 1024.0),
+            "vram_cap_3ffa_mb": MAX_VRAM_BYTES_3FFA / (1024.0 * 1024.0),
             "oprt8_extra_sb": 0,
+            "asset_gpu_bytes": total_asset_gpu_bytes,
             "impostor_steady_sb": imp_sb_steady,
             "impostor_peak_sb": imp_sb_peak,
             "shadow_steady_sb": shd_sb_steady,
@@ -1035,6 +1384,8 @@ def build_faction_roster(
             "shadow_steady_tiers": shd_tiers_steady,
             "shadow_peak_tiers": shd_tiers_peak,
         },
+        "matchup_audit": matchup_audit,
+        "match_manifests": match_manifests,
         "units": unit_reports,
         "errors": errors,
         "warnings": warnings,
