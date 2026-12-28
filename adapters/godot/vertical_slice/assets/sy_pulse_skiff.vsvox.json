@@ -1,0 +1,58 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "sy_pulse_skiff.vsvox",
+  "bytes": 5128,
+  "canonical_size": [
+    18,
+    27,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "has_ext_chunks": false,
+  "has_socket_deltas": false,
+  "has_attach_deltas": false,
+  "part_ids": [
+    "hull"
+  ],
+  "parts": [
+    {
+      "id": "hull",
+      "parent_id": null,
+      "grid_size": [
+        18,
+        27,
+        8
+      ],
+      "pivot_xyz": [
+        9.0,
+        13.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 994,
+      "total_skin_count": 994,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "hull",
+      "kind": "muzzle",
+      "fire_group": "main"
+    }
+  ],
+  "clip_ids": [],
+  "clips": []
+}

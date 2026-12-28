@@ -1,0 +1,349 @@
+{
+  "schema": "vscsg/2",
+  "asset_id": "vg_siege_mech",
+  "role": "vehicle",
+  "canonical_dz": 1.0,
+  "default_elev_deg": 42.8,
+  "parts": [
+    {
+      "id": "legs",
+      "parent_id": null,
+      "attach_xyz": [
+        0,
+        0,
+        0
+      ],
+      "ops": [
+        {
+          "type": "chamfer_box",
+          "min": [
+            -4.5,
+            -3.5,
+            8.2
+          ],
+          "max": [
+            4.5,
+            3.5,
+            12.2
+          ],
+          "chamfer_xy": 1.0,
+          "color": "#7b8a99",
+          "material_id": 0
+        },
+        {
+          "type": "box",
+          "min": [
+            1.8,
+            -2.0,
+            2.2
+          ],
+          "max": [
+            5.2,
+            2.0,
+            10.0
+          ],
+          "mirror_x": true,
+          "bone": "leg",
+          "bone_pivot": [
+            3.5,
+            0.0,
+            9.8
+          ],
+          "color": "#dce4ec",
+          "material_id": 2
+        },
+        {
+          "type": "box",
+          "min": [
+            2.2,
+            -1.6,
+            5.8
+          ],
+          "max": [
+            5.4,
+            1.8,
+            9.2
+          ],
+          "mirror_x": true,
+          "bone": "leg",
+          "bone_pivot": [
+            3.5,
+            0.0,
+            9.8
+          ],
+          "color": "#3dadea",
+          "team": 0.96,
+          "material_id": 1
+        },
+        {
+          "type": "box",
+          "min": [
+            1.5,
+            -2.5,
+            0.0
+          ],
+          "max": [
+            5.5,
+            2.8,
+            2.8
+          ],
+          "mirror_x": true,
+          "bone": "leg",
+          "bone_pivot": [
+            3.5,
+            0.0,
+            9.8
+          ],
+          "color": "#20262e",
+          "material_id": 5
+        }
+      ]
+    },
+    {
+      "id": "torso",
+      "parent_id": "legs",
+      "attach_xyz": [
+        0.0,
+        0.0,
+        11.4
+      ],
+      "attach_mode": "free",
+      "motion": {
+        "mode": "sweep",
+        "axis": "z",
+        "direction": 1,
+        "speed_deg_s": 36.0,
+        "sweep_deg": 40.0
+      },
+      "ops": [
+        {
+          "type": "chamfer_box",
+          "min": [
+            -5.4,
+            -5.2,
+            0.0
+          ],
+          "max": [
+            5.4,
+            5.2,
+            8.6
+          ],
+          "chamfer_xy": 1.5,
+          "color": "#7b8a99",
+          "material_id": 0
+        },
+        {
+          "type": "chamfer_box",
+          "min": [
+            -4.6,
+            -4.4,
+            6.2
+          ],
+          "max": [
+            4.6,
+            4.4,
+            10.8
+          ],
+          "chamfer_xy": 1.0,
+          "color": "#dce4ec",
+          "material_id": 2
+        },
+        {
+          "type": "box",
+          "min": [
+            3.4,
+            -4.0,
+            3.0
+          ],
+          "max": [
+            5.5,
+            4.0,
+            9.2
+          ],
+          "mirror_x": true,
+          "color": "#3dadea",
+          "team": 0.98,
+          "material_id": 1
+        },
+        {
+          "type": "box",
+          "min": [
+            -3.4,
+            3.8,
+            4.8
+          ],
+          "max": [
+            3.4,
+            5.6,
+            7.6
+          ],
+          "color": "#45e6ff",
+          "emissive": 0.96,
+          "material_id": 15
+        },
+        {
+          "type": "box",
+          "min": [
+            -3.2,
+            -5.6,
+            1.8
+          ],
+          "max": [
+            3.2,
+            -3.8,
+            6.8
+          ],
+          "color": "#20262e",
+          "material_id": 12
+        },
+        {
+          "type": "box",
+          "min": [
+            -3.8,
+            -1.5,
+            9.6
+          ],
+          "max": [
+            -1.2,
+            2.5,
+            11.4
+          ],
+          "color": "#d9a22b",
+          "material_id": 14
+        }
+      ]
+    },
+    {
+      "id": "gun",
+      "parent_id": "torso",
+      "attach_xyz": [
+        4.8,
+        2.0,
+        5.0
+      ],
+      "recoil": {
+        "enabled": true,
+        "distance_px": 3.0,
+        "duration_ms": 170,
+        "fire_mode": "simultaneous",
+        "rpm": 120
+      },
+      "ops": [
+        {
+          "type": "box",
+          "min": [
+            -1.8,
+            -2.0,
+            -1.8
+          ],
+          "max": [
+            1.8,
+            3.2,
+            1.8
+          ],
+          "color": "#7b8a99",
+          "material_id": 12
+        },
+        {
+          "type": "box",
+          "min": [
+            -1.4,
+            2.0,
+            -1.4
+          ],
+          "max": [
+            1.4,
+            10.2,
+            1.4
+          ],
+          "color": "#20262e",
+          "material_id": 12
+        },
+        {
+          "type": "box",
+          "min": [
+            -1.8,
+            8.2,
+            -1.6
+          ],
+          "max": [
+            1.8,
+            10.2,
+            1.6
+          ],
+          "color": "#dce4ec",
+          "material_id": 2
+        }
+      ]
+    }
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "gun",
+      "kind": "muzzle",
+      "local_offset_px": [
+        0.0,
+        10.2
+      ],
+      "local_z_px": 0.0,
+      "yaw_deg": 0.0,
+      "fire_group": "main"
+    }
+  ],
+  "clips": [
+    {
+      "id": "walk",
+      "part_id": "legs",
+      "fps": 8.0,
+      "loop": true,
+      "shadow_stride": 2,
+      "frames": [
+        {
+          "hip_bob_z": 0.0,
+          "bones": {
+            "leg_l": {
+              "rot_x": 0.0
+            },
+            "leg_r": {
+              "rot_x": 0.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": 0.5,
+          "bones": {
+            "leg_l": {
+              "rot_x": 12.0
+            },
+            "leg_r": {
+              "rot_x": -12.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": 0.0,
+          "bones": {
+            "leg_l": {
+              "rot_x": 0.0
+            },
+            "leg_r": {
+              "rot_x": 0.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": 0.5,
+          "bones": {
+            "leg_l": {
+              "rot_x": -12.0
+            },
+            "leg_r": {
+              "rot_x": 12.0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

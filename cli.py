@@ -896,6 +896,16 @@ def _run_install_sdk(argv: list[str]) -> int:
                     if not dst_a.exists():
                         shutil.copy2(af, dst_a)
                         copied.append(f"../assets/{af.name}")
+            mm_src = assets_src / "match_manifests"
+            if mm_src.is_dir():
+                mm_dst = assets_dst / "match_manifests"
+                mm_dst.mkdir(parents=True, exist_ok=True)
+                for mf in sorted(mm_src.glob("*.json")):
+                    if mf.is_file():
+                        dst_m = mm_dst / mf.name
+                        if not dst_m.exists():
+                            shutil.copy2(mf, dst_m)
+                            copied.append(f"../assets/match_manifests/{mf.name}")
         proj_file = game_root / "project.godot"
         if not proj_file.exists():
             proj_file.write_text(
@@ -1870,7 +1880,28 @@ def _run_author_check(argv: list[str]) -> int:
     ang = aud["angle_audit"]
     all_errs = list(vr.get("errors") or [])
     all_warns = list(aud.get("warnings") or []) + list(vr.get("warnings") or [])
-    top_codes = [str(d.get("code", "")) for d in (build_diags + list(vr.get("diagnostics") or [])) if d.get("code")][:6]
+    all_diags = engine_roster.attach_repair_hints(build_diags + list(vr.get("diagnostics") or []))
+    diag_codes: list[str] = []
+    repair_hints: list[str] = []
+
+    def _add_code(code: str, hint: str = "") -> None:
+        if code and code not in diag_codes:
+            diag_codes.append(code)
+        h = hint or engine_roster.get_repair_hint(code)
+        if h and h not in repair_hints:
+            repair_hints.append(h)
+
+    if bool(aud["baked_shadow_audit"]["warning_flagged"]):
+        _add_code("BAKED_SHADOW")
+    if bool(aud.get("oklab_l_span_warning")):
+        _add_code("LOW_OKLAB_L_SPAN")
+    if bool(aud.get("flat_cutout_warning")):
+        _add_code("FLAT_CUTOUT")
+    if float(ang.get("low_angle_gap_ratio_28deg", 0.0)) > 0.05:
+        _add_code("LOW_ANGLE_GAP")
+    for d in all_diags:
+        if d.get("code"):
+            _add_code(str(d["code"]), str(d.get("repair_hint") or ""))
     ok = bool(vr.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"])
 
     summary = {
@@ -1890,9 +1921,10 @@ def _run_author_check(argv: list[str]) -> int:
         "bytes": int(vs_path.stat().st_size),
         "error_count": len(all_errs),
         "warn_count": len(all_warns),
-        "errors": all_errs[:3],
-        "warnings": all_warns[:3],
-        "diag_codes": top_codes,
+        "errors": all_errs[:2],
+        "warnings": all_warns[:2],
+        "diag_codes": diag_codes[:4],
+        "repair_hints": repair_hints[:3],
     }
     print(json.dumps(summary, indent=2))
     return 0 if ok else 1

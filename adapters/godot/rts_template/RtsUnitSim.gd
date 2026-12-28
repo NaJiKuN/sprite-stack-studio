@@ -2507,6 +2507,14 @@ func _unit_to_batch_entity(u: Dictionary, is_fire_snapshot: bool = false) -> Dic
 			poses[legs_p] = {"frame_idx": fr_m.x}
 		if not torso_p.is_empty():
 			poses[torso_p] = {"yaw_rad": rel_turret_rad}
+	var no_shd = rig_d.get("no_shadow_parts", [])
+	if no_shd is Array:
+		for nsp_raw in (no_shd as Array):
+			var nsp: String = str(nsp_raw)
+			if not nsp.is_empty():
+				if not poses.has(nsp):
+					poses[nsp] = {}
+				(poses[nsp] as Dictionary)["cast_shadow"] = false
 	if not poses.is_empty():
 		ent["part_poses"] = poses
 	elif is_fire_snapshot:

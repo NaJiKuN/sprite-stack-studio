@@ -1,0 +1,163 @@
+{
+  "schema": "vscsg/2",
+  "asset_id": "nm_dune_skiff",
+  "role": "vehicle",
+  "canonical_dz": 1.0,
+  "default_elev_deg": 42.8,
+  "parts": [
+    {
+      "id": "hull",
+      "parent_id": null,
+      "attach_xyz": [
+        0,
+        0,
+        0
+      ],
+      "mirror_x": true,
+      "ops": [
+        {
+          "type": "chamfer_box",
+          "min": [
+            -8.5,
+            -12.0,
+            0.0
+          ],
+          "max": [
+            8.5,
+            9.0,
+            2.8
+          ],
+          "chamfer_xy": 2.0,
+          "color": "#2a231e",
+          "material_id": 5
+        },
+        {
+          "type": "chamfer_box",
+          "min": [
+            -7.4,
+            -10.5,
+            2.5
+          ],
+          "max": [
+            7.4,
+            9.5,
+            6.2
+          ],
+          "chamfer_xy": 1.6,
+          "color": "#945a33",
+          "material_id": 9
+        },
+        {
+          "type": "wedge",
+          "min": [
+            -5.8,
+            7.5,
+            2.5
+          ],
+          "max": [
+            5.8,
+            13.0,
+            5.8
+          ],
+          "slope_axis": "+y",
+          "color": "#c9bca4",
+          "material_id": 6
+        },
+        {
+          "type": "box",
+          "min": [
+            6.0,
+            -8.0,
+            3.0
+          ],
+          "max": [
+            8.8,
+            6.5,
+            6.6
+          ],
+          "mirror_x": true,
+          "color": "#e8b828",
+          "team": 0.98,
+          "material_id": 1
+        },
+        {
+          "type": "box",
+          "min": [
+            -4.5,
+            -4.0,
+            6.0
+          ],
+          "max": [
+            4.5,
+            3.0,
+            8.8
+          ],
+          "color": "#5aa6bd",
+          "material_id": 4
+        },
+        {
+          "type": "box",
+          "min": [
+            -1.2,
+            2.5,
+            6.4
+          ],
+          "max": [
+            1.2,
+            12.2,
+            8.4
+          ],
+          "color": "#2a231e",
+          "material_id": 12
+        },
+        {
+          "type": "box",
+          "min": [
+            2.8,
+            -12.8,
+            3.2
+          ],
+          "max": [
+            6.8,
+            -7.8,
+            7.2
+          ],
+          "mirror_x": true,
+          "color": "#8c8273",
+          "material_id": 2
+        },
+        {
+          "type": "box",
+          "min": [
+            3.5,
+            -13.0,
+            4.0
+          ],
+          "max": [
+            6.1,
+            -11.5,
+            6.4
+          ],
+          "mirror_x": true,
+          "color": "#ff9e2c",
+          "emissive": 0.96,
+          "material_id": 15
+        }
+      ]
+    }
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "hull",
+      "kind": "muzzle",
+      "local_offset_px": [
+        0.0,
+        12.2
+      ],
+      "local_z_px": 7.4,
+      "yaw_deg": 0.0,
+      "fire_group": "main"
+    }
+  ]
+}

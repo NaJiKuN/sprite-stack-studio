@@ -1,0 +1,455 @@
+{
+  "schema": "vsroster/1",
+  "budget_mode": "match_partitioned",
+  "elev_deg": 42.8,
+  "sun_el_deg": 56.5,
+  "out_dir": "../../vertical_slice/assets",
+  "factions": [
+    {
+      "id": "vanguard",
+      "team_color": "#3dadea"
+    },
+    {
+      "id": "synapse",
+      "team_color": "#eb4738"
+    },
+    {
+      "id": "nomad",
+      "team_color": "#e8b828"
+    }
+  ],
+  "units": [
+    {
+      "asset_id": "bridge_arch",
+      "faction": "shared",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsvox",
+      "source": "../../vertical_slice/assets/bridge_arch.vsvox",
+      "is_static_building": true,
+      "static_orientations": 2,
+      "require_team_mask": false
+    },
+    {
+      "asset_id": "pine_tree",
+      "faction": "shared",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsvox",
+      "source": "../../vertical_slice/assets/pine_tree.vsvox",
+      "is_elastic_prop": true,
+      "require_team_mask": false
+    },
+    {
+      "asset_id": "vg_power_plant",
+      "spec_id": "power_plant",
+      "faction": "vanguard",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/vanguard/vg_power_plant.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "power"
+      ]
+    },
+    {
+      "asset_id": "vg_war_factory",
+      "spec_id": "war_factory",
+      "faction": "vanguard",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/vanguard/vg_war_factory.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "factory"
+      ]
+    },
+    {
+      "asset_id": "vg_radar_relay",
+      "spec_id": "radar_relay",
+      "faction": "vanguard",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/vanguard/vg_radar_relay.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "radar"
+      ]
+    },
+    {
+      "asset_id": "vg_flak_turret",
+      "spec_id": "flak_turret",
+      "faction": "vanguard",
+      "role": "turret",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/vanguard/vg_flak_turret.json",
+      "is_static_building": false,
+      "require_team_mask": true,
+      "cast_shadow_parts": {
+        "gun": false
+      }
+    },
+    {
+      "asset_id": "vg_tech_center",
+      "spec_id": "tech_center",
+      "faction": "vanguard",
+      "role": "building",
+      "tier": 2,
+      "source_type": "vsply/1",
+      "source": "specs/vanguard/vg_tech_center.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "tech_t2"
+      ],
+      "unlocks_tier": 2
+    },
+    {
+      "asset_id": "vg_heavy_armory",
+      "spec_id": "heavy_armory",
+      "faction": "vanguard",
+      "role": "building",
+      "tier": 3,
+      "source_type": "vsply/1",
+      "source": "specs/vanguard/vg_heavy_armory.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "tech_t3"
+      ],
+      "unlocks_tier": 3
+    },
+    {
+      "asset_id": "vg_trooper",
+      "spec_id": "vanguard_trooper",
+      "faction": "vanguard",
+      "role": "infantry",
+      "tier": 1,
+      "source_type": "vscsg/2",
+      "source": "specs/vanguard/vg_trooper.json",
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "vg_grizzly",
+      "spec_id": "grizzly_tank",
+      "faction": "vanguard",
+      "role": "vehicle",
+      "tier": 1,
+      "source_type": "vscsg/2",
+      "source": "specs/vanguard/vg_grizzly.json",
+      "require_team_mask": true,
+      "cast_shadow_parts": {
+        "gun": false
+      }
+    },
+    {
+      "asset_id": "vg_howitzer",
+      "spec_id": "howitzer_spg",
+      "faction": "vanguard",
+      "role": "vehicle",
+      "tier": 2,
+      "source_type": "vscsg/2",
+      "source": "specs/vanguard/vg_howitzer.json",
+      "require_team_mask": true,
+      "cast_shadow_parts": {
+        "gun": false
+      }
+    },
+    {
+      "asset_id": "vg_siege_mech",
+      "spec_id": "siege_mech",
+      "faction": "vanguard",
+      "role": "vehicle",
+      "tier": 3,
+      "source_type": "vscsg/2",
+      "source": "specs/vanguard/vg_siege_mech.json",
+      "require_team_mask": true,
+      "cast_shadow_parts": {
+        "gun": false
+      }
+    },
+    {
+      "asset_id": "sy_fusion_core",
+      "spec_id": "fusion_core",
+      "faction": "synapse",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/synapse/sy_fusion_core.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "power"
+      ]
+    },
+    {
+      "asset_id": "sy_cyber_foundry",
+      "spec_id": "cyber_foundry",
+      "faction": "synapse",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/synapse/sy_cyber_foundry.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "factory"
+      ]
+    },
+    {
+      "asset_id": "sy_sensor_spire",
+      "spec_id": "sensor_spire",
+      "faction": "synapse",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/synapse/sy_sensor_spire.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "radar"
+      ]
+    },
+    {
+      "asset_id": "sy_sam_battery",
+      "spec_id": "sam_battery",
+      "faction": "synapse",
+      "role": "turret",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/synapse/sy_sam_battery.json",
+      "is_static_building": false,
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "sy_neuro_nexus",
+      "spec_id": "neuro_nexus",
+      "faction": "synapse",
+      "role": "building",
+      "tier": 2,
+      "source_type": "vsply/1",
+      "source": "specs/synapse/sy_neuro_nexus.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "tech_t2"
+      ],
+      "unlocks_tier": 2
+    },
+    {
+      "asset_id": "sy_apex_conduit",
+      "spec_id": "apex_conduit",
+      "faction": "synapse",
+      "role": "building",
+      "tier": 3,
+      "source_type": "vsply/1",
+      "source": "specs/synapse/sy_apex_conduit.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "tech_t3"
+      ],
+      "unlocks_tier": 3
+    },
+    {
+      "asset_id": "sy_trooper",
+      "spec_id": "synapse_trooper",
+      "faction": "synapse",
+      "role": "infantry",
+      "tier": 1,
+      "source_type": "vscsg/2",
+      "source": "specs/synapse/sy_trooper.json",
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "sy_pulse_skiff",
+      "spec_id": "pulse_skiff",
+      "faction": "synapse",
+      "role": "vehicle",
+      "tier": 1,
+      "source_type": "vscsg/2",
+      "source": "specs/synapse/sy_pulse_skiff.json",
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "sy_interceptor",
+      "spec_id": "interceptor_gunship",
+      "faction": "synapse",
+      "role": "aircraft",
+      "tier": 2,
+      "source_type": "vscsg/2",
+      "source": "specs/synapse/sy_interceptor.json",
+      "require_team_mask": true,
+      "cast_shadow_parts": {
+        "rotor": false
+      },
+      "part_rotor_blur": {
+        "rotor": 0.85
+      }
+    },
+    {
+      "asset_id": "sy_aegis_walker",
+      "spec_id": "aegis_walker",
+      "faction": "synapse",
+      "role": "vehicle",
+      "tier": 3,
+      "source_type": "vscsg/2",
+      "source": "specs/synapse/sy_aegis_walker.json",
+      "require_team_mask": true,
+      "cast_shadow_parts": {
+        "gun": false
+      }
+    },
+    {
+      "asset_id": "nm_wind_turbine",
+      "spec_id": "wind_turbine",
+      "faction": "nomad",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/nomad/nm_wind_turbine.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "power"
+      ]
+    },
+    {
+      "asset_id": "nm_motor_yard",
+      "spec_id": "motor_yard",
+      "faction": "nomad",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/nomad/nm_motor_yard.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "factory"
+      ]
+    },
+    {
+      "asset_id": "nm_comms_mast",
+      "spec_id": "comms_mast",
+      "faction": "nomad",
+      "role": "building",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/nomad/nm_comms_mast.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "radar"
+      ]
+    },
+    {
+      "asset_id": "nm_pillbox_gun",
+      "spec_id": "pillbox_gun",
+      "faction": "nomad",
+      "role": "turret",
+      "tier": 1,
+      "source_type": "vsply/1",
+      "source": "specs/nomad/nm_pillbox_gun.json",
+      "is_static_building": false,
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "nm_scrap_foundry",
+      "spec_id": "scrap_foundry",
+      "faction": "nomad",
+      "role": "building",
+      "tier": 2,
+      "source_type": "vsply/1",
+      "source": "specs/nomad/nm_scrap_foundry.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "tech_t2"
+      ],
+      "unlocks_tier": 2
+    },
+    {
+      "asset_id": "nm_citadel_works",
+      "spec_id": "citadel_works",
+      "faction": "nomad",
+      "role": "building",
+      "tier": 3,
+      "source_type": "vsply/1",
+      "source": "specs/nomad/nm_citadel_works.json",
+      "is_static_building": true,
+      "static_orientations": 1,
+      "require_team_mask": true,
+      "unlocks_tags": [
+        "tech_t3"
+      ],
+      "unlocks_tier": 3
+    },
+    {
+      "asset_id": "nm_raider",
+      "spec_id": "nomad_raider",
+      "faction": "nomad",
+      "role": "infantry",
+      "tier": 1,
+      "source_type": "vscsg/2",
+      "source": "specs/nomad/nm_raider.json",
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "nm_dune_skiff",
+      "spec_id": "dune_skiff",
+      "faction": "nomad",
+      "role": "vehicle",
+      "tier": 1,
+      "source_type": "vscsg/2",
+      "source": "specs/nomad/nm_dune_skiff.json",
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "nm_rocket_buggy",
+      "spec_id": "rocket_buggy",
+      "faction": "nomad",
+      "role": "vehicle",
+      "tier": 2,
+      "source_type": "vscsg/2",
+      "source": "specs/nomad/nm_rocket_buggy.json",
+      "require_team_mask": true
+    },
+    {
+      "asset_id": "nm_raider_gunship",
+      "spec_id": "gunship_raider",
+      "faction": "nomad",
+      "role": "aircraft",
+      "tier": 3,
+      "source_type": "vscsg/2",
+      "source": "specs/nomad/nm_raider_gunship.json",
+      "require_team_mask": true,
+      "cast_shadow_parts": {
+        "rotor": false
+      },
+      "part_rotor_blur": {
+        "rotor": 0.85
+      }
+    }
+  ]
+}

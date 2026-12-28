@@ -631,10 +631,12 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 	if _vk_phase == 0:
 		if _vk_tick == 2:
 			_assert_true(_rts_root.asset_loader != null, "G23-VK-STREAMING RtsMatchAssetLoader missing")
+			var sy_int_aid: String = str(_rts_root.sim.faction_db.get_spec_by_id("synapse", "interceptor_gunship").get("asset_id", "sy_interceptor"))
+			var sy_aeg_aid: String = str(_rts_root.sim.faction_db.get_spec_by_id("synapse", "aegis_walker").get("asset_id", "sy_aegis_walker"))
 			if _rts_root.asset_loader != null:
 				_assert_true(int(_rts_root.asset_loader.call("get_faction_bytes", "nomad")) == 0, "G23-VK-STREAMING nomad must load 0 B in [vanguard,synapse]")
-				_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", "gunship")), "G23-VK-STREAMING Tier-2 gunship must be lazy at start")
-				_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", "mech_walker")), "G23-VK-STREAMING Tier-3 mech_walker must be lazy at start")
+				_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", sy_int_aid)), "G23-VK-STREAMING Tier-2 %s must be lazy at start" % sy_int_aid)
+				_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", sy_aeg_aid)), "G23-VK-STREAMING Tier-3 %s must be lazy at start" % sy_aeg_aid)
 
 			var hud_children_pre: int = _rts_root.hud.get_child_count()
 			_rts_root.hud.set_build_mode(true)
@@ -647,11 +649,12 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 			_assert_true(_rts_root.hud._build_btn != null and not _rts_root.hud._build_btn.button_pressed, "G23-VK-STREAMING build button must reset after rebuild")
 			_assert_true(_rts_root.asset_loader != null and int(_rts_root.asset_loader.call("get_faction_bytes", "synapse")) == 0, "G23-VK-STREAMING synapse must be 0 B after rebuild to [vanguard,nomad]")
 
-			# Lazy F9 carve_history replay of unregistered Tier-3 asset (mech_walker)
+			# Lazy F9 carve_history replay of unregistered Tier-3 asset (siege_mech)
 			var mw_spec: Dictionary = _rts_root.sim.faction_db.get_spec_by_id("vanguard", "siege_mech")
+			var mw_aid: String = str(mw_spec.get("asset_id", "vg_siege_mech"))
 			var mw_uid: int = _rts_root.sim.spawn_from_spec_q10(mw_spec, 0, -180224, 98304)
 			var mw_u: Dictionary = _rts_root.sim._find_unit_by_uid(mw_uid)
-			_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", "mech_walker")), "G23-VK-STREAMING expected mech_walker unregistered before F9 carve replay")
+			_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", mw_aid)), "G23-VK-STREAMING expected %s unregistered before F9 carve replay" % mw_aid)
 			_rts_root.sim.carve_history.append({
 				"entity_id": str(mw_u["id"]),
 				"x_q10": int(mw_u["x_q10"]), "y_q10": int(mw_u["y_q10"]), "z_q10": int(mw_u["z_q10"]) + 8192, "r_q10": 6144,
@@ -660,16 +663,19 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 			_assert_true(bool(saved.get("ok", false)), "G23-VK-STREAMING save_snapshot_and_journal failed")
 			var rest: Dictionary = _rts_root.restore_snapshot_bytes(_rts_root._last_snapshot_bytes)
 			_assert_true(bool(rest.get("ok", false)), "G23-VK-STREAMING restore_snapshot_bytes failed")
-			_assert_true(bool(_rts_root.asset_loader.call("is_asset_registered", "mech_walker")), "G23-VK-STREAMING F9 carve replay did not lazily register mech_walker")
+			_assert_true(bool(_rts_root.asset_loader.call("is_asset_registered", mw_aid)), "G23-VK-STREAMING F9 carve replay did not lazily register %s" % mw_aid)
 
-			# Lazy tank_wreck registration of unregistered Tier-3 asset (gunship)
-			_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", "gunship")), "G23-VK-STREAMING expected gunship unregistered before tank_wreck")
+			# Lazy tank_wreck registration of unregistered Tier-3 asset (gunship_raider)
+			var gr_spec: Dictionary = _rts_root.sim.faction_db.get_spec_by_id("nomad", "gunship_raider")
+			var gr_aid: String = str(gr_spec.get("asset_id", "nm_raider_gunship"))
+			var gr_part: String = str(_rts_root.sim.faction_db.get_part_rig(gr_aid).get("rotor_part", "rotor"))
+			_assert_true(not bool(_rts_root.asset_loader.call("is_asset_registered", gr_aid)), "G23-VK-STREAMING expected %s unregistered before tank_wreck" % gr_aid)
 			_rts_root.sim.pending_env_events.append({
-				"kind": "tank_wreck", "id": "lazy_wreck_g23", "asset_id": "gunship",
-				"part_id": "gunship-rotor", "faction": 0, "x_q10": 0, "y_q10": 0,
+				"kind": "tank_wreck", "id": "lazy_wreck_g23", "asset_id": gr_aid,
+				"part_id": gr_part, "faction": 0, "x_q10": 0, "y_q10": 0,
 			})
 			_rts_root._process(0.016)
-			_assert_true(bool(_rts_root.asset_loader.call("is_asset_registered", "gunship")), "G23-VK-STREAMING lazy tank_wreck did not register gunship")
+			_assert_true(bool(_rts_root.asset_loader.call("is_asset_registered", gr_aid)), "G23-VK-STREAMING lazy tank_wreck did not register %s" % gr_aid)
 			_vk_phase = 1
 			_vk_tick = 0
 		return false

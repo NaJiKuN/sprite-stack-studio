@@ -213,8 +213,10 @@ func _init_asset_loader() -> void:
 			asset_loader.call("ensure_asset_registered_now", pair[0])
 		if rig.batch.has_method("prewarm_clip"):
 			rig.batch.prewarm_clip("trooper", "walk", 42.8, 8)
-	elif bool(asset_loader.call("is_asset_registered", "trooper")) and rig.batch.has_method("prewarm_clip"):
-		rig.batch.prewarm_clip("trooper", "walk", 42.8, 8)
+	elif rig.batch.has_method("prewarm_clip"):
+		for inf_id in ["vg_trooper", "sy_trooper", "nm_raider", "trooper"]:
+			if bool(asset_loader.call("is_asset_registered", inf_id)):
+				rig.batch.prewarm_clip(inf_id, "walk", 42.8, 8)
 
 
 func _ensure_asset_registered(asset_id: String) -> void:

@@ -94,6 +94,49 @@ def get_ply_schema_json() -> dict[str, Any]:
     }
 
 
+REPAIR_HINTS: dict[str, str] = {
+    "FLOATING_PIVOT": "Move child attach_xyz or anchor_pin within 2.5 vox of parent geometry.",
+    "GROUND_Z_DETACHED": "Seat root ground-layer part so min world Z lies in [-0.5, +1.5] vox.",
+    "SIBLING_REST_OVERLAP": "Separate sibling parts or reparent nested sub-parts to reduce overlap.",
+    "THIN_RUN": "Thicken 1-vox walls/struts to at least 2x2 so they hold at 45 deg.",
+    "FLOATING_COMPONENT": "Bridge disconnected islands or compile with drop_floating=true.",
+    "LOW_TEAM_MASK": "Tag >=1% of skin voxels with team=1.0 ('T' glyph or team_color mask).",
+    "ATLAS_CLIPPING": "Shrink XY/Z footprint or raise sun_el_deg so cells fit <=254 px.",
+    "BAKED_SHADOW": "Remove painted shading/shadows from albedo; keep flat unlit surface colors.",
+    "LOW_OKLAB_L_SPAN": "Increase light/dark material value contrast so Oklab L_span >= 0.18.",
+    "FLAT_CUTOUT": "Add z-relief, bevels, chamfers, or stepped extrusions to avoid flat slabs.",
+    "LOW_ANGLE_GAP": "Fill vertical side gaps or raise slice height to reduce 28 deg see-through.",
+    "PLY_ERROR": "Fix vsply/1 schema fields, legend glyphs, layer ops, or parent references.",
+    "CSG_ERROR": "Fix vscsg/1-2 primitive params, parent_id hierarchy, or socket references.",
+}
+
+
+def get_repair_hint(code: str) -> str:
+    """Return a concise, deterministic repair hint for a diagnostic code."""
+    c = str(code or "").strip().upper()
+    if c in REPAIR_HINTS:
+        return REPAIR_HINTS[c]
+    if any(tok in c for tok in ("GLYPH", "LOFT", "EXTRUDE", "LAYER", "ANCHOR_PIN")):
+        return REPAIR_HINTS["PLY_ERROR"]
+    if any(tok in c for tok in ("SOCKET", "PART_", "PARENT", "SCHEMA", "MATERIAL")):
+        return REPAIR_HINTS["CSG_ERROR"]
+    if "TEAM" in c:
+        return REPAIR_HINTS["LOW_TEAM_MASK"]
+    if "SHADOW" in c or "BAKED" in c:
+        return REPAIR_HINTS["BAKED_SHADOW"]
+    if "DF" in c:
+        return "Re-encode asset with precompute_df='on' for fast GPU load."
+    return "Inspect diagnostics and rebuild with author-check."
+
+
+def attach_repair_hints(diagnostics: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure every diagnostic dict carries a deterministic non-empty `repair_hint`."""
+    for d in diagnostics:
+        if isinstance(d, dict) and not d.get("repair_hint"):
+            d["repair_hint"] = get_repair_hint(str(d.get("code", "")))
+    return diagnostics
+
+
 def _diag(
     code: str,
     message: str,
@@ -109,6 +152,7 @@ def _diag(
         "part_id": part_id,
         "op_idx": op_idx,
         "message": message,
+        "repair_hint": str(extra.pop("repair_hint", "") or get_repair_hint(code)),
     }
     d.update(extra)
     return d

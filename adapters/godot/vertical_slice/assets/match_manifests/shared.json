@@ -1,0 +1,41 @@
+{
+  "schema": "vsmatchmanifest/1",
+  "faction_id": "shared",
+  "is_shared": true,
+  "tiers": {
+    "1": [
+      "bridge_arch",
+      "pine_tree"
+    ],
+    "2": [],
+    "3": []
+  },
+  "tier_gpu_bytes": {
+    "1": 266144,
+    "2": 0,
+    "3": 0
+  },
+  "tech_unlock_buildings": {},
+  "assets": {
+    "bridge_arch": {
+      "file": "bridge_arch.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 33162,
+      "gpu_bytes": 244352,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "pine_tree": {
+      "file": "pine_tree.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 6110,
+      "gpu_bytes": 21792,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    }
+  }
+}

@@ -1,0 +1,155 @@
+{
+  "schema": "vsmatchmanifest/1",
+  "faction_id": "synapse",
+  "is_shared": false,
+  "tiers": {
+    "1": [
+      "sy_fusion_core",
+      "sy_cyber_foundry",
+      "sy_sensor_spire",
+      "sy_sam_battery",
+      "sy_trooper",
+      "sy_pulse_skiff"
+    ],
+    "2": [
+      "sy_neuro_nexus",
+      "sy_interceptor"
+    ],
+    "3": [
+      "sy_apex_conduit",
+      "sy_aegis_walker"
+    ]
+  },
+  "tier_gpu_bytes": {
+    "1": 665350,
+    "2": 252424,
+    "3": 321584
+  },
+  "tech_unlock_buildings": {
+    "2": [
+      "sy_neuro_nexus",
+      "neuro_nexus"
+    ],
+    "3": [
+      "sy_apex_conduit",
+      "apex_conduit"
+    ]
+  },
+  "assets": {
+    "sy_fusion_core": {
+      "file": "sy_fusion_core.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 26497,
+      "gpu_bytes": 154272,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "power"
+      ]
+    },
+    "sy_cyber_foundry": {
+      "file": "sy_cyber_foundry.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 38101,
+      "gpu_bytes": 266080,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "factory"
+      ]
+    },
+    "sy_sensor_spire": {
+      "file": "sy_sensor_spire.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 25284,
+      "gpu_bytes": 151904,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "radar"
+      ]
+    },
+    "sy_sam_battery": {
+      "file": "sy_sam_battery.vsvox",
+      "role": "turret",
+      "tier": 1,
+      "bytes": 5005,
+      "gpu_bytes": 11262,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "sy_neuro_nexus": {
+      "file": "sy_neuro_nexus.vsvox",
+      "role": "building",
+      "tier": 2,
+      "bytes": 31992,
+      "gpu_bytes": 227696,
+      "is_static_building": true,
+      "unlocks_tiers": [
+        2
+      ],
+      "unlocks_tags": [
+        "tech_t2"
+      ]
+    },
+    "sy_apex_conduit": {
+      "file": "sy_apex_conduit.vsvox",
+      "role": "building",
+      "tier": 3,
+      "bytes": 39363,
+      "gpu_bytes": 290912,
+      "is_static_building": true,
+      "unlocks_tiers": [
+        3
+      ],
+      "unlocks_tags": [
+        "tech_t3"
+      ]
+    },
+    "sy_trooper": {
+      "file": "sy_trooper.vsvox",
+      "role": "infantry",
+      "tier": 1,
+      "bytes": 25008,
+      "gpu_bytes": 66104,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "sy_pulse_skiff": {
+      "file": "sy_pulse_skiff.vsvox",
+      "role": "vehicle",
+      "tier": 1,
+      "bytes": 5128,
+      "gpu_bytes": 15728,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "sy_interceptor": {
+      "file": "sy_interceptor.vsvox",
+      "role": "aircraft",
+      "tier": 2,
+      "bytes": 7317,
+      "gpu_bytes": 24728,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "sy_aegis_walker": {
+      "file": "sy_aegis_walker.vsvox",
+      "role": "vehicle",
+      "tier": 3,
+      "bytes": 11504,
+      "gpu_bytes": 30672,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    }
+  },
+  "team_color": "#eb4738"
+}

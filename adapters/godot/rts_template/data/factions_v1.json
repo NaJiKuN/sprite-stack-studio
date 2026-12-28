@@ -38,6 +38,164 @@
     "power_factory": {
       "muzzle_socket": "muzzle_0",
       "fire_audio_kind": "fire"
+    },
+    "vg_power_plant": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "vg_war_factory": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "vg_radar_relay": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "vg_flak_turret": {
+      "turret_part": "turret",
+      "muzzle_socket": "muzzle_0",
+      "no_shadow_parts": ["gun"],
+      "fire_audio_kind": "fire"
+    },
+    "vg_tech_center": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "vg_heavy_armory": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "vg_trooper": {
+      "muzzle_socket": "muzzle_0",
+      "fire_clip": "fire",
+      "fire_audio_kind": "fire"
+    },
+    "vg_grizzly": {
+      "turret_part": "turret",
+      "muzzle_socket": "muzzle_0",
+      "no_shadow_parts": ["gun"],
+      "wreck_part_id": "turret",
+      "death_crater_r_vox": 16.0,
+      "death_crater_depth_vox": 4.0,
+      "env_emitter_type": 0,
+      "env_emitter_radius_vox": 9.0,
+      "fire_audio_kind": "fire"
+    },
+    "vg_howitzer": {
+      "turret_part": "turret",
+      "muzzle_socket": "muzzle_0",
+      "no_shadow_parts": ["gun"],
+      "wreck_part_id": "turret",
+      "death_crater_r_vox": 16.0,
+      "death_crater_depth_vox": 4.0,
+      "env_emitter_type": 0,
+      "env_emitter_radius_vox": 9.0,
+      "fire_audio_kind": "fire"
+    },
+    "vg_siege_mech": {
+      "legs_part": "legs",
+      "torso_part": "torso",
+      "muzzle_socket": "muzzle_0",
+      "no_shadow_parts": ["gun"],
+      "fire_audio_kind": "laser"
+    },
+    "sy_fusion_core": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "sy_cyber_foundry": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "sy_sensor_spire": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "sy_sam_battery": {
+      "turret_part": "turret",
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "laser"
+    },
+    "sy_neuro_nexus": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "sy_apex_conduit": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "sy_trooper": {
+      "muzzle_socket": "muzzle_0",
+      "fire_clip": "fire",
+      "fire_audio_kind": "laser"
+    },
+    "sy_pulse_skiff": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "laser"
+    },
+    "sy_interceptor": {
+      "rotor_part": "rotor",
+      "rotor_blur": 0.85,
+      "muzzle_socket": "muzzle_0",
+      "no_shadow_parts": ["rotor"],
+      "env_emitter_type": 2,
+      "env_emitter_radius_vox": 36.0,
+      "fire_audio_kind": "laser"
+    },
+    "sy_aegis_walker": {
+      "legs_part": "legs",
+      "torso_part": "torso",
+      "muzzle_socket": "muzzle_0",
+      "no_shadow_parts": ["gun"],
+      "fire_audio_kind": "laser"
+    },
+    "nm_wind_turbine": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_motor_yard": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_comms_mast": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_pillbox_gun": {
+      "turret_part": "turret",
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_scrap_foundry": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_citadel_works": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_raider": {
+      "muzzle_socket": "muzzle_0",
+      "fire_clip": "fire",
+      "fire_audio_kind": "fire"
+    },
+    "nm_dune_skiff": {
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_rocket_buggy": {
+      "turret_part": "turret",
+      "muzzle_socket": "muzzle_0",
+      "fire_audio_kind": "fire"
+    },
+    "nm_raider_gunship": {
+      "rotor_part": "rotor",
+      "rotor_blur": 0.85,
+      "muzzle_socket": "muzzle_0",
+      "no_shadow_parts": ["rotor"],
+      "env_emitter_type": 2,
+      "env_emitter_radius_vox": 36.0,
+      "fire_audio_kind": "fire"
     }
   },
   "clip_tables": {
@@ -49,6 +207,32 @@
     },
     "mech_walker": {
       "walk": {"start": 0, "count": 6, "ticks_per_frame": 7, "loop": true, "shadow_stride": 2},
+      "idle": {"start": 0, "count": 1, "ticks_per_frame": 30, "loop": true, "shadow_stride": 1}
+    },
+    "vg_trooper": {
+      "idle": {"start": 0, "count": 2, "ticks_per_frame": 15, "loop": true, "shadow_stride": 2},
+      "walk": {"start": 2, "count": 4, "ticks_per_frame": 6, "loop": true, "shadow_stride": 2},
+      "fire": {"start": 6, "count": 2, "ticks_per_frame": 6, "loop": true, "shadow_stride": 1},
+      "die":  {"start": 8, "count": 2, "ticks_per_frame": 8, "loop": false, "shadow_stride": 1}
+    },
+    "sy_trooper": {
+      "idle": {"start": 0, "count": 2, "ticks_per_frame": 15, "loop": true, "shadow_stride": 2},
+      "walk": {"start": 2, "count": 4, "ticks_per_frame": 6, "loop": true, "shadow_stride": 2},
+      "fire": {"start": 6, "count": 2, "ticks_per_frame": 6, "loop": true, "shadow_stride": 1},
+      "die":  {"start": 8, "count": 2, "ticks_per_frame": 8, "loop": false, "shadow_stride": 1}
+    },
+    "nm_raider": {
+      "idle": {"start": 0, "count": 2, "ticks_per_frame": 15, "loop": true, "shadow_stride": 2},
+      "walk": {"start": 2, "count": 4, "ticks_per_frame": 6, "loop": true, "shadow_stride": 2},
+      "fire": {"start": 6, "count": 2, "ticks_per_frame": 6, "loop": true, "shadow_stride": 1},
+      "die":  {"start": 8, "count": 2, "ticks_per_frame": 8, "loop": false, "shadow_stride": 1}
+    },
+    "vg_siege_mech": {
+      "walk": {"start": 0, "count": 4, "ticks_per_frame": 7, "loop": true, "shadow_stride": 2},
+      "idle": {"start": 0, "count": 1, "ticks_per_frame": 30, "loop": true, "shadow_stride": 1}
+    },
+    "sy_aegis_walker": {
+      "walk": {"start": 0, "count": 4, "ticks_per_frame": 7, "loop": true, "shadow_stride": 2},
       "idle": {"start": 0, "count": 1, "ticks_per_frame": 30, "loop": true, "shadow_stride": 1}
     }
   },
@@ -122,7 +306,7 @@
         {
           "spec_id": "power_plant",
           "display_name": "Power Plant",
-          "asset_id": "power_factory",
+          "asset_id": "vg_power_plant",
           "role": "power",
           "tier": 1,
           "cost_i64": 250,
@@ -138,7 +322,7 @@
         {
           "spec_id": "war_factory",
           "display_name": "War Factory",
-          "asset_id": "power_factory",
+          "asset_id": "vg_war_factory",
           "role": "factory",
           "tier": 1,
           "cost_i64": 500,
@@ -153,7 +337,7 @@
         {
           "spec_id": "radar_relay",
           "display_name": "Radar Relay",
-          "asset_id": "power_factory",
+          "asset_id": "vg_radar_relay",
           "role": "radar",
           "tier": 1,
           "cost_i64": 300,
@@ -169,7 +353,7 @@
         {
           "spec_id": "flak_turret",
           "display_name": "Flak Turret",
-          "asset_id": "grizzly",
+          "asset_id": "vg_flak_turret",
           "role": "turret",
           "tier": 1,
           "cost_i64": 300,
@@ -191,7 +375,7 @@
         {
           "spec_id": "tech_center",
           "display_name": "Tech Center",
-          "asset_id": "power_factory",
+          "asset_id": "vg_tech_center",
           "role": "tech",
           "tier": 2,
           "cost_i64": 450,
@@ -206,7 +390,7 @@
         {
           "spec_id": "heavy_armory",
           "display_name": "Heavy Armory",
-          "asset_id": "power_factory",
+          "asset_id": "vg_heavy_armory",
           "role": "tech",
           "tier": 3,
           "cost_i64": 600,
@@ -223,7 +407,7 @@
         {
           "spec_id": "vanguard_trooper",
           "display_name": "Trooper",
-          "asset_id": "trooper",
+          "asset_id": "vg_trooper",
           "role": "infantry",
           "tier": 1,
           "cost_i64": 100,
@@ -245,7 +429,7 @@
         {
           "spec_id": "grizzly_tank",
           "display_name": "Grizzly Tank",
-          "asset_id": "grizzly",
+          "asset_id": "vg_grizzly",
           "role": "vehicle",
           "tier": 1,
           "cost_i64": 280,
@@ -267,7 +451,7 @@
         {
           "spec_id": "howitzer_spg",
           "display_name": "Howitzer SPG",
-          "asset_id": "grizzly",
+          "asset_id": "vg_howitzer",
           "role": "artillery",
           "tier": 2,
           "cost_i64": 360,
@@ -296,7 +480,7 @@
         {
           "spec_id": "siege_mech",
           "display_name": "Siege Mech",
-          "asset_id": "mech_walker",
+          "asset_id": "vg_siege_mech",
           "role": "vehicle",
           "tier": 3,
           "cost_i64": 460,
@@ -336,7 +520,7 @@
         {
           "spec_id": "fusion_core",
           "display_name": "Fusion Core",
-          "asset_id": "power_factory",
+          "asset_id": "sy_fusion_core",
           "role": "power",
           "tier": 1,
           "cost_i64": 280,
@@ -352,7 +536,7 @@
         {
           "spec_id": "cyber_foundry",
           "display_name": "Cyber Foundry",
-          "asset_id": "power_factory",
+          "asset_id": "sy_cyber_foundry",
           "role": "factory",
           "tier": 1,
           "cost_i64": 500,
@@ -367,7 +551,7 @@
         {
           "spec_id": "sensor_spire",
           "display_name": "Sensor Spire",
-          "asset_id": "power_factory",
+          "asset_id": "sy_sensor_spire",
           "role": "radar",
           "tier": 1,
           "cost_i64": 280,
@@ -383,7 +567,7 @@
         {
           "spec_id": "sam_battery",
           "display_name": "SAM Battery",
-          "asset_id": "grizzly",
+          "asset_id": "sy_sam_battery",
           "role": "turret",
           "tier": 1,
           "cost_i64": 320,
@@ -407,7 +591,7 @@
         {
           "spec_id": "neuro_nexus",
           "display_name": "Neuro Nexus",
-          "asset_id": "power_factory",
+          "asset_id": "sy_neuro_nexus",
           "role": "tech",
           "tier": 2,
           "cost_i64": 440,
@@ -422,7 +606,7 @@
         {
           "spec_id": "apex_conduit",
           "display_name": "Apex Conduit",
-          "asset_id": "power_factory",
+          "asset_id": "sy_apex_conduit",
           "role": "tech",
           "tier": 3,
           "cost_i64": 580,
@@ -439,7 +623,7 @@
         {
           "spec_id": "synapse_trooper",
           "display_name": "Pulse Trooper",
-          "asset_id": "trooper",
+          "asset_id": "sy_trooper",
           "role": "infantry",
           "tier": 1,
           "cost_i64": 110,
@@ -461,7 +645,7 @@
         {
           "spec_id": "pulse_skiff",
           "display_name": "Pulse Skiff",
-          "asset_id": "hover_skiff",
+          "asset_id": "sy_pulse_skiff",
           "role": "vehicle",
           "tier": 1,
           "cost_i64": 220,
@@ -483,7 +667,7 @@
         {
           "spec_id": "interceptor_gunship",
           "display_name": "Interceptor",
-          "asset_id": "gunship",
+          "asset_id": "sy_interceptor",
           "role": "aircraft",
           "tier": 2,
           "cost_i64": 340,
@@ -508,7 +692,7 @@
         {
           "spec_id": "aegis_walker",
           "display_name": "Aegis Walker",
-          "asset_id": "mech_walker",
+          "asset_id": "sy_aegis_walker",
           "role": "vehicle",
           "tier": 3,
           "cost_i64": 440,
@@ -548,7 +732,7 @@
         {
           "spec_id": "wind_turbine",
           "display_name": "Wind Turbine",
-          "asset_id": "power_factory",
+          "asset_id": "nm_wind_turbine",
           "role": "power",
           "tier": 1,
           "cost_i64": 200,
@@ -564,7 +748,7 @@
         {
           "spec_id": "motor_yard",
           "display_name": "Motor Yard",
-          "asset_id": "power_factory",
+          "asset_id": "nm_motor_yard",
           "role": "factory",
           "tier": 1,
           "cost_i64": 460,
@@ -579,7 +763,7 @@
         {
           "spec_id": "comms_mast",
           "display_name": "Comms Mast",
-          "asset_id": "power_factory",
+          "asset_id": "nm_comms_mast",
           "role": "radar",
           "tier": 1,
           "cost_i64": 240,
@@ -595,7 +779,7 @@
         {
           "spec_id": "pillbox_gun",
           "display_name": "Kinetic Pillbox",
-          "asset_id": "grizzly",
+          "asset_id": "nm_pillbox_gun",
           "role": "turret",
           "tier": 1,
           "cost_i64": 240,
@@ -617,7 +801,7 @@
         {
           "spec_id": "scrap_foundry",
           "display_name": "Scrap Foundry",
-          "asset_id": "power_factory",
+          "asset_id": "nm_scrap_foundry",
           "role": "tech",
           "tier": 2,
           "cost_i64": 400,
@@ -632,7 +816,7 @@
         {
           "spec_id": "citadel_works",
           "display_name": "Citadel Works",
-          "asset_id": "power_factory",
+          "asset_id": "nm_citadel_works",
           "role": "tech",
           "tier": 3,
           "cost_i64": 540,
@@ -649,7 +833,7 @@
         {
           "spec_id": "nomad_raider",
           "display_name": "Shadow Raider",
-          "asset_id": "trooper",
+          "asset_id": "nm_raider",
           "role": "infantry",
           "tier": 1,
           "cost_i64": 90,
@@ -671,7 +855,7 @@
         {
           "spec_id": "dune_skiff",
           "display_name": "Dune Skiff",
-          "asset_id": "hover_skiff",
+          "asset_id": "nm_dune_skiff",
           "role": "vehicle",
           "tier": 1,
           "cost_i64": 190,
@@ -693,7 +877,7 @@
         {
           "spec_id": "rocket_buggy",
           "display_name": "Rocket Buggy",
-          "asset_id": "grizzly",
+          "asset_id": "nm_rocket_buggy",
           "role": "artillery",
           "tier": 2,
           "cost_i64": 310,
@@ -722,7 +906,7 @@
         {
           "spec_id": "gunship_raider",
           "display_name": "Raider Gunship",
-          "asset_id": "gunship",
+          "asset_id": "nm_raider_gunship",
           "role": "aircraft",
           "tier": 3,
           "cost_i64": 380,
