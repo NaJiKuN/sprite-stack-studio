@@ -28,6 +28,17 @@ const VSRJ_VERSION := 1
 const VSRS_MAGIC := "VSRS"
 const VSRS_VERSION := 2
 const MAX_SNAPSHOT_RAW_BYTES := 67108864
+const MAX_PIER_RANGES := 256
+const MAX_PLATFORMS := 128
+const MAX_STATIC_PROPS := 4096
+const MAX_RESOURCE_NODES := 256
+const MAX_CARVE_HISTORY := 4096
+const MAX_UNITS := 4096
+const MAX_BUILD_QUEUE := 64
+const MAX_PROJECTILES := 4096
+const MAX_BLAST_NODES := 18432 # GRID_CELLS (16384) + MAX_BRIDGES (2048)
+const MAX_SECTOR_CACHE := 1024
+const MAX_ARRAY_LEN := 1048576
 
 var commands: Array[Dictionary] = []
 var final_tick: int = 0
@@ -53,7 +64,7 @@ static func _get_str(spb: StreamPeerBuffer) -> Dictionary:
 	if spb.get_available_bytes() < 4:
 		return {"ok": false, "val": ""}
 	var n: int = spb.get_u32()
-	if n < 0 or n > spb.get_available_bytes():
+	if n < 0 or n > MAX_ARRAY_LEN or n > spb.get_available_bytes():
 		return {"ok": false, "val": ""}
 	if n == 0:
 		return {"ok": true, "val": ""}
@@ -569,10 +580,13 @@ static func _parse_and_verify_snapshot(bytes: PackedByteArray) -> Dictionary:
 
 
 static func validate_snapshot_bytes(bytes: PackedByteArray) -> Dictionary:
-	var res: Dictionary = _parse_and_verify_snapshot(bytes)
-	if not bool(res.get("ok", false)):
-		return res
-	return {"ok": true}
+	var parsed: Dictionary = _parse_and_verify_snapshot(bytes)
+	if not bool(parsed.get("ok", false)):
+		return parsed
+	var spb := StreamPeerBuffer.new()
+	spb.big_endian = false
+	spb.data_array = parsed["raw"]
+	return _decode_snapshot_payload(spb, int(parsed["ver"]), null, null, true)
 
 
 static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt: Node = null) -> Dictionary:
@@ -581,14 +595,16 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	var parsed: Dictionary = _parse_and_verify_snapshot(bytes)
 	if not bool(parsed.get("ok", false)):
 		return parsed
-	var ver: int = int(parsed["ver"])
-	var raw: PackedByteArray = parsed["raw"]
-
 	var spb := StreamPeerBuffer.new()
 	spb.big_endian = false
-	spb.data_array = raw
+	spb.data_array = parsed["raw"]
+	return _decode_snapshot_payload(spb, int(parsed["ver"]), sim, terrain_opt, false)
 
+
+static func _decode_snapshot_payload(spb: StreamPeerBuffer, ver: int, sim: RefCounted, terrain_opt: Node, dry_run: bool) -> Dictionary:
 	# 1. Grid 6 dims + water + optional VSRS v2 faction header + nav_spec
+	if spb.get_available_bytes() < 48:
+		return {"ok": false, "error": "VSRS header truncated"}
 	var vert_w: int = spb.get_32()
 	var vert_d: int = spb.get_32()
 	var vert_cell_q10: int = spb.get_64()
@@ -601,7 +617,11 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	var loaded_legacy: bool = true
 	var loaded_archetypes: Array[String] = ["legacy_skirmish", "legacy_skirmish"]
 	if ver >= 2:
-		nf = clampi(spb.get_32(), 2, 3)
+		if spb.get_available_bytes() < 5:
+			return {"ok": false, "error": "VSRS v2 faction header truncated"}
+		nf = spb.get_32()
+		if nf < 2 or nf > 3:
+			return {"ok": false, "error": "Invalid VSRS num_factions"}
 		loaded_legacy = spb.get_u8() != 0
 		loaded_archetypes.clear()
 		for _f in range(nf):
@@ -610,21 +630,30 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 				return {"ok": false, "error": "VSRS v2 faction_archetype corrupt"}
 			loaded_archetypes.append(str(ar["val"]))
 
+	if spb.get_available_bytes() < 32:
+		return {"ok": false, "error": "VSRS nav_spec truncated"}
 	var slope_tan2_q20: int = spb.get_64()
 	var water_block_q10: int = spb.get_64()
 	var sun_az_bam: int = spb.get_32()
 	var sun_tan_el_q10: int = spb.get_64()
 	var pr_cnt: int = spb.get_u32()
+	if pr_cnt < 0 or pr_cnt > MAX_PIER_RANGES or spb.get_available_bytes() < pr_cnt * 16:
+		return {"ok": false, "error": "VSRS pr_cnt out of bounds: %d" % pr_cnt}
 	var pier_ranges: Array = []
 	for _pi in range(pr_cnt):
 		pier_ranges.append([spb.get_64(), spb.get_64()])
 
 	# 2. Platforms
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS plat_cnt truncated"}
 	var plat_cnt: int = spb.get_u32()
+	if plat_cnt < 0 or plat_cnt > MAX_PLATFORMS or spb.get_available_bytes() < plat_cnt * 80:
+		return {"ok": false, "error": "VSRS plat_cnt out of bounds: %d" % plat_cnt}
 	var saved_platforms: Array = []
 	for _pli in range(plat_cnt):
 		var pid_r: Dictionary = _get_str(spb)
 		if not bool(pid_r["ok"]): return {"ok": false, "error": "VSRS platform id corrupt"}
+		if spb.get_available_bytes() < 76: return {"ok": false, "error": "VSRS platform payload truncated"}
 		var min_x: int = spb.get_64()
 		var max_x: int = spb.get_64()
 		var min_y: int = spb.get_64()
@@ -646,7 +675,11 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		})
 
 	# 3. road_cell_u8
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS road_len truncated"}
 	var road_len: int = spb.get_u32()
+	if road_len < 0 or road_len > MAX_ARRAY_LEN or spb.get_available_bytes() < road_len:
+		return {"ok": false, "error": "VSRS road_len out of bounds: %d" % road_len}
 	var road_bytes := PackedByteArray()
 	if road_len > 0:
 		var r_res: Array = spb.get_data(road_len)
@@ -654,13 +687,19 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		road_bytes = r_res[1]
 
 	# 4. static_props[]
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS sp_cnt truncated"}
 	var sp_cnt: int = spb.get_u32()
+	if sp_cnt < 0 or sp_cnt > MAX_STATIC_PROPS or spb.get_available_bytes() < sp_cnt * 51:
+		return {"ok": false, "error": "VSRS sp_cnt out of bounds: %d" % sp_cnt}
 	var loaded_props: Array[Dictionary] = []
 	for _si in range(sp_cnt):
 		var id_r: Dictionary = _get_str(spb)
 		var aid_r: Dictionary = _get_str(spb)
 		if not bool(id_r["ok"]) or not bool(aid_r["ok"]):
 			return {"ok": false, "error": "VSRS static_prop string corrupt"}
+		if spb.get_available_bytes() < 43:
+			return {"ok": false, "error": "VSRS static_prop payload truncated"}
 		var px_f: float = spb.get_float(); var py_f: float = spb.get_float(); var pz_f: float = spb.get_float()
 		var qx_f: float = spb.get_float(); var qy_f: float = spb.get_float(); var qz_f: float = spb.get_float(); var qw_f: float = spb.get_float()
 		var sc_f: float = spb.get_float()
@@ -686,7 +725,11 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		loaded_props.append(prop_d)
 
 	# 5. terrain_wet_mask
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS wm_len truncated"}
 	var wm_len: int = spb.get_u32()
+	if wm_len < 0 or wm_len > MAX_ARRAY_LEN or spb.get_available_bytes() < wm_len:
+		return {"ok": false, "error": "VSRS wm_len out of bounds: %d" % wm_len}
 	var saved_wet_mask := PackedByteArray()
 	if wm_len > 0:
 		var wm_res: Array = spb.get_data(wm_len)
@@ -694,6 +737,9 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		saved_wet_mask = wm_res[1]
 
 	# 6. Sim core state
+	var econ_bytes: int = 32 if ver == 1 else nf * 37
+	if spb.get_available_bytes() < 52 + econ_bytes:
+		return {"ok": false, "error": "VSRS sim core state truncated"}
 	var u_sim_tick: int = spb.get_64()
 	var u_next_uid: int = spb.get_64()
 	var u_accum_units: int = spb.get_64()
@@ -721,7 +767,11 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			loaded_lpow[f] = spb.get_u8()
 			loaded_tier[f] = spb.get_32()
 
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS rn_cnt truncated"}
 	var rn_cnt: int = spb.get_u32()
+	if rn_cnt < 0 or rn_cnt > MAX_RESOURCE_NODES or spb.get_available_bytes() < rn_cnt * 48:
+		return {"ok": false, "error": "VSRS rn_cnt out of bounds: %d" % rn_cnt}
 	var loaded_nodes: Array[Dictionary] = []
 	for _rni in range(rn_cnt):
 		loaded_nodes.append({
@@ -733,11 +783,16 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			"rate_i64": spb.get_64(),
 		})
 
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS ch_cnt truncated"}
 	var ch_cnt: int = spb.get_u32()
+	if ch_cnt < 0 or ch_cnt > MAX_CARVE_HISTORY or spb.get_available_bytes() < ch_cnt * 36:
+		return {"ok": false, "error": "VSRS ch_cnt out of bounds: %d" % ch_cnt}
 	var loaded_carves: Array[Dictionary] = []
 	for _chi in range(ch_cnt):
 		var ceid_r: Dictionary = _get_str(spb)
 		if not bool(ceid_r["ok"]): return {"ok": false, "error": "VSRS carve_history corrupt"}
+		if spb.get_available_bytes() < 32: return {"ok": false, "error": "VSRS carve_history payload truncated"}
 		loaded_carves.append({
 			"entity_id": str(ceid_r["val"]),
 			"x_q10": spb.get_64(),
@@ -746,6 +801,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			"r_q10": spb.get_64(),
 		})
 
+	if spb.get_available_bytes() < nf * 24:
+		return {"ok": false, "error": "VSRS ai_states truncated"}
 	var loaded_ai: Array[Dictionary] = []
 	for _af in range(nf):
 		loaded_ai.append({
@@ -757,7 +814,12 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 
 	# 7. Units
 	var inv_q10: float = 1.0 / float(_RtsFlowField.Q10)
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS u_cnt truncated"}
 	var u_cnt: int = spb.get_u32()
+	var min_unit_bytes: int = 335 if ver == 1 else 392
+	if u_cnt < 0 or u_cnt > MAX_UNITS or spb.get_available_bytes() < u_cnt * min_unit_bytes:
+		return {"ok": false, "error": "VSRS u_cnt out of bounds: %d" % u_cnt}
 	var loaded_units: Array[Dictionary] = []
 	for _ui in range(u_cnt):
 		var uid_sr: Dictionary = _get_str(spb)
@@ -765,6 +827,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		var uclip_sr: Dictionary = _get_str(spb)
 		if not bool(uid_sr["ok"]) or not bool(uaid_sr["ok"]) or not bool(uclip_sr["ok"]):
 			return {"ok": false, "error": "VSRS unit strings corrupt"}
+		if spb.get_available_bytes() < 1:
+			return {"ok": false, "error": "VSRS unit has_tint truncated"}
 		var has_tint: bool = spb.get_u8() != 0
 		var tint_s: String = ""
 		if has_tint:
@@ -772,6 +836,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			if not bool(tr["ok"]): return {"ok": false, "error": "VSRS unit status_tint corrupt"}
 			tint_s = str(tr["val"])
 
+		if spb.get_available_bytes() < 322:
+			return {"ok": false, "error": "VSRS unit payload truncated"}
 		var u_uid: int = spb.get_64()
 		var u_fac: int = spb.get_32()
 		var u_dom: int = spb.get_32()
@@ -832,6 +898,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		var u_cargo: int = spb.get_64()
 
 		var bq_cnt: int = spb.get_u32()
+		if bq_cnt < 0 or bq_cnt > MAX_BUILD_QUEUE or spb.get_available_bytes() < bq_cnt * 4:
+			return {"ok": false, "error": "VSRS bq_cnt out of bounds: %d" % bq_cnt}
 		var u_bq: Array[String] = []
 		for _bqi in range(bq_cnt):
 			var bqr: Dictionary = _get_str(spb)
@@ -857,6 +925,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			var sr_ab: Dictionary = _get_str(spb)
 			if not bool(sr_sid["ok"]) or not bool(sr_rol["ok"]) or not bool(sr_ab["ok"]):
 				return {"ok": false, "error": "VSRS v2 unit metadata corrupt"}
+			if spb.get_available_bytes() < 45:
+				return {"ok": false, "error": "VSRS v2 unit metadata payload truncated"}
 			u_spec_id = str(sr_sid["val"])
 			u_role = str(sr_rol["val"])
 			u_ab_id = str(sr_ab["val"])
@@ -924,8 +994,12 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	var loaded_next_pid: int = 1
 	var loaded_projs: Array[Dictionary] = []
 	if ver >= 2:
+		if spb.get_available_bytes() < 12:
+			return {"ok": false, "error": "VSRS v2 projectiles header truncated"}
 		loaded_next_pid = spb.get_64()
 		var pr_cnt2: int = spb.get_u32()
+		if pr_cnt2 < 0 or pr_cnt2 > MAX_PROJECTILES or spb.get_available_bytes() < pr_cnt2 * 192:
+			return {"ok": false, "error": "VSRS pr_cnt2 out of bounds: %d" % pr_cnt2}
 		for _pri in range(pr_cnt2):
 			loaded_projs.append({
 				"pid": spb.get_64(),
@@ -951,23 +1025,41 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			})
 
 	# 8. Flow time-distributed memory
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS vh_len truncated"}
 	var vh_len: int = spb.get_u32()
+	if vh_len < 0 or vh_len > MAX_ARRAY_LEN or spb.get_available_bytes() < vh_len * 4:
+		return {"ok": false, "error": "VSRS vh_len out of bounds: %d" % vh_len}
 	var vert_h := PackedInt32Array(); vert_h.resize(vh_len)
 	for i in range(vh_len):
 		vert_h[i] = spb.get_32()
 
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS bm_len truncated"}
 	var bm_len: int = spb.get_u32()
+	if bm_len < 0 or bm_len > MAX_ARRAY_LEN or spb.get_available_bytes() < bm_len * 2:
+		return {"ok": false, "error": "VSRS bm_len out of bounds: %d" % bm_len}
 	var brick_m := PackedInt32Array(); brick_m.resize(bm_len)
 	for i in range(bm_len):
 		brick_m[i] = spb.get_u16()
 
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS obs_len truncated"}
 	var obs_len: int = spb.get_u32()
-	var obs_res: Array = spb.get_data(obs_len)
-	if int(obs_res[0]) != OK: return {"ok": false, "error": "VSRS static_obs_u8 corrupt"}
-	var obs_bytes: PackedByteArray = obs_res[1]
+	if obs_len < 0 or obs_len > MAX_ARRAY_LEN or spb.get_available_bytes() < obs_len:
+		return {"ok": false, "error": "VSRS obs_len out of bounds: %d" % obs_len}
+	var obs_bytes := PackedByteArray()
+	if obs_len > 0:
+		var obs_res: Array = spb.get_data(obs_len)
+		if int(obs_res[0]) != OK: return {"ok": false, "error": "VSRS static_obs_u8 corrupt"}
+		obs_bytes = obs_res[1]
 
+	if spb.get_available_bytes() < 8:
+		return {"ok": false, "error": "VSRS blast header truncated"}
 	var blast_cnt: int = spb.get_32()
 	var tb_cnt: int = spb.get_u32()
+	if tb_cnt < 0 or tb_cnt > MAX_BLAST_NODES or spb.get_available_bytes() < tb_cnt * 18:
+		return {"ok": false, "error": "VSRS tb_cnt out of bounds: %d" % tb_cnt}
 	var blast_nodes: Array[Dictionary] = []
 	for _bi in range(tb_cnt):
 		blast_nodes.append({
@@ -979,6 +1071,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			"dy": spb.get_8(),
 		})
 
+	if spb.get_available_bytes() < nf * 5 * _RtsFlowField.GRID_CELLS:
+		return {"ok": false, "error": "VSRS vision masks truncated"}
 	var vis_buckets: Array = []
 	var explored: Array[PackedByteArray] = []
 	for _f in range(nf):
@@ -992,7 +1086,11 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		if int(er[0]) != OK: return {"ok": false, "error": "VSRS explored_mask corrupt"}
 		explored.append(er[1])
 
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS total_nodes truncated"}
 	var total_nodes: int = spb.get_u32()
+	if total_nodes < 0 or total_nodes > MAX_ARRAY_LEN or spb.get_available_bytes() < nf * total_nodes * 2:
+		return {"ok": false, "error": "VSRS total_nodes out of bounds: %d" % total_nodes}
 	var f_intel: Array[PackedInt32Array] = []
 	for _f in range(nf):
 		var fi := PackedInt32Array(); fi.resize(total_nodes)
@@ -1000,6 +1098,8 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 			fi[ni] = spb.get_u16()
 		f_intel.append(fi)
 
+	if spb.get_available_bytes() < nf * 8 + 20:
+		return {"ok": false, "error": "VSRS hazard/nav header truncated"}
 	var hsec := PackedInt64Array(); hsec.resize(nf)
 	for f in range(nf):
 		hsec[f] = spb.get_64()
@@ -1007,12 +1107,17 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 	var dirty_sec: int = spb.get_64()
 	var rr_cursor: int = spb.get_32()
 
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS sc_cnt truncated"}
 	var sc_cnt: int = spb.get_u32()
+	if sc_cnt < 0 or sc_cnt > MAX_SECTOR_CACHE or spb.get_available_bytes() < sc_cnt * 524:
+		return {"ok": false, "error": "VSRS sc_cnt out of bounds: %d" % sc_cnt}
 	var lru_order: Array[String] = []
 	var sec_cache: Dictionary = {}
 	for _sci in range(sc_cnt):
 		var kr: Dictionary = _get_str(spb)
 		if not bool(kr["ok"]): return {"ok": false, "error": "VSRS sector key corrupt"}
+		if spb.get_available_bytes() < 520: return {"ok": false, "error": "VSRS sector payload truncated"}
 		var k_str: String = str(kr["val"])
 		var s_ver: int = spb.get_64()
 		var fxr: Array = spb.get_data(256)
@@ -1031,10 +1136,27 @@ static func decode_snapshot(sim: RefCounted, bytes: PackedByteArray, terrain_opt
 		lru_order.append(k_str)
 		sec_cache[k_str] = {"fx": fx, "fy": fy, "ver": s_ver}
 
+	if spb.get_available_bytes() < 4:
+		return {"ok": false, "error": "VSRS sm_len truncated"}
 	var sm_len: int = spb.get_u32()
-	var sm_res: Array = spb.get_data(sm_len)
-	if int(sm_res[0]) != OK: return {"ok": false, "error": "VSRS shadow_mask_u8 corrupt"}
-	var shd_bytes: PackedByteArray = sm_res[1]
+	if sm_len < 0 or sm_len > MAX_ARRAY_LEN or spb.get_available_bytes() < sm_len:
+		return {"ok": false, "error": "VSRS sm_len out of bounds: %d" % sm_len}
+	var shd_bytes := PackedByteArray()
+	if sm_len > 0:
+		var sm_res: Array = spb.get_data(sm_len)
+		if int(sm_res[0]) != OK: return {"ok": false, "error": "VSRS shadow_mask_u8 corrupt"}
+		shd_bytes = sm_res[1]
+
+	if spb.get_available_bytes() != 0:
+		return {"ok": false, "error": "VSRS trailing byte count mismatch: %d" % spb.get_available_bytes()}
+
+	if dry_run:
+		return {
+			"ok": true,
+			"error": "",
+			"ver": ver,
+			"sim_tick": u_sim_tick,
+		}
 
 	# Commit to sim & flow in strict order!
 	if sim.flow == null:

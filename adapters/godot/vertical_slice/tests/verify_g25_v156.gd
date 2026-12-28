@@ -60,6 +60,21 @@ func _assert_true(cond: bool, msg: String) -> void:
 		_assert_fn.call(cond, msg)
 
 
+static func _wrap_vsrs_v2(raw: PackedByteArray) -> PackedByteArray:
+	var chk: int = _Journal.fnv1a_32_bytes(raw)
+	var comp: PackedByteArray = raw.compress(FileAccess.COMPRESSION_DEFLATE)
+	var hdr := StreamPeerBuffer.new()
+	hdr.big_endian = false
+	hdr.put_data("VSRS".to_ascii_buffer())
+	hdr.put_u32(2)
+	hdr.put_u32(raw.size())
+	hdr.put_u32(chk)
+	hdr.put_u32(comp.size())
+	var out: PackedByteArray = hdr.data_array
+	out.append_array(comp)
+	return out
+
+
 static func _rm_dir_recursive(abs_dir: String) -> void:
 	if abs_dir.is_empty() or not DirAccess.dir_exists_absolute(abs_dir):
 		return
@@ -441,14 +456,54 @@ func _test_g25_cpu_lobby_replay() -> void:
 	# Corrupt .vsrs must fail atomically WITHOUT mutating the running match
 	var corrupt_vsrs: PackedByteArray = valid_vsrs.duplicate()
 	corrupt_vsrs[corrupt_vsrs.size() - 1] = corrupt_vsrs[corrupt_vsrs.size() - 1] ^ 0xFF
+
+	# Valid-CRC / valid-zlib malicious inner VSRS payloads:
+	# (a) truncated 8-byte inner payload
+	var raw_trunc8 := PackedByteArray()
+	raw_trunc8.resize(8)
+	raw_trunc8.fill(0)
+	var parsed_valid: Dictionary = _Journal._parse_and_verify_snapshot(valid_vsrs)
+	_assert_true(bool(parsed_valid.get("ok", false)), "G25-CPU-LOBBY-REPLAY valid_vsrs failed _parse_and_verify_snapshot")
+	var valid_raw: PackedByteArray = parsed_valid.get("raw", PackedByteArray())
+	# (b) corrupt inner num_factions = 99 (offset 48: vert_w/d=8 + 5*i64=40)
+	var raw_bad_nf: PackedByteArray = valid_raw.duplicate()
+	raw_bad_nf[48] = 99
+	raw_bad_nf[49] = 0
+	raw_bad_nf[50] = 0
+	raw_bad_nf[51] = 0
+	# (c) huge inner pr_cnt = 0x64726175
+	var raw_huge_pr: PackedByteArray = valid_raw.duplicate()
+	var scan_spb := StreamPeerBuffer.new()
+	scan_spb.big_endian = false
+	scan_spb.data_array = raw_huge_pr
+	scan_spb.seek(48)
+	var nf_scan: int = scan_spb.get_32()
+	scan_spb.get_u8() # is_legacy_mode
+	for _fs in range(nf_scan):
+		var slen: int = scan_spb.get_u32()
+		scan_spb.seek(scan_spb.get_position() + slen)
+	scan_spb.seek(scan_spb.get_position() + 28) # slope_tan2(8)+water_block(8)+sun_az(4)+sun_tan_el(8)
+	var pr_off: int = scan_spb.get_position()
+	raw_huge_pr[pr_off] = 0x75
+	raw_huge_pr[pr_off + 1] = 0x61
+	raw_huge_pr[pr_off + 2] = 0x72
+	raw_huge_pr[pr_off + 3] = 0x64
+
+	var auto_before: bool = bool(root_ctrl.autopilot_enabled)
+	var flipped_auto_meta: Dictionary = valid_meta.duplicate(true)
+	flipped_auto_meta["autopilot"] = not auto_before
+
 	var vsrs_bad_cases: Array[Dictionary] = [
-		{"stem": "zero_vsrs", "bytes": PackedByteArray()},
-		{"stem": "corrupt_vsrs_crc", "bytes": corrupt_vsrs},
+		{"stem": "zero_vsrs", "bytes": PackedByteArray(), "meta": valid_meta},
+		{"stem": "corrupt_vsrs_crc", "bytes": corrupt_vsrs, "meta": valid_meta},
+		{"stem": "valid_crc_trunc8", "bytes": _wrap_vsrs_v2(raw_trunc8), "meta": flipped_auto_meta},
+		{"stem": "valid_crc_bad_nf99", "bytes": _wrap_vsrs_v2(raw_bad_nf), "meta": flipped_auto_meta},
+		{"stem": "valid_crc_huge_pr_cnt", "bytes": _wrap_vsrs_v2(raw_huge_pr), "meta": flipped_auto_meta},
 	]
 	for vbc in vsrs_bad_cases:
 		var vs_stem: String = str(vbc["stem"])
 		var fm_v := FileAccess.open(tmp_dir.path_join(vs_stem + ".meta.json"), FileAccess.WRITE)
-		fm_v.store_string(JSON.stringify(valid_meta))
+		fm_v.store_string(JSON.stringify(vbc["meta"]))
 		fm_v.close()
 		var fs_v := FileAccess.open(tmp_dir.path_join(vs_stem + ".vsrs"), FileAccess.WRITE)
 		fs_v.store_buffer(vbc["bytes"] as PackedByteArray)
@@ -456,9 +511,12 @@ func _test_g25_cpu_lobby_replay() -> void:
 		var fj_v := FileAccess.open(tmp_dir.path_join(vs_stem + ".vsrj"), FileAccess.WRITE)
 		fj_v.store_buffer(valid_vsrj)
 		fj_v.close()
+		var t0_ms: int = Time.get_ticks_msec()
 		var vr_snap: Dictionary = root_ctrl.load_saved_snapshot(vs_stem)
+		var dt_ms: int = Time.get_ticks_msec() - t0_ms
 		_assert_true(not bool(vr_snap.get("ok", false)), "G25-CPU-LOBBY-REPLAY load_saved_snapshot('%s') must fail" % vs_stem)
-		_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY corrupt snapshot '%s' mutated active match (tick=%d hash=%d)" % [vs_stem, int(root_ctrl.sim.sim_tick), root_ctrl.sim.compute_sim_lockstep_hash()])
+		_assert_true(dt_ms < 500, "G25-CPU-LOBBY-REPLAY load_saved_snapshot('%s') took too long (%dms)" % [vs_stem, dt_ms])
+		_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and bool(root_ctrl.autopilot_enabled) == auto_before and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY corrupt snapshot '%s' mutated active match (tick=%d auto=%s hash=%d)" % [vs_stem, int(root_ctrl.sim.sim_tick), str(root_ctrl.autopilot_enabled), root_ctrl.sim.compute_sim_lockstep_hash()])
 
 	# Untrusted meta.json stem must NOT override the validated filename stem in list_saved_replays()
 	var poison_meta: Dictionary = valid_meta.duplicate(true)
@@ -483,6 +541,28 @@ func _test_g25_cpu_lobby_replay() -> void:
 	var path_b_err: Error = ss_tmp.load_manifest("res://vertical_slice/assets/vg_grizzly.vsvox.json")
 	_assert_true(path_b_err == ERR_INVALID_DATA, "G25-CPU-LOBBY-REPLAY SpriteStack2D must reject Path B vsvox-manifest with ERR_INVALID_DATA (got %d)" % path_b_err)
 	ss_tmp.free()
+
+	# Path A SpriteStack2D must fail when files.color PNG does not exist on disk
+	var missing_png_dir: String = tmp_dir.path_join("missing_png_asset")
+	DirAccess.make_dir_recursive_absolute(missing_png_dir)
+	var missing_json_p: String = missing_png_dir.path_join("metadata.json")
+	var fm_mp := FileAccess.open(missing_json_p, FileAccess.WRITE)
+	fm_mp.store_string(JSON.stringify({
+		"asset_id": "missing_png_test",
+		"parts": [{
+			"id": "base_hull",
+			"files": {"color": "does_not_exist.png"},
+			"slice_size": [16, 16],
+			"slice_count": 1,
+			"frame_count": 1,
+			"slices_per_frame": 1,
+		}],
+	}))
+	fm_mp.close()
+	var ss_miss: Node2D = SS2DCls.new() as Node2D
+	var miss_err: Error = ss_miss.load_manifest(missing_json_p)
+	_assert_true(miss_err != OK, "G25-CPU-LOBBY-REPLAY SpriteStack2D must fail when files.color PNG is missing (got %d)" % miss_err)
+	ss_miss.free()
 
 	# Keyboard focus & lobby isolation: KEY_F1 while lobby visible (and KEY_L when inside live SceneTree viewport)
 	root_ctrl.lobby.open_lobby(root_ctrl.list_saved_replays())

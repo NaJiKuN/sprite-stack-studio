@@ -30,6 +30,7 @@ from .security import (
     parse_json_field,
     parse_json_or_form,
     pil_to_data_url,
+    safe_rel_path,
     safe_resolve_path,
     sanitize_id,
 )
@@ -129,10 +130,7 @@ async def api_v2_maps_generate(request: Request) -> dict[str, Any]:
     out_path = engine_map.save_rts_map(mdata, EXPORTS_DIR / map_filename)
     preview_b64 = _render_map_preview_b64(mdata)
 
-    try:
-        map_rel_path = out_path.relative_to(STUDIO_ROOT).as_posix()
-    except ValueError:
-        map_rel_path = out_path.name
+    map_rel_path = safe_rel_path(out_path)
 
     return {
         "ok": bool(val["ok"]),

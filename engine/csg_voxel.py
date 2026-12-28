@@ -215,6 +215,58 @@ CSG_MAX_EXTENT = 256.0
 CSG_MAX_AXIS_VOXELS = 256
 CSG_MAX_VOLUME_VOXELS = 256 * 256 * 256
 CSG_MAX_VOXEL_SIZE = 16.0
+MAX_OP_DEPTH = 32
+
+
+def _check_csg_op_depth(spec: Any, max_depth: int = MAX_OP_DEPTH) -> str | None:
+    """Iteratively check CSG op/children nesting depth BEFORE deepcopy or recursion."""
+    if not isinstance(spec, dict):
+        return None
+    parts = spec.get("parts")
+    if not isinstance(parts, list):
+        return None
+    stack: list[tuple[Any, int]] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        ops = p.get("ops")
+        if isinstance(ops, list):
+            for op in ops:
+                stack.append((op, 1))
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            return f"CSG op nesting depth exceeds {max_depth}"
+        if isinstance(node, dict):
+            children = node.get("children")
+            if isinstance(children, list):
+                next_depth = depth + 1
+                if next_depth > max_depth and children:
+                    return f"CSG op nesting depth exceeds {max_depth}"
+                for ch in children:
+                    stack.append((ch, next_depth))
+    return None
+
+
+def _check_int_field(
+    val: Any,
+    label: str,
+    errors: list[str],
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        errors.append(f"{label} must be a finite integer (got {val!r}).")
+        return None
+    iv = int(val)
+    if min_val is not None and iv < min_val:
+        errors.append(f"{label} must be >= {min_val} (got {iv}).")
+        return None
+    if max_val is not None and iv > max_val:
+        errors.append(f"{label} must be <= {max_val} (got {iv}).")
+        return None
+    return iv
 
 
 def _check_finite_num(
@@ -287,8 +339,12 @@ def _validate_csg_op(
     warnings: list[str],
     *,
     allowed_types: frozenset[str] = VALID_OP_TYPES,
+    _depth: int = 1,
 ) -> bool:
     """Validate one CSG op (and recursively validate `smooth_blend.children`). Returns True if mode == 'add'."""
+    if _depth > MAX_OP_DEPTH:
+        errors.append(f"Part '{pid}' {label}: CSG op nesting depth exceeds {MAX_OP_DEPTH}")
+        return False
     if not isinstance(op, dict):
         errors.append(f"Part '{pid}' {label} must be an object.")
         return False
@@ -437,7 +493,15 @@ def _validate_csg_op(
             child_adds = 0
             sb_allowed = SMOOTH_BLEND_CHILD_TYPES | {"smooth_blend"}
             for ci, ch in enumerate(children):
-                if _validate_csg_op(ch, pid, f"{label}.children[{ci}]", errors, warnings, allowed_types=sb_allowed):
+                if _validate_csg_op(
+                    ch,
+                    pid,
+                    f"{label}.children[{ci}]",
+                    errors,
+                    warnings,
+                    allowed_types=sb_allowed,
+                    _depth=_depth + 1,
+                ):
                     child_adds += 1
             if child_adds == 0:
                 errors.append(f"{prefix} has no 'add' children.")
@@ -474,6 +538,9 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
 
     if not isinstance(spec, dict):
         return {"ok": False, "errors": ["CSG spec root must be a JSON object."], "warnings": []}
+    depth_err = _check_csg_op_depth(spec)
+    if depth_err is not None:
+        return {"ok": False, "errors": [depth_err], "warnings": []}
     if "schema" in spec and str(spec.get("schema")).strip() not in SUPPORTED_CSG_SCHEMAS:
         errors.append(
             f"Unsupported schema '{spec.get('schema')}'. Expected one of {sorted(SUPPORTED_CSG_SCHEMAS)}."
@@ -586,6 +653,57 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
             errors.append(
                 f"Socket '{s.get('id', si)}' references unknown parent_id '{spid}'. Valid part_ids: {sorted(seen_ids)}"
             )
+
+    # Strictly validate optional `clips` array
+    if "clips" in spec and spec["clips"] is not None:
+        clips = spec["clips"]
+        if not isinstance(clips, list):
+            errors.append("Spec 'clips' must be an array of objects.")
+        else:
+            for ci, clip in enumerate(clips):
+                clabel = f"clips[{ci}]"
+                if not isinstance(clip, dict):
+                    errors.append(f"{clabel} must be an object.")
+                    continue
+                if "name" in clip and clip["name"] is not None:
+                    if not isinstance(clip["name"], str) or not clip["name"].strip():
+                        errors.append(f"{clabel}.name must be a non-empty string.")
+                if "id" in clip and clip["id"] is not None:
+                    if not isinstance(clip["id"], str) or not clip["id"].strip():
+                        errors.append(f"{clabel}.id must be a non-empty string.")
+                clip_name = (
+                    clip.get("name")
+                    if clip.get("name") is not None
+                    else clip.get("id")
+                )
+                if not isinstance(clip_name, str) or not clip_name.strip():
+                    errors.append(f"{clabel} requires a non-empty 'name' or 'id' string.")
+                if "frame_count" in clip and clip["frame_count"] is not None:
+                    _check_int_field(clip["frame_count"], f"{clabel}.frame_count", errors, min_val=1, max_val=64)
+                if "count" in clip and clip["count"] is not None:
+                    _check_int_field(clip["count"], f"{clabel}.count", errors, min_val=1, max_val=64)
+                if "start" in clip and clip["start"] is not None:
+                    _check_int_field(clip["start"], f"{clabel}.start", errors, min_val=0)
+                if "fps" in clip and clip["fps"] is not None:
+                    _check_finite_num(clip["fps"], f"{clabel}.fps", errors, min_val=0.0, max_val=240.0, min_exclusive=True)
+                if "shadow_stride" in clip and clip["shadow_stride"] is not None:
+                    _check_int_field(clip["shadow_stride"], f"{clabel}.shadow_stride", errors, min_val=1, max_val=64)
+                for list_key in ("frames", "keyframes"):
+                    if list_key not in clip or clip[list_key] is None:
+                        continue
+                    entries = clip[list_key]
+                    if not isinstance(entries, list):
+                        errors.append(f"{clabel}.{list_key} must be an array of objects.")
+                        continue
+                    if len(entries) > 64:
+                        errors.append(f"{clabel}.{list_key} length ({len(entries)}) exceeds max 64.")
+                    for ki, kf in enumerate(entries):
+                        klabel = f"{clabel}.{list_key}[{ki}]"
+                        if not isinstance(kf, dict):
+                            errors.append(f"{klabel} must be an object.")
+                            continue
+                        if "frame" in kf and kf["frame"] is not None:
+                            _check_int_field(kf["frame"], f"{klabel}.frame", errors, min_val=0)
 
     return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings}
 
@@ -2118,6 +2236,9 @@ def compile_csg_spec(
     strict: bool = True,
 ) -> dict[str, Any]:
     """Validate and compile a complete `vscsg/1` specification (+ optional parametric `clips`)."""
+    depth_err = _check_csg_op_depth(spec)
+    if depth_err is not None:
+        raise ValueError(depth_err)
     spec = expand_kitbash_macros(spec)
     val = csg_validate(spec)
     if strict and not val["ok"]:

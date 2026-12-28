@@ -1153,6 +1153,7 @@ def _build_refine_ref_parser() -> argparse.ArgumentParser:
 
 def _run_refine_ref(argv: list[str]) -> int:
     import numpy as np
+    from PIL import UnidentifiedImageError
     from engine import csg_voxel as engine_csg
     from engine import distance_field as engine_df
     from engine import inverse_ref as engine_inv
@@ -1178,236 +1179,240 @@ def _run_refine_ref(argv: list[str]) -> int:
         print(f"[error] Reference image not found: {ref_path}", file=sys.stderr)
         return 1
 
-    t0 = time.perf_counter()
-    out_dir = Path(args.out).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    asset_id = _sanitize_id(args.asset_id or src_path.stem)
-    preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
-    target_wdz = _parse_target_size_wdz(args.target_size)
-    can_dz = 1.0
+    try:
+        t0 = time.perf_counter()
+        out_dir = Path(args.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        asset_id = _sanitize_id(args.asset_id or src_path.stem)
+        preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
+        target_wdz = _parse_target_size_wdz(args.target_size)
+        can_dz = 1.0
 
-    # 1. Load source 3D volume (.vox, .glb/.obj, or .vsvox)
-    ext = src_path.suffix.lower()
-    if ext == ".vox":
-        vx = engine_vox.load_vox_volume(src_path, target_footprint_px=0, quality="bake", mirror_x=False)
-        occ = np.asarray(vx["occ"], dtype=bool)
-        base_rgb = np.asarray(vx["base_rgb"], dtype=np.uint8)
-        em_raw = np.asarray(vx.get("emissive_override", np.zeros(occ.shape, dtype=np.float32)), dtype=np.float32)
-    elif ext in (".glb", ".obj"):
-        mesh_dict, _ = engine_mv.load_mesh_parts(src_path)
-        verts_list = [v for (v, _f) in mesh_dict.values() if v.size]
-        if not verts_list:
-            print(f"[error] No mesh geometry found in {src_path}", file=sys.stderr)
-            return 1
-        all_v = np.concatenate(verts_list, axis=0)
-        wmin = all_v.min(axis=0)
-        wmax = all_v.max(axis=0)
-        span = np.maximum(wmax - wmin, 1e-4)
-        if target_wdz is not None:
-            W, D, Z = target_wdz
+        # 1. Load source 3D volume (.vox, .glb/.obj, or .vsvox)
+        ext = src_path.suffix.lower()
+        if ext == ".vox":
+            vx = engine_vox.load_vox_volume(src_path, target_footprint_px=0, quality="bake", mirror_x=False)
+            occ = np.asarray(vx["occ"], dtype=bool)
+            base_rgb = np.asarray(vx["base_rgb"], dtype=np.uint8)
+            em_raw = np.asarray(vx.get("emissive_override", np.zeros(occ.shape, dtype=np.float32)), dtype=np.float32)
+        elif ext in (".glb", ".obj"):
+            mesh_dict, _ = engine_mv.load_mesh_parts(src_path)
+            verts_list = [v for (v, _f) in mesh_dict.values() if v.size]
+            if not verts_list:
+                print(f"[error] No mesh geometry found in {src_path}", file=sys.stderr)
+                return 1
+            all_v = np.concatenate(verts_list, axis=0)
+            wmin = all_v.min(axis=0)
+            wmax = all_v.max(axis=0)
+            span = np.maximum(wmax - wmin, 1e-4)
+            if target_wdz is not None:
+                W, D, Z = target_wdz
+            else:
+                max_s = float(span.max())
+                W = max(8, int(round(40.0 * span[0] / max_s)))
+                D = max(8, int(round(40.0 * span[1] / max_s)))
+                Z = max(6, int(round(40.0 * span[2] / max_s)))
+            occ = np.zeros((Z, D, W), dtype=bool)
+            for verts, faces in mesh_dict.values():
+                if verts.size and faces.size:
+                    occ |= engine_mv.voxelize_mesh_to_grid(verts, faces, wmin, wmax, (Z, D, W))
+            base_rgb = np.full((Z, D, W, 3), 140, dtype=np.uint8)
+            em_raw = np.zeros((Z, D, W), dtype=np.float32)
+        elif ext == ".vsvox":
+            dec = engine_vsvox.decode_vsvox(src_path.read_bytes(), build_gpu_grids=True)
+            p0 = dec["parts"][0]
+            occ = np.asarray(p0["occ"], dtype=bool)
+            Zp, Dp, Wp = occ.shape
+            int_rgb = np.asarray(p0.get("interior_rgb", (140, 140, 140)), dtype=np.uint8)
+            base_rgb = np.zeros((Zp, Dp, Wp, 3), dtype=np.uint8)
+            base_rgb[occ] = int_rgb
+            em_raw = np.zeros((Zp, Dp, Wp), dtype=np.float32)
+            sc = p0.get("skin_coords")
+            if sc is None:
+                sc = np.argwhere(engine_df.extract_skin_mask(occ))
+            sc = np.asarray(sc, dtype=np.int32)
+            if sc.shape[0] > 0:
+                s0 = np.asarray(p0["skin_tex0_rgb"], dtype=np.uint8)
+                s1 = np.asarray(p0["skin_tex1_rgba"], dtype=np.uint8)
+                base_rgb[sc[:, 0], sc[:, 1], sc[:, 2]] = s0
+                em_raw[sc[:, 0], sc[:, 1], sc[:, 2]] = (s1[:, 2] & 0x0F).astype(np.float32) / np.float32(15.0)
+            can_dz = float(dec.get("canonical_dz", 1.0))
         else:
-            max_s = float(span.max())
-            W = max(8, int(round(40.0 * span[0] / max_s)))
-            D = max(8, int(round(40.0 * span[1] / max_s)))
-            Z = max(6, int(round(40.0 * span[2] / max_s)))
-        occ = np.zeros((Z, D, W), dtype=bool)
-        for verts, faces in mesh_dict.values():
-            if verts.size and faces.size:
-                occ |= engine_mv.voxelize_mesh_to_grid(verts, faces, wmin, wmax, (Z, D, W))
-        base_rgb = np.full((Z, D, W, 3), 140, dtype=np.uint8)
-        em_raw = np.zeros((Z, D, W), dtype=np.float32)
-    elif ext == ".vsvox":
-        dec = engine_vsvox.decode_vsvox(src_path.read_bytes(), build_gpu_grids=True)
-        p0 = dec["parts"][0]
-        occ = np.asarray(p0["occ"], dtype=bool)
-        Zp, Dp, Wp = occ.shape
-        int_rgb = np.asarray(p0.get("interior_rgb", (140, 140, 140)), dtype=np.uint8)
-        base_rgb = np.zeros((Zp, Dp, Wp, 3), dtype=np.uint8)
-        base_rgb[occ] = int_rgb
-        em_raw = np.zeros((Zp, Dp, Wp), dtype=np.float32)
-        sc = p0.get("skin_coords")
-        if sc is None:
-            sc = np.argwhere(engine_df.extract_skin_mask(occ))
-        sc = np.asarray(sc, dtype=np.int32)
-        if sc.shape[0] > 0:
-            s0 = np.asarray(p0["skin_tex0_rgb"], dtype=np.uint8)
-            s1 = np.asarray(p0["skin_tex1_rgba"], dtype=np.uint8)
-            base_rgb[sc[:, 0], sc[:, 1], sc[:, 2]] = s0
-            em_raw[sc[:, 0], sc[:, 1], sc[:, 2]] = (s1[:, 2] & 0x0F).astype(np.float32) / np.float32(15.0)
-        can_dz = float(dec.get("canonical_dz", 1.0))
-    else:
-        print(f"[error] Unsupported model extension '{ext}' (expected .glb/.obj/.vox/.vsvox)", file=sys.stderr)
-        return 1
+            print(f"[error] Unsupported model extension '{ext}' (expected .glb/.obj/.vox/.vsvox)", file=sys.stderr)
+            return 1
 
-    # 2. Normalize reference image (strip_outline + Grid-Phase or W_proj x H_proj target scaling)
-    norm = engine_inv.normalize_reference_image(
-        str(ref_path),
-        art_scale=args.art_scale,
-        target_size_wdz=target_wdz,
-        yaw_deg=float(args.yaw),
-        elev_deg=float(args.elev),
-        canonical_dz=can_dz,
-        strip_outline=args.strip_outline,
-    )
-    ref_rgba = norm["rgba"]
-    ref_alpha = norm["alpha"]
+        # 2. Normalize reference image (strip_outline + Grid-Phase or W_proj x H_proj target scaling)
+        norm = engine_inv.normalize_reference_image(
+            str(ref_path),
+            art_scale=args.art_scale,
+            target_size_wdz=target_wdz,
+            yaw_deg=float(args.yaw),
+            elev_deg=float(args.elev),
+            canonical_dz=can_dz,
+            strip_outline=args.strip_outline,
+        )
+        ref_rgba = norm["rgba"]
+        ref_alpha = norm["alpha"]
 
-    # 3. Estimate exact 3D bilateral symmetry plane `x_sym` via mirror-IoU (immune to side radars!)
-    Z, D, W = occ.shape
-    x_sym = engine_inv.estimate_symmetry_x(occ)
-    cp_single = engine_csg.CompiledCsgPart(
-        part_id="base_hull",
-        parent_id=None,
-        parent_idx=-1,
-        occ=occ.copy(),
-        rgb=base_rgb.copy(),
-        albedo_ao_rgb=None,
-        color_tag_ids=np.zeros((Z, D, W), dtype=np.int16),
-        color_tag_names=["mesh"],
-        team_mask=np.zeros((Z, D, W), dtype=np.float32),
-        emissive_mask=em_raw.copy(),
-        material_ids=np.full((Z, D, W), -1, dtype=np.int16),
-        pivot_xyz=(float(x_sym), float(D) * 0.5, 0.0),
-        attach_xyz=(0.0, 0.0, 0.0),
-        mirror_x=bool(args.mirror_x),
-    )
-    parts_work = [cp_single]
+        # 3. Estimate exact 3D bilateral symmetry plane `x_sym` via mirror-IoU (immune to side radars!)
+        Z, D, W = occ.shape
+        x_sym = engine_inv.estimate_symmetry_x(occ)
+        cp_single = engine_csg.CompiledCsgPart(
+            part_id="base_hull",
+            parent_id=None,
+            parent_idx=-1,
+            occ=occ.copy(),
+            rgb=base_rgb.copy(),
+            albedo_ao_rgb=None,
+            color_tag_ids=np.zeros((Z, D, W), dtype=np.int16),
+            color_tag_names=["mesh"],
+            team_mask=np.zeros((Z, D, W), dtype=np.float32),
+            emissive_mask=em_raw.copy(),
+            material_ids=np.full((Z, D, W), -1, dtype=np.int16),
+            pivot_xyz=(float(x_sym), float(D) * 0.5, 0.0),
+            attach_xyz=(0.0, 0.0, 0.0),
+            mirror_x=bool(args.mirror_x),
+        )
+        parts_work = [cp_single]
 
-    # 4. Register pose via Huber-Chamfer (no centroid bias)
-    pose = engine_inv.register_pose_huber_chamfer(
-        parts_work,
-        ref_alpha,
-        canonical_dz=can_dz,
-        init_yaw_deg=float(args.yaw),
-        init_elev_deg=float(args.elev),
-        fix_pose=bool(args.fix_pose),
-    )
-    use_yaw, use_elev, use_sc = float(pose["yaw_deg"]), float(pose["elev_deg"]), pose["screen_center_xy"]
-
-    # 5. Bounded stereo-mirror carving around exact `u_sym`
-    carve_meta = {"voxels_carved": 0}
-    if int(args.max_carve) > 0:
-        carve_meta = engine_inv.apply_per_part_stereo_carve(
+        # 4. Register pose via Huber-Chamfer (no centroid bias)
+        pose = engine_inv.register_pose_huber_chamfer(
             parts_work,
             ref_alpha,
+            canonical_dz=can_dz,
+            init_yaw_deg=float(args.yaw),
+            init_elev_deg=float(args.elev),
+            fix_pose=bool(args.fix_pose),
+        )
+        use_yaw, use_elev, use_sc = float(pose["yaw_deg"]), float(pose["elev_deg"]), pose["screen_center_xy"]
+
+        # 5. Bounded stereo-mirror carving around exact `u_sym`
+        carve_meta = {"voxels_carved": 0}
+        if int(args.max_carve) > 0:
+            carve_meta = engine_inv.apply_per_part_stereo_carve(
+                parts_work,
+                ref_alpha,
+                yaw_deg=use_yaw,
+                elev_deg=use_elev,
+                screen_center_xy=use_sc,
+                canonical_dz=can_dz,
+                max_carve_depth=int(args.max_carve),
+            )
+
+        # 6. Physically normalized Linear-RGB de-lighting + cast-shadow ghost inpaint + Zero-AO^2 BEFORE splitting!
+        pal_colors = engine_palette.resolve_active_palette_colors(preset) or None
+        delight_meta = engine_inv.delight_and_project_albedo(
+            parts_work,
+            ref_rgba,
             yaw_deg=use_yaw,
             elev_deg=use_elev,
             screen_center_xy=use_sc,
             canonical_dz=can_dz,
-            max_carve_depth=int(args.max_carve),
-        )
-
-    # 6. Physically normalized Linear-RGB de-lighting + cast-shadow ghost inpaint + Zero-AO^2 BEFORE splitting!
-    pal_colors = engine_palette.resolve_active_palette_colors(preset) or None
-    delight_meta = engine_inv.delight_and_project_albedo(
-        parts_work,
-        ref_rgba,
-        yaw_deg=use_yaw,
-        elev_deg=use_elev,
-        screen_center_xy=use_sc,
-        canonical_dz=can_dz,
-        sun_az_deg=args.sun_az,
-        sun_el_deg=args.sun_el,
-        palette_colors=pal_colors,
-        ao_strength=float(preset.get("ao_strength", 0.35)),
-        use_csg_tags=False,
-    )
-
-    # 7. ONLY NOW: split articulated parts & inpaint clean under-turret roof via fixed `splitter.py`!
-    vb = engine_types.ViewBundle(
-        views=[],
-        W=W,
-        D=D,
-        H=Z,
-        orig_W=W,
-        orig_D=D,
-        orig_H=Z,
-        scale_used=1.0,
-        had_bg=False,
-        raw_bboxes=[],
-    )
-    vol = engine_types.VoxelVolume(
-        occ=cp_single.occ,
-        thin_mask=np.zeros_like(cp_single.occ, dtype=bool),
-        view_bundle=vb,
-        z_height_px=Z,
-    )
-    split_mode = str(args.split or "auto").strip()
-    split_regions: list[engine_types.PartRegion] = []
-    if split_mode.lower() not in ("none", "0", "off", "false"):
-        if split_mode.lower() == "auto":
-            cat_l = str(preset.get("category", "")).lower()
-            tpl = "heli_rotors" if ("heli" in cat_l or "air" in cat_l) else ("warship_guns" if "ship" in cat_l else "defense_turret")
-            suggested, _ = engine_splitter.suggest_auto_fit_parts(vol, template=tpl)
-            split_regions = [engine_types.part_region_from_dict(d) for d in suggested]
-        else:
-            p_json = Path(split_mode).expanduser().resolve()
-            raw_p = json.loads(p_json.read_text(encoding="utf-8"))
-            plist = raw_p.get("parts", raw_p) if isinstance(raw_p, dict) else raw_p
-            split_regions = [engine_types.part_region_from_dict(d) for d in plist]
-
-    sheet, audit = engine_inv.build_critic_sheet_and_audit(
-        parts_work,
-        ref_rgba,
-        yaw_deg=use_yaw,
-        elev_deg=use_elev,
-        screen_center_xy=use_sc,
-        canonical_dz=can_dz,
-        projection=args.projection,
-        sun_dir_w=delight_meta["sun_dir"],
-        extra_meta={"carve": carve_meta, "delight": delight_meta, "x_sym": round(x_sym, 2)},
-    )
-    sheet.save(out_dir / f"{asset_id}_critic_sheet.png")
-    (out_dir / f"{asset_id}_diff_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
-
-    # Encode final .vsvox (either via fixed `split_and_inpaint_parts` or direct single-part bundle)
-    if split_regions:
-        clean_alb = cp_single.albedo_ao_rgb if cp_single.albedo_ao_rgb is not None else cp_single.rgb
-        normals = engine_maps.compute_sdf_normals(cp_single.occ, sigma=1.2, canonical_dz=can_dz)
-        ao_arr = engine_maps.compute_voxel_ao(cp_single.occ)
-        mat_ids = engine_materials.classify_material_ids(cp_single.occ, clean_alb, cp_single.emissive_mask, cp_single.team_mask, normals)
-        alpha_u8 = np.where(cp_single.occ, np.uint8(255), np.uint8(0))[..., None]
-        col_rgba = np.concatenate([clean_alb, alpha_u8], axis=-1)
-        norm_rgba = engine_maps.encode_normal_map(normals, cp_single.occ, convention="opengl")
-        em_u8 = np.clip(np.round(cp_single.emissive_mask * 255.0), 0, 255).astype(np.uint8)
-        em_rgba = np.concatenate([clean_alb, em_u8[..., None]], axis=-1)
-        tm_u8 = np.clip(np.round(cp_single.team_mask * 255.0), 0, 255).astype(np.uint8)
-        tm_rgba = np.stack([tm_u8, tm_u8, tm_u8, tm_u8], axis=-1)
-        full_maps = {
-            "color_lit": col_rgba,
-            "color_unlit": col_rgba.copy(),
-            "albedo_ao_rgb": clean_alb.copy(),
-            "material_ids": mat_ids,
-            "normal_rgba": norm_rgba,
-            "emissive_rgba": em_rgba,
-            "team_rgba": tm_rgba,
-            "ao": ao_arr,
-        }
-        baked_parts = engine_splitter.split_and_inpaint_parts(vol, full_maps, split_regions, preset)
-        vsvox_bytes = engine_vsvox.build_vsvox_from_baked_parts(
-            baked_parts,
-            vb,
-            preset,
-            precompute_df="on",
-            has_true_underside=True,
-            default_elev_deg=float(args.elev),
-        )
-    else:
-        vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
-            {
-                "parts": parts_work,
-                "canonical_dz": can_dz,
-                "default_elev_deg": float(args.elev),
-                "palette": pal_colors or [],
-                "sockets": [],
-            },
+            sun_az_deg=args.sun_az,
+            sun_el_deg=args.sun_el,
+            palette_colors=pal_colors,
             ao_strength=float(preset.get("ao_strength", 0.35)),
-            precompute_df="on",
-            has_true_underside=True,
+            use_csg_tags=False,
         )
 
-    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", vsvox_bytes)
-    man = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
+        # 7. ONLY NOW: split articulated parts & inpaint clean under-turret roof via fixed `splitter.py`!
+        vb = engine_types.ViewBundle(
+            views=[],
+            W=W,
+            D=D,
+            H=Z,
+            orig_W=W,
+            orig_D=D,
+            orig_H=Z,
+            scale_used=1.0,
+            had_bg=False,
+            raw_bboxes=[],
+        )
+        vol = engine_types.VoxelVolume(
+            occ=cp_single.occ,
+            thin_mask=np.zeros_like(cp_single.occ, dtype=bool),
+            view_bundle=vb,
+            z_height_px=Z,
+        )
+        split_mode = str(args.split or "auto").strip()
+        split_regions: list[engine_types.PartRegion] = []
+        if split_mode.lower() not in ("none", "0", "off", "false"):
+            if split_mode.lower() == "auto":
+                cat_l = str(preset.get("category", "")).lower()
+                tpl = "heli_rotors" if ("heli" in cat_l or "air" in cat_l) else ("warship_guns" if "ship" in cat_l else "defense_turret")
+                suggested, _ = engine_splitter.suggest_auto_fit_parts(vol, template=tpl)
+                split_regions = [engine_types.part_region_from_dict(d) for d in suggested]
+            else:
+                p_json = Path(split_mode).expanduser().resolve()
+                raw_p = json.loads(p_json.read_text(encoding="utf-8"))
+                plist = raw_p.get("parts", raw_p) if isinstance(raw_p, dict) else raw_p
+                split_regions = [engine_types.part_region_from_dict(d) for d in plist]
+
+        sheet, audit = engine_inv.build_critic_sheet_and_audit(
+            parts_work,
+            ref_rgba,
+            yaw_deg=use_yaw,
+            elev_deg=use_elev,
+            screen_center_xy=use_sc,
+            canonical_dz=can_dz,
+            projection=args.projection,
+            sun_dir_w=delight_meta["sun_dir"],
+            extra_meta={"carve": carve_meta, "delight": delight_meta, "x_sym": round(x_sym, 2)},
+        )
+        sheet.save(out_dir / f"{asset_id}_critic_sheet.png")
+        (out_dir / f"{asset_id}_diff_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
+
+        # Encode final .vsvox (either via fixed `split_and_inpaint_parts` or direct single-part bundle)
+        if split_regions:
+            clean_alb = cp_single.albedo_ao_rgb if cp_single.albedo_ao_rgb is not None else cp_single.rgb
+            normals = engine_maps.compute_sdf_normals(cp_single.occ, sigma=1.2, canonical_dz=can_dz)
+            ao_arr = engine_maps.compute_voxel_ao(cp_single.occ)
+            mat_ids = engine_materials.classify_material_ids(cp_single.occ, clean_alb, cp_single.emissive_mask, cp_single.team_mask, normals)
+            alpha_u8 = np.where(cp_single.occ, np.uint8(255), np.uint8(0))[..., None]
+            col_rgba = np.concatenate([clean_alb, alpha_u8], axis=-1)
+            norm_rgba = engine_maps.encode_normal_map(normals, cp_single.occ, convention="opengl")
+            em_u8 = np.clip(np.round(cp_single.emissive_mask * 255.0), 0, 255).astype(np.uint8)
+            em_rgba = np.concatenate([clean_alb, em_u8[..., None]], axis=-1)
+            tm_u8 = np.clip(np.round(cp_single.team_mask * 255.0), 0, 255).astype(np.uint8)
+            tm_rgba = np.stack([tm_u8, tm_u8, tm_u8, tm_u8], axis=-1)
+            full_maps = {
+                "color_lit": col_rgba,
+                "color_unlit": col_rgba.copy(),
+                "albedo_ao_rgb": clean_alb.copy(),
+                "material_ids": mat_ids,
+                "normal_rgba": norm_rgba,
+                "emissive_rgba": em_rgba,
+                "team_rgba": tm_rgba,
+                "ao": ao_arr,
+            }
+            baked_parts = engine_splitter.split_and_inpaint_parts(vol, full_maps, split_regions, preset)
+            vsvox_bytes = engine_vsvox.build_vsvox_from_baked_parts(
+                baked_parts,
+                vb,
+                preset,
+                precompute_df="on",
+                has_true_underside=True,
+                default_elev_deg=float(args.elev),
+            )
+        else:
+            vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+                {
+                    "parts": parts_work,
+                    "canonical_dz": can_dz,
+                    "default_elev_deg": float(args.elev),
+                    "palette": pal_colors or [],
+                    "sockets": [],
+                },
+                ao_strength=float(preset.get("ao_strength", 0.35)),
+                precompute_df="on",
+                has_true_underside=True,
+            )
+
+        vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", vsvox_bytes)
+        man = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+        print(f"[error] refine-ref failed for '{src_path.name}': {exc}", file=sys.stderr)
+        return 1
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[refine-ref] {asset_id} -> {vs_path} (IoU={audit['silhouette_iou']:.4f}, "
@@ -1447,61 +1452,67 @@ def _run_import_slices(argv: list[str]) -> int:
         print(f"Error: input path does not exist: {src}", file=sys.stderr)
         return 1
 
+    from PIL import UnidentifiedImageError
+
     asset_id = _sanitize_id(args.asset_id or (src.parent.name if src.name.lower() == "metadata.json" else src.stem))
-    slice_sz = None
-    if args.slice_size:
-        toks = str(args.slice_size).lower().replace("×", "x").split("x")
-        if len(toks) != 2:
-            print(f"Error: invalid --slice-size '{args.slice_size}' (expected WxH)", file=sys.stderr)
-            return 1
-        slice_sz = (int(toks[0]), int(toks[1]))
+    try:
+        slice_sz = None
+        if args.slice_size:
+            toks = str(args.slice_size).lower().replace("×", "x").split("x")
+            if len(toks) != 2:
+                print(f"[error] invalid --slice-size '{args.slice_size}' (expected WxH)", file=sys.stderr)
+                return 1
+            slice_sz = (int(toks[0]), int(toks[1]))
 
-    clips_arg = None
-    if args.clips_json:
-        raw_c = json.loads(Path(args.clips_json).read_text(encoding="utf-8"))
-        clips_arg = raw_c.get("clips", raw_c) if isinstance(raw_c, dict) else list(raw_c)
+        clips_arg = None
+        if args.clips_json:
+            raw_c = json.loads(Path(args.clips_json).read_text(encoding="utf-8"))
+            clips_arg = raw_c.get("clips", raw_c) if isinstance(raw_c, dict) else list(raw_c)
 
-    sockets_arg = None
-    socket_deltas_arg = None
-    if args.sockets_json:
-        raw_s = json.loads(Path(args.sockets_json).read_text(encoding="utf-8"))
-        if isinstance(raw_s, dict):
-            sockets_arg = raw_s.get("sockets")
-            socket_deltas_arg = raw_s.get("socket_deltas")
-        elif isinstance(raw_s, list):
-            sockets_arg = raw_s
+        sockets_arg = None
+        socket_deltas_arg = None
+        if args.sockets_json:
+            raw_s = json.loads(Path(args.sockets_json).read_text(encoding="utf-8"))
+            if isinstance(raw_s, dict):
+                sockets_arg = raw_s.get("sockets")
+                socket_deltas_arg = raw_s.get("socket_deltas")
+            elif isinstance(raw_s, list):
+                sockets_arg = raw_s
 
-    kw = dict(
-        part_id=str(args.part_id),
-        slice_size=slice_sz,
-        frames=args.frames,
-        z_order=str(args.z_order),
-        clips=clips_arg,
-        sockets=sockets_arg,
-        socket_deltas=socket_deltas_arg,
-        ao_strength=args.ao_strength,
-        normal_sigma=float(args.normal_sigma),
-        canonical_dz=args.canonical_dz,
-        default_elev_deg=args.elev,
-        precompute_df=str(args.precompute_df),
-    )
-
-    if args.watch or args.watch_once:
-        engine_slices.watch_and_import_slices(
-            src,
-            Path(args.out),
-            asset_id,
-            max_rebuilds=(1 if args.watch_once else 0),
-            **kw,
+        kw = dict(
+            part_id=str(args.part_id),
+            slice_size=slice_sz,
+            frames=args.frames,
+            z_order=str(args.z_order),
+            clips=clips_arg,
+            sockets=sockets_arg,
+            socket_deltas=socket_deltas_arg,
+            ao_strength=args.ao_strength,
+            normal_sigma=float(args.normal_sigma),
+            canonical_dz=args.canonical_dz,
+            default_elev_deg=args.elev,
+            precompute_df=str(args.precompute_df),
         )
-        return 0
 
-    t0 = time.perf_counter()
-    payload, info = engine_slices.import_slices_to_vsvox(src, asset_id=asset_id, **kw)
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", payload)
-    man = engine_vsvox.write_vsvox_manifest(vs_path, payload)
+        if args.watch or args.watch_once:
+            engine_slices.watch_and_import_slices(
+                src,
+                Path(args.out),
+                asset_id,
+                max_rebuilds=(1 if args.watch_once else 0),
+                **kw,
+            )
+            return 0
+
+        t0 = time.perf_counter()
+        payload, info = engine_slices.import_slices_to_vsvox(src, asset_id=asset_id, **kw)
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", payload)
+        man = engine_vsvox.write_vsvox_manifest(vs_path, payload)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+        print(f"[error] import-slices failed for '{src.name}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[import-slices] {asset_id} ({info['mode']}) -> {vs_path} "
@@ -1528,7 +1539,11 @@ def _run_export_aseprite(argv: list[str]) -> int:
         return 1
 
     t0 = time.perf_counter()
-    info = engine_aseprite.export_vsvox_to_aseprite(src, args.out)
+    try:
+        info = engine_aseprite.export_vsvox_to_aseprite(src, args.out)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] export-aseprite failed for '{src.name}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[export-aseprite] {src.name} -> {info['file']} "
@@ -1556,7 +1571,14 @@ def _run_validate_asset(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true", help="Output compact machine-readable JSON only")
     args = parser.parse_args(argv)
 
-    report = engine_roster.validate_vsvox_file(args.vsvox_file, role=args.role)
+    try:
+        report = engine_roster.validate_vsvox_file(args.vsvox_file, role=args.role)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "file": str(args.vsvox_file), "errors": [str(exc)], "warnings": []}, indent=2))
+        else:
+            print(f"[error] validate-asset failed for '{Path(args.vsvox_file).name}': {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
@@ -1616,18 +1638,25 @@ def _run_generate_map(argv: list[str]) -> int:
 
     map_name = args.name or f"{args.biome}_{args.players}p"
     t0 = time.perf_counter()
-    mdata = engine_map.generate_rts_map(
-        name=map_name,
-        biome=args.biome,
-        players=args.players,
-        seed=args.seed,
-        grid_w=args.grid,
-        grid_d=args.grid,
-        cell_size=args.cell_size,
-        splat_size=args.splat_size,
-    )
-    val = engine_map.validate_rts_map(mdata)
-    out_path = engine_map.save_rts_map(mdata, args.out)
+    try:
+        mdata = engine_map.generate_rts_map(
+            name=map_name,
+            biome=args.biome,
+            players=args.players,
+            seed=args.seed,
+            grid_w=args.grid,
+            grid_d=args.grid,
+            cell_size=args.cell_size,
+            splat_size=args.splat_size,
+        )
+        val = engine_map.validate_rts_map(mdata)
+        out_path = engine_map.save_rts_map(mdata, args.out)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "map": map_name, "error": str(exc)}, indent=2))
+        else:
+            print(f"[error] generate-map failed for '{map_name}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     val["file"] = str(out_path)
     val["bytes"] = out_path.stat().st_size
@@ -1987,13 +2016,17 @@ def _run_look_round(argv: list[str]) -> int:
         print(f"[error] Source file not found: {src}", file=sys.stderr)
         return 1
     t0 = time.perf_counter()
-    res = engine_inv.render_look_round_strip(
-        src,
-        args.out,
-        yaw_deg=float(args.yaw),
-        elev_deg=args.elev,
-        asset_id=args.asset_id,
-    )
+    try:
+        res = engine_inv.render_look_round_strip(
+            src,
+            args.out,
+            yaw_deg=float(args.yaw),
+            elev_deg=args.elev,
+            asset_id=args.asset_id,
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] look-round failed for '{src.name}': {exc}", file=sys.stderr)
+        return 1
     ms = (time.perf_counter() - t0) * 1000.0
     aud = res["audit"]
     ang = aud["angle_audit"]

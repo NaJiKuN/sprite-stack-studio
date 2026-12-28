@@ -411,6 +411,189 @@ class TestQaV156Audit(unittest.TestCase):
                 data = resp.json()
                 self.assertEqual(data["map_rel_path"], pathlib.Path(data["map_path"]).name)
 
+    def test_aseprite_importer_caps_palette_and_compressed_cel(self) -> None:
+        import struct
+        import zlib
+        from engine.aseprite_importer import (
+            ASE_FRAME_MAGIC,
+            ASE_MAGIC,
+            CEL_TYPE_COMPRESSED,
+            CEL_TYPE_RAW,
+            CHUNK_CEL,
+            CHUNK_PALETTE,
+            _CEL_HDR_FMT,
+            _FRAME_HDR_FMT,
+            _HEADER_FMT,
+            read_aseprite,
+        )
+
+        def _make_ase(chunk_bytes: bytes, w: int = 8, h: int = 8) -> bytes:
+            frame_sz = 16 + len(chunk_bytes)
+            file_sz = 128 + frame_sz
+            hdr = struct.pack(
+                _HEADER_FMT,
+                file_sz, ASE_MAGIC, 1, w, h, 32, 1, 100, 0, 0, 0, b"\x00" * 3,
+                1, 1, 1, 0, 0, w, h, b"\x00" * 84,
+            )
+            fhdr = struct.pack(_FRAME_HDR_FMT, frame_sz, ASE_FRAME_MAGIC, 1, 100, b"\x00\x00", 1)
+            return hdr + fhdr + chunk_bytes
+
+        # 1. Unbounded CHUNK_PALETTE (new_sz = 10_000_000)
+        with self.subTest(case="palette_oom"):
+            pal_body = struct.pack("<III8s", 10_000_000, 0, 0, b"\x00" * 8)
+            chunk = struct.pack("<IH", 6 + len(pal_body), CHUNK_PALETTE) + pal_body
+            with self.assertRaises(ValueError):
+                read_aseprite(_make_ase(chunk))
+
+        # 2. Invalid CHUNK_PALETTE range (first_i > last_i)
+        with self.subTest(case="palette_bad_range"):
+            pal_body = struct.pack("<III8s", 16, 10, 2, b"\x00" * 8)
+            chunk = struct.pack("<IH", 6 + len(pal_body), CHUNK_PALETTE) + pal_body
+            with self.assertRaises(ValueError):
+                read_aseprite(_make_ase(chunk))
+
+        # 3. Zip-bomb CEL_TYPE_COMPRESSED (2x2 header, 4 MB compressed zeros!)
+        with self.subTest(case="zip_bomb_compressed_cel"):
+            bomb = zlib.compress(b"\x00" * (4 * 1024 * 1024), level=9)
+            cel_body = struct.pack(_CEL_HDR_FMT, 0, 0, 0, 255, CEL_TYPE_COMPRESSED, b"\x00" * 7)
+            cel_body += struct.pack("<HH", 2, 2) + bomb
+            chunk = struct.pack("<IH", 6 + len(cel_body), CHUNK_CEL) + cel_body
+            with self.assertRaises(ValueError):
+                read_aseprite(_make_ase(chunk))
+
+        # 4. Oversized CEL_TYPE_RAW dimensions (65535x65535 with tiny payload)
+        with self.subTest(case="oversized_raw_cel"):
+            cel_body = struct.pack(_CEL_HDR_FMT, 0, 0, 0, 255, CEL_TYPE_RAW, b"\x00" * 7)
+            cel_body += struct.pack("<HH", 65535, 65535) + b"\x00" * 4
+            chunk = struct.pack("<IH", 6 + len(cel_body), CHUNK_CEL) + cel_body
+            with self.assertRaises(ValueError):
+                read_aseprite(_make_ase(chunk))
+
+        # 5. Truncated CEL_TYPE_RAW payload (4x4 requires 64 B, only 4 B provided)
+        with self.subTest(case="truncated_raw_cel"):
+            cel_body = struct.pack(_CEL_HDR_FMT, 0, 0, 0, 255, CEL_TYPE_RAW, b"\x00" * 7)
+            cel_body += struct.pack("<HH", 4, 4) + b"\x00" * 4
+            chunk = struct.pack("<IH", 6 + len(cel_body), CHUNK_CEL) + cel_body
+            with self.assertRaises(ValueError):
+                read_aseprite(_make_ase(chunk))
+
+    def test_csg_validate_caps_op_depth_and_validates_clips(self) -> None:
+        from engine.csg_voxel import compile_csg_spec, csg_validate
+
+        # Depth-600 nested smooth_blend must NOT raise RecursionError
+        leaf: dict[str, object] = {"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}
+        deep_op: dict[str, object] = leaf
+        for _ in range(600):
+            deep_op = {"type": "smooth_blend", "k": 1.0, "children": [deep_op]}
+        deep_spec = {"schema": "vscsg/2", "asset_id": "deep", "parts": [{"id": "hull", "parent_id": None, "ops": [deep_op]}]}
+        val_deep = csg_validate(deep_spec)
+        self.assertFalse(val_deep["ok"])
+        self.assertTrue(any("depth" in e.lower() for e in val_deep["errors"]), val_deep["errors"])
+        with self.assertRaises(ValueError):
+            compile_csg_spec(deep_spec, strict=False)
+
+        base_parts = [{"id": "hull", "parent_id": None, "ops": [{"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}]}]
+        bad_clips_cases = [
+            ("neg_frame_count", [{"name": "walk", "frame_count": -5}]),
+            ("huge_frame_count", [{"name": "walk", "frame_count": 999999}]),
+            ("non_dict_entries", ["bogus", 123]),
+            ("nan_keyframe_frame", [{"name": "walk", "keyframes": [{"frame": float("nan")}]}]),
+            ("neg_start", [{"id": "walk", "start": -1}]),
+            ("bool_count", [{"id": "walk", "count": True}]),
+            ("clips_not_list", {"bad": True}),
+            ("missing_name_id", [{"frame_count": 4}]),
+        ]
+        for label, bad_clips in bad_clips_cases:
+            with self.subTest(case=label):
+                res = csg_validate({"schema": "vscsg/2", "asset_id": "clip_test", "parts": base_parts, "clips": bad_clips})
+                self.assertFalse(res["ok"], f"Expected ok=False for {label}: {res}")
+                self.assertGreater(len(res["errors"]), 0)
+
+        # Valid clip with `id` remains accepted
+        ok_res = csg_validate({
+            "schema": "vscsg/2",
+            "asset_id": "clip_ok",
+            "parts": base_parts,
+            "clips": [{"id": "walk", "fps": 8.0, "frames": [{"hip_bob_z": 0.0, "bones": {}}]}],
+        })
+        self.assertTrue(ok_res["ok"], ok_res["errors"])
+
+    def test_cli_pass3_six_subcommands_exit_cleanly_without_tracebacks(self) -> None:
+        cli_py = str(ROOT / "cli.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            bad_png = tmp_dir / "corrupt.png"
+            bad_png.write_bytes(b"NOT_A_PNG_FILE")
+            bad_vsvox = tmp_dir / "corrupt.vsvox"
+            bad_vsvox.write_bytes(b"NOT_A_VSVOX_FILE")
+            out_dir = tmp_dir / "out"
+
+            cmds = [
+                ("import-slices", [sys.executable, cli_py, "import-slices", str(bad_png), "--out", str(out_dir)]),
+                ("export-aseprite", [sys.executable, cli_py, "export-aseprite", str(bad_vsvox), "--out", str(tmp_dir / "x.aseprite")]),
+                ("validate-asset", [sys.executable, cli_py, "validate-asset", str(bad_vsvox)]),
+                ("validate-asset-json", [sys.executable, cli_py, "validate-asset", str(bad_vsvox), "--json"]),
+                ("look-round", [sys.executable, cli_py, "look-round", str(bad_vsvox), "--out", str(out_dir)]),
+                ("generate-map-grid0", [sys.executable, cli_py, "generate-map", "--grid", "0", "--out", str(tmp_dir / "m.vsmap.json")]),
+                ("generate-map-grid0-json", [sys.executable, cli_py, "generate-map", "--grid", "0", "--out", str(tmp_dir / "m.vsmap.json"), "--json"]),
+                ("refine-ref", [sys.executable, cli_py, "refine-ref", str(bad_vsvox), "--ref", str(bad_png), "--out", str(out_dir)]),
+            ]
+            for label, cmd in cmds:
+                with self.subTest(cmd=label):
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 1, f"{label}: rc={res.returncode} out={res.stdout} err={res.stderr}")
+                    combined = res.stdout + res.stderr
+                    self.assertNotIn("Traceback (most recent call last)", combined, f"{label} leaked traceback:\n{combined}")
+
+    def test_csg_ref_and_ply_handle_exports_dir_outside_studio_root(self) -> None:
+        import io
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from PIL import Image
+        import server
+        import server_routers.csg_ref as csg_ref_mod
+
+        csg_spec = {
+            "schema": "vscsg/2",
+            "asset_id": "ext_csg_box",
+            "parts": [{"id": "hull", "parent_id": None, "ops": [{"type": "box", "min": [-2, -2, 0], "max": [2, 2, 3], "color": "#8090a0"}]}],
+        }
+        ply_spec = {
+            "schema": "vsply/1",
+            "asset_id": "ext_ply_box",
+            "parts": [{"id": "hull", "parent_id": None, "layers": [{"op": "extrude", "rect": [-2, -2, 2, 2], "height": 3, "color": "#8090a0"}]}],
+        }
+        im = Image.new("RGBA", (24, 24), (0, 0, 0, 0))
+        im.paste((120, 140, 160, 255), (6, 6, 18, 18))
+        im_buf = io.BytesIO()
+        im.save(im_buf, format="PNG")
+        ref_png = im_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_exports = pathlib.Path(tmp) / "external_exports"
+            ext_exports.mkdir(parents=True, exist_ok=True)
+            with patch.object(csg_ref_mod, "EXPORTS_DIR", ext_exports):
+                client = TestClient(server.app)
+
+                r_csg = client.post("/api/v2/csg/build", json={"spec": csg_spec})
+                self.assertEqual(r_csg.status_code, 200, r_csg.text)
+                d_csg = r_csg.json()
+                self.assertEqual(d_csg["vsvox_rel_path"], pathlib.Path(d_csg["vsvox_path"]).name)
+
+                r_ply = client.post("/api/v2/ply/build", json={"spec": ply_spec})
+                self.assertEqual(r_ply.status_code, 200, r_ply.text)
+                d_ply = r_ply.json()
+                self.assertEqual(d_ply["vsvox_rel_path"], pathlib.Path(d_ply["vsvox_path"]).name)
+
+                r_ref = client.post(
+                    "/api/v2/ref/refine",
+                    data={"spec_json": json.dumps(csg_spec), "asset_id": "ext_ref_box"},
+                    files={"ref_file": ("ref.png", ref_png, "image/png")},
+                )
+                self.assertEqual(r_ref.status_code, 200, r_ref.text)
+                d_ref = r_ref.json()
+                self.assertEqual(d_ref["vsvox_rel_path"], pathlib.Path(d_ref["vsvox_path"]).name)
+
 
 if __name__ == "__main__":
     unittest.main()
