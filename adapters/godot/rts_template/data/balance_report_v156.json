@@ -1,0 +1,1217 @@
+{
+  "schema": "vsbalance/1",
+  "version": "1.5.6",
+  "config": {
+    "1v1_schedule": {
+      "1337": {
+        "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+        "swap_slots": false
+      },
+      "2026": {
+        "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+        "swap_slots": true
+      },
+      "4096": {
+        "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+        "swap_slots": false
+      }
+    },
+    "3ffa_map": "res://rts_template/maps/desert_canyon.vsmap.json",
+    "3ffa_rotations": [
+      [
+        "vanguard",
+        "synapse",
+        "nomad"
+      ],
+      [
+        "synapse",
+        "nomad",
+        "vanguard"
+      ],
+      [
+        "nomad",
+        "vanguard",
+        "synapse"
+      ]
+    ],
+    "ticks": 1200,
+    "seeds": [
+      1337,
+      2026,
+      4096
+    ],
+    "pairs_1v1": [
+      [
+        "vanguard",
+        "synapse"
+      ],
+      [
+        "vanguard",
+        "nomad"
+      ],
+      [
+        "synapse",
+        "nomad"
+      ]
+    ],
+    "ffa_factions": [
+      "vanguard",
+      "synapse",
+      "nomad"
+    ],
+    "score_formula": "alive_units*120 + alive_buildings*220 + damage_dealt_vox*0.5 + credits*0.2 + max(0, tech_tier-1)*150",
+    "win_rate_bounds": [
+      0.25,
+      0.75
+    ]
+  },
+  "determinism_check": {
+    "match_id": "3ffa_va_sy_no_desert_s1337",
+    "factions": [
+      "vanguard",
+      "synapse",
+      "nomad"
+    ],
+    "seed": 1337,
+    "ticks": 1200,
+    "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+    "hash_run1": "2d0852269fbc774d",
+    "hash_run2": "2d0852269fbc774d",
+    "exact_match": true
+  },
+  "summary_1v1": {
+    "vanguard": {
+      "matches": 6,
+      "wins_elimination": 0,
+      "leads_score": 3,
+      "win_or_lead_count": 3.0,
+      "win_or_lead_rate": 0.5,
+      "avg_score": 3012.99,
+      "avg_damage_dealt_vox": 137.65,
+      "avg_units_spawned": 13.33,
+      "avg_units_lost": 2.33,
+      "avg_alive_units": 11.0,
+      "avg_alive_buildings": 6.17,
+      "avg_credits": 462.5,
+      "t2_reached": 6,
+      "t3_reached": 1
+    },
+    "synapse": {
+      "matches": 6,
+      "wins_elimination": 0,
+      "leads_score": 2,
+      "win_or_lead_count": 2.0,
+      "win_or_lead_rate": 0.3333,
+      "avg_score": 2905.83,
+      "avg_damage_dealt_vox": 337.33,
+      "avg_units_spawned": 12.0,
+      "avg_units_lost": 1.83,
+      "avg_alive_units": 10.17,
+      "avg_alive_buildings": 5.5,
+      "avg_credits": 785.8,
+      "t2_reached": 6,
+      "t3_reached": 0
+    },
+    "nomad": {
+      "matches": 6,
+      "wins_elimination": 0,
+      "leads_score": 4,
+      "win_or_lead_count": 4.0,
+      "win_or_lead_rate": 0.6667,
+      "avg_score": 3223.86,
+      "avg_damage_dealt_vox": 148.38,
+      "avg_units_spawned": 13.67,
+      "avg_units_lost": 1.0,
+      "avg_alive_units": 12.67,
+      "avg_alive_buildings": 6.17,
+      "avg_credits": 490.0,
+      "t2_reached": 6,
+      "t3_reached": 1
+    }
+  },
+  "pair_breakdown": {
+    "vanguard_vs_synapse": {
+      "vanguard": {
+        "matches": 3,
+        "wins_elimination": 0,
+        "leads_score": 2,
+        "win_or_lead_count": 2.0,
+        "win_or_lead_rate": 0.6667,
+        "avg_score": 3034.88,
+        "avg_damage_dealt_vox": 207.1,
+        "avg_units_spawned": 12.67,
+        "avg_units_lost": 2.33,
+        "avg_alive_units": 10.33,
+        "avg_alive_buildings": 6.33,
+        "avg_credits": 490.0,
+        "t2_reached": 3,
+        "t3_reached": 1
+      },
+      "synapse": {
+        "matches": 3,
+        "wins_elimination": 0,
+        "leads_score": 1,
+        "win_or_lead_count": 1.0,
+        "win_or_lead_rate": 0.3333,
+        "avg_score": 3015.33,
+        "avg_damage_dealt_vox": 490.67,
+        "avg_units_spawned": 12.0,
+        "avg_units_lost": 1.33,
+        "avg_alive_units": 10.67,
+        "avg_alive_buildings": 5.33,
+        "avg_credits": 833.3,
+        "t2_reached": 3,
+        "t3_reached": 0
+      }
+    },
+    "vanguard_vs_nomad": {
+      "vanguard": {
+        "matches": 3,
+        "wins_elimination": 0,
+        "leads_score": 1,
+        "win_or_lead_count": 1.0,
+        "win_or_lead_rate": 0.3333,
+        "avg_score": 2991.1,
+        "avg_damage_dealt_vox": 68.2,
+        "avg_units_spawned": 14.0,
+        "avg_units_lost": 2.33,
+        "avg_alive_units": 11.67,
+        "avg_alive_buildings": 6.0,
+        "avg_credits": 435.0,
+        "t2_reached": 3,
+        "t3_reached": 0
+      },
+      "nomad": {
+        "matches": 3,
+        "wins_elimination": 0,
+        "leads_score": 2,
+        "win_or_lead_count": 2.0,
+        "win_or_lead_rate": 0.6667,
+        "avg_score": 3131.6,
+        "avg_damage_dealt_vox": 143.2,
+        "avg_units_spawned": 13.0,
+        "avg_units_lost": 0.67,
+        "avg_alive_units": 12.33,
+        "avg_alive_buildings": 6.0,
+        "avg_credits": 550.0,
+        "t2_reached": 3,
+        "t3_reached": 0
+      }
+    },
+    "synapse_vs_nomad": {
+      "synapse": {
+        "matches": 3,
+        "wins_elimination": 0,
+        "leads_score": 1,
+        "win_or_lead_count": 1.0,
+        "win_or_lead_rate": 0.3333,
+        "avg_score": 2796.33,
+        "avg_damage_dealt_vox": 184.0,
+        "avg_units_spawned": 12.0,
+        "avg_units_lost": 2.33,
+        "avg_alive_units": 9.67,
+        "avg_alive_buildings": 5.67,
+        "avg_credits": 738.3,
+        "t2_reached": 3,
+        "t3_reached": 0
+      },
+      "nomad": {
+        "matches": 3,
+        "wins_elimination": 0,
+        "leads_score": 2,
+        "win_or_lead_count": 2.0,
+        "win_or_lead_rate": 0.6667,
+        "avg_score": 3316.12,
+        "avg_damage_dealt_vox": 153.57,
+        "avg_units_spawned": 14.33,
+        "avg_units_lost": 1.33,
+        "avg_alive_units": 13.0,
+        "avg_alive_buildings": 6.33,
+        "avg_credits": 430.0,
+        "t2_reached": 3,
+        "t3_reached": 1
+      }
+    }
+  },
+  "summary_3ffa": {
+    "vanguard": {
+      "matches": 3,
+      "wins_elimination": 0,
+      "leads_score": 0,
+      "win_or_lead_count": 0,
+      "win_or_lead_rate": 0.0,
+      "avg_score": 2270.0,
+      "avg_damage_dealt_vox": 36.0,
+      "avg_units_spawned": 7.0,
+      "avg_units_lost": 0.67,
+      "avg_alive_units": 6.33,
+      "avg_alive_buildings": 5.67,
+      "avg_credits": 226.7,
+      "t2_reached": 3,
+      "t3_reached": 1
+    },
+    "synapse": {
+      "matches": 3,
+      "wins_elimination": 0,
+      "leads_score": 2,
+      "win_or_lead_count": 2.0,
+      "win_or_lead_rate": 0.6667,
+      "avg_score": 3369.0,
+      "avg_damage_dealt_vox": 415.33,
+      "avg_units_spawned": 13.67,
+      "avg_units_lost": 0.0,
+      "avg_alive_units": 13.67,
+      "avg_alive_buildings": 5.67,
+      "avg_credits": 623.3,
+      "t2_reached": 3,
+      "t3_reached": 0
+    },
+    "nomad": {
+      "matches": 3,
+      "wins_elimination": 0,
+      "leads_score": 1,
+      "win_or_lead_count": 1.0,
+      "win_or_lead_rate": 0.3333,
+      "avg_score": 3444.0,
+      "avg_damage_dealt_vox": 30.67,
+      "avg_units_spawned": 16.0,
+      "avg_units_lost": 2.33,
+      "avg_alive_units": 13.67,
+      "avg_alive_buildings": 6.67,
+      "avg_credits": 360.0,
+      "t2_reached": 3,
+      "t3_reached": 2
+    }
+  },
+  "balance_gates": {
+    "all_1v1_rates_in_range": true,
+    "min_1v1_rate": 0.3333,
+    "max_1v1_rate": 0.6667,
+    "all_factions_spawn_and_damage_1v1": true,
+    "all_factions_spawn_and_damage_3ffa": true,
+    "determinism_exact": true,
+    "all_pass": true
+  },
+  "matches": [
+    {
+      "match_id": "1v1_vanguard_synapse_valley_s1337",
+      "mode": "1v1",
+      "factions": [
+        "vanguard",
+        "synapse"
+      ],
+      "seed": 1337,
+      "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "vanguard"
+      ],
+      "lead_faction": "vanguard",
+      "win_kind": "score_lead",
+      "lockstep_hash": "27a90cb53efcc341",
+      "elapsed_ms": 8712,
+      "per_faction": {
+        "synapse": {
+          "alive_buildings": 5,
+          "alive_units": 3,
+          "credits": 2305,
+          "damage_dealt_vox": 528.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 110,
+          "power_gen": 240,
+          "power_net": 130,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 2,
+          "units_spawned": 5,
+          "composite_score": 2335.0
+        },
+        "vanguard": {
+          "alive_buildings": 6,
+          "alive_units": 14,
+          "credits": 80,
+          "damage_dealt_vox": 178.3,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 120,
+          "power_gen": 200,
+          "power_net": 80,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 1,
+          "units_spawned": 15,
+          "composite_score": 3255.15
+        }
+      }
+    },
+    {
+      "match_id": "1v1_synapse_vanguard_valley_s2026",
+      "mode": "1v1",
+      "factions": [
+        "synapse",
+        "vanguard"
+      ],
+      "seed": 2026,
+      "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "synapse"
+      ],
+      "lead_faction": "synapse",
+      "win_kind": "score_lead",
+      "lockstep_hash": "34305fd1f751d397",
+      "elapsed_ms": 8599,
+      "per_faction": {
+        "synapse": {
+          "alive_buildings": 5,
+          "alive_units": 15,
+          "credits": 105,
+          "damage_dealt_vox": 630.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 110,
+          "power_gen": 240,
+          "power_net": 130,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 15,
+          "composite_score": 3386.0
+        },
+        "vanguard": {
+          "alive_buildings": 6,
+          "alive_units": 2,
+          "credits": 1300,
+          "damage_dealt_vox": 13.0,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 120,
+          "power_gen": 200,
+          "power_net": 80,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 6,
+          "units_spawned": 8,
+          "composite_score": 1976.5
+        }
+      }
+    },
+    {
+      "match_id": "1v1_vanguard_synapse_desert_s4096",
+      "mode": "1v1",
+      "factions": [
+        "vanguard",
+        "synapse"
+      ],
+      "seed": 4096,
+      "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "vanguard"
+      ],
+      "lead_faction": "vanguard",
+      "win_kind": "score_lead",
+      "lockstep_hash": "1a790cedf312a0e2",
+      "elapsed_ms": 9221,
+      "per_faction": {
+        "synapse": {
+          "alive_buildings": 6,
+          "alive_units": 14,
+          "credits": 90,
+          "damage_dealt_vox": 314.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 140,
+          "power_gen": 240,
+          "power_net": 100,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 2,
+          "units_spawned": 16,
+          "composite_score": 3325.0
+        },
+        "vanguard": {
+          "alive_buildings": 7,
+          "alive_units": 15,
+          "credits": 90,
+          "damage_dealt_vox": 430.0,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": 1200,
+          "low_power": false,
+          "power_drain": 170,
+          "power_gen": 200,
+          "power_net": 30,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2",
+            "tech_t3"
+          ],
+          "tech_tier": 3,
+          "units_lost": 0,
+          "units_spawned": 15,
+          "composite_score": 3873.0
+        }
+      }
+    },
+    {
+      "match_id": "1v1_vanguard_nomad_valley_s1337",
+      "mode": "1v1",
+      "factions": [
+        "vanguard",
+        "nomad"
+      ],
+      "seed": 1337,
+      "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "vanguard"
+      ],
+      "lead_faction": "vanguard",
+      "win_kind": "score_lead",
+      "lockstep_hash": "1d3d49c3cd290122",
+      "elapsed_ms": 8250,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 6,
+          "alive_units": 6,
+          "credits": 1390,
+          "damage_dealt_vox": 102.0,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 70,
+          "power_gen": 140,
+          "power_net": 70,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 2,
+          "units_spawned": 8,
+          "composite_score": 2519.0
+        },
+        "vanguard": {
+          "alive_buildings": 6,
+          "alive_units": 15,
+          "credits": 80,
+          "damage_dealt_vox": 204.6,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 120,
+          "power_gen": 200,
+          "power_net": 80,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 15,
+          "composite_score": 3388.3
+        }
+      }
+    },
+    {
+      "match_id": "1v1_nomad_vanguard_valley_s2026",
+      "mode": "1v1",
+      "factions": [
+        "nomad",
+        "vanguard"
+      ],
+      "seed": 2026,
+      "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "nomad"
+      ],
+      "lead_faction": "nomad",
+      "win_kind": "score_lead",
+      "lockstep_hash": "3daf4b03d67aecf7",
+      "elapsed_ms": 10431,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 6,
+          "alive_units": 15,
+          "credits": 60,
+          "damage_dealt_vox": 327.6,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 70,
+          "power_gen": 140,
+          "power_net": 70,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 15,
+          "composite_score": 3445.8
+        },
+        "vanguard": {
+          "alive_buildings": 6,
+          "alive_units": 5,
+          "credits": 900,
+          "damage_dealt_vox": 0.0,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 120,
+          "power_gen": 200,
+          "power_net": 80,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 7,
+          "units_spawned": 12,
+          "composite_score": 2250.0
+        }
+      }
+    },
+    {
+      "match_id": "1v1_vanguard_nomad_desert_s4096",
+      "mode": "1v1",
+      "factions": [
+        "vanguard",
+        "nomad"
+      ],
+      "seed": 4096,
+      "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "nomad"
+      ],
+      "lead_faction": "nomad",
+      "win_kind": "score_lead",
+      "lockstep_hash": "2c38a0cf616131a8",
+      "elapsed_ms": 8953,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 6,
+          "alive_units": 16,
+          "credits": 200,
+          "damage_dealt_vox": 0.0,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 70,
+          "power_gen": 140,
+          "power_net": 70,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 16,
+          "composite_score": 3430.0
+        },
+        "vanguard": {
+          "alive_buildings": 6,
+          "alive_units": 15,
+          "credits": 325,
+          "damage_dealt_vox": 0.0,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 120,
+          "power_gen": 200,
+          "power_net": 80,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 15,
+          "composite_score": 3335.0
+        }
+      }
+    },
+    {
+      "match_id": "1v1_synapse_nomad_valley_s1337",
+      "mode": "1v1",
+      "factions": [
+        "synapse",
+        "nomad"
+      ],
+      "seed": 1337,
+      "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "synapse"
+      ],
+      "lead_faction": "synapse",
+      "win_kind": "score_lead",
+      "lockstep_hash": "02361c8503e7bd82",
+      "elapsed_ms": 8214,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 6,
+          "alive_units": 8,
+          "credits": 1020,
+          "damage_dealt_vox": 0.0,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 70,
+          "power_gen": 140,
+          "power_net": 70,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 3,
+          "units_spawned": 11,
+          "composite_score": 2634.0
+        },
+        "synapse": {
+          "alive_buildings": 6,
+          "alive_units": 12,
+          "credits": 215,
+          "damage_dealt_vox": 363.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 140,
+          "power_gen": 240,
+          "power_net": 100,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 12,
+          "composite_score": 3134.5
+        }
+      }
+    },
+    {
+      "match_id": "1v1_nomad_synapse_valley_s2026",
+      "mode": "1v1",
+      "factions": [
+        "nomad",
+        "synapse"
+      ],
+      "seed": 2026,
+      "map": "res://rts_template/maps/skirmish_valley.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "nomad"
+      ],
+      "lead_faction": "nomad",
+      "win_kind": "score_lead",
+      "lockstep_hash": "26c60e14b2c57356",
+      "elapsed_ms": 8091,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 7,
+          "alive_units": 16,
+          "credits": 70,
+          "damage_dealt_vox": 346.7,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": 750,
+          "low_power": false,
+          "power_drain": 110,
+          "power_gen": 140,
+          "power_net": 30,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2",
+            "tech_t3"
+          ],
+          "tech_tier": 3,
+          "units_lost": 0,
+          "units_spawned": 16,
+          "composite_score": 3947.35
+        },
+        "synapse": {
+          "alive_buildings": 5,
+          "alive_units": 2,
+          "credits": 1995,
+          "damage_dealt_vox": 14.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 110,
+          "power_gen": 240,
+          "power_net": 130,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 7,
+          "units_spawned": 9,
+          "composite_score": 1896.0
+        }
+      }
+    },
+    {
+      "match_id": "1v1_synapse_nomad_desert_s4096",
+      "mode": "1v1",
+      "factions": [
+        "synapse",
+        "nomad"
+      ],
+      "seed": 4096,
+      "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "nomad"
+      ],
+      "lead_faction": "nomad",
+      "win_kind": "score_lead",
+      "lockstep_hash": "3fa7313bd8f51da5",
+      "elapsed_ms": 9092,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 6,
+          "alive_units": 15,
+          "credits": 200,
+          "damage_dealt_vox": 114.0,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 70,
+          "power_gen": 140,
+          "power_net": 70,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 1,
+          "units_spawned": 16,
+          "composite_score": 3367.0
+        },
+        "synapse": {
+          "alive_buildings": 6,
+          "alive_units": 15,
+          "credits": 5,
+          "damage_dealt_vox": 175.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 140,
+          "power_gen": 240,
+          "power_net": 100,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 15,
+          "composite_score": 3358.5
+        }
+      }
+    },
+    {
+      "match_id": "3ffa_va_sy_no_desert_s1337",
+      "mode": "3ffa",
+      "factions": [
+        "vanguard",
+        "synapse",
+        "nomad"
+      ],
+      "seed": 1337,
+      "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "synapse"
+      ],
+      "lead_faction": "synapse",
+      "win_kind": "score_lead",
+      "lockstep_hash": "2d0852269fbc774d",
+      "elapsed_ms": 12447,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 6,
+          "alive_units": 17,
+          "credits": 100,
+          "damage_dealt_vox": 0.0,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 70,
+          "power_gen": 140,
+          "power_net": 70,
+          "slot": 2,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 17,
+          "composite_score": 3530.0
+        },
+        "synapse": {
+          "alive_buildings": 6,
+          "alive_units": 16,
+          "credits": 210,
+          "damage_dealt_vox": 345.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 140,
+          "power_gen": 240,
+          "power_net": 100,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 16,
+          "composite_score": 3604.5
+        },
+        "vanguard": {
+          "alive_buildings": 7,
+          "alive_units": 9,
+          "credits": 560,
+          "damage_dealt_vox": 108.0,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": 930,
+          "low_power": false,
+          "power_drain": 170,
+          "power_gen": 200,
+          "power_net": 30,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2",
+            "tech_t3"
+          ],
+          "tech_tier": 3,
+          "units_lost": 2,
+          "units_spawned": 11,
+          "composite_score": 3086.0
+        }
+      }
+    },
+    {
+      "match_id": "3ffa_sy_no_va_desert_s2026",
+      "mode": "3ffa",
+      "factions": [
+        "synapse",
+        "nomad",
+        "vanguard"
+      ],
+      "seed": 2026,
+      "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "nomad"
+      ],
+      "lead_faction": "nomad",
+      "win_kind": "score_lead",
+      "lockstep_hash": "2fa2721a24484115",
+      "elapsed_ms": 11628,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 7,
+          "alive_units": 11,
+          "credits": 940,
+          "damage_dealt_vox": 24.0,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": 840,
+          "low_power": false,
+          "power_drain": 110,
+          "power_gen": 140,
+          "power_net": 30,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2",
+            "tech_t3"
+          ],
+          "tech_tier": 3,
+          "units_lost": 4,
+          "units_spawned": 15,
+          "composite_score": 3360.0
+        },
+        "synapse": {
+          "alive_buildings": 5,
+          "alive_units": 9,
+          "credits": 1565,
+          "damage_dealt_vox": 471.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 110,
+          "power_gen": 240,
+          "power_net": 130,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 9,
+          "composite_score": 2878.5
+        },
+        "vanguard": {
+          "alive_buildings": 5,
+          "alive_units": 5,
+          "credits": 60,
+          "damage_dealt_vox": 0.0,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 95,
+          "power_gen": 200,
+          "power_net": 105,
+          "slot": 2,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 5,
+          "composite_score": 1862.0
+        }
+      }
+    },
+    {
+      "match_id": "3ffa_no_va_sy_desert_s4096",
+      "mode": "3ffa",
+      "factions": [
+        "nomad",
+        "vanguard",
+        "synapse"
+      ],
+      "seed": 4096,
+      "map": "res://rts_template/maps/desert_canyon.vsmap.json",
+      "ticks": 1200,
+      "winner": null,
+      "victory_state": "playing",
+      "leaders": [
+        "synapse"
+      ],
+      "lead_faction": "synapse",
+      "win_kind": "score_lead",
+      "lockstep_hash": "03a05c10cd113332",
+      "elapsed_ms": 12594,
+      "per_faction": {
+        "nomad": {
+          "alive_buildings": 7,
+          "alive_units": 13,
+          "credits": 40,
+          "damage_dealt_vox": 68.0,
+          "faction": "nomad",
+          "first_t2_tick": 30,
+          "first_t3_tick": 1200,
+          "low_power": false,
+          "power_drain": 110,
+          "power_gen": 140,
+          "power_net": 30,
+          "slot": 0,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2",
+            "tech_t3"
+          ],
+          "tech_tier": 3,
+          "units_lost": 3,
+          "units_spawned": 16,
+          "composite_score": 3442.0
+        },
+        "synapse": {
+          "alive_buildings": 6,
+          "alive_units": 16,
+          "credits": 95,
+          "damage_dealt_vox": 430.0,
+          "faction": "synapse",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 140,
+          "power_gen": 240,
+          "power_net": 100,
+          "slot": 2,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 16,
+          "composite_score": 3624.0
+        },
+        "vanguard": {
+          "alive_buildings": 5,
+          "alive_units": 5,
+          "credits": 60,
+          "damage_dealt_vox": 0.0,
+          "faction": "vanguard",
+          "first_t2_tick": 30,
+          "first_t3_tick": -1,
+          "low_power": false,
+          "power_drain": 95,
+          "power_gen": 200,
+          "power_net": 105,
+          "slot": 1,
+          "tech_tags": [
+            "factory",
+            "power",
+            "radar",
+            "tech_t2"
+          ],
+          "tech_tier": 2,
+          "units_lost": 0,
+          "units_spawned": 5,
+          "composite_score": 1862.0
+        }
+      }
+    }
+  ]
+}

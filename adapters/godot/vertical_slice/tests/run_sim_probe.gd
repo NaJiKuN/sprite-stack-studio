@@ -120,6 +120,15 @@ static func _parse_factions(raw_factions: String) -> Array[String]:
 	return out
 
 
+static func _safe_i64(sim: RefCounted, prop: String, idx: int, fallback: int) -> int:
+	var arr: Variant = sim.get(prop)
+	if arr is PackedInt64Array and idx >= 0 and idx < (arr as PackedInt64Array).size():
+		return int((arr as PackedInt64Array)[idx])
+	if arr is Array and idx >= 0 and idx < (arr as Array).size():
+		return int((arr as Array)[idx])
+	return fallback
+
+
 static func _build_per_faction_summary(sim: RefCounted, factions: Array[String]) -> Dictionary:
 	var counts_by_id: Dictionary = {}
 	for fid in factions:
@@ -154,6 +163,12 @@ static func _build_per_faction_summary(sim: RefCounted, factions: Array[String])
 		tags_arr.sort()
 		var p_gen: int = int(sim.power_gen_i64[f])
 		var p_drain: int = int(sim.power_drain_i64[f])
+		var units_spawned: int = _safe_i64(sim, "units_spawned_by_faction", f, 0)
+		var units_lost: int = _safe_i64(sim, "units_lost_by_faction", f, 0)
+		var dmg_q10: int = _safe_i64(sim, "damage_dealt_q10_by_faction", f, 0)
+		var dmg_vox: float = round(float(dmg_q10) * 10.0 / 1024.0) / 10.0
+		var first_t2: int = _safe_i64(sim, "first_t2_tick", f, -1)
+		var first_t3: int = _safe_i64(sim, "first_t3_tick", f, -1)
 		per_faction[key] = {
 			"slot": f,
 			"faction": fid,
@@ -166,6 +181,11 @@ static func _build_per_faction_summary(sim: RefCounted, factions: Array[String])
 			"low_power": int(sim.low_power_u8[f]) != 0,
 			"tech_tier": int(sim.tech_tier[f]),
 			"tech_tags": tags_arr,
+			"units_spawned": units_spawned,
+			"units_lost": units_lost,
+			"damage_dealt_vox": dmg_vox,
+			"first_t2_tick": first_t2,
+			"first_t3_tick": first_t3,
 		}
 	return per_faction
 

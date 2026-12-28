@@ -1,0 +1,276 @@
+{
+  "schema": "vscsg/2",
+  "asset_id": "nm_rocket_buggy",
+  "role": "vehicle",
+  "canonical_dz": 1.0,
+  "default_elev_deg": 42.8,
+  "parts": [
+    {
+      "id": "hull",
+      "parent_id": null,
+      "attach_xyz": [
+        0,
+        0,
+        0
+      ],
+      "mirror_x": true,
+      "ops": [
+        {
+          "type": "box",
+          "min": [
+            6.2,
+            5.2,
+            0.0
+          ],
+          "max": [
+            9.0,
+            11.2,
+            5.2
+          ],
+          "mirror_x": true,
+          "color": "#171411",
+          "material_id": 5
+        },
+        {
+          "type": "box",
+          "min": [
+            6.2,
+            -11.5,
+            0.0
+          ],
+          "max": [
+            9.0,
+            -5.0,
+            5.8
+          ],
+          "mirror_x": true,
+          "color": "#171411",
+          "material_id": 5
+        },
+        {
+          "type": "chamfer_box",
+          "min": [
+            -6.5,
+            -12.0,
+            2.2
+          ],
+          "max": [
+            6.5,
+            11.5,
+            7.6
+          ],
+          "chamfer_xy": 1.5,
+          "color": "#945a33",
+          "material_id": 9
+        },
+        {
+          "type": "box",
+          "min": [
+            -5.5,
+            4.0,
+            6.2
+          ],
+          "max": [
+            5.5,
+            12.2,
+            8.8
+          ],
+          "color": "#c9bca4",
+          "material_id": 6
+        },
+        {
+          "type": "box",
+          "min": [
+            4.8,
+            -6.5,
+            4.2
+          ],
+          "max": [
+            7.8,
+            5.5,
+            7.8
+          ],
+          "mirror_x": true,
+          "color": "#e8b828",
+          "team": 0.98,
+          "material_id": 1
+        },
+        {
+          "type": "box",
+          "min": [
+            -4.5,
+            -2.0,
+            7.2
+          ],
+          "max": [
+            4.5,
+            4.0,
+            9.8
+          ],
+          "color": "#5aa6bd",
+          "material_id": 4
+        },
+        {
+          "type": "box",
+          "min": [
+            3.5,
+            11.0,
+            5.2
+          ],
+          "max": [
+            5.6,
+            12.8,
+            6.8
+          ],
+          "mirror_x": true,
+          "color": "#ff9e2c",
+          "emissive": 0.95,
+          "material_id": 15
+        },
+        {
+          "type": "box",
+          "min": [
+            -4.8,
+            -12.8,
+            4.5
+          ],
+          "max": [
+            4.8,
+            -10.8,
+            7.2
+          ],
+          "color": "#ff5b24",
+          "emissive": 0.92,
+          "material_id": 15
+        }
+      ]
+    },
+    {
+      "id": "turret",
+      "parent_id": "hull",
+      "attach_xyz": [
+        0.0,
+        -5.5,
+        7.0
+      ],
+      "attach_mode": "free",
+      "motion": {
+        "mode": "sweep",
+        "axis": "z",
+        "direction": 1,
+        "speed_deg_s": 42.0,
+        "sweep_deg": 45.0
+      },
+      "ops": [
+        {
+          "type": "box",
+          "min": [
+            -2.8,
+            -2.5,
+            0.0
+          ],
+          "max": [
+            2.8,
+            2.5,
+            3.0
+          ],
+          "color": "#8c8273",
+          "material_id": 2
+        },
+        {
+          "type": "chamfer_box",
+          "min": [
+            -5.0,
+            -5.2,
+            2.2
+          ],
+          "max": [
+            5.0,
+            5.5,
+            7.8
+          ],
+          "chamfer_xy": 1.0,
+          "color": "#e8b828",
+          "team": 0.95,
+          "material_id": 1
+        },
+        {
+          "type": "box",
+          "min": [
+            -3.8,
+            4.2,
+            3.2
+          ],
+          "max": [
+            -1.2,
+            6.0,
+            6.8
+          ],
+          "color": "#171411",
+          "material_id": 5
+        },
+        {
+          "type": "box",
+          "min": [
+            1.2,
+            4.2,
+            3.2
+          ],
+          "max": [
+            3.8,
+            6.0,
+            6.8
+          ],
+          "color": "#171411",
+          "material_id": 5
+        },
+        {
+          "type": "box",
+          "min": [
+            -3.4,
+            4.6,
+            5.2
+          ],
+          "max": [
+            -1.6,
+            6.0,
+            6.6
+          ],
+          "color": "#ff5b24",
+          "emissive": 0.96,
+          "material_id": 15
+        },
+        {
+          "type": "box",
+          "min": [
+            1.6,
+            4.6,
+            5.2
+          ],
+          "max": [
+            3.4,
+            6.0,
+            6.6
+          ],
+          "color": "#ff5b24",
+          "emissive": 0.96,
+          "material_id": 15
+        }
+      ]
+    }
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "turret",
+      "kind": "muzzle",
+      "local_offset_px": [
+        0.0,
+        6.2
+      ],
+      "local_z_px": 5.2,
+      "yaw_deg": 0.0,
+      "fire_group": "main"
+    }
+  ]
+}

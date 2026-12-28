@@ -1,0 +1,393 @@
+{
+  "schema": "vscsg/2",
+  "asset_id": "nm_raider",
+  "role": "infantry",
+  "canonical_dz": 1.0,
+  "default_elev_deg": 42.8,
+  "parts": [
+    {
+      "id": "body",
+      "parent_id": null,
+      "attach_xyz": [
+        0,
+        0,
+        0
+      ],
+      "ops": [
+        {
+          "type": "box",
+          "min": [
+            0.8,
+            -1.5,
+            0.0
+          ],
+          "max": [
+            3.5,
+            1.6,
+            5.8
+          ],
+          "mirror_x": true,
+          "bone": "leg",
+          "bone_pivot": [
+            2.0,
+            0.0,
+            5.5
+          ],
+          "color": "#261f1a",
+          "material_id": 5
+        },
+        {
+          "type": "chamfer_box",
+          "min": [
+            -3.6,
+            -2.5,
+            5.2
+          ],
+          "max": [
+            3.6,
+            2.5,
+            10.6
+          ],
+          "chamfer_xy": 1.0,
+          "color": "#755a44",
+          "material_id": 0
+        },
+        {
+          "type": "box",
+          "min": [
+            -2.8,
+            -3.6,
+            6.2
+          ],
+          "max": [
+            2.8,
+            -1.8,
+            10.4
+          ],
+          "color": "#261f1a",
+          "material_id": 12
+        },
+        {
+          "type": "box",
+          "min": [
+            -2.6,
+            1.5,
+            6.4
+          ],
+          "max": [
+            2.6,
+            2.8,
+            9.8
+          ],
+          "color": "#d9cbb0",
+          "material_id": 2
+        },
+        {
+          "type": "box",
+          "min": [
+            2.4,
+            -2.0,
+            8.2
+          ],
+          "max": [
+            4.6,
+            2.0,
+            10.8
+          ],
+          "mirror_x": true,
+          "color": "#e8b828",
+          "team": 0.98,
+          "material_id": 1
+        },
+        {
+          "type": "box",
+          "min": [
+            2.4,
+            -0.6,
+            6.8
+          ],
+          "max": [
+            4.4,
+            5.4,
+            8.8
+          ],
+          "bone": "arm_r",
+          "bone_pivot": [
+            3.4,
+            0.0,
+            9.2
+          ],
+          "color": "#3a332d",
+          "material_id": 12
+        },
+        {
+          "type": "box",
+          "min": [
+            2.6,
+            4.4,
+            7.2
+          ],
+          "max": [
+            4.2,
+            5.6,
+            8.6
+          ],
+          "bone": "arm_r",
+          "bone_pivot": [
+            3.4,
+            0.0,
+            9.2
+          ],
+          "color": "#d9cbb0",
+          "material_id": 2
+        },
+        {
+          "type": "chamfer_box",
+          "min": [
+            -2.8,
+            -2.6,
+            10.2
+          ],
+          "max": [
+            2.8,
+            2.2,
+            13.8
+          ],
+          "chamfer_xy": 1.0,
+          "color": "#d9cbb0",
+          "material_id": 6
+        },
+        {
+          "type": "box",
+          "min": [
+            -2.4,
+            1.4,
+            11.2
+          ],
+          "max": [
+            2.4,
+            2.6,
+            12.8
+          ],
+          "color": "#ff9e2c",
+          "emissive": 0.95,
+          "material_id": 15
+        },
+        {
+          "type": "box",
+          "min": [
+            -2.8,
+            -2.8,
+            9.6
+          ],
+          "max": [
+            2.8,
+            2.4,
+            11.0
+          ],
+          "color": "#e8b828",
+          "team": 0.95,
+          "material_id": 1
+        }
+      ]
+    }
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "body",
+      "kind": "muzzle",
+      "local_offset_px": [
+        3.4,
+        5.6
+      ],
+      "local_z_px": 8.0,
+      "yaw_deg": 0.0,
+      "fire_group": "rifle",
+      "bone": "arm_r",
+      "bone_pivot": [
+        3.4,
+        0.0,
+        9.2
+      ]
+    }
+  ],
+  "clips": [
+    {
+      "id": "idle",
+      "part_id": "body",
+      "fps": 2.0,
+      "loop": true,
+      "shadow_stride": 2,
+      "frames": [
+        {
+          "hip_bob_z": 0.0,
+          "bones": {
+            "leg_l": {
+              "rot_x": 0.0
+            },
+            "leg_r": {
+              "rot_x": 0.0
+            },
+            "arm_r": {
+              "rot_x": 0.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": 0.4,
+          "bones": {
+            "leg_l": {
+              "rot_x": 0.0
+            },
+            "leg_r": {
+              "rot_x": 0.0
+            },
+            "arm_r": {
+              "rot_x": 4.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "walk",
+      "part_id": "body",
+      "fps": 8.0,
+      "loop": true,
+      "shadow_stride": 2,
+      "frames": [
+        {
+          "hip_bob_z": 0.0,
+          "bones": {
+            "leg_l": {
+              "rot_x": 22.0
+            },
+            "leg_r": {
+              "rot_x": -22.0
+            },
+            "arm_r": {
+              "rot_x": 6.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": 0.5,
+          "bones": {
+            "leg_l": {
+              "rot_x": 8.0
+            },
+            "leg_r": {
+              "rot_x": -8.0
+            },
+            "arm_r": {
+              "rot_x": 2.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": 0.0,
+          "bones": {
+            "leg_l": {
+              "rot_x": -22.0
+            },
+            "leg_r": {
+              "rot_x": 22.0
+            },
+            "arm_r": {
+              "rot_x": -6.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": 0.5,
+          "bones": {
+            "leg_l": {
+              "rot_x": -8.0
+            },
+            "leg_r": {
+              "rot_x": 8.0
+            },
+            "arm_r": {
+              "rot_x": -2.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "fire",
+      "part_id": "body",
+      "fps": 8.0,
+      "loop": true,
+      "shadow_stride": 1,
+      "frames": [
+        {
+          "hip_bob_z": 0.0,
+          "bones": {
+            "leg_l": {
+              "rot_x": 8.0
+            },
+            "leg_r": {
+              "rot_x": -8.0
+            },
+            "arm_r": {
+              "rot_x": 10.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": -0.3,
+          "bones": {
+            "leg_l": {
+              "rot_x": 10.0
+            },
+            "leg_r": {
+              "rot_x": -10.0
+            },
+            "arm_r": {
+              "rot_x": 18.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "die",
+      "part_id": "body",
+      "fps": 5.0,
+      "loop": false,
+      "shadow_stride": 1,
+      "frames": [
+        {
+          "hip_bob_z": -1.5,
+          "bones": {
+            "leg_l": {
+              "rot_x": -20.0
+            },
+            "leg_r": {
+              "rot_x": 14.0
+            },
+            "arm_r": {
+              "rot_x": -25.0
+            }
+          }
+        },
+        {
+          "hip_bob_z": -3.2,
+          "bones": {
+            "leg_l": {
+              "rot_x": -40.0
+            },
+            "leg_r": {
+              "rot_x": 28.0
+            },
+            "arm_r": {
+              "rot_x": -45.0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

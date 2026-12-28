@@ -1,0 +1,108 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "vg_flak_turret.vsvox",
+  "bytes": 4539,
+  "canonical_size": [
+    12,
+    19,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "has_ext_chunks": false,
+  "has_socket_deltas": false,
+  "has_attach_deltas": false,
+  "part_ids": [
+    "base",
+    "turret",
+    "gun"
+  ],
+  "parts": [
+    {
+      "id": "base",
+      "parent_id": null,
+      "grid_size": [
+        12,
+        12,
+        8
+      ],
+      "pivot_xyz": [
+        6.0,
+        6.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 388,
+      "total_skin_count": 388,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    },
+    {
+      "id": "turret",
+      "parent_id": "base",
+      "grid_size": [
+        9,
+        11,
+        8
+      ],
+      "pivot_xyz": [
+        4.0,
+        5.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        7.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 271,
+      "total_skin_count": 271,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    },
+    {
+      "id": "gun",
+      "parent_id": "turret",
+      "grid_size": [
+        4,
+        12,
+        3
+      ],
+      "pivot_xyz": [
+        2.0,
+        2.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        3.0,
+        3.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 124,
+      "total_skin_count": 124,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "gun",
+      "kind": "muzzle",
+      "fire_group": "main"
+    }
+  ],
+  "clip_ids": [],
+  "clips": []
+}

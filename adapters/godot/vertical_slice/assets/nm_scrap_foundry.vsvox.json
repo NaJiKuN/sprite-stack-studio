@@ -1,0 +1,58 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "nm_scrap_foundry.vsvox",
+  "bytes": 33462,
+  "canonical_size": [
+    50,
+    46,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "has_ext_chunks": false,
+  "has_socket_deltas": false,
+  "has_attach_deltas": false,
+  "part_ids": [
+    "bldg"
+  ],
+  "parts": [
+    {
+      "id": "bldg",
+      "parent_id": null,
+      "grid_size": [
+        50,
+        46,
+        38
+      ],
+      "pivot_xyz": [
+        25.0,
+        23.0,
+        0.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 8790,
+      "total_skin_count": 8790,
+      "frame_count": 1,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "bldg",
+      "kind": "muzzle",
+      "fire_group": "main"
+    }
+  ],
+  "clip_ids": [],
+  "clips": []
+}

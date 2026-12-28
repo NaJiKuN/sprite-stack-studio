@@ -1,0 +1,212 @@
+{
+  "schema": "vsply/1",
+  "asset_id": "nm_pillbox_gun",
+  "role": "turret",
+  "canonical_dz": 1.0,
+  "default_elev_deg": 42.8,
+  "solid_interior": true,
+  "legend": {
+    ".": null,
+    " ": null,
+    "C": {
+      "color": "#756654",
+      "material_id": 6
+    },
+    "L": {
+      "color": "#c9bca4",
+      "material_id": 6
+    },
+    "W": {
+      "color": "#e4dcc9",
+      "material_id": 0
+    },
+    "A": {
+      "color": "#6b5442",
+      "material_id": 9
+    },
+    "M": {
+      "color": "#8c8273",
+      "material_id": 2
+    },
+    "B": {
+      "color": "#945a33",
+      "material_id": 9
+    },
+    "D": {
+      "color": "#2a231e",
+      "material_id": 5
+    },
+    "K": {
+      "color": "#171411",
+      "material_id": 5
+    },
+    "T": {
+      "color": "#e8b828",
+      "team": 1.0,
+      "material_id": 1
+    },
+    "E": {
+      "color": "#ff9e2c",
+      "emissive": 0.95,
+      "material_id": 15
+    },
+    "F": {
+      "color": "#ff5b24",
+      "emissive": 0.98,
+      "material_id": 15
+    },
+    "G": {
+      "color": "#5aa6bd",
+      "material_id": 4
+    }
+  },
+  "parts": [
+    {
+      "id": "base",
+      "parent_id": null,
+      "attach_xyz": [
+        0,
+        0,
+        0
+      ],
+      "layers": [
+        {
+          "op": "ascii_grid",
+          "grid": [
+            "...DDDDDD...",
+            "..DDDDDDDD..",
+            ".DDDDDDDDDD.",
+            "DDDDDDDDDDDD",
+            "DDDDDDDDDDDD",
+            "DDDDDDDDDDDD",
+            "DDDDDDDDDDDD",
+            "DDDDDDDDDDDD",
+            "DDDDDDDDDDDD",
+            ".DDDDDDDDDD.",
+            "..DDDDDDDD..",
+            "...DDDDDD..."
+          ],
+          "extrude": 3
+        },
+        {
+          "op": "ascii_grid",
+          "grid": [
+            "............",
+            "...CCCCCC...",
+            "..CCCCCCCC..",
+            ".CCCCCCCCCC.",
+            "BBBBBBBBBBBB",
+            "BBBBBBBBBBBB",
+            "BBBBBBBBBBBB",
+            "BBBBBBBBBBBB",
+            ".CCCCCCCCCC.",
+            "..CCCCCCCC..",
+            "...CCCCCC...",
+            "............"
+          ],
+          "extrude": 4
+        },
+        {
+          "op": "ascii_grid",
+          "grid": [
+            "............",
+            "....TTTT....",
+            "...TTTTTT...",
+            "..TTTTTTTT..",
+            ".TTTTTTTTTT.",
+            ".TTTTTTTTTT.",
+            ".TTTTTTTTTT.",
+            ".TTTTTTTTTT.",
+            "..TTTTTTTT..",
+            "...TTTTTT...",
+            "....TTTT....",
+            "............"
+          ],
+          "extrude": 2
+        }
+      ]
+    },
+    {
+      "id": "turret",
+      "parent_id": "base",
+      "attach_xyz": [
+        0,
+        0,
+        8.0
+      ],
+      "layers": [
+        {
+          "op": "ascii_grid",
+          "grid": [
+            "...BBBBB...",
+            "..BBBBBBB..",
+            ".BBBBBBBBB.",
+            ".TTTTTTTTT.",
+            ".TTTTTTTTT.",
+            ".TTTTTTTTT.",
+            ".TTTTTTTTT.",
+            ".BBBBBBBBB.",
+            ".BBBBBBBBB.",
+            "..BBBBBBB..",
+            "...BBBBB...",
+            "...........",
+            "..........."
+          ],
+          "extrude": 3
+        },
+        {
+          "op": "ascii_grid",
+          "grid": [
+            "...........",
+            "..MMMMMMM..",
+            "..MMMMMMM..",
+            "..MMMMMMM..",
+            "..MMMMMMM..",
+            "..MMMMMMM..",
+            "..MMMMMMM..",
+            "..MMMMMMM..",
+            "..MMMMMMM..",
+            "..MMDDDMM..",
+            "....DDD....",
+            "....DDD....",
+            "....DDD...."
+          ],
+          "extrude": 3
+        },
+        {
+          "op": "ascii_grid",
+          "grid": [
+            "...........",
+            "...........",
+            "..LLLLLLL..",
+            "..LLLLLLL..",
+            "..LLLLLLL..",
+            "..LLEEELL..",
+            "..LLEEELL..",
+            "..LLLLLLL..",
+            "...........",
+            "...........",
+            "...........",
+            "...........",
+            "..........."
+          ],
+          "extrude": 2
+        }
+      ]
+    }
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "turret",
+      "kind": "muzzle",
+      "local_offset_px": [
+        0.0,
+        6.5
+      ],
+      "local_z_px": 4.5,
+      "yaw_deg": 0.0,
+      "fire_group": "main"
+    }
+  ]
+}

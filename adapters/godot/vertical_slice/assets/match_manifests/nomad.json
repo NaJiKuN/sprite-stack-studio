@@ -1,0 +1,155 @@
+{
+  "schema": "vsmatchmanifest/1",
+  "faction_id": "nomad",
+  "is_shared": false,
+  "tiers": {
+    "1": [
+      "nm_wind_turbine",
+      "nm_motor_yard",
+      "nm_comms_mast",
+      "nm_pillbox_gun",
+      "nm_raider",
+      "nm_dune_skiff"
+    ],
+    "2": [
+      "nm_scrap_foundry",
+      "nm_rocket_buggy"
+    ],
+    "3": [
+      "nm_citadel_works",
+      "nm_raider_gunship"
+    ]
+  },
+  "tier_gpu_bytes": {
+    "1": 654080,
+    "2": 268832,
+    "3": 324536
+  },
+  "tech_unlock_buildings": {
+    "2": [
+      "nm_scrap_foundry",
+      "scrap_foundry"
+    ],
+    "3": [
+      "nm_citadel_works",
+      "citadel_works"
+    ]
+  },
+  "assets": {
+    "nm_wind_turbine": {
+      "file": "nm_wind_turbine.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 31924,
+      "gpu_bytes": 163664,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "power"
+      ]
+    },
+    "nm_motor_yard": {
+      "file": "nm_motor_yard.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 32481,
+      "gpu_bytes": 249536,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "factory"
+      ]
+    },
+    "nm_comms_mast": {
+      "file": "nm_comms_mast.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 23606,
+      "gpu_bytes": 146592,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "radar"
+      ]
+    },
+    "nm_pillbox_gun": {
+      "file": "nm_pillbox_gun.vsvox",
+      "role": "turret",
+      "tier": 1,
+      "bytes": 4369,
+      "gpu_bytes": 10144,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "nm_scrap_foundry": {
+      "file": "nm_scrap_foundry.vsvox",
+      "role": "building",
+      "tier": 2,
+      "bytes": 33462,
+      "gpu_bytes": 245120,
+      "is_static_building": true,
+      "unlocks_tiers": [
+        2
+      ],
+      "unlocks_tags": [
+        "tech_t2"
+      ]
+    },
+    "nm_citadel_works": {
+      "file": "nm_citadel_works.vsvox",
+      "role": "building",
+      "tier": 3,
+      "bytes": 35055,
+      "gpu_bytes": 297792,
+      "is_static_building": true,
+      "unlocks_tiers": [
+        3
+      ],
+      "unlocks_tags": [
+        "tech_t3"
+      ]
+    },
+    "nm_raider": {
+      "file": "nm_raider.vsvox",
+      "role": "infantry",
+      "tier": 1,
+      "bytes": 24935,
+      "gpu_bytes": 66216,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "nm_dune_skiff": {
+      "file": "nm_dune_skiff.vsvox",
+      "role": "vehicle",
+      "tier": 1,
+      "bytes": 5856,
+      "gpu_bytes": 17928,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "nm_rocket_buggy": {
+      "file": "nm_rocket_buggy.vsvox",
+      "role": "vehicle",
+      "tier": 2,
+      "bytes": 7648,
+      "gpu_bytes": 23712,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "nm_raider_gunship": {
+      "file": "nm_raider_gunship.vsvox",
+      "role": "aircraft",
+      "tier": 3,
+      "bytes": 7790,
+      "gpu_bytes": 26744,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    }
+  },
+  "team_color": "#e8b828"
+}

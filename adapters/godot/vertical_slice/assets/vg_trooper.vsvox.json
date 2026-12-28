@@ -1,0 +1,96 @@
+{
+  "schema": "vsvox-manifest/1",
+  "file": "vg_trooper.vsvox",
+  "bytes": 25094,
+  "canonical_size": [
+    10,
+    11,
+    2
+  ],
+  "canonical_dz": 1.0,
+  "has_precomputed_df": true,
+  "has_true_underside": true,
+  "has_ext_chunks": true,
+  "has_socket_deltas": true,
+  "has_attach_deltas": false,
+  "part_ids": [
+    "body"
+  ],
+  "parts": [
+    {
+      "id": "body",
+      "parent_id": null,
+      "grid_size": [
+        10,
+        11,
+        19
+      ],
+      "pivot_xyz": [
+        5.0,
+        5.0,
+        4.0
+      ],
+      "attach_xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "grid_mode": "RG8",
+      "skin_count": 321,
+      "total_skin_count": 3082,
+      "frame_count": 10,
+      "caster_layer_default": 0
+    }
+  ],
+  "socket_ids": [
+    "muzzle_0"
+  ],
+  "sockets": [
+    {
+      "id": "muzzle_0",
+      "parent_id": "body",
+      "kind": "muzzle",
+      "fire_group": "rifle"
+    }
+  ],
+  "clip_ids": [
+    "idle",
+    "walk",
+    "fire",
+    "die"
+  ],
+  "clips": [
+    {
+      "id": "idle",
+      "start": 0,
+      "count": 2,
+      "fps": 2.0,
+      "loop": true,
+      "shadow_stride": 2
+    },
+    {
+      "id": "walk",
+      "start": 2,
+      "count": 4,
+      "fps": 8.0,
+      "loop": true,
+      "shadow_stride": 2
+    },
+    {
+      "id": "fire",
+      "start": 6,
+      "count": 2,
+      "fps": 8.0,
+      "loop": true,
+      "shadow_stride": 1
+    },
+    {
+      "id": "die",
+      "start": 8,
+      "count": 2,
+      "fps": 5.0,
+      "loop": false,
+      "shadow_stride": 1
+    }
+  ]
+}

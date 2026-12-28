@@ -587,13 +587,20 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
         if source_schema == engine_ply.PLY_SCHEMA:
             val = engine_ply.ply_validate(spec)
             if not val["ok"]:
+                val_diags = engine_roster.attach_repair_hints(list(val["diagnostics"]))
+                hints: list[str] = []
+                for d in val_diags:
+                    h = str(d.get("repair_hint") or "").strip()
+                    if h and h not in hints:
+                        hints.append(h)
                 return {
                     "ok": False,
                     "asset_id": aid,
                     "source_schema": source_schema,
                     "errors": val["errors"],
                     "warnings": val["warnings"],
-                    "diagnostics": val["diagnostics"],
+                    "diagnostics": val_diags,
+                    "repair_hints": hints,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
             built = engine_ply.build_vsvox_from_ply(
@@ -605,13 +612,22 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
         else:
             val = engine_csg.csg_validate(spec)
             if not val["ok"]:
+                val_diags = engine_roster.attach_repair_hints(
+                    [{"code": "CSG_ERROR", "severity": "error", "message": e} for e in val["errors"]]
+                )
+                hints = []
+                for d in val_diags:
+                    h = str(d.get("repair_hint") or "").strip()
+                    if h and h not in hints:
+                        hints.append(h)
                 return {
                     "ok": False,
                     "asset_id": aid,
                     "source_schema": source_schema,
                     "errors": val["errors"],
                     "warnings": val["warnings"],
-                    "diagnostics": [{"code": "CSG_ERROR", "severity": "error", "message": e} for e in val["errors"]],
+                    "diagnostics": val_diags,
+                    "repair_hints": hints,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
             bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True)
@@ -625,11 +641,45 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
     lr = engine_inv.render_look_round_strip(
         str(vsvox_path), work_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
     )
+    strip_bytes = Path(lr["strip_path"]).read_bytes()
     val_rep = engine_roster.validate_vsvox_file(vsvox_path, role=role)
     aud = lr["audit"]
     ang = aud["angle_audit"]
     val_diags = list(val_rep.get("diagnostics") or [])
-    all_diags = diagnostics + val_diags
+
+    lr_diags: list[dict[str, Any]] = []
+    if bool(aud["baked_shadow_audit"]["warning_flagged"]):
+        lr_diags.append({
+            "code": "BAKED_SHADOW",
+            "severity": "error",
+            "message": "Look-round audit flagged baked shadow/shading in albedo.",
+        })
+    if bool(aud.get("oklab_l_span_warning")):
+        lr_diags.append({
+            "code": "LOW_OKLAB_L_SPAN",
+            "severity": "warning",
+            "message": f"Oklab L_span={aud.get('oklab_l_span')} is below recommended contrast threshold.",
+        })
+    if bool(aud.get("flat_cutout_warning")):
+        lr_diags.append({
+            "code": "FLAT_CUTOUT",
+            "severity": "warning",
+            "message": f"Flat cutout mass ratio={aud.get('flat_cutout_mass_ratio')} indicates low z-relief.",
+        })
+    gap28 = float(ang.get("low_angle_gap_ratio_28deg", 0.0))
+    if gap28 > 0.05:
+        lr_diags.append({
+            "code": "LOW_ANGLE_GAP",
+            "severity": "warning",
+            "message": f"Low-angle (28 deg) gap ratio={gap28:.4f} exceeds 0.05 threshold.",
+        })
+
+    all_diags = engine_roster.attach_repair_hints(diagnostics + val_diags + lr_diags)
+    repair_hints: list[str] = []
+    for d in all_diags:
+        h = str(d.get("repair_hint") or "").strip()
+        if h and h not in repair_hints:
+            repair_hints.append(h)
 
     return {
         "ok": bool(val_rep.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"]),
@@ -637,6 +687,7 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
         "source_schema": source_schema,
         "vsvox_path": str(vsvox_path),
         "strip_path": lr["strip_path"],
+        "strip_png_b64": png_bytes_to_data_url(strip_bytes),
         "audit_path": lr["audit_path"],
         "audit_summary": {
             "baked_mode": aud["baked_shadow_audit"]["mode"],
@@ -649,7 +700,119 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
         },
         "validation": val_rep,
         "diagnostics": all_diags,
+        "repair_hints": repair_hints,
         "errors": list(val_rep.get("errors") or []),
         "warnings": list(aud.get("warnings") or []) + list(val_rep.get("warnings") or []),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def _slice_doc_lines(path: Path, start_line: int, end_line: int) -> list[str]:
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lo = max(0, start_line - 1)
+    hi = min(len(lines), end_line)
+    return lines[lo:hi]
+
+
+_DOC_ROUTE_TOPICS: dict[str, str] = {
+    "ply": "Declarative slice DSL vsply/1 (ascii_grid, loft, cut, engrave, solid_interior)",
+    "csg": "CSG vscsg/1-2 primitives, material_id LUT, BODY_PLANS",
+    "aseprite": "Aseprite clips[], slices import/export & hot-watch",
+    "map": "Deterministic vsmap/1 Q22.10 maps & Q10-FIM validation",
+    "roster": "Asset role validation & vsroster/1 Dual-Atlas SB budget",
+    "vfx": "VoxelVfxDirector 5-axis GPU particle recipes",
+    "spritesheet": "Path A SpriteStack2D/Batch2D & 2D spritesheet .tres export",
+    "skill": "Official 2D Sprite-Stacking Craft SKILL.md",
+    "stacking": "Alias for 'skill' (SKILL.md)",
+}
+
+
+def _doc_route_schema(topic: str) -> dict[str, Any]:
+    if topic == "list":
+        return {"topics": list(_DOC_ROUTE_TOPICS.keys()), "descriptions": _DOC_ROUTE_TOPICS}
+    if topic == "ply":
+        return engine_ply.get_ply_schema_json()
+    if topic == "csg":
+        return {
+            "schema": "vscsg/2",
+            "body_plans": ["biped_trooper", "quadruped_mech", "tracked_hull", "vtol_craft", "turret_bunker"],
+            "ops": ["box", "chamfer_box", "wedge", "cylinder", "tube", "capsule", "polygon_extrude", "sphere", "ellipsoid", "voxel_list", "smooth_blend"],
+            "cli": "python3 cli.py build-csg <spec.json> --out <dir> [--ref ref.png --fit]",
+        }
+    if topic == "roster":
+        return {
+            "schema": "vsroster/1",
+            "limits": {"impostor_sb": 64, "shadow_sb": 16},
+            "cli": "python3 cli.py build-roster <manifest.json> [--out <dir>]",
+        }
+    if topic == "map":
+        return {
+            "schema": "vsmap/1",
+            "cli": "python3 cli.py generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>",
+        }
+    if topic == "spritesheet":
+        return {
+            "topic": "spritesheet",
+            "path_a": "python3 cli.py export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]",
+            "sheet": "python3 cli.py export-spritesheet <in.vsvox> --out <dir> --dirs 16",
+        }
+    return {"topic": topic, "description": _DOC_ROUTE_TOPICS[topic]}
+
+
+@router.get("/doc-route/{topic}")
+async def api_v2_doc_route(topic: str, schema_json: bool = False) -> dict[str, Any]:
+    t = str(topic or "").strip().lower()
+    if t != "list" and t not in _DOC_ROUTE_TOPICS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown doc-route topic '{topic}'. Valid topics: {', '.join(['list', *_DOC_ROUTE_TOPICS.keys()])}",
+        )
+
+    builder_doc = STUDIO_ROOT / "docs" / "AI_MODEL_BUILDER_CONTRACT.md"
+    godot_doc = STUDIO_ROOT / "adapters" / "godot" / "README_GODOT4.md"
+    readme_doc = STUDIO_ROOT / "README.md"
+    skill_doc = STUDIO_ROOT / "skills" / "voxelstack-sprite-stacking" / "SKILL.md"
+
+    schema_obj: dict[str, Any] | None = _doc_route_schema(t) if schema_json else None
+
+    if t == "list":
+        text = "Available doc-route topics:\n" + "\n".join(
+            f"  - {k:<12} {desc}" for k, desc in _DOC_ROUTE_TOPICS.items()
+        )
+    elif t in ("skill", "stacking"):
+        text = skill_doc.read_text(encoding="utf-8").rstrip() if skill_doc.is_file() else ""
+    elif t == "ply":
+        sc = engine_ply.get_ply_schema_json()
+        lines = [
+            "# vsply/1 Declarative Slice DSL",
+            "CLI: python3 cli.py build-ply <spec.json> --out <dir>",
+            "Loop: python3 cli.py author-check <spec.json> --role <role>",
+            "Ops:",
+        ] + [f"  - {k}: {v}" for k, v in sc["ops"].items()] + [
+            "Guards: " + ", ".join(sc["guards"]),
+        ]
+        text = "\n".join(lines)
+    elif t == "csg":
+        out = _slice_doc_lines(builder_doc, 1, 56)
+        out.append("\nBODY_PLANS: biped_trooper, quadruped_mech, tracked_hull, vtol_craft, turret_bunker")
+        text = "\n".join(out[:58]).rstrip()
+    elif t == "aseprite":
+        text = "\n".join(_slice_doc_lines(builder_doc, 94, 145)[:58]).rstrip()
+    elif t == "map":
+        text = "\n".join(_slice_doc_lines(readme_doc, 762, 803)[:58]).rstrip()
+    elif t == "roster":
+        out = _slice_doc_lines(readme_doc, 690, 697) + [""] + _slice_doc_lines(readme_doc, 777, 787)
+        text = "\n".join(out[:58]).rstrip()
+    elif t == "vfx":
+        text = "\n".join(_slice_doc_lines(builder_doc, 147, 162)[:58]).rstrip()
+    else:  # spritesheet
+        text = "\n".join(_slice_doc_lines(godot_doc, 11, 59)[:58]).rstrip()
+
+    return {
+        "ok": True,
+        "topic": t,
+        "schema": schema_obj,
+        "text": text,
     }

@@ -1,0 +1,155 @@
+{
+  "schema": "vsmatchmanifest/1",
+  "faction_id": "vanguard",
+  "is_shared": false,
+  "tiers": {
+    "1": [
+      "vg_power_plant",
+      "vg_war_factory",
+      "vg_radar_relay",
+      "vg_flak_turret",
+      "vg_trooper",
+      "vg_grizzly"
+    ],
+    "2": [
+      "vg_tech_center",
+      "vg_howitzer"
+    ],
+    "3": [
+      "vg_heavy_armory",
+      "vg_siege_mech"
+    ]
+  },
+  "tier_gpu_bytes": {
+    "1": 696520,
+    "2": 304040,
+    "3": 332496
+  },
+  "tech_unlock_buildings": {
+    "2": [
+      "vg_tech_center",
+      "tech_center"
+    ],
+    "3": [
+      "vg_heavy_armory",
+      "heavy_armory"
+    ]
+  },
+  "assets": {
+    "vg_power_plant": {
+      "file": "vg_power_plant.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 27112,
+      "gpu_bytes": 151920,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "power"
+      ]
+    },
+    "vg_war_factory": {
+      "file": "vg_war_factory.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 32893,
+      "gpu_bytes": 280128,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "factory"
+      ]
+    },
+    "vg_radar_relay": {
+      "file": "vg_radar_relay.vsvox",
+      "role": "building",
+      "tier": 1,
+      "bytes": 22713,
+      "gpu_bytes": 148960,
+      "is_static_building": true,
+      "unlocks_tiers": [],
+      "unlocks_tags": [
+        "radar"
+      ]
+    },
+    "vg_flak_turret": {
+      "file": "vg_flak_turret.vsvox",
+      "role": "turret",
+      "tier": 1,
+      "bytes": 4539,
+      "gpu_bytes": 10440,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "vg_tech_center": {
+      "file": "vg_tech_center.vsvox",
+      "role": "building",
+      "tier": 2,
+      "bytes": 38288,
+      "gpu_bytes": 265888,
+      "is_static_building": true,
+      "unlocks_tiers": [
+        2
+      ],
+      "unlocks_tags": [
+        "tech_t2"
+      ]
+    },
+    "vg_heavy_armory": {
+      "file": "vg_heavy_armory.vsvox",
+      "role": "building",
+      "tier": 3,
+      "bytes": 36626,
+      "gpu_bytes": 298096,
+      "is_static_building": true,
+      "unlocks_tiers": [
+        3
+      ],
+      "unlocks_tags": [
+        "tech_t3"
+      ]
+    },
+    "vg_trooper": {
+      "file": "vg_trooper.vsvox",
+      "role": "infantry",
+      "tier": 1,
+      "bytes": 25094,
+      "gpu_bytes": 66456,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "vg_grizzly": {
+      "file": "vg_grizzly.vsvox",
+      "role": "vehicle",
+      "tier": 1,
+      "bytes": 10177,
+      "gpu_bytes": 38616,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "vg_howitzer": {
+      "file": "vg_howitzer.vsvox",
+      "role": "vehicle",
+      "tier": 2,
+      "bytes": 10505,
+      "gpu_bytes": 38152,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    },
+    "vg_siege_mech": {
+      "file": "vg_siege_mech.vsvox",
+      "role": "vehicle",
+      "tier": 3,
+      "bytes": 13184,
+      "gpu_bytes": 34400,
+      "is_static_building": false,
+      "unlocks_tiers": [],
+      "unlocks_tags": []
+    }
+  },
+  "team_color": "#3dadea"
+}

@@ -12,7 +12,7 @@ import {
   exportPathA,
   exportAseprite,
   exportSingleHtml
-} from "./api_client.js?v=268";
+} from "./api_client.js?v=269";
 
 function esc(val) {
   return String(val ?? "")
@@ -315,28 +315,67 @@ export function initUniversalExportTab(container, ctx = {}) {
       const parts = Array.isArray(res.metadata?.parts) ? res.metadata.parts : [];
       const variants = Array.isArray(res.size_variants) ? res.size_variants : [];
       const varTags = variants.map((v) => esc(v.tag || `${v.scale}x`)).join(", ");
+      const dedup = res.dedup_summary || res.metadata?.dedup_summary || null;
+      const dedupByPart = new Map();
+      if (Array.isArray(dedup?.per_part)) {
+        dedup.per_part.forEach((dp) => {
+          const k = dp?.id || dp?.part_id;
+          if (k) dedupByPart.set(k, dp);
+        });
+      }
+      const hasDedupTotals =
+        dedup &&
+        Number.isFinite(Number(dedup.unique_slices)) &&
+        Number.isFinite(Number(dedup.total_slices));
+      const dedupUnique = hasDedupTotals ? Number(dedup.unique_slices) : 0;
+      const dedupTotal = hasDedupTotals ? Number(dedup.total_slices) : 0;
+      const dedupPct = hasDedupTotals
+        ? Number.isFinite(Number(dedup.saved_pct))
+          ? Number(dedup.saved_pct)
+          : (dedupTotal > 0 ? ((dedupTotal - dedupUnique) / dedupTotal) * 100 : 0)
+        : 0;
+      const dedupBadgeHtml = hasDedupTotals
+        ? `<span class="v153-badge ${dedupPct > 0 ? "v153-badge-pass" : "v153-badge-info"}">Dedup: ${dedupUnique}/${dedupTotal} unique slices (${dedupPct > 0 ? `-${dedupPct.toFixed(1)}%` : "0.0%"})</span>`
+        : "";
+
       paResult.hidden = false;
       paResult.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "PATH A READY", "ERR")}
           <strong>${esc(res.asset_id || "")}</strong>
+          ${dedupBadgeHtml}
           <span class="v153-mono">parts=${esc(res.parts_count ?? parts.length)}${varTags ? ` · scale2x=[${varTags}]` : ""} · out=${esc(res.out_dir || "")}</span>
           ${res.zip_url ? `<a class="btn btn-xs btn-teal" href="${esc(res.zip_url)}" download>Download ZIP</a>` : ""}
         </div>
         ${
           parts.length
             ? `<table class="v153-table">
-                <thead><tr><th>Part</th><th>Parent</th><th>Z Offset</th><th>Tight Rects</th></tr></thead>
+                <thead><tr><th>Part</th><th>Parent</th><th>Z Offset</th><th>Tight Rects</th><th>Unique/Total Slices</th></tr></thead>
                 <tbody>
                   ${parts
-                    .map(
-                      (p) => `<tr>
+                    .map((p, idx) => {
+                      const dp = dedupByPart.get(p.id) || (Array.isArray(dedup?.per_part) ? dedup.per_part[idx] : null);
+                      let sliceText = "--";
+                      if (dp && dp.unique_slices != null && dp.total_slices != null) {
+                        const pu = Number(dp.unique_slices);
+                        const pt = Number(dp.total_slices);
+                        const ps = Number.isFinite(Number(dp.saved_pct))
+                          ? Number(dp.saved_pct)
+                          : (pt > 0 ? ((pt - pu) / pt) * 100 : 0);
+                        sliceText = `${pu}/${pt}${ps > 0 ? ` (-${ps.toFixed(1)}%)` : ""}`;
+                      } else if (p.atlas?.unique_slices != null && p.atlas?.total_slices != null) {
+                        sliceText = `${p.atlas.unique_slices}/${p.atlas.total_slices}`;
+                      } else if (p.atlas?.tight_rects?.length != null) {
+                        sliceText = String(p.atlas.tight_rects.length);
+                      }
+                      return `<tr>
                         <td class="v153-mono">${esc(p.id || "--")}</td>
                         <td class="v153-mono">${esc(p.parent_id || "root")}</td>
                         <td class="v153-mono">${esc(p.z_offset ?? 0)}</td>
                         <td class="v153-mono">${esc(p.atlas?.tight_rects?.length ?? "--")}</td>
-                      </tr>`
-                    )
+                        <td class="v153-mono">${esc(sliceText)}</td>
+                      </tr>`;
+                    })
                     .join("")}
                 </tbody>
               </table>`

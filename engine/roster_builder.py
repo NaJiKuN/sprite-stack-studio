@@ -60,6 +60,10 @@ SHADOW_BYTES_PER_SB = SUPER_BLOCK_SIZE * SUPER_BLOCK_SIZE * 1    # R8_UNORM
 MIN_RIVAL_OKLAB_DE = 0.18
 MIN_TEAM_MASK_RATIO = 0.01
 
+REPAIR_HINTS: dict[str, str] = engine_ply.REPAIR_HINTS
+get_repair_hint = engine_ply.get_repair_hint
+attach_repair_hints = engine_ply.attach_repair_hints
+
 
 def _diag(
     code: str,
@@ -69,11 +73,13 @@ def _diag(
     **extra: Any,
 ) -> dict[str, Any]:
     """Build a structured diagnostic dict for automated QA and LLM closed loops."""
+    hint = str(extra.pop("repair_hint", "") or get_repair_hint(code))
     d: dict[str, Any] = {
         "code": str(code),
         "severity": str(severity),
         "part_id": str(part_id),
         "message": str(message),
+        "repair_hint": hint,
     }
     if extra:
         d.update(extra)
@@ -874,7 +880,7 @@ def _compile_unit_source(
     manifest_dir: Path,
     out_dir: Path,
     asset_id: str,
-) -> Path:
+) -> tuple[Path, dict[str, Any]]:
     src_type = str(unit.get("source_type", "vsvox")).strip().lower()
     src_raw = unit.get("source") or unit.get("path") or ""
     src_path = Path(str(src_raw))
@@ -890,16 +896,41 @@ def _compile_unit_source(
     if isinstance(unit.get("preset_overrides"), dict):
         preset.update(unit["preset_overrides"])
 
+    empty_info: dict[str, Any] = {"errors": [], "warnings": [], "diagnostics": []}
+
     if src_type == "vsvox":
         payload = src_path.read_bytes()
         if src_path.resolve() != target_vsvox.resolve():
             engine_vsvox.write_vsvox_file(target_vsvox, payload)
         engine_vsvox.write_vsvox_manifest(target_vsvox, payload)
-        return target_vsvox
+        return target_vsvox, empty_info
 
-    if src_type in ("vscsg/1", "vscsg/2", "csg"):
+    if src_type in ("vsply/1", "ply", "vscsg/1", "vscsg/2", "csg"):
         spec = json.loads(src_path.read_text(encoding="utf-8"))
-        compiled = engine_csg.compile_csg_spec(spec)
+        is_ply = src_type in ("vsply/1", "ply") or str(spec.get("schema", "")).strip() == engine_ply.PLY_SCHEMA
+        if is_ply:
+            built = engine_ply.build_vsvox_from_ply(
+                spec,
+                out_dir=str(out_dir),
+                asset_id=asset_id,
+                ao_strength=float(unit.get("ao_strength", preset.get("ao_strength", 0.35))),
+                precompute_df="on",
+                has_true_underside=bool(unit.get("has_true_underside", True)),
+                drop_floating=bool(unit.get("drop_floating", False)),
+                strict=True,
+            )
+            diags = attach_repair_hints(list(built.get("diagnostics") or []))
+            return Path(built["vsvox_path"]), {
+                "errors": list(built.get("errors") or []),
+                "warnings": list(built.get("warnings") or []),
+                "diagnostics": diags,
+            }
+
+        compiled = engine_csg.compile_csg_spec(
+            spec,
+            drop_floating=bool(unit.get("drop_floating", False)),
+            strict=True,
+        )
         payload = engine_csg.compiled_csg_to_vsvox_bytes(
             compiled,
             ao_strength=float(unit.get("ao_strength", preset.get("ao_strength", 0.35))),
@@ -908,7 +939,10 @@ def _compile_unit_source(
         )
         engine_vsvox.write_vsvox_file(target_vsvox, payload)
         engine_vsvox.write_vsvox_manifest(target_vsvox, payload)
-        return target_vsvox
+        csg_warns = list(compiled.get("warnings") or [])
+        csg_errs = list(compiled.get("errors") or [])
+        csg_diags = attach_repair_hints(list(compiled.get("diagnostics") or []))
+        return target_vsvox, {"errors": csg_errs, "warnings": csg_warns, "diagnostics": csg_diags}
 
     if src_type in ("aseprite", "slices"):
         slice_sz = None
@@ -932,7 +966,7 @@ def _compile_unit_source(
         )
         engine_vsvox.write_vsvox_file(target_vsvox, payload)
         engine_vsvox.write_vsvox_manifest(target_vsvox, payload)
-        return target_vsvox
+        return target_vsvox, empty_info
 
     if src_type == "4view":
         if unit.get("slices") is not None:
@@ -952,7 +986,7 @@ def _compile_unit_source(
             precompute_df="on",
             has_true_underside=bool(unit.get("has_true_underside", True)),
         )
-        return target_vsvox
+        return target_vsvox, empty_info
 
     if src_type == "vox":
         result = engine_pipeline.run_vox_pipeline(str(src_path), pipeline_preset=preset, quality="bake")
@@ -968,7 +1002,7 @@ def _compile_unit_source(
             precompute_df="on",
             has_true_underside=bool(unit.get("has_true_underside", True)),
         )
-        return target_vsvox
+        return target_vsvox, empty_info
 
     raise ValueError(f"Unsupported unit source_type '{src_type}' for unit '{asset_id}'")
 
@@ -1249,25 +1283,37 @@ def build_faction_roster(
         unit_hash = hashlib.sha256(cfg_blob + b"|" + src_hash.encode("utf-8")).hexdigest()
         target_vsvox = out_root / f"{aid}.vsvox"
 
+        compile_info: dict[str, Any] = {"errors": [], "warnings": [], "diagnostics": []}
         if (not force) and cache_data.get(aid) == unit_hash and target_vsvox.is_file():
             cached_count += 1
             was_rebuilt = False
         else:
-            target_vsvox = _compile_unit_source(u, manifest_dir, out_root, aid)
+            target_vsvox, compile_info = _compile_unit_source(u, manifest_dir, out_root, aid)
             rebuilt_count += 1
             was_rebuilt = True
         new_cache[aid] = unit_hash
 
         # Shared objective `.vsvox` validation
         val = validate_vsvox_file(target_vsvox, role=role)
-        unit_errors = list(val["errors"])
-        unit_warnings = list(val["warnings"])
+        unit_errors = list(compile_info["errors"]) + list(val["errors"])
+        unit_warnings = list(compile_info["warnings"]) + list(val["warnings"])
+        unit_diags = attach_repair_hints(list(compile_info["diagnostics"]) + list(val.get("diagnostics") or []))
 
         # Team-mask coverage audit (`>= 1%` when `require_team_mask` is true, default true for non-prop units)
         req_team = bool(u.get("require_team_mask", role in ("infantry", "vehicle", "aircraft", "building")))
         if req_team and float(val.get("team_mask_ratio", 0.0)) < MIN_TEAM_MASK_RATIO:
-            unit_errors.append(
+            msg = (
                 f"Unit '{aid}' team_mask_ratio={val.get('team_mask_ratio', 0.0):.4f} < {MIN_TEAM_MASK_RATIO:.2f} (1%)."
+            )
+            unit_errors.append(msg)
+            unit_diags.append(
+                _diag(
+                    "LOW_TEAM_MASK",
+                    "error",
+                    msg,
+                    value=float(val.get("team_mask_ratio", 0.0)),
+                    limit=MIN_TEAM_MASK_RATIO,
+                )
             )
 
         # Decode once for footprint & exact 1:1 dual-atlas LRU budget
@@ -1290,7 +1336,9 @@ def build_faction_roster(
                 )
 
         budget = compute_asset_atlas_budget(dec, unit_cfg=u, elev_deg=elev_deg, sun_el_deg=sun_el_deg)
-        unit_errors.extend(budget["clipping_errors"])
+        for clip_err in budget["clipping_errors"]:
+            unit_errors.append(clip_err)
+            unit_diags.append(_diag("ATLAS_CLIPPING", "error", clip_err))
         eff_static = bool(u.get("is_static_building", False)) and (role != "turret")
         unlocks_tiers = _collect_unlock_tiers_for_unit(u)
 
@@ -1333,7 +1381,7 @@ def build_faction_roster(
                 "validation_ok": len(unit_errors) == 0,
                 "errors": unit_errors,
                 "warnings": unit_warnings,
-                "diagnostics": list(val.get("diagnostics") or []),
+                "diagnostics": unit_diags,
                 "atlas_parts": budget["parts"],
             }
         )
