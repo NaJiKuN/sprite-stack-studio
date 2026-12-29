@@ -986,14 +986,20 @@ func on_terrain_mutated_rect(dirty_vert_rect: Rect2i, terrain: Node) -> void:
 
 ## Deterministic integer sphere carve + exact 6-neighbor BFS ground-support culling (1:1 with VoxelDestructibleVolume!).
 func carve_brick_sphere_q10(cx_q10: int, cy_q10: int, cz_q10: int, r_q10: int) -> Dictionary:
-	var gx0: int = world_to_cell_x(cx_q10 - r_q10)
-	var gx1: int = world_to_cell_x(cx_q10 + r_q10)
-	var gy0: int = world_to_cell_y(cy_q10 - r_q10)
-	var gy1: int = world_to_cell_y(cy_q10 + r_q10)
-	var r2: int = r_q10 * r_q10
+	if r_q10 <= 0:
+		return {"cleared_bricks": 0, "dropped_floating": 0}
+	var safe_r: int = mini(r_q10, 524288)
+	var gx0: int = world_to_cell_x(cx_q10 - safe_r) if cx_q10 > -9223372036854775807 + safe_r else 0
+	var gx1: int = world_to_cell_x(cx_q10 + safe_r) if cx_q10 < 9223372036854775807 - safe_r else cw - 1
+	var gy0: int = world_to_cell_y(cy_q10 - safe_r) if cy_q10 > -9223372036854775807 + safe_r else 0
+	var gy1: int = world_to_cell_y(cy_q10 + safe_r) if cy_q10 < 9223372036854775807 - safe_r else cd - 1
+	var r2: int = safe_r * safe_r
 	var cleared_bricks: int = 0
 	for gy in range(gy0, gy1 + 1):
-		var dy: int = cell_center_y_q10(gy) - cy_q10
+		var c_y: int = cell_center_y_q10(gy)
+		if cy_q10 > c_y + safe_r or cy_q10 < c_y - safe_r:
+			continue
+		var dy: int = c_y - cy_q10
 		var dy2: int = dy * dy
 		var row_o: int = gy * cw
 		for gx in range(gx0, gx1 + 1):
@@ -1001,7 +1007,10 @@ func carve_brick_sphere_q10(cx_q10: int, cy_q10: int, cz_q10: int, r_q10: int) -
 			var mask: int = brick_solid_mask_u16[cidx]
 			if mask == 0:
 				continue
-			var dx: int = cell_center_x_q10(gx) - cx_q10
+			var c_x: int = cell_center_x_q10(gx)
+			if cx_q10 > c_x + safe_r or cx_q10 < c_x - safe_r:
+				continue
+			var dx: int = c_x - cx_q10
 			var dxy2: int = dx * dx + dy2
 			if dxy2 > r2:
 				continue
@@ -1010,6 +1019,8 @@ func carve_brick_sphere_q10(cx_q10: int, cy_q10: int, cz_q10: int, r_q10: int) -
 				if ((mask >> b) & 1) == 0:
 					continue
 				var bz_c: int = base_z + (b << 13) + 4096
+				if cz_q10 > bz_c + safe_r or cz_q10 < bz_c - safe_r:
+					continue
 				var dz: int = bz_c - cz_q10
 				if dxy2 + dz * dz <= r2:
 					mask &= ~(1 << b)

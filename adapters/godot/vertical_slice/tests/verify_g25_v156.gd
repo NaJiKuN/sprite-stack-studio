@@ -944,6 +944,122 @@ func _test_g25_cpu_lobby_replay() -> void:
 		_assert_true(is_finite(float(sb_p7.get(sb_prop))), "G25-CPU-LOBBY-REPLAY Pass-7 SpriteStackBatch2D.%s=NAN not guarded" % sb_prop)
 	sb_p7.free()
 
+	# Pass-8 (a) CMD_USE_ABILITY int64 overflow rejection (emp_pulse)
+	var p8_orig_u_sz: int = root_ctrl.sim.units.size()
+	var p8_j0: int = root_ctrl.sim.journal.commands.size()
+	var p8_caster: Dictionary = (root_ctrl.sim.units[0] as Dictionary).duplicate(true)
+	p8_caster["uid"] = 900801
+	p8_caster["id"] = "p8_emp_caster"
+	p8_caster["faction"] = 1
+	p8_caster["alive"] = true
+	p8_caster["is_static_building"] = false
+	p8_caster["requires_power"] = false
+	p8_caster["emp_stun_ticks"] = 0
+	p8_caster["ability_id"] = "emp_pulse"
+	p8_caster["ability_cd_ticks"] = 0
+	p8_caster["x_q10"] = 0
+	p8_caster["y_q10"] = 0
+	var p8_enemy: Dictionary = (root_ctrl.sim.units[0] as Dictionary).duplicate(true)
+	p8_enemy["uid"] = 900802
+	p8_enemy["id"] = "p8_emp_target"
+	p8_enemy["faction"] = 0
+	p8_enemy["alive"] = true
+	p8_enemy["is_static_building"] = false
+	p8_enemy["emp_stun_ticks"] = 0
+	p8_enemy["x_q10"] = 300000
+	p8_enemy["y_q10"] = 300000
+	root_ctrl.sim.units.append(p8_caster)
+	root_ctrl.sim.units.append(p8_enemy)
+	for bad_tx in [4000000000, 3037000500, 9223372036854775807]:
+		var ab_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+			root_ctrl.sim.sim_tick + 1, 1, _Journal.CmdType.CMD_USE_ABILITY,
+			PackedInt64Array([900801, bad_tx, 0])
+		), true)
+		_assert_true(not ab_ok, "G25-CPU-LOBBY-REPLAY Pass-8 CMD_USE_ABILITY accepted overflow tx=%d" % bad_tx)
+		_assert_true(int(p8_caster["ability_cd_ticks"]) == 0, "G25-CPU-LOBBY-REPLAY Pass-8 overflow ability mutated caster cooldown (tx=%d)" % bad_tx)
+		_assert_true(int(p8_enemy["emp_stun_ticks"]) == 0, "G25-CPU-LOBBY-REPLAY Pass-8 overflow ability stunned enemy (tx=%d)" % bad_tx)
+	_assert_true(root_ctrl.sim.journal.commands.size() == p8_j0, "G25-CPU-LOBBY-REPLAY Pass-8 overflow ability mutated journal")
+	root_ctrl.sim.units.resize(p8_orig_u_sz)
+
+	# Pass-8 (b) 28-byte valid-FNV1a VSRJ with cmd_count = 0x7FFFFFFF rejected immediately
+	var p8_vsrj_hdr := StreamPeerBuffer.new()
+	p8_vsrj_hdr.big_endian = false
+	p8_vsrj_hdr.put_data("VSRJ".to_ascii_buffer())
+	p8_vsrj_hdr.put_u32(1)          # version
+	p8_vsrj_hdr.put_u32(0x7FFFFFFF) # cmd_count
+	p8_vsrj_hdr.put_u32(10)         # final_tick
+	var p8_vsrj_tail := PackedByteArray()
+	p8_vsrj_tail.resize(8)
+	p8_vsrj_tail.fill(0)
+	var p8_chk: int = _Journal._fnv1a_32_continue(_Journal.fnv1a_32_bytes(p8_vsrj_hdr.data_array, 4, 12), p8_vsrj_tail)
+	p8_vsrj_hdr.put_u32(p8_chk)
+	var p8_vsrj_bad: PackedByteArray = p8_vsrj_hdr.data_array
+	p8_vsrj_bad.append_array(p8_vsrj_tail)
+	var p8_t0_ms: int = Time.get_ticks_msec()
+	var p8_jres: Dictionary = _Journal.decode_journal(p8_vsrj_bad)
+	var p8_jdt_ms: int = Time.get_ticks_msec() - p8_t0_ms
+	_assert_true(not bool(p8_jres.get("ok", false)) and p8_jdt_ms < 500, "G25-CPU-LOBBY-REPLAY Pass-8 huge cmd_count VSRJ not rejected promptly (ok=%s dt=%dms)" % [str(p8_jres.get("ok", false)), p8_jdt_ms])
+
+	# Pass-8 (c) 513-unit VSRS v2 snapshot rejected by validate_snapshot_bytes() & decode_snapshot()
+	var p8_snap_sz0: int = root_ctrl.sim.units.size()
+	var p8_dup_u: Dictionary = root_ctrl.sim.units[0] as Dictionary
+	while root_ctrl.sim.units.size() < 513:
+		root_ctrl.sim.units.append(p8_dup_u)
+	var p8_513_vsrs: PackedByteArray = _Journal.encode_snapshot(root_ctrl.sim, root_ctrl.terrain)
+	root_ctrl.sim.units.resize(p8_snap_sz0)
+	var p8_val_513: Dictionary = _Journal.validate_snapshot_bytes(p8_513_vsrs)
+	var p8_dec_513: Dictionary = _Journal.decode_snapshot(root_ctrl.sim, p8_513_vsrs, root_ctrl.terrain)
+	_assert_true(not bool(p8_val_513.get("ok", false)), "G25-CPU-LOBBY-REPLAY Pass-8 validate_snapshot_bytes accepted 513-unit VSRS")
+	_assert_true(not bool(p8_dec_513.get("ok", false)), "G25-CPU-LOBBY-REPLAY Pass-8 decode_snapshot accepted 513-unit VSRS")
+
+	# Pass-8 (d) 2-unit CMD_MOVE([INT64_MAX, -INT64_MAX, u1, u2]) clamps without wrap-around
+	var p8_m_sz0: int = root_ctrl.sim.units.size()
+	var p8_mu1: Dictionary = (root_ctrl.sim.units[0] as Dictionary).duplicate(true)
+	p8_mu1["uid"] = 900811; p8_mu1["faction"] = 0; p8_mu1["alive"] = true; p8_mu1["is_static_building"] = false
+	var p8_mu2: Dictionary = (root_ctrl.sim.units[0] as Dictionary).duplicate(true)
+	p8_mu2["uid"] = 900812; p8_mu2["faction"] = 0; p8_mu2["alive"] = true; p8_mu2["is_static_building"] = false
+	var p8_mm_x0: int = int(root_ctrl.sim.move_marker_x_q10)
+	var p8_mm_y0: int = int(root_ctrl.sim.move_marker_y_q10)
+	var p8_mm_t0: int = int(root_ctrl.sim.move_marker_ticks)
+	root_ctrl.sim.units.append(p8_mu1)
+	root_ctrl.sim.units.append(p8_mu2)
+	var p8_mv_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+		root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_MOVE,
+		PackedInt64Array([9223372036854775807, -9223372036854775807, 900811, 900812])
+	), false)
+	var p8_hw: int = int(flow_chk.half_w_q10)
+	var p8_hd: int = int(flow_chk.half_d_q10)
+	_assert_true(p8_mv_ok, "G25-CPU-LOBBY-REPLAY Pass-8 2-unit clamped CMD_MOVE failed")
+	_assert_true(int(p8_mu1["tx_q10"]) > 0 and int(p8_mu1["tx_q10"]) <= p8_hw - 16384, "G25-CPU-LOBBY-REPLAY Pass-8 u1.tx_q10 wrapped or unclamped: %d" % int(p8_mu1["tx_q10"]))
+	_assert_true(int(p8_mu2["tx_q10"]) > 0 and int(p8_mu2["tx_q10"]) <= p8_hw - 16384, "G25-CPU-LOBBY-REPLAY Pass-8 u2.tx_q10 wrapped or unclamped: %d" % int(p8_mu2["tx_q10"]))
+	_assert_true(int(p8_mu1["ty_q10"]) < 0 and int(p8_mu1["ty_q10"]) >= -p8_hd + 16384, "G25-CPU-LOBBY-REPLAY Pass-8 u1.ty_q10 wrapped or unclamped: %d" % int(p8_mu1["ty_q10"]))
+	_assert_true(int(p8_mu2["ty_q10"]) < 0 and int(p8_mu2["ty_q10"]) >= -p8_hd + 16384, "G25-CPU-LOBBY-REPLAY Pass-8 u2.ty_q10 wrapped or unclamped: %d" % int(p8_mu2["ty_q10"]))
+	_assert_true(int(root_ctrl.sim.move_marker_x_q10) == p8_hw - 16384 and int(root_ctrl.sim.move_marker_y_q10) == -p8_hd + 16384, "G25-CPU-LOBBY-REPLAY Pass-8 move_marker not clamped (%d, %d)" % [int(root_ctrl.sim.move_marker_x_q10), int(root_ctrl.sim.move_marker_y_q10)])
+	root_ctrl.sim.move_marker_x_q10 = p8_mm_x0
+	root_ctrl.sim.move_marker_y_q10 = p8_mm_y0
+	root_ctrl.sim.move_marker_ticks = p8_mm_t0
+	root_ctrl.sim.units.resize(p8_m_sz0)
+
+	# Pass-8 (e) CMD_CARVE_SPHERE, CMD_HARVEST depleted, CMD_DETONATE_BLAST r_cells<=0 rejections
+	var p8_e_j0: int = root_ctrl.sim.journal.commands.size()
+	var p8_valid_uid: int = int(root_ctrl.sim.units[0]["uid"])
+	var p8_c_bad_uid: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_CARVE_SPHERE, PackedInt64Array([999999, 0, 0, 0, 12288])), true)
+	var p8_c_neg_r: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_CARVE_SPHERE, PackedInt64Array([p8_valid_uid, 0, 0, 0, -100])), true)
+	var p8_c_zero_r: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_CARVE_SPHERE, PackedInt64Array([p8_valid_uid, 0, 0, 0, 0])), true)
+	var p8_c_huge_r: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_CARVE_SPHERE, PackedInt64Array([p8_valid_uid, 0, 0, 0, 4000000000])), true)
+	_assert_true(not p8_c_bad_uid and not p8_c_neg_r and not p8_c_zero_r and not p8_c_huge_r, "G25-CPU-LOBBY-REPLAY Pass-8 CMD_CARVE_SPHERE accepted invalid args")
+	if not root_ctrl.sim.resource_nodes.is_empty():
+		var p8_rn: Dictionary = root_ctrl.sim.resource_nodes[0] as Dictionary
+		var p8_rn_rem0: int = int(p8_rn["remaining_i64"])
+		p8_rn["remaining_i64"] = 0
+		var p8_h_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_HARVEST, PackedInt64Array([int(p8_rn["id"]), p8_valid_uid])), true)
+		p8_rn["remaining_i64"] = p8_rn_rem0
+		_assert_true(not p8_h_ok, "G25-CPU-LOBBY-REPLAY Pass-8 CMD_HARVEST accepted depleted node")
+	var p8_b_neg_r: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_DETONATE_BLAST, PackedInt64Array([0, 0, 0, 16384, -5])), true)
+	var p8_b_zero_r: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_DETONATE_BLAST, PackedInt64Array([0, 0, 0, 16384, 0])), true)
+	_assert_true(not p8_b_neg_r and not p8_b_zero_r, "G25-CPU-LOBBY-REPLAY Pass-8 CMD_DETONATE_BLAST accepted r_cells<=0")
+	_assert_true(root_ctrl.sim.journal.commands.size() == p8_e_j0, "G25-CPU-LOBBY-REPLAY Pass-8 rejected carve/harvest/blast mutated journal (delta=%d)" % (root_ctrl.sim.journal.commands.size() - p8_e_j0))
+
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)
 	_rm_dir_recursive(tmp_dir)

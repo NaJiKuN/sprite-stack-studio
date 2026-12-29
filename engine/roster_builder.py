@@ -20,6 +20,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 import shutil
 import time
 from pathlib import Path
@@ -59,6 +60,33 @@ SHADOW_BYTES_PER_SB = SUPER_BLOCK_SIZE * SUPER_BLOCK_SIZE * 1    # R8_UNORM
 
 MIN_RIVAL_OKLAB_DE = 0.18
 MIN_TEAM_MASK_RATIO = 0.01
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_safe_id(value: str, label: str = "asset_id") -> str:
+    s = str(value or "").strip()
+    if (
+        not s
+        or "\x00" in s
+        or "/" in s
+        or "\\" in s
+        or ".." in s
+        or ":" in s
+        or not _SAFE_ID_RE.fullmatch(s)
+    ):
+        raise ValueError(
+            f"Unsafe {label} {value!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..' or path separators."
+        )
+    return s
+
+
+def _safe_child_path(base_dir: Path, filename: str, label: str = "path") -> Path:
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / filename).resolve()
+    if not candidate.is_relative_to(base_resolved):
+        raise ValueError(f"Refusing {label} outside base directory: {filename!r}")
+    return candidate
 
 REPAIR_HINTS: dict[str, str] = engine_ply.REPAIR_HINTS
 get_repair_hint = engine_ply.get_repair_hint
@@ -886,8 +914,11 @@ def _compile_unit_source(
     out_dir: Path,
     asset_id: str,
 ) -> tuple[Path, dict[str, Any]]:
+    asset_id = _validate_safe_id(asset_id, "asset_id")
     src_type = str(unit.get("source_type", "vsvox")).strip().lower()
     src_raw = unit.get("source") or unit.get("path") or ""
+    if "\x00" in str(src_raw):
+        raise ValueError(f"Source path for unit '{asset_id}' contains null byte.")
     src_path = Path(str(src_raw))
     if not src_path.is_absolute():
         src_path = (manifest_dir / src_path).resolve()
@@ -899,8 +930,9 @@ def _compile_unit_source(
             f"Source file for unit '{asset_id}' ({src_type}) not found or is a directory: {src_path}"
         )
 
+    target_vsvox = _safe_child_path(out_dir, f"{asset_id}.vsvox", "asset output")
+    _safe_child_path(out_dir, f"{asset_id}.vsvox.json", "asset manifest output")
     out_dir.mkdir(parents=True, exist_ok=True)
-    target_vsvox = out_dir / f"{asset_id}.vsvox"
     preset_name = str(unit.get("preset", "armor"))
     preset = copy.deepcopy(engine_presets.get_default_preset(preset_name))
     if isinstance(unit.get("preset_overrides"), dict):
@@ -1165,6 +1197,7 @@ def _emit_match_manifests(
 
     emitted: dict[str, str] = {}
     for bucket_id, entries in buckets.items():
+        bucket_id = _validate_safe_id(bucket_id, "faction.id")
         tiers: dict[str, list[str]] = {"1": [], "2": [], "3": []}
         tier_gpu_bytes: dict[str, int] = {"1": 0, "2": 0, "3": 0}
         tech_unlock_buildings: dict[str, list[str]] = {}
@@ -1215,7 +1248,7 @@ def _emit_match_manifests(
         }
         if bucket_id in fac_meta and fac_meta[bucket_id].get("team_color") is not None:
             payload["team_color"] = str(fac_meta[bucket_id]["team_color"])
-        out_p = mm_dir / f"{bucket_id}.json"
+        out_p = _safe_child_path(mm_dir, f"{bucket_id}.json", "match manifest output")
         out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         emitted[bucket_id] = str(out_p)
     return emitted
@@ -1254,6 +1287,13 @@ def build_faction_roster(
             if not isinstance(fac, dict):
                 errors.append("Roster faction entry must be a JSON object.")
                 continue
+            fid_raw = fac.get("id")
+            if fid_raw is not None and str(fid_raw).strip() != "":
+                try:
+                    _validate_safe_id(str(fid_raw), "faction.id")
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
             factions.append(fac)
     raw_units = manifest.get("units")
     if raw_units is None:
@@ -1301,17 +1341,31 @@ def build_faction_roster(
         if not aid:
             errors.append("Roster unit entry is missing 'asset_id'.")
             continue
+        try:
+            aid = _validate_safe_id(aid, "asset_id")
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
         if aid in seen_asset_ids:
             errors.append(f"Duplicate asset_id '{aid}' in roster units.")
             continue
         seen_asset_ids.add(aid)
         role = str(u.get("role", "any")).lower()
         tier_i = max(1, min(3, int(u.get("tier", 1))))
-        faction_s = str(u.get("faction", "neutral"))
+        faction_s = str(u.get("faction", "neutral")).strip()
+        if not _is_shared_faction(faction_s):
+            try:
+                faction_s = _validate_safe_id(faction_s, "unit.faction")
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
         src_type = str(u.get("source_type", "vsvox")).strip().lower()
         src_raw = str(u.get("source") or u.get("path") or "").strip()
         if not src_raw:
             errors.append(f"Unit '{aid}' is missing 'source' path.")
+            continue
+        if "\x00" in src_raw:
+            errors.append(f"Unit '{aid}' source path contains null byte.")
             continue
         src_path = Path(src_raw)
         if not src_path.is_absolute():
@@ -1330,7 +1384,12 @@ def build_faction_roster(
         cfg_blob = json.dumps(u, sort_keys=True, separators=(",", ":")).encode("utf-8")
         src_hash = _sha256_path(src_path) if src_path.is_file() else "DIR"
         unit_hash = hashlib.sha256(cfg_blob + b"|" + src_hash.encode("utf-8")).hexdigest()
-        target_vsvox = out_root / f"{aid}.vsvox"
+        try:
+            target_vsvox = _safe_child_path(out_root, f"{aid}.vsvox", "asset output")
+            _safe_child_path(out_root, f"{aid}.vsvox.json", "asset manifest output")
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
 
         compile_info: dict[str, Any] = {"errors": [], "warnings": [], "diagnostics": []}
         if (not force) and cache_data.get(aid) == unit_hash and target_vsvox.is_file():
