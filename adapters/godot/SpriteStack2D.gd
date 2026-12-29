@@ -324,6 +324,11 @@ enum RenderMode {
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
+@export var enable_muzzle_flash_fx: bool = true
+@export var enable_dust_fx: bool = true
+
+const MAX_FX_SPECKS: int = 32
+
 # Loaded manifest metadata
 var _asset_id: String = ""
 var _canonical_size: Vector3i = Vector3i(96, 96, 48)
@@ -389,9 +394,13 @@ var _empty_tex: ImageTexture = null
 var _shadow_group: CanvasGroup = null
 var _stack_root_rid: RID
 var _shadow_root_rid: RID
+var _fx_rid: RID = RID()
 var _oval_shadow_rid: RID
 var _slice_rids: Array[RID] = []
 var _shadow_rids: Array[RID] = []
+var _fx_specks: Array[Dictionary] = []
+var _dust_fx_cooldown: float = 0.0
+var _fx_rng := RandomNumberGenerator.new()
 
 var _external_outline_parent_rid: RID
 var _external_shadow_parent_rid: RID
@@ -413,6 +422,10 @@ var _outline_material: ShaderMaterial = null
 
 var _dirty: bool = true
 var _loading_manifest: bool = false
+
+
+func _init() -> void:
+	_fx_rng.seed = 15702
 
 
 func _ready() -> void:
@@ -439,19 +452,26 @@ func _is_phase_lag_active() -> bool:
 
 
 func _sync_process() -> void:
-	var active: bool = not _parts.is_empty() and (
-		auto_animate
-		or not _recoil_by_part.is_empty()
-		or _scatter_animating
-		or _build_active
-		or _ripple_active
-		or _is_phase_lag_active()
-		or emissive_blink_period > 0.001
+	var fx_active: bool = (not _fx_specks.is_empty()) or (_dust_fx_cooldown > 0.0)
+	var active: bool = fx_active or (
+		not _parts.is_empty() and (
+			auto_animate
+			or not _recoil_by_part.is_empty()
+			or _scatter_animating
+			or _build_active
+			or _ripple_active
+			or _is_phase_lag_active()
+			or emissive_blink_period > 0.001
+		)
 	)
 	set_process(active)
 
 
 func _process(delta: float) -> void:
+	if _dust_fx_cooldown > 0.0:
+		_dust_fx_cooldown = maxf(0.0, _dust_fx_cooldown - delta)
+	if not _fx_specks.is_empty():
+		_step_fx_specks(delta)
 	if _parts.is_empty():
 		_sync_process()
 		return
@@ -547,6 +567,10 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 			elif is_inside_tree():
 				RenderingServer.canvas_item_set_parent(_shadow_root_rid, get_canvas_item())
 			RenderingServer.canvas_item_set_transform(_shadow_root_rid, Transform2D.IDENTITY)
+		if _fx_rid.is_valid() and is_inside_tree():
+			RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
+			RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
+			RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
 		_mark_dirty()
 		return
 
@@ -562,6 +586,10 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 		RenderingServer.canvas_item_set_parent(_stack_root_rid, get_canvas_item())
 		RenderingServer.canvas_item_set_transform(_stack_root_rid, Transform2D.IDENTITY)
 		RenderingServer.canvas_item_set_visible(_stack_root_rid, true)
+	if _fx_rid.is_valid() and is_inside_tree():
+		RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
+		RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
+		RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
 
 	_external_outline_parent_rid = RID()
 	_external_shadow_parent_rid = RID()
@@ -591,6 +619,10 @@ func _free_render_rids() -> void:
 	if _stack_root_rid.is_valid():
 		RenderingServer.free_rid(_stack_root_rid)
 		_stack_root_rid = RID()
+	if _fx_rid.is_valid():
+		RenderingServer.free_rid(_fx_rid)
+		_fx_rid = RID()
+	_fx_specks.clear()
 	_parts.clear()
 	_socket_decals.clear()
 	_palette_rows_tex = null
@@ -1467,6 +1499,176 @@ func apply_velocity_tilt(
 	squash_stretch = next_sq
 	if changed:
 		_mark_dirty()
+	if enable_dust_fx and accel_xy.length() >= maxf(1.0, accel_ref) * 0.45 and _dust_fx_cooldown <= 0.0:
+		var dust_off: Vector2 = (-vel_xy.normalized() * 3.0) if vel_xy.length() > 1.0 else Vector2.ZERO
+		emit_dust_puff(dust_off, Color(0.76, 0.67, 0.52, 0.85), 4, 22.0, 0.34)
+		_dust_fx_cooldown = 0.18
+		_sync_process()
+
+
+func _ensure_fx_rid() -> void:
+	if not is_inside_tree():
+		return
+	if not _fx_rid.is_valid():
+		_fx_rid = RenderingServer.canvas_item_create()
+		RenderingServer.canvas_item_set_default_texture_filter(
+			_fx_rid,
+			RenderingServer.CANVAS_ITEM_TEXTURE_FILTER_NEAREST
+		)
+	# Always parent directly to get_canvas_item() (never _external_outline_parent_rid /
+	# _external_shadow_parent_rid) so FX never pollute [8..255] alpha unit-ID encoding,
+	# and z_index=1 keeps FX strictly above SpriteStackBatch2D._BatchOutlineSprite.
+	RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
+	RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
+	RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
+
+
+func emit_dust_puff(
+	local_offset_px: Vector2 = Vector2.ZERO,
+	color: Color = Color(0.76, 0.67, 0.52, 0.85),
+	count: int = 4,
+	speed_px: float = 22.0,
+	life_sec: float = 0.42
+) -> int:
+	var n: int = clampi(count, 1, 12)
+	var safe_life: float = maxf(0.05, life_sec)
+	var safe_speed: float = maxf(0.0, speed_px)
+	for _i in range(n):
+		while _fx_specks.size() >= MAX_FX_SPECKS:
+			_fx_specks.remove_at(0)
+		var ang: float = _fx_rng.randf_range(0.0, TAU)
+		var spd: float = safe_speed * _fx_rng.randf_range(0.45, 1.0)
+		var vel := Vector2(cos(ang) * spd, sin(ang) * spd * 0.65 - 6.0)
+		var lmax: float = safe_life * _fx_rng.randf_range(0.75, 1.0)
+		_fx_specks.append({
+			"kind": "dust",
+			"pos": local_offset_px + Vector2(_fx_rng.randf_range(-1.5, 1.5), _fx_rng.randf_range(-1.0, 1.0)),
+			"vel": vel,
+			"color": color,
+			"size": _fx_rng.randf_range(1.5, 2.8),
+			"life": lmax,
+			"max_life": lmax,
+		})
+	_sync_process()
+	_render_fx_specks()
+	return n
+
+
+func emit_muzzle_flash(
+	local_offset_px: Vector2,
+	color: Color = Color(1.0, 0.86, 0.44, 1.0),
+	radius_px: float = 4.0,
+	life_sec: float = 0.09
+) -> int:
+	var safe_life: float = maxf(0.02, life_sec)
+	while _fx_specks.size() >= MAX_FX_SPECKS:
+		_fx_specks.remove_at(0)
+	_fx_specks.append({
+		"kind": "flash",
+		"pos": local_offset_px,
+		"vel": Vector2.ZERO,
+		"color": color,
+		"size": maxf(1.0, radius_px),
+		"life": safe_life,
+		"max_life": safe_life,
+	})
+	_sync_process()
+	_render_fx_specks()
+	return 1
+
+
+func get_active_fx_count() -> int:
+	return _fx_specks.size()
+
+
+func clear_fx() -> void:
+	_fx_specks.clear()
+	_dust_fx_cooldown = 0.0
+	if _fx_rid.is_valid():
+		RenderingServer.canvas_item_clear(_fx_rid)
+		RenderingServer.canvas_item_set_visible(_fx_rid, false)
+	_sync_process()
+
+
+func _step_fx_specks(delta: float) -> void:
+	var dt: float = maxf(0.0, delta)
+	var dust_drag: float = pow(0.08, dt)
+	for i in range(_fx_specks.size() - 1, -1, -1):
+		var sp: Dictionary = _fx_specks[i]
+		var life: float = float(sp["life"]) - dt
+		if life <= 0.0:
+			_fx_specks.remove_at(i)
+			continue
+		sp["life"] = life
+		if str(sp["kind"]) == "dust":
+			var vel: Vector2 = sp["vel"]
+			var pos: Vector2 = sp["pos"]
+			pos += vel * dt
+			vel *= dust_drag
+			vel.y -= 14.0 * dt
+			sp["pos"] = pos
+			sp["vel"] = vel
+		_fx_specks[i] = sp
+	_render_fx_specks()
+
+
+func _render_fx_specks() -> void:
+	if _fx_specks.is_empty():
+		if _fx_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_rid)
+			RenderingServer.canvas_item_set_visible(_fx_rid, false)
+		return
+	if not is_inside_tree():
+		return
+	_ensure_fx_rid()
+	if not _fx_rid.is_valid():
+		return
+	RenderingServer.canvas_item_clear(_fx_rid)
+	RenderingServer.canvas_item_set_visible(_fx_rid, true)
+	var ps: float = maxf(1.0, pixel_scale)
+	for sp in _fx_specks:
+		var life: float = float(sp["life"])
+		var max_life: float = maxf(0.001, float(sp["max_life"]))
+		var t: float = clampf(life / max_life, 0.0, 1.0)
+		var pos: Vector2 = sp["pos"]
+		var base_col: Color = sp["color"]
+		var base_size: float = float(sp["size"])
+		var cx: float = roundf(pos.x)
+		var cy: float = roundf(pos.y)
+		if str(sp["kind"]) == "flash":
+			var r_art: float = maxf(1.0, roundf(base_size * (0.65 + 0.35 * t)))
+			var outer_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * clampf(t * 1.4, 0.0, 1.0))
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((cx - r_art) * ps, (cy - 0.5) * ps, (r_art * 2.0) * ps, ps),
+				outer_col
+			)
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((cx - 0.5) * ps, (cy - r_art) * ps, ps, (r_art * 2.0) * ps),
+				outer_col
+			)
+			var s_out: float = maxf(2.0, roundf(r_art * 1.15))
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((cx - s_out * 0.5) * ps, (cy - s_out * 0.5) * ps, s_out * ps, s_out * ps),
+				outer_col
+			)
+			var s_in: float = maxf(1.0, roundf(r_art * 0.55))
+			var core_col := Color(1.0, 0.99, 0.92, clampf(t * 1.8, 0.0, 1.0))
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((cx - s_in * 0.5) * ps, (cy - s_in * 0.5) * ps, s_in * ps, s_in * ps),
+				core_col
+			)
+		else:
+			var hs: float = maxf(1.0, roundf(lerpf(base_size, base_size * 2.1, 1.0 - t)))
+			var d_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * t)
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((cx - hs * 0.5) * ps, (cy - hs * 0.5) * ps, hs * ps, hs * ps),
+				d_col
+			)
 
 
 ## Set pusher world position (auto-converted to stack-local art pixels) for dithered BODY cutout.
@@ -3124,6 +3326,12 @@ func trigger_fire(part_id: String = "", fire_group: String = "") -> Array[Dictio
 	for sock in chosen_sockets:
 		var sw: Dictionary = _resolve_socket_world_pos(sock, resolved_by_id)
 		fired.append(_project_socket_dict(sw, resolved_by_id))
+
+	if enable_muzzle_flash_fx and not fired.is_empty():
+		var inv_ps: float = 1.0 / maxf(1.0, pixel_scale)
+		for fdict in fired:
+			var lp: Vector2 = fdict.get("local_position", Vector2.ZERO)
+			emit_muzzle_flash(lp * inv_ps)
 
 	_mark_dirty()
 	return fired

@@ -1,6 +1,6 @@
-# VoxelStack Studio — Godot 4.2+ / 4.3+ Reference (`v1.5.6`)
+# VoxelStack Studio — Godot 4.2+ / 4.3+ Reference (`v1.5.7`)
 
-المرجع التفصيلي لمحوّل **`Path A` + `Path A+ / Turbo`** (`SpriteStack2D` / `sprite_stack_fast.gdshader` / `SpriteStackAngleCache2D` / `SpriteStackBatch2D` `1-DC MultiMesh Swarm`)، وحزمة **`Path B`** (`voxel_path_b/` Spatial Ortho + `10` RD Compute Shaders)، وقالب الـ RTS الحتمي متعدد الفصائل **`rts_template/`** (`vsfactions/1` + `30` unique faction assets + `RtsMatchLobbyScene.tscn` + `5` biome maps + `int64` Lockstep + `Q10-*` + `RtsMatchAssetLoader`)، وبوابات التحقق **`G1–G25`** في محرك **Godot 4**.
+المرجع التفصيلي لمحوّل **`Path A` + `Path A+ / Turbo`** (`SpriteStack2D` / `_fx_rid` `z_index = 1` / `sprite_stack_fast.gdshader` / `SpriteStackAngleCache2D` / `SpriteStackBatch2D` `1-DC MultiMesh Swarm`)، وحزمة **`Path B`** (`voxel_path_b/` Spatial Ortho + `10` RD Compute Shaders)، وقالب الـ RTS الحتمي متعدد الفصائل **`rts_template/`** (`vsfactions/1` + `30` unique faction assets + `RtsAtmosphereDirector` + `RtsHeroLightPool` + `RtsMatchLobbyScene.tscn` + `5` biome maps + `int64` Lockstep + `Q10-*` + `RtsMatchAssetLoader`)، وبوابات التحقق **`G1–G26`** في محرك **Godot 4**.
 
 > **Progressive Disclosure (الإفصاح التدريجي للعقود):**
 > - **تأليف الأصول وأدوات الـ CLI (`vscsg/1`, `vscsg/2`, `vsply/1`, `build-csg`, `build-ply`, `author-check`, `doc-route --schema-json`, `validate-asset`, `import-slices --watch`, `export-aseprite`, `import-vox`, `refine-ref`, `generate-map`, `validate-map`, `build-roster`, `sim-probe`):** راجع [docs/AI_MODEL_BUILDER_CONTRACT.md](../../docs/AI_MODEL_BUILDER_CONTRACT.md) و[skills/voxelstack-sprite-stacking/SKILL.md](../../skills/voxelstack-sprite-stacking/SKILL.md) و[README.md](../../README.md) بدلاً من تكرارها هنا.
@@ -20,6 +20,7 @@
 4. **`v1.5.3–v1.5.5` Batching, `Path A+ / Turbo` (`SingleQuadFast`, FX/Kinetics, `AngleCache`, `1-DC MultiMesh Swarm`) & SpriteFrames:**
    - Use **`SpriteStackBatch2D.gd`** to render `100–200+` sprite-stacked units inside **`1` shared `SubViewport`** with `y_sort_enabled = true`, `Camera2D` frustum culling, zoom-adaptive `z_stride`, `1 px` `texelFetch` inner separation outlines (`outline_mode = 0` safe), and `0` leaked `RIDs`.
    - Switch `SpriteStack2D.render_mode = SpriteStack2D.RenderMode.SINGLE_QUAD_FAST` (`sprite_stack_fast.gdshader`: `blend_disabled`, `12-bit RGBA32F slice_lut_tex`, `z_remap_lut`, safe `Z-Run Skip`, `1/2-Tap Self-Shadow`, dual permanent `fast_material` + `fast_shadow_material`, Dirty-Pose CPU sleep, plus `v1.5.5` **`pusher_cutout`**, front-surface Bayer **`ghost_opacity`**, **`emissive_blink_*`**, **`palette_row_*`** swaps, **`apply_velocity_tilt()`**, **`trigger_slice_build()`**, and **`attach_socket_decal()`**) — or use **`register_swarm_asset()` / `set_swarm_instances()`** for **`1-DC MultiMeshInstance2D Swarm Mode`**.
+   - **`v1.5.7` Path A+ Isolated FX API (`SpriteStack2D.gd`):** `emit_dust_puff()`, `emit_muzzle_flash()`, `get_active_fx_count()`, and `clear_fx()` render into a dedicated **`_fx_rid`** (`z_index = 1`, `z_as_relative_to_parent = true`, parented strictly to `get_canvas_item()` — never `_external_outline_parent_rid`) so dust/muzzle FX never pollute `SpriteStackBatch2D._BatchOutlineViewport` alpha-IDs and auto-sleep at `0` active specks.
    - For mobile/weak GPUs, use **`SpriteStackAngleCache2D.gd`** (lazy quantized-yaw `32/48/72` CPU `ImageTexture` LRU cache with `apply_to_sprite()`, `0` extra `SubViewports`, `0` leaked `RIDs`), or `SpriteStack2D.load_spritesheet_as_spriteframes(sheet_json_path)` / `<asset>_frames.tres` (`CanvasTexture`) for zero-`.import` `AnimatedSprite2D` playback.
 
 ### GDScript Usage Snippet (`SpriteStack2D`)
@@ -67,19 +68,19 @@ func fire_weapon() -> void:
 
 ---
 
-## 2. Path B — Godot 4.3+ Spatial Ortho + RD Compute SDK (`voxel_path_b/` — `v1.5.6`, `VSVX v1 + TLV`, `+0` LOC modified in `v1.5.4–v1.5.6`)
+## 2. Path B — Godot 4.3+ Spatial Ortho + RD Compute SDK (`voxel_path_b/` — `v1.5.7`, `VSVX v1 + TLV`, `100%` Frozen / `0 B` diff vs `v1.5.6`)
 
-لمشاريع الـ RTS الثقيلة التي تتطلب **فيزياء `6-DOF` حقيقية**، و**عمق لكل بكسل (`DEPTH`)**، و**أصول `.vsvox` (`VSVX v1 + TLV` مع `ANIM` للتحريك الحجمي)**، و**خبزاً حياً على GPU عبر `10` شيدرات `RenderingDevice` Compute (`Forward+ / Mobile`)**:
+لمشاريع الـ RTS الثقيلة التي تتطلب **فيزياء `6-DOF` حقيقية**، و**عمق لكل بكسل (`DEPTH`)**، و**أصول `.vsvox` (`VSVX v1 + TLV` مع `ANIM` للتحريك الحجمي)**، و**خبزاً حياً على GPU عبر `10` شيدرات `RenderingDevice` Compute (`Forward+ / Mobile`)**. تبقى حزمة `adapters/godot/voxel_path_b/*` **مجمّدة بنسبة `100%` (`0 B` diff مقارنةً بـ `v1.5.6`، `LLM_CONTRACT.md = 143` سطراً <= `145`)**.
 
 > **تثبيت الحزمة داخل أي مشروع لعبة بأمر واحد:**
 > ```bash
 > python3 cli.py install-sdk --out ../my_rts_game/addons/voxel_path_b --clean --with-template
 > ```
-> ينسخ الأمر محرك الرندر والفيزياء + حزمة `addons/sprite_stack_2d/` (`SpriteStack2D.gd`, `SpriteStackBatch2D.gd`, `SpriteStackAngleCache2D.gd`, `sprite_stack.gdshader`, `sprite_stack_fast.gdshader`) + `LLM_CONTRACT.md` + `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` + قالب `rts_template/` (مع `--with-template`).
+> ينسخ الأمر محرك الرندر والفيزياء + حزمة `addons/sprite_stack_2d/` (`SpriteStack2D.gd`, `SpriteStackBatch2D.gd`, `SpriteStackAngleCache2D.gd`, `sprite_stack.gdshader`, `sprite_stack_fast.gdshader`) + `LLM_CONTRACT.md` + `AI_MODEL_BUILDER_CONTRACT.md` + `STUDIO_CLI.json` + قالب `rts_template/` (مع `--with-template`، بما في ذلك **`RtsAtmosphereDirector.gd`** و**`RtsHeroLightPool.gd`** تلقائياً عبر النسخ العودي لكل ملفات `*.gd` / `*.tscn` / `*.json`).
 
 ### المكونات الأساسية داخل `voxel_path_b/`
 
-| الملف / المجلد | الدور (`v1.5.0 – v1.5.6`) |
+| الملف / المجلد | الدور (`v1.5.0 – v1.5.7`) |
 | :--- | :--- |
 | `LLM_CONTRACT.md` | عقد الـ LLMs المكثّف (`143` سطراً <= `145`: `HARD INVARIANTS`، جداول `Schema`، `[rendering]`، ومثال مشهد عامل). |
 | `VoxelViewportRig.gd` | عقدة الغلاف (`Control`): تدير Dual `SubViewport` بلا تأخر إطار (`EntityID` خطي HDR + `ArtPixel` مثبّت `Texel-Snapped` + `Sharp-Bilinear AA`)، `VoxelOutlineCompositor`، `VoxelPostFXCompositor`، `compute_lockstep_hash()`، `capture_ai_diagnostic_sheet()`، `capture_filmstrip_png()`، `get_gpu_frame_timings()`، و`run_scene_audit()`. |
@@ -119,28 +120,34 @@ func fire_weapon() -> void:
   - **ردهة المباريات ومتصفح الإعادات (`RtsMatchLobby` + `RtsMatchLobbyScene.tscn`):** اختصار **`Lobby (L)`** يفتح واجهة اختيار الفصائل/الخريطة وتبويب `Replays & Snapshots`؛ حفظ/استعادة حزم القرص **`.vsrs` + `.vsrj` + `.meta.json`** (`initial_rng_seed`, `match_cfg`, `spawn_indices`) عبر `save_replay_bundle_to_disk()` / `load_saved_snapshot()` / `play_saved_replay()`. (`RtsStarterScene.tscn` يبدأ بـ `show_lobby_on_start == false` بينما `RtsMatchLobbyScene.tscn` يبدأ بـ `true`.)
   - **5 خرائط بيومية متماثلة (`rts_template/maps/*.vsmap.json`):** `skirmish_valley`, `desert_canyon`, `arctic_ridge`, `archipelago_straits`, و`urban_ruins` بنقاط نشر قطرية **`[0, 2]`** لمواجهات `1v1` وموارد جافة قابلة للملاحة.
 
+- **توسعات `v1.5.7` ضمن `rts_template/` (الطقس، الغبار المقترن بالتربة، الإضاءة البطولية، والكينماتيكا الثانوية):**
+  - **`RtsAtmosphereDirector.gd`:** يضبط العشب والرياح و**`#4B Valley Mist`** حسب الـ `biome` (`clear`, `sandstorm`, `snowfall`, `ash_rain` عبر `set_weather(mode)`، مع تعطيل الضباب تلقائياً في `legacy_skirmish`)، وينفّذ `sample_soil_dust_profile()` (إخماد الغبار على الطرق `splat B > 90`، رذاذ مائي، وغبار جاف)، ويدخل في سبات تلقائي عند زوم `9/9` (`icon_melt_u >= 0.5`).
+  - **`RtsHeroLightPool.gd`:** مجمّع إضاءة قتالية ذو أولوية **`8/32`** (`MAX_HERO_SHADOW_LIGHTS = 8` مع تخفيض سلس داخل `MAX_TOTAL_LIGHTS = 32`)، مظروف **`ADSR`** تربيعي غير خطي مع وميض `sustain`، تقليم نصف القطر عبر `8` أشعة `FOW`، وسبات تلقائي عند `icon_melt_u >= 0.5`.
+  - **`RtsGameRoot.gd` (`set_weather()`, `get_v157_fx_telemetry()`):** يوفّر قياسات Render-only غير مؤثرة على الـ Lockstep (`wake_emitters_pushed`, `tread_emitters_pushed`, `soil_dust_spawned`, `asset_debris_spawned`, `fow_blocked_fx`, `max_visual_tilt_deg`, ومعلومات `atmosphere`/`lights`)، ويفرض كينماتيكا ثانوية دائرية محصورة ضمن **`OPRT-8 <= 7.5°`** (`parts_raymarch == 0`).
+
 ---
 
-## 4. بوابات التحقق `G1–G25` (`Headless` + `Live Vulkan`) ومسبار التوازن `sim-probe`
+## 4. بوابات التحقق `G1–G26` (`Headless` + `Live Vulkan`) ومسبار التوازن `sim-probe`
 
-تم تفكيك حزمة الاختبارات في `adapters/godot/vertical_slice/tests/` إلى `10` وحدات `RefCounted` معيارية يقودها المنسّق `verify_vertical_slice.gd` (`gates_core_g1_g8.gd`, `gates_env_g9_g14.gd`, `gates_rts_g15_g18.gd`, `gates_v15_g19_g20.gd`, `verify_g21_rts.gd`, `verify_g22_v153.gd`, `verify_g23_factions.gd`, `verify_g23_path_a.gd`, `verify_g24_path_a_plus.gd`, `verify_g25_v156.gd`) مع دعم الفلترة السريعة `-- --gate=G25` (أو `--gate=G25-v156` / `--gate=G25-v160`) وطباعة **`Structured Gate Handover Summary`** (`CombatDC <= 18`, `9/9 DC <= 4`, `0` leaked `Vulkan RIDs`, `Lockstep Hashes`, `Sim ms/tick`):
+تم تفكيك حزمة الاختبارات في `adapters/godot/vertical_slice/tests/` إلى `11` وحدة `RefCounted` معيارية يقودها المنسّق `verify_vertical_slice.gd` (`gates_core_g1_g8.gd`, `gates_env_g9_g14.gd`, `gates_rts_g15_g18.gd`, `gates_v15_g19_g20.gd`, `verify_g21_rts.gd`, `verify_g22_v153.gd`, `verify_g23_factions.gd`, `verify_g23_path_a.gd`, `verify_g24_path_a_plus.gd`, `verify_g25_v156.gd`, `verify_g26_v157.gd`) مع دعم الفلترة السريعة `-- --gate=G26` (أو `--gate=G26-V157` / `--gate=G26-ATMOSPHERE`) وطباعة **`Structured Gate Handover Summary`** (`CombatDC <= 18`, `9/9 DC <= 4`, `0` leaked `Vulkan RIDs`, `Lockstep Hashes`, `Sim ms/tick`):
 
 - **`G1–G22` (`v1.5.0 – v1.5.3`):** التضاريس، `ST-AN / MDF-HCR`، الشيدرات الـ `10` في `rd/`، الإطارات المكدسة `ANIM`، `Gameplay FX LUT`، `OS-HAO / OSCS / OPED`، `SHAC / CH-BPP / STAM`، التدمير الفوكسلي، `FOW`، فحص العقود (`LLM_CONTRACT.md = 143` و`0` مسارات `res://` في `voxel_path_b/*.gd`)، `G18-LLM`، `G21` (`Q10-*`)، و`G22` (`VSRJ/VSRS`, `AI`, `Audio`, `Path A 100u`).
 - **`G23` (`v1.5.4`):** `G23-CPU-TECH-POWER` (`3` فصائل، طاقة، رؤية `26c/23c`، `Slot 2` عند `(-288,-288)`، صفر حرق رصيد)، `G23-CPU-BALLISTICS-ABILITIES` (مدفعية + `AA_HOMING` + قدرات + بتّات `0x01/0x02`)، `G23-CPU-LOCKSTEP-VSRS` (`20/60/144 Hz` + `VSRS v1/v2`)، `G23-VK-STREAMING` (`RtsMatchAssetLoader` + `rebuild_match_rig()` + `F9` lazy carve + `CombatDC <= 18` + `SB` فعلي)، و`G23-PATH-A-PERF` (`200u SingleQuadFast` + `1-DC MultiMesh Swarm` + `z_remap_lut` + نوم CPU + `0` تسريب).
 - **`G24` (`v1.5.5`):** `G24-PATH-A-PLUS` (`Headless + Live Vulkan`) يتحقق من `ghost_opacity`، `pusher_cutout`، `emissive_blink_*`، `palette_row_*`، `apply_velocity_tilt()`، `trigger_slice_build()` (مع العودة لسبات المعالج)، `attach_socket_decal()`، حزمة `Scale2x` 2×، وكاش الزوايا `SpriteStackAngleCache2D` (`steps=48`, LRU eviction, `apply_to_sprite()`, `0` تسريب `orphans=0`).
 - **`G25-v156` (`v1.5.6`, aliases `G25` / `G25-V156` / `G25-V160`):** `G25-CPU-UNIQUE-ROSTER` (فك ترميز جميع الـ `30` أصلاً فريداً والتحقق من `part_rigs`/`no_shadow_parts`/`clip_tables` وبقاء الأصول الإرثية)، `G25-CPU-LOBBY-REPLAY` (`RtsStarterScene` مقابل `RtsMatchLobbyScene`، حفظ/استعادة `.vsrs/.vsrj/.meta.json` على `desert_canyon` ثم التبديل إلى `1v1 arctic_ridge` `[0,2]` ومطابقة `lockstep_hash`)، و`G25-VK-UNIQUE-3FFA` (`CombatDC=6<=18`, `9/9 StratDC=3<=4`, `ShdSB=4/16<=13`, `ImpSB=4/64`, تمييز لوني ثلاثي الفصائل، `0` تسريب `RIDs`).
+- **`G26-v157` (`v1.5.7`, aliases `G26` / `G26-V157` / `G26-ATMOSPHERE`):** `G26-CPU-RIGS` (`type 0/1/2` و`half_track_w + 3.0`), `G26-CPU-ATMO` (العشب على الخرائط الـ `5`، `#4B Valley Mist`، إخماد الطرق `splat B > 90`، `snowfall/ash_rain`، سبات `9/9`), `G26-CPU-HERO-LIGHTS` (`8/32` أولوية، `ADSR`، تقليم `FOW`)، `G26-CPU-LOCKSTEP-FOW` (إطلاق/منع `wake`/`tread`/`debris` تحت `FOW`، `OPRT-8 <= 7.5°` و`parts_raymarch == 0`، تطابق `20/60/144 Hz` على `desert_canyon`)، `G26-CPU-PATHA-FX` (عزل `_fx_rid` في `SpriteStack2D`)، وLive Vulkan (`CombatDC <= 18`, `9/9 StratDC <= 4`, `Shadow SB <= 13/16`, `0` تسريب `RIDs`).
 
 ```bash
 # فتح المشروع التفاعلي في محرر Godot 4.3+ / 4.4+:
 godot --path adapters/godot
 
-# 1) التحقق المنطقي/العقدي السريع بدون واجهة رسومية (كامل G1–G25 أو بوابة محددة):
+# 1) التحقق المنطقي/العقدي السريع بدون واجهة رسومية (كامل G1–G26 أو بوابة محددة):
 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
-godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G25-v156
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G26-V157
 
-# 2) التحقق البصري الحقيقي على Vulkan (G1–G25 كامل أو -- --gate=G25 / G25-v160):
+# 2) التحقق البصري الحقيقي على Vulkan (G1–G26 كامل أو -- --gate=G26 / G26-ATMOSPHERE):
 xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
-  godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
+  godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G26
 
 # 3) مسبار التوازن الحتمي للـ RTS:
 python3 cli.py sim-probe --factions vanguard,synapse,nomad --ticks 120 --seed 1337 --json

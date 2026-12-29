@@ -347,8 +347,10 @@ const __VS_DATA = {json.dumps(payload, separators=(",", ":"))};
 const __VS_TURNTABLE_STEPS = {steps};
 
 const MOODS = {{
+  studio: {{ bg: "#151820", tint: [1.02, 1.01, 0.99], amb: [0.24, 0.25, 0.29], rim: [0.98, 0.96, 0.92], shadowAlpha: 0.34 }},
   noon: {{ bg: "#141a24", tint: [1.04, 1.01, 0.96], amb: [0.22, 0.25, 0.30], rim: [1.0, 0.88, 0.62], shadowAlpha: 0.36 }},
   dusk: {{ bg: "#1a131f", tint: [1.08, 0.78, 0.56], amb: [0.18, 0.14, 0.24], rim: [1.0, 0.62, 0.32], shadowAlpha: 0.42 }},
+  "desert-haze": {{ bg: "#1c1813", tint: [1.06, 0.96, 0.82], amb: [0.26, 0.22, 0.18], rim: [1.0, 0.86, 0.58], shadowAlpha: 0.35 }},
   "cyber-night": {{ bg: "#090d16", tint: [0.58, 0.74, 0.98], amb: [0.10, 0.14, 0.22], rim: [0.22, 0.92, 1.0], shadowAlpha: 0.32 }}
 }};
 
@@ -685,7 +687,8 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
       return state.clipTime;
     }},
     setMood(moodName) {{
-      const key = String(moodName || "noon").toLowerCase();
+      let key = String(moodName || "noon").toLowerCase();
+      if (key === "night") key = "cyber-night";
       state.mood = MOODS[key] ? key : "noon";
       moodSel.value = state.mood;
       renderOnce();
@@ -853,8 +856,10 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     <div class="vx-bar">
       <label>Clip <select id="vx-clip"></select></label>
       <label>Mood <select id="vx-mood">
+        <option value="studio">Studio</option>
         <option value="noon" selected>Noon</option>
         <option value="dusk">Dusk</option>
+        <option value="desert-haze">Desert Haze</option>
         <option value="cyber-night">Cyber-Night</option>
       </select></label>
       <button id="vx-light" class="on">Rim Light: ON</button>
@@ -946,9 +951,11 @@ const __VS_DEFAULT_ELEV_DEG = {default_elev_deg:.4f};
 const __VS_CURSOR_LIGHT_Z = {light_z:.3f};
 
 const MOODS = {{
-  noon: {{ sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.96, 0.88], ambientColor: [0.34, 0.38, 0.45], shadowStrength: 0.58, groundTheme: 0 }},
-  dusk: {{ sunAzDeg: 245, sunElevDeg: 30, sunColor: [1.0, 0.62, 0.34], ambientColor: [0.22, 0.21, 0.34], shadowStrength: 0.65, groundTheme: 2 }},
-  "cyber-night": {{ sunAzDeg: 215, sunElevDeg: 40, sunColor: [0.22, 0.32, 0.52], ambientColor: [0.10, 0.14, 0.23], shadowStrength: 0.42, groundTheme: 3 }}
+  studio: {{ sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, hueShiftStrength: 0.18, bloomStrength: 0.35, groundTheme: 0 }},
+  noon: {{ sunAzDeg: 315, sunElevDeg: 56, sunColor: [1.0, 0.97, 0.90], ambientColor: [0.36, 0.40, 0.48], shadowStrength: 0.58, hueShiftStrength: 0.24, bloomStrength: 0.28, groundTheme: 2 }},
+  dusk: {{ sunAzDeg: 245, sunElevDeg: 30, sunColor: [1.0, 0.62, 0.34], ambientColor: [0.22, 0.21, 0.34], shadowStrength: 0.65, hueShiftStrength: 0.32, bloomStrength: 0.55, groundTheme: 2 }},
+  "desert-haze": {{ sunAzDeg: 305, sunElevDeg: 48, sunColor: [1.0, 0.92, 0.76], ambientColor: [0.38, 0.33, 0.28], shadowStrength: 0.56, hueShiftStrength: 0.36, bloomStrength: 0.32, groundTheme: 1 }},
+  "cyber-night": {{ sunAzDeg: 215, sunElevDeg: 40, sunColor: [0.22, 0.32, 0.52], ambientColor: [0.10, 0.14, 0.23], shadowStrength: 0.42, hueShiftStrength: 0.42, bloomStrength: 0.85, groundTheme: 3 }}
 }};
 
 function _decodeB64ToBytes(b64) {{
@@ -962,6 +969,11 @@ function _decodeB64ToBytes(b64) {{
   const canvas = document.getElementById("vx-canvas");
   const clipSel = document.getElementById("vx-clip");
   const moodSel = document.getElementById("vx-mood");
+  const playBtn = document.getElementById("vx-play");
+  const frameScrub = document.getElementById("vx-frame");
+  const frameValEl = document.getElementById("vx-frame-v");
+  const fireBtn = document.getElementById("vx-fire");
+  const dustBtn = document.getElementById("vx-dust");
   const lightBtn = document.getElementById("vx-light");
   const metaEl = document.getElementById("vx-meta");
   const state = {{
@@ -969,7 +981,13 @@ function _decodeB64ToBytes(b64) {{
     clips: [],
     activeClip: "default",
     clipTime: 0,
+    manualFrameIdx: null,
+    maxFrameCount: 1,
     paused: false,
+    recoilT: 0,
+    muzzleFlash: 0,
+    dustPreview: false,
+    dustPhase: 0,
     mood: "noon",
     camYawRad: 0.785398,
     elevRad: (__VS_DEFAULT_ELEV_DEG * Math.PI) / 180,
@@ -1019,10 +1037,21 @@ function _decodeB64ToBytes(b64) {{
   let contextLost = false;
   let rafId = null;
   state.partCount = Array.isArray(decoded.parts) ? decoded.parts.length : 0;
+  state.maxFrameCount = Math.max(
+    1,
+    ...(Array.isArray(decoded.parts) ? decoded.parts.map((p) => Math.max(1, Number(p && p.frameCount != null ? p.frameCount : 1) | 0)) : [1])
+  );
 
-  const rawClips = Array.isArray(decoded.clips) && decoded.clips.length > 0
-    ? decoded.clips.map((c) => String(c.id || "default"))
-    : ["default"];
+  const clipMetaList = Array.isArray(decoded.clips) && decoded.clips.length > 0
+    ? decoded.clips.map((c) => ({{
+        id: String(c.id || "default"),
+        start: Math.max(0, Number(c.start) | 0),
+        count: Math.max(1, Number(c.count) | 0),
+        fps: Math.max(0.5, Number(c.fps ?? 8.0)),
+        loop: c.loop !== false,
+      }}))
+    : [{{ id: "default", start: 0, count: state.maxFrameCount, fps: 8.0, loop: true }}];
+  const rawClips = clipMetaList.map((c) => c.id);
   state.clips = rawClips;
   state.activeClip = rawClips[0];
   clipSel.innerHTML = "";
@@ -1033,6 +1062,24 @@ function _decodeB64ToBytes(b64) {{
     clipSel.appendChild(opt);
   }}
   clipSel.value = state.activeClip;
+  frameScrub.min = "0";
+  frameScrub.max = String(Math.max(0, state.maxFrameCount - 1));
+  frameScrub.value = "0";
+  frameValEl.textContent = `0/${{state.maxFrameCount}}`;
+
+  function getActiveClipMeta() {{
+    return clipMetaList.find((c) => c.id === state.activeClip) || clipMetaList[0];
+  }}
+
+  function computeActiveFrameIdx() {{
+    if (state.manualFrameIdx !== null) {{
+      return Math.max(0, Math.min(state.maxFrameCount - 1, state.manualFrameIdx | 0));
+    }}
+    const c = getActiveClipMeta();
+    const raw = Math.floor(Math.max(0, state.clipTime) * c.fps + 1e-6);
+    const local = c.loop ? (raw % c.count) : Math.min(c.count - 1, raw);
+    return Math.max(0, Math.min(state.maxFrameCount - 1, (c.start + local) % state.maxFrameCount));
+  }}
 
   function resizeCanvas() {{
     const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
@@ -1049,7 +1096,56 @@ function _decodeB64ToBytes(b64) {{
   function renderOnce(dtSec) {{
     if (disposed || contextLost || !renderer) return;
     resizeCanvas();
+    const stepDt = Math.max(0.001, Number(dtSec) || 0.016);
     const moodCfg = MOODS[state.mood] || MOODS.noon;
+
+    const recoilByPart = {{}};
+    if (state.recoilT > 0) {{
+      const u = Math.min(1, state.recoilT / 0.24);
+      const kick = typeof evaluateRecoilCurve === "function"
+        ? evaluateRecoilCurve(u)
+        : (u < 0.16 ? 1 - Math.pow(1 - u / 0.16, 2) : 1 - Math.pow((u - 0.16) / 0.84, 3));
+      const partsArr = Array.isArray(decoded.parts) ? decoded.parts : [];
+      const recoilParts = partsArr.filter((p) => p && p.recoil && p.recoil.enabled);
+      const targets = recoilParts.length > 0
+        ? recoilParts
+        : (partsArr.length > 0 ? [partsArr[partsArr.length - 1]] : []);
+      for (const tp of targets) {{
+        const distPx = (tp.recoil && Number.isFinite(tp.recoil.distancePx) && tp.recoil.distancePx > 0)
+          ? Number(tp.recoil.distancePx)
+          : 4.5;
+        recoilByPart[tp.id] = {{ offsetPx: distPx * kick, aimYawRad: 0 }};
+      }}
+      state.recoilT += stepDt;
+      if (state.recoilT >= 0.24) state.recoilT = 0;
+    }}
+
+    const frameMuzzleFlash = state.muzzleFlash;
+    if (state.muzzleFlash > 0) {{
+      state.muzzleFlash = Math.max(0, state.muzzleFlash - stepDt * 5.0);
+    }}
+
+    let entPitchRad = 0;
+    let entRollRad = 0;
+    if (state.dustPreview) {{
+      state.dustPhase += stepDt;
+      const maxRad = (6.5 * Math.PI) / 180;
+      let pRad = Math.sin(state.dustPhase * 2.7) * maxRad;
+      let rRad = Math.cos(state.dustPhase * 1.9) * maxRad;
+      const mag = Math.hypot(pRad, rRad);
+      if (mag > maxRad && mag > 1e-6) {{
+        const s = maxRad / mag;
+        pRad *= s;
+        rRad *= s;
+      }}
+      entPitchRad = pRad;
+      entRollRad = rRad;
+    }}
+
+    const curFrame = computeActiveFrameIdx();
+    frameScrub.value = String(curFrame);
+    frameValEl.textContent = `${{curFrame}}/${{state.maxFrameCount}}`;
+
     const pointLights = [];
     if (state.cursorLight) {{
       const sinE = Math.max(0.15, Math.sin(state.elevRad));
@@ -1070,21 +1166,27 @@ function _decodeB64ToBytes(b64) {{
         viewRelative: true,
       }});
     }}
+    const entityPayload = {{
+      id: state.assetId,
+      assetId: state.assetId,
+      x: 0,
+      y: 0,
+      z: 0,
+      yawRad: 0,
+      pitchRad: entPitchRad,
+      rollRad: entRollRad,
+      clip: state.activeClip,
+      clipTime: state.clipTime,
+      recoilByPart,
+      muzzleFlash: frameMuzzleFlash,
+      useTeam: true,
+      teamRgb: [0.18, 0.77, 0.84],
+    }};
+    if (state.manualFrameIdx !== null) {{
+      entityPayload.frameIdx = curFrame;
+    }}
     renderer.renderFrame({{
-      entities: [{{
-        id: state.assetId,
-        assetId: state.assetId,
-        x: 0,
-        y: 0,
-        z: 0,
-        yawRad: 0,
-        pitchRad: 0,
-        rollRad: 0,
-        clip: state.activeClip,
-        clipTime: state.clipTime,
-        useTeam: true,
-        teamRgb: [0.18, 0.77, 0.84],
-      }}],
+      entities: [entityPayload],
       camera: {{
         centerX: 0,
         centerY: 0,
@@ -1098,16 +1200,16 @@ function _decodeB64ToBytes(b64) {{
         sunColor: moodCfg.sunColor,
         ambientColor: moodCfg.ambientColor,
         shadowStrength: moodCfg.shadowStrength,
-        groundTheme: moodCfg.groundTheme,
-        hueShiftStrength: state.mood === "cyber-night" ? 0.35 : 0.18,
+        hueShiftStrength: moodCfg.hueShiftStrength,
         pointLights,
       }},
       options: {{
         shadows: true,
         outlineMode: 1,
-        bloom: state.mood === "cyber-night",
+        groundTheme: moodCfg.groundTheme,
+        bloomStrength: moodCfg.bloomStrength,
       }},
-      dtSec: Math.max(0.001, dtSec || 0.016),
+      dtSec: stepDt,
     }});
   }}
 
@@ -1117,7 +1219,9 @@ function _decodeB64ToBytes(b64) {{
       if (state.clips.includes(target)) {{
         state.activeClip = target;
         state.clipTime = 0;
+        state.manualFrameIdx = null;
         state.paused = false;
+        playBtn.textContent = "Pause";
         clipSel.value = target;
         renderOnce(0.016);
         return true;
@@ -1126,12 +1230,35 @@ function _decodeB64ToBytes(b64) {{
     }},
     seek(timeSec) {{
       state.clipTime = Math.max(0, Number(timeSec) || 0);
+      state.manualFrameIdx = null;
       state.paused = true;
+      playBtn.textContent = "Play";
       renderOnce(0.016);
       return state.clipTime;
     }},
+    setPlaying(playing) {{
+      state.paused = !Boolean(playing);
+      if (!state.paused) state.manualFrameIdx = null;
+      playBtn.textContent = state.paused ? "Play" : "Pause";
+      renderOnce(0.016);
+      return !state.paused;
+    }},
+    triggerFire() {{
+      state.recoilT = 0.001;
+      state.muzzleFlash = 1.0;
+      renderOnce(0.016);
+      return true;
+    }},
+    setDustPreview(enabled) {{
+      state.dustPreview = Boolean(enabled);
+      dustBtn.classList.toggle("on", state.dustPreview);
+      dustBtn.textContent = state.dustPreview ? "Tilt/Dust: ON" : "Tilt/Dust: OFF";
+      renderOnce(0.016);
+      return state.dustPreview;
+    }},
     setMood(moodName) {{
-      const key = String(moodName || "noon").toLowerCase();
+      let key = String(moodName || "noon").toLowerCase();
+      if (key === "night") key = "cyber-night";
       state.mood = MOODS[key] ? key : "noon";
       moodSel.value = state.mood;
       renderOnce(0.016);
@@ -1164,6 +1291,10 @@ function _decodeB64ToBytes(b64) {{
       window.removeEventListener("message", onMessage);
       clipSel.removeEventListener("change", onClipChange);
       moodSel.removeEventListener("change", onMoodChange);
+      playBtn.removeEventListener("click", onPlayClick);
+      frameScrub.removeEventListener("input", onFrameInput);
+      fireBtn.removeEventListener("click", onFireClick);
+      dustBtn.removeEventListener("click", onDustClick);
       lightBtn.removeEventListener("click", onLightClick);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
@@ -1181,10 +1312,13 @@ function _decodeB64ToBytes(b64) {{
         clips: state.clips.slice(),
         activeClip: state.activeClip,
         clipTime: Number(state.clipTime.toFixed(4)),
+        paused: state.paused,
         mood: state.mood,
         partCount: state.partCount,
         fps: Math.round(state.fps),
         cursorLight: state.cursorLight,
+        dustPreview: state.dustPreview,
+        muzzleFlash: Number(state.muzzleFlash.toFixed(4)),
       }};
     }},
   }};
@@ -1194,6 +1328,9 @@ function _decodeB64ToBytes(b64) {{
     if (!msg || msg.type !== "voxel-viewer:command") return;
     if (msg.action === "setClip") window.VoxelViewer.setClip(msg.value);
     else if (msg.action === "seek") window.VoxelViewer.seek(msg.value);
+    else if (msg.action === "setPlaying") window.VoxelViewer.setPlaying(msg.value);
+    else if (msg.action === "triggerFire") window.VoxelViewer.triggerFire();
+    else if (msg.action === "setDustPreview") window.VoxelViewer.setDustPreview(msg.value);
     else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
     else if (msg.action === "setCursorLight") window.VoxelViewer.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
     if (ev.source && typeof ev.source.postMessage === "function") {{
@@ -1202,6 +1339,19 @@ function _decodeB64ToBytes(b64) {{
   }};
   const onClipChange = (e) => window.VoxelViewer.setClip(e.target.value);
   const onMoodChange = (e) => window.VoxelViewer.setMood(e.target.value);
+  const onPlayClick = () => window.VoxelViewer.setPlaying(state.paused);
+  const onFrameInput = (e) => {{
+    const fv = Math.max(0, Math.min(state.maxFrameCount - 1, Math.round(Number(e.target.value) || 0)));
+    const c = getActiveClipMeta();
+    state.paused = true;
+    playBtn.textContent = "Play";
+    state.manualFrameIdx = fv;
+    state.clipTime = Math.max(0, (fv - c.start) / c.fps);
+    frameValEl.textContent = `${{fv}}/${{state.maxFrameCount}}`;
+    renderOnce(0.016);
+  }};
+  const onFireClick = () => window.VoxelViewer.triggerFire();
+  const onDustClick = () => window.VoxelViewer.setDustPreview(!state.dustPreview);
   const onLightClick = () => {{
     state.cursorLight = !state.cursorLight;
     lightBtn.classList.toggle("on", state.cursorLight);
@@ -1272,6 +1422,10 @@ function _decodeB64ToBytes(b64) {{
   window.addEventListener("message", onMessage);
   clipSel.addEventListener("change", onClipChange);
   moodSel.addEventListener("change", onMoodChange);
+  playBtn.addEventListener("click", onPlayClick);
+  frameScrub.addEventListener("input", onFrameInput);
+  fireBtn.addEventListener("click", onFireClick);
+  dustBtn.addEventListener("click", onDustClick);
   lightBtn.addEventListener("click", onLightClick);
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointermove", onPointerMove);
@@ -1333,6 +1487,8 @@ function _decodeB64ToBytes(b64) {{
     .vx-badge {{ background:var(--amber); color:#0b0f14; font-weight:700; padding:2px 6px; border-radius:4px; font-size:11px; }}
     select,button {{ background:#1e293b; color:var(--ink); border:1px solid #3b4656; border-radius:5px; padding:4px 8px; font-size:11px; cursor:pointer; }}
     button.on {{ border-color:var(--cyan); color:var(--cyan); background:rgba(56,232,255,0.12); }}
+    #vx-frame {{ width:84px; vertical-align:middle; accent-color:var(--cyan); }}
+    #vx-frame-v {{ color:#94a3b8; font-family:ui-monospace,Consolas,monospace; font-size:11px; min-width:30px; display:inline-block; }}
     #vx-meta {{ color:#94a3b8; font-family:ui-monospace,Consolas,monospace; font-size:11px; }}
   </style>
 </head>
@@ -1345,12 +1501,18 @@ function _decodeB64ToBytes(b64) {{
       <span id="vx-meta">{len(dec.get("parts") or [])} parts · drag=orbit · wheel=zoom</span>
     </div>
     <div class="vx-bar">
+      <button id="vx-play">Pause</button>
       <label>Clip <select id="vx-clip"></select></label>
+      <label>Frame <input id="vx-frame" type="range" min="0" max="0" step="1" value="0" /> <span id="vx-frame-v">0/1</span></label>
       <label>Mood <select id="vx-mood">
+        <option value="studio">Studio</option>
         <option value="noon" selected>Noon</option>
         <option value="dusk">Dusk</option>
+        <option value="desert-haze">Desert Haze</option>
         <option value="cyber-night">Cyber-Night</option>
       </select></label>
+      <button id="vx-fire">Fire 6-DOF Recoil</button>
+      <button id="vx-dust">Tilt/Dust: OFF</button>
       <button id="vx-light" class="on">Cursor Light: ON</button>
     </div>
   </div>

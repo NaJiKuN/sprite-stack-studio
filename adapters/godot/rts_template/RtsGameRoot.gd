@@ -16,9 +16,12 @@ const _RtsAudioBus := preload("RtsAudioBus.gd")
 const _RtsDebugOverlay := preload("RtsDebugOverlay.gd")
 const _RtsCommandJournal := preload("RtsCommandJournal.gd")
 const _RtsMatchLobby := preload("RtsMatchLobby.gd")
+const _RtsAtmosphereDirector := preload("RtsAtmosphereDirector.gd")
+const _RtsHeroLightPool := preload("RtsHeroLightPool.gd")
 
 const MAX_REPLAY_META_BYTES: int = 1_048_576
 const MAX_REPLAY_BINARY_BYTES: int = 16_777_216
+const MAX_OPRT8_RAD: float = 0.13089969 # 7.5 * PI / 180.0 (< 8.0 deg OPRT-8 impostor cap)
 
 @export var match_factions: PackedStringArray = PackedStringArray()
 @export var show_lobby_on_start: bool = false
@@ -35,6 +38,8 @@ var audio_bus: Node2D = null
 var debug_overlay: Control = null
 var lobby: Control = null
 var asset_loader: RefCounted = null
+var atmosphere: _RtsAtmosphereDirector = null
+var light_pool: _RtsHeroLightPool = null
 
 var autopilot_enabled: bool = false
 var _selected_build_code: int = 0
@@ -53,9 +58,21 @@ var _dragging_box: bool = false
 var _drag_start := Vector2.ZERO
 var _panning: bool = false
 var _last_entities: Array[Dictionary] = []
-var _transient_lights: Array[Dictionary] = []
 var _last_snapshot_bytes: PackedByteArray = PackedByteArray()
 var _last_journal_bytes: PackedByteArray = PackedByteArray()
+var _prev_unit_vis_state: Dictionary = {}
+var _prev_fx_sim_tick: int = -1
+var _v157_fx_telemetry: Dictionary = {
+	"wake_emitters_pushed": 0,
+	"tread_emitters_pushed": 0,
+	"last_half_track_w_by_asset": {},
+	"soil_dust_spawned": 0,
+	"road_dust_suppressed": 0,
+	"asset_debris_spawned": 0,
+	"damage_fx_spawned": 0,
+	"max_visual_tilt_deg": 0.0,
+	"fow_blocked_fx": 0,
+}
 
 var lighting: Dictionary = {
 	"sun_az_deg": 315.0, "sun_el_deg": 56.5,
@@ -87,6 +104,45 @@ static func _resolve_map_path() -> String:
 	return ""
 
 
+static func _resolve_is_legacy_factions(f_list: Array) -> bool:
+	return f_list.is_empty() or (f_list.size() == 2 and str(f_list[0]) == "legacy_skirmish" and str(f_list[1]) == "legacy_skirmish")
+
+
+func _reset_v157_fx_state() -> void:
+	_prev_unit_vis_state.clear()
+	_prev_fx_sim_tick = -1
+	_v157_fx_telemetry = {
+		"wake_emitters_pushed": 0,
+		"tread_emitters_pushed": 0,
+		"last_half_track_w_by_asset": {},
+		"soil_dust_spawned": 0,
+		"road_dust_suppressed": 0,
+		"asset_debris_spawned": 0,
+		"damage_fx_spawned": 0,
+		"max_visual_tilt_deg": 0.0,
+		"fow_blocked_fx": 0,
+	}
+	if atmosphere != null:
+		atmosphere.reset()
+	if light_pool != null:
+		light_pool.clear()
+
+
+func set_weather(mode: String) -> String:
+	if atmosphere == null:
+		atmosphere = _RtsAtmosphereDirector.new()
+	return atmosphere.set_weather(mode)
+
+
+func get_v157_fx_telemetry() -> Dictionary:
+	var out: Dictionary = _v157_fx_telemetry.duplicate(true)
+	if atmosphere != null:
+		out["atmosphere"] = atmosphere.get_telemetry()
+	if light_pool != null:
+		out["lights"] = light_pool.get_telemetry()
+	return out
+
+
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_sdk_dir = _resolve_sdk_dir()
@@ -110,8 +166,21 @@ func _ready() -> void:
 			_apply_map_lighting(map_meta)
 
 	# CRITICAL: Derive water_level_z from authoritative terrain.water_level_q10 BEFORE attach_terrain!
+	var f_init: Array = []
+	for f_id in match_factions:
+		f_init.append(str(f_id))
+	var is_legacy_init: bool = _resolve_is_legacy_factions(f_init)
+	if atmosphere == null:
+		atmosphere = _RtsAtmosphereDirector.new()
+	if light_pool == null:
+		light_pool = _RtsHeroLightPool.new()
+	else:
+		light_pool.clear()
+	var atmo_cfg: Dictionary = atmosphere.configure_from_map(map_meta, is_legacy_init)
 	var wz_auth: float = float(terrain.water_level_q10) / 1024.0
-	env = rig.enable_environment({"water_level_z": wz_auth, "water_reflections": true, "grass": true, "grass_density": 0.65, "particles": true})
+	env = rig.enable_environment({"water_level_z": wz_auth, "water_reflections": true, "grass": bool(atmo_cfg["grass"]), "grass_density": float(atmo_cfg["grass_density"]), "particles": true})
+	if env != null and env.has_method("set_grass_config"):
+		env.call("set_grass_config", bool(atmo_cfg["grass"]), float(atmo_cfg["grass_density"]), atmo_cfg["grass_wind_dir"], bool(atmo_cfg["grass_occludes_outline"]))
 	rig.attach_terrain(terrain)
 	fow = rig.enable_fog_of_war({"world_half_w": terrain.world_half_w, "world_half_d": terrain.world_half_d, "grid_size": 128})
 	if rig.has_method("enable_vfx"):
@@ -397,9 +466,11 @@ func rebuild_match_rig(new_factions: Array, new_map_path: String = "", extra_mat
 	_pending_order_mode = ""
 	_replay_target_tick = 0
 	_last_entities.clear()
-	_transient_lights.clear()
+	if light_pool != null:
+		light_pool.clear()
 	_last_snapshot_bytes = PackedByteArray()
 	_last_journal_bytes = PackedByteArray()
+	_reset_v157_fx_state()
 	if hud != null:
 		hud.set_build_mode(false)
 		hud.rebind_rig(null, null)
@@ -442,8 +513,16 @@ func rebuild_match_rig(new_factions: Array, new_map_path: String = "", extra_mat
 			map_meta = load_res.get("map", {})
 			_apply_map_lighting(map_meta)
 
+	var is_legacy_init: bool = _resolve_is_legacy_factions(f_arr)
+	if atmosphere == null:
+		atmosphere = _RtsAtmosphereDirector.new()
+	if light_pool == null:
+		light_pool = _RtsHeroLightPool.new()
+	var atmo_cfg: Dictionary = atmosphere.configure_from_map(map_meta, is_legacy_init)
 	var wz_auth: float = float(terrain.water_level_q10) / 1024.0
-	env = rig.enable_environment({"water_level_z": wz_auth, "water_reflections": true, "grass": true, "grass_density": 0.65, "particles": true})
+	env = rig.enable_environment({"water_level_z": wz_auth, "water_reflections": true, "grass": bool(atmo_cfg["grass"]), "grass_density": float(atmo_cfg["grass_density"]), "particles": true})
+	if env != null and env.has_method("set_grass_config"):
+		env.call("set_grass_config", bool(atmo_cfg["grass"]), float(atmo_cfg["grass_density"]), atmo_cfg["grass_wind_dir"], bool(atmo_cfg["grass_occludes_outline"]))
 	rig.attach_terrain(terrain)
 	fow = rig.enable_fog_of_war({"world_half_w": terrain.world_half_w, "world_half_d": terrain.world_half_d, "grid_size": 128})
 	if rig.has_method("enable_vfx"):
@@ -1068,7 +1147,9 @@ func _post_restore_or_restart_sync(replay_carves: bool, saved_wet_mask: PackedBy
 		fow.reset_shroud()
 		fow.set_vision_masks(sim.get_explored_mask(0), sim.get_vis_mask(0))
 		fow.commit_texture(1.0)
-	_transient_lights.clear()
+	if light_pool != null:
+		light_pool.clear()
+	_reset_v157_fx_state()
 	if sim != null:
 		sim.pending_vfx_events.clear()
 		sim.pending_carve_events.clear()
@@ -1108,18 +1189,21 @@ func _restart_match() -> void:
 		if dm != null:
 			dm.call("clear")
 	var saved_wet := PackedByteArray()
+	var map_meta_r: Dictionary = {}
+	var f_arr_r: Array[String] = []
 	if terrain != null and not _map_path.is_empty():
 		var lr: Dictionary = terrain.load_map(_map_path)
+		if lr.get("map", {}) is Dictionary:
+			map_meta_r = lr.get("map", {})
 		if terrain.get("wet_mask") is PackedByteArray:
 			saved_wet = (terrain.get("wet_mask") as PackedByteArray).duplicate()
 		if sim != null:
 			var m_cfg_r: Dictionary = {}
 			if not match_factions.is_empty():
-				var f_arr_r: Array[String] = []
 				for f_id in match_factions:
 					f_arr_r.append(str(f_id))
 				m_cfg_r["factions"] = f_arr_r
-			sim.init_sim(_sdk_dir, terrain, lr.get("map", {}), m_cfg_r)
+			sim.init_sim(_sdk_dir, terrain, map_meta_r, m_cfg_r)
 			if sim.journal == null:
 				sim.journal = _RtsCommandJournal.new()
 			else:
@@ -1127,6 +1211,11 @@ func _restart_match() -> void:
 			sim.set_replay_mode(false)
 			sim.autopilot_enabled = autopilot_enabled
 	_post_restore_or_restart_sync(false, saved_wet)
+	if atmosphere == null:
+		atmosphere = _RtsAtmosphereDirector.new()
+	var atmo_cfg_r: Dictionary = atmosphere.configure_from_map(map_meta_r, _resolve_is_legacy_factions(f_arr_r))
+	if env != null and env.has_method("set_grass_config"):
+		env.call("set_grass_config", bool(atmo_cfg_r["grass"]), float(atmo_cfg_r["grass_density"]), atmo_cfg_r["grass_wind_dir"], bool(atmo_cfg_r["grass_occludes_outline"]))
 
 
 func _physics_process(delta: float) -> void:
@@ -1148,25 +1237,285 @@ func _physics_process(delta: float) -> void:
 
 
 func _clamp_light_radius_to_fow(pos_vs: Vector3, max_r: float) -> float:
-	if fow == null:
-		return max_r
-	var cap_r: float = max_r
-	const DIRS8 := [Vector2(1, 0), Vector2(-1, 0), Vector2(0, 1), Vector2(0, -1), Vector2(0.7071, 0.7071), Vector2(-0.7071, 0.7071), Vector2(0.7071, -0.7071), Vector2(-0.7071, -0.7071)]
-	for d8 in DIRS8:
-		for k in range(1, 5):
-			var dk: float = float(k) * 8.0
-			if dk >= cap_r:
-				break
-			if not bool(fow.call("is_visible", pos_vs.x + d8.x * dk, pos_vs.y + d8.y * dk)):
-				cap_r = minf(cap_r, maxf(6.0, dk - 2.0))
-				break
-	return cap_r
+	return _RtsHeroLightPool.clamp_radius_to_fow(pos_vs, max_r, fow)
+
+
+func _apply_visual_secondary_kinematics(dt_clamped: float, inv_q10: float) -> void:
+	if sim == null or _last_entities.is_empty():
+		return
+	var ent_by_id: Dictionary = {}
+	for ent in _last_entities:
+		var eid: String = str(ent.get("id", ""))
+		if not eid.is_empty() and eid != "__blueprint_preview":
+			ent_by_id[eid] = ent
+	var dt_kin: float = maxf(dt_clamped, 0.016)
+	var alpha: float = 1.0 - exp(-dt_clamped * 11.0)
+	var max_tilt_deg: float = float(_v157_fx_telemetry.get("max_visual_tilt_deg", 0.0))
+	for u in sim.units:
+		if not bool(u["alive"]) or bool(u["is_static_building"]):
+			continue
+		var id_s: String = str(u["id"])
+		if not ent_by_id.has(id_s):
+			continue
+		var ent: Dictionary = ent_by_id[id_s]
+		var uid_i: int = int(u["uid"])
+		var vx_vox: float = float(int(u["vx_q10"])) * (60.0 / 1024.0)
+		var vy_vox: float = float(int(u["vy_q10"])) * (60.0 / 1024.0)
+		var yaw_rad: float = float(int(u["yaw_bam"])) * (TAU / 4096.0)
+		var prev: Dictionary = _prev_unit_vis_state.get(uid_i, {})
+		if not prev.has("kin_vx_vox"):
+			prev["kin_vx_vox"] = vx_vox
+			prev["kin_vy_vox"] = vy_vox
+			prev["prev_yaw_rad"] = yaw_rad
+			prev["vis_pitch"] = 0.0
+			prev["vis_roll"] = 0.0
+		var prev_vx: float = float(prev["kin_vx_vox"])
+		var prev_vy: float = float(prev["kin_vy_vox"])
+		var prev_yaw_rad: float = float(prev["prev_yaw_rad"])
+		var a_fwd: float = ((vx_vox - prev_vx) * (-sin(yaw_rad)) + (vy_vox - prev_vy) * cos(yaw_rad)) / dt_kin
+		var omega: float = angle_difference(prev_yaw_rad, yaw_rad) / dt_kin
+		var spd_max: float = maxf(1.0, float(int(u.get("speed_q10", 32768))) * inv_q10)
+		var spd_norm: float = clampf(Vector2(vx_vox, vy_vox).length() / spd_max, 0.0, 1.0)
+		var dom: int = int(u.get("domain", 0))
+		var tgt_p: float = 0.0
+		var tgt_r: float = 0.0
+		if dom == 2:
+			tgt_p = clampf(spd_norm * deg_to_rad(3.8) + a_fwd * 0.0008, -deg_to_rad(4.5), deg_to_rad(5.2))
+			tgt_r = clampf(-omega * 0.14, -deg_to_rad(7.2), deg_to_rad(7.2))
+		else:
+			tgt_p = clampf(-a_fwd * 0.0012, -deg_to_rad(3.2), deg_to_rad(3.2))
+			tgt_r = clampf(omega * spd_norm * 0.045, -deg_to_rad(2.2), deg_to_rad(2.2))
+		var vis_pitch: float = lerpf(float(prev["vis_pitch"]), tgt_p, alpha)
+		var vis_roll: float = lerpf(float(prev["vis_roll"]), tgt_r, alpha)
+		if absf(vis_pitch) < 1e-4:
+			vis_pitch = 0.0
+		if absf(vis_roll) < 1e-4:
+			vis_roll = 0.0
+		prev["kin_vx_vox"] = vx_vox
+		prev["kin_vy_vox"] = vy_vox
+		prev["prev_yaw_rad"] = yaw_rad
+		prev["vis_pitch"] = vis_pitch
+		prev["vis_roll"] = vis_roll
+		_prev_unit_vis_state[uid_i] = prev
+		var base_p: float = float(int(u["tilt_pitch_bam"])) * (TAU / 4096.0)
+		var base_r: float = float(int(u["tilt_roll_bam"])) * (TAU / 4096.0)
+		var clamped_pr: Vector2 = Vector2(base_p + vis_pitch, base_r + vis_roll).limit_length(MAX_OPRT8_RAD)
+		var total_p: float = clamped_pr.x
+		var total_r: float = clamped_pr.y
+		if absf(vis_pitch) > 1e-5 or absf(vis_roll) > 1e-5 or Vector2(base_p, base_r).length() > MAX_OPRT8_RAD:
+			ent["quat_vs"] = (Quaternion(Vector3(0.0, 0.0, 1.0), yaw_rad) * Quaternion(Vector3(1.0, 0.0, 0.0), total_p) * Quaternion(Vector3(0.0, 1.0, 0.0), total_r)).normalized()
+		max_tilt_deg = maxf(max_tilt_deg, rad_to_deg(clamped_pr.length()))
+	_v157_fx_telemetry["max_visual_tilt_deg"] = max_tilt_deg
+
+
+func _step_tiered_damage_vfx(dt_clamped: float, icon_melt_u: float, inv_q10: float) -> void:
+	if sim == null or env == null or icon_melt_u >= 0.5:
+		return
+	var budget_left: int = 12
+	for u in sim.units:
+		if not bool(u["alive"]):
+			continue
+		var dmg: float = clampf(1.0 - float(int(u["hp_q10"])) / maxf(1.0, float(int(u["max_hp_q10"]))), 0.0, 1.0)
+		if dmg < 0.35:
+			continue
+		var ux_q10: int = int(u["x_q10"])
+		var uy_q10: int = int(u["y_q10"])
+		if not sim.is_world_visible_q10(0, ux_q10, uy_q10):
+			_v157_fx_telemetry["fow_blocked_fx"] = int(_v157_fx_telemetry["fow_blocked_fx"]) + 1
+			continue
+		var uid_i: int = int(u["uid"])
+		var prev: Dictionary = _prev_unit_vis_state.get(uid_i, {})
+		var dmg_cd: float = maxf(0.0, float(prev.get("dmg_cd", 0.0)) - dt_clamped)
+		var is_bld: bool = bool(u["is_static_building"])
+		var p3 := Vector3(float(ux_q10) * inv_q10, float(uy_q10) * inv_q10, float(int(u["z_q10"])) * inv_q10)
+		if is_bld and dmg >= 0.70 and light_pool != null:
+			light_pool.push_preset("damage_fire", p3 + Vector3(0.0, 0.0, 10.0), {"dedup_key": "dmg_bld_%d" % uid_i})
+		if dmg_cd <= 0.0 and budget_left > 0:
+			if dmg >= 0.65:
+				var smoke_cnt: int = mini(2 if is_bld else 1, budget_left)
+				env.call("spawn_particles", {
+					"count": smoke_cnt,
+					"pos_vs": p3 + Vector3(0.0, 0.0, 8.0 if is_bld else 5.0),
+					"speed": 14.0,
+					"spread_z": 22.0,
+					"life": 1.25,
+					"size": 2 if is_bld else 1,
+					"buoyant_smoke": true,
+					"color": Color(0.22, 0.23, 0.26),
+				})
+				budget_left -= smoke_cnt
+				_v157_fx_telemetry["damage_fx_spawned"] = int(_v157_fx_telemetry["damage_fx_spawned"]) + smoke_cnt
+				if budget_left > 0:
+					env.call("spawn_particles", {
+						"count": 1,
+						"pos_vs": p3 + Vector3(0.0, 0.0, 8.0 if is_bld else 5.0),
+						"speed": 28.0,
+						"spread_z": 24.0,
+						"life": 0.55,
+						"size": 1,
+						"emissive_spark": true,
+						"color": Color(1.0, 0.66, 0.20),
+					})
+					budget_left -= 1
+					_v157_fx_telemetry["damage_fx_spawned"] = int(_v157_fx_telemetry["damage_fx_spawned"]) + 1
+				dmg_cd = 0.28
+			else:
+				env.call("spawn_particles", {
+					"count": 1,
+					"pos_vs": p3 + Vector3(0.0, 0.0, 7.0 if is_bld else 4.5),
+					"speed": 10.0,
+					"spread_z": 16.0,
+					"life": 0.95,
+					"size": 1,
+					"buoyant_smoke": true,
+					"color": Color(0.56, 0.58, 0.60),
+				})
+				budget_left -= 1
+				_v157_fx_telemetry["damage_fx_spawned"] = int(_v157_fx_telemetry["damage_fx_spawned"]) + 1
+				dmg_cd = 0.55
+		prev["dmg_cd"] = dmg_cd
+		_prev_unit_vis_state[uid_i] = prev
+
+
+func _step_unit_dust_and_deaths(dt_clamped: float, icon_melt_u: float, inv_q10: float) -> void:
+	if sim == null:
+		return
+	var sim_advanced: bool = int(sim.sim_tick) > _prev_fx_sim_tick
+	var can_spawn_fx: bool = (env != null and atmosphere != null and icon_melt_u < 0.5)
+	var dust_budget_left: int = 16
+	var water_z: float = float(terrain.water_level_q10) * inv_q10 if terrain != null else -1e9
+	for u in sim.units:
+		var uid_i: int = int(u["uid"])
+		var alive_now: bool = bool(u["alive"])
+		var is_bld: bool = bool(u["is_static_building"])
+		var aid_u: String = str(u["asset_id"])
+		var ux_q10: int = int(u["x_q10"])
+		var uy_q10: int = int(u["y_q10"])
+		var uz_q10: int = int(u["z_q10"])
+		var p3 := Vector3(float(ux_q10) * inv_q10, float(uy_q10) * inv_q10, float(uz_q10) * inv_q10)
+		var vx_vox: float = float(int(u["vx_q10"])) * (60.0 / 1024.0)
+		var vy_vox: float = float(int(u["vy_q10"])) * (60.0 / 1024.0)
+		var anim_step: int = int(u.get("anim_tick", 0)) / 7
+		var prev: Dictionary = _prev_unit_vis_state.get(uid_i, {})
+		var dust_cd: float = maxf(0.0, float(prev.get("dust_cd", 0.0)) - dt_clamped)
+
+		# Authoritative actual-death guard (scan sim.units directly, never FOW-filtered render array!)
+		if prev.has("alive") and bool(prev["alive"]) == true and (not alive_now) and int(u["hp_q10"]) <= 0 and sim_advanced:
+			if sim.is_world_visible_q10(0, ux_q10, uy_q10):
+				if can_spawn_fx:
+					_ensure_asset_registered(aid_u)
+					env.call("spawn_particles", {
+						"count": 26 if is_bld else 18,
+						"pos_vs": p3 + Vector3(0.0, 0.0, 6.0),
+						"speed": 46.0,
+						"spread_z": 42.0,
+						"life": 1.6,
+						"size": 2 if is_bld else 1,
+						"asset_id": aid_u,
+					})
+					if is_bld:
+						env.call("spawn_particles", {
+							"count": 8,
+							"pos_vs": p3 + Vector3(0.0, 0.0, 8.0),
+							"speed": 18.0,
+							"spread_z": 24.0,
+							"life": 1.8,
+							"size": 2,
+							"buoyant_smoke": true,
+							"color": Color(0.18, 0.19, 0.22),
+						})
+					_v157_fx_telemetry["asset_debris_spawned"] = int(_v157_fx_telemetry["asset_debris_spawned"]) + 1
+				if light_pool != null and icon_melt_u < 0.5 and (is_bld or aid_u in ["grizzly", "vg_grizzly", "vg_howitzer", "vg_siege_mech", "sy_aegis_walker", "mech_walker"]):
+					light_pool.push_preset("burning_wreck", p3 + Vector3(0.0, 0.0, 8.0), {"radius": 48.0 if is_bld else 34.0, "intensity": 1.45 if is_bld else 1.15})
+			elif can_spawn_fx or (light_pool != null and icon_melt_u < 0.5):
+				_v157_fx_telemetry["fow_blocked_fx"] = int(_v157_fx_telemetry["fow_blocked_fx"]) + 1
+
+		# Soil-coupled interactive dust / spray (buoyant_smoke: true, capped <= 16 particles/frame)
+		if can_spawn_fx and alive_now and not is_bld:
+			var spd_vox: float = Vector2(vx_vox, vy_vox).length()
+			var prev_vx: float = float(prev.get("vx_vox", vx_vox))
+			var prev_vy: float = float(prev.get("vy_vox", vy_vox))
+			var dv_vox: float = Vector2(vx_vox - prev_vx, vy_vox - prev_vy).length()
+			var prev_anim_step: int = int(prev.get("anim_step", anim_step))
+			var rig_d: Dictionary = sim.faction_db.get_part_rig(aid_u) if sim.faction_db != null else {}
+			var etype_d: int = int(rig_d.get("env_emitter_type", -1))
+			var is_walker: bool = not str(rig_d.get("legs_part", "")).is_empty()
+
+			var triggered: bool = false
+			var base_cnt: int = 0
+			var dust_pos := p3 + Vector3(0.0, 0.0, 1.5)
+			var dust_vel := Vector3(-vx_vox * 0.20, -vy_vox * 0.20, 0.0)
+			var next_cd: float = dust_cd
+
+			if etype_d == 2:
+				if not (sim.is_legacy_mode and spd_vox < 1.0) and dust_cd <= 0.0:
+					var gh: float = maxf(water_z, float(sim.flow.sample_terrain_z_q10(ux_q10, uy_q10)) * inv_q10)
+					triggered = true
+					base_cnt = 3
+					dust_pos = Vector3(p3.x, p3.y, gh + 2.0)
+					dust_vel = Vector3.ZERO
+					next_cd = 0.22
+			elif is_walker:
+				if spd_vox >= 1.0 and anim_step != prev_anim_step:
+					triggered = true
+					base_cnt = 3
+					dust_vel = Vector3(-vx_vox * 0.15, -vy_vox * 0.15, 0.0)
+					next_cd = 0.18
+			elif dv_vox >= 10.0 or (spd_vox >= 14.0 and dust_cd <= 0.0):
+				triggered = true
+				base_cnt = 4 if dv_vox >= 10.0 else 2
+				next_cd = 0.16
+
+			if triggered:
+				if not sim.is_world_visible_q10(0, ux_q10, uy_q10):
+					_v157_fx_telemetry["fow_blocked_fx"] = int(_v157_fx_telemetry["fow_blocked_fx"]) + 1
+					dust_cd = next_cd
+				else:
+					var soil: Dictionary = atmosphere.sample_soil_dust_profile(terrain, sim, p3.x, p3.y)
+					if bool(soil["suppressed"]):
+						_v157_fx_telemetry["road_dust_suppressed"] = int(_v157_fx_telemetry["road_dust_suppressed"]) + 1
+						dust_cd = next_cd
+					elif dust_budget_left > 0:
+						var cnt: int = base_cnt
+						if int(u.get("cargo_i64", 0)) > 0:
+							cnt = maxi(cnt, int(ceil(float(cnt) * 1.25)))
+						cnt = mini(cnt, dust_budget_left)
+						env.call("spawn_particles", {
+							"count": cnt,
+							"pos_vs": dust_pos,
+							"vel_vs": dust_vel,
+							"speed": float(soil["speed"]),
+							"spread_z": float(soil["spread_z"]),
+							"life": float(soil["life"]),
+							"size": int(soil["size"]),
+							"buoyant_smoke": true,
+							"color": soil["color"],
+						})
+						dust_budget_left -= cnt
+						_v157_fx_telemetry["soil_dust_spawned"] = int(_v157_fx_telemetry["soil_dust_spawned"]) + cnt
+						dust_cd = next_cd
+
+		prev["alive"] = alive_now
+		prev["asset_id"] = aid_u
+		prev["is_static_building"] = is_bld
+		prev["x_q10"] = ux_q10
+		prev["y_q10"] = uy_q10
+		prev["z_q10"] = uz_q10
+		prev["vx_vox"] = vx_vox
+		prev["vy_vox"] = vy_vox
+		prev["anim_step"] = anim_step
+		prev["dust_cd"] = dust_cd
+		_prev_unit_vis_state[uid_i] = prev
+	_prev_fx_sim_tick = int(sim.sim_tick)
 
 
 func _process(delta: float) -> void:
 	if rig == null or sim == null:
 		return
 	var inv_q10: float = 1.0 / 1024.0
+	var dt_clamped: float = minf(delta, 0.05)
+	var icon_melt_raw: Variant = rig.batch.get("icon_melt_u") if (rig != null and rig.batch != null) else 0.0
+	var icon_melt_u: float = float(icon_melt_raw) if icon_melt_raw != null else 0.0
 	_last_entities = sim.build_batch_entities()
 	if asset_loader != null:
 		asset_loader.call("update_tech_staging", sim)
@@ -1183,78 +1532,105 @@ func _process(delta: float) -> void:
 				ent["base_asset_id"] = ent["asset_id"]
 				ent["asset_id"] = "__destr_" + cid_r
 
-	# Push FOW-tagged continuous tread/downdraft emitters strictly on render thread (data-driven via part_rig)
+	# Push FOW-tagged continuous tread/wake/downdraft emitters strictly on render thread (data-driven via part_rig)
 	if env != null and sim.faction_db != null:
 		for u in sim.units:
 			if not bool(u["alive"]) or bool(u["is_static_building"]):
 				continue
 			var team_s: String = str(u["team"])
-			if int(u["faction"]) != 0 and not sim.is_world_visible_q10(0, int(u["x_q10"]), int(u["y_q10"])):
+			var ux_q10: int = int(u["x_q10"])
+			var uy_q10: int = int(u["y_q10"])
+			if int(u["faction"]) != 0 and not sim.is_world_visible_q10(0, ux_q10, uy_q10):
+				_v157_fx_telemetry["fow_blocked_fx"] = int(_v157_fx_telemetry["fow_blocked_fx"]) + 1
 				continue
-			var rig_e: Dictionary = sim.faction_db.get_part_rig(str(u["asset_id"]))
+			var aid_e: String = str(u["asset_id"])
+			var rig_e: Dictionary = sim.faction_db.get_part_rig(aid_e)
 			if not rig_e.has("env_emitter_type"):
 				continue
 			var etype: int = int(rig_e["env_emitter_type"])
 			var erad: float = float(int(rig_e.get("env_emitter_radius_q10", 9216))) * inv_q10
-			var p3 := Vector3(float(int(u["x_q10"])) * inv_q10, float(int(u["y_q10"])) * inv_q10, float(int(u["z_q10"])) * inv_q10)
+			var htw: float = float(rig_e.get("half_track_w", 9.0))
+			var vx_q10: int = int(u["vx_q10"])
+			var vy_q10: int = int(u["vy_q10"])
+			var p3 := Vector3(float(ux_q10) * inv_q10, float(uy_q10) * inv_q10, float(int(u["z_q10"])) * inv_q10)
 			if etype == 2:
 				env.call("push_emitter", {
 					"id": str(u["id"]) + "_dw", "pos_vs": Vector3(p3.x, p3.y, 0.0),
 					"radius": erad, "dir_xy": Vector2.ZERO, "strength": 1.0, "type": 2, "fow_team": team_s,
 				})
-			elif etype == 0 and (int(u["vx_q10"]) != 0 or int(u["vy_q10"]) != 0) and int(u["layer_id"]) == 0:
+			elif etype == 1 and (vx_q10 != 0 or vy_q10 != 0) and int(u["layer_id"]) == 0:
+				var dir_wk := Vector2(float(vx_q10), float(vy_q10)).normalized()
+				var spd_vox_wk: float = Vector2(float(vx_q10), float(vy_q10)).length() * (60.0 / 1024.0)
+				var max_spd_wk: float = maxf(1.0, float(int(u.get("speed_q10", 32768))) * inv_q10)
+				var spd_norm: float = clampf(spd_vox_wk / max_spd_wk, 0.0, 1.0)
+				env.call("push_emitter", {
+					"id": str(u["id"]) + "_wk", "pos_vs": p3,
+					"radius": erad, "dir_xy": dir_wk,
+					"strength": clampf(spd_norm, 0.45, 1.0), "type": 1, "fow_team": team_s,
+				})
+				_v157_fx_telemetry["wake_emitters_pushed"] = int(_v157_fx_telemetry["wake_emitters_pushed"]) + 1
+			elif etype == 0 and (vx_q10 != 0 or vy_q10 != 0) and int(u["layer_id"]) == 0:
+				var dir_tr := Vector2(float(vx_q10), float(vy_q10)).normalized()
 				env.call("push_emitter", {
 					"id": str(u["id"]) + "_tr", "pos_vs": p3,
-					"radius": erad, "dir_xy": Vector2(float(int(u["vx_q10"])), float(int(u["vy_q10"]))).normalized(),
-					"strength": 1.0, "type": 0, "fow_team": team_s,
+					"radius": erad, "dir_xy": dir_tr,
+					"strength": 1.0, "type": 0, "half_track_w": htw, "fow_team": team_s,
 				})
+				_v157_fx_telemetry["tread_emitters_pushed"] = int(_v157_fx_telemetry["tread_emitters_pushed"]) + 1
+				(_v157_fx_telemetry["last_half_track_w_by_asset"] as Dictionary)[aid_e] = htw
 
 	# Drain one-way VFX, carve, env, and audio queues strictly inside `_process()`!
 	var vfx_dir = rig.get_vfx_director() if rig.has_method("get_vfx_director") else null
 	for ev in sim.drain_pending_vfx_events():
 		var kind: String = str(ev.get("kind", ""))
-		if kind == "fire" and vfx_dir != null:
+		if kind == "fire" and (vfx_dir != null or light_pool != null):
 			var snap: Dictionary = ev["shooter_snapshot"]
 			var aid_s: String = str(snap.get("asset_id", ""))
 			_ensure_asset_registered(aid_s)
 			var sock: Dictionary = rig.batch.get_socket_world_vs(aid_s, snap, str(ev.get("socket_id", "muzzle_0")))
 			var start_vs: Vector3 = sock.get("world_pos_vs", snap.get("pos_vs", Vector3.ZERO))
 			var end_vs := Vector3(float(int(ev["end_x_q10"])) * inv_q10, float(int(ev["end_y_q10"])) * inv_q10, float(int(ev["end_z_q10"])) * inv_q10)
-			vfx_dir.call("spawn_muzzle_flash", start_vs, Color(1.0, 0.84, 0.44), 6.0, 2.0, 0.08)
-			vfx_dir.call("spawn_beam", start_vs, end_vs, Color(0.28, 0.92, 1.0) if int(ev["faction"]) == 0 else Color(1.0, 0.36, 0.22), 2.4, 2.2, 0.14, 12.0)
+			if vfx_dir != null:
+				vfx_dir.call("spawn_muzzle_flash", start_vs, Color(1.0, 0.84, 0.44), 6.0, 2.0, 0.08)
+				vfx_dir.call("spawn_beam", start_vs, end_vs, Color(0.28, 0.92, 1.0) if int(ev["faction"]) == 0 else Color(1.0, 0.36, 0.22), 2.4, 2.2, 0.14, 12.0)
+			if light_pool != null and sim.is_world_visible_q10(0, int(round(start_vs.x * 1024.0)), int(round(start_vs.y * 1024.0))):
+				light_pool.push_preset("muzzle_flash", start_vs + Vector3(0.0, 0.0, 2.0))
 		elif kind == "shockwave":
 			var sx_q10: int = int(ev["x_q10"]); var sy_q10: int = int(ev["y_q10"])
 			if sim.is_world_visible_q10(0, sx_q10, sy_q10):
 				var p_sw := Vector3(float(sx_q10) * inv_q10, float(sy_q10) * inv_q10, float(int(ev["z_q10"])) * inv_q10)
 				if vfx_dir != null:
 					vfx_dir.call("spawn_shockwave", p_sw, float(int(ev["radius_q10"])) * inv_q10, Color(1.0, 0.65, 0.26), 0.24, 1.5, 0.36)
-				_transient_lights.append({
-					"pos_vs": p_sw + Vector3(0.0, 0.0, 8.0),
-					"color": Vector3(1.0, 0.62, 0.24),
-					"intensity": 1.6,
-					"radius": _clamp_light_radius_to_fow(p_sw, 36.0),
-					"ttl": 0.24,
-				})
-		elif kind == "projectile_trail" and vfx_dir != null:
+				if light_pool != null:
+					light_pool.push_preset("artillery_blast", p_sw + Vector3(0.0, 0.0, 8.0), {"radius": maxf(44.0, float(int(ev["radius_q10"])) * inv_q10 * 1.4)})
+		elif kind == "projectile_trail":
 			var px_q10: int = int(ev["x_q10"]); var py_q10: int = int(ev["y_q10"])
-			if int(ev.get("faction", 0)) == 0 or sim.is_world_visible_q10(0, px_q10, py_q10):
+			var proj_vis: bool = sim.is_world_visible_q10(0, px_q10, py_q10)
+			if int(ev.get("faction", 0)) == 0 or proj_vis:
 				var p_cur := Vector3(float(px_q10) * inv_q10, float(py_q10) * inv_q10, float(int(ev["z_q10"])) * inv_q10)
-				var p_prev := Vector3(float(int(ev["prev_x_q10"])) * inv_q10, float(int(ev["prev_y_q10"])) * inv_q10, float(int(ev["prev_z_q10"])) * inv_q10)
-				var p_col := Color(1.0, 0.72, 0.24) if int(ev.get("proj_kind", 1)) == 1 else Color(0.92, 0.96, 1.0)
-				vfx_dir.call("spawn_beam", p_prev, p_cur, p_col, 2.0, 2.0, 0.09, 6.0)
-		elif kind in ["emp_pulse", "overcharge", "repair_pulse", "smoke_screen"] and vfx_dir != null:
+				if vfx_dir != null:
+					var p_prev := Vector3(float(int(ev["prev_x_q10"])) * inv_q10, float(int(ev["prev_y_q10"])) * inv_q10, float(int(ev["prev_z_q10"])) * inv_q10)
+					var p_col := Color(1.0, 0.72, 0.24) if int(ev.get("proj_kind", 1)) == 1 else Color(0.92, 0.96, 1.0)
+					vfx_dir.call("spawn_beam", p_prev, p_cur, p_col, 2.0, 2.0, 0.09, 6.0)
+				if light_pool != null and proj_vis:
+					light_pool.push_preset("projectile_glow", p_cur, {"color": Vector3(1.0, 0.72, 0.24) if int(ev.get("proj_kind", 1)) == 1 else Vector3(0.85, 0.92, 1.0), "dedup_key": "proj_%d_%d" % [int(ev.get("faction", 0)), int(ev.get("proj_kind", 1))]})
+		elif kind in ["emp_pulse", "overcharge", "repair_pulse", "smoke_screen"]:
 			var ax_q10: int = int(ev["x_q10"]); var ay_q10: int = int(ev["y_q10"])
-			if int(ev.get("faction", 0)) == 0 or sim.is_world_visible_q10(0, ax_q10, ay_q10):
+			var ab_vis: bool = sim.is_world_visible_q10(0, ax_q10, ay_q10)
+			if int(ev.get("faction", 0)) == 0 or ab_vis:
 				var p_ab := Vector3(float(ax_q10) * inv_q10, float(ay_q10) * inv_q10, float(int(ev["z_q10"])) * inv_q10)
 				var rad_ab: float = float(int(ev.get("radius_q10", 65536))) * inv_q10
-				if kind == "smoke_screen":
-					vfx_dir.call("spawn_smoke_plume", p_ab, rad_ab, Color(0.46, 0.49, 0.54), 1.6, 0.76)
-				elif kind == "emp_pulse":
-					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.26, 0.84, 1.0), 1.8, 0.45, 11.0)
-				elif kind == "overcharge":
-					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(1.0, 0.76, 0.22), 1.7, 0.40, 10.0)
-				else:
-					vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.28, 0.96, 0.56), 1.5, 0.42, 8.0)
+				if vfx_dir != null:
+					if kind == "smoke_screen":
+						vfx_dir.call("spawn_smoke_plume", p_ab, rad_ab, Color(0.46, 0.49, 0.54), 1.6, 0.76)
+					elif kind == "emp_pulse":
+						vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.26, 0.84, 1.0), 1.8, 0.45, 11.0)
+					elif kind == "overcharge":
+						vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(1.0, 0.76, 0.22), 1.7, 0.40, 10.0)
+					else:
+						vfx_dir.call("spawn_shield_pulse", p_ab, rad_ab, Color(0.28, 0.96, 0.56), 1.5, 0.42, 8.0)
+				if light_pool != null and kind != "smoke_screen" and ab_vis:
+					light_pool.push_preset(kind, p_ab + Vector3(0.0, 0.0, 10.0), {"radius": clampf(rad_ab, 36.0, 68.0)})
 
 	for cev in sim.drain_pending_carve_events():
 		var cid: String = str(cev["entity_id"])
@@ -1269,6 +1645,7 @@ func _process(delta: float) -> void:
 			var ek: String = str(eev["kind"])
 			var ex_q10: int = int(eev["x_q10"]); var ey_q10: int = int(eev["y_q10"])
 			if int(eev.get("faction", 0)) != 0 and not sim.is_world_visible_q10(0, ex_q10, ey_q10):
+				_v157_fx_telemetry["fow_blocked_fx"] = int(_v157_fx_telemetry["fow_blocked_fx"]) + 1
 				continue
 			var ep := Vector3(float(ex_q10) * inv_q10, float(ey_q10) * inv_q10, float(sim.flow.sample_terrain_z_q10(ex_q10, ey_q10)) * inv_q10)
 			if ek == "crater_scorch":
@@ -1279,6 +1656,17 @@ func _process(delta: float) -> void:
 				})
 				if sim.is_world_visible_q10(0, ex_q10, ey_q10):
 					env.call("spawn_particles", {"count": 14, "pos_vs": ep + Vector3(0, 0, 3), "speed": 32.0, "spread_z": 30.0, "life": 1.0, "size": 2, "emissive_spark": true, "color": Color(1.0, 0.72, 0.24)})
+					var c_soil_col := Color(0.55, 0.46, 0.34)
+					if atmosphere != null:
+						var c_soil: Dictionary = atmosphere.sample_soil_dust_profile(terrain, sim, ep.x, ep.y)
+						c_soil_col = c_soil.get("color", c_soil_col)
+					env.call("spawn_particles", {
+						"count": 14, "pos_vs": ep + Vector3(0.0, 0.0, 2.5),
+						"speed": 38.0, "spread_z": 36.0, "life": 1.3, "size": 1,
+						"buoyant_smoke": false, "emissive_spark": false, "color": c_soil_col,
+					})
+				else:
+					_v157_fx_telemetry["fow_blocked_fx"] = int(_v157_fx_telemetry["fow_blocked_fx"]) + 1
 			elif ek == "tank_wreck":
 				if env.has_method("spawn_detached_part"):
 					var wreck_aid: String = str(eev.get("asset_id", "grizzly"))
@@ -1321,21 +1709,20 @@ func _process(delta: float) -> void:
 			"quat_vs": Quaternion.IDENTITY, "scale": 0.65, "blueprint_mode": "valid" if all_ok else "invalid",
 		})
 
-	# Step transient FOW-clamped blast lights
-	var active_l: Array[Dictionary] = []
-	var frame_lights: Array = []
-	for tl in _transient_lights:
-		tl["ttl"] = float(tl["ttl"]) - delta
-		if float(tl["ttl"]) > 0.0:
-			active_l.append(tl)
-			frame_lights.append({"pos_vs": tl["pos_vs"], "color": tl["color"], "intensity": float(tl["intensity"]) * clampf(float(tl["ttl"]) / 0.24, 0.0, 1.0), "radius": tl["radius"]})
-	_transient_lights = active_l
-	var frame_lighting: Dictionary = lighting.duplicate(false)
-	if not frame_lights.is_empty():
-		frame_lighting["point_lights"] = frame_lights
+	_step_unit_dust_and_deaths(dt_clamped, icon_melt_u, inv_q10)
+	_step_tiered_damage_vfx(dt_clamped, icon_melt_u, inv_q10)
+	_apply_visual_secondary_kinematics(dt_clamped, inv_q10)
 
+	# Step priority hero shadow light pool (FOW-gated, OPRT-safe at 9/9 zoom)
+	var frame_lighting: Dictionary = lighting.duplicate(false)
+	if light_pool != null:
+		var frame_lights: Array[Dictionary] = light_pool.step_and_build(dt_clamped, _cam_center, sim, fow, icon_melt_u)
+		if not frame_lights.is_empty():
+			frame_lighting["point_lights"] = frame_lights
+	if atmosphere != null:
+		atmosphere.step_weather_and_mist(dt_clamped, _cam_center, terrain, sim, env, icon_melt_u, frame_lighting)
 	rig.set_ground_decals(sim.build_ground_decals())
-	rig.render_frame(_last_entities, frame_lighting, minf(delta, 0.05))
+	rig.render_frame(_last_entities, frame_lighting, dt_clamped)
 
 	# Sync HUD bars strictly with the visible entity set (including 4-inner-corner revealed factories!)
 	var vis_ents: Array = rig._filter_fow_entities(_last_entities) if rig.has_method("_filter_fow_entities") else _last_entities
@@ -1543,3 +1930,5 @@ func _exit_tree() -> void:
 	terrain = null
 	fow = null
 	lobby = null
+	atmosphere = null
+	light_pool = null
