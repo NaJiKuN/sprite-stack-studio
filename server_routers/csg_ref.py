@@ -118,8 +118,15 @@ def _render_preview_png_b64(parts: list[engine_csg.CompiledCsgPart], canonical_d
 
 @router.post("/csg/build")
 async def api_v2_csg_build(request: Request) -> dict[str, Any]:
+    body, files = await parse_json_or_form(request)
+    try:
+        return await _handle_csg_build(body)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_csg_build(body: dict[str, Any]) -> dict[str, Any]:
     t0 = time.perf_counter()
-    body, _ = await parse_json_or_form(request)
 
     body_plan = body.get("body_plan")
     raw_spec = body.get("spec") if body.get("spec") is not None else body.get("csg_spec")
@@ -571,8 +578,15 @@ async def _handle_validate_asset(fields: dict[str, Any], files: dict[str, Any]) 
 
 @router.post("/ply/build")
 async def api_v2_ply_build(request: Request) -> dict[str, Any]:
+    body, files = await parse_json_or_form(request)
+    try:
+        return await _handle_ply_build(body)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_ply_build(body: dict[str, Any]) -> dict[str, Any]:
     t0 = time.perf_counter()
-    body, _ = await parse_json_or_form(request)
 
     raw_spec = body.get("spec") if body.get("spec") is not None else body.get("ply_spec")
     if raw_spec is not None:

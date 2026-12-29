@@ -26,6 +26,8 @@ extends Node2D
 
 @export_range(0.25, 3.0, 0.05) var z_scale: float = 1.0:
 	set(value):
+		if not is_finite(value):
+			value = 1.0
 		var nv: float = clampf(value, 0.25, 3.0)
 		if is_equal_approx(z_scale, nv):
 			return

@@ -91,7 +91,14 @@ _BIOME_ALIASES: dict[str, str] = {
 
 @router.post("/maps/generate")
 async def api_v2_maps_generate(request: Request) -> dict[str, Any]:
-    body, _ = await parse_json_or_form(request)
+    body, files = await parse_json_or_form(request)
+    try:
+        return await _handle_maps_generate(body)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_maps_generate(body: dict[str, Any]) -> dict[str, Any]:
     raw_biome = str(body.get("biome", "temperate")).strip().lower()
     biome = _BIOME_ALIASES.get(raw_biome, raw_biome)
     if biome not in engine_map.BIOME_CONFIGS:
@@ -408,7 +415,14 @@ def _validate_sim_probe_request(body: dict[str, Any]) -> tuple[list[str], str, i
 
 @router.post("/sim/probe")
 async def api_v2_sim_probe(request: Request) -> dict[str, Any]:
-    body, _ = await parse_json_or_form(request)
+    body, files = await parse_json_or_form(request)
+    try:
+        return await _handle_sim_probe(body)
+    finally:
+        await close_uploads(files)
+
+
+async def _handle_sim_probe(body: dict[str, Any]) -> dict[str, Any]:
     factions, godot_map_res, ticks, seed, timeout_sec = _validate_sim_probe_request(body)
 
     godot_bin = shutil.which("godot")

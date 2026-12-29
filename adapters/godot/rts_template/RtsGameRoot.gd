@@ -261,6 +261,7 @@ func toggle_lobby() -> void:
 		_dragging_box = false
 		_panning = false
 		if hud != null:
+			hud._mm_dragging = false
 			hud.show_box_select = false
 		queue_redraw()
 		lobby.open_lobby(list_saved_replays())
@@ -397,6 +398,8 @@ func rebuild_match_rig(new_factions: Array, new_map_path: String = "", extra_mat
 	_replay_target_tick = 0
 	_last_entities.clear()
 	_transient_lights.clear()
+	_last_snapshot_bytes = PackedByteArray()
+	_last_journal_bytes = PackedByteArray()
 	if hud != null:
 		hud.set_build_mode(false)
 		hud.rebind_rig(null, null)
@@ -962,6 +965,13 @@ func play_saved_replay(stem: String) -> Dictionary:
 	# Disable live AI emission BEFORE rebuilding & entering strict replay mode
 	set_autopilot_enabled(false)
 	rebuild_match_rig(f_arr, map_p, init_cfg)
+	_build_mode = false
+	_dragging_box = false
+	_panning = false
+	_pending_order_mode = ""
+	if hud != null:
+		hud._mm_dragging = false
+		hud.show_box_select = false
 	if sim.journal == null:
 		sim.journal = _RtsCommandJournal.new()
 	sim.journal.clear()
@@ -1344,9 +1354,12 @@ func _process(delta: float) -> void:
 
 	if debug_overlay != null and debug_overlay.visible:
 		var ai_arr: Array = sim.get("ai_factions") if sim.get("ai_factions") is Array else []
-		var p0_ph: int = int(ai_arr[0].get("phase")) if ai_arr.size() >= 1 and ai_arr[0] != null else 0
-		var p1_ph: int = int(ai_arr[1].get("phase")) if ai_arr.size() >= 2 and ai_arr[1] != null else 0
-		debug_overlay.set_runtime_status(autopilot_enabled, PackedInt32Array([p0_ph, p1_ph]))
+		var phases := PackedInt32Array()
+		var nf_dbg: int = maxi(ai_arr.size(), int(sim.get("num_factions")))
+		for fi in range(nf_dbg):
+			var ph: int = int(ai_arr[fi].get("phase")) if fi < ai_arr.size() and ai_arr[fi] != null else 0
+			phases.append(ph)
+		debug_overlay.set_runtime_status(autopilot_enabled, phases)
 		debug_overlay.queue_redraw()
 
 
@@ -1371,6 +1384,13 @@ func _unhandled_input(event: InputEvent) -> void:
 				restore_snapshot_bytes(_last_snapshot_bytes)
 			return
 		if sim.replay_mode:
+			if ke.keycode == KEY_ESCAPE:
+				sim.set_replay_mode(false)
+				_replay_target_tick = 0
+				_pending_order_mode = ""
+				if hud != null:
+					hud.update_hud_state(sim, autopilot_enabled, _replay_target_tick)
+					hud.update_hud_units(hud._hud_units, sim.get_victory_state())
 			return
 		if ke.keycode == KEY_B:
 			_build_mode = not _build_mode

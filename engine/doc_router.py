@@ -50,9 +50,12 @@ def _extract_heading_section(
     Fenced code blocks (` ``` ` / `~~~`) are tracked so `#` comments inside code are never treated as headings.
     """
     if not path.is_file():
-        return [f"[missing doc: {path.name}]"]
+        raise FileNotFoundError(f"Documentation file not found: {path}")
 
-    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Documentation file is not valid UTF-8: {path}: {exc}") from exc
     in_fence = False
     fence_char = ""
     fence_len = 0
@@ -214,8 +217,11 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
     if t in ("skill", "stacking"):
         source = "skills/voxelstack-sprite-stacking/SKILL.md"
         if not skill_doc.is_file():
-            raise FileNotFoundError(f"SKILL.md not found: {skill_doc}")
-        text = skill_doc.read_text(encoding="utf-8").strip()
+            raise FileNotFoundError(f"Documentation file not found: {skill_doc}")
+        try:
+            text = skill_doc.read_text(encoding="utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Documentation file is not valid UTF-8: {skill_doc}: {exc}") from exc
     elif t == "ply":
         source = "dynamic:engine.ply_dsl"
         lines = [

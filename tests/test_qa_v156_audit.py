@@ -85,9 +85,18 @@ class TestQaV156Audit(unittest.TestCase):
                     marker = 'lightBtn.addEventListener("click"'
                     start = js.find(marker)
                     self.assertNotEqual(start, -1, f"Missing lightBtn click handler in {mode}")
-                    end = js.find("});", start)
+                    end = js.find(");", start)
                     self.assertNotEqual(end, -1, f"Unterminated lightBtn click handler in {mode}")
-                    handler_body = js[start : end + 3]
+                    handler_reg = js[start : end + 2]
+                    if "onLightClick" in handler_reg:
+                        fn_marker = "const onLightClick ="
+                        fn_start = js.find(fn_marker)
+                        self.assertNotEqual(fn_start, -1, f"Missing onLightClick definition in {mode}")
+                        fn_end = js.find("};", fn_start)
+                        self.assertNotEqual(fn_end, -1, f"Unterminated onLightClick definition in {mode}")
+                        handler_body = js[fn_start : fn_end + 2]
+                    else:
+                        handler_body = handler_reg
                     self.assertIn("renderOnce", handler_body, f"{mode} lightBtn click handler must call renderOnce")
 
                     js_path = tmp_dir / f"viewer_{mode}.js"
@@ -904,6 +913,200 @@ class TestQaV156Audit(unittest.TestCase):
                     self.assertIn("setCursorLight(enabled, x, y, color, intensity)", js)
                     self.assertIn('window.VoxelViewer.setCursorLight(msg.value', js)
                     js_path = tmp_dir / f"viewer_p5_{mode}.js"
+                    js_path.write_text(js, encoding="utf-8")
+                    res = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f"node --check failed for {mode}: {res.stderr}")
+
+    def test_pass6_roster_builder_rejects_malformed_factions(self) -> None:
+        from engine.roster_builder import ROSTER_SCHEMA, _check_rival_oklab_separation, build_faction_roster
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            out_dir = tmp_dir / "out"
+            mpath = tmp_dir / "roster.json"
+
+            for label, bad_factions in (
+                ("dict_factions", {"v": {"assets": []}}),
+                ("string_factions", "vanguard"),
+                ("list_with_str", ["vanguard"]),
+                ("list_with_int", [123]),
+            ):
+                with self.subTest(case=label):
+                    mpath.write_text(json.dumps({
+                        "schema": ROSTER_SCHEMA,
+                        "factions": bad_factions,
+                        "units": [],
+                    }), encoding="utf-8")
+                    rep = build_faction_roster(mpath, out_dir=out_dir, force=True)
+                    self.assertFalse(rep["ok"], f"Expected ok=False for {label}")
+                    self.assertGreater(len(rep["errors"]), 0)
+                    pairs, errs = _check_rival_oklab_separation(bad_factions)  # type: ignore[arg-type]
+                    self.assertEqual(pairs, [])
+                    self.assertGreater(len(errs), 0)
+
+    def test_pass6_float_to_q10_rejects_nonfinite_bool_and_int64_overflow(self) -> None:
+        from engine.map_builder import float_to_q10
+
+        self.assertEqual(float_to_q10(0.0), 0)
+        self.assertEqual(float_to_q10(1.5), 1536)
+        self.assertEqual(float_to_q10(-1.5), -1536)
+
+        for bad_val in (
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            True,
+            False,
+            1e20,
+            -1e20,
+            1e308,
+        ):
+            with self.subTest(val=bad_val):
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for float_to_q10({bad_val!r})"):
+                    float_to_q10(bad_val)  # type: ignore[arg-type]
+
+    def test_pass6_doc_router_missing_and_non_utf8_consistent(self) -> None:
+        from engine.doc_router import resolve_doc_route
+
+        file_topics = ("skill", "stacking", "csg", "aseprite", "map", "roster", "vfx", "spritesheet")
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_root = pathlib.Path(tmp) / "empty"
+            empty_root.mkdir()
+            for topic in file_topics:
+                with self.subTest(missing_topic=topic):
+                    with self.assertRaises(FileNotFoundError, msg=f"Expected FileNotFoundError for missing {topic}"):
+                        resolve_doc_route(topic, empty_root)
+
+            bad_root = pathlib.Path(tmp) / "bad_utf8"
+            (bad_root / "docs").mkdir(parents=True)
+            (bad_root / "adapters" / "godot").mkdir(parents=True)
+            (bad_root / "skills" / "voxelstack-sprite-stacking").mkdir(parents=True)
+            for rel in (
+                "README.md",
+                "docs/AI_MODEL_BUILDER_CONTRACT.md",
+                "adapters/godot/README_GODOT4.md",
+                "skills/voxelstack-sprite-stacking/SKILL.md",
+            ):
+                (bad_root / rel).write_bytes(b"\xff\xfe\x80invalid")
+            for topic in file_topics:
+                with self.subTest(non_utf8_topic=topic):
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for non-UTF-8 {topic}"):
+                        resolve_doc_route(topic, bad_root)
+
+    def test_pass6_voxel_gl_runtime_dispose_and_context_loss(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to test runtime/voxel_gl_runtime.js")
+        runtime_url = (ROOT / "runtime" / "voxel_gl_runtime.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ VoxelGLRenderer }} from {json.dumps(runtime_url)};
+
+const listeners = new Map();
+const deleted = {{ tex: 0, buf: 0, vao: 0, prog: 0, fbo: 0 }};
+let contextLost = false;
+const gl = {{
+  getExtension: () => null,
+  isContextLost: () => contextLost,
+  deleteTexture: () => {{ deleted.tex++; }},
+  deleteBuffer: () => {{ deleted.buf++; }},
+  deleteVertexArray: () => {{ deleted.vao++; }},
+  deleteProgram: () => {{ deleted.prog++; }},
+  deleteFramebuffer: () => {{ deleted.fbo++; }},
+}};
+const canvas = {{
+  width: 64,
+  height: 64,
+  getContext: () => gl,
+  addEventListener: (k, fn) => listeners.set(k, fn),
+  removeEventListener: (k, fn) => {{ if (listeners.get(k) === fn) listeners.delete(k); }},
+}};
+
+const r = new VoxelGLRenderer(canvas);
+assert.equal(typeof r.dispose, "function");
+assert.ok(listeners.has("webglcontextlost"));
+assert.ok(listeners.has("webglcontextrestored"));
+
+r.ready = true;
+r._oklabTex = {{}};
+r._buffers = {{ q: {{}} }};
+r._vaos = {{ v: {{}} }};
+r._programs = {{ p: {{}} }};
+r._shadowFbo = {{ fbo: {{}}, tex: {{}} }};
+
+// Context loss pauses renderFrame without throwing
+let prevented = false;
+contextLost = true;
+listeners.get("webglcontextlost")({{ preventDefault: () => {{ prevented = true; }} }});
+assert.equal(prevented, true);
+assert.equal(r.ready, false);
+r.renderFrame({{ entities: [], camera: {{}}, lighting: {{}}, options: {{}} }});
+
+// Restore & dispose cleanly (idempotent)
+contextLost = false;
+listeners.get("webglcontextrestored")();
+r.dispose();
+assert.equal(listeners.size, 0);
+assert.equal(r.gl, null);
+assert.equal(deleted.tex, 2);
+assert.equal(deleted.buf, 1);
+assert.equal(deleted.vao, 1);
+assert.equal(deleted.prog, 1);
+assert.equal(deleted.fbo, 1);
+r.dispose(); // second call must be a no-op
+assert.equal(deleted.tex, 2);
+r.renderFrame({{ entities: [], camera: {{}}, lighting: {{}}, options: {{}} }});
+"""
+        res = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"voxel_gl_runtime lifecycle test failed:\n{res.stderr}")
+
+    def test_pass6_html_exporter_lifecycle_clamp_and_rle_bounds(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to check exported HTML viewer scripts")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            for mode in ("webgl2", "canvas2d"):
+                with self.subTest(mode=mode):
+                    out_html = tmp_dir / f"viewer_p6_{mode}.html"
+                    export_vsvox_single_html(SAMPLE_VSVOX, out_html, mode=mode)
+                    scripts = SCRIPT_RE.findall(out_html.read_text(encoding="utf-8"))
+                    self.assertEqual(len(scripts), 1)
+                    js = scripts[0]
+
+                    self.assertIn("try {", js)
+                    self.assertIn("catch (err)", js)
+                    self.assertIn("dispose() {", js)
+                    self.assertIn("cancelAnimationFrame(rafId)", js)
+                    self.assertIn('"pointercancel"', js)
+                    self.assertIn("Math.max(0, Math.min(1, Number(c)))", js)
+                    if mode == "webgl2":
+                        self.assertIn('"webglcontextlost"', js)
+                        self.assertIn('"webglcontextrestored"', js)
+                        self.assertIn("renderer.dispose()", js)
+                    else:
+                        self.assertIn("state.cursorLightX = Number(x)", js)
+                        self.assertIn("state.cursorLightY = Number(y)", js)
+                        self.assertIn("state.cursorLightColor =", js)
+                        self.assertIn("state.cursorLightIntensity =", js)
+                        self.assertIn("Truncated RLE stream", js)
+                        self.assertIn("RLE run out of bounds", js)
+
+                        # Execute extracted decodeRleFrames in Node against truncated & OOB buffers
+                        fn_start = js.find("function decodeRleFrames(")
+                        self.assertNotEqual(fn_start, -1)
+                        fn_end = js.find("\nfunction bakeSpanSprite(", fn_start)
+                        self.assertNotEqual(fn_end, -1)
+                        rle_fn_js = js[fn_start:fn_end]
+                        check_script = (
+                            rle_fn_js
+                            + "\nconst assert = require('node:assert/strict');"
+                            + "\nassert.throws(() => decodeRleFrames('', 4, 4, 2, 1), /Truncated RLE/);"
+                            + "\nassert.throws(() => decodeRleFrames(Buffer.from([5, 0, 0, 0]).toString('base64'), 4, 4, 1, 1), /Truncated RLE runs/);"
+                            + "\nassert.throws(() => decodeRleFrames(Buffer.from([1, 0, 0, 3, 4, 1]).toString('base64'), 4, 4, 1, 1), /out of bounds/);"
+                        )
+                        r_node = subprocess.run([node_bin, "-e", check_script], capture_output=True, text=True)
+                        self.assertEqual(r_node.returncode, 0, f"decodeRleFrames bounds test failed:\n{r_node.stderr}")
+
+                    js_path = tmp_dir / f"viewer_p6_{mode}.js"
                     js_path.write_text(js, encoding="utf-8")
                     res = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
                     self.assertEqual(res.returncode, 0, f"node --check failed for {mode}: {res.stderr}")

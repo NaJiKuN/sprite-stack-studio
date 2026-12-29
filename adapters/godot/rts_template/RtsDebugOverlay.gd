@@ -48,7 +48,7 @@ func bind_context(p_rig: Control, p_sim: RefCounted, p_audio: Node = null) -> vo
 
 func set_runtime_status(p_autopilot: bool, p_ai_phases: PackedInt32Array = PackedInt32Array()) -> void:
 	autopilot_enabled = p_autopilot
-	if p_ai_phases.size() >= 2:
+	if not p_ai_phases.is_empty():
 		ai_phases = p_ai_phases
 	if visible and is_layer_active(LAYER_METRICS):
 		queue_redraw()
@@ -347,7 +347,8 @@ func _draw_acl_layer(flow: RefCounted, cw: int, cd: int, cell_h: PackedInt32Arra
 
 
 func _draw_metrics_panel(_flow: RefCounted, vp_sz: Vector2, font: Font) -> void:
-	var panel_w: float = 290.0
+	var nf: int = maxi(2, int(sim.get("num_factions")))
+	var panel_w: float = 290.0 if nf <= 2 else 340.0
 	var panel_h: float = 132.0
 	var rect := Rect2(vp_sz.x - panel_w - 14.0, 12.0, panel_w, panel_h)
 	draw_rect(rect, Color(0.05, 0.07, 0.11, 0.84), true)
@@ -358,19 +359,25 @@ func _draw_metrics_panel(_flow: RefCounted, vp_sz: Vector2, font: Font) -> void:
 	var tick_i: int = int(sim.get("sim_tick"))
 	var hash_i: int = int(sim.call("compute_sim_lockstep_hash")) if sim.has_method("compute_sim_lockstep_hash") else 0
 	var cred_raw = sim.get("credits_i64")
-	var c0: int = int(cred_raw[0]) if (cred_raw is PackedInt64Array or cred_raw is Array) and cred_raw.size() >= 1 else 0
-	var c1: int = int(cred_raw[1]) if (cred_raw is PackedInt64Array or cred_raw is Array) and cred_raw.size() >= 2 else 0
-	var p0_phase: int = int(ai_phases[0]) if ai_phases.size() >= 1 else 0
-	var p1_phase: int = int(ai_phases[1]) if ai_phases.size() >= 2 else 0
+	var cred_parts := PackedStringArray()
+	var phase_parts := PackedStringArray()
+	var alive_counts := PackedInt32Array()
+	alive_counts.resize(nf)
+	alive_counts.fill(0)
+	for fi in range(nf):
+		var ci: int = int(cred_raw[fi]) if (cred_raw is PackedInt64Array or cred_raw is Array) and fi < cred_raw.size() else 0
+		cred_parts.append("P%d=%d" % [fi, ci])
+		var phi: int = int(ai_phases[fi]) if fi < ai_phases.size() else 0
+		phase_parts.append(str(phi))
 
-	var alive_0: int = 0
-	var alive_1: int = 0
 	for u_raw in sim.get("units"):
 		if u_raw is Dictionary and bool(u_raw.get("alive", false)):
-			if int(u_raw.get("faction", 0)) == 0:
-				alive_0 += 1
-			else:
-				alive_1 += 1
+			var uf: int = int(u_raw.get("faction", 0))
+			if uf >= 0 and uf < nf:
+				alive_counts[uf] += 1
+	var unit_parts := PackedStringArray()
+	for fi in range(nf):
+		unit_parts.append("P%d=%d" % [fi, alive_counts[fi]])
 
 	var aud_ok: bool = audio_bus != null and is_instance_valid(audio_bus)
 	var aud_played: int = int(audio_bus.get("played_count")) if aud_ok else 0
@@ -379,9 +386,9 @@ func _draw_metrics_panel(_flow: RefCounted, vp_sz: Vector2, font: Font) -> void:
 	var lines := [
 		"DEBUG [F1-F6] | Tick: %d" % tick_i,
 		"Hash: 0x%X" % hash_i,
-		"Credits: P0=%d | P1=%d" % [c0, c1],
-		"Autopilot (F8): %s | AI=[%d, %d]" % ["ON" if autopilot_enabled else "OFF", p0_phase, p1_phase],
-		"Units: P0=%d | P1=%d" % [alive_0, alive_1],
+		"Credits: %s" % " | ".join(cred_parts),
+		"Autopilot (F8): %s | AI=[%s]" % ["ON" if autopilot_enabled else "OFF", ", ".join(phase_parts)],
+		"Units: %s" % " | ".join(unit_parts),
 		"Audio: played=%d | fow_muted=%d" % [aud_played, aud_muted],
 	]
 	for li in range(lines.size()):

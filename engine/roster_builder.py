@@ -849,10 +849,15 @@ def _parse_rgb_color(raw: Any) -> np.ndarray | None:
 
 
 def _check_rival_oklab_separation(factions: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    if not isinstance(factions, list):
+        return [], ["Roster manifest 'factions' must be a list of objects."]
     pairs: list[dict[str, Any]] = []
     errors: list[str] = []
     fac_oklab: list[tuple[str, np.ndarray]] = []
     for fac in factions:
+        if not isinstance(fac, dict):
+            errors.append("Roster faction entry must be a JSON object.")
+            continue
         fid = str(fac.get("id", "faction"))
         rgb = _parse_rgb_color(fac.get("team_color"))
         if rgb is None:
@@ -1045,7 +1050,7 @@ def _audit_matchup_phases(
     unit_budget_entries: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """Audit all pairwise `1v1` matchups + `3-FFA` across `early` (T1), `mid` (T1-2), and `late` (T1-3)."""
-    fids = [str(f.get("id", "")).strip() for f in factions if str(f.get("id", "")).strip()]
+    fids = [str(f.get("id", "")).strip() for f in factions if isinstance(f, dict) and str(f.get("id", "")).strip()]
     matchups: list[tuple[str, list[str], int]] = []
     for i in range(len(fids)):
         for j in range(i + 1, len(fids)):
@@ -1147,7 +1152,7 @@ def _emit_match_manifests(
     mm_dir = out_root / MATCH_MANIFESTS_DIRNAME
     mm_dir.mkdir(parents=True, exist_ok=True)
     fac_meta: dict[str, dict[str, Any]] = {
-        str(f.get("id", "")).strip(): f for f in factions if str(f.get("id", "")).strip()
+        str(f.get("id", "")).strip(): f for f in factions if isinstance(f, dict) and str(f.get("id", "")).strip()
     }
 
     buckets: dict[str, list[dict[str, Any]]] = {"shared": []}
@@ -1235,9 +1240,21 @@ def build_faction_roster(
 
     elev_deg = float(manifest.get("elev_deg", 42.8))
     sun_el_deg = float(manifest.get("sun_el_deg", 56.5))
-    factions = list(manifest.get("factions") or [])
     errors: list[str] = []
     warnings: list[str] = []
+    raw_factions = manifest.get("factions")
+    if raw_factions is None:
+        factions: list[dict[str, Any]] = []
+    elif not isinstance(raw_factions, list):
+        errors.append("Roster manifest 'factions' must be a list of objects.")
+        factions = []
+    else:
+        factions = []
+        for fac in raw_factions:
+            if not isinstance(fac, dict):
+                errors.append("Roster faction entry must be a JSON object.")
+                continue
+            factions.append(fac)
     raw_units = manifest.get("units")
     if raw_units is None:
         units: list[dict[str, Any]] = []

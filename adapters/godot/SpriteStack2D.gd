@@ -63,11 +63,15 @@ enum RenderMode {
 
 @export_range(1.0, 8.0, 1.0) var pixel_scale: float = 2.0:
 	set(value):
+		if not is_finite(value):
+			value = 2.0
 		pixel_scale = clampf(value, 1.0, 8.0)
 		_mark_dirty()
 
 @export_range(0.25, 3.0, 0.05) var z_scale: float = 1.0:
 	set(value):
+		if not is_finite(value):
+			value = 1.0
 		z_scale = clampf(value, 0.25, 3.0)
 		_mark_dirty()
 

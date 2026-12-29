@@ -11,7 +11,7 @@ const _SpriteStack2D := preload("SpriteStack2D.gd")
 
 @export_enum("Off:0", "4-Neighbor:1", "8-Neighbor:2") var outline_mode: int = 1:
 	set(value):
-		outline_mode = value
+		outline_mode = clampi(value, 0, 2)
 		if _outline_material != null:
 			_outline_material.set_shader_parameter("outline_mode", outline_mode)
 		_propagate_batch_id_encoding()

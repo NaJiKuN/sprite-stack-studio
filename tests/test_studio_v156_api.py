@@ -889,6 +889,99 @@ class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res_v["text"].startswith("## 6."), res_v["text"][:120])
         self.assertNotIn("## 7.", res_v["text"])
 
+    async def test_14_pass6_upload_leaks_nonfinite_json_and_vox_cleanup(self) -> None:
+        import gc
+        import tempfile
+        import warnings
+
+        def _build_dup_multipart(file_items: list[tuple[str, str, bytes, str]]) -> tuple[bytes, list[tuple[bytes, bytes]]]:
+            boundary = "----VoxelStackDupPass6"
+            b_bytes = boundary.encode("ascii")
+            chunks: list[bytes] = []
+            for field_name, filename, data, ctype in file_items:
+                chunks.append(b"--" + b_bytes + b"\r\n")
+                chunks.append(
+                    f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8")
+                )
+                chunks.append(f"Content-Type: {ctype}\r\n\r\n".encode("utf-8"))
+                chunks.append(data + b"\r\n")
+            chunks.append(b"--" + b_bytes + b"--\r\n")
+            body = b"".join(chunks)
+            headers = [
+                (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ]
+            return body, headers
+
+        # 1) Duplicate multipart file fields + unexpected multipart uploads on v2 routes -> 0 ResourceWarning
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+
+            dup_body, dup_hdrs = _build_dup_multipart([
+                ("vsvox_file", "first.vsvox", b"BAD1", "application/octet-stream"),
+                ("vsvox_file", "second.vsvox", b"BAD2", "application/octet-stream"),
+            ])
+            st_dup, _, _ = await _asgi_call(server.app, "POST", "/api/v2/validate-asset", body=dup_body, headers=dup_hdrs)
+            self.assertEqual(st_dup, 400)
+
+            for endpoint in (
+                "/api/v2/csg/build",
+                "/api/v2/ply/build",
+                "/api/v2/maps/generate",
+                "/api/v2/sim/probe",
+            ):
+                mp_fields = (
+                    {"biome": "invalid_biome"}
+                    if endpoint == "/api/v2/maps/generate"
+                    else {"ticks": "0"}
+                    if endpoint == "/api/v2/sim/probe"
+                    else None
+                )
+                mp_body, mp_hdrs = _build_multipart(
+                    fields=mp_fields,
+                    files={"file": ("extra.bin", b"x" * 64, "application/octet-stream")},
+                )
+                st_mp, _, _ = await _asgi_call(server.app, "POST", endpoint, body=mp_body, headers=mp_hdrs)
+                self.assertEqual(st_mp, 400, f"{endpoint} -> {st_mp}")
+
+            del dup_body, mp_body
+            gc.collect()
+
+        rw_list = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(rw_list, [], f"Leaked ResourceWarnings: {[str(w.message) for w in rw_list]}")
+
+        # 2) Nested non-finite JSON constants (NaN / Infinity / -Infinity) -> HTTP 400 at ingress
+        for raw_json in (
+            b'{"a":{"b":{"c":NaN}}}',
+            b'{"a":{"b":Infinity}}',
+            b'{"a":[-Infinity]}',
+        ):
+            st_nf, _, resp_nf = await _asgi_call(
+                server.app,
+                "POST",
+                "/api/v2/csg/build",
+                body=raw_json,
+                headers=[(b"content-type", b"application/json")],
+            )
+            self.assertEqual(st_nf, 400, f"{raw_json!r} -> {st_nf} ({resp_nf!r})")
+            self.assertIn(b"Non-finite", resp_nf)
+
+        # 3) Corrupt .vox upload whose thumbnail render fails -> HTTP 400 & 0 orphaned files
+        with tempfile.TemporaryDirectory(prefix="vs_vox_cleanup_") as tmp_dir_str:
+            tmp_vox_dir = Path(tmp_dir_str)
+            with (
+                patch.object(server, "VOX_UPLOADS_DIR", tmp_vox_dir),
+                patch.object(server.engine_vox, "parse_vox_file", return_value={"orig_size": (4, 4, 4)}),
+                patch.object(server, "_get_or_render_vox_thumbnail", side_effect=RuntimeError("corrupt vox voxels")),
+            ):
+                vox_body, vox_hdrs = _build_multipart(
+                    files={"file": ("corrupt_test.vox", b"VOX \x96\x00\x00\x00CORRUPT", "application/octet-stream")},
+                )
+                st_vox, _, _ = await _asgi_call(server.app, "POST", "/api/upload", body=vox_body, headers=vox_hdrs)
+            self.assertEqual(st_vox, 400)
+            self.assertEqual(list(tmp_vox_dir.iterdir()), [], "Orphaned .vox file was not unlinked")
+
 
 if __name__ == "__main__":
     unittest.main()

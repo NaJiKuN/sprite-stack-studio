@@ -119,6 +119,10 @@ def zip_directory(src_dir: Path, dst_zip: Path) -> Path:
     return dst_zip
 
 
+def _reject_nonfinite_json(token: str) -> None:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
 async def parse_json_or_form(request: Request) -> tuple[dict[str, Any], dict[str, UploadFile]]:
     """Parse either `application/json` or `multipart/form-data` cleanly without third-party extras."""
     ctype = str(request.headers.get("content-type", "")).lower()
@@ -128,6 +132,12 @@ async def parse_json_or_form(request: Request) -> tuple[dict[str, Any], dict[str
         files: dict[str, UploadFile] = {}
         for k, v in form.multi_items():
             if hasattr(v, "read") and hasattr(v, "filename"):
+                prev = files.get(k)
+                if prev is not None:
+                    try:
+                        await prev.close()
+                    except Exception:
+                        pass
                 files[k] = v  # type: ignore[assignment]
             else:
                 fields[k] = v
@@ -136,7 +146,7 @@ async def parse_json_or_form(request: Request) -> tuple[dict[str, Any], dict[str
     if not raw.strip():
         return {}, {}
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite_json)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
     if not isinstance(data, dict):
