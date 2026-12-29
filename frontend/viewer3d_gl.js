@@ -12,8 +12,8 @@
  * - Bit-exact GPU Offline Snapshot (2xRGBA8 PNG) downloader
  */
 
-import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=273";
-import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=273";
+import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=274";
+import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=274";
 
 const TOD_PRESETS = {
   noon: { sunAzDeg: 315, sunElevDeg: 56, sunColor: [1.0, 0.97, 0.90], ambientColor: [0.36, 0.40, 0.48], shadowStrength: 0.58, groundTheme: 1 },

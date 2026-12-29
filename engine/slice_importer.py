@@ -289,6 +289,7 @@ def _import_path_a_metadata_dir(
 ) -> tuple[bytes, dict[str, Any]]:
     """Mode A: Import a complete Path A exported folder (`metadata.json` v3.0)."""
     root_dir = meta_path.parent
+    root_resolved = root_dir.resolve()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     can_dz = float(meta.get("world_dz_per_slice", meta.get("canonical_dz", 1.0)) or 1.0)
     exp_scale = max(0.05, float(meta.get("export_scale", 1.0) or 1.0))
@@ -312,7 +313,12 @@ def _import_path_a_metadata_dir(
     def _extract_atlas_frames(img_rel: str | None, atlas: dict[str, Any], sw: int, sh: int, fc: int, spf: int) -> list[np.ndarray] | None:
         if not img_rel:
             return None
-        img_p = root_dir / img_rel
+        img_rel_str = str(img_rel)
+        if "\x00" in img_rel_str:
+            raise ValueError(f"Atlas image path contains null byte: {img_rel_str!r}")
+        img_p = (root_dir / img_rel_str).resolve()
+        if not img_p.is_relative_to(root_resolved):
+            raise ValueError(f"Atlas image path escapes package directory: {img_rel_str}")
         if not img_p.is_file():
             return None
         if sw <= 0 or sh <= 0:

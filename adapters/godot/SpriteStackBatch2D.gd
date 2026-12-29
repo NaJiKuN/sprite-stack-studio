@@ -25,6 +25,8 @@ const _SpriteStack2D := preload("SpriteStack2D.gd")
 
 @export_range(0.0, 1.0, 0.05) var inner_outline_alpha: float = 0.85:
 	set(value):
+		if not is_finite(value):
+			value = 0.85
 		inner_outline_alpha = clampf(value, 0.0, 1.0)
 		if _outline_material != null:
 			_outline_material.set_shader_parameter("inner_outline_alpha", inner_outline_alpha)
@@ -37,10 +39,14 @@ const _SpriteStack2D := preload("SpriteStack2D.gd")
 
 @export_range(1.0, 8.0, 1.0) var default_pixel_scale: float = 2.0:
 	set(value):
+		if not is_finite(value):
+			value = 2.0
 		default_pixel_scale = clampf(value, 1.0, 8.0)
 
 @export_range(0.0, 1.0, 0.01) var shadow_alpha: float = 0.42:
 	set(value):
+		if not is_finite(value):
+			value = 0.42
 		shadow_alpha = clampf(value, 0.0, 1.0)
 		if _batch_shadow_group != null:
 			_batch_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_alpha)
@@ -313,15 +319,16 @@ func _process(_delta: float) -> void:
 	var world_span: Vector2 = (max_pt - min_pt).max(Vector2(16.0, 16.0))
 
 	var eff_scale: float = _compute_base_eff_scale()
-	var max_dim_f: float = float(maxi(256, max_viewport_dim - 4))
+	var safe_max_vp_dim: int = maxi(16, max_viewport_dim)
+	var max_dim_f: float = float(maxi(16, safe_max_vp_dim - 4))
 	if world_span.x / eff_scale > max_dim_f or world_span.y / eff_scale > max_dim_f:
 		eff_scale = maxf(eff_scale, maxf(world_span.x / max_dim_f, world_span.y / max_dim_f))
 	_eff_scale = eff_scale
 
 	var snapped_origin := (min_pt / eff_scale).floor() * eff_scale
 	_last_snapped_origin = snapped_origin
-	var needed_w: int = clampi(int(ceilf((max_pt.x - snapped_origin.x) / eff_scale)) + 4, 16, max_viewport_dim)
-	var needed_h: int = clampi(int(ceilf((max_pt.y - snapped_origin.y) / eff_scale)) + 4, 16, max_viewport_dim)
+	var needed_w: int = clampi(int(ceilf((max_pt.x - snapped_origin.x) / eff_scale)) + 4, 16, safe_max_vp_dim)
+	var needed_h: int = clampi(int(ceilf((max_pt.y - snapped_origin.y) / eff_scale)) + 4, 16, safe_max_vp_dim)
 	var target_vp_size := Vector2i(needed_w, needed_h)
 	if _batch_viewport.size != target_vp_size:
 		_batch_viewport.size = target_vp_size

@@ -765,6 +765,8 @@ func is_build_footprint_valid_q10(cx_q10: int, cy_q10: int, half_q10: int) -> bo
 
 
 func place_building_q10(asset_or_spec_id: String, cx_q10: int, cy_q10: int, faction: int = 0) -> int:
+	if units.size() >= MAX_UNITS:
+		return -1
 	ensure_faction_db()
 	var arch: String = get_faction_archetype(faction)
 	var bspec: Dictionary = faction_db.get_spec_by_id(arch, asset_or_spec_id)
@@ -1039,24 +1041,29 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 				var node_d: Dictionary = _find_resource_node(nid)
 				if not node_d.is_empty():
 					var targets: Array[Dictionary] = _collect_target_units(faction, args, 1)
-					if not targets.is_empty():
-						for tu in targets:
-							if int(tu["domain"]) == _RtsFlowField.DOMAIN_AIR:
-								continue
-							tu["order_type"] = ORDER_HARVEST
-							tu["harvest_target_id"] = nid
-							tu["tx_q10"] = int(node_d["x_q10"])
-							tu["ty_q10"] = int(node_d["y_q10"])
-							tu["settle_ticks"] = 0
+					var assigned: int = 0
+					for tu in targets:
+						if int(tu["domain"]) == _RtsFlowField.DOMAIN_AIR:
+							continue
+						tu["order_type"] = ORDER_HARVEST
+						tu["harvest_target_id"] = nid
+						tu["tx_q10"] = int(node_d["x_q10"])
+						tu["ty_q10"] = int(node_d["y_q10"])
+						tu["settle_ticks"] = 0
+						assigned += 1
+					if assigned > 0:
 						if faction == 0:
 							pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(node_d["x_q10"]), "y_q10": int(node_d["y_q10"])})
 						ok = true
 
 		_RtsCommandJournal.CmdType.CMD_STAMP_CRATER:
 			if args.size() >= 4:
-				var rim: int = int(args[4]) if args.size() >= 5 else 1536
-				stamp_crater_q10(int(args[0]), int(args[1]), int(args[2]), int(args[3]), rim, faction)
-				ok = true
+				var r_q10: int = int(args[2])
+				var depth_q10: int = int(args[3])
+				if r_q10 > 0 and depth_q10 != 0:
+					var rim: int = int(args[4]) if args.size() >= 5 else 1536
+					stamp_crater_q10(int(args[0]), int(args[1]), r_q10, depth_q10, rim, faction)
+					ok = true
 
 		_RtsCommandJournal.CmdType.CMD_CARVE_SPHERE:
 			if args.size() >= 5:
@@ -1068,9 +1075,12 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 
 		_RtsCommandJournal.CmdType.CMD_DETONATE_BLAST:
 			if args.size() >= 4:
-				var r_cells: int = int(args[4]) if args.size() >= 5 else 6
-				detonate_blast_q10(int(args[0]), int(args[1]), int(args[2]), int(args[3]), r_cells, faction)
-				ok = true
+				var b_layer: int = int(args[2])
+				var p0_q10: int = int(args[3])
+				if (b_layer == 0 or b_layer == 1) and p0_q10 > 0:
+					var r_cells: int = int(args[4]) if args.size() >= 5 else 6
+					detonate_blast_q10(int(args[0]), int(args[1]), b_layer, p0_q10, r_cells, faction)
+					ok = true
 
 		_RtsCommandJournal.CmdType.CMD_USE_ABILITY:
 			if args.size() >= 1:

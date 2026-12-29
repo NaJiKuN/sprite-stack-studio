@@ -211,6 +211,9 @@ func evaluate_tick(sim: RefCounted) -> void:
 			if fl.is_cell_visible_q10(faction_id, cidx):
 				visible_enemies.append(u)
 
+	if all_buildings.is_empty() and harvesters.is_empty() and combat_units.is_empty():
+		return
+
 	# Threat check around own buildings (strictly visible enemies only!)
 	var base_threat: Dictionary = {}
 	var best_threat_d2: int = 184320 * 184320 # 180 vox radius around base

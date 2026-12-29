@@ -12,7 +12,7 @@ import {
   buildFormData,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=273";
+} from "./api_client.js?v=274";
 
 const BODY_PLANS = [
   { id: "biped_trooper", label: "Biped Trooper (Infantry)" },

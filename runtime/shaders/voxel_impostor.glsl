@@ -197,10 +197,12 @@ void main() {
 
     float ndotl = max(0.0, dot(nVR, uSunDirVR));
     vec3 viewVR = normalize(vec3(0.0, cosE, sinE));
-    vec3 halfV = normalize(uSunDirVR + viewVR);
+    vec3 halfRaw = uSunDirVR + viewVR;
+    float halfLen = length(halfRaw);
+    vec3 halfV = halfLen > 1e-4 ? (halfRaw / halfLen) : nVR;
     float specPow = mix(64.0, 6.0, roughness);
     float spec = pow(max(0.0, dot(nVR, halfV)), specPow) * specStr * step(0.01, ndotl);
-    float fresQ = floor(pow(1.0 - max(0.0, dot(nVR, viewVR)), 2.5) * 3.0 + 0.5) / 3.0 * fresStr;
+    float fresQ = floor(pow(clamp(1.0 - max(0.0, dot(nVR, viewVR)), 0.0, 1.0), 2.5) * 3.0 + 0.5) / 3.0 * fresStr;
 
     // Gate 3.3: Ground-projected +Z_w * k_throw shadow check (elevated casters G > 0 only)
     float shadowMul = 1.0;
@@ -242,7 +244,9 @@ void main() {
             vec3 plC = uPointLightColInt[i].rgb * (uPointLightColInt[i].w * atten * pNdotL);
             ptAccum += plC;
             lit += rgb * plC;
-            vec3 pHalf = normalize(toL / max(1e-4, dist) + viewVR);
+            vec3 pHalfRaw = toL / max(1e-4, dist) + viewVR;
+            float pHalfLen = length(pHalfRaw);
+            vec3 pHalf = pHalfLen > 1e-4 ? (pHalfRaw / pHalfLen) : nVR;
             lit += mix(vec3(1.0), rgb, metallic) * uPointLightColInt[i].rgb * (pow(max(0.0, dot(nVR, pHalf)), specPow) * specStr * uPointLightColInt[i].w * atten * step(0.0, dot(nVR, toL)) * 0.65);
         }
     }

@@ -1537,6 +1537,42 @@ export function normalizeAssetMeta(meta = {}, overrides = {}) {
   };
 }
 
+export function sanitizeZRemapLut(rawLut, maxCells) {
+  if (!Array.isArray(rawLut)) return null;
+  const limit = Math.max(1, Math.floor(Number(maxCells) || 1));
+  return rawLut.map((entry, idx) =>
+    typeof entry === "number" && Number.isInteger(entry) && entry >= 0 && entry < limit
+      ? entry
+      : (idx < limit ? idx : 0)
+  );
+}
+
+export function clampSliceIdx(part, rawIdx) {
+  const maxCells = Math.max(1, Math.floor(Number(part?.gridCols) || 1) * Math.floor(Number(part?.gridRows) || 1));
+  return typeof rawIdx === "number" && Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < maxCells
+    ? rawIdx
+    : 0;
+}
+
+export function resolveRemappedSliceIdx(part, atlasSliceIdx) {
+  const maxCells = Math.max(1, Math.floor(Number(part?.gridCols) || 1) * Math.floor(Number(part?.gridRows) || 1));
+  const safeIdx = clampSliceIdx(part, atlasSliceIdx);
+  const lut = part?.zRemapLut;
+  if (
+    Array.isArray(lut) &&
+    typeof atlasSliceIdx === "number" &&
+    Number.isInteger(atlasSliceIdx) &&
+    atlasSliceIdx >= 0 &&
+    atlasSliceIdx < lut.length
+  ) {
+    const mapped = lut[atlasSliceIdx];
+    if (typeof mapped === "number" && Number.isInteger(mapped) && mapped >= 0 && mapped < maxCells) {
+      return mapped;
+    }
+  }
+  return safeIdx;
+}
+
 function createNormalizedPart(partSpec, images) {
   const { colorImg, normalImg, emissiveImg, teamImg } = images;
   const refImg = colorImg || normalImg || emissiveImg || teamImg;
@@ -1549,6 +1585,7 @@ function createNormalizedPart(partSpec, images) {
   const zRemapLut = Array.isArray(atlas?.z_remap_lut) ? atlas.z_remap_lut : null;
   const gridCols = Math.max(1, Number(atlas?.cols ?? partSpec.grid_cols ?? 1));
   const gridRows = Math.max(1, Number(atlas?.rows ?? partSpec.grid_rows ?? 1));
+  const safeZRemapLut = sanitizeZRemapLut(zRemapLut, gridCols * gridRows);
   const cellPad = Math.max(0, Number(atlas?.cell_padding ?? partSpec.cell_padding ?? 0));
   const geom = resolveAtlasCellGeometry(
     imgW,
@@ -1651,7 +1688,7 @@ function createNormalizedPart(partSpec, images) {
     ],
     gridCols,
     gridRows,
-    zRemapLut,
+    zRemapLut: safeZRemapLut,
     cellPadding: cellPad,
     geom,
     colorImg: colorImg || null,
@@ -3451,8 +3488,9 @@ export class SpriteStackRenderer {
 
         const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
         const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
-        const col = physIdx % part.gridCols;
-        const row = Math.floor(physIdx / part.gridCols);
+        const safePhysIdx = clampSliceIdx(part, physIdx);
+        const col = safePhysIdx % part.gridCols;
+        const row = Math.floor(safePhysIdx / part.gridCols);
         const sxAtlas = part.geom.originX + col * part.geom.strideX;
         const syAtlas = part.geom.originY + row * part.geom.strideY;
         const bx = bufCx + entry.rx;
@@ -3538,8 +3576,9 @@ export class SpriteStackRenderer {
 
             const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
             const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
-            const col = physIdx % part.gridCols;
-            const row = Math.floor(physIdx / part.gridCols);
+            const safePhysIdx = clampSliceIdx(part, physIdx);
+            const col = safePhysIdx % part.gridCols;
+            const row = Math.floor(safePhysIdx / part.gridCols);
             const sxAtlas = part.geom.originX + col * part.geom.strideX;
             const syAtlas = part.geom.originY + row * part.geom.strideY;
             const bx = bufCx + entry.rx;
@@ -3696,8 +3735,9 @@ export class SpriteStackRenderer {
 
         const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
         const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
-        const col = physIdx % part.gridCols;
-        const row = Math.floor(physIdx / part.gridCols);
+        const safePhysIdx = clampSliceIdx(part, physIdx);
+        const col = safePhysIdx % part.gridCols;
+        const row = Math.floor(safePhysIdx / part.gridCols);
         const sxAtlas = part.geom.originX + col * part.geom.strideX;
         const syAtlas = part.geom.originY + row * part.geom.strideY;
 
@@ -3826,8 +3866,9 @@ export class SpriteStackRenderer {
     for (let localZ = 0; localZ < entry.slicesPerFrame; localZ++) {
       const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
       const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
-      const col = physIdx % part.gridCols;
-      const row = Math.floor(physIdx / part.gridCols);
+      const safePhysIdx = clampSliceIdx(part, physIdx);
+      const col = safePhysIdx % part.gridCols;
+      const row = Math.floor(safePhysIdx / part.gridCols);
       const sxAtlas = part.geom.originX + col * part.geom.strideX;
       const syAtlas = part.geom.originY + row * part.geom.strideY;
 
@@ -3919,8 +3960,9 @@ export class SpriteStackRenderer {
       const zY = localZ * nativeStep;
       const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
       const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
-      const col = physIdx % part.gridCols;
-      const row = Math.floor(physIdx / part.gridCols);
+      const safePhysIdx = clampSliceIdx(part, physIdx);
+      const col = safePhysIdx % part.gridCols;
+      const row = Math.floor(safePhysIdx / part.gridCols);
       const sxAtlas = part.geom.originX + col * part.geom.strideX;
       const syAtlas = part.geom.originY + row * part.geom.strideY;
 
@@ -3969,8 +4011,9 @@ export class SpriteStackRenderer {
         const zY = localZ * nativeStep;
         const atlasSliceIdx = entry.frameIdx * entry.slicesPerFrame + localZ;
         const physIdx = (part.zRemapLut && atlasSliceIdx < part.zRemapLut.length) ? part.zRemapLut[atlasSliceIdx] : atlasSliceIdx;
-        const col = physIdx % part.gridCols;
-        const row = Math.floor(physIdx / part.gridCols);
+        const safePhysIdx = clampSliceIdx(part, physIdx);
+        const col = safePhysIdx % part.gridCols;
+        const row = Math.floor(safePhysIdx / part.gridCols);
         const sxAtlas = part.geom.originX + col * part.geom.strideX;
         const syAtlas = part.geom.originY + row * part.geom.strideY;
         const drawY = crisp ? Math.round(bufCy - zY) : bufCy - zY;

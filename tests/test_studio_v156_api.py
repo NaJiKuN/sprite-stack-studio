@@ -982,6 +982,62 @@ class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st_vox, 400)
             self.assertEqual(list(tmp_vox_dir.iterdir()), [], "Orphaned .vox file was not unlinked")
 
+    async def test_pass7_corrupt_ssproj_atomic_export_and_static_backslash(self) -> None:
+        import tempfile
+
+        # 1) Corrupt .ssproj files on GET /api/project/load/{asset_id} -> HTTP 400 (never 500)
+        with tempfile.TemporaryDirectory(prefix="vs_p7_proj_") as tmp_dir_str:
+            tmp_proj_dir = Path(tmp_dir_str)
+            (tmp_proj_dir / "bad_json.ssproj").write_text("{not valid json", encoding="utf-8")
+            (tmp_proj_dir / "bad_root.ssproj").write_text("[1, 2, 3]", encoding="utf-8")
+            (tmp_proj_dir / "bad_utf8.ssproj").write_bytes(b"\xff\xfe\x00\x01")
+            with patch.object(server, "PROJECTS_DIR", tmp_proj_dir):
+                for bad_id in ("bad_json", "bad_root", "bad_utf8"):
+                    st, body = await _asgi_json(server.app, "GET", f"/api/project/load/{bad_id}")
+                    self.assertEqual(st, 400, f"{bad_id} returned {st}: {body}")
+
+        # 2) Mid-export failure in POST /api/export preserves prior out_dir and leaves 0 .staging_* / .backup_*
+        with tempfile.TemporaryDirectory(prefix="vs_p7_exp_") as tmp_dir_str:
+            tmp_exp_dir = Path(tmp_dir_str)
+            existing_dir = tmp_exp_dir / "atomic_unit"
+            existing_dir.mkdir(parents=True, exist_ok=True)
+            sentinel = existing_dir / "sentinel.txt"
+            sentinel.write_text("KEEP_PRIOR_EXPORT", encoding="utf-8")
+
+            fake_src = tmp_exp_dir / "dummy.png"
+            fake_src.write_bytes(b"\x89PNG\r\n\x1a\n")
+            fake_res = {
+                "baked_parts": [],
+                "view_bundle": None,
+                "source_mode": "sheet",
+            }
+            with (
+                patch.object(server, "EXPORTS_DIR", tmp_exp_dir),
+                patch.object(server, "_resolve_sculta_session", return_value=None),
+                patch.object(server, "_resolve_source_path", return_value=fake_src),
+                patch.object(server.engine_pipeline, "run_pipeline", return_value=fake_res),
+                patch.object(
+                    server.engine_exporter,
+                    "export_asset_bundle",
+                    side_effect=RuntimeError("simulated mid-export crash"),
+                ),
+            ):
+                st_exp, body_exp = await _asgi_json(
+                    server.app,
+                    "POST",
+                    "/api/export",
+                    {"asset_id": "atomic_unit", "source_path": str(fake_src)},
+                )
+            self.assertEqual(st_exp, 500, body_exp)
+            self.assertTrue(sentinel.is_file(), "Prior valid export was destroyed on mid-export failure")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_PRIOR_EXPORT")
+            leftovers = [p.name for p in tmp_exp_dir.iterdir() if p.name.startswith((".staging_", ".backup_"))]
+            self.assertEqual(leftovers, [], f"Leftover staging/backup dirs: {leftovers}")
+
+        # 3) Backslash in /static/ path -> HTTP 400 (not 500)
+        st_bs, _, _ = await _asgi_call(server.app, "GET", "/static/foo\\bar.js")
+        self.assertEqual(st_bs, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

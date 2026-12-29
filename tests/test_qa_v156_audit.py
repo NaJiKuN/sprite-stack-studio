@@ -1111,6 +1111,201 @@ r.renderFrame({{ entities: [], camera: {{}}, lighting: {{}}, options: {{}} }});
                     res = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
                     self.assertEqual(res.returncode, 0, f"node --check failed for {mode}: {res.stderr}")
 
+    def test_pass7_slice_importer_blocks_path_traversal(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            secret_png = tmp_dir / "outside_secret.png"
+            Image.new("RGBA", (8, 8), (255, 0, 0, 255)).save(secret_png)
+
+            pkg_dir = tmp_dir / "pkg"
+            pkg_dir.mkdir()
+            valid_png = pkg_dir / "color.png"
+            Image.new("RGBA", (8, 8), (0, 255, 0, 255)).save(valid_png)
+
+            symlink_png = pkg_dir / "escape_link.png"
+            try:
+                symlink_png.symlink_to(secret_png)
+                has_symlink = True
+            except OSError:
+                has_symlink = False
+
+            base_meta = {
+                "version": "3.0",
+                "slice_size": [8, 8],
+                "parts": [
+                    {
+                        "id": "hull",
+                        "slice_size": [8, 8],
+                        "slice_count": 1,
+                        "frame_count": 1,
+                        "slices_per_frame": 1,
+                        "atlas": {"cols": 1, "rows": 1},
+                        "files": {"color": "color.png"},
+                    }
+                ],
+            }
+            meta_path = pkg_dir / "metadata.json"
+
+            # Baseline valid in-dir path still works
+            meta_path.write_text(json.dumps(base_meta), encoding="utf-8")
+            ok_bytes, _ = import_slices_to_vsvox(pkg_dir)
+            self.assertGreater(len(ok_bytes), 0)
+
+            cases: list[tuple[str, str, str, str]] = [
+                ("dotdot_color", "color", "../outside_secret.png", "escapes package directory"),
+                ("abs_color", "color", str(secret_png.resolve()), "escapes package directory"),
+                ("null_color", "color", "color.png\x00.png", "null byte"),
+                ("dotdot_normal", "normal", "../outside_secret.png", "escapes package directory"),
+                ("abs_normal", "normal", str(secret_png.resolve()), "escapes package directory"),
+            ]
+            if has_symlink:
+                cases.append(("symlink_color", "color", "escape_link.png", "escapes package directory"))
+
+            for name, field, bad_path, expected in cases:
+                with self.subTest(case=name):
+                    bad_meta = copy.deepcopy(base_meta)
+                    bad_meta["parts"][0]["files"][field] = bad_path
+                    meta_path.write_text(json.dumps(bad_meta), encoding="utf-8")
+                    with self.assertRaises(ValueError) as ctx:
+                        import_slices_to_vsvox(pkg_dir)
+                    self.assertIn(expected, str(ctx.exception))
+
+    def test_pass7_canvas2d_html_exporter_uses_cursor_light_params(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to check exported Canvas2D viewer script")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            out_html = tmp_dir / "viewer_p7_canvas2d.html"
+            export_vsvox_single_html(SAMPLE_VSVOX, out_html, mode="canvas2d")
+            scripts = SCRIPT_RE.findall(out_html.read_text(encoding="utf-8"))
+            self.assertEqual(len(scripts), 1)
+            js = scripts[0]
+
+            fn_start = js.find("function renderOnce() {")
+            self.assertNotEqual(fn_start, -1)
+            fn_end = js.find("\n  window.VoxelViewer =", fn_start)
+            self.assertNotEqual(fn_end, -1)
+            render_fn = js[fn_start:fn_end]
+            for token in (
+                "state.cursorLight",
+                "state.pointerActive",
+                "state.cursorLightX",
+                "state.cursorLightY",
+                "state.cursorLightColor",
+                "state.cursorLightIntensity",
+                "createRadialGradient",
+            ):
+                self.assertIn(token, render_fn, f"Canvas2D renderOnce missing {token}")
+
+            # Verify runtime behavior of renderOnce with stubbed canvas context
+            test_js = f"""
+const assert = require('node:assert/strict');
+const calls = [];
+const stops = [];
+const ctx = {{
+  imageSmoothingEnabled: true,
+  fillStyle: '',
+  globalCompositeOperation: 'source-over',
+  fillRect(x, y, w, h) {{ calls.push(['fillRect', this.globalCompositeOperation, x, y, w, h]); }},
+  drawImage() {{ calls.push(['drawImage']); }},
+  save() {{ calls.push(['save']); }},
+  restore() {{ calls.push(['restore']); }},
+  createRadialGradient(x0, y0, r0, x1, y1, r1) {{
+    calls.push(['grad', x0, y0, r0, x1, y1, r1]);
+    return {{ addColorStop(o, c) {{ stops.push([o, c]); }} }};
+  }},
+}};
+const canvas = {{ width: 400, height: 300 }};
+const MOODS = {{ noon: {{ bg: '#111' }}, 'cyber-night': {{ bg: '#000' }} }};
+const state = {{
+  mood: 'noon', camYawRad: 0, elevRad: 0.7, pixelScale: 4,
+  cursorLight: true, pointerActive: true,
+  cursorLightX: 10, cursorLightY: 5,
+  cursorLightColor: [0.2, 0.5, 1.0], cursorLightIntensity: 1.5,
+  lastSpanCount: 0,
+}};
+function resizeCanvas() {{}}
+function activeFrameIndex() {{ return 0; }}
+const turntable = {{ get() {{ return {{ canvas: {{}}, pivotX: 8, pivotY: 8, w: 16, h: 16, spanCount: 4 }}; }} }};
+{render_fn}
+renderOnce();
+const g = calls.find((c) => c[0] === 'grad');
+assert.ok(g, 'Expected createRadialGradient call when cursorLight is true');
+assert.equal(g[1], 400 * 0.5 + 10 * 4);
+assert.equal(g[2], 300 * 0.56 - 5 * 4);
+assert.match(stops[0][1], /^rgba\\(51,128,255,/);
+
+calls.length = 0; stops.length = 0;
+state.cursorLightIntensity = 0;
+renderOnce();
+assert.equal(calls.find((c) => c[0] === 'grad'), undefined, 'Zero intensity should skip radial gradient');
+
+calls.length = 0; stops.length = 0;
+state.cursorLight = false;
+state.cursorLightIntensity = 1.5;
+renderOnce();
+assert.equal(calls.find((c) => c[0] === 'grad'), undefined, 'Disabled cursorLight should skip radial gradient');
+"""
+            r_node = subprocess.run([node_bin, "-e", test_js], capture_output=True, text=True)
+            self.assertEqual(r_node.returncode, 0, f"Canvas2D renderOnce check failed:\n{r_node.stderr}")
+
+            js_path = tmp_dir / "viewer_p7_canvas2d.js"
+            js_path.write_text(js, encoding="utf-8")
+            r_chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
+            self.assertEqual(r_chk.returncode, 0, f"node --check failed:\n{r_chk.stderr}")
+
+    def test_pass7_glsl_shaders_guard_fresnel_and_half_vector(self) -> None:
+        for rel in ("runtime/shaders/voxel_dda.glsl", "runtime/shaders/voxel_impostor.glsl"):
+            with self.subTest(shader=rel):
+                src = (ROOT / rel).read_text(encoding="utf-8")
+                self.assertIn("pow(clamp(1.0 - max(0.0, dot(nVR, viewVR)), 0.0, 1.0), 2.5)", src)
+                self.assertIn("halfLen > 1e-4 ? (halfRaw / halfLen) : nVR", src)
+                self.assertIn("pHalfLen > 1e-4 ? (pHalfRaw / pHalfLen) : nVR", src)
+                self.assertNotIn("normalize(uSunDirVR + viewVR)", src)
+                self.assertNotIn("normalize(toL / max(1e-4, dist) + viewVR)", src)
+
+    def test_pass7_sprite_stack_runtime_validates_z_remap_lut(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to test runtime/sprite_stack_runtime.js")
+        mod_url = (ROOT / "runtime" / "sprite_stack_runtime.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ sanitizeZRemapLut, resolveRemappedSliceIdx }} from {json.dumps(mod_url)};
+
+assert.equal(sanitizeZRemapLut(null, 8), null);
+assert.equal(sanitizeZRemapLut("bad", 8), null);
+assert.deepEqual(
+  sanitizeZRemapLut([3, -1, 8, NaN, Infinity, 1.5, true, "2", null, 5, 99], 8),
+  [3, 1, 2, 3, 4, 5, 6, 7, 0, 5, 0]
+);
+
+// Deduplicated atlas: 12 logical slices mapped into 4x2 (8 physical cells)
+const part = {{
+  gridCols: 4,
+  gridRows: 2,
+  zRemapLut: [0, 1, 2, 3, 4, 5, 6, 7, 2, 5, 7, 1],
+}};
+assert.equal(resolveRemappedSliceIdx(part, 10), 7);
+assert.equal(resolveRemappedSliceIdx(part, -1), 0);
+assert.equal(resolveRemappedSliceIdx(part, NaN), 0);
+assert.equal(resolveRemappedSliceIdx(part, 99), 0);
+
+// Even if zRemapLut is mutated after parse time, lookups remain bounded
+part.zRemapLut = [-5, 999, NaN, Infinity, 1.5, true, "3", 4];
+assert.equal(resolveRemappedSliceIdx(part, 0), 0);
+assert.equal(resolveRemappedSliceIdx(part, 1), 1);
+assert.equal(resolveRemappedSliceIdx(part, 2), 2);
+assert.equal(resolveRemappedSliceIdx(part, 3), 3);
+assert.equal(resolveRemappedSliceIdx(part, 4), 4);
+assert.equal(resolveRemappedSliceIdx(part, 5), 5);
+assert.equal(resolveRemappedSliceIdx(part, 6), 6);
+assert.equal(resolveRemappedSliceIdx(part, 7), 4);
+"""
+        res = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"zRemapLut validation test failed:\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
