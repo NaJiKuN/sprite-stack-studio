@@ -33,6 +33,8 @@ enum RenderMode {
 
 @export_range(0.0, 1.0, 0.05) var self_shadow_strength: float = 0.0:
 	set(value):
+		if not is_finite(value):
+			value = 0.0
 		var nv: float = clampf(value, 0.0, 1.0)
 		if absf(self_shadow_strength - nv) <= 1e-5:
 			return
@@ -53,11 +55,15 @@ enum RenderMode {
 
 @export_range(0.0, 360.0, 0.5) var yaw_deg: float = 35.0:
 	set(value):
+		if not is_finite(value):
+			value = 35.0
 		yaw_deg = value
 		_mark_dirty()
 
 @export_range(15.0, 80.0, 0.5) var pitch_deg: float = 45.0:
 	set(value):
+		if not is_finite(value):
+			value = 45.0
 		pitch_deg = clampf(value, 15.0, 80.0)
 		_mark_dirty()
 
@@ -77,11 +83,15 @@ enum RenderMode {
 
 @export_range(0.0, 1.0, 0.01) var restack_spacing: float = 1.0:
 	set(value):
+		if not is_finite(value):
+			value = 1.0
 		restack_spacing = clampf(value, 0.0, 1.0)
 		_mark_dirty()
 
 @export_range(1.0, 4.8, 0.05) var slice_spread: float = 1.0:
 	set(value):
+		if not is_finite(value):
+			value = 1.0
 		slice_spread = clampf(value, 1.0, 4.8)
 		_mark_dirty()
 
@@ -107,12 +117,16 @@ enum RenderMode {
 
 @export_range(0.0, 360.0, 1.0) var sun_az_deg: float = 45.0:
 	set(value):
+		if not is_finite(value):
+			value = 45.0
 		sun_az_deg = value
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
 @export_range(5.0, 89.0, 1.0) var sun_elev_deg: float = 55.0:
 	set(value):
+		if not is_finite(value):
+			value = 55.0
 		sun_elev_deg = clampf(value, 5.0, 89.0)
 		_update_part_shader_uniforms()
 		_mark_dirty()
@@ -134,6 +148,8 @@ enum RenderMode {
 
 @export_range(-180.0, 180.0, 0.5) var turret_angle_deg: float = 0.0:
 	set(value):
+		if not is_finite(value):
+			value = 0.0
 		turret_angle_deg = value
 		_mark_dirty()
 
@@ -149,6 +165,8 @@ enum RenderMode {
 
 @export_range(0.0, 1.0, 0.01) var hue_shift_strength: float = 0.0:
 	set(value):
+		if not is_finite(value):
+			value = 0.0
 		hue_shift_strength = clampf(value, 0.0, 1.0)
 		_update_part_shader_uniforms()
 
@@ -181,6 +199,8 @@ enum RenderMode {
 
 @export_range(0.0, 1.0, 0.01) var z_clip: float = 1.0:
 	set(value):
+		if not is_finite(value):
+			value = 1.0
 		z_clip = clampf(value, 0.0, 1.0)
 		_mark_dirty()
 
@@ -191,6 +211,8 @@ enum RenderMode {
 
 @export_range(0.5, 1.8, 0.01) var squash_stretch: float = 1.0:
 	set(value):
+		if not is_finite(value):
+			value = 1.0
 		squash_stretch = clampf(value, 0.5, 1.8)
 		_mark_dirty()
 
@@ -201,12 +223,16 @@ enum RenderMode {
 
 @export_range(0.0, 24.0, 0.1) var phase_lag_amp: float = 0.0:
 	set(value):
+		if not is_finite(value):
+			value = 0.0
 		phase_lag_amp = maxf(0.0, value)
 		phase_lag_wave = phase_lag_amp > 0.001
 		_mark_dirty()
 
 @export_range(0.1, 16.0, 0.1) var phase_lag_freq: float = 2.5:
 	set(value):
+		if not is_finite(value):
+			value = 2.5
 		phase_lag_freq = maxf(0.1, value)
 		_mark_dirty()
 
@@ -220,6 +246,8 @@ enum RenderMode {
 
 @export_range(0.0, 1.0, 0.01) var ghost_opacity: float = 1.0:
 	set(value):
+		if not is_finite(value):
+			value = 1.0
 		var nv: float = clampf(value, 0.0, 1.0)
 		if absf(ghost_opacity - nv) <= 1e-5:
 			return
@@ -257,18 +285,24 @@ enum RenderMode {
 
 @export_range(0.0, 16.0, 0.05) var emissive_blink_period: float = 0.0:
 	set(value):
+		if not is_finite(value):
+			value = 0.0
 		emissive_blink_period = maxf(0.0, value)
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
 @export_range(0.0, 1.0, 0.02) var emissive_blink_duty: float = 0.5:
 	set(value):
+		if not is_finite(value):
+			value = 0.5
 		emissive_blink_duty = clampf(value, 0.0, 1.0)
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
 @export_range(0.0, 1.0, 0.02) var emissive_blink_phase: float = 0.0:
 	set(value):
+		if not is_finite(value):
+			value = 0.0
 		emissive_blink_phase = clampf(value, 0.0, 1.0)
 		_update_part_shader_uniforms()
 		_mark_dirty()

@@ -115,8 +115,15 @@ func get_commands_for_tick(tick: int) -> Array[Dictionary]:
 	return out
 
 
+static func _fnv1a_32_continue(h: int, data: PackedByteArray, offset: int = 0, length: int = -1) -> int:
+	var end_i: int = data.size() if length < 0 else mini(data.size(), offset + length)
+	for i in range(maxi(0, offset), end_i):
+		h = ((h ^ int(data[i])) * 0x01000193) & 0xFFFFFFFF
+	return h
+
+
 func encode_journal(p_final_tick: int = -1, p_final_hash: int = 0) -> PackedByteArray:
-	var use_tick: int = p_final_tick if p_final_tick >= 0 else final_tick
+	var use_tick: int = maxi(p_final_tick, final_tick) if p_final_tick >= 0 else final_tick
 	var use_hash: int = p_final_hash if p_final_tick >= 0 else final_hash_i64
 	final_tick = use_tick
 	final_hash_i64 = use_hash
@@ -134,7 +141,6 @@ func encode_journal(p_final_tick: int = -1, p_final_hash: int = 0) -> PackedByte
 	payload_spb.put_64(use_hash)
 
 	var payload: PackedByteArray = payload_spb.data_array
-	var chk: int = fnv1a_32_bytes(payload)
 
 	var hdr := StreamPeerBuffer.new()
 	hdr.big_endian = false
@@ -142,6 +148,7 @@ func encode_journal(p_final_tick: int = -1, p_final_hash: int = 0) -> PackedByte
 	hdr.put_u32(VSRJ_VERSION)
 	hdr.put_u32(commands.size())
 	hdr.put_u32(maxi(0, use_tick))
+	var chk: int = _fnv1a_32_continue(fnv1a_32_bytes(hdr.data_array, 4, 12), payload)
 	hdr.put_u32(chk)
 
 	var out: PackedByteArray = hdr.data_array
@@ -164,12 +171,15 @@ static func decode_journal(bytes: PackedByteArray) -> Dictionary:
 		return {"ok": false, "error": "Unsupported VSRJ version: %d" % ver}
 	var cmd_count: int = spb.get_u32()
 	var f_tick: int = spb.get_u32()
+	if f_tick < 0:
+		return {"ok": false, "error": "Invalid VSRJ final_tick: %d" % f_tick}
 	var fnv_expected: int = spb.get_u32()
-	var fnv_actual: int = fnv1a_32_bytes(bytes, 20, bytes.size() - 20)
+	var fnv_actual: int = _fnv1a_32_continue(fnv1a_32_bytes(bytes, 4, 12), bytes, 20, bytes.size() - 20)
 	if fnv_actual != fnv_expected:
 		return {"ok": false, "error": "VSRJ FNV-1a mismatch: expected=%d actual=%d" % [fnv_expected, fnv_actual]}
 
 	var cmds: Array[Dictionary] = []
+	var max_cmd_tick: int = 0
 	for _i in range(cmd_count):
 		if spb.get_available_bytes() < 20:
 			return {"ok": false, "error": "Truncated VSRJ command header"}
@@ -183,8 +193,12 @@ static func decode_journal(bytes: PackedByteArray) -> Dictionary:
 		args.resize(argc)
 		for ai in range(argc):
 			args[ai] = spb.get_64()
+		if t > max_cmd_tick:
+			max_cmd_tick = t
 		cmds.append({"tick": t, "faction": fac, "cmd_type": ctype, "args": args})
 
+	if f_tick < max_cmd_tick:
+		return {"ok": false, "error": "VSRJ final_tick (%d) < max_cmd_tick (%d)" % [f_tick, max_cmd_tick]}
 	if spb.get_available_bytes() != 8:
 		return {"ok": false, "error": "VSRJ trailing byte count mismatch: %d" % spb.get_available_bytes()}
 	var f_hash: int = spb.get_64()
@@ -612,6 +626,10 @@ static func _decode_snapshot_payload(spb: StreamPeerBuffer, ver: int, sim: RefCo
 	var half_w_q10: int = spb.get_64()
 	var half_d_q10: int = spb.get_64()
 	var water_level_q10: int = spb.get_64()
+	if vert_w < 2 or vert_w > 1025 or vert_d < 2 or vert_d > 1025:
+		return {"ok": false, "error": "Invalid VSRS terrain dimensions: %dx%d" % [vert_w, vert_d]}
+	if vert_cell_q10 <= 0 or cell_q10 <= 0 or half_w_q10 <= 0 or half_d_q10 <= 0:
+		return {"ok": false, "error": "Invalid VSRS grid scale/half-extents"}
 
 	var nf: int = 2
 	var loaded_legacy: bool = true
@@ -1028,7 +1046,7 @@ static func _decode_snapshot_payload(spb: StreamPeerBuffer, ver: int, sim: RefCo
 	if spb.get_available_bytes() < 4:
 		return {"ok": false, "error": "VSRS vh_len truncated"}
 	var vh_len: int = spb.get_u32()
-	if vh_len < 0 or vh_len > MAX_ARRAY_LEN or spb.get_available_bytes() < vh_len * 4:
+	if vh_len != vert_w * vert_d or vh_len > MAX_ARRAY_LEN or spb.get_available_bytes() < vh_len * 4:
 		return {"ok": false, "error": "VSRS vh_len out of bounds: %d" % vh_len}
 	var vert_h := PackedInt32Array(); vert_h.resize(vh_len)
 	for i in range(vh_len):
@@ -1037,7 +1055,7 @@ static func _decode_snapshot_payload(spb: StreamPeerBuffer, ver: int, sim: RefCo
 	if spb.get_available_bytes() < 4:
 		return {"ok": false, "error": "VSRS bm_len truncated"}
 	var bm_len: int = spb.get_u32()
-	if bm_len < 0 or bm_len > MAX_ARRAY_LEN or spb.get_available_bytes() < bm_len * 2:
+	if bm_len != _RtsFlowField.GRID_CELLS or bm_len > MAX_ARRAY_LEN or spb.get_available_bytes() < bm_len * 2:
 		return {"ok": false, "error": "VSRS bm_len out of bounds: %d" % bm_len}
 	var brick_m := PackedInt32Array(); brick_m.resize(bm_len)
 	for i in range(bm_len):
@@ -1089,7 +1107,7 @@ static func _decode_snapshot_payload(spb: StreamPeerBuffer, ver: int, sim: RefCo
 	if spb.get_available_bytes() < 4:
 		return {"ok": false, "error": "VSRS total_nodes truncated"}
 	var total_nodes: int = spb.get_u32()
-	if total_nodes < 0 or total_nodes > MAX_ARRAY_LEN or spb.get_available_bytes() < nf * total_nodes * 2:
+	if total_nodes < _RtsFlowField.GRID_CELLS or total_nodes > MAX_BLAST_NODES or spb.get_available_bytes() < nf * total_nodes * 2:
 		return {"ok": false, "error": "VSRS total_nodes out of bounds: %d" % total_nodes}
 	var f_intel: Array[PackedInt32Array] = []
 	for _f in range(nf):

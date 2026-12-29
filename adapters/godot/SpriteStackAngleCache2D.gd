@@ -18,6 +18,8 @@ extends Node2D
 
 @export_range(15.0, 80.0, 0.5) var pitch_deg: float = 45.0:
 	set(value):
+		if not is_finite(value):
+			value = 45.0
 		var nv: float = clampf(value, 15.0, 80.0)
 		if is_equal_approx(pitch_deg, nv):
 			return
@@ -98,6 +100,8 @@ func get_stats() -> Dictionary:
 
 
 func quantize_angle_idx(yaw_deg: float) -> int:
+	if not is_finite(yaw_deg):
+		return 0
 	var wrapped: float = fposmod(yaw_deg, 360.0)
 	return int(round((wrapped / 360.0) * float(steps))) % steps
 

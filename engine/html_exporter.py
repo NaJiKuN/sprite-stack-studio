@@ -639,6 +639,29 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
       const dx = Math.round(canvas.width * 0.5 - entry.pivotX * sc);
       const dy = Math.round(canvas.height * 0.56 - entry.pivotY * sc);
       ctx.drawImage(entry.canvas, dx, dy, entry.w * sc, entry.h * sc);
+      if (state.cursorLight) {{
+        const lx = canvas.width * 0.5 + (state.pointerActive ? state.cursorLightX : 14.0) * sc;
+        const ly = canvas.height * 0.56 - (state.pointerActive ? state.cursorLightY : 6.0) * sc;
+        const lr = Math.max(48, Math.max(entry.w, entry.h) * sc * 0.9);
+        const col = state.cursorLightColor || [1.0, 0.78, 0.42];
+        const inten = state.cursorLightIntensity !== null && state.cursorLightIntensity !== undefined
+          ? Math.max(0, Math.min(2.5, state.cursorLightIntensity))
+          : (state.mood === "cyber-night" ? 1.0 : 0.65);
+        const alpha = Math.max(0, Math.min(0.65, inten * 0.28));
+        if (alpha > 0.001) {{
+          const r8 = Math.round(Math.max(0, Math.min(1, col[0])) * 255);
+          const g8 = Math.round(Math.max(0, Math.min(1, col[1])) * 255);
+          const b8 = Math.round(Math.max(0, Math.min(1, col[2])) * 255);
+          ctx.save();
+          ctx.globalCompositeOperation = "lighter";
+          const grad = ctx.createRadialGradient(lx, ly, 0, lx, ly, lr);
+          grad.addColorStop(0, `rgba(${{r8}},${{g8}},${{b8}},${{alpha.toFixed(3)}})`);
+          grad.addColorStop(1, `rgba(${{r8}},${{g8}},${{b8}},0)`);
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.restore();
+        }}
+      }}
     }}
   }}
 

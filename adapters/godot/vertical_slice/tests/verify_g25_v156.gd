@@ -810,6 +810,140 @@ func _test_g25_cpu_lobby_replay() -> void:
 	_assert_true(int(sb_clamp.get("outline_mode")) == 2, "G25-CPU-LOBBY-REPLAY SpriteStackBatch2D outline_mode=99 must clamp to 2 (got %d)" % int(sb_clamp.get("outline_mode")))
 	sb_clamp.free()
 
+	# Pass-7 (a) CMD_PLACE_BUILDING at MAX_UNITS rejects without mutating flow._nav_ver or journal
+	var p7_j_pre: int = root_ctrl.sim.journal.commands.size()
+	var p7_c0_pre: int = int(root_ctrl.sim.credits_i64[0])
+	var p7_nav_pre: int = int(flow_chk._nav_ver)
+	var p7_arch: String = root_ctrl.sim.get_faction_archetype(0)
+	var p7_bspec: Dictionary = root_ctrl.sim.faction_db.get_building_spec_by_code(p7_arch, 0)
+	var p7_fp_half: int = int(p7_bspec.get("footprint_half_q10", 40960))
+	var p7_bx: int = valid_bx
+	var p7_by: int = valid_by
+	var p7_found_fp: bool = false
+	for gy_p7 in range(0, int(flow_chk.cd), 4):
+		for gx_p7 in range(0, int(flow_chk.cw), 4):
+			var wx_p7: int = int(flow_chk.cell_center_x_q10(gx_p7))
+			var wy_p7: int = int(flow_chk.cell_center_y_q10(gy_p7))
+			if flow_chk.is_build_footprint_valid_q10(wx_p7, wy_p7, p7_fp_half):
+				p7_bx = wx_p7
+				p7_by = wy_p7
+				p7_found_fp = true
+				break
+		if p7_found_fp:
+			break
+	_assert_true(p7_found_fp, "G25-CPU-LOBBY-REPLAY Pass-7 failed to find valid building footprint")
+	var orig_units_sz: int = root_ctrl.sim.units.size()
+	while root_ctrl.sim.units.size() < 512:
+		root_ctrl.sim.units.append({"uid": -1000 - root_ctrl.sim.units.size(), "alive": false, "faction": 0, "is_static_building": false})
+	root_ctrl.sim.credits_i64[0] = maxi(p7_c0_pre, int(p7_bspec.get("cost_i64", 1000)) + 1000)
+	var p7_cred_set: int = int(root_ctrl.sim.credits_i64[0])
+	var p7_bld_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+		root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_PLACE_BUILDING,
+		PackedInt64Array([0, p7_bx, p7_by])
+	), true)
+	root_ctrl.sim.units.resize(orig_units_sz)
+	_assert_true(not p7_bld_ok, "G25-CPU-LOBBY-REPLAY Pass-7 CMD_PLACE_BUILDING at MAX_UNITS must return false")
+	_assert_true(int(flow_chk._nav_ver) == p7_nav_pre, "G25-CPU-LOBBY-REPLAY Pass-7 CMD_PLACE_BUILDING at MAX_UNITS mutated flow._nav_ver (%d -> %d)" % [p7_nav_pre, int(flow_chk._nav_ver)])
+	_assert_true(int(root_ctrl.sim.credits_i64[0]) == p7_cred_set, "G25-CPU-LOBBY-REPLAY Pass-7 CMD_PLACE_BUILDING at MAX_UNITS mutated credits")
+	root_ctrl.sim.credits_i64[0] = p7_c0_pre
+	_assert_true(root_ctrl.sim.journal.commands.size() == p7_j_pre, "G25-CPU-LOBBY-REPLAY Pass-7 CMD_PLACE_BUILDING at MAX_UNITS mutated journal")
+
+	# Pass-7 (b) VSRJ header bit-flip at offset 12 (final_tick) rejected
+	var p7_vsrj_flip: PackedByteArray = valid_vsrj.duplicate()
+	p7_vsrj_flip[12] = p7_vsrj_flip[12] ^ 0x01
+	var p7_vsrj_res: Dictionary = _Journal.decode_journal(p7_vsrj_flip)
+	_assert_true(not bool(p7_vsrj_res.get("ok", false)), "G25-CPU-LOBBY-REPLAY Pass-7 decode_journal accepted final_tick bit-flip at offset 12")
+
+	# Pass-7 (c) validate_snapshot_bytes rejects crafted vert_w=0, vert_d=-5, cell_q10=0 VSRS v2 payload
+	var p7_bad_raw: PackedByteArray = valid_raw.duplicate()
+	p7_bad_raw.encode_s32(0, 0)   # vert_w = 0
+	p7_bad_raw.encode_s32(4, -5)  # vert_d = -5
+	p7_bad_raw.encode_s64(16, 0)  # cell_q10 = 0
+	var p7_bad_vsrs: PackedByteArray = _wrap_vsrs_v2(p7_bad_raw)
+	var p7_vsrs_res: Dictionary = _Journal.validate_snapshot_bytes(p7_bad_vsrs)
+	_assert_true(not bool(p7_vsrs_res.get("ok", false)), "G25-CPU-LOBBY-REPLAY Pass-7 validate_snapshot_bytes accepted crafted vert_w=0, vert_d=-5, cell_q10=0")
+
+	# Pass-7 (d) CMD_HARVEST on air-only unit, CMD_DETONATE_BLAST(p0=0), CMD_STAMP_CRATER(0,0) return false, journal_delta == 0
+	var p7_noop_j0: int = root_ctrl.sim.journal.commands.size()
+	var p7_air_uid: int = -1
+	var p7_air_idx: int = -1
+	var p7_air_orig_dom: int = 0
+	for ui_p7 in range(root_ctrl.sim.units.size()):
+		var u_p7: Dictionary = root_ctrl.sim.units[ui_p7]
+		if bool(u_p7["alive"]) and int(u_p7["faction"]) == 0 and not bool(u_p7["is_static_building"]):
+			p7_air_idx = ui_p7
+			p7_air_uid = int(u_p7["uid"])
+			p7_air_orig_dom = int(u_p7["domain"])
+			u_p7["domain"] = 2 # DOMAIN_AIR
+			break
+	if p7_air_uid >= 0 and not root_ctrl.sim.resource_nodes.is_empty():
+		var nid_p7: int = int(root_ctrl.sim.resource_nodes[0]["id"])
+		var harv_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+			root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_HARVEST,
+			PackedInt64Array([nid_p7, p7_air_uid])
+		), true)
+		root_ctrl.sim.units[p7_air_idx]["domain"] = p7_air_orig_dom
+		_assert_true(not harv_ok, "G25-CPU-LOBBY-REPLAY Pass-7 CMD_HARVEST on air-only unit must return false")
+	var blast_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+		root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_DETONATE_BLAST,
+		PackedInt64Array([0, 0, 0, 0])
+	), true)
+	var blast_lay_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+		root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_DETONATE_BLAST,
+		PackedInt64Array([0, 0, 2, 16384])
+	), true)
+	var crater_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(
+		root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_STAMP_CRATER,
+		PackedInt64Array([0, 0, 0, 0])
+	), true)
+	_assert_true(not blast_ok and not blast_lay_ok, "G25-CPU-LOBBY-REPLAY Pass-7 CMD_DETONATE_BLAST no-op/bad-layer must return false")
+	_assert_true(not crater_ok, "G25-CPU-LOBBY-REPLAY Pass-7 CMD_STAMP_CRATER(0,0) must return false")
+	_assert_true(root_ctrl.sim.journal.commands.size() == p7_noop_j0, "G25-CPU-LOBBY-REPLAY Pass-7 no-op commands polluted journal (delta=%d)" % (root_ctrl.sim.journal.commands.size() - p7_noop_j0))
+
+	# Pass-7 (e) Defeated AI (0 alive units & 0 alive buildings) does not advance phase
+	var AICls: GDScript = load("res://rts_template/RtsSkirmishAI.gd") as GDScript
+	var p7_f2_idx: Array[int] = []
+	for ui_f2 in range(root_ctrl.sim.units.size()):
+		var u_f2: Dictionary = root_ctrl.sim.units[ui_f2]
+		if int(u_f2["faction"]) == 2 and bool(u_f2["alive"]):
+			p7_f2_idx.append(ui_f2)
+			u_f2["alive"] = false
+	var p7_orig_ai_st: Dictionary = (root_ctrl.sim.ai_states[2] as Dictionary).duplicate(true)
+	root_ctrl.sim.ai_states[2] = {"phase": 0, "next_eval_tick": 0, "wave_count": 0, "ai_rng_u64": 1}
+	var ai_def: RefCounted = AICls.new(2) as RefCounted
+	ai_def.evaluate_tick(root_ctrl.sim)
+	var p7_ai_phase_after: int = int(ai_def.phase)
+	var p7_st_phase_after: int = int((root_ctrl.sim.ai_states[2] as Dictionary).get("phase", -1))
+	root_ctrl.sim.ai_states[2] = p7_orig_ai_st
+	for ui_restore in p7_f2_idx:
+		root_ctrl.sim.units[ui_restore]["alive"] = true
+	_assert_true(p7_ai_phase_after == 0 and p7_st_phase_after == 0, "G25-CPU-LOBBY-REPLAY Pass-7 defeated AI advanced phase (ai=%d state=%d)" % [p7_ai_phase_after, p7_st_phase_after])
+
+	# Pass-7 (f) quantize_angle_idx(NAN/INF) == 0 and all Path-A float setters stay finite on NAN
+	var ac_p7: Node2D = AC2DCls.new() as Node2D
+	_assert_true(int(ac_p7.quantize_angle_idx(NAN)) == 0 and int(ac_p7.quantize_angle_idx(INF)) == 0 and int(ac_p7.quantize_angle_idx(-INF)) == 0, "G25-CPU-LOBBY-REPLAY Pass-7 quantize_angle_idx(NAN/INF) must return 0")
+	ac_p7.set("pitch_deg", NAN)
+	_assert_true(is_finite(float(ac_p7.get("pitch_deg"))), "G25-CPU-LOBBY-REPLAY Pass-7 SpriteStackAngleCache2D pitch_deg=NAN not guarded")
+	ac_p7.free()
+
+	var ss_p7: Node2D = SS2DCls.new() as Node2D
+	for prop_n in [
+		"yaw_deg", "pitch_deg", "self_shadow_strength", "restack_spacing", "slice_spread",
+		"sun_az_deg", "sun_elev_deg", "turret_angle_deg", "hue_shift_strength", "z_clip",
+		"squash_stretch", "phase_lag_amp", "phase_lag_freq", "ghost_opacity",
+		"emissive_blink_period", "emissive_blink_duty", "emissive_blink_phase",
+		"pixel_scale", "z_scale",
+	]:
+		ss_p7.set(prop_n, NAN)
+		_assert_true(is_finite(float(ss_p7.get(prop_n))), "G25-CPU-LOBBY-REPLAY Pass-7 SpriteStack2D.%s=NAN not guarded" % prop_n)
+	ss_p7.free()
+
+	var sb_p7: Node2D = BatchCls.new() as Node2D
+	for sb_prop in ["default_pixel_scale", "shadow_alpha", "inner_outline_alpha"]:
+		sb_p7.set(sb_prop, NAN)
+		_assert_true(is_finite(float(sb_p7.get(sb_prop))), "G25-CPU-LOBBY-REPLAY Pass-7 SpriteStackBatch2D.%s=NAN not guarded" % sb_prop)
+	sb_p7.free()
+
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)
 	_rm_dir_recursive(tmp_dir)

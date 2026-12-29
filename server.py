@@ -2950,9 +2950,11 @@ def api_export(req: ExportRequest) -> dict[str, Any]:
         out_dir = (EXPORTS_DIR / safe_asset_id).resolve()
         if not _is_within(out_dir, EXPORTS_DIR):
             raise HTTPException(status_code=400, detail="Invalid export target")
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        staging_dir = (EXPORTS_DIR / f".staging_{out_dir.name}_{uuid.uuid4().hex[:8]}").resolve()
+        if not _is_within(staging_dir, EXPORTS_DIR):
+            raise HTTPException(status_code=400, detail="Invalid staging target")
+        staging_dir.mkdir(parents=True, exist_ok=True)
 
         norm_overrides = engine_project.normalize_asset_overrides(overrides)
         export_preset = (
@@ -2971,16 +2973,37 @@ def api_export(req: ExportRequest) -> dict[str, Any]:
         }
         if "include_godot_adapter" in inspect.signature(engine_exporter.export_asset_bundle).parameters:
             export_kwargs["include_godot_adapter"] = bool(req.include_godot_adapter)
-        metadata = engine_exporter.export_asset_bundle(
-            res["baked_parts"],
-            res["view_bundle"],
-            export_preset,
-            str(out_dir),
-            safe_asset_id,
-            **export_kwargs,
-        )
         zip_name = f"{safe_asset_id}.zip"
-        _zip_directory(out_dir, EXPORTS_DIR / zip_name)
+        staging_zip = EXPORTS_DIR / f".staging_{safe_asset_id}_{uuid.uuid4().hex[:8]}.zip"
+        backup_dir: Path | None = None
+        try:
+            metadata = engine_exporter.export_asset_bundle(
+                res["baked_parts"],
+                res["view_bundle"],
+                export_preset,
+                str(staging_dir),
+                safe_asset_id,
+                **export_kwargs,
+            )
+            _zip_directory(staging_dir, staging_zip)
+            if out_dir.exists():
+                backup_dir = (EXPORTS_DIR / f".backup_{out_dir.name}_{uuid.uuid4().hex[:8]}").resolve()
+                os.replace(out_dir, backup_dir)
+            try:
+                os.replace(staging_dir, out_dir)
+            except Exception:
+                if backup_dir is not None and backup_dir.exists() and not out_dir.exists():
+                    os.replace(backup_dir, out_dir)
+                raise
+            os.replace(staging_zip, EXPORTS_DIR / zip_name)
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        except Exception:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            staging_zip.unlink(missing_ok=True)
+            staging_zip.with_suffix(".zip.tmp").unlink(missing_ok=True)
+            raise
     except HTTPException:
         raise
     except Exception as exc:
@@ -3081,6 +3104,8 @@ def api_project_load(asset_id: str) -> dict[str, Any]:
 
     try:
         data = engine_project.load_project(str(proj_path))
+    except (json.JSONDecodeError, ValueError, KeyError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Corrupt or invalid project file: {exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to load project: {exc}") from exc
     return _to_jsonable(data)
@@ -3303,7 +3328,7 @@ _FRONTEND_MIME_TYPES: dict[str, str] = {
 
 
 def _serve_frontend_file(rel_path: str) -> Response:
-    if not rel_path or "\x00" in rel_path or ".." in rel_path or rel_path.startswith(("/", "\\")):
+    if not rel_path or "\x00" in rel_path or ".." in rel_path or rel_path.startswith(("/", "\\")) or "\\" in rel_path:
         raise HTTPException(status_code=400, detail="Invalid asset path")
     target = (FRONTEND_DIR / rel_path).resolve()
     if not _is_within(target, FRONTEND_DIR):
