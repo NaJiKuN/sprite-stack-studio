@@ -1070,9 +1070,11 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 			if args.size() >= 4:
 				var r_q10: int = int(args[2])
 				var depth_q10: int = int(args[3])
-				if r_q10 > 0 and depth_q10 != 0:
-					var rim: int = int(args[4]) if args.size() >= 5 else 1536
-					stamp_crater_q10(int(args[0]), int(args[1]), r_q10, depth_q10, rim, faction)
+				var rim: int = int(args[4]) if args.size() >= 5 else 1536
+				if r_q10 > 0 and r_q10 <= 262144 and depth_q10 != 0 and depth_q10 >= -262144 and depth_q10 <= 262144 and rim >= 0 and rim <= 262144:
+					var cx_cr: int = clampi(int(args[0]), -flow.half_w_q10, flow.half_w_q10)
+					var cy_cr: int = clampi(int(args[1]), -flow.half_d_q10, flow.half_d_q10)
+					stamp_crater_q10(cx_cr, cy_cr, r_q10, depth_q10, rim, faction)
 					ok = true
 
 		_RtsCommandJournal.CmdType.CMD_CARVE_SPHERE:
@@ -1091,8 +1093,10 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 				var b_layer: int = int(args[2])
 				var p0_q10: int = int(args[3])
 				var r_cells: int = int(args[4]) if args.size() >= 5 else 6
-				if (b_layer == 0 or b_layer == 1) and p0_q10 > 0 and r_cells > 0 and r_cells <= 64:
-					detonate_blast_q10(int(args[0]), int(args[1]), b_layer, p0_q10, r_cells, faction)
+				if (b_layer == 0 or b_layer == 1) and p0_q10 > 0 and p0_q10 <= _RtsFlowField.MAX_BLAST_P0_Q10 and r_cells > 0 and r_cells <= 64:
+					var bx_q10: int = clampi(int(args[0]), -flow.half_w_q10, flow.half_w_q10)
+					var by_q10: int = clampi(int(args[1]), -flow.half_d_q10, flow.half_d_q10)
+					detonate_blast_q10(bx_q10, by_q10, b_layer, p0_q10, r_cells, faction)
 					ok = true
 
 		_RtsCommandJournal.CmdType.CMD_USE_ABILITY:

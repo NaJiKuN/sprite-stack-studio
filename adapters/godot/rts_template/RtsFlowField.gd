@@ -37,6 +37,7 @@ const SLAB_ROOF := 2
 const SLAB_BRICK := 3
 
 # Engine-unified physics constants (pruned from per-map nav_spec)
+const MAX_BLAST_P0_Q10 := 16777216 # 16384.0 in Q10; prevents int64 & PackedInt32Array overflow
 const BLAST_DECAY_Q10 := 560
 const BLAST_MACH_GAIN_Q10 := 440
 const BLAST_DIFFRACT_STEP_Q10 := 10240
@@ -517,11 +518,13 @@ func _rebuild_dual_cells_from_vertices(x0: int, y0: int, x1: int, y1: int) -> vo
 
 # ==================== COORDINATE & TERRAIN QUERIES (PURE INT64) ====================
 func world_to_cell_x(x_q10: int) -> int:
-	return clampi((x_q10 + half_w_q10) / cell_q10, 0, cw - 1)
+	var cx: int = clampi(x_q10, -half_w_q10, half_w_q10)
+	return clampi((cx + half_w_q10) / cell_q10, 0, cw - 1)
 
 
 func world_to_cell_y(y_q10: int) -> int:
-	return clampi((y_q10 + half_d_q10) / cell_q10, 0, cd - 1)
+	var cy: int = clampi(y_q10, -half_d_q10, half_d_q10)
+	return clampi((cy + half_d_q10) / cell_q10, 0, cd - 1)
 
 
 func cell_center_x_q10(gx: int) -> int:
@@ -540,8 +543,8 @@ func flat_node_idx(layer: int, cell_idx: int) -> int:
 
 
 func sample_terrain_z_q10(x_q10: int, y_q10: int) -> int:
-	var rx: int = clampi(x_q10 + half_w_q10, 0, (vert_w - 1) * vert_cell_q10 - 1)
-	var ry: int = clampi(y_q10 + half_d_q10, 0, (vert_d - 1) * vert_cell_q10 - 1)
+	var rx: int = clampi(clampi(x_q10, -half_w_q10, half_w_q10) + half_w_q10, 0, (vert_w - 1) * vert_cell_q10 - 1)
+	var ry: int = clampi(clampi(y_q10, -half_d_q10, half_d_q10) + half_d_q10, 0, (vert_d - 1) * vert_cell_q10 - 1)
 	var vx0: int = rx / vert_cell_q10
 	var vy0: int = ry / vert_cell_q10
 	var vx1: int = mini(vert_w - 1, vx0 + 1)
@@ -583,10 +586,12 @@ func is_build_cell_valid_q10(cx_q10: int, cy_q10: int) -> bool:
 
 
 func is_build_footprint_valid_q10(cx_q10: int, cy_q10: int, half_q10: int) -> bool:
-	if half_q10 < 0:
+	if half_q10 < 0 or half_q10 >= half_w_q10 or half_q10 >= half_d_q10:
 		return false
 	var h: int = half_q10
-	if cx_q10 - h < -half_w_q10 or cx_q10 + h >= half_w_q10 or cy_q10 - h < -half_d_q10 or cy_q10 + h >= half_d_q10:
+	if cx_q10 < (-half_w_q10 + h) or cx_q10 >= (half_w_q10 - h):
+		return false
+	if cy_q10 < (-half_d_q10 + h) or cy_q10 >= (half_d_q10 - h):
 		return false
 	var gx0: int = world_to_cell_x(cx_q10 - h)
 	var gx1: int = world_to_cell_x(cx_q10 + h)
@@ -945,17 +950,27 @@ func remove_rect_obstacle_q10(cx_q10: int, cy_q10: int, hw_q10: int, hd_q10: int
 
 
 func add_circle_obstacle_q10(cx_q10: int, cy_q10: int, r_q10: int) -> void:
-	var gx0: int = world_to_cell_x(cx_q10 - r_q10)
-	var gx1: int = world_to_cell_x(cx_q10 + r_q10)
-	var gy0: int = world_to_cell_y(cy_q10 - r_q10)
-	var gy1: int = world_to_cell_y(cy_q10 + r_q10)
-	var r2: int = r_q10 * r_q10
+	if r_q10 <= 0:
+		return
+	var safe_r: int = mini(r_q10, maxi(half_w_q10, half_d_q10) * 2)
+	var gx0: int = world_to_cell_x(cx_q10 - safe_r) if cx_q10 > -9223372036854775807 + safe_r else 0
+	var gx1: int = world_to_cell_x(cx_q10 + safe_r) if cx_q10 < 9223372036854775807 - safe_r else cw - 1
+	var gy0: int = world_to_cell_y(cy_q10 - safe_r) if cy_q10 > -9223372036854775807 + safe_r else 0
+	var gy1: int = world_to_cell_y(cy_q10 + safe_r) if cy_q10 < 9223372036854775807 - safe_r else cd - 1
+	var r2: int = safe_r * safe_r
 	for gy in range(gy0, gy1 + 1):
-		var dy: int = cell_center_y_q10(gy) - cy_q10
+		var c_y: int = cell_center_y_q10(gy)
+		var ady: int = (c_y - cy_q10) if c_y >= cy_q10 else (cy_q10 - c_y)
+		if ady < 0 or ady > safe_r:
+			continue
+		var dy2: int = ady * ady
 		var row_o: int = gy * cw
 		for gx in range(gx0, gx1 + 1):
-			var dx: int = cell_center_x_q10(gx) - cx_q10
-			if dx * dx + dy * dy <= r2:
+			var c_x: int = cell_center_x_q10(gx)
+			var adx: int = (c_x - cx_q10) if c_x >= cx_q10 else (cx_q10 - c_x)
+			if adx < 0 or adx > safe_r:
+				continue
+			if adx * adx + dy2 <= r2:
 				static_obs_u8[row_o + gx] = int(static_obs_u8[row_o + gx]) | 0x01
 	_on_bricks_mutated_rect(gx0, gy0, gx1, gy1)
 
@@ -1516,6 +1531,7 @@ func propagate_blast_q10(
 ) -> int:
 	if src_gx < 0 or src_gx >= cw or src_gy < 0 or src_gy >= cd or p0_q10 <= 0:
 		return 0
+	var safe_p0: int = mini(p0_q10, MAX_BLAST_P0_Q10)
 	var src_cidx: int = src_gy * cw + src_gx
 	if src_layer == 1 and bridge_cell_lut_u16[src_cidx] < 0:
 		return 0
@@ -1528,7 +1544,7 @@ func propagate_blast_q10(
 	var gen: int = _cbo_vis_gen
 	_cbo_heap.clear()
 
-	var p_src: int = (p0_q10 * (1024 + (int(confine_u8[src_flat]) << 1))) >> 10
+	var p_src: int = (safe_p0 * (1024 + (int(confine_u8[src_flat]) << 1))) >> 10
 	_cbo_scratch_p[src_flat] = p_src
 	_cbo_scratch_vis[src_flat] = gen
 	_cbo_heap_push((p_src << 16) | (65535 - src_packed))
@@ -1942,6 +1958,24 @@ func step_dirty_sector_budget() -> void:
 			break
 
 
+static func _normalize_dir_q10(x_q10: int, y_q10: int, gx_q10: int, gy_q10: int) -> Vector2i:
+	var sdx: int = 1 if gx_q10 >= x_q10 else -1
+	var sdy: int = 1 if gy_q10 >= y_q10 else -1
+	var adx: int = (gx_q10 - x_q10) if sdx > 0 else (x_q10 - gx_q10)
+	var ady: int = (gy_q10 - y_q10) if sdy > 0 else (y_q10 - gy_q10)
+	if adx < 0:
+		adx = 9223372036854775807
+	if ady < 0:
+		ady = 9223372036854775807
+	while adx > 1048576 or ady > 1048576:
+		adx >>= 1
+		ady >>= 1
+	var nx_a: int = adx * sdx
+	var ny_a: int = ady * sdy
+	var m_a: int = maxi(1, isqrt_i64(nx_a * nx_a + ny_a * ny_a))
+	return Vector2i((nx_a << 10) / m_a, (ny_a << 10) / m_a)
+
+
 ## Sample smooth Q10 flow direction `(fx_q10, fy_q10)` with valid-normalized 2x2 bilinear interpolation!
 func sample_flow_q10(
 	x_q10: int, y_q10: int, layer: int, goal_x_q10: int, goal_y_q10: int,
@@ -1949,11 +1983,8 @@ func sample_flow_q10(
 ) -> Vector2i:
 	if faction < 0 or faction >= num_factions or faction >= cell_flow_u8.size():
 		return Vector2i.ZERO
-	var dx_g: int = goal_x_q10 - x_q10
-	var dy_g: int = goal_y_q10 - y_q10
 	if domain == DOMAIN_AIR:
-		var m_a: int = maxi(1, isqrt_i64(dx_g * dx_g + dy_g * dy_g))
-		return Vector2i((dx_g << 10) / m_a, (dy_g << 10) / m_a)
+		return _normalize_dir_q10(x_q10, y_q10, goal_x_q10, goal_y_q10)
 
 	# On Layer 1 bridge deck: follow bridge span axis smoothly toward exit end!
 	var gx: int = world_to_cell_x(x_q10)
@@ -1962,8 +1993,8 @@ func sample_flow_q10(
 	if layer == 1 and bridge_cell_lut_u16[cidx] >= 0:
 		var sp: Dictionary = platforms_q10[bridge_span_id_i16[bridge_cell_lut_u16[cidx]]]
 		if int(sp["axis"]) == 0:
-			return Vector2i(1024 if dx_g >= 0 else -1024, 0)
-		return Vector2i(0, 1024 if dy_g >= 0 else -1024)
+			return Vector2i(1024 if goal_x_q10 >= x_q10 else -1024, 0)
+		return Vector2i(0, 1024 if goal_y_q10 >= y_q10 else -1024)
 
 	# Ground unit crossing river: route toward nearest right-hand directional bridge span approach!
 	var tgt_gx: int = world_to_cell_x(goal_x_q10)
@@ -2035,8 +2066,7 @@ func sample_flow_q10(
 		out_x = f0x; out_y = f0y
 		mag2 = out_x * out_x + out_y * out_y
 	if mag2 <= 0:
-		var m_f: int = maxi(1, isqrt_i64(dx_g * dx_g + dy_g * dy_g))
-		return Vector2i((dx_g << 10) / m_f, (dy_g << 10) / m_f)
+		return _normalize_dir_q10(x_q10, y_q10, goal_x_q10, goal_y_q10)
 	var mag: int = maxi(1, isqrt_i64(mag2))
 	return Vector2i((out_x << 10) / mag, (out_y << 10) / mag)
 

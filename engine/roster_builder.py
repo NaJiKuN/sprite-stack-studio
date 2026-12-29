@@ -1268,7 +1268,10 @@ def build_faction_roster(
         raise ValueError(f"Expected schema '{ROSTER_SCHEMA}', got '{manifest.get('schema')}'")
 
     manifest_dir = mpath.parent
-    out_root = Path(out_dir).expanduser().resolve() if out_dir else (manifest_dir / str(manifest.get("out_dir", "roster_out"))).resolve()
+    raw_manifest_out = manifest.get("out_dir", "roster_out")
+    if "\x00" in str(raw_manifest_out):
+        raise ValueError("Manifest 'out_dir' contains null byte.")
+    out_root = Path(out_dir).expanduser().resolve() if out_dir else (manifest_dir / str(raw_manifest_out)).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
     elev_deg = float(manifest.get("elev_deg", 42.8))

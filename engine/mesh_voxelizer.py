@@ -145,7 +145,12 @@ def _read_buffer_bytes(
             raw = base64.b64decode(uri[comma + 1 :]) if comma >= 0 else b""
             out.append(raw)
         elif isinstance(uri, str) and base_dir is not None:
-            ext_path = (base_dir / uri).resolve()
+            if "\x00" in uri or Path(uri).is_absolute():
+                raise ValueError("External URI escapes base directory")
+            base_resolved = base_dir.resolve()
+            ext_path = (base_resolved / uri).resolve()
+            if not ext_path.is_relative_to(base_resolved):
+                raise ValueError("External URI escapes base directory")
             out.append(ext_path.read_bytes() if ext_path.is_file() else b"")
         else:
             out.append(b"")

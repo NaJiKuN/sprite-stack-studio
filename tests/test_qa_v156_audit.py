@@ -1462,6 +1462,75 @@ assert.equal(resolveRemappedSliceIdx(part, 7), 4);
             self.assertFalse((tmp_dir / "escape.vsvox").exists())
             self.assertFalse(dest_dir.exists())
 
+    def test_pass9_mesh_voxelizer_blocks_external_uri_traversal(self) -> None:
+        from engine.mesh_voxelizer import _read_buffer_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            gltf_dir = tmp_dir / "gltf"
+            outside_dir = tmp_dir / "outside"
+            gltf_dir.mkdir()
+            outside_dir.mkdir()
+            secret = outside_dir / "secret.bin"
+            secret.write_bytes(b"SECRET_CANARY_12345")
+            safe_bin = gltf_dir / "mesh.bin"
+            safe_bin.write_bytes(b"OK_MESH")
+
+            # Valid relative URI inside base_dir still succeeds
+            self.assertEqual(_read_buffer_bytes({"buffers": [{"uri": "mesh.bin"}]}, None, gltf_dir), [b"OK_MESH"])
+
+            # Traversal, absolute path, and null-byte URIs raise ValueError
+            for bad_uri in ("../outside/secret.bin", str(secret), "mesh.bin\x00.txt"):
+                with self.subTest(uri=bad_uri):
+                    with self.assertRaises(ValueError):
+                        _read_buffer_bytes({"buffers": [{"uri": bad_uri}]}, None, gltf_dir)
+
+    def test_pass9_ply_csg_validate_reject_unsafe_ids_and_roster_null_bytes(self) -> None:
+        from engine.csg_voxel import csg_validate
+        from engine.ply_dsl import ply_validate
+        from engine.roster_builder import ROSTER_SCHEMA, build_faction_roster
+
+        for bad_id in ("../escape", "sub/part", "a\\b", "a\x00b", "C:drive", ".hidden"):
+            with self.subTest(dsl="ply", bad_id=bad_id):
+                r_asset = ply_validate({
+                    "schema": "vsply/1",
+                    "asset_id": bad_id,
+                    "parts": [{"id": "hull", "parent_id": None, "layers": [{"op": "extrude", "rect": [0, 0, 4, 4], "height": 2}]}],
+                })
+                self.assertFalse(r_asset["ok"])
+                self.assertTrue(any("Unsafe asset_id" in e for e in r_asset["errors"]))
+
+                r_part = ply_validate({
+                    "schema": "vsply/1",
+                    "asset_id": "ok_asset",
+                    "parts": [{"id": bad_id, "parent_id": None, "layers": [{"op": "extrude", "rect": [0, 0, 4, 4], "height": 2}]}],
+                })
+                self.assertFalse(r_part["ok"])
+                self.assertTrue(any("Unsafe parts[0].id" in e for e in r_part["errors"]))
+
+            with self.subTest(dsl="csg", bad_id=bad_id):
+                r_asset = csg_validate({
+                    "schema": "vscsg/2",
+                    "asset_id": bad_id,
+                    "parts": [{"id": "hull", "parent_id": None, "ops": [{"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}]}],
+                })
+                self.assertFalse(r_asset["ok"])
+                self.assertTrue(any("Unsafe asset_id" in e for e in r_asset["errors"]))
+
+                r_part = csg_validate({
+                    "schema": "vscsg/2",
+                    "asset_id": "ok_asset",
+                    "parts": [{"id": bad_id, "parent_id": None, "ops": [{"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}]}],
+                })
+                self.assertFalse(r_part["ok"])
+                self.assertTrue(any("Unsafe parts[0].id" in e for e in r_part["errors"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mpath = pathlib.Path(tmp) / "null_out.vsroster.json"
+            mpath.write_text(json.dumps({"schema": ROSTER_SCHEMA, "out_dir": "bad\x00dir", "units": []}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_faction_roster(mpath)
+
 
 if __name__ == "__main__":
     unittest.main()

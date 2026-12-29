@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,6 +24,24 @@ from .vsvox import VsvoxFrameData, VsvoxPartData, encode_vsvox
 
 CSG_SCHEMA = "vscsg/1"
 SUPPORTED_CSG_SCHEMAS = frozenset({"vscsg/1", "vscsg/2"})
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_safe_id(value: str, label: str = "asset_id") -> str:
+    s = str(value or "").strip()
+    if (
+        not s
+        or "\x00" in s
+        or "/" in s
+        or "\\" in s
+        or ".." in s
+        or ":" in s
+        or not _SAFE_ID_RE.fullmatch(s)
+    ):
+        raise ValueError(
+            f"Unsafe {label} {value!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..' or path separators."
+        )
+    return s
 SMOOTH_BLEND_CHILD_TYPES = frozenset(
     {
         "box",
@@ -550,6 +569,12 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
         errors.append(
             f"Unsupported schema '{spec.get('schema')}'. Expected one of {sorted(SUPPORTED_CSG_SCHEMAS)}."
         )
+    raw_asset_id = spec.get("asset_id")
+    if raw_asset_id is not None and str(raw_asset_id) != "":
+        try:
+            _validate_safe_id(str(raw_asset_id), "asset_id")
+        except ValueError as exc:
+            errors.append(str(exc))
     if "voxel_size" in spec and spec["voxel_size"] is not None:
         _check_finite_num(spec["voxel_size"], "Spec voxel_size", errors, min_val=0.0, max_val=CSG_MAX_VOXEL_SIZE, min_exclusive=True)
     if "canonical_dz" in spec and spec["canonical_dz"] is not None:
@@ -572,6 +597,11 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
         pid = str(p.get("id", "")).strip()
         if not pid:
             errors.append(f"parts[{pi}] is missing non-empty 'id'.")
+            continue
+        try:
+            pid = _validate_safe_id(str(p.get("id", "")), f"parts[{pi}].id")
+        except ValueError as exc:
+            errors.append(str(exc))
             continue
         if pid in seen_ids:
             errors.append(f"Duplicate part id '{pid}'.")

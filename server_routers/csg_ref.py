@@ -116,6 +116,15 @@ def _render_preview_png_b64(parts: list[engine_csg.CompiledCsgPart], canonical_d
     return pil_to_data_url(im)
 
 
+def _raise_if_unsafe_validation(val: dict[str, Any]) -> None:
+    unsafe_errs = [str(e) for e in (val.get("errors") or []) if str(e).startswith("Unsafe ")]
+    if unsafe_errs:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": unsafe_errs[0], "errors": unsafe_errs},
+        )
+
+
 @router.post("/csg/build")
 async def api_v2_csg_build(request: Request) -> dict[str, Any]:
     body, files = await parse_json_or_form(request)
@@ -729,6 +738,7 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
             if source_schema == engine_ply.PLY_SCHEMA:
                 val = engine_ply.ply_validate(spec)
                 if not val["ok"]:
+                    _raise_if_unsafe_validation(val)
                     val_diags = engine_roster.attach_repair_hints(list(val["diagnostics"]))
                     hints: list[str] = []
                     for d in val_diags:
@@ -758,6 +768,7 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
             else:
                 val = engine_csg.csg_validate(spec)
                 if not val["ok"]:
+                    _raise_if_unsafe_validation(val)
                     val_diags = engine_roster.attach_repair_hints(
                         [{"code": "CSG_ERROR", "severity": "error", "message": e} for e in val["errors"]]
                     )

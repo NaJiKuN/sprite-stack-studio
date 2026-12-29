@@ -268,6 +268,16 @@ def _enrich_roster_response(res: dict[str, Any], budget_mode: str) -> dict[str, 
     return res
 
 
+def _check_unsafe_roster_result(res: dict[str, Any]) -> None:
+    if not res.get("ok"):
+        unsafe_errs = [str(e) for e in (res.get("errors") or []) if str(e).startswith("Unsafe ")]
+        if unsafe_errs:
+            raise HTTPException(
+                status_code=400,
+                detail={"message": unsafe_errs[0], "errors": unsafe_errs},
+            )
+
+
 async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
     force = parse_bool_field(fields.get("force"), default=False)
     uid = uuid.uuid4().hex[:8]
@@ -298,6 +308,7 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
                 )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Roster build failed: {exc}") from exc
+            _check_unsafe_roster_result(res)
             return _enrich_roster_response(res, budget_mode)
         elif isinstance(fields.get("manifest"), dict):
             manifest = dict(fields["manifest"])
@@ -338,6 +349,7 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Roster build failed: {exc}") from exc
+        _check_unsafe_roster_result(res)
         return _enrich_roster_response(res, budget_mode)
     except BaseException:
         shutil.rmtree(work_dir, ignore_errors=True)

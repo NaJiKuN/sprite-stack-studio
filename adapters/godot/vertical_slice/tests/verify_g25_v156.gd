@@ -1060,6 +1060,76 @@ func _test_g25_cpu_lobby_replay() -> void:
 	_assert_true(not p8_b_neg_r and not p8_b_zero_r, "G25-CPU-LOBBY-REPLAY Pass-8 CMD_DETONATE_BLAST accepted r_cells<=0")
 	_assert_true(root_ctrl.sim.journal.commands.size() == p8_e_j0, "G25-CPU-LOBBY-REPLAY Pass-8 rejected carve/harvest/blast mutated journal (delta=%d)" % (root_ctrl.sim.journal.commands.size() - p8_e_j0))
 
+	# Pass-9: Signed int64/int32 overflow & extreme coordinate regressions
+	var p9_i64_max: int = 9223372036854775807
+	var p9_i64_min: int = -9223372036854775807 - 1
+	var p9_j0: int = root_ctrl.sim.journal.commands.size()
+	var p9_c0_pre: int = int(root_ctrl.sim.credits_i64[0])
+	var p9_u_sz0: int = root_ctrl.sim.units.size()
+	var p9_env_sz0: int = root_ctrl.sim.pending_env_events.size()
+	# (1) is_build_footprint_valid_q10 & CMD_PLACE_BUILDING wraparound
+	_assert_true(not flow_chk.is_build_footprint_valid_q10(p9_i64_min, p9_i64_min, p9_i64_max), "G25-CPU-LOBBY-REPLAY Pass-9 footprint(MIN,MIN,MAX) must be false")
+	_assert_true(not flow_chk.is_build_footprint_valid_q10(p9_i64_min, p9_i64_min, 40960), "G25-CPU-LOBBY-REPLAY Pass-9 footprint(MIN,MIN,40960) must be false")
+	_assert_true(not flow_chk.is_build_footprint_valid_q10(p9_i64_max, p9_i64_max, 40960), "G25-CPU-LOBBY-REPLAY Pass-9 footprint(MAX,MAX,40960) must be false")
+	_assert_true(not flow_chk.is_build_footprint_valid_q10(p9_i64_max, p9_i64_max, p9_i64_max), "G25-CPU-LOBBY-REPLAY Pass-9 footprint(MAX,MAX,MAX) must be false")
+	_assert_true(not flow_chk.is_build_footprint_valid_q10(p9_i64_min + 1, p9_i64_min + 1, p9_i64_max), "G25-CPU-LOBBY-REPLAY Pass-9 footprint(MIN+1,MIN+1,MAX) must be false")
+	var p9_pb_min: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([0, p9_i64_min, p9_i64_min])), true)
+	var p9_pb_max: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([0, p9_i64_max, p9_i64_max])), true)
+	_assert_true(not p9_pb_min and not p9_pb_max, "G25-CPU-LOBBY-REPLAY Pass-9 CMD_PLACE_BUILDING accepted extreme coords")
+	_assert_true(root_ctrl.sim.units.size() == p9_u_sz0 and int(root_ctrl.sim.credits_i64[0]) == p9_c0_pre, "G25-CPU-LOBBY-REPLAY Pass-9 rejected extreme CMD_PLACE_BUILDING mutated state")
+	# (2) propagate_blast_q10 & CMD_DETONATE_BLAST overflow
+	var p9_src_flat: int = flow_chk.flat_node_idx(0, 64 * flow_chk.cw + 64)
+	for p9_p0 in [p9_i64_max, 4000000000, 2147483648]:
+		flow_chk.clear_live_blasts()
+		var p9_ret: int = flow_chk.propagate_blast_q10(64, 64, 0, p9_p0, 2, true, -1)
+		_assert_true(p9_ret >= 0, "G25-CPU-LOBBY-REPLAY Pass-9 propagate_blast_q10(%d) returned negative %d" % [p9_p0, p9_ret])
+		_assert_true(int(flow_chk.blast_pressure_q10[p9_src_flat]) > 0, "G25-CPU-LOBBY-REPLAY Pass-9 blast_pressure corrupted for p0=%d (%d)" % [p9_p0, int(flow_chk.blast_pressure_q10[p9_src_flat])])
+		_assert_true(int(flow_chk.blast_max_p_q10[p9_src_flat]) >= 16777216 and int(flow_chk.blast_max_p_q10[p9_src_flat]) <= 33554432, "G25-CPU-LOBBY-REPLAY Pass-9 blast_max_p out of clamped range for p0=%d (%d)" % [p9_p0, int(flow_chk.blast_max_p_q10[p9_src_flat])])
+		_assert_true(int(flow_chk._cbo_scratch_p[p9_src_flat]) >= 16777216 and int(flow_chk._cbo_scratch_p[p9_src_flat]) <= 33554432, "G25-CPU-LOBBY-REPLAY Pass-9 _cbo_scratch_p out of clamped range for p0=%d (%d)" % [p9_p0, int(flow_chk._cbo_scratch_p[p9_src_flat])])
+	flow_chk.clear_live_blasts()
+	var p9_db_max: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_DETONATE_BLAST, PackedInt64Array([0, 0, 0, p9_i64_max, 4])), true)
+	var p9_db_big: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_DETONATE_BLAST, PackedInt64Array([0, 0, 0, 16777217, 4])), true)
+	_assert_true(not p9_db_max and not p9_db_big, "G25-CPU-LOBBY-REPLAY Pass-9 CMD_DETONATE_BLAST accepted p0_q10 > MAX_BLAST_P0_Q10")
+	# (3) world_to_cell_x/y & sample_terrain_z_q10 wraparound
+	var p9_vh0: int = int(flow_chk.vert_h_q10[0])
+	var p9_vh_last_i: int = flow_chk.vert_h_q10.size() - 1
+	var p9_vh_last: int = int(flow_chk.vert_h_q10[p9_vh_last_i])
+	flow_chk.vert_h_q10[0] = 11111
+	flow_chk.vert_h_q10[p9_vh_last_i] = 22222
+	var p9_cx_max: int = int(flow_chk.world_to_cell_x(p9_i64_max))
+	var p9_cy_max: int = int(flow_chk.world_to_cell_y(p9_i64_max))
+	var p9_cx_min: int = int(flow_chk.world_to_cell_x(p9_i64_min))
+	var p9_tz_max: int = int(flow_chk.sample_terrain_z_q10(p9_i64_max, p9_i64_max))
+	flow_chk.vert_h_q10[0] = p9_vh0
+	flow_chk.vert_h_q10[p9_vh_last_i] = p9_vh_last
+	_assert_true(p9_cx_max == 127 and p9_cy_max == 127 and p9_cx_min == 0, "G25-CPU-LOBBY-REPLAY Pass-9 world_to_cell wrap (%d, %d, %d)" % [p9_cx_max, p9_cy_max, p9_cx_min])
+	_assert_true(p9_tz_max > 20000 and p9_tz_max <= 22222, "G25-CPU-LOBBY-REPLAY Pass-9 sample_terrain_z_q10(MAX,MAX) wrapped to %d" % p9_tz_max)
+	# (4) sample_flow_q10 DOMAIN_AIR overflow
+	var p9_air_pos: Vector2i = flow_chk.sample_flow_q10(0, 0, 0, 4000000000, 4000000000, 0, 2)
+	var p9_air_neg: Vector2i = flow_chk.sample_flow_q10(0, 0, 0, -4000000000, -4000000000, 0, 2)
+	var p9_air_max: Vector2i = flow_chk.sample_flow_q10(0, 0, 0, p9_i64_max, p9_i64_max, 0, 2)
+	_assert_true(p9_air_pos.x == 724 and p9_air_pos.y == 724, "G25-CPU-LOBBY-REPLAY Pass-9 air(+4e9,+4e9) expected (724,724), got %s" % str(p9_air_pos))
+	_assert_true(p9_air_neg.x == -724 and p9_air_neg.y == -724, "G25-CPU-LOBBY-REPLAY Pass-9 air(-4e9,-4e9) expected (-724,-724), got %s" % str(p9_air_neg))
+	_assert_true(p9_air_max.x == 724 and p9_air_max.y == 724, "G25-CPU-LOBBY-REPLAY Pass-9 air(MAX,MAX) expected (724,724), got %s" % str(p9_air_max))
+	# (5) add_circle_obstacle_q10 overflow
+	var p9_obs_bak: PackedByteArray = flow_chk.static_obs_u8.duplicate()
+	flow_chk.static_obs_u8.fill(0)
+	flow_chk.add_circle_obstacle_q10(0, 0, 4000000000)
+	var p9_marked: int = 0
+	for p9_ob in flow_chk.static_obs_u8:
+		if int(p9_ob) != 0:
+			p9_marked += 1
+	flow_chk.static_obs_u8 = p9_obs_bak
+	_assert_true(p9_marked == 16384, "G25-CPU-LOBBY-REPLAY Pass-9 add_circle_obstacle_q10(0,0,4e9) expected 16384 marked cells, got %d" % p9_marked)
+	# (6) CMD_STAMP_CRATER upper bounds
+	var p9_cr_all: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_STAMP_CRATER, PackedInt64Array([0, 0, p9_i64_max, p9_i64_max, p9_i64_max])), true)
+	var p9_cr_r: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_STAMP_CRATER, PackedInt64Array([0, 0, 262145, 1024, 1024])), true)
+	var p9_cr_d: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_STAMP_CRATER, PackedInt64Array([0, 0, 16384, -262145, 1024])), true)
+	var p9_cr_rim: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_STAMP_CRATER, PackedInt64Array([0, 0, 16384, 1024, 262145])), true)
+	_assert_true(not p9_cr_all and not p9_cr_r and not p9_cr_d and not p9_cr_rim, "G25-CPU-LOBBY-REPLAY Pass-9 CMD_STAMP_CRATER accepted out-of-range args")
+	_assert_true(root_ctrl.sim.pending_env_events.size() == p9_env_sz0, "G25-CPU-LOBBY-REPLAY Pass-9 rejected CMD_STAMP_CRATER emitted env event")
+	_assert_true(root_ctrl.sim.journal.commands.size() == p9_j0, "G25-CPU-LOBBY-REPLAY Pass-9 rejected commands polluted journal (delta=%d)" % (root_ctrl.sim.journal.commands.size() - p9_j0))
+
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)
 	_rm_dir_recursive(tmp_dir)
