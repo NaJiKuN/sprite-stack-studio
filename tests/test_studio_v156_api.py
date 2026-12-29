@@ -728,6 +728,167 @@ class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
             st, _, _ = await _asgi_call(server.app, "POST", "/api/v2/roster/build", body=body, headers=hdrs)
             self.assertEqual(st, 400, f"roster/build ({fname}) -> {st}")
 
+    async def test_09_pass5_null_bytes_return_400(self) -> None:
+        from urllib.parse import unquote
+
+        # Path & query routes (ASGI servers URL-decode scope["path"] before dispatch)
+        for method, raw_path, qs in (
+            ("GET", "/api/download-export/foo%00bar.zip", b""),
+            ("GET", "/api/asset-image", b"path=foo%00.png"),
+            ("GET", "/api/asset-image", b"asset_id=foo%00bar"),
+            ("GET", "/runtime/foo%00.js", b""),
+            ("GET", "/static/foo%00.js", b""),
+            ("GET", "/foo%00.js", b""),
+            ("GET", "/modules/foo%00.js", b""),
+        ):
+            st, _rh, raw = await _asgi_call(server.app, method, unquote(raw_path), query_string=qs)
+            self.assertEqual(st, 400, f"{method} {raw_path}?{qs!r} -> {st}: {raw[:160]!r}")
+
+        # Decoded raw path with literal null byte (direct ASGI caller)
+        for path in ("/api/download-export/foo\x00bar.zip", "/runtime/foo\x00.js", "/static/foo\x00.js", "/foo\x00.js", "/modules/foo\x00.js"):
+            st, _rh, raw = await _asgi_call(server.app, "GET", path)
+            self.assertEqual(st, 400, f"GET {path!r} -> {st}: {raw[:160]!r}")
+
+        # JSON body endpoints passing source_path / bundle_dir containing \x00
+        for endpoint, payload in (
+            ("/api/suggest-cavity", {"source_path": "foo\x00bar.png"}),
+            ("/api/build-preview", {"source_path": "foo\x00bar.png"}),
+            ("/api/export", {"source_path": "foo\x00bar.png", "asset_id": "nb_test"}),
+            ("/api/inspect-views", {"source_path": "foo\x00bar.png"}),
+            ("/api/auto-align", {"source_path": "foo\x00bar.png"}),
+            ("/api/auto-fit-split", {"source_path": "foo\x00bar.png"}),
+            ("/api/import-sculta-bundle", {"bundle_dir": "foo\x00bar"}),
+        ):
+            st, _ = await _asgi_json(server.app, "POST", endpoint, payload)
+            self.assertEqual(st, 400, f"POST {endpoint} {payload!r} -> {st}")
+
+    async def test_10_pass5_nonfinite_json_422_and_persistence_guard(self) -> None:
+        hdrs = [(b"content-type", b"application/json")]
+        for endpoint in ("/api/presets/custom", "/api/kitbash", "/api/palettes/custom"):
+            for raw_body in (b'{"x": NaN}', b'{"x": Infinity}', b'{"x": -Infinity}'):
+                st, _rh, raw = await _asgi_call(server.app, "POST", endpoint, body=raw_body, headers=hdrs)
+                self.assertEqual(st, 422, f"POST {endpoint} {raw_body!r} -> {st}: {raw[:200]!r}")
+                parsed = json.loads(raw.decode("utf-8"))
+                self.assertIn("detail", parsed)
+
+        # Ensure NaN inside preset settings returns 400 and does NOT mutate user_presets.json
+        presets_path = REPO_ROOT / "user_presets.json"
+        existed_before = presets_path.exists()
+        bytes_before = presets_path.read_bytes() if existed_before else None
+
+        st_nan, _rh, raw_nan = await _asgi_call(
+            server.app,
+            "POST",
+            "/api/presets/custom",
+            body=b'{"name":"nan_preset","settings":{"slice_count":NaN}}',
+            headers=hdrs,
+        )
+        self.assertEqual(st_nan, 400, f"preset NaN settings -> {st_nan}: {raw_nan[:200]!r}")
+        if existed_before:
+            self.assertEqual(presets_path.read_bytes(), bytes_before)
+        else:
+            self.assertFalse(presets_path.exists(), "user_presets.json must not be created on rejected NaN payload")
+
+    async def test_11_pass5_no_leaked_v2_dirs_on_failure(self) -> None:
+        exp_dir = REPO_ROOT / "exports"
+        before = {p.name for p in exp_dir.iterdir() if p.name.startswith("v2_")}
+
+        # 403 path traversal / outside workspace
+        st_403, _ = await _asgi_json(
+            server.app, "POST", "/api/v2/export/spritesheet", {"vsvox_path": "/etc/passwd"}
+        )
+        self.assertEqual(st_403, 403)
+
+        # 400 corrupt vsvox across all v2 exporters + look-round + roster
+        for endpoint in (
+            "/api/v2/export/spritesheet",
+            "/api/v2/export/path-a",
+            "/api/v2/export/aseprite",
+            "/api/v2/export/single-html",
+            "/api/v2/ref/look-round",
+        ):
+            body, hdrs = _build_multipart(
+                files={"vsvox_file": ("bad.vsvox", b"CORRUPT_HEADER", "application/octet-stream")},
+            )
+            st, _, _ = await _asgi_call(server.app, "POST", endpoint, body=body, headers=hdrs)
+            self.assertEqual(st, 400, f"{endpoint} -> {st}")
+
+        st_rb, _ = await _asgi_json(
+            server.app, "POST", "/api/v2/roster/build", {"manifest": {"schema": "vsroster/1", "units": "bad"}}
+        )
+        self.assertEqual(st_rb, 400)
+
+        after = {p.name for p in exp_dir.iterdir() if p.name.startswith("v2_")}
+        self.assertEqual(after - before, set(), f"Leaked v2_* directories: {sorted(after - before)}")
+
+    async def test_12_pass5_zip_bomb_and_upload_cap_and_cors(self) -> None:
+        import io
+        import zipfile
+
+        # 1) ZIP with > MAX_ZIP_MEMBERS entries
+        buf_many = io.BytesIO()
+        with zipfile.ZipFile(buf_many, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for i in range(server.MAX_ZIP_MEMBERS + 5):
+                zf.writestr(f"f_{i}.txt", b"x")
+        body_m, hdrs_m = _build_multipart(
+            files={"files": ("many.zip", buf_many.getvalue(), "application/zip")},
+        )
+        st_m, _, _ = await _asgi_call(server.app, "POST", "/api/import-slices", body=body_m, headers=hdrs_m)
+        self.assertEqual(st_m, 400)
+
+        # 2) ZIP bomb: single tiny compressed entry expanding beyond MAX_ZIP_MEMBER_BYTES (32 MiB)
+        buf_bomb = io.BytesIO()
+        with zipfile.ZipFile(buf_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("bomb.png", b"\x00" * (server.MAX_ZIP_MEMBER_BYTES + 1024))
+        body_b, hdrs_b = _build_multipart(
+            files={"files": ("bomb.zip", buf_bomb.getvalue(), "application/zip")},
+        )
+        st_b, _, _ = await _asgi_call(server.app, "POST", "/api/import-slices", body=body_b, headers=hdrs_b)
+        self.assertEqual(st_b, 400)
+
+        # 3) Upload size cap -> 413
+        with patch.object(server, "MAX_UPLOAD_BYTES", 1024):
+            body_big, hdrs_big = _build_multipart(
+                files={"file": ("big.png", b"x" * 2048, "image/png")},
+            )
+            st_big, _, _ = await _asgi_call(server.app, "POST", "/api/upload", body=body_big, headers=hdrs_big)
+            self.assertEqual(st_big, 413)
+
+        # 4) CORS hygiene: allow_origins=["*"] must not pair with allow_credentials=True
+        st_cors, rh_cors, _ = await _asgi_call(
+            server.app,
+            "OPTIONS",
+            "/api/health",
+            headers=[
+                (b"origin", b"https://example.com"),
+                (b"access-control-request-method", b"GET"),
+            ],
+        )
+        self.assertEqual(st_cors, 200)
+        self.assertNotEqual(rh_cors.get("access-control-allow-credentials", "").lower(), "true")
+
+    async def test_13_pass5_doc_route_heading_accuracy(self) -> None:
+        st_r, res_r = await _asgi_json(server.app, "GET", "/api/v2/doc-route/roster")
+        self.assertEqual(st_r, 200)
+        self.assertIn("vsroster/1", res_r["text"])
+        self.assertIn("build-roster", res_r["text"])
+        self.assertNotIn("elastic_flex", res_r["text"])
+
+        st_m, res_m = await _asgi_json(server.app, "GET", "/api/v2/doc-route/map")
+        self.assertEqual(st_m, 200)
+        self.assertTrue(res_m["text"].startswith("### 16."), res_m["text"][:120])
+        self.assertIn("vsmap/1", res_m["text"])
+
+        st_a, res_a = await _asgi_json(server.app, "GET", "/api/v2/doc-route/aseprite")
+        self.assertEqual(st_a, 200)
+        self.assertIn("Aseprite", res_a["text"])
+        self.assertNotIn("## 5. Canonical clips[] Examples", res_a["text"])
+
+        st_v, res_v = await _asgi_json(server.app, "GET", "/api/v2/doc-route/vfx")
+        self.assertEqual(st_v, 200)
+        self.assertTrue(res_v["text"].startswith("## 6."), res_v["text"][:120])
+        self.assertNotIn("## 7.", res_v["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

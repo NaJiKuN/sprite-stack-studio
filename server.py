@@ -37,8 +37,10 @@ from urllib.parse import quote
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -98,6 +100,11 @@ ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 ALLOWED_VOX_EXTS = {".vox"}
 ALLOWED_MESH_EXTS = {".glb", ".obj"}
 
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_ZIP_MEMBERS = 512
+MAX_ZIP_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 128 * 1024 * 1024
+
 ACRONYMS = {
     "atc": "ATC",
     "vid": "VID",
@@ -134,10 +141,55 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _sanitize_json_nonfinite(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else str(val)
+    if isinstance(val, dict):
+        return {k: _sanitize_json_nonfinite(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_nonfinite(v) for v in val]
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+def _assert_strict_json(payload: Any, label: str = "Payload") -> None:
+    try:
+        json.dumps(payload, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} contains non-finite numbers (NaN/Inf)",
+        ) from exc
+
+
+async def _read_upload_capped(up: Any, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = await up.read(1024 * 1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MiB)",
+            )
+    return bytes(buf)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(_sanitize_json_nonfinite(exc.errors()))},
+    )
 
 # ---------------------------------------------------------------------------
 # Thread-safe Caches & Batch Job Registry
@@ -479,6 +531,8 @@ def _resolve_sculta_session(
     source_path: str | None = None,
 ) -> dict[str, Any] | None:
     """Resolve an active or library Sculta 3D bundle session from asset_id or source_path."""
+    if (asset_id and "\x00" in asset_id) or (source_path and "\x00" in source_path):
+        raise HTTPException(status_code=400, detail="Malformed path or asset_id: null byte not allowed")
     if asset_id:
         with _SCULTA_SESSIONS_LOCK:
             sess = _SCULTA_SESSIONS.get(asset_id)
@@ -709,6 +763,8 @@ def _resolve_source_path(
     asset_id: str | None = None,
 ) -> Path:
     """Resolve an input sheet path from source_path or asset_id."""
+    if (source_path and "\x00" in source_path) or (asset_id and "\x00" in asset_id):
+        raise HTTPException(status_code=400, detail="Malformed path or asset_id: null byte not allowed")
     if source_path:
         p = Path(source_path).expanduser()
         if not p.is_absolute():
@@ -753,6 +809,12 @@ def _resolve_layer_asset(layer: Any) -> dict[str, Any]:
     asset_id = str(spec.asset_id or "").strip() or None
     source_path = str(spec.source_path or "").strip() or None
     bundle_dir = str(spec.bundle_dir or "").strip() or None
+    if (
+        (asset_id and "\x00" in asset_id)
+        or (source_path and "\x00" in source_path)
+        or (bundle_dir and "\x00" in bundle_dir)
+    ):
+        raise HTTPException(status_code=400, detail="Malformed layer path: null byte not allowed")
 
     # Check if this layer references a Sculta 3D GLB bundle
     if kind == "sculta_3d_glb" or bundle_dir:
@@ -1250,6 +1312,15 @@ def api_presets() -> dict[str, Any]:
 
 @app.post("/api/presets/custom")
 def api_save_custom_preset(req: CustomPresetSaveRequest) -> dict[str, Any]:
+    _assert_strict_json(
+        {
+            "name": req.name,
+            "settings": req.settings,
+            "base_category": req.base_category,
+            "preset_id": req.preset_id,
+        },
+        label="Preset payload",
+    )
     try:
         saved = engine_presets.save_user_preset(
             name=req.name,
@@ -1304,6 +1375,16 @@ def api_list_kitbash() -> dict[str, Any]:
 
 @app.post("/api/kitbash")
 def api_save_kitbash(req: KitbashSaveRequest) -> dict[str, Any]:
+    _assert_strict_json(
+        {
+            "name": req.name,
+            "layer": req.layer,
+            "sockets": req.sockets,
+            "recoil": req.recoil,
+            "item_id": req.item_id,
+        },
+        label="Kitbash payload",
+    )
     try:
         item = engine_kitbash.save_kitbash_item(
             name=req.name,
@@ -1340,6 +1421,14 @@ def api_list_palettes() -> dict[str, Any]:
 
 @app.post("/api/palettes/custom")
 def api_save_custom_palette(req: CustomPaletteSaveRequest) -> dict[str, Any]:
+    _assert_strict_json(
+        {
+            "name": req.name,
+            "colors": req.colors,
+            "palette_id": req.palette_id,
+        },
+        label="Palette payload",
+    )
     try:
         saved = engine_palette.save_user_palette(
             name=req.name,
@@ -1482,6 +1571,8 @@ def api_asset_image(
     mode: str | None = Query(default=None),
 ) -> Response:
     target: Path | None = None
+    if (asset_id and "\x00" in asset_id) or (path and "\x00" in path):
+        raise HTTPException(status_code=400, detail="Malformed path or asset_id: null byte not allowed")
     if asset_id:
         item = _find_library_item(asset_id)
         if item is not None:
@@ -1544,7 +1635,7 @@ async def api_upload(file: UploadFile = File(...)) -> dict[str, Any]:
 
     safe_stem = _sanitize_id(Path(orig_name).stem, fallback=f"upload_{uuid.uuid4().hex[:6]}")
     safe_name = f"{safe_stem}{ext}"
-    raw_bytes = await file.read()
+    raw_bytes = await _read_upload_capped(file, MAX_UPLOAD_BYTES)
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
@@ -2210,72 +2301,76 @@ async def api_import_sculta_bundle(request: Request) -> dict[str, Any]:
 
     if "multipart/form-data" in content_type:
         form = await request.form()
-        glb_file = form.get("glb_file")
-        texture_sheet = form.get("texture_sheet")
-        if glb_file is None or not hasattr(glb_file, "read"):
-            raise HTTPException(status_code=400, detail="Missing required file field 'glb_file'")
-        if texture_sheet is None or not hasattr(texture_sheet, "read"):
-            raise HTTPException(status_code=400, detail="Missing required file field 'texture_sheet'")
-
-        glb_name = Path(getattr(glb_file, "filename", None) or "model.glb").name
-        glb_ext = Path(glb_name).suffix.lower() or ".glb"
-        if glb_ext not in ALLOWED_MESH_EXTS:
-            raise HTTPException(status_code=400, detail=f"Unsupported mesh extension: {glb_ext} (expected .glb or .obj)")
-
-        tex_name = Path(getattr(texture_sheet, "filename", None) or "views_hd.png").name
-        tex_ext = Path(tex_name).suffix.lower() or ".png"
-        if tex_ext not in ALLOWED_UPLOAD_EXTS:
-            raise HTTPException(status_code=400, detail=f"Unsupported texture sheet extension: {tex_ext}")
-
-        glb_bytes = await glb_file.read()
-        tex_bytes = await texture_sheet.read()
-        if not glb_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded glb_file is empty")
-        if not tex_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded texture_sheet is empty")
-
-        # Validate uploaded texture sheet decodes cleanly as an image
         try:
-            with Image.open(io.BytesIO(tex_bytes)) as test_im:
-                test_im.load()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not decode texture_sheet image: {exc}") from exc
+            glb_file = form.get("glb_file")
+            texture_sheet = form.get("texture_sheet")
+            if glb_file is None or not hasattr(glb_file, "read"):
+                raise HTTPException(status_code=400, detail="Missing required file field 'glb_file'")
+            if texture_sheet is None or not hasattr(texture_sheet, "read"):
+                raise HTTPException(status_code=400, detail="Missing required file field 'texture_sheet'")
 
-        meta_dict: dict[str, Any] | None = None
-        meta_field = form.get("metadata_json")
-        if meta_field is not None:
-            if hasattr(meta_field, "read"):
-                raw_meta = (await meta_field.read()).decode("utf-8", errors="replace").strip()
-            else:
-                raw_meta = str(meta_field).strip()
-            if raw_meta:
-                try:
-                    parsed_meta = json.loads(raw_meta)
-                    if isinstance(parsed_meta, dict):
-                        meta_dict = parsed_meta
-                except Exception as exc:
-                    raise HTTPException(status_code=400, detail=f"Invalid metadata_json: {exc}") from exc
+            glb_name = Path(getattr(glb_file, "filename", None) or "model.glb").name
+            glb_ext = Path(glb_name).suffix.lower() or ".glb"
+            if glb_ext not in ALLOWED_MESH_EXTS:
+                raise HTTPException(status_code=400, detail=f"Unsupported mesh extension: {glb_ext} (expected .glb or .obj)")
 
-        partial_preset: dict[str, Any] = {}
-        preset_field = form.get("pipeline_preset_json") or form.get("pipeline_preset")
-        if preset_field is not None:
-            raw_pr = (
-                (await preset_field.read()).decode("utf-8", errors="replace").strip()
-                if hasattr(preset_field, "read")
-                else str(preset_field).strip()
-            )
-            if raw_pr:
-                try:
-                    parsed_pr = json.loads(raw_pr)
-                    if isinstance(parsed_pr, dict):
-                        partial_preset = parsed_pr
-                except Exception as exc:
-                    raise HTTPException(status_code=400, detail=f"Invalid pipeline_preset_json: {exc}") from exc
+            tex_name = Path(getattr(texture_sheet, "filename", None) or "views_hd.png").name
+            tex_ext = Path(tex_name).suffix.lower() or ".png"
+            if tex_ext not in ALLOWED_UPLOAD_EXTS:
+                raise HTTPException(status_code=400, detail=f"Unsupported texture sheet extension: {tex_ext}")
 
-        quality_val = str(form.get("quality") or "bake").strip().lower()
-        quality = "draft" if quality_val == "draft" else "bake"
+            glb_bytes = await _read_upload_capped(glb_file, MAX_UPLOAD_BYTES)
+            tex_bytes = await _read_upload_capped(texture_sheet, MAX_UPLOAD_BYTES)
+            if not glb_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded glb_file is empty")
+            if not tex_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded texture_sheet is empty")
 
-        req_aid = str(form.get("asset_id") or "").strip()
+            # Validate uploaded texture sheet decodes cleanly as an image
+            try:
+                with Image.open(io.BytesIO(tex_bytes)) as test_im:
+                    test_im.load()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Could not decode texture_sheet image: {exc}") from exc
+
+            meta_dict: dict[str, Any] | None = None
+            meta_field = form.get("metadata_json")
+            if meta_field is not None:
+                if hasattr(meta_field, "read"):
+                    raw_meta = (await _read_upload_capped(meta_field, MAX_UPLOAD_BYTES)).decode("utf-8", errors="replace").strip()
+                else:
+                    raw_meta = str(meta_field).strip()
+                if raw_meta:
+                    try:
+                        parsed_meta = json.loads(raw_meta)
+                        if isinstance(parsed_meta, dict):
+                            meta_dict = parsed_meta
+                    except Exception as exc:
+                        raise HTTPException(status_code=400, detail=f"Invalid metadata_json: {exc}") from exc
+
+            partial_preset: dict[str, Any] = {}
+            preset_field = form.get("pipeline_preset_json") or form.get("pipeline_preset")
+            if preset_field is not None:
+                raw_pr = (
+                    (await _read_upload_capped(preset_field, MAX_UPLOAD_BYTES)).decode("utf-8", errors="replace").strip()
+                    if hasattr(preset_field, "read")
+                    else str(preset_field).strip()
+                )
+                if raw_pr:
+                    try:
+                        parsed_pr = json.loads(raw_pr)
+                        if isinstance(parsed_pr, dict):
+                            partial_preset = parsed_pr
+                    except Exception as exc:
+                        raise HTTPException(status_code=400, detail=f"Invalid pipeline_preset_json: {exc}") from exc
+
+            quality_val = str(form.get("quality") or "bake").strip().lower()
+            quality = "draft" if quality_val == "draft" else "bake"
+
+            req_aid = str(form.get("asset_id") or "").strip()
+        finally:
+            await form.close()
+
         base_stem = (
             req_aid
             or (str(meta_dict.get("asset_id") or "") if meta_dict else "")
@@ -2332,6 +2427,8 @@ async def api_import_sculta_bundle(request: Request) -> dict[str, Any]:
 
     if not raw_bundle_dir:
         raise HTTPException(status_code=400, detail="bundle_dir is required")
+    if "\x00" in str(raw_bundle_dir) or (req_aid is not None and "\x00" in str(req_aid)):
+        raise HTTPException(status_code=400, detail="Malformed bundle_dir or asset_id: null byte not allowed")
 
     bdir = Path(str(raw_bundle_dir)).expanduser()
     if not bdir.is_absolute():
@@ -2690,7 +2787,9 @@ async def api_import_slices(
             raw_name = Path(uf.filename or "slices.png").name
             if not raw_name or raw_name in (".", ".."):
                 continue
-            data = await uf.read()
+            if "\x00" in raw_name:
+                raise HTTPException(status_code=400, detail="Malformed filename: null byte not allowed")
+            data = await _read_upload_capped(uf, MAX_UPLOAD_BYTES)
             if not data:
                 continue
             dest = (tmp_dir / raw_name).resolve()
@@ -2702,22 +2801,54 @@ async def api_import_slices(
         if not saved_paths:
             raise HTTPException(status_code=400, detail="Uploaded slice files were empty")
 
-        # Handle single ZIP bundle (extract safely with zip-slip protection)
+        # Handle single ZIP bundle (extract safely with zip-slip and zip-bomb protection)
         target_path: Path
         if len(saved_paths) == 1 and saved_paths[0].suffix.lower() == ".zip":
             ext_dir = tmp_dir / "extracted"
             ext_dir.mkdir(parents=True, exist_ok=True)
             try:
                 with zipfile.ZipFile(saved_paths[0], "r") as zf:
-                    for member in zf.infolist():
+                    members = zf.infolist()
+                    if len(members) > MAX_ZIP_MEMBERS:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"ZIP archive contains too many entries (max {MAX_ZIP_MEMBERS})",
+                        )
+                    total_bytes = 0
+                    for member in members:
                         if member.is_dir():
                             continue
+                        if "\x00" in member.filename:
+                            raise HTTPException(status_code=400, detail="Malformed path inside ZIP archive")
+                        if member.file_size > MAX_ZIP_MEMBER_BYTES:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"ZIP member exceeds maximum allowed size ({MAX_ZIP_MEMBER_BYTES // (1024 * 1024)} MiB)",
+                            )
                         rel = Path(member.filename)
                         out_p = (ext_dir / rel).resolve()
                         if not _is_within(out_p, ext_dir):
                             raise HTTPException(status_code=400, detail="Unsafe path inside ZIP archive")
                         out_p.parent.mkdir(parents=True, exist_ok=True)
-                        out_p.write_bytes(zf.read(member))
+                        member_bytes = 0
+                        with zf.open(member, "r") as src_f, out_p.open("wb") as dst_f:
+                            while True:
+                                chunk = src_f.read(65536)
+                                if not chunk:
+                                    break
+                                member_bytes += len(chunk)
+                                total_bytes += len(chunk)
+                                if member_bytes > MAX_ZIP_MEMBER_BYTES:
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail=f"ZIP member exceeds maximum allowed size ({MAX_ZIP_MEMBER_BYTES // (1024 * 1024)} MiB)",
+                                    )
+                                if total_bytes > MAX_ZIP_TOTAL_BYTES:
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail=f"ZIP archive exceeds maximum total uncompressed size ({MAX_ZIP_TOTAL_BYTES // (1024 * 1024)} MiB)",
+                                    )
+                                dst_f.write(chunk)
             except HTTPException:
                 raise
             except Exception as exc:
@@ -2868,7 +2999,7 @@ def api_export(req: ExportRequest) -> dict[str, Any]:
 
 @app.get("/api/download-export/{filename}")
 def api_download_export(filename: str) -> FileResponse:
-    if "/" in filename or "\\" in filename or ".." in filename:
+    if "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
     target = (EXPORTS_DIR / filename).resolve()
     if not _is_within(target, EXPORTS_DIR):
@@ -3147,7 +3278,7 @@ _RUNTIME_MIME_TYPES: dict[str, str] = {
 
 
 def _serve_runtime_file(filename: str) -> Response:
-    if not filename or ".." in filename or filename.startswith(("/", "\\")) or "\\" in filename:
+    if not filename or "\x00" in filename or ".." in filename or filename.startswith(("/", "\\")) or "\\" in filename:
         raise HTTPException(status_code=400, detail="Invalid runtime path")
     target = (RUNTIME_DIR / filename).resolve()
     if not _is_within(target, RUNTIME_DIR):
@@ -3171,7 +3302,7 @@ _FRONTEND_MIME_TYPES: dict[str, str] = {
 
 
 def _serve_frontend_file(rel_path: str) -> Response:
-    if not rel_path or ".." in rel_path or rel_path.startswith(("/", "\\")):
+    if not rel_path or "\x00" in rel_path or ".." in rel_path or rel_path.startswith(("/", "\\")):
         raise HTTPException(status_code=400, detail="Invalid asset path")
     target = (FRONTEND_DIR / rel_path).resolve()
     if not _is_within(target, FRONTEND_DIR):

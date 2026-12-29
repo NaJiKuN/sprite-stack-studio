@@ -17,6 +17,9 @@ const _RtsDebugOverlay := preload("RtsDebugOverlay.gd")
 const _RtsCommandJournal := preload("RtsCommandJournal.gd")
 const _RtsMatchLobby := preload("RtsMatchLobby.gd")
 
+const MAX_REPLAY_META_BYTES: int = 1_048_576
+const MAX_REPLAY_BINARY_BYTES: int = 16_777_216
+
 @export var match_factions: PackedStringArray = PackedStringArray()
 @export var show_lobby_on_start: bool = false
 
@@ -145,6 +148,13 @@ func _ready() -> void:
 		rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
 	)
 	hud.build_mode_toggled.connect(func(on: bool) -> void:
+		if on and sim != null and sim.replay_mode:
+			_build_mode = false
+			if hud != null:
+				hud.set_build_mode(false)
+			if rig != null:
+				rig.clear_build_grid()
+			return
 		_build_mode = on
 		if not on and rig != null:
 			rig.clear_build_grid()
@@ -248,6 +258,11 @@ func toggle_lobby() -> void:
 	if lobby.visible:
 		lobby.visible = false
 	else:
+		_dragging_box = false
+		_panning = false
+		if hud != null:
+			hud.show_box_select = false
+		queue_redraw()
 		lobby.open_lobby(list_saved_replays())
 
 
@@ -508,7 +523,7 @@ func _issue_unit_order_at_q10(cmd_type: int, x_q10: int, y_q10: int) -> bool:
 
 
 func _on_hud_queue_unit(asset_or_spec_id: String) -> void:
-	if sim == null or sim.faction_db == null:
+	if sim == null or sim.replay_mode or sim.faction_db == null:
 		return
 	var ucode: int = sim.faction_db.get_unit_code_by_spec_or_asset(sim.get_faction_archetype(0), asset_or_spec_id)
 	if ucode < 0:
@@ -522,7 +537,8 @@ func _on_hud_queue_unit(asset_or_spec_id: String) -> void:
 
 
 func _on_hud_tactical_order(order_name: String) -> void:
-	if sim == null:
+	if sim == null or sim.replay_mode:
+		_pending_order_mode = ""
 		return
 	match order_name:
 		"attack_move":
@@ -548,7 +564,7 @@ func _on_hud_tactical_order(order_name: String) -> void:
 
 
 func _on_hud_ability_requested() -> void:
-	if sim == null or sim.faction_db == null:
+	if sim == null or sim.replay_mode or sim.faction_db == null:
 		return
 	for u in sim.units:
 		if not bool(u["alive"]) or not bool(u["selected"]) or int(u["faction"]) != 0:
@@ -683,7 +699,15 @@ func _read_replay_meta(stem: String) -> Dictionary:
 	var meta_path: String = abs_dir.path_join(clean_stem + ".meta.json")
 	if not FileAccess.file_exists(meta_path):
 		return {"ok": false, "error": "Missing meta file: %s" % meta_path}
-	var txt: String = FileAccess.get_file_as_string(meta_path)
+	var f_meta := FileAccess.open(meta_path, FileAccess.READ)
+	if f_meta == null:
+		return {"ok": false, "error": "Failed to open meta file: %s" % meta_path}
+	var m_len: int = f_meta.get_length()
+	if m_len < 1 or m_len > MAX_REPLAY_META_BYTES:
+		f_meta.close()
+		return {"ok": false, "error": "Meta file size out of range: %d" % m_len}
+	var txt: String = f_meta.get_as_text()
+	f_meta.close()
 	var parsed = JSON.parse_string(txt)
 	if not (parsed is Dictionary):
 		return {"ok": false, "error": "Malformed meta JSON: %s" % meta_path}
@@ -805,7 +829,18 @@ func list_saved_replays() -> Array[Dictionary]:
 				fn = da.get_next()
 				continue
 			var meta_p: String = abs_dir.path_join(fn)
-			var parsed = JSON.parse_string(FileAccess.get_file_as_string(meta_p))
+			var f_meta := FileAccess.open(meta_p, FileAccess.READ)
+			if f_meta == null:
+				fn = da.get_next()
+				continue
+			var m_len: int = f_meta.get_length()
+			if m_len < 1 or m_len > MAX_REPLAY_META_BYTES:
+				f_meta.close()
+				fn = da.get_next()
+				continue
+			var meta_txt: String = f_meta.get_as_text()
+			f_meta.close()
+			var parsed = JSON.parse_string(meta_txt)
 			if parsed is Dictionary:
 				var d: Dictionary = parsed
 				d["stem"] = stem
@@ -854,7 +889,11 @@ func load_saved_snapshot(stem: String) -> Dictionary:
 	var f_vsrs := FileAccess.open(vsrs_path, FileAccess.READ)
 	if f_vsrs == null:
 		return {"ok": false, "error": "Failed to open VSRS file: %s" % vsrs_path}
-	var vsrs_bytes: PackedByteArray = f_vsrs.get_buffer(f_vsrs.get_length())
+	var vsrs_len: int = f_vsrs.get_length()
+	if vsrs_len < 4 or vsrs_len > MAX_REPLAY_BINARY_BYTES:
+		f_vsrs.close()
+		return {"ok": false, "error": "VSRS file size out of range: %d" % vsrs_len}
+	var vsrs_bytes: PackedByteArray = f_vsrs.get_buffer(vsrs_len)
 	f_vsrs.close()
 
 	var vsrs_check: Dictionary = _RtsCommandJournal.validate_snapshot_bytes(vsrs_bytes)
@@ -901,7 +940,11 @@ func play_saved_replay(stem: String) -> Dictionary:
 	var f_vsrj := FileAccess.open(vsrj_path, FileAccess.READ)
 	if f_vsrj == null:
 		return {"ok": false, "error": "Failed to open VSRJ file: %s" % vsrj_path}
-	var vsrj_bytes: PackedByteArray = f_vsrj.get_buffer(f_vsrj.get_length())
+	var vsrj_len: int = f_vsrj.get_length()
+	if vsrj_len < 4 or vsrj_len > MAX_REPLAY_BINARY_BYTES:
+		f_vsrj.close()
+		return {"ok": false, "error": "VSRJ file size out of range: %d" % vsrj_len}
+	var vsrj_bytes: PackedByteArray = f_vsrj.get_buffer(vsrj_len)
 	f_vsrj.close()
 
 	var jres: Dictionary = _RtsCommandJournal.decode_journal(vsrj_bytes)
@@ -1026,6 +1069,8 @@ func _post_restore_or_restart_sync(replay_carves: bool, saved_wet_mask: PackedBy
 	_build_mode = false
 	_pending_order_mode = ""
 	_replay_target_tick = 0
+	if sim != null:
+		sim.set_replay_mode(false)
 	if hud != null:
 		hud.set_build_mode(false)
 		hud.update_hud_state(sim, autopilot_enabled, _replay_target_tick)
@@ -1321,6 +1366,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			if ke.keycode == KEY_ESCAPE:
 				lobby.visible = false
 			return
+		if ke.keycode == KEY_F9:
+			if not _last_snapshot_bytes.is_empty():
+				restore_snapshot_bytes(_last_snapshot_bytes)
+			return
+		if sim.replay_mode:
+			return
 		if ke.keycode == KEY_B:
 			_build_mode = not _build_mode
 			if hud != null:
@@ -1343,9 +1394,6 @@ func _unhandled_input(event: InputEvent) -> void:
 			set_autopilot_enabled(not autopilot_enabled)
 		elif ke.keycode == KEY_F5 and not ke.shift_pressed:
 			save_snapshot_and_journal()
-		elif ke.keycode == KEY_F9:
-			if not _last_snapshot_bytes.is_empty():
-				restore_snapshot_bytes(_last_snapshot_bytes)
 		elif ke.keycode >= KEY_1 and ke.keycode <= KEY_5:
 			sim.select_control_group(ke.keycode - KEY_0)
 	elif event is InputEventMouseButton:
@@ -1359,6 +1407,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
 		elif event.button_index == MOUSE_BUTTON_MIDDLE:
 			_panning = event.pressed
+		elif sim.replay_mode:
+			return
 		elif event.button_index == MOUSE_BUTTON_LEFT:
 			if _build_mode and event.pressed:
 				var g_b: Vector3 = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))
@@ -1446,7 +1496,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			var pan: Vector2 = rig.screen_delta_to_world_pan(event.relative)
 			_cam_center -= Vector3(pan.x, pan.y, 0.0)
 			rig.set_camera(_cam_center, _cam_yaw, _cam_zoom, 42.8)
-		elif _dragging_box:
+		elif _dragging_box and not sim.replay_mode:
 			hud.show_box_select = true
 			hud.box_select_rect = Rect2(_drag_start, event.position - _drag_start)
 		_cursor_world_vs = rig.screen_to_ground_vs(event.position, Callable(terrain, "sample_height"))

@@ -606,8 +606,45 @@ func _test_g25_cpu_lobby_replay() -> void:
 	_assert_true(int(ss_clamp.get("outline_mode")) == 2, "G25-CPU-LOBBY-REPLAY SpriteStack2D outline_mode=10 must clamp to 2 (got %d)" % int(ss_clamp.get("outline_mode")))
 	ss_clamp.free()
 
-	# Keyboard focus & lobby isolation: KEY_F1 while lobby visible (and KEY_L when inside live SceneTree viewport)
-	root_ctrl.lobby.open_lobby(root_ctrl.list_saved_replays())
+	# Pass-5 (a) Oversized .meta.json (>1 MiB) rejected cleanly in list/snapshot/replay
+	var ov_meta_path: String = tmp_dir.path_join("oversized_meta.meta.json")
+	var fm_ov := FileAccess.open(ov_meta_path, FileAccess.WRITE)
+	var ov_bytes := PackedByteArray()
+	ov_bytes.resize(1_048_577)
+	ov_bytes.fill(32)
+	ov_bytes[0] = 123 # '{'
+	ov_bytes[1_048_576] = 125 # '}'
+	fm_ov.store_buffer(ov_bytes)
+	fm_ov.close()
+	var fs_ov := FileAccess.open(tmp_dir.path_join("oversized_meta.vsrs"), FileAccess.WRITE)
+	fs_ov.store_buffer(valid_vsrs)
+	fs_ov.close()
+	var fj_ov := FileAccess.open(tmp_dir.path_join("oversized_meta.vsrj"), FileAccess.WRITE)
+	fj_ov.store_buffer(valid_vsrj)
+	fj_ov.close()
+	var ov_listed: Array[Dictionary] = root_ctrl.list_saved_replays()
+	var saw_oversized: bool = false
+	for item_ov in ov_listed:
+		if str(item_ov.get("stem", "")) == "oversized_meta":
+			saw_oversized = true
+	_assert_true(not saw_oversized, "G25-CPU-LOBBY-REPLAY list_saved_replays() must reject oversized .meta.json (>1 MiB)")
+	var ov_snap_r: Dictionary = root_ctrl.load_saved_snapshot("oversized_meta")
+	var ov_rep_r: Dictionary = root_ctrl.play_saved_replay("oversized_meta")
+	_assert_true(not bool(ov_snap_r.get("ok", false)) and not bool(ov_rep_r.get("ok", false)), "G25-CPU-LOBBY-REPLAY oversized .meta.json must fail load_saved_snapshot and play_saved_replay")
+	_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY oversized .meta.json mutated active match")
+
+	# Pass-5 (b) toggle_lobby() resets active _dragging_box/_panning/show_box_select +
+	# keyboard focus & lobby isolation: KEY_F1 while lobby visible (and KEY_L when inside live SceneTree viewport)
+	# (Single open_lobby() call via toggle_lobby() avoids synchronous headless queue_free() orphans from RtsMatchLobby.refresh_replays().)
+	root_ctrl.lobby.visible = false
+	root_ctrl._dragging_box = true
+	root_ctrl._panning = true
+	if root_ctrl.hud != null:
+		root_ctrl.hud.show_box_select = true
+	root_ctrl.toggle_lobby()
+	_assert_true(root_ctrl.lobby.visible, "G25-CPU-LOBBY-REPLAY toggle_lobby() did not open lobby")
+	_assert_true((not root_ctrl._dragging_box) and (not root_ctrl._panning), "G25-CPU-LOBBY-REPLAY toggle_lobby() opening must reset _dragging_box and _panning")
+	_assert_true(root_ctrl.hud == null or not root_ctrl.hud.show_box_select, "G25-CPU-LOBBY-REPLAY toggle_lobby() opening must clear hud.show_box_select")
 	if root_ctrl.lobby._tabs != null:
 		root_ctrl.lobby._tabs.current_tab = 1
 	root_ctrl.debug_overlay.clear_layers()
@@ -625,7 +662,80 @@ func _test_g25_cpu_lobby_replay() -> void:
 		root_ctrl._unhandled_input(ev_l)
 		_assert_true(root_ctrl.lobby.visible, "G25-CPU-LOBBY-REPLAY KEY_L closed lobby while _tag_edit had focus")
 		root_ctrl.lobby._tag_edit.release_focus()
-	root_ctrl.lobby.visible = false
+	root_ctrl.toggle_lobby()
+	_assert_true(not root_ctrl.lobby.visible, "G25-CPU-LOBBY-REPLAY toggle_lobby() did not close lobby")
+
+	# Pass-5 (c) Live commands & F5 blocked during sim.replay_mode, camera zoom kept, F9 clears replay_mode
+	var snap_before_rep: PackedByteArray = root_ctrl._last_snapshot_bytes.duplicate()
+	var jour_before_rep: PackedByteArray = root_ctrl._last_journal_bytes.duplicate()
+	_assert_true(not snap_before_rep.is_empty(), "G25-CPU-LOBBY-REPLAY expected non-empty _last_snapshot_bytes before replay check")
+	var rep_p5: Dictionary = root_ctrl.play_saved_replay("g25_replay_check")
+	_assert_true(bool(rep_p5.get("ok", false)) and bool(root_ctrl.sim.replay_mode), "G25-CPU-LOBBY-REPLAY failed to enter replay_mode for pass-5 check")
+	for _p5t in range(10):
+		root_ctrl.sim.step_fixed_tick()
+	for u_sel in root_ctrl.sim.units:
+		if bool(u_sel["alive"]) and int(u_sel["faction"]) == 0:
+			u_sel["selected"] = true
+	var p5_tick_before: int = int(root_ctrl.sim.sim_tick)
+	var p5_hash_before: int = root_ctrl.sim.compute_sim_lockstep_hash()
+	var p5_jcnt_before: int = root_ctrl.sim.journal.commands.size()
+	var p5_zoom_before: float = float(root_ctrl._cam_zoom)
+
+	# HUD callbacks blocked during replay
+	root_ctrl._on_hud_queue_unit("grizzly_tank")
+	root_ctrl._on_hud_tactical_order("attack_move")
+	root_ctrl._on_hud_tactical_order("stop")
+	root_ctrl._on_hud_tactical_order("hold_fire")
+	root_ctrl._on_hud_ability_requested()
+	if root_ctrl.hud != null:
+		root_ctrl.hud.build_mode_toggled.emit(true)
+	_assert_true(not root_ctrl._build_mode and root_ctrl._pending_order_mode.is_empty(), "G25-CPU-LOBBY-REPLAY HUD callbacks enabled build/order mode during replay")
+
+	# Hotkeys (A/P/S/H/Q/B/F5) blocked during replay
+	for kc in [KEY_A, KEY_P, KEY_S, KEY_H, KEY_Q, KEY_B, KEY_F5]:
+		var ev_k := InputEventKey.new()
+		ev_k.keycode = kc
+		ev_k.pressed = true
+		root_ctrl._unhandled_input(ev_k)
+
+	# LMB/RMB map clicks blocked during replay
+	var ev_lmb_dn := InputEventMouseButton.new()
+	ev_lmb_dn.button_index = MOUSE_BUTTON_LEFT
+	ev_lmb_dn.pressed = true
+	ev_lmb_dn.position = Vector2(320.0, 240.0)
+	root_ctrl._unhandled_input(ev_lmb_dn)
+	var ev_lmb_up := InputEventMouseButton.new()
+	ev_lmb_up.button_index = MOUSE_BUTTON_LEFT
+	ev_lmb_up.pressed = false
+	ev_lmb_up.position = Vector2(320.0, 240.0)
+	root_ctrl._unhandled_input(ev_lmb_up)
+	var ev_rmb := InputEventMouseButton.new()
+	ev_rmb.button_index = MOUSE_BUTTON_RIGHT
+	ev_rmb.pressed = true
+	ev_rmb.position = Vector2(400.0, 300.0)
+	root_ctrl._unhandled_input(ev_rmb)
+
+	_assert_true(bool(root_ctrl.sim.replay_mode), "G25-CPU-LOBBY-REPLAY replay_mode unexpectedly cleared by blocked inputs")
+	_assert_true(int(root_ctrl.sim.sim_tick) == p5_tick_before, "G25-CPU-LOBBY-REPLAY blocked inputs changed sim_tick")
+	_assert_true(root_ctrl.sim.compute_sim_lockstep_hash() == p5_hash_before, "G25-CPU-LOBBY-REPLAY blocked inputs mutated replay hash")
+	_assert_true(root_ctrl.sim.journal.commands.size() == p5_jcnt_before, "G25-CPU-LOBBY-REPLAY blocked inputs appended to replay journal")
+	_assert_true(root_ctrl._last_snapshot_bytes == snap_before_rep, "G25-CPU-LOBBY-REPLAY KEY_F5 overwrote _last_snapshot_bytes during replay")
+	_assert_true(root_ctrl._last_journal_bytes == jour_before_rep, "G25-CPU-LOBBY-REPLAY KEY_F5 overwrote _last_journal_bytes during replay")
+
+	# Camera wheel zoom still works during replay
+	var ev_wu := InputEventMouseButton.new()
+	ev_wu.button_index = MOUSE_BUTTON_WHEEL_UP
+	ev_wu.pressed = true
+	root_ctrl._unhandled_input(ev_wu)
+	_assert_true(float(root_ctrl._cam_zoom) > p5_zoom_before, "G25-CPU-LOBBY-REPLAY camera wheel zoom blocked during replay")
+
+	# F9 restores live snapshot AND clears sim.replay_mode back to false
+	var ev_f9 := InputEventKey.new()
+	ev_f9.keycode = KEY_F9
+	ev_f9.pressed = true
+	root_ctrl._unhandled_input(ev_f9)
+	_assert_true(not bool(root_ctrl.sim.replay_mode), "G25-CPU-LOBBY-REPLAY KEY_F9/restore_snapshot_bytes() failed to clear sim.replay_mode")
+	_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY KEY_F9 restored wrong state (tick=%d hash=%d)" % [int(root_ctrl.sim.sim_tick), root_ctrl.sim.compute_sim_lockstep_hash()])
 
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)

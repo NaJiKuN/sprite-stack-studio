@@ -1451,8 +1451,11 @@ def extract_rows_of_four_views(
     - Standard 1-row 4-view RGBA sheets (`views_hd.png`, `hull_views_hd.png`, `stencil_combined.png`)
     - 2-row 8-view sheets (`locked_2row.png`, `stencil_2row.png`) -> returns 2 rows of 4 views!
     """
-    pil = img_or_path if isinstance(img_or_path, Image.Image) else Image.open(img_or_path)
-    pil = pil.convert("RGBA")
+    if isinstance(img_or_path, Image.Image):
+        pil = img_or_path.convert("RGBA")
+    else:
+        with Image.open(img_or_path) as opened:
+            pil = opened.convert("RGBA")
     arr = np.asarray(pil, dtype=np.uint8)
 
     has_transparent = bool((arr[..., 3] < 128).any())

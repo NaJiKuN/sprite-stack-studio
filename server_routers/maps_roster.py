@@ -153,10 +153,28 @@ async def api_v2_maps_validate(request: Request) -> dict[str, Any]:
         await close_uploads(files)
 
 
+_MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+
+
+async def _read_upload_capped(up: Any, max_bytes: int = _MAX_UPLOAD_BYTES) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = await up.read(1024 * 1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MiB)",
+            )
+    return bytes(buf)
+
+
 async def _handle_maps_validate(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
     map_up = files.get("map_file") or files.get("file")
     if map_up is not None:
-        raw_bytes = await map_up.read()
+        raw_bytes = await _read_upload_capped(map_up)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded map file is empty")
         mdata = parse_json_field(raw_bytes, "map_file")
@@ -248,72 +266,75 @@ async def _handle_roster_build(fields: dict[str, Any], files: dict[str, Any]) ->
     uid = uuid.uuid4().hex[:8]
     work_dir = (EXPORTS_DIR / f"v2_roster_{uid}").resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        man_up = files.get("manifest_file") or files.get("file")
+        if man_up is not None:
+            raw_bytes = await _read_upload_capped(man_up)
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded roster manifest is empty")
+            manifest = parse_json_field(raw_bytes, "manifest_file")
+            if not isinstance(manifest, dict):
+                raise HTTPException(status_code=400, detail="Roster manifest root must be a JSON object")
+        elif fields.get("manifest_path"):
+            mp = safe_resolve_path(str(fields["manifest_path"]), must_exist=True)
+            try:
+                manifest_disk = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid roster manifest JSON: {exc}") from exc
+            if not isinstance(manifest_disk, dict):
+                raise HTTPException(status_code=400, detail="Roster manifest root must be an object")
+            budget_mode = _resolve_budget_mode_param(fields, manifest_disk)
+            engine_bm = "all_facings" if budget_mode == "global" else budget_mode
+            try:
+                res = engine_roster.build_faction_roster(
+                    mp, out_dir=work_dir / "out", force=force, budget_mode=engine_bm
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Roster build failed: {exc}") from exc
+            return _enrich_roster_response(res, budget_mode)
+        elif isinstance(fields.get("manifest"), dict):
+            manifest = dict(fields["manifest"])
+        elif fields.get("manifest_json") is not None:
+            manifest = parse_json_field(fields["manifest_json"], "manifest_json")
+            if not isinstance(manifest, dict):
+                raise HTTPException(status_code=400, detail="Roster manifest root must be a JSON object")
+        elif fields.get("schema") == engine_roster.ROSTER_SCHEMA:
+            manifest = dict(fields)
+        else:
+            raise HTTPException(status_code=400, detail="Provide 'manifest', 'manifest_path', or 'manifest_file'")
 
-    man_up = files.get("manifest_file") or files.get("file")
-    if man_up is not None:
-        raw_bytes = await man_up.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded roster manifest is empty")
-        manifest = parse_json_field(raw_bytes, "manifest_file")
-        if not isinstance(manifest, dict):
-            raise HTTPException(status_code=400, detail="Roster manifest root must be a JSON object")
-    elif fields.get("manifest_path"):
-        mp = safe_resolve_path(str(fields["manifest_path"]), must_exist=True)
-        try:
-            manifest_disk = json.loads(mp.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid roster manifest JSON: {exc}") from exc
-        if not isinstance(manifest_disk, dict):
-            raise HTTPException(status_code=400, detail="Roster manifest root must be an object")
-        budget_mode = _resolve_budget_mode_param(fields, manifest_disk)
+        budget_mode = _resolve_budget_mode_param(fields, manifest)
         engine_bm = "all_facings" if budget_mode == "global" else budget_mode
+
+        raw_units = manifest.get("units")
+        if raw_units is not None and not isinstance(raw_units, list):
+            raise HTTPException(status_code=400, detail="Roster manifest 'units' must be a list")
+
+        # Resolve any relative unit source paths safely against STUDIO_ROOT before building from temp manifest
+        resolved_units: list[dict[str, Any]] = []
+        for idx, u in enumerate(list(raw_units or [])):
+            if not isinstance(u, dict):
+                raise HTTPException(status_code=400, detail=f"Roster manifest units[{idx}] must be an object")
+            uc = dict(u)
+            src_val = uc.get("source") or uc.get("path")
+            if src_val:
+                sp = safe_resolve_path(str(src_val), must_exist=True)
+                uc["source"] = str(sp)
+            resolved_units.append(uc)
+        manifest["units"] = resolved_units
+
+        man_path = work_dir / "roster.vsroster.json"
+        man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         try:
             res = engine_roster.build_faction_roster(
-                mp, out_dir=work_dir / "out", force=force, budget_mode=engine_bm
+                man_path, out_dir=work_dir / "out", force=force, budget_mode=engine_bm
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Roster build failed: {exc}") from exc
         return _enrich_roster_response(res, budget_mode)
-    elif isinstance(fields.get("manifest"), dict):
-        manifest = dict(fields["manifest"])
-    elif fields.get("manifest_json") is not None:
-        manifest = parse_json_field(fields["manifest_json"], "manifest_json")
-        if not isinstance(manifest, dict):
-            raise HTTPException(status_code=400, detail="Roster manifest root must be a JSON object")
-    elif fields.get("schema") == engine_roster.ROSTER_SCHEMA:
-        manifest = dict(fields)
-    else:
-        raise HTTPException(status_code=400, detail="Provide 'manifest', 'manifest_path', or 'manifest_file'")
-
-    budget_mode = _resolve_budget_mode_param(fields, manifest)
-    engine_bm = "all_facings" if budget_mode == "global" else budget_mode
-
-    raw_units = manifest.get("units")
-    if raw_units is not None and not isinstance(raw_units, list):
-        raise HTTPException(status_code=400, detail="Roster manifest 'units' must be a list")
-
-    # Resolve any relative unit source paths safely against STUDIO_ROOT before building from temp manifest
-    resolved_units: list[dict[str, Any]] = []
-    for idx, u in enumerate(list(raw_units or [])):
-        if not isinstance(u, dict):
-            raise HTTPException(status_code=400, detail=f"Roster manifest units[{idx}] must be an object")
-        uc = dict(u)
-        src_val = uc.get("source") or uc.get("path")
-        if src_val:
-            sp = safe_resolve_path(str(src_val), must_exist=True)
-            uc["source"] = str(sp)
-        resolved_units.append(uc)
-    manifest["units"] = resolved_units
-
-    man_path = work_dir / "roster.vsroster.json"
-    man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    try:
-        res = engine_roster.build_faction_roster(
-            man_path, out_dir=work_dir / "out", force=force, budget_mode=engine_bm
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Roster build failed: {exc}") from exc
-    return _enrich_roster_response(res, budget_mode)
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
 
 
 def _validate_sim_probe_request(body: dict[str, Any]) -> tuple[list[str], str, int, int, float]:

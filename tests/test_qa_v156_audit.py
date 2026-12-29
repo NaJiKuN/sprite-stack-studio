@@ -800,6 +800,114 @@ class TestQaV156Audit(unittest.TestCase):
                 self.assertEqual(r_proj.status_code, 400, r_proj.text)
                 self.assertFalse((projects_dir / "nan_proj.ssproj").exists())
 
+    def test_pass5_doc_route_all_topics_content_accuracy(self) -> None:
+        cli_py = str(ROOT / "cli.py")
+        expectations: dict[str, tuple[list[str], list[str]]] = {
+            "ply": (["vsply/1", "build-ply", "Ops:"], []),
+            "csg": (["vscsg/1", "Hard Rules", "BODY_PLANS:"], []),
+            "aseprite": (["Bidirectional `.aseprite`", "export-aseprite", "import-slices", "--watch"], ['"parts": [{']),
+            "map": (["### 16. Production RTS Maps", "vsmap/1", "generate-map"], ['"parts": [{']),
+            "roster": (["vsroster/1", "build-roster", "16 SB"], ["elastic_flex", "capture_filmstrip_png"]),
+            "vfx": (["VoxelVfxDirector", "Muzzle Flash", "Shield / EMP Pulse"], ["## 7. Closed-Loop Workflow"]),
+            "spritesheet": (["SpriteStack2D", "SpriteStackBatch2D", "SpriteStackAngleCache2D"], []),
+            "skill": (["voxelstack-sprite-stacking", "doc-route", "stacking"], []),
+            "stacking": (["voxelstack-sprite-stacking", "doc-route", "stacking"], []),
+        }
+        for topic, (must_have, must_not_have) in expectations.items():
+            with self.subTest(topic=topic):
+                res = subprocess.run([sys.executable, cli_py, "doc-route", topic], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"{topic}: {res.stderr}")
+                self.assertNotEqual(res.stdout, "", f"{topic}: empty output")
+                self.assertTrue(res.stdout.lstrip() == res.stdout, f"{topic}: leading blank line drift")
+                for needle in must_have:
+                    self.assertIn(needle, res.stdout, f"{topic}: missing {needle!r}")
+                for forbidden in must_not_have:
+                    self.assertNotIn(forbidden, res.stdout, f"{topic}: unexpected bleed {forbidden!r}")
+
+    def test_pass5_cli_hardening_no_tracebacks(self) -> None:
+        from PIL import Image
+
+        cli_py = str(ROOT / "cli.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            out_dir = tmp_dir / "out"
+
+            target_file = tmp_dir / "existing_file.txt"
+            target_file.write_bytes(b"KEEP_INTACT")
+            corrupt_png = tmp_dir / "corrupt.png"
+            corrupt_png.write_bytes(b"NOT_A_PNG")
+            valid_png = tmp_dir / "valid.png"
+            Image.new("RGBA", (16, 16), (120, 160, 200, 255)).save(valid_png)
+            corrupt_proj = tmp_dir / "corrupt.ssproj"
+            corrupt_proj.write_text("{bad json", encoding="utf-8")
+            null_json = tmp_dir / "null.json"
+            null_json.write_text("null", encoding="utf-8")
+            list_json = tmp_dir / "list.json"
+            list_json.write_text("[]", encoding="utf-8")
+            valid_csg = tmp_dir / "valid_csg.json"
+            valid_csg.write_text(json.dumps({
+                "schema": "vscsg/2",
+                "asset_id": "tiny_box",
+                "parts": [{"id": "hull", "parent_id": None, "ops": [{"type": "box", "min": [-2, -2, 0], "max": [2, 2, 4]}]}],
+            }), encoding="utf-8")
+
+            cases = [
+                ("install-sdk-file", [sys.executable, cli_py, "install-sdk", "--out", str(target_file)]),
+                ("install-sdk-clean-file", [sys.executable, cli_py, "install-sdk", "--out", str(target_file), "--clean"]),
+                ("single-corrupt-png", [sys.executable, cli_py, "--input", str(corrupt_png), "--out", str(out_dir)]),
+                ("single-corrupt-proj", [sys.executable, cli_py, "--input", str(valid_png), "--project", str(corrupt_proj), "--out", str(out_dir)]),
+                ("single-neg-slices", [sys.executable, cli_py, "--input", str(valid_png), "--slices", "-5", "--out", str(out_dir)]),
+                ("single-nan-scale", [sys.executable, cli_py, "--input", str(valid_png), "--scale", "nan", "--out", str(out_dir)]),
+                ("batch-missing-dir", [sys.executable, cli_py, "--batch-dir", str(tmp_dir / "no_such_dir"), "--out", str(out_dir)]),
+                ("build-csg-ref-corrupt", [sys.executable, cli_py, "build-csg", str(valid_csg), "--ref", str(corrupt_png), "--out", str(out_dir)]),
+                ("build-csg-ref-bad-size", [sys.executable, cli_py, "build-csg", str(valid_csg), "--ref", str(valid_png), "--target-size", "bad", "--out", str(out_dir)]),
+                ("build-csg-ref-nan-yaw", [sys.executable, cli_py, "build-csg", str(valid_csg), "--ref", str(valid_png), "--yaw", "nan", "--out", str(out_dir)]),
+                ("build-csg-ref-neg-scale", [sys.executable, cli_py, "build-csg", str(valid_csg), "--ref", str(valid_png), "--art-scale", "-2", "--out", str(out_dir)]),
+                ("build-csg-null", [sys.executable, cli_py, "build-csg", str(null_json), "--out", str(out_dir)]),
+                ("build-csg-list", [sys.executable, cli_py, "build-csg", str(list_json), "--out", str(out_dir)]),
+                ("build-ply-list", [sys.executable, cli_py, "build-ply", str(list_json), "--out", str(out_dir)]),
+                ("build-ply-null-json", [sys.executable, cli_py, "build-ply", str(null_json), "--out", str(out_dir), "--json"]),
+                ("author-check-null", [sys.executable, cli_py, "author-check", str(null_json), "--out", str(out_dir)]),
+                ("import-slices-zero-size", [sys.executable, cli_py, "import-slices", str(valid_png), "--slice-size", "0x0", "--out", str(out_dir)]),
+                ("import-slices-neg-frames", [sys.executable, cli_py, "import-slices", str(valid_png), "--frames", "-1", "--out", str(out_dir)]),
+                ("generate-map-zero-splat", [sys.executable, cli_py, "generate-map", "--splat-size", "0", "--out", str(tmp_dir / "m.vsmap.json")]),
+                ("export-html-zero-steps", [sys.executable, cli_py, "export-single-html", str(SAMPLE_VSVOX), "--mode", "canvas2d", "--steps", "0", "--out", str(tmp_dir / "v.html")]),
+            ]
+            for label, cmd in cases:
+                with self.subTest(case=label):
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 1, f"{label}: rc={res.returncode} out={res.stdout} err={res.stderr}")
+                    combined = res.stdout + res.stderr
+                    self.assertNotIn("Traceback (most recent call last)", combined, f"{label} leaked traceback:\n{combined}")
+            self.assertEqual(target_file.read_bytes(), b"KEEP_INTACT")
+
+    def test_pass5_generate_rts_map_rejects_invalid_cell_size(self) -> None:
+        from engine.map_builder import generate_rts_map
+
+        for bad_cell_size in (0.0, -8.0, float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(cell_size=bad_cell_size):
+                with self.assertRaises(ValueError):
+                    generate_rts_map(grid_w=33, grid_d=33, cell_size=bad_cell_size)  # type: ignore[arg-type]
+
+    def test_pass5_html_viewer_exposes_set_cursor_light(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to syntax-check exported HTML viewer scripts")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            for mode in ("webgl2", "canvas2d"):
+                with self.subTest(mode=mode):
+                    out_html = tmp_dir / f"viewer_p5_{mode}.html"
+                    export_vsvox_single_html(SAMPLE_VSVOX, out_html, mode=mode)
+                    scripts = SCRIPT_RE.findall(out_html.read_text(encoding="utf-8"))
+                    self.assertEqual(len(scripts), 1)
+                    js = scripts[0]
+                    self.assertIn("setCursorLight(enabled, x, y, color, intensity)", js)
+                    self.assertIn('window.VoxelViewer.setCursorLight(msg.value', js)
+                    js_path = tmp_dir / f"viewer_p5_{mode}.js"
+                    js_path.write_text(js, encoding="utf-8")
+                    res = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f"node --check failed for {mode}: {res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

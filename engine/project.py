@@ -312,7 +312,8 @@ def decode_mask_from_b64(
             if not mask_data:
                 return None
             raw = mask_data
-        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        with Image.open(io.BytesIO(raw)) as opened:
+            img = opened.convert("RGBA")
     else:
         raise TypeError(f"Unsupported mask_data type: {type(mask_data)!r}")
 
