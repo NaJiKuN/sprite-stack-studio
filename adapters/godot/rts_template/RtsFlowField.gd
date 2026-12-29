@@ -1276,10 +1276,11 @@ func cast_3d_vision_q10(faction: int, bucket: int, sx: int, sy: int, eye_z_q10: 
 	const OCT_XY := [0, 1, -1, 0, 0, -1, 1, 0]
 	const OCT_YX := [0, 1, 1, 0, 0, -1, -1, 0]
 	const OCT_YY := [1, 0, 0, 1, -1, 0, 0, -1]
+	var clamped_eye_z: int = clampi(eye_z_q10, -1048576, 1048576)
 	for oct in range(8):
 		_vis_oct_scratch.fill(-2147483647)
 		_cast_octant_3d(
-			bv, em, fi, sx, sy, eye_z_q10, r_c, r2,
+			bv, em, fi, sx, sy, clamped_eye_z, r_c, r2,
 			1, 1024, 0, _vis_oct_scratch,
 			OCT_XX[oct], OCT_XY[oct], OCT_YX[oct], OCT_YY[oct],
 			self_skip_cells

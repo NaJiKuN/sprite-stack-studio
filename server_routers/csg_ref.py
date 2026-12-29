@@ -23,6 +23,7 @@ from PIL import Image, UnidentifiedImageError
 from engine import csg_voxel as engine_csg
 from engine import distance_field as engine_df
 from engine import doc_router as engine_doc_router
+from engine import image_safety as engine_image_safety
 from engine import inverse_ref as engine_inv
 from engine import maps as engine_maps
 from engine import materials as engine_materials
@@ -55,7 +56,7 @@ from .security import (
 router = APIRouter(prefix="/api/v2", tags=["csg-ref"])
 
 _VSVOX_DECODE_EXCS = (ValueError, EOFError, KeyError, struct.error, zlib.error)
-_IMAGE_DECODE_EXCS = (UnidentifiedImageError, ValueError, OSError)
+_IMAGE_DECODE_EXCS = (UnidentifiedImageError, Image.DecompressionBombError, ValueError, OSError)
 _MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 
 
@@ -246,7 +247,7 @@ async def _handle_ref_refine(fields: dict[str, Any], files: dict[str, Any]) -> d
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded reference image is empty")
         try:
-            with Image.open(io.BytesIO(raw_bytes)) as im:
+            with engine_image_safety.open_image_safe(io.BytesIO(raw_bytes)) as im:
                 raw_rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
         except _IMAGE_DECODE_EXCS as exc:
             raise HTTPException(status_code=400, detail=f"Invalid or corrupt reference image: {exc}") from exc
@@ -254,7 +255,7 @@ async def _handle_ref_refine(fields: dict[str, Any], files: dict[str, Any]) -> d
     elif ref_path_raw:
         ref_p = safe_resolve_path(str(ref_path_raw), must_exist=True)
         try:
-            with Image.open(ref_p) as im:
+            with engine_image_safety.open_image_safe(ref_p) as im:
                 raw_rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
         except _IMAGE_DECODE_EXCS as exc:
             raise HTTPException(status_code=400, detail=f"Invalid or corrupt reference image: {exc}") from exc

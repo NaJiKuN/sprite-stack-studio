@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .image_safety import open_image_safe
 from .maps import (
     _chroma_dist,
     _compute_first_hit_depths,
@@ -411,7 +412,24 @@ def _triangulate_primitive_indices(
     if raw_indices is None:
         idx = np.arange(vert_count, dtype=np.int32)
     else:
-        idx = np.asarray(raw_indices, dtype=np.int32).reshape(-1)
+        raw_arr = np.asarray(raw_indices).reshape(-1)
+        if raw_arr.size > 0:
+            if raw_arr.dtype.kind not in ("i", "u"):
+                raise ValueError(
+                    f"glTF index buffer must use integer indices, got dtype {raw_arr.dtype}"
+                )
+            if raw_arr.dtype == np.uint64:
+                if np.any(raw_arr >= np.uint64(max(0, vert_count))):
+                    raise ValueError(
+                        f"glTF index out of bounds for vertex count {vert_count}"
+                    )
+            else:
+                idx_i64 = raw_arr.astype(np.int64, copy=False)
+                if int(idx_i64.min()) < 0 or int(idx_i64.max()) >= vert_count:
+                    raise ValueError(
+                        f"glTF index out of bounds for vertex count {vert_count}"
+                    )
+        idx = raw_arr.astype(np.int32, copy=False)
 
     if idx.size < 3:
         return np.zeros((0, 3), dtype=np.int32)
@@ -570,13 +588,33 @@ def load_glb_scene_info(
                 raise ValueError("Non-finite vertex positions in glTF/GLB")
 
             mode = int(prim.get("mode", 4))
-            raw_idx = (
-                _decode_accessor(
-                    gltf, buffers, _require_gltf_int(prim["indices"], "indices")
-                )
-                if "indices" in prim and prim["indices"] is not None
-                else None
-            )
+            raw_idx: np.ndarray | None = None
+            if "indices" in prim and prim["indices"] is not None:
+                idx_acc_idx = _require_gltf_int(prim["indices"], "indices")
+                accessors = gltf.get("accessors")
+                if not isinstance(accessors, list) or idx_acc_idx < 0 or idx_acc_idx >= len(accessors):
+                    raise ValueError(f"glTF indices accessor index {idx_acc_idx} out of range")
+                idx_acc = accessors[idx_acc_idx]
+                if not isinstance(idx_acc, dict):
+                    raise ValueError(f"Invalid glTF indices accessor at index {idx_acc_idx}: expected object")
+                idx_comp_type = _require_gltf_int(idx_acc.get("componentType"), "indices.componentType")
+                if idx_comp_type not in _GLTF_SPARSE_INDEX_COMPONENT_TYPES:
+                    raise ValueError(
+                        f"Invalid glTF indices componentType {idx_comp_type}: expected one of {_GLTF_SPARSE_INDEX_COMPONENT_TYPES}"
+                    )
+                if bool(idx_acc.get("normalized", False)):
+                    raise ValueError("Invalid glTF indices accessor: normalized must be false")
+                raw_idx = _decode_accessor(gltf, buffers, idx_acc_idx)
+                if raw_idx.ndim != 1:
+                    raise ValueError(
+                        f"Invalid glTF indices accessor shape {raw_idx.shape}: expected SCALAR"
+                    )
+                if raw_idx.size > 0:
+                    idx_i64 = raw_idx.astype(np.int64, copy=False)
+                    if int(idx_i64.min()) < 0 or int(idx_i64.max()) >= int(pos.shape[0]):
+                        raise ValueError(
+                            f"glTF index out of bounds for vertex count {int(pos.shape[0])}"
+                        )
             faces = _triangulate_primitive_indices(raw_idx, int(pos.shape[0]), mode)
             if faces.shape[0] == 0:
                 continue
@@ -593,8 +631,20 @@ def load_glb_scene_info(
                 pbr = materials[int(mat_idx)].get("pbrMetallicRoughness") or {}
                 bcf = pbr.get("baseColorFactor")
                 if isinstance(bcf, (list, tuple)) and len(bcf) >= 3:
+                    rgb_vals: list[float] = []
+                    for c_el in bcf[:3]:
+                        if isinstance(c_el, bool) or not isinstance(c_el, (int, float)):
+                            raise ValueError(
+                                "Invalid glTF baseColorFactor: non-numeric element"
+                            )
+                        cf = float(c_el)
+                        if not math.isfinite(cf):
+                            raise ValueError(
+                                "Invalid glTF baseColorFactor: non-finite element"
+                            )
+                        rgb_vals.append(min(1.0, max(0.0, cf)))
                     part_color_accum.setdefault(part_name, []).append(
-                        (float(bcf[0]), float(bcf[1]), float(bcf[2]))
+                        (rgb_vals[0], rgb_vals[1], rgb_vals[2])
                     )
 
     if nodes:
@@ -852,12 +902,17 @@ def load_obj_meshes(
     default_part_name: str | None = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Parse a Wavefront .obj file (multi-object/group aware) into `{part_name: (verts, faces)}`."""
-    p = Path(obj_path_or_text)
-    if p.is_file():
-        text = p.read_text(encoding="utf-8", errors="replace")
-        fallback_name = default_part_name or p.stem or "mesh"
+    s = str(obj_path_or_text)
+    if "\n" not in s and "\r" not in s and len(s) <= 4096:
+        p = Path(s)
+        if p.is_file():
+            text = p.read_text(encoding="utf-8", errors="replace")
+            fallback_name = default_part_name or p.stem or "mesh"
+        else:
+            text = s
+            fallback_name = default_part_name or "mesh"
     else:
-        text = str(obj_path_or_text)
+        text = s
         fallback_name = default_part_name or "mesh"
 
     verts: list[tuple[float, float, float]] = []
@@ -1523,17 +1578,47 @@ def voxelize_mesh_to_grid(
     Returns:
         Solid boolean numpy array of shape `(Z, D, W)`.
     """
-    Z, D, W = int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2])
+    if len(grid_shape) != 3:
+        raise ValueError(f"Invalid grid_shape {grid_shape!r}: expected 3 dimensions")
+    dims: list[int] = []
+    for d_raw in grid_shape:
+        if isinstance(d_raw, bool) or not isinstance(d_raw, (int, np.integer)):
+            raise ValueError(f"Invalid grid_shape dimension {d_raw!r}: expected integer")
+        d_int = int(d_raw)
+        if d_int < 1 or d_int > 512:
+            raise ValueError(
+                f"Invalid grid_shape dimension {d_int}: must be in 1..512"
+            )
+        dims.append(d_int)
+    Z, D, W = dims[0], dims[1], dims[2]
+    if Z * D * W > 32_000_000:
+        raise ValueError(
+            f"grid_shape {(Z, D, W)} ({Z * D * W} voxels) exceeds maximum allowed (32000000)"
+        )
+
+    w_min = np.asarray(world_min, dtype=np.float64)
+    w_max = np.asarray(world_max, dtype=np.float64)
+    if w_min.shape != (3,) or w_max.shape != (3,):
+        raise ValueError(
+            f"world_min and world_max must have shape (3,), got {w_min.shape} and {w_max.shape}"
+        )
+    if not (np.all(np.isfinite(w_min)) and np.all(np.isfinite(w_max))):
+        raise ValueError("world_min and world_max must contain only finite values")
+
     occ_empty = np.zeros((Z, D, W), dtype=bool)
     verts = np.asarray(vertices, dtype=np.float64)
     tris = np.asarray(faces, dtype=np.int32)
     if verts.ndim != 2 or verts.shape[1] != 3 or verts.shape[0] == 0:
         return occ_empty
+    if not np.all(np.isfinite(verts)):
+        raise ValueError("vertices must contain only finite values")
     if tris.ndim != 2 or tris.shape[1] != 3 or tris.shape[0] == 0:
         return occ_empty
+    if int(tris.min()) < 0 or int(tris.max()) >= int(verts.shape[0]):
+        raise ValueError(
+            f"faces index out of bounds for vertex count {int(verts.shape[0])}"
+        )
 
-    w_min = np.asarray(world_min, dtype=np.float64)
-    w_max = np.asarray(world_max, dtype=np.float64)
     if axis_convention is not None:
         amat = parse_axis_convention(axis_convention)
         verts = verts @ amat.T
@@ -1617,7 +1702,7 @@ def extract_rows_of_four_views(
     if isinstance(img_or_path, Image.Image):
         pil = img_or_path.convert("RGBA")
     else:
-        with Image.open(img_or_path) as opened:
+        with open_image_safe(img_or_path) as opened:
             pil = opened.convert("RGBA")
     arr = np.asarray(pil, dtype=np.uint8)
 

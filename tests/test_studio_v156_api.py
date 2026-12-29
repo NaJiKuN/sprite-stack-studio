@@ -1167,6 +1167,124 @@ class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("Invalid Sculta 3D bundle or mesh", raw.decode("utf-8", errors="ignore"))
 
+    async def test_pass11_image_decompression_bombs_rejected_http_400(self) -> None:
+        import struct
+        import tempfile
+        import warnings
+        import zlib
+        from PIL import Image
+
+        def _make_solid_rgba_png(w: int, h: int) -> bytes:
+            comp = zlib.compressobj(level=1)
+            row = b"\x00" + b"\x00" * (w * 4)
+            idat = b"".join([comp.compress(row) for _ in range(h)] + [comp.flush()])
+
+            def _chunk(tag: bytes, data: bytes) -> bytes:
+                return (
+                    struct.pack(">I", len(data))
+                    + tag
+                    + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                )
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+        bombs = [
+            ("bomb_8k.png", _make_solid_rgba_png(8000, 8000)),
+            ("bomb_16k.png", _make_solid_rgba_png(16384, 16384)),
+        ]
+        with tempfile.TemporaryDirectory() as tmp_up:
+            tmp_up_path = Path(tmp_up)
+            with patch.object(server, "UPLOADS_DIR", tmp_up_path):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    for fname, png_bytes in bombs:
+                        # POST /api/v2/ref/refine
+                        body, hdrs = _build_multipart(
+                            files={"ref_file": (fname, png_bytes, "image/png")},
+                        )
+                        st, _rh, raw = await _asgi_call(
+                            server.app, "POST", "/api/v2/ref/refine", body=body, headers=hdrs
+                        )
+                        self.assertEqual(
+                            st,
+                            400,
+                            f"/api/v2/ref/refine {fname} returned {st}: {raw.decode('utf-8', errors='ignore')}",
+                        )
+
+                        # POST /api/upload
+                        body, hdrs = _build_multipart(
+                            files={"file": (fname, png_bytes, "image/png")},
+                        )
+                        st, _rh, raw = await _asgi_call(
+                            server.app, "POST", "/api/upload", body=body, headers=hdrs
+                        )
+                        self.assertEqual(
+                            st,
+                            400,
+                            f"/api/upload {fname} returned {st}: {raw.decode('utf-8', errors='ignore')}",
+                        )
+
+                    self.assertEqual(list(tmp_up_path.iterdir()), [], "Rejected bomb upload leaked file into UPLOADS_DIR")
+                    bomb_warns = [w for w in caught if issubclass(w.category, Image.DecompressionBombWarning)]
+                    res_warns = [w for w in caught if issubclass(w.category, ResourceWarning)]
+                    self.assertEqual(bomb_warns, [], f"Unexpected DecompressionBombWarning: {bomb_warns}")
+                    self.assertEqual(res_warns, [], f"Unexpected ResourceWarning: {res_warns}")
+
+    async def test_pass11_import_sculta_bundle_cleans_up_on_invalid_glb(self) -> None:
+        import io
+        import struct
+        import tempfile
+        from PIL import Image
+
+        def _make_glb(gltf_obj: dict[str, Any]) -> bytes:
+            json_raw = json.dumps(gltf_obj).encode("utf-8")
+            json_raw += b" " * ((4 - (len(json_raw) % 4)) % 4)
+            chunks = struct.pack("<II", len(json_raw), 0x4E4F534A) + json_raw
+            return struct.pack("<III", 0x46546C67, 2, 12 + len(chunks)) + chunks
+
+        buf = io.BytesIO()
+        Image.new("RGBA", (64, 16), (128, 128, 128, 255)).save(buf, format="PNG")
+        tex_png = buf.getvalue()
+        bad_glb = _make_glb(
+            {
+                "asset": {"version": "2.0"},
+                "accessors": [{"componentType": 5126, "count": 500_000_000, "type": "VEC3"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_sculta:
+            tmp_sculta_path = Path(tmp_sculta)
+            before_sessions = set(server._SCULTA_SESSIONS.keys())
+            with patch.object(server, "SCULTA_UPLOADS_DIR", tmp_sculta_path):
+                body, hdrs = _build_multipart(
+                    fields={"preset": "armor"},
+                    files={
+                        "glb_file": ("invalid_bomb.glb", bad_glb, "model/gltf-binary"),
+                        "texture_sheet": ("views_hd.png", tex_png, "image/png"),
+                    },
+                )
+                st, _rh, raw = await _asgi_call(
+                    server.app, "POST", "/api/import-sculta-bundle", body=body, headers=hdrs
+                )
+                self.assertEqual(
+                    st,
+                    400,
+                    f"Expected HTTP 400 for invalid GLB, got {st}: {raw.decode('utf-8', errors='ignore')}",
+                )
+                self.assertEqual(
+                    list(tmp_sculta_path.iterdir()),
+                    [],
+                    "Failed /api/import-sculta-bundle leaked directory into SCULTA_UPLOADS_DIR",
+                )
+                self.assertEqual(
+                    set(server._SCULTA_SESSIONS.keys()),
+                    before_sessions,
+                    "Failed /api/import-sculta-bundle leaked entry into _SCULTA_SESSIONS",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

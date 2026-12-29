@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .image_safety import open_image_safe
 from .maps import compute_sdf_normals, compute_voxel_ao
 from .materials import classify_material_ids, decode_material_map_rgba
 from .vsvox import (
@@ -59,7 +60,7 @@ _CLIP_ORDER_HINTS = ("idle", "walk", "run", "fire", "attack", "die", "death")
 
 
 def _load_rgba_u8(path: Path) -> np.ndarray:
-    with Image.open(path) as im:
+    with open_image_safe(path) as im:
         return np.asarray(im.convert("RGBA"), dtype=np.uint8)
 
 
@@ -574,6 +575,30 @@ def import_slices_to_vsvox(
     src = Path(input_path)
     if not src.exists():
         raise FileNotFoundError(f"Input path does not exist: {src}")
+
+    if canonical_dz is not None:
+        if (
+            isinstance(canonical_dz, bool)
+            or not isinstance(canonical_dz, (int, float))
+            or not math.isfinite(float(canonical_dz))
+            or float(canonical_dz) <= 0.0
+        ):
+            raise ValueError(f"canonical_dz must be a finite number > 0, got {canonical_dz!r}")
+    if ao_strength is not None:
+        if (
+            isinstance(ao_strength, bool)
+            or not isinstance(ao_strength, (int, float))
+            or not math.isfinite(float(ao_strength))
+            or float(ao_strength) < 0.0
+        ):
+            raise ValueError(f"ao_strength must be a finite number >= 0, got {ao_strength!r}")
+    if (
+        isinstance(normal_sigma, bool)
+        or not isinstance(normal_sigma, (int, float))
+        or not math.isfinite(float(normal_sigma))
+        or float(normal_sigma) < 0.0
+    ):
+        raise ValueError(f"normal_sigma must be a finite number >= 0, got {normal_sigma!r}")
 
     # Native `.aseprite` / `.ase` binary file
     if src.is_file() and src.suffix.lower() in (".aseprite", ".ase"):

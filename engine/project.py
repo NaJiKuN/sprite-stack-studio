@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .image_safety import open_image_safe
 from .materials import MATERIAL_PREVIEW_COLORS
 from .slice_patch import normalize_slice_patches
 from .types import (
@@ -312,7 +313,7 @@ def decode_mask_from_b64(
             if not mask_data:
                 return None
             raw = mask_data
-        with Image.open(io.BytesIO(raw)) as opened:
+        with open_image_safe(io.BytesIO(raw)) as opened:
             img = opened.convert("RGBA")
     else:
         raise TypeError(f"Unsupported mask_data type: {type(mask_data)!r}")

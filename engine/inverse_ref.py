@@ -26,6 +26,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .carver import compute_thin_protection_mask
+from .image_safety import open_image_safe
 from .csg_voxel import (
     CompiledCsgPart,
     compile_csg_part,
@@ -384,7 +385,7 @@ def normalize_reference_image(
         if isinstance(img_or_arr, Image.Image):
             raw_rgba = np.asarray(img_or_arr.convert("RGBA"), dtype=np.uint8)
         else:
-            with Image.open(img_or_arr) as im:
+            with open_image_safe(img_or_arr) as im:
                 raw_rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
 
     # Clean opaque background if image has no alpha cutout yet

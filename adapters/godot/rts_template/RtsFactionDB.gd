@@ -109,9 +109,9 @@ func load_from_dict(raw: Dictionary) -> bool:
 				"label": str(ad.get("label", ab_id)),
 				"cooldown_ticks": maxi(1, int(ad.get("cooldown_ticks", 300))),
 				"duration_ticks": maxi(0, int(ad.get("duration_ticks", 180))),
-				"radius_q10": _to_q10(ad.get("radius_vox", 64.0)),
-				"range_q10": _to_q10(ad.get("range_vox", 0.0)),
-				"heal_q10": _to_q10(ad.get("heal_hp", 0.0)),
+				"radius_q10": maxi(0, _to_q10(ad.get("radius_vox", 64.0))),
+				"range_q10": maxi(0, _to_q10(ad.get("range_vox", 0.0))),
+				"heal_q10": maxi(0, _to_q10(ad.get("heal_hp", 0.0))),
 				"status_tint": str(ad.get("status_tint", "")),
 				"vfx_kind": str(ad.get("vfx_kind", ab_id)),
 				"audio_kind": str(ad.get("audio_kind", "ability")),
@@ -132,13 +132,13 @@ func _quantize_unit(raw: Dictionary, ucode: int) -> Dictionary:
 	var aid: String = str(raw.get("asset_id", "grizzly"))
 	var spec_id: String = str(raw.get("spec_id", aid))
 	var dom: int = int(raw.get("domain", 0))
-	var hp_q10: int = int(raw["hp_q10"]) if raw.has("hp_q10") else _to_q10(raw.get("hp_vox", 160.0))
-	var spd_q10: int = int(raw["speed_q10"]) if raw.has("speed_q10") else _to_q10(raw.get("speed_vox", 32.0))
-	var vis_q10: int = int(raw["vision_r_q10"]) if raw.has("vision_r_q10") else _to_q10(raw.get("vision_r_vox", 128.0))
-	var rng_q10: int = int(raw["range_r_q10"]) if raw.has("range_r_q10") else _to_q10(raw.get("range_r_vox", 80.0))
-	var min_rng_q10: int = int(raw["min_range_q10"]) if raw.has("min_range_q10") else _to_q10(raw.get("min_range_vox", 0.0))
-	var dmg_q10: int = int(raw["damage_q10"]) if raw.has("damage_q10") else _to_q10(raw.get("damage_vox", 20.0))
-	var rad_q10: int = int(raw["radius_q10"]) if raw.has("radius_q10") else _to_q10(raw.get("radius_vox", 11.0))
+	var hp_q10: int = maxi(1024, int(raw["hp_q10"]) if raw.has("hp_q10") else _to_q10(raw.get("hp_vox", 160.0)))
+	var spd_q10: int = maxi(0, int(raw["speed_q10"]) if raw.has("speed_q10") else _to_q10(raw.get("speed_vox", 32.0)))
+	var vis_q10: int = maxi(0, int(raw["vision_r_q10"]) if raw.has("vision_r_q10") else _to_q10(raw.get("vision_r_vox", 128.0)))
+	var rng_q10: int = maxi(0, int(raw["range_r_q10"]) if raw.has("range_r_q10") else _to_q10(raw.get("range_r_vox", 80.0)))
+	var min_rng_q10: int = clampi(int(raw["min_range_q10"]) if raw.has("min_range_q10") else _to_q10(raw.get("min_range_vox", 0.0)), 0, rng_q10)
+	var dmg_q10: int = maxi(0, int(raw["damage_q10"]) if raw.has("damage_q10") else _to_q10(raw.get("damage_vox", 20.0)))
+	var rad_q10: int = maxi(1024, int(raw["radius_q10"]) if raw.has("radius_q10") else _to_q10(raw.get("radius_vox", 11.0)))
 	return {
 		"code": ucode,
 		"spec_id": spec_id,
@@ -182,12 +182,12 @@ func _quantize_unit(raw: Dictionary, ucode: int) -> Dictionary:
 func _quantize_building(raw: Dictionary, bcode: int) -> Dictionary:
 	var aid: String = str(raw.get("asset_id", "power_factory"))
 	var spec_id: String = str(raw.get("spec_id", aid))
-	var hp_q10: int = int(raw["hp_q10"]) if raw.has("hp_q10") else _to_q10(raw.get("hp_vox", 1000.0))
-	var vis_q10: int = int(raw["vision_r_q10"]) if raw.has("vision_r_q10") else _to_q10(raw.get("vision_r_vox", 160.0))
-	var rng_q10: int = int(raw["range_r_q10"]) if raw.has("range_r_q10") else _to_q10(raw.get("range_r_vox", 0.0))
-	var dmg_q10: int = int(raw["damage_q10"]) if raw.has("damage_q10") else _to_q10(raw.get("damage_vox", 0.0))
-	var fp_q10: int = int(raw["footprint_half_q10"]) if raw.has("footprint_half_q10") else _to_q10(raw.get("footprint_half_vox", 40.0))
-	var rad_q10: int = int(raw["radius_q10"]) if raw.has("radius_q10") else _to_q10(raw.get("radius_vox", 48.0))
+	var hp_q10: int = maxi(1024, int(raw["hp_q10"]) if raw.has("hp_q10") else _to_q10(raw.get("hp_vox", 1000.0)))
+	var vis_q10: int = maxi(0, int(raw["vision_r_q10"]) if raw.has("vision_r_q10") else _to_q10(raw.get("vision_r_vox", 160.0)))
+	var rng_q10: int = maxi(0, int(raw["range_r_q10"]) if raw.has("range_r_q10") else _to_q10(raw.get("range_r_vox", 0.0)))
+	var dmg_q10: int = maxi(0, int(raw["damage_q10"]) if raw.has("damage_q10") else _to_q10(raw.get("damage_vox", 0.0)))
+	var fp_q10: int = maxi(0, int(raw["footprint_half_q10"]) if raw.has("footprint_half_q10") else _to_q10(raw.get("footprint_half_vox", 40.0)))
+	var rad_q10: int = maxi(1024, int(raw["radius_q10"]) if raw.has("radius_q10") else _to_q10(raw.get("radius_vox", 48.0)))
 	return {
 		"code": bcode,
 		"spec_id": spec_id,
