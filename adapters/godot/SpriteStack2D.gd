@@ -324,6 +324,28 @@ enum RenderMode {
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
+@export var terrain_occlude_z_vox: float = 0.0:
+	set(value):
+		if not is_finite(value):
+			value = 0.0
+		var nv: float = maxf(0.0, value)
+		if absf(terrain_occlude_z_vox - nv) <= 1e-5:
+			return
+		terrain_occlude_z_vox = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 1.0, 0.01) var terrain_occlusion_alpha: float = 0.28:
+	set(value):
+		if not is_finite(value):
+			value = 0.28
+		var nv: float = clampf(value, 0.0, 1.0)
+		if absf(terrain_occlusion_alpha - nv) <= 1e-5:
+			return
+		terrain_occlusion_alpha = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
 @export var enable_muzzle_flash_fx: bool = true
 @export var enable_dust_fx: bool = true
 
@@ -1874,6 +1896,8 @@ func _update_part_shader_uniforms() -> void:
 			fast_mat.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
 			fast_mat.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
 			fast_mat.set_shader_parameter("ghost_opacity", ghost_opacity)
+			fast_mat.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
+			fast_mat.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
 			fast_mat.set_shader_parameter("pusher_cutout_enabled", pusher_cutout_enabled)
 			fast_mat.set_shader_parameter("pusher_local_xy", pusher_local_px)
 			fast_mat.set_shader_parameter("pusher_body_half_xy", pusher_body_half_xy)
@@ -1892,6 +1916,7 @@ func _update_part_shader_uniforms() -> void:
 			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
 			fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
 			fast_sh_mat.set_shader_parameter("ghost_opacity", 1.0)
+			fast_sh_mat.set_shader_parameter("terrain_occlude_z_vox", 0.0)
 			fast_sh_mat.set_shader_parameter("pusher_cutout_enabled", false)
 			fast_sh_mat.set_shader_parameter("palette_row_enabled", false)
 
@@ -2435,6 +2460,7 @@ func _compute_pose_sig() -> int:
 		pusher_cutout_enabled, pusher_local_px, pusher_body_half_xy, pusher_body_up,
 		emissive_blink_period, emissive_blink_duty, emissive_blink_phase, _blink_time,
 		palette_row_enabled, palette_row_index, _palette_row_count,
+		terrain_occlude_z_vox, terrain_occlusion_alpha,
 		_external_eff_scale, _external_outline_parent_rid.get_id(),
 		_external_shadow_parent_rid.get_id(), _batch_encode_id_alpha, _batch_unit_id_5b,
 	]
@@ -2548,7 +2574,7 @@ func _render_stack() -> void:
 
 	# 1. Ground Shadow Pass (Projected via CanvasGroup or Shared Batch ShadowGroup, Oval, or Off)
 	var used_shadows: int = 0
-	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001)
+	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001 and terrain_occlude_z_vox <= 0.5)
 	var throw_v: Dictionary = compute_shadow_throw_vector()
 	var k_x: float = float(throw_v["kX"])
 	var k_y: float = float(throw_v["kY"])
@@ -2792,12 +2818,24 @@ func _render_stack() -> void:
 			var rid: RID = _acquire_slice_rid(used_slices, _stack_root_rid)
 			used_slices += 1
 			RenderingServer.canvas_item_set_material(rid, fast_mat.get_rid())
+			RenderingServer.canvas_item_set_modulate(rid, Color.WHITE)
 			RenderingServer.canvas_item_set_transform(rid, Transform2D(0.0, Vector2(draw_scale, draw_scale), 0.0, Vector2.ZERO))
 			RenderingServer.canvas_item_add_texture_rect(rid, main_rect, (p["color_tex"] as Texture2D).get_rid())
 	else:
+		var occ_slice_alpha: float = terrain_occlusion_alpha
+		if terrain_occlude_z_vox > 0.001 and terrain_occlusion_alpha > 0.01:
+			var occ_z_count: int = 0
+			for oz in range(min_z, draw_max_z):
+				if float(oz) * z_phys_step < terrain_occlude_z_vox:
+					occ_z_count += 1
+			var occ_layers: float = maxf(1.0, float(occ_z_count) * float(sub_draws))
+			occ_slice_alpha = 1.0 - pow(1.0 - clampf(terrain_occlusion_alpha, 0.0, 0.999), 1.0 / occ_layers)
 		for z in range(min_z, draw_max_z):
 			var z_y_base: float = float(z) * native_eff_step
 			var z0_phys: float = float(z) * z_phys_step
+			var slice_occluded: bool = (terrain_occlude_z_vox > 0.001 and z0_phys < terrain_occlude_z_vox)
+			if slice_occluded and terrain_occlusion_alpha <= 0.01:
+				continue
 			var b_extra_y: float = 0.0
 			var b_rot_m: float = 0.0
 			if _build_active:
@@ -2847,6 +2885,10 @@ func _render_stack() -> void:
 					var rid: RID = _acquire_slice_rid(used_slices, _stack_root_rid)
 					used_slices += 1
 					RenderingServer.canvas_item_set_material(rid, (p["material"] as ShaderMaterial).get_rid())
+					RenderingServer.canvas_item_set_modulate(
+						rid,
+						Color(0.55, 0.65, 0.78, occ_slice_alpha) if slice_occluded else Color.WHITE
+					)
 					RenderingServer.canvas_item_set_transform(
 						rid,
 						_make_slice_xform(
@@ -2918,6 +2960,8 @@ func _sync_fast_part_uniforms(
 		fm.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
 		fm.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
 		fm.set_shader_parameter("ghost_opacity", ghost_opacity)
+		fm.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
+		fm.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
 		fm.set_shader_parameter("pusher_cutout_enabled", pusher_cutout_enabled)
 		fm.set_shader_parameter("pusher_local_xy", pusher_local_px)
 		fm.set_shader_parameter("pusher_body_half_xy", pusher_body_half_xy)

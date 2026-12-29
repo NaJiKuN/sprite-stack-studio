@@ -1,0 +1,473 @@
+shader_type canvas_item;
+
+// VoxelStack Studio v1.5.8 — Batch T2 Track B Single-Draw Raymarched Voxel Terrain Shader
+// Camera2D signed canvas coords (VERTEX), exact SpriteStack2D projection parity,
+// continuous bilinear raymarch + 1-step bisection with exact crossing refinement,
+// slope-classified cliff walls (zero Venetian-blind flat-top striping),
+// 360° rotated Godot 4.4 NORMAL for PointLight2D, animated flowing water, scorch,
+// Bayer4x4 shading_bands quantization, and Oklab ΔL=0 hue-shift.
+
+// Textures (filter_nearest, repeat_disable — no wrap artifacts at map borders)
+uniform sampler2D heights_wet_tex : filter_nearest, repeat_disable; // FORMAT_RGF: R=height_vox, G=wet_mask 0/1
+uniform sampler2D splat_tex : filter_nearest, repeat_disable;       // FORMAT_RGBA8: R=c0, G=c1, B=road, A=cliff
+uniform sampler2D scorch_tex : filter_nearest, repeat_disable;      // FORMAT_R8: R=scorch [0..1]
+
+// Map bounds & heightmap grid
+uniform vec2 map_min_xy = vec2(-512.0, -512.0);
+uniform vec2 map_size_xy = vec2(1024.0, 1024.0);
+uniform vec2 grid_dims = vec2(129.0, 129.0);
+uniform float cell_size_vox = 8.0;
+uniform float z_min_vox = -32.0;
+uniform float z_max_vox = 64.0;
+uniform float water_level_z = 0.0;
+
+// Camera & projection parity with SpriteStack2D.gd
+uniform vec2 cam_center_xy = vec2(0.0, 0.0);
+uniform float cam_yaw_rad = 0.0;
+uniform float pitch_rad = 0.7470009; // 42.8 deg default
+uniform float pixel_scale = 2.0;
+uniform float voxel_snap_xy = 2.0;
+uniform float voxel_step_z = 1.5;
+
+// Lighting, shading & style
+uniform vec3 sun_dir_world = vec3(0.390, -0.390, 0.834);
+uniform float shadow_strength = 0.56;
+uniform int shading_bands = 5;
+uniform float hue_shift_strength = 0.34;
+uniform float time_sec = 0.0;
+uniform bool animate_water = true;
+
+// Biome palette
+uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);          // Primary ground
+uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);          // Secondary ground
+uniform vec3 biome_c2 = vec3(0.28, 0.29, 0.31);          // Road / pavement
+uniform vec3 biome_c3 = vec3(0.44, 0.41, 0.37);          // Cliff / rock
+uniform vec3 water_shallow_rgb = vec3(0.20, 0.52, 0.62);
+uniform vec3 water_deep_rgb = vec3(0.07, 0.22, 0.34);
+uniform vec3 foam_rgb = vec3(0.84, 0.91, 0.94);
+uniform vec3 strata_dark_rgb = vec3(0.24, 0.21, 0.19);
+
+varying vec2 v_canvas_px;
+
+const int MAX_MARCH_STEPS = 64;
+const int SHADOW_MARCH_STEPS = 10;
+
+// ---- Color space helpers (matching sprite_stack_fast.gdshader) ----
+
+float srgb_to_linear_c(float c) {
+	float cc = clamp(c, 0.0, 1.0);
+	return (cc <= 0.04045) ? (cc / 12.92) : pow((cc + 0.055) / 1.055, 2.4);
+}
+
+float linear_to_srgb_c(float c) {
+	float cc = clamp(c, 0.0, 1.0);
+	return (cc <= 0.0031308) ? (cc * 12.92) : (1.055 * pow(cc, 1.0 / 2.4) - 0.055);
+}
+
+vec3 rgb_to_oklab(vec3 srgb) {
+	float r = srgb_to_linear_c(srgb.r);
+	float g = srgb_to_linear_c(srgb.g);
+	float b = srgb_to_linear_c(srgb.b);
+
+	float l_lin = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+	float m_lin = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+	float s_lin = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+
+	float l = pow(max(l_lin, 0.0), 1.0 / 3.0);
+	float m = pow(max(m_lin, 0.0), 1.0 / 3.0);
+	float s = pow(max(s_lin, 0.0), 1.0 / 3.0);
+
+	return vec3(
+		0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+		1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+		0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+	);
+}
+
+vec3 oklab_to_srgb(vec3 ok) {
+	float l_ = ok.x + 0.3963377774 * ok.y + 0.2158037573 * ok.z;
+	float m_ = ok.x - 0.1055613458 * ok.y - 0.0638541728 * ok.z;
+	float s_ = ok.x - 0.0894841775 * ok.y - 1.2914855480 * ok.z;
+	float l = l_ * l_ * l_;
+	float m = m_ * m_ * m_;
+	float s = s_ * s_ * s_;
+	vec3 lin = max(vec3(0.0), vec3(
+		+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+		-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+		-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+	));
+	return clamp(vec3(linear_to_srgb_c(lin.r), linear_to_srgb_c(lin.g), linear_to_srgb_c(lin.b)), 0.0, 1.0);
+}
+
+float bayer4x4(ivec2 px) {
+	int x = px.x & 3;
+	int y = px.y & 3;
+	int idx = (y << 2) | x;
+	const int M[16] = int[16](
+		0, 8, 2, 10,
+		12, 4, 14, 6,
+		3, 11, 1, 9,
+		15, 7, 13, 5
+	);
+	return (float(M[idx]) + 0.5) / 16.0;
+}
+
+float quantize_light_scalar(float v, int bands, float dither) {
+	if (bands <= 1) {
+		return v;
+	}
+	float bf = float(bands);
+	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+float hash21(vec2 p) {
+	p = fract(p * vec2(123.34, 456.21));
+	p += dot(p, p + 45.32);
+	return fract(p.x * p.y);
+}
+
+// ---- Coordinate & map sampling helpers ----
+
+vec2 snap_xy(vec2 w) {
+	float s = max(0.05, voxel_snap_xy);
+	return floor(w / s + 0.5) * s;
+}
+
+vec2 world_to_uv(vec2 w) {
+	return (w - map_min_xy) / max(vec2(1.0), map_size_xy);
+}
+
+bool uv_in_bounds(vec2 uv) {
+	return (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0);
+}
+
+// Exact inverse of SpriteStack2D.gd projection:
+//   rx = dx * cos_y - dy * sin_y
+//   ry = dx * sin_y + dy * cos_y
+//   sy_art = ry * squash_y - z * cos_p
+vec2 canvas_to_world_at_z(vec2 art_px, float z, vec2 center_xy, float cos_y, float sin_y, float squash_y, float cos_p) {
+	float ry = (art_px.y + z * cos_p) / max(0.15, squash_y);
+	float rx = art_px.x;
+	return center_xy + vec2(rx * cos_y + ry * sin_y, -rx * sin_y + ry * cos_y);
+}
+
+// Continuous 4-tap bilinear height sample + crisp nearest wet_mask matching vertex grid (0..grid_dims-1)
+vec2 sample_height_wet_raw(vec2 w) {
+	vec2 uv = world_to_uv(w);
+	if (!uv_in_bounds(uv)) {
+		return vec2(-1e5, 0.0);
+	}
+	vec2 gmax = max(vec2(1.0), grid_dims - vec2(1.0));
+	ivec2 imax = ivec2(int(gmax.x + 0.5), int(gmax.y + 0.5));
+	vec2 gf = uv * gmax;
+	ivec2 i0 = clamp(ivec2(floor(gf)), ivec2(0), imax);
+	ivec2 i1 = clamp(i0 + ivec2(1, 1), ivec2(0), imax);
+	vec2 fr = clamp(gf - vec2(i0), vec2(0.0), vec2(1.0));
+
+	float h00 = texelFetch(heights_wet_tex, ivec2(i0.x, i0.y), 0).r;
+	float h10 = texelFetch(heights_wet_tex, ivec2(i1.x, i0.y), 0).r;
+	float h01 = texelFetch(heights_wet_tex, ivec2(i0.x, i1.y), 0).r;
+	float h11 = texelFetch(heights_wet_tex, ivec2(i1.x, i1.y), 0).r;
+	float h = mix(mix(h00, h10, fr.x), mix(h01, h11, fr.x), fr.y);
+
+	ivec2 inear = clamp(ivec2(floor(gf + 0.5)), ivec2(0), imax);
+	float wet = texelFetch(heights_wet_tex, inear, 0).g;
+	return vec2(h, wet);
+}
+
+vec4 sample_splat_at(vec2 w) {
+	vec2 uv = world_to_uv(w);
+	if (!uv_in_bounds(uv)) {
+		return vec4(1.0, 0.0, 0.0, 0.0);
+	}
+	ivec2 sdim = textureSize(splat_tex, 0);
+	vec2 smax = max(vec2(1.0), vec2(sdim - ivec2(1)));
+	ivec2 isp = clamp(ivec2(floor(uv * smax + 0.5)), ivec2(0), max(ivec2(0), sdim - ivec2(1)));
+	return texelFetch(splat_tex, isp, 0);
+}
+
+float sample_scorch_at(vec2 w) {
+	vec2 uv = world_to_uv(w);
+	if (!uv_in_bounds(uv)) {
+		return 0.0;
+	}
+	ivec2 cdim = textureSize(scorch_tex, 0);
+	vec2 cmax = max(vec2(1.0), vec2(cdim - ivec2(1)));
+	ivec2 ic = clamp(ivec2(floor(uv * cmax + 0.5)), ivec2(0), max(ivec2(0), cdim - ivec2(1)));
+	return texelFetch(scorch_tex, ic, 0).r;
+}
+
+void vertex() {
+	v_canvas_px = VERTEX;
+}
+
+void fragment() {
+	float ps = max(0.001, pixel_scale);
+	vec2 art_px = floor(v_canvas_px / ps) + 0.5;
+	ivec2 art_ipx = ivec2(floor(v_canvas_px / ps));
+
+	float p_rad = clamp(pitch_rad, 0.26, 1.40);
+	float squash_y = sin(p_rad);
+	float cos_p = cos(p_rad);
+	float cos_y = cos(cam_yaw_rad);
+	float sin_y = sin(cam_yaw_rad);
+
+	float z_hi = max(z_max_vox, z_min_vox + 1.0);
+	float z_lo = min(z_min_vox, z_hi - 1.0);
+	float z_span = z_hi - z_lo;
+	float base_dz = max(0.5, voxel_step_z);
+	int step_count = clamp(int(ceil(z_span / base_dz)), 8, MAX_MARCH_STEPS - 1);
+	float step_dz = z_span / float(step_count);
+
+	bool hit = false;
+	float hit_z = z_lo;
+	float hit_wet = 0.0;
+	vec2 hit_w = vec2(0.0);
+	float z_prev = z_hi + step_dz;
+	float h_prev = z_lo;
+	bool prev_valid = false;
+
+	// Continuous bilinear raymarch (NO snap_xy/snap_z in march -> eliminates staircase ledges & striping)
+	for (int i = 0; i < MAX_MARCH_STEPS; i++) {
+		if (i > step_count) {
+			break;
+		}
+		float z_curr = z_hi - float(i) * step_dz;
+		vec2 w_curr = canvas_to_world_at_z(art_px, z_curr, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+		vec2 hw = sample_height_wet_raw(w_curr);
+
+		if (hw.x > -1e4) {
+			float h_curr = hw.x;
+			if (h_curr >= z_curr) {
+				hit = true;
+				hit_wet = hw.y;
+
+				if (i > 0 && prev_valid) {
+					// 1-step binary bisection + linear crossing refinement on continuous heightfield
+					float z_hi_b = z_prev;
+					float h_hi_b = h_prev;
+					float z_lo_b = z_curr;
+					float h_lo_b = h_curr;
+
+					float z_mid = 0.5 * (z_hi_b + z_lo_b);
+					vec2 w_mid = canvas_to_world_at_z(art_px, z_mid, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+					vec2 hw_mid = sample_height_wet_raw(w_mid);
+					if (hw_mid.x > -1e4) {
+						if (hw_mid.x >= z_mid) {
+							z_lo_b = z_mid;
+							h_lo_b = hw_mid.x;
+							hit_wet = hw_mid.y;
+						} else {
+							z_hi_b = z_mid;
+							h_hi_b = hw_mid.x;
+						}
+					}
+					float f_hi = h_hi_b - z_hi_b; // < 0 (above terrain)
+					float f_lo = h_lo_b - z_lo_b; // >= 0 (inside terrain)
+					float t_cross = clamp(-f_hi / max(0.001, f_lo - f_hi), 0.0, 1.0);
+					hit_z = mix(z_hi_b, z_lo_b, t_cross);
+					hit_w = canvas_to_world_at_z(art_px, hit_z, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+					vec2 hw_hit = sample_height_wet_raw(hit_w);
+					if (hw_hit.x > -1e4) {
+						hit_wet = hw_hit.y;
+					}
+				} else {
+					hit_z = h_curr;
+					hit_w = w_curr;
+				}
+				break;
+			}
+			prev_valid = true;
+			h_prev = h_curr;
+		} else {
+			prev_valid = false;
+		}
+		z_prev = z_curr;
+	}
+
+	if (!hit) {
+		COLOR = vec4(0.0);
+		discard;
+	}
+
+	// Water plane intersection (only when ray reaches below water_level_z in a wet cell)
+	bool is_water = false;
+	float water_depth = 0.0;
+	if (hit_z < water_level_z && hit_wet >= 0.5) {
+		is_water = true;
+		vec2 w_water = canvas_to_world_at_z(art_px, water_level_z, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+		vec2 hw_w = sample_height_wet_raw(w_water);
+		if (hw_w.x > -1e4 && hw_w.y >= 0.5 && hw_w.x < water_level_z) {
+			hit_w = w_water;
+			water_depth = max(0.0, water_level_z - hw_w.x);
+		} else {
+			water_depth = max(0.0, water_level_z - hit_z);
+		}
+		hit_z = water_level_z;
+	}
+
+	// Continuous terrain slope & outward normal at exact crossing (zero Venetian-blind flat-top flickering)
+	vec3 n_w = vec3(0.0, 0.0, 1.0);
+	float slope_mag = 0.0;
+	float wall_n_blend = 0.0;
+	float local_max_h = hit_z;
+	if (!is_water) {
+		float eps = max(1.0, cell_size_vox * 0.25);
+		float h_xp = sample_height_wet_raw(hit_w + vec2(eps, 0.0)).x;
+		float h_xm = sample_height_wet_raw(hit_w - vec2(eps, 0.0)).x;
+		float h_yp = sample_height_wet_raw(hit_w + vec2(0.0, eps)).x;
+		float h_ym = sample_height_wet_raw(hit_w - vec2(0.0, eps)).x;
+		if (h_xp < -1e4) { h_xp = hit_z; }
+		if (h_xm < -1e4) { h_xm = hit_z; }
+		if (h_yp < -1e4) { h_yp = hit_z; }
+		if (h_ym < -1e4) { h_ym = hit_z; }
+		local_max_h = max(hit_z, max(max(h_xp, h_xm), max(h_yp, h_ym)));
+
+		vec2 g = vec2(h_xm - h_xp, h_ym - h_yp);
+		slope_mag = length(g) / max(1.0, 2.0 * eps);
+		// Continuous slope transition: 0 on flat ground/plateaus, 1 on true steep cliffs (dh/dx >= 0.90)
+		wall_n_blend = smoothstep(0.35, 0.90, slope_mag);
+		if (dot(g, g) > 1e-4) {
+			vec3 wall_n = normalize(vec3(normalize(g), 0.12));
+			n_w = normalize(mix(vec3(0.0, 0.0, 1.0), wall_n, wall_n_blend));
+		}
+	}
+	bool is_cliff_face = (!is_water) && (slope_mag >= 0.45);
+
+	// Pixel-art snapped XY strictly for surface grain, road pebbles, and wave streaks
+	vec2 wp_s = floor(snap_xy(hit_w) / max(0.5, voxel_snap_xy));
+
+	// Base albedo
+	vec3 albedo = biome_c0;
+	if (is_water) {
+		float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
+		albedo = mix(water_shallow_rgb, water_deep_rgb, depth_t);
+		float t_w = animate_water ? time_sec : 0.0;
+		// Flowing horizontal pixel-art wave streaks (no polka-dot grid)
+		float flow = sin(wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(wp_s.x * 0.07 - t_w * 0.6) * 0.9;
+		float w1 = sin(wp_s.y * 0.42 + flow - t_w * 1.8);
+		float w2 = sin(wp_s.y * 0.22 - wp_s.x * 0.06 + t_w * 1.2);
+		float ripple = w1 * 0.65 + w2 * 0.35;
+		float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(wp_s.x * 0.25), floor(wp_s.y * 0.5))));
+		if (glint > 0.5) {
+			albedo = mix(albedo, foam_rgb, 0.28);
+		} else if (ripple > 0.58) {
+			albedo = mix(albedo, water_shallow_rgb * 1.16, 0.32);
+		} else if (ripple < -0.58) {
+			albedo *= 0.92;
+		}
+		// Shore foam band near water_level_z - h_water
+		float foam_edge = 1.9 + 0.5 * sin(wp_s.y * 0.45 + wp_s.x * 0.25 + t_w * 2.2);
+		if (water_depth < foam_edge) {
+			float f_amt = smoothstep(foam_edge, 0.2, water_depth);
+			albedo = mix(albedo, foam_rgb, 0.72 * f_amt);
+		}
+	} else {
+		vec4 sp = sample_splat_at(hit_w);
+		float wsum = sp.r + sp.g + sp.b + sp.a;
+		vec3 ground_col = biome_c0;
+		if (wsum > 0.001) {
+			ground_col = (biome_c0 * sp.r + biome_c1 * sp.g + biome_c2 * sp.b + biome_c3 * sp.a) / wsum;
+		}
+		// Subtle deterministic world-snapped grain + soft macro tone variation
+		float grain = (hash21(wp_s) - 0.5) * 0.032;
+		float macro = (sin(wp_s.x * 0.09) * cos(wp_s.y * 0.09)) * 0.025;
+		ground_col = clamp(ground_col + grain + macro, 0.0, 1.0);
+
+		if (is_cliff_face) {
+			// Continuous geological cliff strata computed strictly from actual hit_z
+			float band_h = max(1.8, voxel_step_z * 2.4);
+			float strata_id = floor(hit_z / band_h);
+			float strata_var = hash21(vec2(strata_id, 17.3));
+			float strata_seam = smoothstep(0.18, 0.0, fract(hit_z / band_h));
+			vec3 rock_base = mix(biome_c3, strata_dark_rgb, 0.14 + 0.24 * strata_var);
+			rock_base = mix(rock_base, strata_dark_rgb, strata_seam * 0.22);
+			rock_base = clamp(rock_base + grain * 0.65, 0.0, 1.0);
+			// Subtle crevice darkening on lower slopes without flat-top sand striping
+			float face_ao = mix(1.0, 0.84, clamp((local_max_h - hit_z) / 14.0, 0.0, 1.0));
+			rock_base *= face_ao;
+			// Smoothly blend rock strata onto steep cliffs; preserve ground albedo on gentle hills
+			float rock_mask = smoothstep(0.45, 1.15, slope_mag);
+			albedo = mix(ground_col, rock_base, rock_mask);
+		} else {
+			albedo = ground_col;
+			// Crisp road edge accent when B channel dominates
+			if (sp.b > 0.35) {
+				float pebble = (hash21(wp_s + vec2(9.1, 3.7)) - 0.5) * 0.05;
+				albedo = clamp(mix(albedo, biome_c2, 0.65) + pebble, 0.0, 1.0);
+			}
+		}
+
+		// Scorch / crater darkening from scorch_tex
+		float scorch = sample_scorch_at(hit_w);
+		if (scorch > 0.01) {
+			vec3 char_col = vec3(0.09, 0.08, 0.07);
+			albedo = mix(albedo, char_col, clamp(scorch * 0.85, 0.0, 0.88));
+		}
+	}
+
+	// Directional sun lighting + 10-step self-shadow march from actual hit_z
+	float l_len = length(sun_dir_world);
+	vec3 l_unit = (l_len > 1e-4) ? (sun_dir_world / l_len) : vec3(0.390, -0.390, 0.834);
+	float ndotl = max(0.0, dot(n_w, l_unit));
+
+	float shadow_occ = 0.0;
+	if (shadow_strength > 0.001 && l_unit.z > 0.05) {
+		vec3 s_origin = vec3(hit_w, hit_z + 0.5 * max(0.5, voxel_step_z));
+		if (wall_n_blend > 0.1) {
+			s_origin.xy += n_w.xy * max(1.0, cell_size_vox * 0.25) * wall_n_blend;
+		}
+		float s_step = max(1.5, cell_size_vox * 0.45);
+		for (int s = 1; s <= SHADOW_MARCH_STEPS; s++) {
+			vec3 sp_pos = s_origin + l_unit * (float(s) * s_step);
+			vec2 s_hw = sample_height_wet_raw(sp_pos.xy);
+			if (s_hw.x < -1e4) {
+				break;
+			}
+			if (s_hw.x > sp_pos.z + 0.35) {
+				shadow_occ = 1.0;
+				break;
+			}
+		}
+	}
+
+	float ndotl_lit = ndotl * (1.0 - shadow_occ * clamp(shadow_strength, 0.0, 1.0));
+	if (shading_bands > 1) {
+		float dither_px = bayer4x4(art_ipx);
+		ndotl_lit = quantize_light_scalar(ndotl_lit, shading_bands, dither_px);
+	}
+
+	float wall_amb = mix(1.0, 0.86, wall_n_blend);
+	float sun_mul = (0.62 + 0.52 * ndotl_lit) * wall_amb;
+	vec3 rgb = albedo * sun_mul;
+
+	// Oklab ΔL=0 Hue-Shift (matching sprite_stack_fast.gdshader)
+	if (hue_shift_strength > 0.001) {
+		float eff_str = clamp(hue_shift_strength, 0.0, 1.0);
+		vec3 ok = rgb_to_oklab(clamp(rgb, 0.0, 1.0));
+		float L = clamp(ok.x, 0.0, 1.0);
+		float env = 4.0 * L * (1.0 - L);
+		float le = clamp(ndotl_lit, 0.0, 1.0);
+		float sh_w = pow(max(0.0, 1.0 - le), 1.4);
+		float hi_w = smoothstep(0.55, 1.0, le);
+		ok.y += (eff_str * env) * (0.012 * hi_w - 0.008 * sh_w);
+		ok.z += (eff_str * env) * (0.032 * hi_w - 0.036 * sh_w);
+		ok.yz *= (1.0 + 0.12 * eff_str * (4.0 * le * (1.0 - le)));
+		rgb = oklab_to_srgb(ok);
+	}
+
+	// Rotate world normal into camera-aligned Godot 4.4 canvas_item NORMAL space for PointLight2D.
+	// Godot 4.4 canvas_item NORMAL is screen-space: +X right, +Y down, +Z out of screen (verified in Vulkan 4.4.1).
+	// Flat tops/water emit (0, 0, 1) for symmetric radial pools; cliff faces emit rotated outward wall normal.
+	if (wall_n_blend > 0.001) {
+		float nrx = n_w.x * cos_y - n_w.y * sin_y;
+		float nry = n_w.x * sin_y + n_w.y * cos_y;
+		float nrz = n_w.z;
+		vec3 wall_cam_n = normalize(vec3(nrx, nry * squash_y, max(0.15, nry * cos_p + nrz * squash_y)));
+		NORMAL = normalize(mix(vec3(0.0, 0.0, 1.0), wall_cam_n, wall_n_blend));
+	} else {
+		NORMAL = vec3(0.0, 0.0, 1.0);
+	}
+
+	COLOR = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
