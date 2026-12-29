@@ -73,10 +73,36 @@ _GLTF_TYPE_COUNTS: dict[str, int] = {
 
 _CHUNK_PAIR_BUDGET = 500_000
 
+MAX_GLTF_ACCESSOR_COUNT = 4_000_000
+MAX_GLTF_ACCESSOR_BYTES = 64 * 1024 * 1024
+MAX_GLTF_BYTE_STRIDE = 65536
+MAX_GLTF_NODE_DEPTH = 128
+_GLTF_SPARSE_INDEX_COMPONENT_TYPES = (5121, 5123, 5125)
+
+
+def _require_gltf_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Invalid glTF {label}: expected integer, got {type(val).__name__}")
+    return val
+
+
+def _require_finite_vec(val: Any, expected_len: int, label: str) -> tuple[float, ...]:
+    if not isinstance(val, (list, tuple)) or len(val) != expected_len:
+        raise ValueError(f"Invalid glTF {label}: expected sequence of length {expected_len}")
+    out: list[float] = []
+    for item in val:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"Invalid glTF {label}: non-numeric element")
+        f = float(item)
+        if not math.isfinite(f):
+            raise ValueError(f"Invalid glTF {label}: non-finite element")
+        out.append(f)
+    return tuple(out)
+
 
 def _quat_to_mat4(q: list[float] | tuple[float, ...]) -> np.ndarray:
     """Convert glTF unit quaternion [x, y, z, w] into a 4x4 float64 rotation matrix."""
-    x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    x, y, z, w = _require_finite_vec(q, 4, "rotation")
     n = math.sqrt(x * x + y * y + z * z + w * w)
     if n > 1e-12:
         inv = 1.0 / n
@@ -106,23 +132,24 @@ def _node_local_matrix(node: dict[str, Any]) -> np.ndarray:
     """Compute a glTF node's local 4x4 float64 transform matrix."""
     if "matrix" in node and node["matrix"] is not None:
         # glTF 2.0 stores 4x4 matrices in column-major order
-        return np.asarray(node["matrix"], dtype=np.float64).reshape((4, 4), order="F")
+        vals = _require_finite_vec(node["matrix"], 16, "matrix")
+        return np.asarray(vals, dtype=np.float64).reshape((4, 4), order="F")
 
     m = np.eye(4, dtype=np.float64)
     if "translation" in node and node["translation"] is not None:
-        t = node["translation"]
+        tx, ty, tz = _require_finite_vec(node["translation"], 3, "translation")
         m_t = np.eye(4, dtype=np.float64)
-        m_t[0, 3] = float(t[0])
-        m_t[1, 3] = float(t[1])
-        m_t[2, 3] = float(t[2])
+        m_t[0, 3] = tx
+        m_t[1, 3] = ty
+        m_t[2, 3] = tz
         m = m @ m_t
 
     if "rotation" in node and node["rotation"] is not None:
         m = m @ _quat_to_mat4(node["rotation"])
 
     if "scale" in node and node["scale"] is not None:
-        s = node["scale"]
-        m_s = np.diag([float(s[0]), float(s[1]), float(s[2]), 1.0])
+        sx, sy, sz = _require_finite_vec(node["scale"], 3, "scale")
+        m_s = np.diag([sx, sy, sz, 1.0])
         m = m @ m_s
 
     return m
@@ -169,20 +196,53 @@ def _read_buffer_view_array(
 ) -> np.ndarray:
     """Read a dense or strided glTF accessor array cleanly with zero Python loops."""
     elem_bytes = int(dtype.itemsize) * int(num_comps)
-    if count <= 0:
+    byte_offset = _require_gltf_int(byte_offset, "byteOffset")
+    count = _require_gltf_int(count, "count")
+    if byte_offset < 0:
+        raise ValueError(f"Invalid glTF byteOffset: {byte_offset}")
+    if count < 0 or count > MAX_GLTF_ACCESSOR_COUNT:
+        raise ValueError(
+            f"Invalid glTF accessor count: {count} (must be 0..{MAX_GLTF_ACCESSOR_COUNT})"
+        )
+    if count * elem_bytes > MAX_GLTF_ACCESSOR_BYTES:
+        raise ValueError(
+            f"glTF accessor byte size {count * elem_bytes} exceeds cap ({MAX_GLTF_ACCESSOR_BYTES})"
+        )
+    if count == 0:
         shape = (0,) if num_comps == 1 else (0, num_comps)
         return np.zeros(shape, dtype=dtype)
+    if byte_offset > len(buf_bytes):
+        raise ValueError(
+            f"glTF byteOffset {byte_offset} exceeds buffer length {len(buf_bytes)}"
+        )
+    avail = len(buf_bytes) - byte_offset
 
-    if not byte_stride or byte_stride == elem_bytes:
+    if byte_stride is not None:
+        byte_stride = _require_gltf_int(byte_stride, "byteStride")
+        if byte_stride < elem_bytes or byte_stride > MAX_GLTF_BYTE_STRIDE:
+            raise ValueError(
+                f"Invalid glTF byteStride: {byte_stride} (must be {elem_bytes}..{MAX_GLTF_BYTE_STRIDE})"
+            )
+
+    if byte_stride is None or byte_stride == elem_bytes:
+        total_span = count * elem_bytes
+        if total_span > avail:
+            raise ValueError(
+                f"glTF bufferView out of bounds: need {total_span} B at offset {byte_offset}, have {avail} B"
+            )
         arr = np.frombuffer(buf_bytes, dtype=dtype, count=count * num_comps, offset=byte_offset)
         arr = arr.copy()
     else:
-        total_span = (count - 1) * int(byte_stride) + elem_bytes
+        total_span = (count - 1) * byte_stride + elem_bytes
+        if total_span > avail:
+            raise ValueError(
+                f"glTF strided bufferView out of bounds: need {total_span} B at offset {byte_offset}, have {avail} B"
+            )
         raw = np.frombuffer(buf_bytes, dtype=np.uint8, count=total_span, offset=byte_offset)
         rows = np.lib.stride_tricks.as_strided(
             raw,
             shape=(count, elem_bytes),
-            strides=(int(byte_stride), 1),
+            strides=(byte_stride, 1),
         )
         arr = np.ascontiguousarray(rows).view(dtype).reshape(-1)
 
@@ -197,27 +257,64 @@ def _decode_accessor(
     acc_idx: int,
 ) -> np.ndarray:
     """Decode a glTF 2.0 accessor (including byteStride, normalized, and sparse overrides)."""
-    acc = gltf["accessors"][acc_idx]
-    comp_type = int(acc["componentType"])
+    accessors = gltf.get("accessors")
+    if not isinstance(accessors, list):
+        raise ValueError("Invalid glTF accessors: expected list")
+    acc_idx = _require_gltf_int(acc_idx, "accessor index")
+    if acc_idx < 0 or acc_idx >= len(accessors):
+        raise ValueError(f"glTF accessor index {acc_idx} out of range (0..{len(accessors) - 1})")
+    acc = accessors[acc_idx]
+    if not isinstance(acc, dict):
+        raise ValueError(f"Invalid glTF accessor at index {acc_idx}: expected object")
+    comp_type = _require_gltf_int(acc.get("componentType"), "componentType")
     if comp_type not in _GLTF_COMPONENT_DTYPES:
         raise ValueError(f"Unsupported glTF componentType: {comp_type}")
     dtype = _GLTF_COMPONENT_DTYPES[comp_type]
-    acc_type = str(acc["type"])
-    if acc_type not in _GLTF_TYPE_COUNTS:
+    acc_type = acc.get("type")
+    if not isinstance(acc_type, str) or acc_type not in _GLTF_TYPE_COUNTS:
         raise ValueError(f"Unsupported glTF accessor type: {acc_type}")
     num_comps = _GLTF_TYPE_COUNTS[acc_type]
-    count = int(acc["count"])
+    elem_bytes = int(dtype.itemsize) * int(num_comps)
+    count = _require_gltf_int(acc.get("count"), "accessor.count")
+    if count < 0 or count > MAX_GLTF_ACCESSOR_COUNT:
+        raise ValueError(
+            f"Invalid glTF accessor count: {count} (must be 0..{MAX_GLTF_ACCESSOR_COUNT})"
+        )
+    if count * elem_bytes > MAX_GLTF_ACCESSOR_BYTES:
+        raise ValueError(
+            f"glTF accessor byte size {count * elem_bytes} exceeds cap ({MAX_GLTF_ACCESSOR_BYTES})"
+        )
+
+    buffer_views = gltf.get("bufferViews")
+
+    def _get_bv(raw_bv_idx: Any, label: str) -> tuple[dict[str, Any], bytes, int]:
+        if not isinstance(buffer_views, list):
+            raise ValueError("Invalid glTF bufferViews: expected list")
+        bv_idx = _require_gltf_int(raw_bv_idx, label)
+        if bv_idx < 0 or bv_idx >= len(buffer_views):
+            raise ValueError(f"glTF {label} {bv_idx} out of range (0..{len(buffer_views) - 1})")
+        bv = buffer_views[bv_idx]
+        if not isinstance(bv, dict):
+            raise ValueError(f"Invalid glTF bufferView at index {bv_idx}: expected object")
+        buf_idx = _require_gltf_int(bv.get("buffer", 0), "bufferView.buffer")
+        if buf_idx < 0 or buf_idx >= len(buffers):
+            raise ValueError(f"glTF buffer index {buf_idx} out of range (0..{len(buffers) - 1})")
+        bv_off = _require_gltf_int(bv.get("byteOffset", 0), "bufferView.byteOffset")
+        if bv_off < 0:
+            raise ValueError(f"Invalid glTF bufferView.byteOffset: {bv_off}")
+        return bv, buffers[buf_idx], bv_off
 
     if "bufferView" in acc and acc["bufferView"] is not None:
-        bv = gltf["bufferViews"][int(acc["bufferView"])]
-        buf_idx = int(bv.get("buffer", 0))
-        buf_bytes = buffers[buf_idx]
-        start = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+        bv, buf_bytes, bv_off = _get_bv(acc["bufferView"], "bufferView")
+        acc_off = _require_gltf_int(acc.get("byteOffset", 0), "accessor.byteOffset")
+        if acc_off < 0:
+            raise ValueError(f"Invalid glTF accessor.byteOffset: {acc_off}")
+        start = bv_off + acc_off
         stride = bv.get("byteStride")
         arr = _read_buffer_view_array(
             buf_bytes=buf_bytes,
             byte_offset=start,
-            byte_stride=int(stride) if stride is not None else None,
+            byte_stride=stride,
             count=count,
             dtype=dtype,
             num_comps=num_comps,
@@ -228,33 +325,67 @@ def _decode_accessor(
 
     # Optional sparse accessor overrides
     sparse = acc.get("sparse")
-    if isinstance(sparse, dict) and int(sparse.get("count", 0)) > 0:
-        s_count = int(sparse["count"])
-        idx_spec = sparse["indices"]
-        idx_bv = gltf["bufferViews"][int(idx_spec["bufferView"])]
-        idx_dtype = _GLTF_COMPONENT_DTYPES[int(idx_spec["componentType"])]
-        idx_off = int(idx_bv.get("byteOffset", 0)) + int(idx_spec.get("byteOffset", 0))
-        s_indices = _read_buffer_view_array(
-            buffers[int(idx_bv.get("buffer", 0))],
-            idx_off,
-            None,
-            s_count,
-            idx_dtype,
-            1,
-        ).astype(np.int64)
+    if isinstance(sparse, dict):
+        s_count = _require_gltf_int(sparse.get("count", 0), "sparse.count")
+        if s_count < 0 or s_count > MAX_GLTF_ACCESSOR_COUNT:
+            raise ValueError(
+                f"Invalid glTF sparse.count: {s_count} (must be 0..{MAX_GLTF_ACCESSOR_COUNT})"
+            )
+        if s_count > 0:
+            idx_spec = sparse.get("indices")
+            val_spec = sparse.get("values")
+            if not isinstance(idx_spec, dict) or not isinstance(val_spec, dict):
+                raise ValueError("Invalid glTF sparse accessor: indices/values must be objects")
+            idx_comp_type = _require_gltf_int(
+                idx_spec.get("componentType"), "sparse.indices.componentType"
+            )
+            if idx_comp_type not in _GLTF_SPARSE_INDEX_COMPONENT_TYPES:
+                raise ValueError(
+                    f"Unsupported glTF sparse index componentType: {idx_comp_type}"
+                )
+            idx_dtype = _GLTF_COMPONENT_DTYPES[idx_comp_type]
+            _, idx_buf, idx_bv_off = _get_bv(
+                idx_spec.get("bufferView"), "sparse.indices.bufferView"
+            )
+            idx_spec_off = _require_gltf_int(
+                idx_spec.get("byteOffset", 0), "sparse.indices.byteOffset"
+            )
+            if idx_spec_off < 0:
+                raise ValueError(f"Invalid glTF sparse.indices.byteOffset: {idx_spec_off}")
+            s_indices = _read_buffer_view_array(
+                idx_buf,
+                idx_bv_off + idx_spec_off,
+                None,
+                s_count,
+                idx_dtype,
+                1,
+            ).astype(np.int64)
 
-        val_spec = sparse["values"]
-        val_bv = gltf["bufferViews"][int(val_spec["bufferView"])]
-        val_off = int(val_bv.get("byteOffset", 0)) + int(val_spec.get("byteOffset", 0))
-        s_values = _read_buffer_view_array(
-            buffers[int(val_bv.get("buffer", 0))],
-            val_off,
-            None,
-            s_count,
-            dtype,
-            num_comps,
-        )
-        arr[s_indices] = s_values
+            _, val_buf, val_bv_off = _get_bv(
+                val_spec.get("bufferView"), "sparse.values.bufferView"
+            )
+            val_spec_off = _require_gltf_int(
+                val_spec.get("byteOffset", 0), "sparse.values.byteOffset"
+            )
+            if val_spec_off < 0:
+                raise ValueError(f"Invalid glTF sparse.values.byteOffset: {val_spec_off}")
+            s_values = _read_buffer_view_array(
+                val_buf,
+                val_bv_off + val_spec_off,
+                None,
+                s_count,
+                dtype,
+                num_comps,
+            )
+            if s_indices.size != s_values.shape[0]:
+                raise ValueError(
+                    f"glTF sparse accessor size mismatch: {s_indices.size} indices vs {s_values.shape[0]} values"
+                )
+            if not np.all((s_indices >= 0) & (s_indices < count)):
+                raise ValueError(
+                    f"glTF sparse index out of bounds for accessor count {count}"
+                )
+            arr[s_indices] = s_values
 
     if bool(acc.get("normalized", False)) and comp_type != 5126:
         arr_f = arr.astype(np.float32)
@@ -357,6 +488,8 @@ def _parse_glb_chunks(glb_path_or_bytes: str | Path | bytes) -> tuple[dict[str, 
 
     if gltf_json is None:
         raise ValueError("GLB file is missing its JSON chunk")
+    if not isinstance(gltf_json, dict):
+        raise ValueError("GLB JSON root must be an object")
 
     return gltf_json, bin_chunk, base_dir
 
@@ -428,13 +561,19 @@ def load_glb_scene_info(
             attrs = prim.get("attributes") or {}
             if "POSITION" not in attrs:
                 continue
-            pos = _decode_accessor(gltf, buffers, int(attrs["POSITION"])).astype(np.float64)
+            pos = _decode_accessor(
+                gltf, buffers, _require_gltf_int(attrs["POSITION"], "POSITION")
+            ).astype(np.float64)
             if pos.ndim != 2 or pos.shape[1] != 3 or pos.shape[0] == 0:
                 continue
+            if not np.all(np.isfinite(pos)):
+                raise ValueError("Non-finite vertex positions in glTF/GLB")
 
             mode = int(prim.get("mode", 4))
             raw_idx = (
-                _decode_accessor(gltf, buffers, int(prim["indices"]))
+                _decode_accessor(
+                    gltf, buffers, _require_gltf_int(prim["indices"], "indices")
+                )
                 if "indices" in prim and prim["indices"] is not None
                 else None
             )
@@ -477,34 +616,53 @@ def load_glb_scene_info(
             parent_m: np.ndarray,
             inherited_target: str | None,
             inherited_name: str | None,
-            visited: set[int],
+            visiting: set[int],
+            depth: int = 0,
         ) -> None:
-            if node_idx < 0 or node_idx >= len(nodes) or node_idx in visited:
+            if depth > MAX_GLTF_NODE_DEPTH:
+                raise ValueError(
+                    f"glTF node hierarchy depth exceeds maximum ({MAX_GLTF_NODE_DEPTH})"
+                )
+            if node_idx in visiting:
+                raise ValueError(f"Cycle detected in glTF node hierarchy at node {node_idx}")
+            if node_idx < 0 or node_idx >= len(nodes):
                 return
-            visited.add(node_idx)
             node = nodes[node_idx]
-            world_m = parent_m @ _node_local_matrix(node)
+            if not isinstance(node, dict):
+                raise ValueError(f"Invalid glTF node at index {node_idx}: expected object")
+            visiting.add(node_idx)
+            try:
+                world_m = parent_m @ _node_local_matrix(node)
 
-            raw_node_name = str(node.get("name") or "").strip()
-            matched_target = inherited_target
-            if matched_target is None and raw_node_name and raw_node_name.lower() in target_lut:
-                matched_target = target_lut[raw_node_name.lower()]
+                raw_node_name = str(node.get("name") or "").strip()
+                matched_target = inherited_target
+                if matched_target is None and raw_node_name and raw_node_name.lower() in target_lut:
+                    matched_target = target_lut[raw_node_name.lower()]
 
-            cur_name = raw_node_name or inherited_name
+                cur_name = raw_node_name or inherited_name
 
-            if "mesh" in node and node["mesh"] is not None:
-                m_idx = int(node["mesh"])
-                mesh_name = str(meshes[m_idx].get("name") or "").strip() if 0 <= m_idx < len(meshes) else ""
-                if matched_target is not None:
-                    part_name = matched_target
-                elif mesh_name and mesh_name.lower() in target_lut:
-                    part_name = target_lut[mesh_name.lower()]
-                else:
-                    part_name = raw_node_name or mesh_name or cur_name or f"part_{m_idx}"
-                _add_mesh(m_idx, world_m, part_name)
+                if "mesh" in node and node["mesh"] is not None:
+                    m_idx = _require_gltf_int(node["mesh"], "node.mesh")
+                    mesh_name = str(meshes[m_idx].get("name") or "").strip() if 0 <= m_idx < len(meshes) else ""
+                    if matched_target is not None:
+                        part_name = matched_target
+                    elif mesh_name and mesh_name.lower() in target_lut:
+                        part_name = target_lut[mesh_name.lower()]
+                    else:
+                        part_name = raw_node_name or mesh_name or cur_name or f"part_{m_idx}"
+                    _add_mesh(m_idx, world_m, part_name)
 
-            for ch in node.get("children") or []:
-                _walk(int(ch), world_m, matched_target, cur_name, visited)
+                for ch in node.get("children") or []:
+                    _walk(
+                        _require_gltf_int(ch, "node child"),
+                        world_m,
+                        matched_target,
+                        cur_name,
+                        visiting,
+                        depth + 1,
+                    )
+            finally:
+                visiting.discard(node_idx)
 
         identity = np.eye(4, dtype=np.float64)
         for r_idx in root_nodes:

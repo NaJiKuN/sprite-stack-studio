@@ -200,6 +200,10 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
         raise ValueError(f"Invalid Aseprite magic 0x{magic:04X} (expected 0xA5E0)")
     if color_depth not in (32, 16, 8):
         raise ValueError(f"Unsupported Aseprite color_depth={color_depth} (expected 32, 16, or 8)")
+    if int(width) < 1 or int(width) > MAX_CEL_DIM or int(height) < 1 or int(height) > MAX_CEL_DIM:
+        raise ValueError(
+            f"Invalid Aseprite canvas dimensions: {int(width)}x{int(height)} (must be 1..{MAX_CEL_DIM})"
+        )
     bpp = color_depth // 8
 
     pal_len = max(256, int(num_colors) if num_colors > 0 else 256)

@@ -2417,6 +2417,7 @@ def main(argv: list[str] | None = None) -> int:
         "  build-ply   <spec.json>    --out <dir> [--preset armor] [--json]\n"
         "  author-check <spec|vsvox>  [--out <dir>] [--role any] [--yaw 45]\n"
         "  refine-ref  <model>        --ref <ref.png> --out <dir> [--split auto|parts.json|none]\n"
+        "  validate-asset <file.vsvox> [--role infantry|vehicle|aircraft|building|any] [--json]\n"
         "  import-slices <dir|png|ase> --out <dir> [--slice-size WxH] [--frames F] [--watch]\n"
         "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  export-spritesheet <in.vsvox> --out <dir> [--dirs 16] [--shadow projected] [--outline 1] [--maps normal,emissive,depth]\n"
