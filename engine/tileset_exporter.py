@@ -1,0 +1,1891 @@
+"""Procedural 3D Voxel Tileset Exporter & `vsmap/1` -> Godot 4.4 2D Map Converter (`v1.5.8-s1`).
+
+Generates real 3D voxel tile volumes for Wang-16 cardinal autotiles and canonical Blob-47
+(`MATCH_CORNERS_AND_SIDES`) autotiles across all 5 `BIOME_CONFIGS` biomes, bakes seamless
+orthographic multi-map atlases (Diffuse, Godot 4 `+cb["up"]` Normal, Depth, 26-neighbor AO)
+via vectorized NumPy 3D DDA (`render_parts_orthographic_dda`), and emits standalone or
+`res://`-linked Godot 4.4.1 `.tres` `TileSet` and `.tscn` multi-`TileMapLayer` scenes.
+
+Dependencies: Python stdlib, NumPy, and Pillow only.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import struct
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from .csg_voxel import CompiledCsgPart, apply_procedural_surface_pattern
+from .inverse_ref import (
+    _shade_rgb,
+    camera_basis_vs,
+    linear_to_srgb_u8,
+    render_parts_orthographic_dda,
+    srgb_u8_to_linear,
+)
+from .map_builder import (
+    BIOME_CONFIGS,
+    Q10_SCALE,
+    decode_heights_q10_b64,
+    decode_splat_rgba8_b64,
+    load_rts_map,
+)
+from .maps import compute_voxel_ao
+
+TILESET_SCHEMA = "voxelstack-tileset/1"
+MAP2D_SCHEMA = "voxelstack-map2d/1"
+
+SUPPORTED_BIOMES: tuple[str, ...] = tuple(sorted(BIOME_CONFIGS.keys()))
+SUPPORTED_MODES: tuple[str, ...] = ("wang16", "blob47")
+
+FLOOR_H_VOX = 8
+TILE_VOX_MIN = 8
+TILE_VOX_MAX = 32
+FLOORS_MIN = 1
+FLOORS_MAX = 3
+ATLAS_COLS = 16
+
+# Wang-16 cardinal bitmask (N, E, S, W)
+WANG_N = 1
+WANG_E = 2
+WANG_S = 4
+WANG_W = 8
+WANG16_MASKS: tuple[int, ...] = tuple(range(16))
+
+# Blob-47 8-neighbor bitmask (N, NE, E, SE, S, SW, W, NW)
+BLOB_N = 1
+BLOB_NE = 2
+BLOB_E = 4
+BLOB_SE = 8
+BLOB_S = 16
+BLOB_SW = 32
+BLOB_W = 64
+BLOB_NW = 128
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_name(value: str, fallback: str = "tileset") -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", str(value or "").strip()).strip("._-")
+    return cleaned or fallback
+
+
+def canonicalize_blob47_mask(mask8: int) -> int:
+    """Reduce any 8-neighbor bitmask to its canonical Blob-47 form.
+
+    A diagonal corner bit is retained if and only if BOTH adjacent cardinal bits are set,
+    matching Godot 4 `TileSet.TERRAIN_MODE_MATCH_CORNERS_AND_SIDES`.
+    """
+    m = int(mask8) & 0xFF
+    c = m & (BLOB_N | BLOB_E | BLOB_S | BLOB_W)
+    if (m & BLOB_NE) and (c & BLOB_N) and (c & BLOB_E):
+        c |= BLOB_NE
+    if (m & BLOB_SE) and (c & BLOB_S) and (c & BLOB_E):
+        c |= BLOB_SE
+    if (m & BLOB_SW) and (c & BLOB_S) and (c & BLOB_W):
+        c |= BLOB_SW
+    if (m & BLOB_NW) and (c & BLOB_N) and (c & BLOB_W):
+        c |= BLOB_NW
+    return c
+
+
+BLOB47_MASKS: tuple[int, ...] = tuple(sorted({canonicalize_blob47_mask(m) for m in range(256)}))
+BLOB47_TO_INDEX: dict[int, int] = {m: i for i, m in enumerate(BLOB47_MASKS)}
+
+
+def _validate_params(biome: str, tile_vox: int, floors: int, mode: str) -> tuple[str, int, int, str]:
+    b_key = str(biome or "temperate").strip().lower()
+    if b_key not in BIOME_CONFIGS:
+        raise ValueError(f"Unsupported biome {biome!r}. Supported: {list(SUPPORTED_BIOMES)}")
+    if isinstance(tile_vox, bool) or not isinstance(tile_vox, int) or not (TILE_VOX_MIN <= tile_vox <= TILE_VOX_MAX):
+        raise ValueError(f"tile_vox must be an integer in [{TILE_VOX_MIN}..{TILE_VOX_MAX}], got {tile_vox!r}")
+    if isinstance(floors, bool) or not isinstance(floors, int) or not (FLOORS_MIN <= floors <= FLOORS_MAX):
+        raise ValueError(f"floors must be an integer in [{FLOORS_MIN}..{FLOORS_MAX}], got {floors!r}")
+    m_key = str(mode or "wang16").strip().lower()
+    if m_key not in SUPPORTED_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}. Supported: {list(SUPPORTED_MODES)}")
+    return b_key, tile_vox, floors, m_key
+
+
+def _lin_to_u8(rgb: list[float] | tuple[float, float, float]) -> np.ndarray:
+    arr = np.clip(np.asarray(rgb[:3], dtype=np.float32), 0.0, 1.0)
+    return np.clip(np.round(arr * 255.0), 0.0, 255.0).astype(np.uint8)
+
+
+def _scale_u8(rgb_u8: np.ndarray, factor: float, tint: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> np.ndarray:
+    f = rgb_u8.astype(np.float32) * float(factor) * np.asarray(tint, dtype=np.float32)
+    return np.clip(np.round(f), 0.0, 255.0).astype(np.uint8)
+
+
+def _biome_palette(biome: str) -> dict[str, Any]:
+    cfg = BIOME_CONFIGS[biome]
+    cols = cfg["colors"]
+    c0 = _lin_to_u8(cols["c0"])  # primary ground
+    c1 = _lin_to_u8(cols["c1"])  # secondary ground / shore
+    c2 = _lin_to_u8(cols["c2"])  # cliff rock
+    c3 = _lin_to_u8(cols["c3"])  # road / bridge stone
+
+    if biome == "arctic":
+        water_deep = np.array([46, 88, 126], dtype=np.uint8)
+        water_shallow = np.array([104, 152, 186], dtype=np.uint8)
+        foam = np.array([220, 236, 248], dtype=np.uint8)
+    elif biome == "desert":
+        water_deep = np.array([38, 108, 134], dtype=np.uint8)
+        water_shallow = np.array([76, 156, 168], dtype=np.uint8)
+        foam = np.array([226, 218, 194], dtype=np.uint8)
+    elif biome == "archipelago":
+        water_deep = np.array([24, 96, 138], dtype=np.uint8)
+        water_shallow = np.array([58, 164, 178], dtype=np.uint8)
+        foam = np.array([216, 240, 242], dtype=np.uint8)
+    elif biome == "urban_ruins":
+        water_deep = np.array([42, 62, 74], dtype=np.uint8)
+        water_shallow = np.array([76, 102, 112], dtype=np.uint8)
+        foam = np.array([172, 184, 188], dtype=np.uint8)
+    else:  # temperate
+        water_deep = np.array([32, 86, 128], dtype=np.uint8)
+        water_shallow = np.array([68, 142, 168], dtype=np.uint8)
+        foam = np.array([206, 230, 238], dtype=np.uint8)
+
+    return {
+        "ground": c0,
+        "ground_alt": c1,
+        "cliff": c2,
+        "cliff_dark": _scale_u8(c2, 0.72),
+        "cliff_mid": _scale_u8(c2, 0.96),
+        "cliff_light": _scale_u8(c2, 1.24),
+        "cliff_lip": _scale_u8(c0, 1.12),
+        "road": c3,
+        "road_curb": _scale_u8(c2, 0.88),
+        "road_hi": _scale_u8(c3, 1.16),
+        "bridge_stone": _scale_u8(c3, 1.04),
+        "bridge_trim": _scale_u8(c3, 1.26),
+        "bridge_shadow": _scale_u8(c2, 0.68),
+        "water_deep": water_deep,
+        "water_shallow": water_shallow,
+        "foam": foam,
+        "shore": _scale_u8(c1, 1.08),
+    }
+
+
+def _make_part(
+    tile_id: str,
+    occ: np.ndarray,
+    rgb: np.ndarray,
+    *,
+    tile_vox: int,
+    pivot_z: float = 0.0,
+) -> CompiledCsgPart:
+    Z, D, W = occ.shape
+    return CompiledCsgPart(
+        part_id=tile_id,
+        parent_id=None,
+        parent_idx=-1,
+        occ=occ,
+        rgb=rgb,
+        albedo_ao_rgb=None,
+        color_tag_ids=np.full((Z, D, W), -1, dtype=np.int16),
+        color_tag_names=[],
+        team_mask=np.zeros((Z, D, W), dtype=np.float32),
+        emissive_mask=np.zeros((Z, D, W), dtype=np.float32),
+        material_ids=np.full((Z, D, W), -1, dtype=np.int16),
+        pivot_xyz=(float(tile_vox) * 0.5, float(tile_vox) * 0.5, float(pivot_z)),
+        attach_xyz=(0.0, 0.0, 0.0),
+    )
+
+
+def _compute_masked_ao(
+    occ: np.ndarray,
+    *,
+    conn_n: bool = False,
+    conn_e: bool = False,
+    conn_s: bool = False,
+    conn_w: bool = False,
+    radius: int = 2,
+) -> np.ndarray:
+    """Compute 26-neighbor cavity AO while replicating connected cardinal tile borders.
+
+    Prevents dark AO seam lines between adjacent cliff or plateau tiles.
+    """
+    Z, D, W = occ.shape
+    if not occ.any():
+        return np.ones((Z, D, W), dtype=np.float32)
+
+    pad = max(1, min(int(radius), 2))
+    padded = np.zeros((Z, D + 2 * pad, W + 2 * pad), dtype=bool)
+    padded[:, pad : pad + D, pad : pad + W] = occ
+
+    if conn_n:
+        padded[:, :pad, pad : pad + W] = occ[:, :1, :]
+    if conn_s:
+        padded[:, pad + D :, pad : pad + W] = occ[:, -1:, :]
+    if conn_w:
+        padded[:, pad : pad + D, :pad] = occ[:, :, :1]
+    if conn_e:
+        padded[:, pad : pad + D, pad + W :] = occ[:, :, -1:]
+
+    # Replicate outer corners only when both adjacent cardinals are connected
+    if conn_n and conn_w:
+        padded[:, :pad, :pad] = occ[:, :1, :1]
+    if conn_n and conn_e:
+        padded[:, :pad, pad + W :] = occ[:, :1, -1:]
+    if conn_s and conn_w:
+        padded[:, pad + D :, :pad] = occ[:, -1:, :1]
+    if conn_s and conn_e:
+        padded[:, pad + D :, pad + W :] = occ[:, -1:, -1:]
+
+    ao_pad = compute_voxel_ao(padded, radius=pad)
+    ao = ao_pad[:, pad : pad + D, pad : pad + W].astype(np.float32)
+    # Keep internal cardinal seam faces bright in standalone atlas views while
+    # preserving true cavity AO on exposed cliff edges and corners.
+    if conn_s:
+        ao[:, -1, :] = np.maximum(ao[:, -1, :], 0.88)
+    if conn_n:
+        ao[:, 0, :] = np.maximum(ao[:, 0, :], 0.88)
+    if conn_e:
+        ao[:, :, -1] = np.maximum(ao[:, :, -1], 0.88)
+    if conn_w:
+        ao[:, :, 0] = np.maximum(ao[:, :, 0], 0.88)
+    return ao
+
+
+def _footprint_from_mask8(tile_vox: int, mask8: int, margin: int) -> np.ndarray:
+    """Build `(tile_vox, tile_vox)` boolean plateau mask for a canonical 8-neighbor mask."""
+    W = D = tile_vox
+    m = max(1, min(margin, W // 3))
+    fp = np.zeros((D, W), dtype=bool)
+
+    has_n = bool(mask8 & BLOB_N)
+    has_ne = bool(mask8 & BLOB_NE)
+    has_e = bool(mask8 & BLOB_E)
+    has_se = bool(mask8 & BLOB_SE)
+    has_s = bool(mask8 & BLOB_S)
+    has_sw = bool(mask8 & BLOB_SW)
+    has_w = bool(mask8 & BLOB_W)
+    has_nw = bool(mask8 & BLOB_NW)
+
+    # Core plateau always solid
+    fp[m : D - m, m : W - m] = True
+    # Cardinal extensions
+    if has_n:
+        fp[:m, m : W - m] = True
+    if has_s:
+        fp[D - m :, m : W - m] = True
+    if has_w:
+        fp[m : D - m, :m] = True
+    if has_e:
+        fp[m : D - m, W - m :] = True
+    # Corner quadrants (only active when both adjacent cardinals are active)
+    if has_ne:
+        fp[:m, W - m :] = True
+    if has_se:
+        fp[D - m :, W - m :] = True
+    if has_sw:
+        fp[D - m :, :m] = True
+    if has_nw:
+        fp[:m, :m] = True
+    return fp
+
+
+def _wang16_to_blob8(wang_mask: int) -> int:
+    """Convert a Wang-16 cardinal mask to its full-corner 8-neighbor equivalent."""
+    b = 0
+    n = bool(wang_mask & WANG_N)
+    e = bool(wang_mask & WANG_E)
+    s = bool(wang_mask & WANG_S)
+    w = bool(wang_mask & WANG_W)
+    if n:
+        b |= BLOB_N
+    if e:
+        b |= BLOB_E
+    if s:
+        b |= BLOB_S
+    if w:
+        b |= BLOB_W
+    if n and e:
+        b |= BLOB_NE
+    if s and e:
+        b |= BLOB_SE
+    if s and w:
+        b |= BLOB_SW
+    if n and w:
+        b |= BLOB_NW
+    return b
+
+
+def _build_cliff_tile(
+    tile_id: str,
+    tile_vox: int,
+    height_vox: int,
+    mask8: int,
+    pal: dict[str, Any],
+    seed: int,
+    idx_salt: int,
+) -> dict[str, Any]:
+    W = D = tile_vox
+    Z = height_vox
+    margin = max(1, W // 8)
+    fp = _footprint_from_mask8(W, mask8, margin)
+
+    has_n = bool(mask8 & BLOB_N)
+    has_e = bool(mask8 & BLOB_E)
+    has_s = bool(mask8 & BLOB_S)
+    has_w = bool(mask8 & BLOB_W)
+
+    occ = np.zeros((Z, D, W), dtype=bool)
+    rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
+
+    # Fill vertical cliff column
+    occ[:, fp] = True
+
+    # Exposed horizontal edges within the tile + outer border where cardinal neighbor is air
+    fp_pad = np.pad(fp, 1, mode="constant", constant_values=False)
+    if has_n:
+        fp_pad[0, 1 : W + 1] = fp[0, :]
+    if has_s:
+        fp_pad[D + 1, 1 : W + 1] = fp[D - 1, :]
+    if has_w:
+        fp_pad[1 : D + 1, 0] = fp[:, 0]
+    if has_e:
+        fp_pad[1 : D + 1, W + 1] = fp[:, W - 1]
+
+    air_adj = (
+        (~fp_pad[:-2, 1:-1])
+        | (~fp_pad[2:, 1:-1])
+        | (~fp_pad[1:-1, :-2])
+        | (~fp_pad[1:-1, 2:])
+    )
+    exposed_edge = fp & air_adj
+
+    # Carve subtle beveled lip on strictly exposed diagonal outer corners (only on top layer z=Z-1)
+    if Z >= 4:
+        n_air_4 = (
+            (~fp_pad[:-2, 1:-1]).astype(np.int8)
+            + (~fp_pad[2:, 1:-1]).astype(np.int8)
+            + (~fp_pad[1:-1, :-2]).astype(np.int8)
+            + (~fp_pad[1:-1, 2:]).astype(np.int8)
+        )
+        outer_corner_bevel = fp & (n_air_4 >= 2)
+        occ[Z - 1, outer_corner_bevel] = False
+
+    # Stratified rock shading across z=0..Z-2
+    rng = np.random.default_rng(int(seed) + idx_salt * 97 + 13)
+    noise = rng.integers(-10, 11, size=(Z, D, W, 1), dtype=np.int16)
+    yy_g, xx_g = np.meshgrid(np.arange(D), np.arange(W), indexing="ij")
+    for z in range(max(0, Z - 1)):
+        if z == 0:
+            base = pal["cliff_dark"]
+        elif z == Z - 2:
+            base = pal["cliff_light"]
+        elif (z % 3) == 1:
+            base = pal["cliff_mid"]
+        else:
+            base = pal["cliff"]
+        # Subtle geological wave along horizontal strata
+        band = (((xx_g + yy_g // 2 + z) // 4) & 1) * 8 - 4
+        layer = np.clip(
+            base.astype(np.int16)[None, None, :] + noise[z] + band[:, :, None],
+            0,
+            255,
+        ).astype(np.uint8)
+        rgb[z, fp] = layer[fp]
+
+    # Top turf layer z = Z - 1 with beveled highlight rim along exposed cliff lips
+    top_base = pal["ground"].astype(np.int16)
+    top_layer = np.clip(top_base[None, None, :] + noise[Z - 1] // 2, 0, 255).astype(np.uint8)
+    lip_mask = exposed_edge & occ[Z - 1]
+    top_layer[lip_mask] = pal["cliff_lip"]
+    rgb[Z - 1, occ[Z - 1]] = top_layer[occ[Z - 1]]
+
+    # Apply deterministic Bayer weathering to top turf & rock
+    part = _make_part(tile_id, occ, rgb, tile_vox=W, pivot_z=0.0)
+    apply_procedural_surface_pattern(
+        part,
+        patterns=("bayer_weathering",),
+        max_delta_l=0.055,
+        seed=int(seed) + idx_salt * 31 + 7,
+    )
+
+    ao = _compute_masked_ao(
+        part.occ,
+        conn_n=has_n,
+        conn_e=has_e,
+        conn_s=has_s,
+        conn_w=has_w,
+        radius=2,
+    )
+    return {
+        "id": tile_id,
+        "category": "cliff",
+        "mask": int(mask8),
+        "mask_type": "blob47" if (mask8 & (BLOB_NE | BLOB_SE | BLOB_SW | BLOB_NW)) or mask8 > 15 else "wang16",
+        "occ": part.occ,
+        "rgb": part.rgb,
+        "ao": ao,
+        "pivot_z": 0.0,
+        "has_collision": True,
+        "navigable": False,
+        "terrain_id": 0,
+    }
+
+
+def _build_water_tile(
+    tile_id: str,
+    tile_vox: int,
+    wang_mask: int,
+    pal: dict[str, Any],
+    seed: int,
+    idx_salt: int,
+) -> dict[str, Any]:
+    W = D = tile_vox
+    Z = 2
+    shore_w = max(1, W // 8)
+    occ = np.zeros((Z, D, W), dtype=bool)
+    rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
+
+    # Full base water surface at z = 0
+    occ[0, :, :] = True
+
+    has_n = bool(wang_mask & WANG_N)
+    has_e = bool(wang_mask & WANG_E)
+    has_s = bool(wang_mask & WANG_S)
+    has_w = bool(wang_mask & WANG_W)
+
+    # Shoreline bank where cardinal water bit is UNSET
+    shore = np.zeros((D, W), dtype=bool)
+    if not has_n:
+        shore[:shore_w, :] = True
+    if not has_s:
+        shore[D - shore_w :, :] = True
+    if not has_w:
+        shore[:, :shore_w] = True
+    if not has_e:
+        shore[:, W - shore_w :] = True
+
+    # Distance from shore inside water for shallow turquoise + white foam edge
+    water_m = ~shore
+    yy, xx = np.meshgrid(np.arange(D), np.arange(W), indexing="ij")
+    d_shore = np.full((D, W), 999, dtype=np.int32)
+    if not has_n:
+        d_shore = np.minimum(d_shore, yy - shore_w)
+    if not has_s:
+        d_shore = np.minimum(d_shore, (D - shore_w - 1) - yy)
+    if not has_w:
+        d_shore = np.minimum(d_shore, xx - shore_w)
+    if not has_e:
+        d_shore = np.minimum(d_shore, (W - shore_w - 1) - xx)
+
+    # Deterministic ripple texture on deep water
+    ripple = ((xx * 3 + yy * 5 + idx_salt * 7 + int(seed)) % 11 == 0) & ((yy + idx_salt) % 2 == 0)
+    w_layer = np.broadcast_to(pal["water_deep"], (D, W, 3)).copy()
+    shallow_m = water_m & (d_shore >= 1) & (d_shore <= max(2, W // 6))
+    foam_m = water_m & (d_shore == 0)
+    w_layer[shallow_m] = pal["water_shallow"]
+    w_layer[water_m & ripple & (~foam_m)] = np.clip(
+        w_layer[water_m & ripple & (~foam_m)].astype(np.int16) + 22, 0, 255
+    ).astype(np.uint8)
+    w_layer[foam_m] = pal["foam"]
+    w_layer[shore] = pal["shore"]
+    rgb[0] = w_layer
+
+    # Raised 1-vox shoreline lip at z = 1 on dry banks
+    if shore.any():
+        occ[1, shore] = True
+        rng = np.random.default_rng(int(seed) + idx_salt * 53 + 29)
+        s_noise = rng.integers(-8, 9, size=(D, W, 1), dtype=np.int16)
+        s_layer = np.clip(pal["shore"].astype(np.int16)[None, None, :] + s_noise, 0, 255).astype(np.uint8)
+        rgb[1, shore] = s_layer[shore]
+
+    ao = _compute_masked_ao(
+        occ,
+        conn_n=not has_n,
+        conn_e=not has_e,
+        conn_s=not has_s,
+        conn_w=not has_w,
+        radius=1,
+    )
+    return {
+        "id": tile_id,
+        "category": "water",
+        "mask": int(wang_mask),
+        "mask_type": "wang16",
+        "occ": occ,
+        "rgb": rgb,
+        "ao": ao,
+        "pivot_z": 1.0,
+        "has_collision": True,
+        "navigable": False,
+        "terrain_id": 1,
+    }
+
+
+def _build_road_tile(
+    tile_id: str,
+    tile_vox: int,
+    wang_mask: int,
+    pal: dict[str, Any],
+    seed: int,
+    idx_salt: int,
+) -> dict[str, Any]:
+    W = D = tile_vox
+    Z = 1
+    occ = np.zeros((Z, D, W), dtype=bool)
+    rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
+
+    # Road arm bounds centered around middle
+    r_w = max(4, W // 2)
+    a0 = (W - r_w) // 2
+    a1 = a0 + r_w
+
+    has_n = bool(wang_mask & WANG_N)
+    has_e = bool(wang_mask & WANG_E)
+    has_s = bool(wang_mask & WANG_S)
+    has_w = bool(wang_mask & WANG_W)
+
+    road = np.zeros((D, W), dtype=bool)
+    road[a0:a1, a0:a1] = True
+    if has_n:
+        road[:a0, a0:a1] = True
+    if has_s:
+        road[a1:, a0:a1] = True
+    if has_w:
+        road[a0:a1, :a0] = True
+    if has_e:
+        road[a0:a1, a1:] = True
+
+    occ[0] = road
+
+    # Curb outline on exposed non-connected sides
+    r_pad = np.pad(road, 1, mode="constant", constant_values=False)
+    if has_n:
+        r_pad[0, 1 : W + 1] = road[0, :]
+    if has_s:
+        r_pad[D + 1, 1 : W + 1] = road[D - 1, :]
+    if has_w:
+        r_pad[1 : D + 1, 0] = road[:, 0]
+    if has_e:
+        r_pad[1 : D + 1, W + 1] = road[:, W - 1]
+    curb = road & (
+        (~r_pad[:-2, 1:-1]) | (~r_pad[2:, 1:-1]) | (~r_pad[1:-1, :-2]) | (~r_pad[1:-1, 2:])
+    )
+
+    yy, xx = np.meshgrid(np.arange(D), np.arange(W), indexing="ij")
+    cobble = ((xx + (yy // 2)) % 3 == 0) | ((yy % 3) == 0)
+    layer = np.broadcast_to(pal["road"], (D, W, 3)).copy()
+    layer[cobble & road] = pal["road_hi"]
+    layer[curb] = pal["road_curb"]
+    rgb[0, road] = layer[road]
+
+    part = _make_part(tile_id, occ, rgb, tile_vox=W, pivot_z=1.0)
+    apply_procedural_surface_pattern(
+        part,
+        patterns=("bayer_weathering",),
+        max_delta_l=0.05,
+        seed=int(seed) + idx_salt * 19 + 41,
+    )
+    ao = np.ones((Z, D, W), dtype=np.float32)
+    return {
+        "id": tile_id,
+        "category": "road",
+        "mask": int(wang_mask),
+        "mask_type": "wang16",
+        "occ": part.occ,
+        "rgb": part.rgb,
+        "ao": ao,
+        "pivot_z": 1.0,
+        "has_collision": False,
+        "navigable": True,
+        "terrain_id": 2,
+    }
+
+
+def _build_ground_variation_tile(
+    tile_id: str,
+    tile_vox: int,
+    var_idx: int,
+    pal: dict[str, Any],
+    biome: str,
+    seed: int,
+) -> dict[str, Any]:
+    W = D = tile_vox
+    Z = 1
+    occ = np.ones((Z, D, W), dtype=bool)
+    rgb = np.broadcast_to(pal["ground"], (Z, D, W, 3)).copy()
+
+    rng = np.random.default_rng(int(seed) + var_idx * 131 + 5)
+    # Mix subtle alt-ground patches & biome accent specks
+    n_patches = 2 + var_idx * 2
+    for _ in range(n_patches):
+        cy = int(rng.integers(0, D))
+        cx = int(rng.integers(0, W))
+        rad = int(rng.integers(1, max(2, W // 5)))
+        y0, y1 = max(0, cy - rad), min(D, cy + rad + 1)
+        x0, x1 = max(0, cx - rad), min(W, cx + rad + 1)
+        rgb[0, y0:y1, x0:x1] = pal["ground_alt"]
+
+    if biome in ("temperate", "archipelago") and var_idx > 0:
+        tuft_y = rng.integers(0, D, size=var_idx * 3)
+        tuft_x = rng.integers(0, W, size=var_idx * 3)
+        rgb[0, tuft_y, tuft_x] = _scale_u8(pal["ground"], 1.18)
+    elif biome == "desert":
+        yy = np.arange(D)[:, None]
+        ripple = ((yy + var_idx) % 4) == 0
+        rgb[0, np.broadcast_to(ripple, (D, W))] = _scale_u8(pal["ground"], 1.07)
+    elif biome == "arctic" and var_idx > 0:
+        ice_y = rng.integers(0, D, size=var_idx * 2)
+        ice_x = rng.integers(0, W, size=var_idx * 2)
+        rgb[0, ice_y, ice_x] = pal["foam"]
+    elif biome == "urban_ruins":
+        rgb[0, :: max(4, W // 2), :] = pal["road_curb"]
+        rgb[0, :, :: max(4, W // 2)] = pal["road_curb"]
+
+    part = _make_part(tile_id, occ, rgb, tile_vox=W, pivot_z=1.0)
+    apply_procedural_surface_pattern(
+        part,
+        patterns=("bayer_weathering",),
+        max_delta_l=0.06,
+        seed=int(seed) + var_idx * 47 + 3,
+    )
+    ao = np.ones((Z, D, W), dtype=np.float32)
+    return {
+        "id": tile_id,
+        "category": "ground",
+        "mask": int(var_idx),
+        "mask_type": "helper",
+        "occ": part.occ,
+        "rgb": part.rgb,
+        "ao": ao,
+        "pivot_z": 1.0,
+        "has_collision": False,
+        "navigable": True,
+        "terrain_id": -1,
+    }
+
+
+def _build_ramp_tile(
+    tile_id: str,
+    tile_vox: int,
+    height_vox: int,
+    direction: str,
+    pal: dict[str, Any],
+    seed: int,
+) -> dict[str, Any]:
+    """Build directional stepped voxel ramp (`direction` in `{'n', 'e', 's', 'w'}` = uphill dir)."""
+    W = D = tile_vox
+    Z = height_vox
+    occ = np.zeros((Z, D, W), dtype=bool)
+    rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
+
+    # Canonical ramp climbs toward North (y=0 high, y=D-1 low), then rotate via np.rot90
+    for y in range(D):
+        t = float(D - 1 - y) / float(max(1, D - 1))
+        h = max(1, min(Z, 1 + int(round(t * (Z - 1)))))
+        occ[:h, y, :] = True
+        for z in range(h):
+            is_top = z == h - 1
+            rgb[z, y, :, :] = pal["road"] if is_top else pal["cliff_mid"]
+        # Side stone curbs along x=0 and x=W-1
+        rgb[h - 1, y, 0, :] = pal["road_curb"]
+        rgb[h - 1, y, W - 1, :] = pal["road_curb"]
+        if h >= 2 and (y % 2 == 0):
+            rgb[h - 1, y, 1 : W - 1, :] = pal["road_hi"]
+
+    k_rot = {"n": 0, "w": 1, "s": 2, "e": 3}[direction]
+    if k_rot:
+        occ = np.rot90(occ, k=k_rot, axes=(1, 2)).copy()
+        rgb = np.rot90(rgb, k=k_rot, axes=(1, 2)).copy()
+
+    part = _make_part(tile_id, occ, rgb, tile_vox=W, pivot_z=0.0)
+    apply_procedural_surface_pattern(
+        part,
+        patterns=("bayer_weathering",),
+        max_delta_l=0.045,
+        seed=int(seed) + k_rot * 23 + 77,
+    )
+    ao = compute_voxel_ao(part.occ, radius=2)
+    return {
+        "id": tile_id,
+        "category": "ramp",
+        "direction": direction,
+        "mask": k_rot,
+        "mask_type": "helper",
+        "occ": part.occ,
+        "rgb": part.rgb,
+        "ao": ao,
+        "pivot_z": 0.0,
+        "has_collision": False,
+        "navigable": True,
+        "terrain_id": -1,
+    }
+
+
+def _build_bridge_tile(
+    tile_id: str,
+    tile_vox: int,
+    height_vox: int,
+    orientation: str,
+    pal: dict[str, Any],
+    seed: int,
+) -> dict[str, Any]:
+    """Build stone bridge arch spanning `ew` or `ns` with piers, arch opening, and side parapets."""
+    W = D = tile_vox
+    deck_z = max(4, height_vox - 1)
+    Z = deck_z + 3  # deck + 2-vox parapet rails
+    occ = np.zeros((Z, D, W), dtype=bool)
+    rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
+
+    # Canonical EW bridge spanning x in [0..W-1], parapet on y=0..1 and y=D-2..D-1
+    rail_w = max(1, W // 12)
+    pier_w = max(2, W // 5)
+    cx = (W - 1) * 0.5
+    arch_rx = max(2.0, cx - pier_w + 0.5)
+    arch_rz = max(2.0, float(deck_z) - 1.5)
+
+    for z in range(deck_z):
+        for x in range(W):
+            dx = (x - cx) / arch_rx
+            dz = float(z) / arch_rz
+            in_arch = (dx * dx + dz * dz) < 1.0
+            if not in_arch:
+                occ[z, :, x] = True
+                is_keystone = abs(x - cx) <= 1.0 and z >= deck_z - 2
+                col = pal["bridge_trim"] if is_keystone else (pal["bridge_shadow"] if z == 0 else pal["cliff_mid"])
+                rgb[z, :, x, :] = col
+
+    # Horizontal deck slab at z = deck_z
+    occ[deck_z, :, :] = True
+    rgb[deck_z, :, :, :] = pal["bridge_stone"]
+    # Cobble stripes across deck
+    rgb[deck_z, :, ::2, :] = pal["road"]
+    rgb[deck_z, :rail_w, :, :] = pal["bridge_trim"]
+    rgb[deck_z, D - rail_w :, :, :] = pal["bridge_trim"]
+
+    # Raised parapet rails at z = deck_z + 1 and cap posts at z = deck_z + 2
+    occ[deck_z + 1, :rail_w, :] = True
+    occ[deck_z + 1, D - rail_w :, :] = True
+    rgb[deck_z + 1, :rail_w, :, :] = pal["bridge_stone"]
+    rgb[deck_z + 1, D - rail_w :, :, :] = pal["bridge_stone"]
+
+    for px in range(0, W, max(3, W // 4)):
+        occ[deck_z + 2, :rail_w, px] = True
+        occ[deck_z + 2, D - rail_w :, px] = True
+        rgb[deck_z + 2, :rail_w, px, :] = pal["bridge_trim"]
+        rgb[deck_z + 2, D - rail_w :, px, :] = pal["bridge_trim"]
+    occ[deck_z + 2, :rail_w, W - 1] = True
+    occ[deck_z + 2, D - rail_w :, W - 1] = True
+    rgb[deck_z + 2, :rail_w, W - 1, :] = pal["bridge_trim"]
+    rgb[deck_z + 2, D - rail_w :, W - 1, :] = pal["bridge_trim"]
+
+    if orientation == "ns":
+        occ = np.rot90(occ, k=1, axes=(1, 2)).copy()
+        rgb = np.rot90(rgb, k=1, axes=(1, 2)).copy()
+
+    part = _make_part(tile_id, occ, rgb, tile_vox=W, pivot_z=0.0)
+    apply_procedural_surface_pattern(
+        part,
+        patterns=("bayer_weathering",),
+        max_delta_l=0.045,
+        seed=int(seed) + (91 if orientation == "ns" else 59),
+    )
+    ao = compute_voxel_ao(part.occ, radius=2)
+    return {
+        "id": tile_id,
+        "category": "bridge",
+        "orientation": orientation,
+        "mask": 1 if orientation == "ns" else 0,
+        "mask_type": "helper",
+        "occ": part.occ,
+        "rgb": part.rgb,
+        "ao": ao,
+        "pivot_z": 0.0,
+        "has_collision": False,
+        "navigable": True,
+        "terrain_id": -1,
+    }
+
+
+def build_biome_tile_volumes(
+    biome: str,
+    tile_vox: int = 16,
+    floors: int = 2,
+    mode: str = "wang16",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build real 3D `(Z, D, W)` voxel volumes and 26-neighbor AO for a biome tileset.
+
+    Supports all 5 `BIOME_CONFIGS` biomes, `tile_vox` in `[8..32]`, `floors` in `[1..3]`,
+    and `mode` in `{"wang16", "blob47"}`.
+    """
+    b_key, tv, fl, m_key = _validate_params(biome, tile_vox, floors, mode)
+    pal = _biome_palette(b_key)
+    floor_h = FLOOR_H_VOX
+    tiles: list[dict[str, Any]] = []
+
+    if m_key == "wang16":
+        # Row 0: 16 cardinal cliff autotiles
+        for i, wm in enumerate(WANG16_MASKS):
+            t = _build_cliff_tile(
+                f"cliff_w{wm:02d}", tv, floor_h, _wang16_to_blob8(wm), pal, seed, i
+            )
+            t["mask"] = wm
+            t["mask_type"] = "wang16"
+            t["atlas_col"] = i
+            t["atlas_row"] = 0
+            tiles.append(t)
+        next_row = 1
+    else:
+        # Rows 0..2: canonical 47-state Blob autotiles (corners active iff both cardinals set)
+        for i, bm in enumerate(BLOB47_MASKS):
+            t = _build_cliff_tile(f"cliff_b{bm:03d}", tv, floor_h, bm, pal, seed, i)
+            t["mask"] = bm
+            t["mask_type"] = "blob47"
+            t["atlas_col"] = i % ATLAS_COLS
+            t["atlas_row"] = i // ATLAS_COLS
+            tiles.append(t)
+        next_row = (len(BLOB47_MASKS) + ATLAS_COLS - 1) // ATLAS_COLS  # 3
+
+    # Water / shoreline Wang-16 row
+    water_row = next_row
+    for wm in WANG16_MASKS:
+        t = _build_water_tile(f"water_w{wm:02d}", tv, wm, pal, seed, 200 + wm)
+        t["atlas_col"] = wm
+        t["atlas_row"] = water_row
+        tiles.append(t)
+
+    # Road Wang-16 row
+    road_row = water_row + 1
+    for wm in WANG16_MASKS:
+        t = _build_road_tile(f"road_w{wm:02d}", tv, wm, pal, seed, 300 + wm)
+        t["atlas_col"] = wm
+        t["atlas_row"] = road_row
+        tiles.append(t)
+
+    # Helpers row: 4 flat ground variations, 4 directional ramps, 2 stone bridge arches
+    helper_row = road_row + 1
+    col = 0
+    for vi in range(4):
+        t = _build_ground_variation_tile(f"ground_var_{vi}", tv, vi, pal, b_key, seed)
+        t["atlas_col"] = col
+        t["atlas_row"] = helper_row
+        tiles.append(t)
+        col += 1
+
+    for direction in ("n", "e", "s", "w"):
+        t = _build_ramp_tile(f"ramp_{direction}", tv, floor_h, direction, pal, seed)
+        t["atlas_col"] = col
+        t["atlas_row"] = helper_row
+        tiles.append(t)
+        col += 1
+
+    for orient in ("ew", "ns"):
+        t = _build_bridge_tile(f"bridge_{orient}", tv, floor_h, orient, pal, seed)
+        t["atlas_col"] = col
+        t["atlas_row"] = helper_row
+        tiles.append(t)
+        col += 1
+
+    max_z = max(int(t["occ"].shape[0]) for t in tiles)
+    return {
+        "schema": TILESET_SCHEMA,
+        "biome": b_key,
+        "mode": m_key,
+        "tile_vox": tv,
+        "floors": fl,
+        "floor_h_vox": floor_h,
+        "max_z_vox": max_z,
+        "seed": int(seed),
+        "cols": ATLAS_COLS,
+        "rows": helper_row + 1,
+        "water_row": water_row,
+        "road_row": road_row,
+        "helper_row": helper_row,
+        "palette": {k: v.tolist() for k, v in pal.items()},
+        "tiles": tiles,
+    }
+
+
+def _compute_tile_metrics(tile_vox: int, max_z_vox: int, elev_deg: float) -> dict[str, Any]:
+    """Compute exact integer cell metrics enforcing even `(atlas_cell_h - tile_d_px)`."""
+    e_deg = float(elev_deg)
+    if not math.isfinite(e_deg) or not (5.0 <= e_deg <= 90.0):
+        raise ValueError(f"elev_deg must be in [5.0..90.0], got {elev_deg!r}")
+    elev_rad = math.radians(e_deg)
+    sin_e = math.sin(elev_rad)
+    cos_e = math.cos(elev_rad)
+    if abs(cos_e) < 1e-6:
+        cos_e = 0.0
+
+    tile_w_px = int(tile_vox)
+    tile_d_px = max(4, int(round(tile_vox * sin_e)))
+    atlas_cell_h = tile_d_px + int(math.ceil(max_z_vox * cos_e))
+    if (atlas_cell_h - tile_d_px) % 2 != 0:
+        atlas_cell_h += 1
+    # Verified empirically in Godot 4.4.1 Vulkan SubViewport:
+    # POSITIVE texture_origin.y shifts the tall tile UPWARD (-Y) so bottom tile_d_px sits flush!
+    texture_origin_y = (atlas_cell_h - tile_d_px) // 2
+    floor_step_y = max(1, int(round(FLOOR_H_VOX * cos_e))) if cos_e > 0.0 else 0
+
+    return {
+        "elev_deg": e_deg,
+        "elev_rad": elev_rad,
+        "sin_e": sin_e,
+        "cos_e": cos_e,
+        "tile_w_px": tile_w_px,
+        "tile_d_px": tile_d_px,
+        "atlas_cell_w": tile_w_px,
+        "atlas_cell_h": atlas_cell_h,
+        "delta_h": atlas_cell_h - tile_d_px,
+        "texture_origin_y": texture_origin_y,
+        "floor_step_y": floor_step_y,
+    }
+
+
+def _pack_rgba_u8_array_str(arr: np.ndarray) -> str:
+    """Fast C-level comma-separated byte formatting for Godot `PackedByteArray(...)`."""
+    return ",".join(map(str, np.ascontiguousarray(arr, dtype=np.uint8).tobytes()))
+
+
+def _peering_bits_for_tile(tile: dict[str, Any]) -> dict[str, int]:
+    """Return Godot 4.4 `terrains_peering_bit/*` map for an autotile."""
+    tid = int(tile.get("terrain_id", -1))
+    if tid < 0:
+        return {}
+    mask = int(tile["mask"])
+    mtype = tile.get("mask_type", "wang16")
+    if mtype == "wang16":
+        b8 = _wang16_to_blob8(mask)
+    else:
+        b8 = mask
+
+    mapping = (
+        (BLOB_N, "top_side"),
+        (BLOB_NE, "top_right_corner"),
+        (BLOB_E, "right_side"),
+        (BLOB_SE, "bottom_right_corner"),
+        (BLOB_S, "bottom_side"),
+        (BLOB_SW, "bottom_left_corner"),
+        (BLOB_W, "left_side"),
+        (BLOB_NW, "top_left_corner"),
+    )
+    return {name: tid for bit, name in mapping if (b8 & bit)}
+
+
+def _build_tileset_tres(
+    *,
+    name: str,
+    metrics: dict[str, Any],
+    tiles: list[dict[str, Any]],
+    diffuse_rgba: np.ndarray,
+    normal_rgba: np.ndarray | None,
+    diffuse_filename: str,
+    normal_filename: str | None,
+    godot_res_dir: str | None,
+    pal: dict[str, Any],
+    base_rows: int,
+    angles: int,
+) -> str:
+    """Emit Godot 4.4.1 `TileSet` `.tres` (standalone embedded `ImageTexture` or `res://` `ExtResource`)."""
+    tw = int(metrics["tile_w_px"])
+    td = int(metrics["tile_d_px"])
+    cw = int(metrics["atlas_cell_w"])
+    ch = int(metrics["atlas_cell_h"])
+    toy = int(metrics["texture_origin_y"])
+    hw = tw * 0.5
+    hd = td * 0.5
+
+    has_normal = normal_rgba is not None and bool(normal_filename)
+    use_res = bool(godot_res_dir and str(godot_res_dir).strip())
+
+    ext_lines: list[str] = []
+    sub_lines: list[str] = []
+    n_ext = 0
+    n_sub = 0
+
+    if use_res:
+        res_clean = str(godot_res_dir).strip()
+        if res_clean.startswith("res://"):
+            res_prefix = res_clean.rstrip("/") + "/"
+        else:
+            res_prefix = "res://" + res_clean.strip("/") + "/"
+        ext_lines.append(
+            f'[ext_resource type="Texture2D" path="{res_prefix}{diffuse_filename}" id="1_diffuse"]'
+        )
+        n_ext += 1
+        diff_ref = 'ExtResource("1_diffuse")'
+        if has_normal:
+            ext_lines.append(
+                f'[ext_resource type="Texture2D" path="{res_prefix}{normal_filename}" id="2_normal"]'
+            )
+            n_ext += 1
+            norm_ref = 'ExtResource("2_normal")'
+        else:
+            norm_ref = ""
+    else:
+        dh, dw = diffuse_rgba.shape[:2]
+        sub_lines.extend(
+            [
+                '[sub_resource type="Image" id="Image_diffuse"]',
+                "data = {",
+                f'"data": PackedByteArray({_pack_rgba_u8_array_str(diffuse_rgba)}),',
+                '"format": "RGBA8",',
+                f'"height": {dh},',
+                '"mipmaps": false,',
+                f'"width": {dw}',
+                "}",
+                "",
+                '[sub_resource type="ImageTexture" id="ImageTexture_diffuse"]',
+                'image = SubResource("Image_diffuse")',
+                "",
+            ]
+        )
+        n_sub += 2
+        diff_ref = 'SubResource("ImageTexture_diffuse")'
+        if has_normal and normal_rgba is not None:
+            nh, nw = normal_rgba.shape[:2]
+            sub_lines.extend(
+                [
+                    '[sub_resource type="Image" id="Image_normal"]',
+                    "data = {",
+                    f'"data": PackedByteArray({_pack_rgba_u8_array_str(normal_rgba)}),',
+                    '"format": "RGBA8",',
+                    f'"height": {nh},',
+                    '"mipmaps": false,',
+                    f'"width": {nw}',
+                    "}",
+                    "",
+                    '[sub_resource type="ImageTexture" id="ImageTexture_normal"]',
+                    'image = SubResource("Image_normal")',
+                    "",
+                ]
+            )
+            n_sub += 2
+            norm_ref = 'SubResource("ImageTexture_normal")'
+        else:
+            norm_ref = ""
+
+    # CanvasTexture wraps diffuse + optional normal map with NEAREST filtering
+    sub_lines.extend(
+        [
+            '[sub_resource type="CanvasTexture" id="CanvasTexture_atlas"]',
+            f"diffuse_texture = {diff_ref}",
+        ]
+    )
+    if norm_ref:
+        sub_lines.append(f"normal_texture = {norm_ref}")
+    sub_lines.extend(["texture_filter = 1", ""])
+    n_sub += 1
+
+    # Shared NavigationPolygon for navigable tiles (ground, road, ramp, bridge)
+    def _fmt(v: float) -> str:
+        return f"{int(v)}" if abs(v - round(v)) < 1e-6 else f"{v:.1f}"
+
+    poly_pts = f"{_fmt(-hw)}, {_fmt(-hd)}, {_fmt(hw)}, {_fmt(-hd)}, {_fmt(hw)}, {_fmt(hd)}, {_fmt(-hw)}, {_fmt(hd)}"
+    sub_lines.extend(
+        [
+            '[sub_resource type="NavigationPolygon" id="NavigationPolygon_cell"]',
+            f"vertices = PackedVector2Array({poly_pts})",
+            "polygons = Array[PackedInt32Array]([PackedInt32Array(0, 1, 2, 3)])",
+            f"outlines = Array[PackedVector2Array]([PackedVector2Array({poly_pts})])",
+            "",
+        ]
+    )
+    n_sub += 1
+
+    # TileSetAtlasSource with all tiles (across 1 or 4 yaw bands)
+    src_lines = [
+        '[sub_resource type="TileSetAtlasSource" id="TileSetAtlasSource_tiles"]',
+        'texture = SubResource("CanvasTexture_atlas")',
+        f"texture_region_size = Vector2i({cw}, {ch})",
+    ]
+    n_sub += 1
+
+    for ang_idx in range(angles):
+        row_off = ang_idx * base_rows
+        for tile in tiles:
+            col = int(tile["atlas_col"])
+            row = int(tile["atlas_row"]) + row_off
+            key = f"{col}:{row}/0"
+            src_lines.append(f"{key} = 0")
+            if toy != 0:
+                src_lines.append(f"{key}/texture_origin = Vector2i(0, {toy})")
+            tid = int(tile.get("terrain_id", -1))
+            if tid >= 0:
+                src_lines.append(f"{key}/terrain_set = 0")
+                src_lines.append(f"{key}/terrain = {tid}")
+                for bit_name, bval in _peering_bits_for_tile(tile).items():
+                    src_lines.append(f"{key}/terrains_peering_bit/{bit_name} = {bval}")
+            if tile.get("has_collision", False):
+                src_lines.append(f"{key}/physics_layer_0/polygon_0/points = PackedVector2Array({poly_pts})")
+            if tile.get("navigable", False):
+                src_lines.append(
+                    f'{key}/navigation_layer_0/polygon = SubResource("NavigationPolygon_cell")'
+                )
+    src_lines.append("")
+    sub_lines.extend(src_lines)
+
+    def _col_str(rgb_list: list[int]) -> str:
+        return f"Color({rgb_list[0] / 255.0:.3f}, {rgb_list[1] / 255.0:.3f}, {rgb_list[2] / 255.0:.3f}, 1)"
+
+    load_steps = 1 + n_ext + n_sub
+    out_lines: list[str] = [
+        f'[gd_resource type="TileSet" load_steps={load_steps} format=3]',
+        "",
+    ]
+    if ext_lines:
+        out_lines.extend(ext_lines)
+        out_lines.append("")
+    out_lines.extend(sub_lines)
+    out_lines.extend(
+        [
+            "[resource]",
+            f"tile_size = Vector2i({tw}, {td})",
+            "physics_layer_0/collision_layer = 1",
+            "terrain_set_0/mode = 0",
+            'terrain_set_0/terrain_0/name = "cliff"',
+            f'terrain_set_0/terrain_0/color = {_col_str(pal["cliff"])}',
+            'terrain_set_0/terrain_1/name = "water"',
+            f'terrain_set_0/terrain_1/color = {_col_str(pal["water_deep"])}',
+            'terrain_set_0/terrain_2/name = "road"',
+            f'terrain_set_0/terrain_2/color = {_col_str(pal["road"])}',
+            "navigation_layer_0/layers = 1",
+            'sources/0 = SubResource("TileSetAtlasSource_tiles")',
+            "",
+        ]
+    )
+    return "\n".join(out_lines)
+
+
+def _render_preview_png(
+    diffuse_rgba: np.ndarray,
+    normal_rgba: np.ndarray | None,
+    ao_rgba: np.ndarray | None,
+    metrics: dict[str, Any],
+    biome: str,
+    mode: str,
+) -> Image.Image:
+    """Build crisp 2x/3x nearest-neighbor visual preview strip of Diffuse / Normal / AO."""
+    h, w = diffuse_rgba.shape[:2]
+    scale = max(1, min(3, 512 // max(1, w)))
+    panels: list[tuple[str, np.ndarray]] = [("DIFFUSE", diffuse_rgba)]
+    if normal_rgba is not None:
+        panels.append(("NORMAL", normal_rgba))
+    if ao_rgba is not None:
+        panels.append(("AO", ao_rgba))
+
+    pw, ph = w * scale, h * scale
+    pad = 8
+    header = 22
+    total_w = pw + pad * 2
+    total_h = header + len(panels) * (ph + 18) + pad
+    canvas = Image.new("RGBA", (total_w, total_h), (20, 24, 30, 255))
+    draw = ImageDraw.Draw(canvas)
+    draw.text(
+        (pad, 5),
+        f"{biome} [{mode}] {metrics['tile_w_px']}x{metrics['tile_d_px']} cell={metrics['atlas_cell_w']}x{metrics['atlas_cell_h']} oy=+{metrics['texture_origin_y']}",
+        fill=(220, 232, 244, 255),
+    )
+    y_cur = header
+    for label, arr in panels:
+        draw.text((pad, y_cur), label, fill=(156, 178, 200, 255))
+        y_cur += 14
+        im = Image.fromarray(arr, mode="RGBA").resize((pw, ph), Image.Resampling.NEAREST)
+        bg = Image.new("RGBA", (pw, ph), (32, 38, 46, 255))
+        bg.alpha_composite(im)
+        canvas.alpha_composite(bg, (pad, y_cur))
+        y_cur += ph + 4
+    return canvas
+
+
+def export_voxel_tileset(
+    biome: str,
+    out_dir: str | os.PathLike[str],
+    mode: str = "wang16",
+    tile_vox: int = 16,
+    floors: int = 2,
+    elev_deg: float = 42.8,
+    angles: int = 1,
+    maps: tuple[str, ...] | list[str] = ("normal", "depth", "ao"),
+    seed: int = 42,
+    godot_res_dir: str | None = None,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Bake a procedural 3D voxel tileset atlas via vectorized NumPy DDA + Godot 4.4 `.tres`."""
+    t_start = time.perf_counter()
+    b_key, tv, fl, m_key = _validate_params(biome, tile_vox, floors, mode)
+    if isinstance(angles, bool) or angles not in (1, 4):
+        raise ValueError(f"angles must be 1 or 4, got {angles!r}")
+
+    maps_set = {str(m).strip().lower() for m in (maps or ()) if str(m).strip()}
+    want_normal = "normal" in maps_set
+    want_depth = "depth" in maps_set
+    want_ao = "ao" in maps_set
+
+    out_path = Path(out_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+    ts_name = _safe_name(name or f"{b_key}_{m_key}", fallback="tileset")
+
+    vol_data = build_biome_tile_volumes(b_key, tile_vox=tv, floors=fl, mode=m_key, seed=seed)
+    tiles = vol_data["tiles"]
+    max_z = int(vol_data["max_z_vox"])
+    cols = int(vol_data["cols"])
+    base_rows = int(vol_data["rows"])
+
+    metrics = _compute_tile_metrics(tv, max_z, elev_deg)
+    cw = int(metrics["atlas_cell_w"])
+    ch = int(metrics["atlas_cell_h"])
+    sin_e = float(metrics["sin_e"])
+
+    sheet_w = cols * cw
+    sheet_h = base_rows * angles * ch
+
+    diffuse_sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.uint8)
+    normal_sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.uint8) if want_normal else None
+    ao_sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.uint8) if want_ao else None
+    depth_entries: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    d_global_min = float("inf")
+    d_global_max = float("-inf")
+
+    lighting = BIOME_CONFIGS[b_key]["lighting"]
+    sun_az = math.radians(float(lighting.get("sun_az_deg", 315.0)))
+    sun_el = math.radians(float(lighting.get("sun_el_deg", 56.5)))
+    sun_v = np.array(
+        [
+            math.cos(sun_el) * math.cos(sun_az),
+            math.cos(sun_el) * math.sin(sun_az),
+            math.sin(sun_el),
+        ],
+        dtype=np.float32,
+    )
+    sn = float(np.linalg.norm(sun_v))
+    sun_unit = (sun_v / sn) if sn > 1e-6 else np.array([0.42, 0.48, 0.77], dtype=np.float32)
+
+    # Pre-wrap CompiledCsgPart once per tile (reused across angles)
+    parts: list[CompiledCsgPart] = [
+        _make_part(t["id"], t["occ"], t["rgb"], tile_vox=tv, pivot_z=float(t.get("pivot_z", 0.0)))
+        for t in tiles
+    ]
+
+    cx_px = float(cw) * 0.5
+    # Align ground datum z=0 bottom-front edge (y = tv/2) flush with cell bottom (py = ch)
+    cy_px = float(ch) - (float(tv) * 0.5) * sin_e
+    yaw_list = [0.0] if angles == 1 else [0.0, 90.0, 180.0, 270.0]
+
+    for ang_idx, yaw_deg in enumerate(yaw_list):
+        cb = camera_basis_vs(yaw_deg, float(metrics["elev_deg"]))
+        right_v = cb["right"]
+        up_v = cb["up"]
+        to_cam_v = cb["to_cam"]
+        row_off = ang_idx * base_rows
+
+        for tile, part in zip(tiles, parts):
+            dda = render_parts_orthographic_dda(
+                [part],
+                canvas_hw=(ch, cw),
+                yaw_deg=yaw_deg,
+                elev_deg=float(metrics["elev_deg"]),
+                canonical_dz=1.0,
+                cam_center_vs=(0.0, 0.0, 0.0),
+                screen_center_xy=(cx_px, cy_px),
+                sun_dir_w=sun_unit,
+                shaded=False,
+            )
+            fg = dda["alpha"]
+            col = int(tile["atlas_col"])
+            row = int(tile["atlas_row"]) + row_off
+            x0, y0 = col * cw, row * ch
+
+            if not fg.any():
+                continue
+
+            hv = dda["hit_vox"][fg]
+            cz, cy, cx = hv[:, 0], hv[:, 1], hv[:, 2]
+            base_pts = part.rgb[cz, cy, cx]
+            nw = dda["hit_normal_w"][fg]
+            em = np.zeros(base_pts.shape[0], dtype=np.float32)
+
+            # Shade via repo standard _shade_rgb, then blend 26-neighbor cavity AO cleanly
+            lit_u8 = _shade_rgb(base_pts, nw, em, sun_unit)
+            ao_vals = tile["ao"][cz, cy, cx]
+            ao_blend = (0.48 + 0.52 * ao_vals).astype(np.float32)
+            diff_u8 = linear_to_srgb_u8(srgb_u8_to_linear(lit_u8) * ao_blend[:, None])
+
+            cell_diff = np.zeros((ch, cw, 4), dtype=np.uint8)
+            cell_diff[fg, :3] = diff_u8
+            cell_diff[fg, 3] = 255
+            diffuse_sheet[y0 : y0 + ch, x0 : x0 + cw] = cell_diff
+
+            if normal_sheet is not None:
+                # Strict Godot 4.4.1 canvas.glsl convention: +cb["up"]
+                nx2 = np.sum(nw * right_v[None, :], axis=-1)
+                ny2 = np.sum(nw * up_v[None, :], axis=-1)
+                nz2 = np.maximum(0.0, np.sum(nw * to_cam_v[None, :], axis=-1))
+                n_enc = np.clip(
+                    np.round((np.stack((nx2, ny2, nz2), axis=-1) * 0.5 + 0.5) * 255.0),
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
+                cell_norm = np.zeros((ch, cw, 4), dtype=np.uint8)
+                cell_norm[fg, :3] = n_enc
+                cell_norm[fg, 3] = 255
+                normal_sheet[y0 : y0 + ch, x0 : x0 + cw] = cell_norm
+
+            if ao_sheet is not None:
+                ao_u8 = np.clip(np.round(ao_vals * 255.0), 0.0, 255.0).astype(np.uint8)
+                cell_ao = np.zeros((ch, cw, 4), dtype=np.uint8)
+                cell_ao[fg, 0] = ao_u8
+                cell_ao[fg, 1] = ao_u8
+                cell_ao[fg, 2] = ao_u8
+                cell_ao[fg, 3] = 255
+                ao_sheet[y0 : y0 + ch, x0 : x0 + cw] = cell_ao
+
+            if want_depth:
+                d_vals = dda["depth_dcam"][fg]
+                d_global_min = min(d_global_min, float(d_vals.min()))
+                d_global_max = max(d_global_max, float(d_vals.max()))
+                depth_entries.append((x0, y0, fg.copy(), d_vals.copy()))
+
+    # Save PNG outputs
+    diffuse_fn = f"{ts_name}_diffuse.png"
+    diffuse_path = out_path / diffuse_fn
+    Image.fromarray(diffuse_sheet, mode="RGBA").save(diffuse_path, format="PNG", optimize=True)
+    files_out: dict[str, str] = {"diffuse": str(diffuse_path)}
+
+    normal_fn: str | None = None
+    if normal_sheet is not None:
+        normal_fn = f"{ts_name}_normal.png"
+        normal_path = out_path / normal_fn
+        Image.fromarray(normal_sheet, mode="RGBA").save(normal_path, format="PNG", optimize=True)
+        files_out["normal"] = str(normal_path)
+
+    ao_path_str: str | None = None
+    if ao_sheet is not None:
+        ao_fn = f"{ts_name}_ao.png"
+        ao_path = out_path / ao_fn
+        Image.fromarray(ao_sheet, mode="RGBA").save(ao_path, format="PNG", optimize=True)
+        ao_path_str = str(ao_path)
+        files_out["ao"] = ao_path_str
+
+    if want_depth:
+        depth_sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.uint8)
+        if math.isfinite(d_global_min) and math.isfinite(d_global_max):
+            d_span = max(1e-4, d_global_max - d_global_min)
+            for x0, y0, fg_m, d_vals in depth_entries:
+                cell_d = np.zeros((ch, cw, 4), dtype=np.uint8)
+                d_u8 = np.clip(np.round(((d_vals - d_global_min) / d_span) * 255.0), 0.0, 255.0).astype(np.uint8)
+                cell_d[fg_m, 0] = d_u8
+                cell_d[fg_m, 1] = d_u8
+                cell_d[fg_m, 2] = d_u8
+                cell_d[fg_m, 3] = 255
+                depth_sheet[y0 : y0 + ch, x0 : x0 + cw] = cell_d
+        depth_fn = f"{ts_name}_depth.png"
+        depth_path = out_path / depth_fn
+        Image.fromarray(depth_sheet, mode="RGBA").save(depth_path, format="PNG", optimize=True)
+        files_out["depth"] = str(depth_path)
+
+    # Preview image
+    preview_fn = f"{ts_name}_preview.png"
+    preview_path = out_path / preview_fn
+    preview_im = _render_preview_png(diffuse_sheet, normal_sheet, ao_sheet, metrics, b_key, m_key)
+    preview_im.save(preview_path, format="PNG")
+    files_out["preview"] = str(preview_path)
+
+    # Godot 4.4.1 TileSet `.tres`
+    tres_fn = f"{ts_name}_tileset.tres"
+    tres_path = out_path / tres_fn
+    tres_text = _build_tileset_tres(
+        name=ts_name,
+        metrics=metrics,
+        tiles=tiles,
+        diffuse_rgba=diffuse_sheet,
+        normal_rgba=normal_sheet,
+        diffuse_filename=diffuse_fn,
+        normal_filename=normal_fn,
+        godot_res_dir=godot_res_dir,
+        pal=vol_data["palette"],
+        base_rows=base_rows,
+        angles=angles,
+    )
+    tres_path.write_text(tres_text, encoding="utf-8")
+    files_out["tileset_tres"] = str(tres_path)
+
+    # Metadata manifest JSON
+    tiles_meta = [
+        {
+            "id": t["id"],
+            "category": t["category"],
+            "mask": int(t["mask"]),
+            "mask_type": t["mask_type"],
+            "atlas_coords": [int(t["atlas_col"]), int(t["atlas_row"])],
+            "has_collision": bool(t["has_collision"]),
+            "navigable": bool(t["navigable"]),
+            "terrain_id": int(t["terrain_id"]),
+        }
+        for t in tiles
+    ]
+    angle_rows = {str(int(y)): i * base_rows for i, y in enumerate(yaw_list)}
+    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+
+    manifest: dict[str, Any] = {
+        "ok": True,
+        "schema": TILESET_SCHEMA,
+        "name": ts_name,
+        "biome": b_key,
+        "mode": m_key,
+        "tile_vox": tv,
+        "floors": fl,
+        "floor_h_vox": FLOOR_H_VOX,
+        "max_z_vox": max_z,
+        "elev_deg": round(float(metrics["elev_deg"]), 4),
+        "angles": angles,
+        "angle_rows": angle_rows,
+        "tile_w_px": int(metrics["tile_w_px"]),
+        "tile_d_px": int(metrics["tile_d_px"]),
+        "tile_size_px": [int(metrics["tile_w_px"]), int(metrics["tile_d_px"])],
+        "atlas_cell_w": cw,
+        "atlas_cell_h": ch,
+        "atlas_cell_size_px": [cw, ch],
+        "atlas_size": [sheet_w, sheet_h],
+        "delta_h_even": int(metrics["delta_h"]),
+        "texture_origin_y": int(metrics["texture_origin_y"]),
+        "floor_step_y": int(metrics["floor_step_y"]),
+        "cols": cols,
+        "base_rows": base_rows,
+        "rows": base_rows * angles,
+        "water_row": int(vol_data["water_row"]),
+        "road_row": int(vol_data["road_row"]),
+        "helper_row": int(vol_data["helper_row"]),
+        "tile_count": len(tiles),
+        "total_cells_exported": len(tiles) * angles,
+        "tileset_tres": str(tres_path),
+        "standalone_tres": not bool(godot_res_dir and str(godot_res_dir).strip()),
+        "godot_res_dir": str(godot_res_dir) if godot_res_dir else None,
+        "maps": sorted(maps_set),
+        "files": files_out,
+        "elapsed_ms": round(elapsed_ms, 2),
+        "tiles": tiles_meta,
+    }
+    json_fn = f"{ts_name}_tileset.json"
+    json_path = out_path / json_fn
+    json_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    files_out["tileset_json"] = str(json_path)
+    manifest["tileset_json"] = str(json_path)
+    return manifest
+
+
+def encode_tile_map_data(cells: list[tuple[int, int, int, int, int, int]]) -> bytes:
+    """Encode Godot 4.4 `TileMapLayer.tile_map_data` (`<H` version=0 + `<hhhhhh` per cell).
+
+    Verified empirically in Godot 4.4.1: `(x, y, source_id, atlas_x, atlas_y, alt_tile)`.
+    """
+    buf = bytearray(2 + 12 * len(cells))
+    struct.pack_into("<H", buf, 0, 0)
+    off = 2
+    for x, y, src_id, ax, ay, alt in cells:
+        struct.pack_into("<hhhhhh", buf, off, int(x), int(y), int(src_id), int(ax), int(ay), int(alt))
+        off += 12
+    return bytes(buf)
+
+
+def decode_tile_map_data(raw: bytes) -> list[tuple[int, int, int, int, int, int]]:
+    """Decode Godot 4.4 `TileMapLayer.tile_map_data` bytes into cell tuples."""
+    if len(raw) < 2 or ((len(raw) - 2) % 12) != 0:
+        raise ValueError(f"Invalid tile_map_data byte length {len(raw)}")
+    version = struct.unpack_from("<H", raw, 0)[0]
+    if version != 0:
+        raise ValueError(f"Unsupported tile_map_data version {version} (expected 0)")
+    count = (len(raw) - 2) // 12
+    return [struct.unpack_from("<hhhhhh", raw, 2 + i * 12) for i in range(count)]
+
+
+def _compute_neighbor_mask4(mask: np.ndarray, y: int, x: int) -> int:
+    H, W = mask.shape
+    m = 0
+    if y > 0 and mask[y - 1, x]:
+        m |= WANG_N
+    if x + 1 < W and mask[y, x + 1]:
+        m |= WANG_E
+    if y + 1 < H and mask[y + 1, x]:
+        m |= WANG_S
+    if x > 0 and mask[y, x - 1]:
+        m |= WANG_W
+    return m
+
+
+def _compute_neighbor_mask8_canonical(mask: np.ndarray, y: int, x: int) -> int:
+    H, W = mask.shape
+    m = 0
+    n = y > 0 and bool(mask[y - 1, x])
+    e = x + 1 < W and bool(mask[y, x + 1])
+    s = y + 1 < H and bool(mask[y + 1, x])
+    w = x > 0 and bool(mask[y, x - 1])
+    if n:
+        m |= BLOB_N
+    if e:
+        m |= BLOB_E
+    if s:
+        m |= BLOB_S
+    if w:
+        m |= BLOB_W
+    if n and e and bool(mask[y - 1, x + 1]):
+        m |= BLOB_NE
+    if s and e and bool(mask[y + 1, x + 1]):
+        m |= BLOB_SE
+    if s and w and bool(mask[y + 1, x - 1]):
+        m |= BLOB_SW
+    if n and w and bool(mask[y - 1, x - 1]):
+        m |= BLOB_NW
+    return canonicalize_blob47_mask(m)
+
+
+def _render_map_2d_preview(
+    cell_w: int,
+    cell_d: int,
+    water_m: np.ndarray,
+    road_m: np.ndarray,
+    floor_lvl: np.ndarray,
+    bridge_m: np.ndarray,
+    pal: dict[str, Any],
+    props: list[dict[str, Any]],
+) -> Image.Image:
+    """Render clean orthographic top-down biome-colored preview of the quantized 2D map."""
+    img = np.zeros((cell_d, cell_w, 3), dtype=np.uint8)
+    img[:] = pal["ground"]
+    img[floor_lvl == 1] = _scale_u8(pal["cliff_mid"], 1.08)
+    img[floor_lvl >= 2] = _scale_u8(pal["cliff_light"], 1.15)
+    img[water_m] = pal["water_deep"]
+    img[road_m] = pal["road"]
+    img[bridge_m] = pal["bridge_trim"]
+
+    scale = max(1, min(4, 512 // max(1, cell_w)))
+    pil = Image.fromarray(img, mode="RGB").resize((cell_w * scale, cell_d * scale), Image.Resampling.NEAREST)
+    draw = ImageDraw.Draw(pil)
+    for pr in props:
+        px = int(pr["tile_x"] * scale + scale // 2)
+        py = int(pr["tile_y"] * scale + scale // 2)
+        r = max(2, scale)
+        draw.ellipse((px - r, py - r, px + r, py + r), fill=(255, 220, 96), outline=(24, 24, 24))
+    return pil
+
+
+def _build_map_2d_tscn(
+    *,
+    root_name: str,
+    tileset_res_path: str,
+    layers: list[tuple[str, int, bytes]],
+    props_meta: list[dict[str, Any]],
+    tile_w_px: int,
+    tile_d_px: int,
+) -> str:
+    """Emit Godot 4.4.1 `.tscn` containing stacked `TileMapLayer` nodes + props batch node."""
+    lines: list[str] = [
+        "[gd_scene load_steps=2 format=3]",
+        "",
+        f'[ext_resource type="TileSet" path="{tileset_res_path}" id="1_tileset"]',
+        "",
+        f'[node name="{root_name}" type="Node2D"]',
+        f'metadata/tile_size_px = Vector2i({tile_w_px}, {tile_d_px})',
+        "",
+    ]
+    for layer_name, pos_y, raw_bytes in layers:
+        data_str = ",".join(map(str, raw_bytes))
+        lines.extend(
+            [
+                f'[node name="{layer_name}" type="TileMapLayer" parent="."]',
+                "y_sort_enabled = true",
+            ]
+        )
+        if layer_name == "RoadLayer":
+            # Avoid duplicate overlapping navmesh edges with GroundLayer in Godot 4.4
+            lines.append("navigation_enabled = false")
+        if pos_y != 0:
+            lines.append(f"position = Vector2(0, {pos_y})")
+        lines.extend(
+            [
+                f"tile_map_data = PackedByteArray({data_str})",
+                'tile_set = ExtResource("1_tileset")',
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            '[node name="Props" type="Node2D" parent="."]',
+            "y_sort_enabled = true",
+            'metadata/node_class = "SpriteStackBatch2D"',
+            f"metadata/prop_count = {len(props_meta)}",
+            f"metadata/props_json = {json.dumps(json.dumps(props_meta))}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def export_vsmap_to_godot_2d(
+    map_path_or_dict: str | os.PathLike[str] | dict[str, Any],
+    out_dir: str | os.PathLike[str],
+    mode: str = "wang16",
+    tile_vox: int = 16,
+    floors: int = 2,
+    elev_deg: float = 42.8,
+    seed: int = 42,
+    godot_res_dir: str | None = None,
+) -> dict[str, Any]:
+    """Convert a `vsmap/1` map file or dict into a Godot 4.4 multi-`TileMapLayer` `.tscn` bundle."""
+    if isinstance(map_path_or_dict, dict):
+        map_data = map_path_or_dict
+        map_name = _safe_name(str(map_data.get("name", "map")), fallback="map")
+    else:
+        mp = Path(map_path_or_dict).expanduser().resolve()
+        map_data = load_rts_map(mp)
+        map_name = _safe_name(str(map_data.get("name") or mp.stem.replace(".vsmap", "")), fallback="map")
+
+    if str(map_data.get("schema", "")) != "vsmap/1":
+        raise ValueError(f"Expected vsmap/1 schema, got {map_data.get('schema')!r}")
+
+    biome = str(map_data.get("biome", "temperate")).strip().lower()
+    b_key, tv, fl, m_key = _validate_params(biome, tile_vox, floors, mode)
+
+    gw = int(map_data["grid_w"])
+    gd = int(map_data["grid_d"])
+    cell_q10 = int(map_data.get("cell_size_q10", 8192))
+    water_q10 = int(map_data.get("water_level_q10", 0))
+    splat_sz = int(map_data["splat_size"])
+
+    expected_h = gw * gd * 4
+    expected_s = splat_sz * splat_sz * 4
+    heights_q10 = decode_heights_q10_b64(str(map_data["heights_q10_i32_zlib_b64"]), expected_h).reshape((gd, gw))
+    splat = decode_splat_rgba8_b64(str(map_data["splat_rgba8_zlib_b64"]), expected_s).reshape((splat_sz, splat_sz, 4))
+
+    cw = gw - 1
+    cd = gd - 1
+    h_i64 = heights_q10.astype(np.int64)
+    cell_h = (h_i64[:cd, :cw] + h_i64[:cd, 1:] + h_i64[1:, :cw] + h_i64[1:, 1:]) >> 2
+    dhx = ((h_i64[:cd, 1:] + h_i64[1:, 1:]) - (h_i64[:cd, :cw] + h_i64[1:, :cw])) >> 1
+    dhy = ((h_i64[1:, :cw] + h_i64[1:, 1:]) - (h_i64[:cd, :cw] + h_i64[:cd, 1:])) >> 1
+
+    # Export matching biome tileset into out_dir
+    out_path = Path(out_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+    ts_manifest = export_voxel_tileset(
+        biome=b_key,
+        out_dir=out_path,
+        mode=m_key,
+        tile_vox=tv,
+        floors=fl,
+        elev_deg=elev_deg,
+        angles=1,
+        maps=("normal", "depth", "ao"),
+        seed=seed,
+        godot_res_dir=godot_res_dir,
+        name=f"{map_name}_{m_key}",
+    )
+
+    water_row = int(ts_manifest["water_row"])
+    road_row = int(ts_manifest["road_row"])
+    helper_row = int(ts_manifest["helper_row"])
+    floor_step_y = int(ts_manifest["floor_step_y"])
+    tw = int(ts_manifest["tile_w_px"])
+    td = int(ts_manifest["tile_d_px"])
+
+    # Quantize cell heights into water (< water_level_q10), ground (0), cliff_1..cliff_{fl}
+    water_m = cell_h < water_q10
+    dry_vals = cell_h[~water_m]
+    plateau_q10 = int(np.median(dry_vals)) if dry_vals.size > 0 else 18 * Q10_SCALE
+    dh_vox = (cell_h - plateau_q10).astype(np.float64) / float(Q10_SCALE)
+
+    floor_lvl = np.zeros((cd, cw), dtype=np.int32)
+    thresholds = (3.0, 10.0, 18.0)
+    for lvl_idx in range(1, fl + 1):
+        thr = thresholds[lvl_idx - 1]
+        floor_lvl[(~water_m) & (dh_vox >= thr)] = lvl_idx
+
+    # Sample splat channel B (`> 90`) on dual-cell grid for roads
+    sy_idx = np.clip((np.arange(cd) * splat_sz) // max(1, cd), 0, splat_sz - 1)
+    sx_idx = np.clip((np.arange(cw) * splat_sz) // max(1, cw), 0, splat_sz - 1)
+    road_m = (splat[sy_idx[:, None], sx_idx[None, :], 2] > 90) & (~water_m)
+
+    # Detect bridges from `platforms`
+    half_w_q10 = (cw * cell_q10) >> 1
+    half_d_q10 = (cd * cell_q10) >> 1
+    bridge_ew_m = np.zeros((cd, cw), dtype=bool)
+    bridge_ns_m = np.zeros((cd, cw), dtype=bool)
+    for plat in map_data.get("platforms") or []:
+        gx0 = max(0, (int(plat.get("min_x_q10", 0)) + half_w_q10) // cell_q10)
+        gx1 = min(cw - 1, (int(plat.get("max_x_q10", 0)) - 1 + half_w_q10) // cell_q10)
+        gy0 = max(0, (int(plat.get("min_y_q10", 0)) + half_d_q10) // cell_q10)
+        gy1 = min(cd - 1, (int(plat.get("max_y_q10", 0)) - 1 + half_d_q10) // cell_q10)
+        if gx0 <= gx1 and gy0 <= gy1:
+            axis = str(plat.get("ramp_axis", "x")).lower()
+            if axis == "y":
+                bridge_ns_m[gy0 : gy1 + 1, gx0 : gx1 + 1] = True
+            else:
+                bridge_ew_m[gy0 : gy1 + 1, gx0 : gx1 + 1] = True
+    bridge_any = bridge_ew_m | bridge_ns_m
+
+    # Build TileMapLayer cell lists
+    water_cells: list[tuple[int, int, int, int, int, int]] = []
+    ground_cells: list[tuple[int, int, int, int, int, int]] = []
+    road_cells: list[tuple[int, int, int, int, int, int]] = []
+    cliff_cells_by_lvl: dict[int, list[tuple[int, int, int, int, int, int]]] = {
+        lvl: [] for lvl in range(1, fl + 1)
+    }
+
+    slope_ramp_thr = int(1.5 * Q10_SCALE)
+
+    for gy in range(cd):
+        for gx in range(cw):
+            if water_m[gy, gx]:
+                wm = _compute_neighbor_mask4(water_m, gy, gx)
+                water_cells.append((gx, gy, 0, wm, water_row, 0))
+            else:
+                # Deterministic flat ground variation tile
+                var_i = int((gx * 73856093 ^ gy * 19349663 ^ int(seed)) & 3)
+                ground_cells.append((gx, gy, 0, var_i, helper_row, 0))
+
+            if bridge_ew_m[gy, gx]:
+                road_cells.append((gx, gy, 0, 8, helper_row, 0))
+            elif bridge_ns_m[gy, gx]:
+                road_cells.append((gx, gy, 0, 9, helper_row, 0))
+            elif road_m[gy, gx]:
+                rm = _compute_neighbor_mask4(road_m | bridge_any, gy, gx)
+                road_cells.append((gx, gy, 0, rm, road_row, 0))
+
+    # Populate cliff layers 1..floors (with slope-detected directional ramps on edges)
+    ramp_col_map = {"n": 4, "e": 5, "s": 6, "w": 7}
+    for lvl in range(1, fl + 1):
+        occ_lvl = floor_lvl >= lvl
+        ys, xs = np.nonzero(occ_lvl)
+        for gy_i, gx_i in zip(ys.tolist(), xs.tolist()):
+            # Check if boundary cell is a smooth ramp slope
+            ax_dx = int(dhx[gy_i, gx_i])
+            ax_dy = int(dhy[gy_i, gx_i])
+            on_edge = _compute_neighbor_mask4(occ_lvl, gy_i, gx_i) != 15
+            if on_edge and max(abs(ax_dx), abs(ax_dy)) >= slope_ramp_thr and max(abs(ax_dx), abs(ax_dy)) < int(4.5 * Q10_SCALE):
+                if abs(ax_dy) >= abs(ax_dx):
+                    rdir = "s" if ax_dy > 0 else "n"
+                else:
+                    rdir = "e" if ax_dx > 0 else "w"
+                cliff_cells_by_lvl[lvl].append((gx_i, gy_i, 0, ramp_col_map[rdir], helper_row, 0))
+                continue
+
+            if m_key == "wang16":
+                wm = _compute_neighbor_mask4(occ_lvl, gy_i, gx_i)
+                cliff_cells_by_lvl[lvl].append((gx_i, gy_i, 0, wm, 0, 0))
+            else:
+                bm = _compute_neighbor_mask8_canonical(occ_lvl, gy_i, gx_i)
+                bidx = BLOB47_TO_INDEX[bm]
+                cliff_cells_by_lvl[lvl].append(
+                    (gx_i, gy_i, 0, bidx % ATLAS_COLS, bidx // ATLAS_COLS, 0)
+                )
+
+    # Convert props from Q10 world coords into tile coordinates
+    props_meta: list[dict[str, Any]] = []
+    for pr in map_data.get("props") or []:
+        px_q = int(pr.get("x_q10", 0))
+        py_q = int(pr.get("y_q10", 0))
+        pz_q = int(pr.get("z_q10", plateau_q10))
+        tx = max(0, min(cw - 1, (px_q + half_w_q10) // cell_q10))
+        ty = max(0, min(cd - 1, (py_q + half_d_q10) // cell_q10))
+        props_meta.append(
+            {
+                "id": str(pr.get("id", "prop")),
+                "asset_id": str(pr.get("asset_id", "pine_tree")),
+                "tile_x": int(tx),
+                "tile_y": int(ty),
+                "pos_px": [int(tx * tw + tw // 2), int(ty * td + td // 2)],
+                "z_vox": round(float(pz_q) / float(Q10_SCALE), 3),
+                "yaw_deg": round((int(pr.get("yaw_bam", 0)) * 360.0) / 4096.0, 2),
+            }
+        )
+
+    layers_packed: list[tuple[str, int, bytes]] = [
+        ("WaterLayer", 0, encode_tile_map_data(water_cells)),
+        ("GroundLayer", 0, encode_tile_map_data(ground_cells)),
+        ("RoadLayer", 0, encode_tile_map_data(road_cells)),
+    ]
+    used_cells: dict[str, int] = {
+        "WaterLayer": len(water_cells),
+        "GroundLayer": len(ground_cells),
+        "RoadLayer": len(road_cells),
+    }
+    for lvl in range(1, fl + 1):
+        lname = f"CliffLayer{lvl}"
+        cells = cliff_cells_by_lvl[lvl]
+        layers_packed.append((lname, -lvl * floor_step_y, encode_tile_map_data(cells)))
+        used_cells[lname] = len(cells)
+
+    tres_path = Path(ts_manifest["tileset_tres"])
+    if godot_res_dir and str(godot_res_dir).strip():
+        res_clean = str(godot_res_dir).strip()
+        prefix = res_clean.rstrip("/") + "/" if res_clean.startswith("res://") else "res://" + res_clean.strip("/") + "/"
+        tileset_ref = f"{prefix}{tres_path.name}"
+    else:
+        # Absolute path loads cleanly via ResourceLoader.load("/tmp/.../map_2d.tscn") with ZERO .import!
+        tileset_ref = str(tres_path)
+
+    tscn_fn = f"{map_name}_2d.tscn"
+    tscn_path = out_path / tscn_fn
+    tscn_text = _build_map_2d_tscn(
+        root_name=f"{map_name}_2d",
+        tileset_res_path=tileset_ref,
+        layers=layers_packed,
+        props_meta=props_meta,
+        tile_w_px=tw,
+        tile_d_px=td,
+    )
+    tscn_path.write_text(tscn_text, encoding="utf-8")
+
+    # Preview PNG
+    preview_fn = f"{map_name}_2d_preview.png"
+    preview_path = out_path / preview_fn
+    pal = _biome_palette(b_key)
+    prev_im = _render_map_2d_preview(cw, cd, water_m, road_m, floor_lvl, bridge_any, pal, props_meta)
+    prev_im.save(preview_path, format="PNG")
+
+    manifest: dict[str, Any] = {
+        "ok": True,
+        "schema": MAP2D_SCHEMA,
+        "map_name": map_name,
+        "biome": b_key,
+        "mode": m_key,
+        "grid_w": gw,
+        "grid_d": gd,
+        "dual_cells": [cw, cd],
+        "tile_vox": tv,
+        "floors": fl,
+        "elev_deg": float(ts_manifest["elev_deg"]),
+        "tile_size_px": [tw, td],
+        "atlas_cell_size_px": list(ts_manifest["atlas_cell_size_px"]),
+        "delta_h_even": int(ts_manifest["delta_h_even"]),
+        "texture_origin_y": int(ts_manifest["texture_origin_y"]),
+        "floor_step_y": floor_step_y,
+        "tile_count": int(ts_manifest["tile_count"]),
+        "tileset_tres": str(tres_path),
+        "scene_tscn": str(tscn_path),
+        "preview_png": str(preview_path),
+        "layers": [name for name, _py, _b in layers_packed],
+        "used_cells": used_cells,
+        "total_used_cells": int(sum(used_cells.values())),
+        "bridge_cells": int(bridge_any.sum()),
+        "prop_count": len(props_meta),
+        "props": props_meta,
+        "tileset_manifest": ts_manifest["tileset_json"],
+    }
+    man_path = out_path / "map_2d_manifest.json"
+    manifest["manifest_json"] = str(man_path)
+    manifest["files"] = {
+        "scene_tscn": str(tscn_path),
+        "tileset_tres": str(tres_path),
+        "tileset_json": str(ts_manifest["tileset_json"]),
+        "preview_png": str(preview_path),
+        "manifest_json": str(man_path),
+    }
+    man_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest

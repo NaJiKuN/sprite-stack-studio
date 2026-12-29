@@ -899,8 +899,10 @@ def _run_install_sdk(argv: list[str]) -> int:
         "SpriteStack2D.gd",
         "SpriteStackBatch2D.gd",
         "SpriteStackAngleCache2D.gd",
+        "VoxelTerrainCanvas2D.gd",
         "sprite_stack.gdshader",
         "sprite_stack_fast.gdshader",
+        "voxel_terrain_canvas2d.gdshader",
     )
     if any((path_a_src_dir / fname).is_file() for fname in path_a_files):
         path_a_dst_dir.mkdir(parents=True, exist_ok=True)
@@ -1860,6 +1862,149 @@ def _run_export_path_a(argv: list[str]) -> int:
     return 0
 
 
+def _build_export_tileset_parser() -> argparse.ArgumentParser:
+    from engine import map_builder as engine_map
+
+    p = argparse.ArgumentParser(
+        prog="cli.py export-tileset",
+        description="Export a voxel-baked 2D biome tileset (wang16/blob47) + Godot 4.4 TileSet .tres + companion maps.",
+    )
+    p.add_argument(
+        "--biome",
+        type=str,
+        required=True,
+        choices=sorted(engine_map.BIOME_CONFIGS.keys()),
+        help="Biome name",
+    )
+    p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
+    p.add_argument(
+        "--mode",
+        type=str,
+        choices=["wang16", "blob47"],
+        default="wang16",
+        help="Autotile mode (default: wang16)",
+    )
+    p.add_argument("--tile-vox", type=int, default=16, help="Tile footprint in voxels (8..32, default: 16)")
+    p.add_argument("--floors", type=int, default=2, help="Max cliff elevation floors (1..3, default: 2)")
+    p.add_argument("--elev-deg", type=float, default=42.8, help="Camera elevation in degrees (default: 42.8)")
+    p.add_argument("--angles", type=int, choices=[1, 4], default=1, help="Baked yaw angles: 1 or 4 (default: 1)")
+    p.add_argument(
+        "--maps",
+        type=str,
+        default="normal,depth,ao",
+        help="Comma-separated companion maps (default: normal,depth,ao)",
+    )
+    p.add_argument("--seed", type=int, default=42, help="Deterministic generation seed (default: 42)")
+    p.add_argument(
+        "--godot-res-dir",
+        type=str,
+        default=None,
+        help="Optional Godot res:// directory prefix for ExtResource paths (omit for standalone SubResource .tres)",
+    )
+    p.add_argument("--name", type=str, default=None, help="Optional output asset base name")
+    return p
+
+
+def _run_export_tileset(argv: list[str]) -> int:
+    parser = _build_export_tileset_parser()
+    args = parser.parse_args(argv)
+    from engine import tileset_exporter as engine_tileset
+    maps_tuple = tuple(m.strip().lower() for m in str(args.maps or "").split(",") if m.strip())
+    godot_res_dir = args.godot_res_dir.strip() if isinstance(args.godot_res_dir, str) and args.godot_res_dir.strip() else None
+
+    t0 = time.perf_counter()
+    try:
+        meta = engine_tileset.export_voxel_tileset(
+            biome=str(args.biome),
+            out_dir=args.out,
+            mode=str(args.mode),
+            tile_vox=int(args.tile_vox),
+            floors=int(args.floors),
+            elev_deg=float(args.elev_deg),
+            angles=int(args.angles),
+            maps=maps_tuple,
+            seed=int(args.seed),
+            godot_res_dir=godot_res_dir,
+            name=args.name,
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] export-tileset failed for '{args.biome}': {exc}", file=sys.stderr)
+        return 1
+    ms = (time.perf_counter() - t0) * 1000.0
+    files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    tres_ref = files.get("tileset_tres") or files.get("tres") or str(Path(args.out).resolve())
+    tile_sz = meta.get("tile_size_px") or []
+    cell_sz = meta.get("atlas_cell_size_px") or []
+    print(
+        f"[export-tileset] {meta.get('biome', args.biome)} ({meta.get('mode', args.mode)}, "
+        f"{meta.get('tile_count', '?')} tiles, tile={tile_sz}, cell={cell_sz}) "
+        f"-> {tres_ref} ({ms:.1f} ms)"
+    )
+    return 0
+
+
+def _build_export_map_2d_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py export-map-2d",
+        description="Convert a vsmap/1 JSON map into a Godot 4.4 stacked TileMapLayer .tscn + matching voxel tileset.",
+    )
+    p.add_argument("map_file", type=str, help="Path to input .vsmap.json file")
+    p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
+    p.add_argument(
+        "--mode",
+        type=str,
+        choices=["wang16", "blob47"],
+        default="wang16",
+        help="Autotile mode (default: wang16)",
+    )
+    p.add_argument("--tile-vox", type=int, default=16, help="Tile footprint in voxels (8..32, default: 16)")
+    p.add_argument("--floors", type=int, default=2, help="Max cliff elevation floors (1..3, default: 2)")
+    p.add_argument("--elev-deg", type=float, default=42.8, help="Camera elevation in degrees (default: 42.8)")
+    p.add_argument("--seed", type=int, default=42, help="Deterministic generation seed (default: 42)")
+    p.add_argument(
+        "--godot-res-dir",
+        type=str,
+        default=None,
+        help="Optional Godot res:// directory prefix for ExtResource paths (omit for standalone loading)",
+    )
+    return p
+
+
+def _run_export_map_2d(argv: list[str]) -> int:
+    parser = _build_export_map_2d_parser()
+    args = parser.parse_args(argv)
+    from engine import tileset_exporter as engine_tileset
+    mp = Path(args.map_file).expanduser().resolve()
+    if not mp.is_file():
+        print(f"[error] map file not found: {mp}", file=sys.stderr)
+        return 1
+    godot_res_dir = args.godot_res_dir.strip() if isinstance(args.godot_res_dir, str) and args.godot_res_dir.strip() else None
+
+    t0 = time.perf_counter()
+    try:
+        meta = engine_tileset.export_vsmap_to_godot_2d(
+            map_path_or_dict=mp,
+            out_dir=args.out,
+            mode=str(args.mode),
+            tile_vox=int(args.tile_vox),
+            floors=int(args.floors),
+            elev_deg=float(args.elev_deg),
+            seed=int(args.seed),
+            godot_res_dir=godot_res_dir,
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+        print(f"[error] export-map-2d failed for '{mp.name}': {exc}", file=sys.stderr)
+        return 1
+    ms = (time.perf_counter() - t0) * 1000.0
+    files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    scene_ref = files.get("scene_tscn") or files.get("tscn") or str(Path(args.out).resolve())
+    print(
+        f"[export-map-2d] {mp.name} ({meta.get('biome', '?')}, {meta.get('mode', args.mode)}, "
+        f"{meta.get('tile_count', '?')} tiles) -> {scene_ref} ({ms:.1f} ms)"
+    )
+    return 0
+
+
 def _run_build_ply(argv: list[str]) -> int:
     from engine import ply_dsl as engine_ply
 
@@ -2364,6 +2509,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_export_spritesheet(raw_argv[1:])
     if raw_argv and raw_argv[0] == "export-path-a":
         return _run_export_path_a(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-tileset":
+        return _run_export_tileset(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-map-2d":
+        return _run_export_map_2d(raw_argv[1:])
     if raw_argv and raw_argv[0] == "look-round":
         return _run_look_round(raw_argv[1:])
     if raw_argv and raw_argv[0] == "export-single-html":
@@ -2423,6 +2572,8 @@ def main(argv: list[str] | None = None) -> int:
         "  export-aseprite <in.vsvox> -o <out.aseprite>\n"
         "  export-spritesheet <in.vsvox> --out <dir> [--dirs 16] [--shadow projected] [--outline 1] [--maps normal,emissive,depth]\n"
         "  export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]\n"
+        "  export-tileset --biome <biome> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--angles 1|4] [--maps normal,depth,ao] [--seed 42] [--godot-res-dir <res://...>]\n"
+        "  export-map-2d <map.vsmap.json> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--seed 42] [--godot-res-dir <res://...>]\n"
         "  look-round  <in.vsvox|spec.json> --out <dir> [--yaw 45] [--elev 42.8]\n"
         "  export-single-html <in.vsvox> --out <out.html> [--title <title>]\n"
         "  doc-route   <topic|--list> [--schema-json]\n"

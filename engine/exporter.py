@@ -746,8 +746,10 @@ def export_asset_bundle(
             "SpriteStack2D.gd",
             "SpriteStackBatch2D.gd",
             "SpriteStackAngleCache2D.gd",
+            "VoxelTerrainCanvas2D.gd",
             "sprite_stack.gdshader",
             "sprite_stack_fast.gdshader",
+            "voxel_terrain_canvas2d.gdshader",
             "README_GODOT4.md",
         )
         if godot_src_dir.is_dir() and (godot_src_dir / "SpriteStack2D.gd").is_file():
