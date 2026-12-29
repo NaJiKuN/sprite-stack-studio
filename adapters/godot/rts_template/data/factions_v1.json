@@ -10,7 +10,8 @@
       "death_crater_depth_vox": 4.0,
       "wreck_part_id": "grizzly-turret",
       "env_emitter_type": 0,
-      "env_emitter_radius_vox": 9.0
+      "env_emitter_radius_vox": 12.0,
+      "half_track_w": 8.5
     },
     "gunship": {
       "rotor_part": "gunship-rotor",
@@ -24,7 +25,10 @@
       "legs_part": "mech-legs",
       "torso_part": "mech-torso",
       "muzzle_socket": "muzzle_0",
-      "fire_audio_kind": "laser"
+      "fire_audio_kind": "laser",
+      "env_emitter_type": 0,
+      "env_emitter_radius_vox": 10.0,
+      "half_track_w": 6.5
     },
     "trooper": {
       "muzzle_socket": "muzzle_0",
@@ -33,7 +37,10 @@
     },
     "hover_skiff": {
       "muzzle_socket": "muzzle_0",
-      "fire_audio_kind": "fire"
+      "fire_audio_kind": "fire",
+      "env_emitter_type": 1,
+      "env_emitter_radius_vox": 12.0,
+      "half_track_w": 5.5
     },
     "power_factory": {
       "muzzle_socket": "",
@@ -78,7 +85,8 @@
       "death_crater_r_vox": 16.0,
       "death_crater_depth_vox": 4.0,
       "env_emitter_type": 0,
-      "env_emitter_radius_vox": 9.0,
+      "env_emitter_radius_vox": 12.0,
+      "half_track_w": 8.5,
       "fire_audio_kind": "fire"
     },
     "vg_howitzer": {
@@ -89,7 +97,8 @@
       "death_crater_r_vox": 16.0,
       "death_crater_depth_vox": 4.0,
       "env_emitter_type": 0,
-      "env_emitter_radius_vox": 9.0,
+      "env_emitter_radius_vox": 12.5,
+      "half_track_w": 9.0,
       "fire_audio_kind": "fire"
     },
     "vg_siege_mech": {
@@ -98,6 +107,9 @@
       "muzzle_socket": "muzzle_0",
       "no_shadow_parts": ["gun"],
       "model_scale": 1.30,
+      "env_emitter_type": 0,
+      "env_emitter_radius_vox": 11.5,
+      "half_track_w": 7.5,
       "fire_audio_kind": "laser"
     },
     "sy_fusion_core": {
@@ -132,6 +144,9 @@
     },
     "sy_pulse_skiff": {
       "muzzle_socket": "muzzle_0",
+      "env_emitter_type": 1,
+      "env_emitter_radius_vox": 12.0,
+      "half_track_w": 5.5,
       "fire_audio_kind": "laser"
     },
     "sy_interceptor": {
@@ -149,6 +164,9 @@
       "muzzle_socket": "muzzle_0",
       "no_shadow_parts": ["gun"],
       "model_scale": 1.30,
+      "env_emitter_type": 0,
+      "env_emitter_radius_vox": 11.5,
+      "half_track_w": 7.5,
       "fire_audio_kind": "laser"
     },
     "nm_wind_turbine": {
@@ -183,11 +201,17 @@
     },
     "nm_dune_skiff": {
       "muzzle_socket": "muzzle_0",
+      "env_emitter_type": 1,
+      "env_emitter_radius_vox": 11.0,
+      "half_track_w": 5.0,
       "fire_audio_kind": "fire"
     },
     "nm_rocket_buggy": {
       "turret_part": "turret",
       "muzzle_socket": "muzzle_0",
+      "env_emitter_type": 0,
+      "env_emitter_radius_vox": 9.5,
+      "half_track_w": 5.5,
       "fire_audio_kind": "fire"
     },
     "nm_raider_gunship": {

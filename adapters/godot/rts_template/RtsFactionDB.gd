@@ -87,6 +87,10 @@ func load_from_dict(raw: Dictionary) -> bool:
 			rd["death_crater_r_q10"] = _to_q10(rd.get("death_crater_r_vox", 0.0))
 			rd["death_crater_depth_q10"] = _to_q10(rd.get("death_crater_depth_vox", 0.0))
 			rd["env_emitter_radius_q10"] = _to_q10(rd.get("env_emitter_radius_vox", 0.0))
+			if rd.has("env_emitter_type"):
+				rd["env_emitter_type"] = int(rd["env_emitter_type"])
+			if rd.has("half_track_w"):
+				rd["half_track_w"] = float(rd.get("half_track_w", 9.0))
 			part_rigs[str(aid)] = rd
 
 	var raw_clips: Variant = raw.get("clip_tables", {})
@@ -300,11 +304,11 @@ func _quantize_faction(fid: String, raw: Dictionary) -> Dictionary:
 func _register_legacy_profile() -> void:
 	if part_rigs.is_empty():
 		part_rigs = {
-			"grizzly": {"turret_part": "grizzly-turret", "muzzle_socket": "muzzle_0", "fire_audio_kind": "fire", "death_crater_r_q10": 16384, "death_crater_depth_q10": 4096, "wreck_part_id": "grizzly-turret", "env_emitter_type": 0, "env_emitter_radius_q10": 9216},
+			"grizzly": {"turret_part": "grizzly-turret", "muzzle_socket": "muzzle_0", "fire_audio_kind": "fire", "death_crater_r_q10": 16384, "death_crater_depth_q10": 4096, "wreck_part_id": "grizzly-turret", "env_emitter_type": 0, "env_emitter_radius_q10": 12288, "half_track_w": 8.5},
 			"gunship": {"rotor_part": "gunship-rotor", "rotor_blur": 0.85, "muzzle_socket": "muzzle_0", "fire_audio_kind": "laser", "env_emitter_type": 2, "env_emitter_radius_q10": 36864},
-			"mech_walker": {"legs_part": "mech-legs", "torso_part": "mech-torso", "muzzle_socket": "muzzle_0", "fire_audio_kind": "laser"},
+			"mech_walker": {"legs_part": "mech-legs", "torso_part": "mech-torso", "muzzle_socket": "muzzle_0", "fire_audio_kind": "laser", "env_emitter_type": 0, "env_emitter_radius_q10": 10240, "half_track_w": 6.5},
 			"trooper": {"muzzle_socket": "muzzle_0", "fire_audio_kind": "fire", "fire_clip": "fire"},
-			"hover_skiff": {"muzzle_socket": "muzzle_0", "fire_audio_kind": "fire"},
+			"hover_skiff": {"muzzle_socket": "muzzle_0", "fire_audio_kind": "fire", "env_emitter_type": 1, "env_emitter_radius_q10": 12288, "half_track_w": 5.5},
 			"power_factory": {"muzzle_socket": "muzzle_0", "fire_audio_kind": "fire"},
 		}
 	if clip_tables.is_empty():
