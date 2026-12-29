@@ -1095,6 +1095,78 @@ class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
             st, body = await _asgi_json(server.app, "POST", "/api/v2/roster/build", {"manifest": manifest})
             self.assertEqual(st, 400, f"/api/v2/roster/build ({label}) returned {st}: {body}")
 
+    async def test_pass10_import_sculta_bundle_rejects_malformed_glbs_http_400(self) -> None:
+        import io
+        import struct
+        import numpy as np
+        from PIL import Image
+
+        def _make_glb(gltf_obj: dict[str, Any], bin_data: bytes = b"") -> bytes:
+            json_raw = json.dumps(gltf_obj).encode("utf-8")
+            json_raw += b" " * ((4 - (len(json_raw) % 4)) % 4)
+            chunks = struct.pack("<II", len(json_raw), 0x4E4F534A) + json_raw
+            if bin_data:
+                bin_padded = bin_data + b"\x00" * ((4 - (len(bin_data) % 4)) % 4)
+                chunks += struct.pack("<II", len(bin_padded), 0x004E4942) + bin_padded
+            return struct.pack("<III", 0x46546C67, 2, 12 + len(chunks)) + chunks
+
+        buf = io.BytesIO()
+        Image.new("RGBA", (64, 16), (128, 128, 128, 255)).save(buf, format="PNG")
+        tex_png = buf.getvalue()
+
+        # 1) BufferView-less accessor with huge count=500_000_000
+        bvless_glb = _make_glb(
+            {
+                "asset": {"version": "2.0"},
+                "accessors": [{"componentType": 5126, "count": 500_000_000, "type": "VEC3"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            }
+        )
+        # 2) OOB sparse accessor index [999999] on count=3
+        sparse_bin = struct.pack("<I", 999999) + np.array([1.0, 2.0, 3.0], dtype="<f4").tobytes()
+        sparse_glb = _make_glb(
+            {
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": len(sparse_bin)}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": 4},
+                    {"buffer": 0, "byteOffset": 4, "byteLength": 12},
+                ],
+                "accessors": [
+                    {
+                        "componentType": 5126,
+                        "count": 3,
+                        "type": "VEC3",
+                        "sparse": {
+                            "count": 1,
+                            "indices": {"bufferView": 0, "componentType": 5125},
+                            "values": {"bufferView": 1},
+                        },
+                    }
+                ],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            },
+            sparse_bin,
+        )
+
+        for fname, payload in (("huge_bvless.glb", bvless_glb), ("oob_sparse.glb", sparse_glb)):
+            body, hdrs = _build_multipart(
+                fields={"preset": "armor"},
+                files={
+                    "glb_file": (fname, payload, "model/gltf-binary"),
+                    "texture_sheet": ("views_hd.png", tex_png, "image/png"),
+                },
+            )
+            st, _rh, raw = await _asgi_call(
+                server.app, "POST", "/api/import-sculta-bundle", body=body, headers=hdrs
+            )
+            self.assertEqual(
+                st,
+                400,
+                f"Expected HTTP 400 for {fname}, got {st}: {raw.decode('utf-8', errors='ignore')}",
+            )
+            self.assertIn("Invalid Sculta 3D bundle or mesh", raw.decode("utf-8", errors="ignore"))
+
 
 if __name__ == "__main__":
     unittest.main()

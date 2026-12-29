@@ -1130,6 +1130,28 @@ func _test_g25_cpu_lobby_replay() -> void:
 	_assert_true(root_ctrl.sim.pending_env_events.size() == p9_env_sz0, "G25-CPU-LOBBY-REPLAY Pass-9 rejected CMD_STAMP_CRATER emitted env event")
 	_assert_true(root_ctrl.sim.journal.commands.size() == p9_j0, "G25-CPU-LOBBY-REPLAY Pass-9 rejected commands polluted journal (delta=%d)" % (root_ctrl.sim.journal.commands.size() - p9_j0))
 
+	# Pass-10: RtsFlowField direct-API edge-handling regressions
+	_assert_true(not flow_chk.has_hull_down_defilade_q10(p9_i64_min, p9_i64_max, p9_i64_max, p9_i64_min), "G25-CPU-LOBBY-REPLAY Pass-10 has_hull_down_defilade_q10(extreme) must return false")
+	_assert_true(not flow_chk.has_hull_down_defilade_q10(-1, 0, 0, 0) and not flow_chk.has_hull_down_defilade_q10(int(flow_chk.cw), 0, 0, 0), "G25-CPU-LOBBY-REPLAY Pass-10 has_hull_down_defilade_q10 OOB must return false")
+	var p10_sq_max: int = int(flow_chk.isqrt_i64(p9_i64_max))
+	_assert_true(p10_sq_max == 3037000499, "G25-CPU-LOBBY-REPLAY Pass-10 isqrt_i64(INT64_MAX) expected 3037000499, got %d" % p10_sq_max)
+	_assert_true(int(flow_chk.isqrt_i64(0)) == 0 and int(flow_chk.isqrt_i64(1)) == 1 and int(flow_chk.isqrt_i64(p9_i64_min)) == 0, "G25-CPU-LOBBY-REPLAY Pass-10 isqrt_i64 edge mismatch")
+	var p10_obs_bak: PackedByteArray = flow_chk.static_obs_u8.duplicate()
+	flow_chk.static_obs_u8.fill(0)
+	flow_chk.add_rect_obstacle_q10(0, 0, p9_i64_min, 10000)
+	flow_chk.add_rect_obstacle_q10(0, 0, 10000, 0)
+	flow_chk.add_rect_obstacle_q10(p9_i64_max, p9_i64_min, 10000, 10000)
+	var p10_obs_sum: int = 0
+	for p10_ob in flow_chk.static_obs_u8:
+		p10_obs_sum += int(p10_ob)
+	flow_chk.remove_rect_obstacle_q10(0, 0, p9_i64_min, 10000)
+	flow_chk.static_obs_u8 = p10_obs_bak
+	_assert_true(p10_obs_sum == 0, "G25-CPU-LOBBY-REPLAY Pass-10 add_rect_obstacle_q10 mutated static_obs_u8 (sum=%d)" % p10_obs_sum)
+	_assert_true(int(flow_chk.propagate_blast_q10(32, 32, -1, 100000, 3, false, -1)) == 0 and int(flow_chk.propagate_blast_q10(32, 32, 2, 100000, 3, false, -1)) == 0, "G25-CPU-LOBBY-REPLAY Pass-10 propagate_blast_q10 must reject layers -1 and 2")
+	_assert_true(int(flow_chk.eval_cbo_probe_q10(0, 0, 1, -1, 100000)) == 0 and int(flow_chk.eval_cbo_probe_q10(0, 0, 1, 2, 100000)) == 0 and int(flow_chk.eval_cbo_probe_q10(0, -1, 1, 0, 100000)) == 0 and int(flow_chk.eval_cbo_probe_q10(0, 2, 1, 0, 100000)) == 0, "G25-CPU-LOBBY-REPLAY Pass-10 eval_cbo_probe_q10 must reject invalid layers")
+	_assert_true(int(flow_chk.atan2_bam(0, p9_i64_min)) == 2048 and int(flow_chk.atan2_bam(p9_i64_min, 0)) == 3072, "G25-CPU-LOBBY-REPLAY Pass-10 atan2_bam(INT64_MIN) mismatch (%d, %d)" % [int(flow_chk.atan2_bam(0, p9_i64_min)), int(flow_chk.atan2_bam(p9_i64_min, 0))])
+	_assert_true(int(flow_chk.atan2_bam(p9_i64_min, p9_i64_min)) == 2560, "G25-CPU-LOBBY-REPLAY Pass-10 atan2_bam(MIN,MIN) expected 2560, got %d" % int(flow_chk.atan2_bam(p9_i64_min, p9_i64_min)))
+
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)
 	_rm_dir_recursive(tmp_dir)

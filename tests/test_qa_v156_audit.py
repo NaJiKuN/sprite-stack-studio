@@ -1531,6 +1531,261 @@ assert.equal(resolveRemappedSliceIdx(part, 7), 4);
             with self.assertRaises(ValueError):
                 build_faction_roster(mpath)
 
+    def test_pass10_glb_security_and_memory_safety(self) -> None:
+        import struct
+        import numpy as np
+        from engine.mesh_voxelizer import _read_buffer_view_array, load_glb_meshes
+
+        def _make_glb(gltf_obj: object, bin_data: bytes = b"") -> bytes:
+            json_raw = json.dumps(gltf_obj).encode("utf-8")
+            jpad = (4 - (len(json_raw) % 4)) % 4
+            json_raw += b" " * jpad
+            chunks = struct.pack("<II", len(json_raw), 0x4E4F534A) + json_raw
+            if bin_data:
+                bpad = (4 - (len(bin_data) % 4)) % 4
+                bin_padded = bin_data + b"\x00" * bpad
+                chunks += struct.pack("<II", len(bin_padded), 0x004E4942) + bin_padded
+            return struct.pack("<III", 0x46546C67, 2, 12 + len(chunks)) + chunks
+
+        tri_bin = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype="<f4"
+        ).tobytes()
+
+        # 1. Negative / undersized / oversized / bool byteStride & negative offset/count
+        with self.subTest(case="neg_stride_direct"):
+            buf48 = bytes(48)
+            for bad_stride in (-12, 0, 4, 70000, True):
+                with self.assertRaises(ValueError):
+                    _read_buffer_view_array(buf48, 0, bad_stride, 3, np.dtype("<f4"), 3)
+            with self.assertRaises(ValueError):
+                _read_buffer_view_array(buf48, -4, None, 3, np.dtype("<f4"), 3)
+            with self.assertRaises(ValueError):
+                _read_buffer_view_array(buf48, 0, None, -1, np.dtype("<f4"), 3)
+
+        with self.subTest(case="glb_neg_byte_stride"):
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "buffers": [{"byteLength": 48}],
+                    "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48, "byteStride": -12}],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                },
+                bytes(48),
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+        # 2. Huge bufferView-less accessor count (OOM DoS)
+        with self.subTest(case="glb_huge_bvless_count"):
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "accessors": [{"componentType": 5126, "count": 1_000_000_000, "type": "VEC3"}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                }
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+        # 3. OOB accessor / bufferView / buffer / sparse indices
+        with self.subTest(case="glb_oob_accessor_idx"):
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "accessors": [],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 99}}]}],
+                }
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+        with self.subTest(case="glb_oob_bufferview_idx"):
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "bufferViews": [],
+                    "accessors": [{"bufferView": 99, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                }
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+        with self.subTest(case="glb_oob_buffer_idx"):
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "buffers": [],
+                    "bufferViews": [{"buffer": 99, "byteOffset": 0, "byteLength": 36}],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                }
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+        with self.subTest(case="glb_oob_sparse_idx"):
+            sparse_bin = struct.pack("<I", 999) + np.array([1.0, 2.0, 3.0], dtype="<f4").tobytes()
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "buffers": [{"byteLength": len(sparse_bin)}],
+                    "bufferViews": [
+                        {"buffer": 0, "byteOffset": 0, "byteLength": 4},
+                        {"buffer": 0, "byteOffset": 4, "byteLength": 12},
+                    ],
+                    "accessors": [{
+                        "componentType": 5126,
+                        "count": 3,
+                        "type": "VEC3",
+                        "sparse": {
+                            "count": 1,
+                            "indices": {"bufferView": 0, "componentType": 5125},
+                            "values": {"bufferView": 1},
+                        },
+                    }],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                },
+                sparse_bin,
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+        # 4. Non-finite GLB POSITION (NaN / Inf)
+        for label, val in (("nan", float("nan")), ("inf", float("inf"))):
+            with self.subTest(case=f"glb_nonfinite_pos_{label}"):
+                bad_pos = np.array(
+                    [[val, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype="<f4"
+                ).tobytes()
+                glb = _make_glb(
+                    {
+                        "asset": {"version": "2.0"},
+                        "buffers": [{"byteLength": len(bad_pos)}],
+                        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(bad_pos)}],
+                        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                    },
+                    bad_pos,
+                )
+                with self.assertRaises(ValueError):
+                    load_glb_meshes(glb)
+
+        # 5. Non-dict GLB JSON root [1,2,3]
+        with self.subTest(case="glb_nondict_json"):
+            with self.assertRaises(ValueError):
+                load_glb_meshes(_make_glb([1, 2, 3]))
+
+        # 6. Malformed node transforms (rotation / translation / scale / matrix)
+        bad_transforms = [
+            ("rotation_short", {"rotation": [1, 2]}),
+            ("translation_short", {"translation": [1, 2]}),
+            ("scale_nan", {"scale": [1, float("nan"), 1]}),
+            ("matrix_short", {"matrix": [1, 2, 3]}),
+        ]
+        for label, xform in bad_transforms:
+            with self.subTest(case=f"glb_{label}"):
+                glb = _make_glb(
+                    {
+                        "asset": {"version": "2.0"},
+                        "buffers": [{"byteLength": len(tri_bin)}],
+                        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(tri_bin)}],
+                        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                        "nodes": [{**xform, "mesh": 0}],
+                        "scene": 0,
+                        "scenes": [{"nodes": [0]}],
+                    },
+                    tri_bin,
+                )
+                with self.assertRaises(ValueError):
+                    load_glb_meshes(glb)
+
+        # 7. Deep 1200-node GLB chain & cycle
+        with self.subTest(case="glb_deep_1200_node_chain"):
+            nodes = [{"children": [i + 1]} for i in range(1199)] + [{"mesh": 0}]
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "buffers": [{"byteLength": len(tri_bin)}],
+                    "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(tri_bin)}],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                    "nodes": nodes,
+                    "scene": 0,
+                    "scenes": [{"nodes": [0]}],
+                },
+                tri_bin,
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+        with self.subTest(case="glb_node_cycle"):
+            glb = _make_glb(
+                {
+                    "asset": {"version": "2.0"},
+                    "buffers": [{"byteLength": len(tri_bin)}],
+                    "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(tri_bin)}],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                    "nodes": [{"children": [1]}, {"children": [0]}],
+                    "scene": 0,
+                    "scenes": [{"nodes": [0]}],
+                },
+                tri_bin,
+            )
+            with self.assertRaises(ValueError):
+                load_glb_meshes(glb)
+
+    def test_pass10_vox_depth_aseprite_canvas_and_cli_banner(self) -> None:
+        import struct
+        from engine.aseprite_importer import ASE_MAGIC, _HEADER_FMT, read_aseprite
+        from engine.vox_importer import parse_vox_file
+
+        # 1. 1200-node VOX nTRN chain -> ValueError (never RecursionError)
+        def _chunk(cid: bytes, content: bytes, children: bytes = b"") -> bytes:
+            return cid + struct.pack("<II", len(content), len(children)) + content + children
+
+        parts = [
+            _chunk(b"SIZE", struct.pack("<iii", 1, 1, 1)),
+            _chunk(b"XYZI", struct.pack("<I4B", 1, 0, 0, 0, 1)),
+        ]
+        for i in range(1200):
+            # node_id, attrs_count=0, child_id=i+1, reserved=-1, layer_id=0, num_frames=1, frame_dict_count=0
+            body = struct.pack("<i", i) + struct.pack("<i", 0) + struct.pack("<iiii", i + 1, -1, 0, 1) + struct.pack("<i", 0)
+            parts.append(_chunk(b"nTRN", body))
+        # Terminal nSHP node_id=1200 pointing to model 0
+        shp_body = struct.pack("<i", 1200) + struct.pack("<i", 0) + struct.pack("<ii", 1, 0) + struct.pack("<i", 0)
+        parts.append(_chunk(b"nSHP", shp_body))
+        vox_bytes = b"VOX " + struct.pack("<I", 150) + _chunk(b"MAIN", b"", b"".join(parts))
+        with self.subTest(case="vox_deep_1200_ntrn_chain"):
+            with self.assertRaises(ValueError):
+                parse_vox_file(vox_bytes)
+
+        # 2. Oversized / zero .aseprite canvas dimensions -> ValueError before allocation
+        for w, h in ((16384, 16384), (0, 8), (8, 0), (5000, 8)):
+            with self.subTest(case=f"aseprite_bad_canvas_{w}x{h}"):
+                hdr = struct.pack(
+                    _HEADER_FMT,
+                    128, ASE_MAGIC, 0, w, h, 32, 1, 100, 0, 0, 0, b"\x00" * 3,
+                    1, 1, 1, 0, 0, 8, 8, b"\x00" * 84,
+                )
+                with self.assertRaises(ValueError):
+                    read_aseprite(hdr)
+
+        # 3. cli.py Subcommands banner lists validate-asset and all dispatched subcommands
+        with self.subTest(case="cli_subcommands_banner"):
+            cli_py = ROOT / "cli.py"
+            res = subprocess.run([sys.executable, str(cli_py)], capture_output=True, text=True)
+            self.assertIn("Subcommands:", res.stdout)
+            self.assertIn("validate-asset", res.stdout)
+            cli_src = cli_py.read_text(encoding="utf-8")
+            dispatched = re.findall(r'raw_argv\[0\] == "([^"]+)"', cli_src)
+            self.assertEqual(len(dispatched), 19)
+            banner = res.stdout.split("Subcommands:", 1)[1]
+            for cmd_name in dispatched:
+                self.assertIn(cmd_name, banner, f"Missing {cmd_name} in cli.py Subcommands banner")
+
 
 if __name__ == "__main__":
     unittest.main()

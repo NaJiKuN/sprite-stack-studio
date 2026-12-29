@@ -143,8 +143,8 @@ var _vis_oct_scratch: PackedInt32Array = PackedInt32Array()
 static func isqrt_i64(n: int) -> int:
 	if n <= 0:
 		return 0
-	var x: int = n
-	var y: int = (x + 1) >> 1
+	var x: int = mini(n, 3037000500)
+	var y: int = (x + n / x) >> 1
 	while y < x:
 		x = y
 		y = (x + n / x) >> 1
@@ -175,10 +175,16 @@ static func cos_bam_q10(bam: int) -> int:
 static func atan2_bam(dy: int, dx: int) -> int:
 	if dx == 0 and dy == 0:
 		return 0
+	if dx == (-9223372036854775807 - 1) or dy == (-9223372036854775807 - 1):
+		dx >>= 1
+		dy >>= 1
 	var ax: int = absi(dx)
 	var ay: int = absi(dy)
 	var lo: int = mini(ax, ay)
 	var hi: int = maxi(ax, ay)
+	while lo > 0x001FFFFFFFFFFFFF:
+		lo >>= 1
+		hi >>= 1
 	# r in [0..1024]: atan(r) ~= (r * (652 - ((140 * r) >> 10))) >> 10 in BAM [0..512]
 	var r: int = (lo << 10) / maxi(1, hi)
 	var ang: int = (r * (652 - ((140 * r) >> 10))) >> 10
@@ -920,10 +926,18 @@ func register_destructible_bricks_q10(gx0: int, gy0: int, gx1: int, gy1: int, ma
 
 
 func add_rect_obstacle_q10(cx_q10: int, cy_q10: int, hw_q10: int, hd_q10: int, is_solid_building: bool = false, brick_mask_u16: int = 0) -> void:
-	var gx0: int = world_to_cell_x(cx_q10 - hw_q10)
-	var gx1: int = world_to_cell_x(cx_q10 + hw_q10)
-	var gy0: int = world_to_cell_y(cy_q10 - hd_q10)
-	var gy1: int = world_to_cell_y(cy_q10 + hd_q10)
+	if hw_q10 <= 0 or hd_q10 <= 0:
+		return
+	var safe_hw: int = mini(hw_q10, half_w_q10 * 2)
+	var safe_hd: int = mini(hd_q10, half_d_q10 * 2)
+	if cx_q10 < -half_w_q10 - safe_hw or cx_q10 > half_w_q10 + safe_hw:
+		return
+	if cy_q10 < -half_d_q10 - safe_hd or cy_q10 > half_d_q10 + safe_hd:
+		return
+	var gx0: int = world_to_cell_x(cx_q10 - safe_hw)
+	var gx1: int = world_to_cell_x(cx_q10 + safe_hw)
+	var gy0: int = world_to_cell_y(cy_q10 - safe_hd)
+	var gy1: int = world_to_cell_y(cy_q10 + safe_hd)
 	for gy in range(gy0, gy1 + 1):
 		var row_o: int = gy * cw
 		for gx in range(gx0, gx1 + 1):
@@ -935,10 +949,18 @@ func add_rect_obstacle_q10(cx_q10: int, cy_q10: int, hw_q10: int, hd_q10: int, i
 
 
 func remove_rect_obstacle_q10(cx_q10: int, cy_q10: int, hw_q10: int, hd_q10: int, clear_bricks: bool = true, clear_turret_obs: bool = true) -> void:
-	var gx0: int = world_to_cell_x(cx_q10 - hw_q10)
-	var gx1: int = world_to_cell_x(cx_q10 + hw_q10)
-	var gy0: int = world_to_cell_y(cy_q10 - hd_q10)
-	var gy1: int = world_to_cell_y(cy_q10 + hd_q10)
+	if hw_q10 <= 0 or hd_q10 <= 0:
+		return
+	var safe_hw: int = mini(hw_q10, half_w_q10 * 2)
+	var safe_hd: int = mini(hd_q10, half_d_q10 * 2)
+	if cx_q10 < -half_w_q10 - safe_hw or cx_q10 > half_w_q10 + safe_hw:
+		return
+	if cy_q10 < -half_d_q10 - safe_hd or cy_q10 > half_d_q10 + safe_hd:
+		return
+	var gx0: int = world_to_cell_x(cx_q10 - safe_hw)
+	var gx1: int = world_to_cell_x(cx_q10 + safe_hw)
+	var gy0: int = world_to_cell_y(cy_q10 - safe_hd)
+	var gy1: int = world_to_cell_y(cy_q10 + safe_hd)
 	for gy in range(gy0, gy1 + 1):
 		var row_o: int = gy * cw
 		for gx in range(gx0, gx1 + 1):
@@ -1449,6 +1471,8 @@ func trace_los_q10(
 
 ## Instant 4-op hull-down defilade check at trigger pull (pruned 16 KB `defilade_u8` array!).
 func has_hull_down_defilade_q10(def_gx: int, def_gy: int, sht_gx: int, sht_gy: int) -> bool:
+	if def_gx < 0 or def_gx >= cw or def_gy < 0 or def_gy >= cd:
+		return false
 	var sx: int = 1 if sht_gx > def_gx else (-1 if sht_gx < def_gx else 0)
 	var sy: int = 1 if sht_gy > def_gy else (-1 if sht_gy < def_gy else 0)
 	var nx: int = clampi(def_gx + sx, 0, cw - 1)
@@ -1530,6 +1554,8 @@ func propagate_blast_q10(
 	radius_cells: int = 6, commit_live: bool = true, probe_dst_flat: int = -1
 ) -> int:
 	if src_gx < 0 or src_gx >= cw or src_gy < 0 or src_gy >= cd or p0_q10 <= 0:
+		return 0
+	if src_layer != 0 and src_layer != 1:
 		return 0
 	var safe_p0: int = mini(p0_q10, MAX_BLAST_P0_Q10)
 	var src_cidx: int = src_gy * cw + src_gx
@@ -1727,6 +1753,8 @@ func decay_cbo_hazards_tick() -> void:
 ## Side-effect-free Q10-CBO probe (0 mutation of live sim pressure/hazard state!).
 func eval_cbo_probe_q10(src_cell: int, src_layer: int, dst_cell: int, dst_layer: int, p0_q10: int) -> int:
 	if src_cell < 0 or src_cell >= GRID_CELLS or dst_cell < 0 or dst_cell >= GRID_CELLS:
+		return 0
+	if (src_layer != 0 and src_layer != 1) or (dst_layer != 0 and dst_layer != 1):
 		return 0
 	if dst_layer == 1 and bridge_cell_lut_u16[dst_cell] < 0:
 		return 0

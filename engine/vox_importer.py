@@ -45,6 +45,7 @@ DEFAULT_VOX_PALETTE: np.ndarray = _build_default_vox_palette()
 MAX_VOX_EXTENT = 256
 MAX_VOX_VOLUME = 256 * 256 * 256
 MAX_VOX_CHILDREN = 4096
+MAX_VOX_GRAPH_DEPTH = 128
 
 
 def _read_vox_string(buf: memoryview, pos: int) -> tuple[str, int]:
@@ -319,7 +320,12 @@ def parse_vox_file(path_or_bytes: str | Path | bytes) -> dict[str, Any]:
             r_mat: np.ndarray,
             t_vec: np.ndarray,
             visited: set[int],
+            depth: int = 0,
         ) -> None:
+            if depth > MAX_VOX_GRAPH_DEPTH:
+                raise ValueError(
+                    f"VOX scene graph depth exceeds maximum ({MAX_VOX_GRAPH_DEPTH})"
+                )
             if node_id in visited:
                 return
             next_visited = visited | {node_id}
@@ -339,14 +345,14 @@ def parse_vox_file(path_or_bytes: str | Path | bytes) -> dict[str, Any]:
                     r_local = np.eye(3, dtype=np.int32)
                 r_next = r_mat @ r_local
                 t_next = t_vec + (r_mat @ t_local)
-                _traverse(node["child_id"], r_next, t_next, next_visited)
+                _traverse(node["child_id"], r_next, t_next, next_visited, depth + 1)
 
             elif node_id in grp_nodes:
                 node = grp_nodes[node_id]
                 if node["attrs"].get("_hidden") == "1":
                     return
                 for cid in node["children"]:
-                    _traverse(cid, r_mat, t_vec, next_visited)
+                    _traverse(cid, r_mat, t_vec, next_visited, depth + 1)
 
             elif node_id in shp_nodes:
                 node = shp_nodes[node_id]
