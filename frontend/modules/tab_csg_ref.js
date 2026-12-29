@@ -10,8 +10,9 @@ import {
   refLookRound,
   validateAsset,
   buildFormData,
-  toPngDataUrl
-} from "./api_client.js?v=271";
+  toPngDataUrl,
+  safeAssetUrl
+} from "./api_client.js?v=272";
 
 const BODY_PLANS = [
   { id: "biped_trooper", label: "Biped Trooper (Infantry)" },
@@ -175,7 +176,8 @@ function esc(val) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function fmtNum(v, digits = 3) {
@@ -190,7 +192,7 @@ function fmtPct(v, digits = 1) {
 
 function badgeHtml(ok, passText = "PASS", warnText = "WARN") {
   const cls = ok ? "v153-badge v153-badge-pass" : "v153-badge v153-badge-warn";
-  return `<span class="${cls}">${ok ? passText : warnText}</span>`;
+  return `<span class="${cls}">${esc(ok ? passText : warnText)}</span>`;
 }
 
 function severityBadgeHtml(severity) {
@@ -495,18 +497,21 @@ export function initCsgRefTab(container, ctx = {}) {
       const outPath = res.vsvox_rel_path || res.vsvox_path || "";
       onAssetPath(outPath);
 
+      const dlUrl = safeAssetUrl(res.download_url);
+      const previewSrc = toPngDataUrl(res.preview_png_b64);
+
       csgResult.hidden = false;
       csgResult.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "BUILT", "ERR")}
           <strong>${esc(res.asset_id || "asset")}</strong>
           <span class="v153-mono">${esc(res.bytes ?? 0)} B · ${fmtNum(res.elapsed_ms, 1)} ms</span>
-          ${res.download_url ? `<a class="btn btn-xs btn-teal" href="${esc(res.download_url)}" download>Download .vsvox</a>` : ""}
+          ${dlUrl ? `<a class="btn btn-xs btn-teal" href="${esc(dlUrl)}" download>Download .vsvox</a>` : ""}
         </div>
         ${outPath ? `<div class="v153-mono v153-path-line">${esc(outPath)}</div>` : ""}
         ${
-          res.preview_png_b64
-            ? `<div class="v153-preview-row"><img class="v153-pixel-img" src="${toPngDataUrl(res.preview_png_b64)}" alt="CSG Preview" /></div>`
+          previewSrc
+            ? `<div class="v153-preview-row"><img class="v153-pixel-img" src="${esc(previewSrc)}" alt="CSG Preview" /></div>`
             : ""
         }
       `;
@@ -536,18 +541,21 @@ export function initCsgRefTab(container, ctx = {}) {
       const warns = Array.isArray(res.warnings) ? res.warnings : [];
       const diags = Array.isArray(res.diagnostics) ? res.diagnostics : [];
 
+      const dlUrl = safeAssetUrl(res.download_url);
+      const previewSrc = toPngDataUrl(res.preview_png_b64);
+
       csgResult.hidden = false;
       csgResult.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "PLY BUILT", "ERR")}
           <strong>${esc(res.asset_id || "ply_asset")}</strong>
           <span class="v153-mono">${esc(res.bytes ?? 0)} B · ${fmtNum(res.elapsed_ms, 1)} ms</span>
-          ${res.download_url ? `<a class="btn btn-xs btn-teal" href="${esc(res.download_url)}" download>Download .vsvox</a>` : ""}
+          ${dlUrl ? `<a class="btn btn-xs btn-teal" href="${esc(dlUrl)}" download>Download .vsvox</a>` : ""}
         </div>
         ${outPath ? `<div class="v153-mono v153-path-line">${esc(outPath)}</div>` : ""}
         ${
-          res.preview_png_b64
-            ? `<div class="v153-preview-row"><img class="v153-pixel-img" src="${toPngDataUrl(res.preview_png_b64)}" alt="PLY Preview" /></div>`
+          previewSrc
+            ? `<div class="v153-preview-row"><img class="v153-pixel-img" src="${esc(previewSrc)}" alt="PLY Preview" /></div>`
             : ""
         }
         ${renderDiagnosticCardsHtml(diags)}
@@ -631,7 +639,7 @@ export function initCsgRefTab(container, ctx = {}) {
           <span class="v153-badge v153-badge-info">${esc(res.source_schema || "vsvox")}</span>
           <span class="v153-mono">${fmtNum(res.elapsed_ms, 1)} ms</span>
         </div>
-        ${stripSrc ? `<div class="v153-preview-row"><img class="v153-strip-img v153-ac-strip" src="${stripSrc}" alt="Author-Check 6-Pass Strip" /></div>` : ""}
+        ${stripSrc ? `<div class="v153-preview-row"><img class="v153-strip-img v153-ac-strip" src="${esc(stripSrc)}" alt="Author-Check 6-Pass Strip" /></div>` : ""}
         ${
           hasSummary
             ? `<div class="v153-metric-strip">
@@ -731,6 +739,8 @@ export function initCsgRefTab(container, ctx = {}) {
       }
       const res = await refRefine(body);
       const gs = res.grid_snap || {};
+      const snappedSrc = toPngDataUrl(res.snapped_png_b64);
+      const criticSrc = toPngDataUrl(res.critic_sheet_b64);
       refResult.hidden = false;
       refResult.innerHTML = `
         <div class="v153-res-row">
@@ -738,8 +748,8 @@ export function initCsgRefTab(container, ctx = {}) {
           <span class="v153-mono">grid_snap=${res.mode_grid_snap ? "ON" : "OFF"} · scale=${esc(gs.scale ?? "--")} · phase=(${esc(gs.phase_x ?? 0)},${esc(gs.phase_y ?? 0)})</span>
         </div>
         <div class="v153-preview-row">
-          ${res.snapped_png_b64 ? `<img class="v153-pixel-img" src="${toPngDataUrl(res.snapped_png_b64)}" alt="Snapped Ref" />` : ""}
-          ${res.critic_sheet_b64 ? `<img class="v153-pixel-img" src="${toPngDataUrl(res.critic_sheet_b64)}" alt="Critic Sheet" />` : ""}
+          ${snappedSrc ? `<img class="v153-pixel-img" src="${esc(snappedSrc)}" alt="Snapped Ref" />` : ""}
+          ${criticSrc ? `<img class="v153-pixel-img" src="${esc(criticSrc)}" alt="Critic Sheet" />` : ""}
         </div>
       `;
       if (res.vsvox_rel_path || res.vsvox_path) {
@@ -831,9 +841,10 @@ export function initCsgRefTab(container, ctx = {}) {
     btnLookRound.disabled = true;
     try {
       const res = await refLookRound(payload);
-      if (res.strip_png_b64) {
+      const stripSrc = toPngDataUrl(res.strip_png_b64);
+      if (stripSrc) {
         stripWrap.innerHTML = `
-          <img class="v153-strip-img" src="${toPngDataUrl(res.strip_png_b64)}" alt="Look-Round 6-Pass Strip" />
+          <img class="v153-strip-img" src="${esc(stripSrc)}" alt="Look-Round 6-Pass Strip" />
         `;
       }
       renderAuditGauges(res.audit || {});

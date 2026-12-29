@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import time
 import zipfile
@@ -637,25 +638,30 @@ def _run_import_3d(argv: list[str]) -> int:
         f"[import-3d] Asset: {asset_id} | Preset: {preset.get('category', args.preset)} "
         f"| Slices: {preset.get('slice_count')} | Bundle: {bundle_dir}"
     )
-    result = engine_pipeline.run_sculta_bundle_pipeline(
-        bundle_dir,
-        pipeline_preset=preset,
-        quality="bake",
-        include_maps=include_maps,
-    )
+    try:
+        result = engine_pipeline.run_sculta_bundle_pipeline(
+            bundle_dir,
+            pipeline_preset=preset,
+            asset_overrides=None,
+            quality="bake",
+            include_maps=include_maps,
+        )
 
-    metadata = engine_exporter.export_asset_bundle(
-        result["baked_parts"],
-        result["view_bundle"],
-        preset,
-        str(out_dir),
-        asset_id,
-        include_maps=include_maps,
-        include_runtime=not bool(args.no_runtime),
-        export_format=getattr(args, "format", "dual"),
-        precompute_df=getattr(args, "precompute_df", "auto"),
-        has_true_underside=True,
-    )
+        metadata = engine_exporter.export_asset_bundle(
+            result["baked_parts"],
+            result["view_bundle"],
+            preset,
+            str(out_dir),
+            asset_id,
+            include_maps=include_maps,
+            include_runtime=not bool(args.no_runtime),
+            export_format=getattr(args, "format", "dual"),
+            precompute_df=getattr(args, "precompute_df", "auto"),
+            has_true_underside=True,
+        )
+    except (ValueError, OSError, FileNotFoundError, struct.error, EOFError, json.JSONDecodeError) as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 1
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     mstats = result.get("mesh_stats", {})
     parts = metadata.get("parts", [])
@@ -736,55 +742,59 @@ def _run_import_vox(argv: list[str]) -> int:
 
     sockets_list: list[dict[str, Any]] | None = None
     asset_overrides: dict[str, Any] = {}
-    if args.sockets_json:
-        sp = Path(args.sockets_json).expanduser().resolve()
-        raw = json.loads(sp.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            sockets_list = raw
-        elif isinstance(raw, dict):
-            if isinstance(raw.get("sockets"), list):
-                sockets_list = raw["sockets"]
-            if isinstance(raw.get("parts"), list):
-                asset_overrides["parts"] = raw["parts"]
+    try:
+        if args.sockets_json:
+            sp = Path(args.sockets_json).expanduser().resolve()
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                sockets_list = raw
+            elif isinstance(raw, dict):
+                if isinstance(raw.get("sockets"), list):
+                    sockets_list = raw["sockets"]
+                if isinstance(raw.get("parts"), list):
+                    asset_overrides["parts"] = raw["parts"]
 
-    preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
-    include_rt = bool(args.include_adapters) and not bool(args.no_runtime)
+        preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
+        include_rt = bool(args.include_adapters) and not bool(args.no_runtime)
 
-    for vf in vox_files:
-        t0 = time.perf_counter()
-        asset_id = _sanitize_id(args.asset_id if (len(vox_files) == 1 and args.asset_id) else vf.stem)
-        dest_dir = out_root if len(vox_files) == 1 else (out_root / asset_id)
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        for vf in vox_files:
+            t0 = time.perf_counter()
+            asset_id = _sanitize_id(args.asset_id if (len(vox_files) == 1 and args.asset_id) else vf.stem)
+            dest_dir = out_root if len(vox_files) == 1 else (out_root / asset_id)
+            dest_dir.mkdir(parents=True, exist_ok=True)
 
-        result = engine_pipeline.run_vox_pipeline(
-            vf,
-            pipeline_preset=preset,
-            asset_overrides=asset_overrides or None,
-            quality="bake",
-            mirror_x=bool(args.mirror_x),
-        )
-        metadata = engine_exporter.export_asset_bundle(
-            result["baked_parts"],
-            result["view_bundle"],
-            preset,
-            str(dest_dir),
-            asset_id,
-            include_runtime=include_rt,
-            include_godot_adapter=include_rt,
-            sockets=sockets_list,
-            export_format=args.format,
-            precompute_df=args.precompute_df,
-            has_true_underside=True,
-        )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        vs_meta = metadata.get("vsvox") or {}
-        print(
-            f"[import-vox] {vf.name} -> {dest_dir / str(vs_meta.get('file', asset_id + '.vsvox'))} "
-            f"({vs_meta.get('bytes', 0) / 1024.0:.2f} KB, {elapsed_ms:.1f} ms)"
-        )
-        man_path = dest_dir / str(vs_meta.get("manifest_file", ""))
-        if man_path.is_file():
-            print(man_path.read_text(encoding="utf-8").strip())
+            result = engine_pipeline.run_vox_pipeline(
+                vf,
+                pipeline_preset=preset,
+                asset_overrides=asset_overrides or None,
+                quality="bake",
+                mirror_x=bool(args.mirror_x),
+            )
+            metadata = engine_exporter.export_asset_bundle(
+                result["baked_parts"],
+                result["view_bundle"],
+                preset,
+                str(dest_dir),
+                asset_id,
+                include_runtime=include_rt,
+                include_godot_adapter=include_rt,
+                sockets=sockets_list,
+                export_format=args.format,
+                precompute_df=args.precompute_df,
+                has_true_underside=True,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            vs_meta = metadata.get("vsvox") or {}
+            print(
+                f"[import-vox] {vf.name} -> {dest_dir / str(vs_meta.get('file', asset_id + '.vsvox'))} "
+                f"({vs_meta.get('bytes', 0) / 1024.0:.2f} KB, {elapsed_ms:.1f} ms)"
+            )
+            man_path = dest_dir / str(vs_meta.get("manifest_file", ""))
+            if man_path.is_file():
+                print(man_path.read_text(encoding="utf-8").strip())
+    except (ValueError, OSError, FileNotFoundError, struct.error, EOFError, json.JSONDecodeError) as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 1
 
     return 0
 

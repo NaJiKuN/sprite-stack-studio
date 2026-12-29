@@ -215,6 +215,7 @@ CSG_MAX_EXTENT = 256.0
 CSG_MAX_AXIS_VOXELS = 256
 CSG_MAX_VOLUME_VOXELS = 256 * 256 * 256
 CSG_MAX_VOXEL_SIZE = 16.0
+CSG_MAX_VOXEL_LIST_LEN = 65536
 MAX_OP_DEPTH = 32
 
 
@@ -473,6 +474,10 @@ def _validate_csg_op(
         vxs = op.get("voxels")
         if not isinstance(vxs, list) or len(vxs) == 0:
             errors.append(f"{prefix} requires non-empty 'voxels' list.")
+        elif len(vxs) > CSG_MAX_VOXEL_LIST_LEN:
+            errors.append(
+                f"{prefix} voxels list length {len(vxs)} exceeds max {CSG_MAX_VOXEL_LIST_LEN}."
+            )
         else:
             vxs_coords: list[list[float]] = []
             for idx_v, vx in enumerate(vxs):

@@ -12,15 +12,17 @@ import {
   exportPathA,
   exportAseprite,
   exportSingleHtml,
-  toPngDataUrl
-} from "./api_client.js?v=271";
+  toPngDataUrl,
+  safeAssetUrl
+} from "./api_client.js?v=272";
 
 function esc(val) {
   return String(val ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function fmtNum(v, digits = 3) {
@@ -30,7 +32,7 @@ function fmtNum(v, digits = 3) {
 
 function badgeHtml(ok, passText = "PASS", warnText = "WARN") {
   const cls = ok ? "v153-badge v153-badge-pass" : "v153-badge v153-badge-warn";
-  return `<span class="${cls}">${ok ? passText : warnText}</span>`;
+  return `<span class="${cls}">${esc(ok ? passText : warnText)}</span>`;
 }
 
 export function initUniversalExportTab(container, ctx = {}) {
@@ -248,13 +250,15 @@ export function initUniversalExportTab(container, ctx = {}) {
 
       const audit = res.loop_seam_audit || res.metadata?.loop_seam_audit || {};
       const auditEntries = Object.entries(audit);
+      const ssZipUrl = safeAssetUrl(res.zip_url);
+      const sheetSrc = toPngDataUrl(res.sheet_png_b64);
       ssResult.hidden = false;
       ssResult.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "EXPORTED", "ERR")}
           <strong>${esc(res.asset_id || "sheet")}</strong>
           <span class="v153-mono">${esc(res.out_dir || "")}</span>
-          ${res.zip_url ? `<a class="btn btn-xs btn-teal" href="${esc(res.zip_url)}" download>Download ZIP</a>` : ""}
+          ${ssZipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(ssZipUrl)}" download>Download ZIP</a>` : ""}
         </div>
         ${
           auditEntries.length
@@ -280,8 +284,8 @@ export function initUniversalExportTab(container, ctx = {}) {
             : `<div class="v153-mono v153-path-line">No looping clips to audit.</div>`
         }
         ${
-          res.sheet_png_b64
-            ? `<div class="v153-preview-row"><img class="v153-pixel-img v153-sheet-img" src="${toPngDataUrl(res.sheet_png_b64)}" alt="Spritesheet Preview" /></div>`
+          sheetSrc
+            ? `<div class="v153-preview-row"><img class="v153-pixel-img v153-sheet-img" src="${esc(sheetSrc)}" alt="Spritesheet Preview" /></div>`
             : ""
         }
       `;
@@ -339,6 +343,7 @@ export function initUniversalExportTab(container, ctx = {}) {
         ? `<span class="v153-badge ${dedupPct > 0 ? "v153-badge-pass" : "v153-badge-info"}">Dedup: ${dedupUnique}/${dedupTotal} unique slices (${dedupPct > 0 ? `-${dedupPct.toFixed(1)}%` : "0.0%"})</span>`
         : "";
 
+      const paZipUrl = safeAssetUrl(res.zip_url);
       paResult.hidden = false;
       paResult.innerHTML = `
         <div class="v153-res-row">
@@ -346,7 +351,7 @@ export function initUniversalExportTab(container, ctx = {}) {
           <strong>${esc(res.asset_id || "")}</strong>
           ${dedupBadgeHtml}
           <span class="v153-mono">parts=${esc(res.parts_count ?? parts.length)}${varTags ? ` · scale2x=[${varTags}]` : ""} · out=${esc(res.out_dir || "")}</span>
-          ${res.zip_url ? `<a class="btn btn-xs btn-teal" href="${esc(res.zip_url)}" download>Download ZIP</a>` : ""}
+          ${paZipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(paZipUrl)}" download>Download ZIP</a>` : ""}
         </div>
         ${
           parts.length
@@ -400,12 +405,13 @@ export function initUniversalExportTab(container, ctx = {}) {
     btnAse.disabled = true;
     try {
       const res = await exportAseprite(src);
+      const aseDlUrl = safeAssetUrl(res.download_url);
       aseResult.hidden = false;
       aseResult.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "ASEPRITE OK", "ERR")}
           <span class="v153-mono">${esc(res.file || "")} · ${esc(res.bytes ?? 0)} B · frames=${esc(res.frames ?? "--")} · parts=${esc(res.parts ?? "--")}</span>
-          ${res.download_url ? `<a class="btn btn-xs btn-teal" href="${esc(res.download_url)}" download>Download .aseprite</a>` : ""}
+          ${aseDlUrl ? `<a class="btn btn-xs btn-teal" href="${esc(aseDlUrl)}" download>Download .aseprite</a>` : ""}
         </div>
       `;
       notify("Aseprite file exported.", "info");
@@ -456,18 +462,6 @@ export function initUniversalExportTab(container, ctx = {}) {
 
   function sendViewerCommand(action, value) {
     if (!activeIframe) return;
-    // Try direct handle first when same-origin sandbox allows it
-    try {
-      const vv = activeIframe.contentWindow?.VoxelViewer;
-      if (vv && typeof vv[action] === "function") {
-        const out = action === "getMetrics" ? vv.getMetrics() : vv[action](value);
-        if (action === "getMetrics" && out) applyMetrics(out);
-        else if (typeof vv.getMetrics === "function") applyMetrics(vv.getMetrics());
-        return;
-      }
-    } catch (_) {
-      // Cross-origin or opaque sandbox: fall through to postMessage
-    }
     try {
       activeIframe.contentWindow?.postMessage(
         { type: "voxel-viewer:command", action, value, requestId: reqSeq++ },
@@ -517,20 +511,24 @@ export function initUniversalExportTab(container, ctx = {}) {
         ...(mode === "canvas2d" ? { steps } : {}),
         ...(title ? { title } : {})
       });
-      if (res.download_url) {
-        htmlDl.href = res.download_url;
+      const htmlDlUrl = safeAssetUrl(res.download_url);
+      if (htmlDlUrl) {
+        htmlDl.href = htmlDlUrl;
         htmlDl.hidden = false;
+      } else {
+        htmlDl.removeAttribute("href");
+        htmlDl.hidden = true;
       }
       htmlCtrls.hidden = false;
       frameWrap.innerHTML = "";
       const iframe = document.createElement("iframe");
       iframe.className = "v153-viewer-iframe";
-      iframe.setAttribute("sandbox", "allow-scripts allow-same-origin");
+      iframe.setAttribute("sandbox", "allow-scripts");
       iframe.setAttribute("title", res.asset_id || "VoxelViewer Preview");
       if (typeof res.html === "string" && res.html.length > 0) {
         iframe.srcdoc = res.html;
-      } else if (res.download_url) {
-        iframe.src = res.download_url;
+      } else if (htmlDlUrl) {
+        iframe.src = htmlDlUrl;
       }
       iframe.addEventListener("load", () => {
         setTimeout(() => sendViewerCommand("getMetrics"), 250);

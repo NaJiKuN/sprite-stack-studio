@@ -80,7 +80,10 @@ func load_from_dict(raw: Dictionary) -> bool:
 	var raw_rigs: Variant = raw.get("part_rigs", {})
 	if raw_rigs is Dictionary:
 		for aid in (raw_rigs as Dictionary).keys():
-			var rd: Dictionary = (raw_rigs[aid] as Dictionary).duplicate(true)
+			var rv: Variant = raw_rigs[aid]
+			if not (rv is Dictionary):
+				continue
+			var rd: Dictionary = (rv as Dictionary).duplicate(true)
 			rd["death_crater_r_q10"] = _to_q10(rd.get("death_crater_r_vox", 0.0))
 			rd["death_crater_depth_q10"] = _to_q10(rd.get("death_crater_depth_vox", 0.0))
 			rd["env_emitter_radius_q10"] = _to_q10(rd.get("env_emitter_radius_vox", 0.0))
@@ -89,12 +92,18 @@ func load_from_dict(raw: Dictionary) -> bool:
 	var raw_clips: Variant = raw.get("clip_tables", {})
 	if raw_clips is Dictionary:
 		for aid in (raw_clips as Dictionary).keys():
-			clip_tables[str(aid)] = (raw_clips[aid] as Dictionary).duplicate(true)
+			var cv: Variant = raw_clips[aid]
+			if not (cv is Dictionary):
+				continue
+			clip_tables[str(aid)] = (cv as Dictionary).duplicate(true)
 
 	var raw_ab: Variant = raw.get("abilities", {})
 	if raw_ab is Dictionary:
 		for ab_id in (raw_ab as Dictionary).keys():
-			var ad: Dictionary = raw_ab[ab_id]
+			var av: Variant = raw_ab[ab_id]
+			if not (av is Dictionary):
+				continue
+			var ad: Dictionary = av
 			abilities[str(ab_id)] = {
 				"id": str(ad.get("id", ab_id)),
 				"label": str(ad.get("label", ab_id)),
@@ -111,7 +120,10 @@ func load_from_dict(raw: Dictionary) -> bool:
 	var raw_factions: Variant = raw.get("factions", {})
 	if raw_factions is Dictionary:
 		for fid in (raw_factions as Dictionary).keys():
-			var fd: Dictionary = raw_factions[fid]
+			var fv: Variant = raw_factions[fid]
+			if not (fv is Dictionary):
+				continue
+			var fd: Dictionary = fv
 			factions[str(fid)] = _quantize_faction(str(fid), fd)
 	return true
 

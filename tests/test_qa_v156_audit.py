@@ -594,6 +594,212 @@ class TestQaV156Audit(unittest.TestCase):
                 d_ref = r_ref.json()
                 self.assertEqual(d_ref["vsvox_rel_path"], pathlib.Path(d_ref["vsvox_path"]).name)
 
+    def test_pass4_vox_importer_bounds_and_scene_graph_caps(self) -> None:
+        import struct
+        from engine.vox_importer import parse_vox_file
+
+        def _chunk(cid: bytes, content: bytes, children: bytes = b"") -> bytes:
+            return cid + struct.pack("<II", len(content), len(children)) + content + children
+
+        def _vox_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<i", len(b)) + b
+
+        def _vox_dict(d: dict[str, str]) -> bytes:
+            out = bytearray(struct.pack("<i", len(d)))
+            for k, v in d.items():
+                out.extend(_vox_str(k))
+                out.extend(_vox_str(v))
+            return bytes(out)
+
+        def _build_vox(children: bytes) -> bytes:
+            return b"VOX " + struct.pack("<I", 150) + _chunk(b"MAIN", b"", children)
+
+        # 1. Distant nTRN translation -> bbox cap ValueError (no OOM)
+        size_c = _chunk(b"SIZE", struct.pack("<iii", 1, 1, 1))
+        xyzi_c = _chunk(b"XYZI", struct.pack("<I4B", 1, 0, 0, 0, 1))
+        grp_c = _chunk(b"nGRP", struct.pack("<i", 0) + _vox_dict({}) + struct.pack("<iii", 2, 1, 2))
+        trn1_c = _chunk(b"nTRN", struct.pack("<i", 1) + _vox_dict({}) + struct.pack("<iiii", 3, -1, 0, 1) + _vox_dict({"_t": "0 0 0"}))
+        trn2_c = _chunk(b"nTRN", struct.pack("<i", 2) + _vox_dict({}) + struct.pack("<iiii", 4, -1, 0, 1) + _vox_dict({"_t": "10000 0 0"}))
+        shp3_c = _chunk(b"nSHP", struct.pack("<i", 3) + _vox_dict({}) + struct.pack("<ii", 1, 0) + _vox_dict({}))
+        shp4_c = _chunk(b"nSHP", struct.pack("<i", 4) + _vox_dict({}) + struct.pack("<ii", 1, 0) + _vox_dict({}))
+        distant_vox = _build_vox(size_c + xyzi_c + grp_c + trn1_c + trn2_c + shp3_c + shp4_c)
+
+        # 2. Truncated nTRN / nGRP / huge nGRP.num_children / truncated nSHP -> ValueError (not struct.error)
+        cases = [
+            ("distant_ntrn_bbox", distant_vox),
+            ("trunc_ntrn_node_id", _build_vox(size_c + xyzi_c + _chunk(b"nTRN", b"\x00\x00"))),
+            ("trunc_ntrn_header", _build_vox(size_c + xyzi_c + _chunk(b"nTRN", struct.pack("<i", 0) + _vox_dict({}) + b"\x01\x02"))),
+            ("trunc_ngrp_count", _build_vox(size_c + xyzi_c + _chunk(b"nGRP", struct.pack("<i", 0) + _vox_dict({})))),
+            ("huge_ngrp_children", _build_vox(size_c + xyzi_c + _chunk(b"nGRP", struct.pack("<i", 0) + _vox_dict({}) + struct.pack("<i", 0x7FFFFFFF)))),
+            ("trunc_ngrp_children", _build_vox(size_c + xyzi_c + _chunk(b"nGRP", struct.pack("<i", 0) + _vox_dict({}) + struct.pack("<ii", 3, 1)))),
+            ("trunc_nshp_model", _build_vox(size_c + xyzi_c + _chunk(b"nSHP", struct.pack("<i", 0) + _vox_dict({}) + struct.pack("<i", 1)))),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            for label, payload in cases:
+                with self.subTest(case=label):
+                    p = tmp_dir / f"{label}.vox"
+                    p.write_bytes(payload)
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for {label}"):
+                        parse_vox_file(p)
+
+    def test_pass4_cli_import_vox_and_3d_exit_cleanly(self) -> None:
+        import struct
+
+        cli_py = str(ROOT / "cli.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            bad_vox = tmp_dir / "bad.vox"
+            bad_vox.write_bytes(b"NOT_A_VOX")
+
+            trunc_ntrn_vox = tmp_dir / "trunc_ntrn.vox"
+            ntrn = b"nTRN" + struct.pack("<II", 2, 0) + b"\x00\x00"
+            trunc_ntrn_vox.write_bytes(b"VOX " + struct.pack("<I", 150) + b"MAIN" + struct.pack("<II", 0, len(ntrn)) + ntrn)
+
+            empty_dir = tmp_dir / "empty_bundle"
+            empty_dir.mkdir()
+            corrupt_glb_dir = tmp_dir / "corrupt_glb_bundle"
+            corrupt_glb_dir.mkdir()
+            (corrupt_glb_dir / "model.glb").write_bytes(b"SHORT_GLB")
+
+            out_dir = tmp_dir / "out"
+            cmds = [
+                ("import-vox-bad-magic", [sys.executable, cli_py, "import-vox", str(bad_vox), "--out", str(out_dir)]),
+                ("import-vox-trunc-ntrn", [sys.executable, cli_py, "import-vox", str(trunc_ntrn_vox), "--out", str(out_dir)]),
+                ("import-3d-empty-dir", [sys.executable, cli_py, "import-3d", str(empty_dir), "--out", str(out_dir)]),
+                ("import-3d-corrupt-glb", [sys.executable, cli_py, "import-3d", str(corrupt_glb_dir), "--out", str(out_dir)]),
+            ]
+            for label, cmd in cmds:
+                with self.subTest(cmd=label):
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 1, f"{label}: rc={res.returncode} err={res.stderr}")
+                    combined = res.stdout + res.stderr
+                    self.assertIn("[error]", combined, f"{label} missing [error]:\n{combined}")
+                    self.assertNotIn("Traceback (most recent call last)", combined, f"{label} leaked traceback:\n{combined}")
+
+    def test_pass4_aseprite_mesh_and_csg_validation(self) -> None:
+        import struct
+        from engine.aseprite_importer import ASE_FRAME_MAGIC, ASE_MAGIC, read_aseprite
+        from engine.csg_voxel import csg_validate
+        from engine.mesh_voxelizer import load_obj_meshes
+
+        def _ase_hdr(num_frames: int, total_size: int = 128) -> bytes:
+            return struct.pack(
+                "<IHHHHHIHIIB3sHBBhhHH84s",
+                total_size, ASE_MAGIC, num_frames, 8, 8, 32, 0, 100, 0, 0, 0,
+                b"\x00" * 3, 0, 1, 1, 0, 0, 8, 8, b"\x00" * 84,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # 1. Truncated num_frames=65535 on 128B header -> ValueError
+            p_trunc = tmp_dir / "trunc_65535.aseprite"
+            p_trunc.write_bytes(_ase_hdr(65535))
+            with self.assertRaises(ValueError):
+                read_aseprite(p_trunc)
+
+            # 2. f_bytes=0 frame header -> ValueError (cannot re-read frame 0 5000x)
+            p_zero = tmp_dir / "fbytes_zero.aseprite"
+            frame0 = struct.pack("<IHHH2sI", 0, ASE_FRAME_MAGIC, 0, 100, b"\x00\x00", 0)
+            p_zero.write_bytes(_ase_hdr(5000, 128 + len(frame0)) + frame0)
+            with self.assertRaises(ValueError):
+                read_aseprite(p_zero)
+
+            # 3. OBJ non-finite vertices -> ValueError
+            for bad_tok in ("nan", "inf", "-inf"):
+                with self.subTest(obj_coord=bad_tok):
+                    p_obj = tmp_dir / f"bad_{bad_tok}.obj"
+                    p_obj.write_text(f"v 0 0 0\nv {bad_tok} 1 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_obj_meshes(p_obj)
+
+        # 4. CSG voxel_list > 65536 -> ok=False
+        big_spec = {
+            "schema": "vscsg/2",
+            "asset_id": "huge_vox_list",
+            "parts": [{"id": "hull", "parent_id": None, "ops": [{"type": "voxel_list", "voxels": [[0, 0, 0]] * 65537}]}],
+        }
+        res = csg_validate(big_spec)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("65536" in e for e in res["errors"]), res["errors"])
+
+    def test_pass4_server_validation_and_sculta_session_isolation(self) -> None:
+        import io
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from PIL import Image
+        import server
+
+        im = Image.new("RGBA", (16, 16), (120, 140, 160, 255))
+        im_buf = io.BytesIO()
+        im.save(im_buf, format="PNG")
+        png_bytes = im_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            sculta_dir = tmp_dir / "sculta_uploads"
+            sculta_dir.mkdir()
+            projects_dir = tmp_dir / "projects"
+            projects_dir.mkdir()
+
+            sentinel_dir = sculta_dir / "sculta_existing"
+            sentinel_dir.mkdir()
+            sentinel_file = sentinel_dir / "model.glb"
+            sentinel_file.write_bytes(b"KEEP_ME")
+
+            with patch.object(server, "SCULTA_UPLOADS_DIR", sculta_dir), patch.object(server, "PROJECTS_DIR", projects_dir):
+                client = TestClient(server.app)
+
+                # 1. Corrupt GLB -> HTTP 400 (not 500) and does NOT overwrite sculta_existing
+                r_glb = client.post(
+                    "/api/import-sculta-bundle",
+                    data={"asset_id": "sculta_existing"},
+                    files={
+                        "glb_file": ("model.glb", b"SHORT_GLB", "application/octet-stream"),
+                        "texture_sheet": ("views_hd.png", png_bytes, "image/png"),
+                    },
+                )
+                self.assertEqual(r_glb.status_code, 400, r_glb.text)
+                self.assertEqual(sentinel_file.read_bytes(), b"KEEP_ME")
+
+                # 2. /api/import-slices invalid numeric/enum bounds -> HTTP 400
+                bad_slice_cases = [
+                    ("dz_nan", {"canonical_dz": "NaN"}),
+                    ("dz_neg", {"canonical_dz": "-5"}),
+                    ("dz_zero", {"canonical_dz": "0"}),
+                    ("ao_nan", {"ao_strength": "NaN"}),
+                    ("ao_neg", {"ao_strength": "-0.5"}),
+                    ("slice_w_neg", {"slice_w": "-1"}),
+                    ("frames_huge", {"frames": "999"}),
+                    ("z_order_evil", {"z_order": "../../evil"}),
+                ]
+                for label, form_data in bad_slice_cases:
+                    with self.subTest(slices=label):
+                        r_slc = client.post(
+                            "/api/import-slices",
+                            data=form_data,
+                            files=[("files", ("strip.png", png_bytes, "image/png"))],
+                        )
+                        self.assertEqual(r_slc.status_code, 400, f"{label}: {r_slc.status_code} {r_slc.text}")
+
+                # Valid canonical z_order still succeeds
+                r_slc_ok = client.post(
+                    "/api/import-slices",
+                    data={"z_order": "bottom-to-top", "canonical_dz": "1.0", "ao_strength": "0.5"},
+                    files=[("files", ("strip.png", png_bytes, "image/png"))],
+                )
+                self.assertEqual(r_slc_ok.status_code, 200, r_slc_ok.text)
+
+                # 3. /api/project/save with non-standard JSON NaN -> HTTP 400
+                r_proj = client.post(
+                    "/api/project/save",
+                    content='{"asset_id":"nan_proj","source_path":"","pipeline_preset":{"scale":NaN},"asset_overrides":{}}',
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(r_proj.status_code, 400, r_proj.text)
+                self.assertFalse((projects_dir / "nan_proj.ssproj").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -115,18 +115,50 @@ export async function getV2(url, options = {}) {
   return data;
 }
 
+const SAFE_IMAGE_DATA_URL_RE = /^(?:data:image\/(?:png|webp|jpeg);base64,)?[A-Za-z0-9+/=\s]+$/;
+
+/**
+ * Validate and normalize a base64 PNG/WEBP/JPEG data URL.
+ * Returns "" if the input contains invalid characters or an unsupported scheme.
+ * @param {any} val
+ * @returns {string}
+ */
+export function toPngDataUrl(val) {
+  if (!val) return "";
+  const s = String(val).trim();
+  if (!s || !SAFE_IMAGE_DATA_URL_RE.test(s)) return "";
+  return s.startsWith("data:") ? s : `data:image/png;base64,${s}`;
+}
+
+/**
+ * Validate an asset download/preview URL to allow only clean relative paths
+ * starting with "/" (not "//" or "/\\") or http(s) URLs.
+ * Returns "" if unsafe.
+ * @param {any} url
+ * @returns {string}
+ */
+export function safeAssetUrl(url) {
+  if (!url) return "";
+  const s = String(url).trim();
+  if (!s || /[\u0000-\u001f\u007f]/.test(s)) return "";
+  if (s.startsWith("/") && !s.startsWith("//") && !s.startsWith("/\\")) {
+    return s;
+  }
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return s;
+    }
+  } catch (_) {}
+  return "";
+}
+
 /**
  * Helper to build a FormData payload from plain fields + file entries.
  * @param {Record<string, any>} fields
  * @param {Record<string, File|Blob>} [files]
  * @returns {FormData}
  */
-export function toPngDataUrl(val) {
-  if (!val) return "";
-  const s = String(val).trim();
-  return s.startsWith("data:") ? s : `data:image/png;base64,${s}`;
-}
-
 export function buildFormData(fields = {}, files = {}) {
   const fd = new FormData();
   for (const [k, v] of Object.entries(fields)) {
