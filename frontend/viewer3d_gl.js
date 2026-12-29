@@ -12,15 +12,22 @@
  * - Bit-exact GPU Offline Snapshot (2xRGBA8 PNG) downloader
  */
 
-import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=274";
-import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=274";
+import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=275";
+import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=275";
 
 const TOD_PRESETS = {
-  noon: { sunAzDeg: 315, sunElevDeg: 56, sunColor: [1.0, 0.97, 0.90], ambientColor: [0.36, 0.40, 0.48], shadowStrength: 0.58, groundTheme: 1 },
-  dusk: { sunAzDeg: 250, sunElevDeg: 30, sunColor: [1.0, 0.64, 0.36], ambientColor: [0.24, 0.22, 0.34], shadowStrength: 0.65, groundTheme: 2 },
-  night: { sunAzDeg: 210, sunElevDeg: 40, sunColor: [0.22, 0.30, 0.48], ambientColor: [0.10, 0.14, 0.22], shadowStrength: 0.40, groundTheme: 3 },
-  studio: { sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, groundTheme: 0 },
+  studio: { sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, hueShiftStrength: 0.18, bloomStrength: 0.35, groundTheme: 0 },
+  noon: { sunAzDeg: 315, sunElevDeg: 56, sunColor: [1.0, 0.97, 0.90], ambientColor: [0.36, 0.40, 0.48], shadowStrength: 0.58, hueShiftStrength: 0.24, bloomStrength: 0.28, groundTheme: 2 },
+  dusk: { sunAzDeg: 245, sunElevDeg: 30, sunColor: [1.0, 0.62, 0.34], ambientColor: [0.22, 0.21, 0.34], shadowStrength: 0.65, hueShiftStrength: 0.32, bloomStrength: 0.55, groundTheme: 2 },
+  "desert-haze": { sunAzDeg: 305, sunElevDeg: 48, sunColor: [1.0, 0.92, 0.76], ambientColor: [0.38, 0.33, 0.28], shadowStrength: 0.56, hueShiftStrength: 0.36, bloomStrength: 0.32, groundTheme: 1 },
+  "cyber-night": { sunAzDeg: 215, sunElevDeg: 40, sunColor: [0.22, 0.32, 0.52], ambientColor: [0.10, 0.14, 0.23], shadowStrength: 0.42, hueShiftStrength: 0.42, bloomStrength: 0.85, groundTheme: 3 },
 };
+
+function resolveMoodKey(moodName) {
+  const raw = String(moodName || "studio").toLowerCase();
+  const key = raw === "night" ? "cyber-night" : raw;
+  return Object.prototype.hasOwnProperty.call(TOD_PRESETS, key) ? key : "studio";
+}
 
 export class VoxelPathBStudioController {
   constructor(wrapEl) {
@@ -32,6 +39,8 @@ export class VoxelPathBStudioController {
     this._raf = 0;
     this._lastTs = 0;
     this._animT = 0;
+    this._fps = 0;
+    this._lastDustTiltDeg = 0;
 
     this.state = {
       camYawRad: 0.6,
@@ -48,12 +57,18 @@ export class VoxelPathBStudioController {
       debugTint: false,
       inspectMode: 0, // 0=final, 1=shadow_rg, 2=depth, 3=entity_id
       outlineMode: 1,
-      bloomStrength: 0.55,
       cutawayZ: -1,
       restackSpacing: 1.0,
       autoOrbit: false,
       flyGunship: false,
       teamPreset: 0, // 0=off, 1=cyan, 2=red, 3=gold
+      cursorLight: true,
+      cursorLightColor: null,
+      cursorLightIntensity: null,
+      pointerActive: false,
+      cursorSx: 0,
+      cursorSyUp: 0,
+      dustPreview: false,
       activeClip: "",
       clipPlaying: true,
       clipTime: 0,
@@ -61,6 +76,22 @@ export class VoxelPathBStudioController {
       maxFrames: 1,
     };
     this._activeDec = null;
+
+    this._voxelViewerApi = this._createVoxelViewerApi();
+    this._onWindowMessage = (ev) => {
+      const msg = ev && ev.data;
+      if (!msg || msg.type !== "voxel-viewer:command") return;
+      if (msg.action === "setClip") this._voxelViewerApi.setClip(msg.value);
+      else if (msg.action === "seek") this._voxelViewerApi.seek(msg.value);
+      else if (msg.action === "setMood") this._voxelViewerApi.setMood(msg.value);
+      else if (msg.action === "setPlaying") this._voxelViewerApi.setPlaying(msg.value);
+      else if (msg.action === "setCursorLight") this._voxelViewerApi.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
+      else if (msg.action === "triggerFire") this._voxelViewerApi.triggerFire();
+      else if (msg.action === "setDustPreview") this._voxelViewerApi.setDustPreview(msg.value);
+      if (ev.source && typeof ev.source.postMessage === "function") {
+        ev.source.postMessage({ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: this._voxelViewerApi.getMetrics() }, "*");
+      }
+    };
 
     this._buildDom();
   }
@@ -100,6 +131,7 @@ export class VoxelPathBStudioController {
           <span id="pb-ease-pct" style="min-width:30px;text-align:right;font-size:10px;">0%</span>
         </div>
         <div id="pb-slab-map" style="margin-top:6px;display:grid;grid-template-columns:repeat(8,1fr);gap:2px;" title="2048² LRU Bucketed Super-Blocks (16×512²)"></div>
+        <div id="pb-dust-badge" hidden style="margin-top:5px;color:#fbbf24;font-size:10px;">Dust/Tilt OPRT-8: 0.0° / 6.5°</div>
       </div>
 
       <div style="pointer-events:auto;background:rgba(15,18,24,0.90);border:1px solid #2b3442;border-radius:6px;padding:8px 10px;width:248px;display:flex;flex-direction:column;gap:6px;backdrop-filter:blur(6px);">
@@ -132,7 +164,8 @@ export class VoxelPathBStudioController {
             <option value="studio">Studio</option>
             <option value="noon">Noon</option>
             <option value="dusk">Dusk</option>
-            <option value="night">Night + Lights</option>
+            <option value="desert-haze">Desert-Haze</option>
+            <option value="cyber-night">Cyber-Night</option>
           </select>
           <select id="pb-inspect" style="flex:1;background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10.5px;">
             <option value="0">Final</option>
@@ -150,6 +183,10 @@ export class VoxelPathBStudioController {
         <div style="display:flex;gap:4px;">
           <button id="pb-btn-fire" type="button" style="flex:1;background:#7c2d12;border:1px solid #ea580c;color:#ffedd5;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Fire 6-DOF Recoil</button>
           <button id="pb-btn-gunship" type="button" style="flex:1;background:#1e3a5f;border:1px solid #38bdf8;color:#e0f2fe;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">+ Fly Gunship</button>
+        </div>
+        <div style="display:flex;gap:4px;">
+          <button id="pb-btn-cursor-light" type="button" style="flex:1;background:#78350f;border:1px solid #f59e0b;color:#fef3c7;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Cursor Light: ON</button>
+          <button id="pb-btn-dust-tilt" type="button" style="flex:1;background:#1e293b;border:1px solid #3b4656;color:#cbd5e1;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Dust/Tilt: Off</button>
         </div>
         <div style="display:flex;gap:4px;">
           <button id="pb-btn-import-slices" type="button" style="flex:1;background:#312e81;border:1px solid #818cf8;color:#e0e7ff;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Import 2D Slices → .vsvox</button>
@@ -186,6 +223,12 @@ export class VoxelPathBStudioController {
       this.canvas.style.cursor = "grabbing";
     });
     this.canvas.addEventListener("pointermove", (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      const artW = Math.max(32, Math.ceil(this.canvas.width / this.state.pixelScale));
+      const artH = Math.max(32, Math.ceil(this.canvas.height / this.state.pixelScale));
+      this.state.pointerActive = true;
+      this.state.cursorSx = ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * artW;
+      this.state.cursorSyUp = (0.5 - (e.clientY - rect.top) / Math.max(1, rect.height)) * artH;
       if (!dragging) return;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
@@ -225,7 +268,7 @@ export class VoxelPathBStudioController {
       this.state.restackSpacing = Number(e.target.value);
       q("pb-restack-v").textContent = this.state.restackSpacing.toFixed(2);
     });
-    q("pb-tod").addEventListener("change", (e) => { this.state.tod = e.target.value; });
+    q("pb-tod").addEventListener("change", (e) => { this.state.tod = resolveMoodKey(e.target.value); });
     q("pb-inspect").addEventListener("change", (e) => { this.state.inspectMode = Number(e.target.value); });
     q("pb-btn-tint").addEventListener("click", (e) => {
       this.state.debugTint = !this.state.debugTint;
@@ -256,6 +299,14 @@ export class VoxelPathBStudioController {
     q("pb-btn-gunship").addEventListener("click", (e) => {
       this.state.flyGunship = !this.state.flyGunship;
       e.target.style.borderColor = this.state.flyGunship ? "#2ee86c" : "#38bdf8";
+    });
+    q("pb-btn-cursor-light").addEventListener("click", () => {
+      this.state.cursorLight = !this.state.cursorLight;
+      this._syncCursorLightBtn();
+    });
+    q("pb-btn-dust-tilt").addEventListener("click", () => {
+      this.state.dustPreview = !this.state.dustPreview;
+      this._syncDustTiltBtn();
     });
     q("pb-btn-snap").addEventListener("click", () => this.downloadOfflineSnapshot());
     q("pb-btn-import-slices").addEventListener("click", () => {
@@ -368,17 +419,158 @@ export class VoxelPathBStudioController {
     if (fv) fv.textContent = `0/${maxF}`;
   }
 
+  _syncCursorLightBtn() {
+    const btn = this.rootEl?.querySelector("#pb-btn-cursor-light");
+    if (!btn) return;
+    const on = Boolean(this.state.cursorLight);
+    btn.textContent = on ? "Cursor Light: ON" : "Cursor Light: OFF";
+    btn.style.background = on ? "#78350f" : "#1e293b";
+    btn.style.borderColor = on ? "#f59e0b" : "#3b4656";
+    btn.style.color = on ? "#fef3c7" : "#cbd5e1";
+  }
+
+  _syncDustTiltBtn() {
+    const btn = this.rootEl?.querySelector("#pb-btn-dust-tilt");
+    if (btn) {
+      const on = Boolean(this.state.dustPreview);
+      btn.textContent = on ? "Dust/Tilt: On" : "Dust/Tilt: Off";
+      btn.style.background = on ? "#422006" : "#1e293b";
+      btn.style.borderColor = on ? "#fbbf24" : "#3b4656";
+      btn.style.color = on ? "#fef3c7" : "#cbd5e1";
+    }
+    const badge = this.rootEl?.querySelector("#pb-dust-badge");
+    if (badge) badge.hidden = !this.state.dustPreview;
+  }
+
+  _renderImmediate() {
+    if (this.active && this.renderer && this.renderer.ready) {
+      this._renderStep(0.016);
+    }
+  }
+
+  _createVoxelViewerApi() {
+    const ctrl = this;
+    return {
+      setClip(clipId) {
+        const target = String(clipId || "");
+        const clipIds = (ctrl._activeDec?.clips || []).map((c) => c.id);
+        const avail = clipIds.length > 0 ? clipIds : (ctrl.state.maxFrames > 1 ? ["all"] : []);
+        if (!avail.includes(target)) return false;
+        ctrl.state.activeClip = target;
+        ctrl.state.clipTime = 0;
+        ctrl.state.manualFrameIdx = null;
+        ctrl.state.clipPlaying = true;
+        const sel = ctrl.rootEl?.querySelector("#pb-clip-sel");
+        if (sel) sel.value = target;
+        const pbBtn = ctrl.rootEl?.querySelector("#pb-clip-play");
+        if (pbBtn) pbBtn.textContent = "Pause";
+        ctrl._renderImmediate();
+        return true;
+      },
+      seek(timeSec) {
+        ctrl.state.clipTime = Math.max(0, Number(timeSec) || 0);
+        ctrl.state.clipPlaying = false;
+        ctrl.state.manualFrameIdx = null;
+        const pbBtn = ctrl.rootEl?.querySelector("#pb-clip-play");
+        if (pbBtn) pbBtn.textContent = "Play";
+        ctrl._renderImmediate();
+        return ctrl.state.clipTime;
+      },
+      setMood(moodName) {
+        const key = resolveMoodKey(moodName);
+        ctrl.state.tod = key;
+        const sel = ctrl.rootEl?.querySelector("#pb-tod");
+        if (sel) sel.value = key;
+        ctrl._renderImmediate();
+        return key;
+      },
+      setPlaying(playing) {
+        ctrl.state.clipPlaying = Boolean(playing);
+        if (ctrl.state.clipPlaying) ctrl.state.manualFrameIdx = null;
+        const pbBtn = ctrl.rootEl?.querySelector("#pb-clip-play");
+        if (pbBtn) pbBtn.textContent = ctrl.state.clipPlaying ? "Pause" : "Play";
+        ctrl._renderImmediate();
+        return ctrl.state.clipPlaying;
+      },
+      setCursorLight(enabled, x, y, color, intensity) {
+        ctrl.state.cursorLight = Boolean(enabled);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          ctrl.state.pointerActive = true;
+          ctrl.state.cursorSx = Number(x);
+          ctrl.state.cursorSyUp = Number(y);
+        }
+        ctrl.state.cursorLightColor = (Array.isArray(color) && color.length >= 3 && color.slice(0, 3).every(Number.isFinite))
+          ? color.slice(0, 3).map((c) => Math.max(0, Math.min(1, Number(c))))
+          : null;
+        ctrl.state.cursorLightIntensity = Number.isFinite(intensity) ? Math.max(0, Number(intensity)) : null;
+        ctrl._syncCursorLightBtn();
+        ctrl._renderImmediate();
+        return ctrl.state.cursorLight;
+      },
+      triggerFire() {
+        ctrl.state.recoilT = 0.001;
+        ctrl.state.muzzleFlash = 1.0;
+        ctrl._renderImmediate();
+        return true;
+      },
+      setDustPreview(enabled) {
+        ctrl.state.dustPreview = Boolean(enabled);
+        ctrl._syncDustTiltBtn();
+        ctrl._renderImmediate();
+        return ctrl.state.dustPreview;
+      },
+      getMetrics() {
+        const clips = (ctrl._activeDec?.clips || []).map((c) => c.id);
+        const upAsset = ctrl.renderer?._uploadedAssets?.get(ctrl.assetId);
+        const partCount = upAsset?.asset?.parts?.length ?? ctrl._activeDec?.parts?.length ?? 0;
+        return {
+          assetId: ctrl.assetId,
+          clips,
+          activeClip: ctrl.state.activeClip,
+          clipTime: Number(ctrl.state.clipTime.toFixed(4)),
+          paused: !ctrl.state.clipPlaying,
+          mood: resolveMoodKey(ctrl.state.tod),
+          partCount,
+          fps: Math.round(ctrl._fps || 0),
+          cursorLight: ctrl.state.cursorLight,
+          dustPreview: ctrl.state.dustPreview,
+          muzzleFlash: Number(ctrl.state.muzzleFlash.toFixed(3)),
+        };
+      },
+      dispose() {
+        ctrl.setActive(false);
+        if (ctrl.renderer && typeof ctrl.renderer.dispose === "function") {
+          ctrl.renderer.dispose();
+        }
+        ctrl.renderer = null;
+      },
+    };
+  }
+
   async setActive(enabled) {
     this.active = Boolean(enabled);
     this.rootEl.hidden = !this.active;
     if (!this.active) {
       if (this._raf) cancelAnimationFrame(this._raf);
       this._raf = 0;
+      window.removeEventListener("message", this._onWindowMessage);
+      if (window.VoxelViewer === this._voxelViewerApi) {
+        try {
+          delete window.VoxelViewer;
+        } catch {
+          window.VoxelViewer = undefined;
+        }
+      }
       return;
     }
+    window.VoxelViewer = this._voxelViewerApi;
+    window.removeEventListener("message", this._onWindowMessage);
+    window.addEventListener("message", this._onWindowMessage);
     await this.ensureInit();
+    if (!this.active) return;
     if (this.currentVsvoxUrl) {
       await this.setVsvoxUrl(this.currentVsvoxUrl);
+      if (!this.active) return;
     } else {
       this.assetId = "demo_tank";
     }
@@ -404,6 +596,8 @@ export class VoxelPathBStudioController {
       this.canvas.height = ch;
     }
 
+    const instFps = 1.0 / Math.max(0.001, dt);
+    this._fps = this._fps ? this._fps * 0.85 + instFps * 0.15 : instFps;
     this._animT += dt;
     if (this.state.clipPlaying && this.state.maxFrames > 1) {
       this.state.clipTime += dt;
@@ -420,6 +614,22 @@ export class VoxelPathBStudioController {
       effRollDeg += Math.cos(this._animT * 2.4) * 9.0;
     }
 
+    let dustPitchDeg = 0;
+    let dustRollDeg = 0;
+    if (this.state.dustPreview) {
+      dustPitchDeg = Math.sin(this._animT * 3.8) * 3.8 + Math.sin(this._animT * 7.6) * 0.9;
+      dustRollDeg = Math.cos(this._animT * 2.7) * 3.2;
+      const dustHyp = Math.hypot(dustPitchDeg, dustRollDeg);
+      if (dustHyp > 6.5) {
+        const k = 6.5 / dustHyp;
+        dustPitchDeg *= k;
+        dustRollDeg *= k;
+      }
+      effPitchDeg += dustPitchDeg;
+      effRollDeg += dustRollDeg;
+    }
+    this._lastDustTiltDeg = this.state.dustPreview ? Math.hypot(dustPitchDeg, dustRollDeg) : 0;
+
     let recoilOff = 0;
     if (this.state.recoilT > 0) {
       this.state.recoilT += dt;
@@ -432,10 +642,15 @@ export class VoxelPathBStudioController {
     const deg = Math.PI / 180;
     const teamPal = [null, [0.18, 0.77, 0.84], [0.88, 0.22, 0.22], [0.92, 0.72, 0.16]];
     const teamRgb = teamPal[this.state.teamPreset] || [0.18, 0.77, 0.84];
+    const upAsset = this.renderer._uploadedAssets.get(this.assetId);
+    const activeAsset = upAsset?.asset || this._activeDec;
+    const parts = activeAsset?.parts || [];
+    const canDz = Number(activeAsset?.canonicalDz) || 1.0;
+    const activeAssetHeight = parts.length > 0
+      ? Math.max(...parts.map((p) => (p.gridSize?.[2] || 0) * canDz), 0)
+      : 0;
     const recoilByPart = {};
     if (recoilOff > 0) {
-      const upAsset = this.renderer._uploadedAssets.get(this.assetId);
-      const parts = upAsset?.decoded?.parts || [];
       let matched = 0;
       for (const p of parts) {
         if (p.recoil?.enabled) {
@@ -490,7 +705,47 @@ export class VoxelPathBStudioController {
       });
     }
 
-    const tod = TOD_PRESETS[this.state.tod] || TOD_PRESETS.studio;
+    const moodKey = resolveMoodKey(this.state.tod);
+    const tod = TOD_PRESETS[moodKey];
+    const pointLights = [];
+    if (this.state.cursorLight) {
+      const sinE = Math.max(0.15, Math.sin(this.state.elevRad));
+      const cosE = Math.cos(this.state.elevRad);
+      const zLight = activeAssetHeight > 0 ? Math.max(6.0, activeAssetHeight * 0.55) : 18.0;
+      const sx = this.state.pointerActive ? this.state.cursorSx : 14.0;
+      const syUp = this.state.pointerActive ? this.state.cursorSyUp : 6.0;
+      const vrY = (zLight * cosE - syUp) / sinE;
+      const col = this.state.cursorLightColor || [1.0, 0.78, 0.42];
+      const intensity = this.state.cursorLightIntensity !== null && this.state.cursorLightIntensity !== undefined
+        ? this.state.cursorLightIntensity
+        : (moodKey === "cyber-night" ? 2.1 : 1.35);
+      pointLights.push({
+        x: sx,
+        y: vrY,
+        z: zLight,
+        radius: 110,
+        r: Number(col[0]),
+        g: Number(col[1]),
+        b: Number(col[2]),
+        intensity: Number(intensity),
+        viewRelative: true,
+      });
+    }
+    if (this.state.dustPreview) {
+      const dustPulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(this._animT * 5.2));
+      pointLights.push({
+        x: Math.sin(this._animT * 2.7) * 4.0,
+        y: -12.0 + Math.cos(this._animT * 3.8) * 2.0,
+        z: 2.0,
+        radius: 42,
+        r: 0.95,
+        g: 0.72,
+        b: 0.44,
+        intensity: 0.42 + dustPulse * 0.48,
+        viewRelative: false,
+      });
+    }
+
     const tel = this.renderer.renderFrame({
       entities,
       camera: {
@@ -501,11 +756,19 @@ export class VoxelPathBStudioController {
         pixelScale: this.state.pixelScale,
         isTurning: this.state.isTurning || this.state.autoOrbit,
       },
-      lighting: tod,
+      lighting: {
+        sunAzDeg: tod.sunAzDeg,
+        sunElevDeg: tod.sunElevDeg,
+        sunColor: tod.sunColor,
+        ambientColor: tod.ambientColor,
+        shadowStrength: tod.shadowStrength,
+        hueShiftStrength: tod.hueShiftStrength,
+        pointLights,
+      },
       options: {
         groundTheme: tod.groundTheme,
         outlineMode: this.state.outlineMode,
-        bloomStrength: this.state.bloomStrength,
+        bloomStrength: tod.bloomStrength,
         shadows: true,
         socketLights: true,
         debugTint: this.state.debugTint,
@@ -553,6 +816,10 @@ export class VoxelPathBStudioController {
         c.textContent = tier ? String(tier) : "";
         c.style.color = tier ? "#0b0f14" : "transparent";
       }
+    }
+    const dustBadge = q("pb-dust-badge");
+    if (dustBadge && !dustBadge.hidden) {
+      dustBadge.textContent = `Dust/Tilt OPRT-8: ${this._lastDustTiltDeg.toFixed(1)}° / 6.5°`;
     }
   }
 
