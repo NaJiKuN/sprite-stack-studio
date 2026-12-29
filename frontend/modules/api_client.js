@@ -216,6 +216,10 @@ export function mapsValidate(payload) {
   return postV2("/api/v2/maps/validate", payload);
 }
 
+export function mapsExport2d(payload) {
+  return postV2("/api/v2/maps/export-2d", payload);
+}
+
 export function rosterBuild(payload) {
   return postV2("/api/v2/roster/build", payload);
 }
@@ -242,6 +246,10 @@ export function exportSingleHtml(payload) {
   return postV2("/api/v2/export/single-html", payload);
 }
 
+export function exportTileset(payload) {
+  return postV2("/api/v2/export/tileset", payload);
+}
+
 export const apiV2 = {
   getV2,
   postV2,
@@ -255,10 +263,12 @@ export const apiV2 = {
   validateAsset,
   mapsGenerate,
   mapsValidate,
+  mapsExport2d,
   rosterBuild,
   simProbe,
   exportSpritesheet,
   exportPathA,
   exportAseprite,
-  exportSingleHtml
+  exportSingleHtml,
+  exportTileset
 };

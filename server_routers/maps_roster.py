@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import shutil
 import uuid
 import weakref
@@ -19,10 +20,12 @@ from PIL import Image
 
 from engine import map_builder as engine_map
 from engine import roster_builder as engine_roster
+from engine import tileset_exporter as engine_tileset
 
 from .security import (
     EXPORTS_DIR,
     STUDIO_ROOT,
+    UPLOADS_DIR,
     close_uploads,
     parse_bool_field,
     parse_float_field,
@@ -30,9 +33,11 @@ from .security import (
     parse_json_field,
     parse_json_or_form,
     pil_to_data_url,
+    png_bytes_to_data_url,
     safe_rel_path,
     safe_resolve_path,
     sanitize_id,
+    zip_directory,
 )
 
 router = APIRouter(prefix="/api/v2", tags=["maps-roster"])
@@ -206,6 +211,137 @@ async def _handle_maps_validate(fields: dict[str, Any], files: dict[str, Any]) -
         return engine_map.validate_rts_map(mdata)
     except (ValueError, TypeError, KeyError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid .vsmap.json structure: {exc}") from exc
+
+
+_ALLOWED_MAP2D_MODES = frozenset(engine_tileset.SUPPORTED_MODES)
+_SAFE_RES_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _validate_godot_res_dir(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="Field 'godot_res_dir' must be a string or null")
+    s = raw.strip()
+    if not s:
+        return None
+    if "\x00" in s or "\\" in s or "\r" in s or "\n" in s or '"' in s or "'" in s:
+        raise HTTPException(status_code=400, detail="Invalid characters in 'godot_res_dir'")
+    if "://" in s:
+        if not s.startswith("res://"):
+            raise HTTPException(status_code=400, detail="Field 'godot_res_dir' only allows the 'res://' scheme")
+        rel = s[len("res://"):]
+    else:
+        rel = s
+    if not rel or rel.startswith("/") or rel.startswith("~") or ":" in rel:
+        raise HTTPException(status_code=400, detail="Field 'godot_res_dir' must be a safe 'res://' or relative path")
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        raise HTTPException(status_code=400, detail="Field 'godot_res_dir' must specify a directory path")
+    for p in parts:
+        if p in (".", "..") or ".." in p or not _SAFE_RES_SEG_RE.fullmatch(p):
+            raise HTTPException(status_code=400, detail=f"Unsafe path segment in 'godot_res_dir': {p!r}")
+    return "res://" + "/".join(parts)
+
+
+@router.post("/maps/export-2d")
+async def api_v2_maps_export_2d(request: Request) -> dict[str, Any]:
+    fields, files = await parse_json_or_form(request)
+    try:
+        raw_mode = fields.get("mode", "wang16")
+        if raw_mode is None:
+            raw_mode = "wang16"
+        if not isinstance(raw_mode, str):
+            raise HTTPException(status_code=400, detail="Field 'mode' must be a string")
+        mode = raw_mode.strip().lower()
+        if mode not in _ALLOWED_MAP2D_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid mode '{mode}'. Allowed: {sorted(_ALLOWED_MAP2D_MODES)}",
+            )
+
+        tile_vox = parse_int_field(fields.get("tile_vox"), "tile_vox", 16, min_val=8, max_val=32)
+        floors = parse_int_field(fields.get("floors"), "floors", 2, min_val=1, max_val=3)
+        elev_deg = parse_float_field(fields.get("elev_deg"), "elev_deg", 42.8, min_val=15.0, max_val=90.0)
+        assert elev_deg is not None
+        seed = parse_int_field(fields.get("seed"), "seed", 42)
+        godot_res_dir = _validate_godot_res_dir(fields.get("godot_res_dir"))
+
+        map_source: dict[str, Any] | Path
+        if fields.get("map") is not None:
+            if not isinstance(fields["map"], dict):
+                raise HTTPException(status_code=400, detail="Field 'map' must be a JSON object")
+            map_source = fields["map"]
+        elif fields.get("map_path") is not None:
+            if not isinstance(fields["map_path"], str):
+                raise HTTPException(status_code=400, detail="Field 'map_path' must be a string")
+            raw_mp = fields["map_path"].strip()
+            if not raw_mp:
+                raise HTTPException(status_code=400, detail="Provide 'map' or non-empty 'map_path'")
+            map_source = safe_resolve_path(
+                raw_mp,
+                base_dirs=(STUDIO_ROOT, EXPORTS_DIR, UPLOADS_DIR),
+                must_exist=True,
+            )
+            if not map_source.is_file():
+                raise HTTPException(status_code=400, detail=f"Map path is not a file: {map_source.name}")
+        else:
+            raise HTTPException(status_code=400, detail="Provide 'map' (vsmap/1 object) or 'map_path'")
+    finally:
+        await close_uploads(files)
+
+    uid = uuid.uuid4().hex[:8]
+    work_dir = (EXPORTS_DIR / f"v2_map2d_{uid}").resolve()
+    out_dir = work_dir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        try:
+            raw_meta = engine_tileset.export_vsmap_to_godot_2d(
+                map_source,
+                out_dir,
+                mode=mode,
+                tile_vox=tile_vox,
+                floors=floors,
+                elev_deg=elev_deg,
+                seed=seed,
+                godot_res_dir=godot_res_dir,
+            )
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=f"2D map export failed: {exc}") from exc
+
+        # Replace deleted staging directory path in .tscn with portable sibling filename
+        if godot_res_dir is None:
+            tscn_file = Path(str(raw_meta["scene_tscn"]))
+            tres_abs = str(raw_meta["tileset_tres"])
+            tres_name = Path(tres_abs).name
+            tscn_text = tscn_file.read_text(encoding="utf-8")
+            if tres_abs in tscn_text:
+                tscn_file.write_text(tscn_text.replace(f'path="{tres_abs}"', f'path="{tres_name}"'), encoding="utf-8")
+
+        preview_png_b64 = png_bytes_to_data_url(Path(str(raw_meta["preview_png"])).read_bytes())
+        layer_counts = dict(raw_meta.get("used_cells") or {})
+
+        safe_map_name = sanitize_id(str(raw_meta.get("map_name") or "map"), fallback="map")
+        zip_name = f"{safe_map_name}_{mode}_2d_{uid}.zip"
+        zip_directory(out_dir, EXPORTS_DIR / zip_name)
+
+        raw_files = dict(raw_meta.get("files") or {})
+        meta = dict(raw_meta)
+        meta["files"] = {k: Path(v).name for k, v in raw_files.items()}
+        for path_key in ("tileset_tres", "scene_tscn", "preview_png", "tileset_manifest", "manifest_json"):
+            if meta.get(path_key):
+                meta[path_key] = Path(str(meta[path_key])).name
+
+        return {
+            "ok": True,
+            "zip_filename": zip_name,
+            "zip_url": f"/api/download-export/{quote(zip_name)}",
+            "preview_png_b64": preview_png_b64,
+            "layer_counts": layer_counts,
+            "metadata": meta,
+        }
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 @router.post("/roster/build")

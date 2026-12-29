@@ -5,6 +5,7 @@
  * 2. Path A (Tight Rect + Articulated)
  * 3. Aseprite (.aseprite)
  * 4. Single-File HTML with interactive sandboxed iframe controlling `window.VoxelViewer`
+ * 5. 2D Voxel Tileset (Wang-16 / Blob-47 multi-map atlas + Godot 4.4 TileSet ZIP)
  */
 
 import {
@@ -12,9 +13,10 @@ import {
   exportPathA,
   exportAseprite,
   exportSingleHtml,
+  exportTileset,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=275";
+} from "./api_client.js?v=276";
 
 function esc(val) {
   return String(val ?? "")
@@ -60,6 +62,7 @@ export function initUniversalExportTab(container, ctx = {}) {
         <button class="seg-btn" type="button" data-exp-tab="path_a">Path A (Tight Rect + Articulated)</button>
         <button class="seg-btn" type="button" data-exp-tab="aseprite">Aseprite (.aseprite)</button>
         <button class="seg-btn" type="button" data-exp-tab="single_html">Single-File HTML</button>
+        <button class="seg-btn" type="button" data-exp-tab="tileset_2d">2D Voxel Tileset</button>
       </div>
 
       <!-- SUBTAB 1: SPRITESHEET -->
@@ -195,6 +198,84 @@ export function initUniversalExportTab(container, ctx = {}) {
         </div>
         <div class="v153-mono v153-metrics-bar" id="v153-vv-metrics" hidden>Metrics: --</div>
       </section>
+
+      <!-- SUBTAB 5: 2D VOXEL TILESET -->
+      <section class="v153-card" id="v153-exp-pane-tileset_2d" hidden>
+        <div class="v153-row v153-row-4">
+          <label class="v153-field">
+            <span>Biome</span>
+            <select id="v153-ts2d-biome" class="cad-select">
+              <option value="temperate" selected>temperate</option>
+              <option value="desert">desert</option>
+              <option value="arctic">arctic</option>
+              <option value="archipelago">archipelago</option>
+              <option value="urban_ruins">urban_ruins</option>
+            </select>
+          </label>
+          <label class="v153-field">
+            <span>Mode</span>
+            <select id="v153-ts2d-mode" class="cad-select">
+              <option value="wang16" selected>Wang 16</option>
+              <option value="blob47">Blob 47</option>
+            </select>
+          </label>
+          <label class="v153-field">
+            <span>Tile Voxel Size (8–32)</span>
+            <input id="v153-ts2d-tile-vox" class="cad-input" type="number" min="8" max="32" step="1" value="16" />
+          </label>
+          <label class="v153-field">
+            <span>Floors (1–3)</span>
+            <input id="v153-ts2d-floors" class="cad-input" type="number" min="1" max="3" step="1" value="2" />
+          </label>
+        </div>
+
+        <div class="v153-row v153-row-4">
+          <label class="v153-field">
+            <span>Elevation Preset</span>
+            <select id="v153-ts2d-elev-preset" class="cad-select">
+              <option value="42.8" selected>42.8° (SpriteStack2D)</option>
+              <option value="48.59">48.59° (4:3 16×12)</option>
+              <option value="90">90° (Top-Down)</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+          <label class="v153-field">
+            <span>Elevation Angle (°)</span>
+            <input id="v153-ts2d-elev" class="cad-input" type="number" min="15" max="90" step="0.01" value="42.8" />
+          </label>
+          <label class="v153-field">
+            <span>Angles</span>
+            <select id="v153-ts2d-angles" class="cad-select">
+              <option value="1" selected>1</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+          <label class="v153-field">
+            <span>Seed</span>
+            <input id="v153-ts2d-seed" class="cad-input" type="number" step="1" value="42" />
+          </label>
+        </div>
+
+        <div class="v153-row">
+          <label class="v153-field v153-field-grow">
+            <span>Godot res:// Dir (optional)</span>
+            <input id="v153-ts2d-godot-dir" class="cad-input" type="text" placeholder="res://assets/tilesets/temperate" />
+          </label>
+          <div class="v153-check-row v153-check-align">
+            <span class="v153-mini-lbl">Companion Maps:</span>
+            <label class="v153-check"><input type="checkbox" class="cad-check" data-ts2d-map="normal" checked /><span>normal</span></label>
+            <label class="v153-check"><input type="checkbox" class="cad-check" data-ts2d-map="depth" checked /><span>depth</span></label>
+            <label class="v153-check"><input type="checkbox" class="cad-check" data-ts2d-map="ao" checked /><span>ao</span></label>
+          </div>
+        </div>
+
+        <div class="v153-actions">
+          <button id="v153-btn-exp-ts2d" class="btn btn-primary btn-sm" type="button">Generate 2D Voxel Tileset</button>
+          <span id="v153-ts2d-status" class="v153-mono"></span>
+        </div>
+
+        <div id="v153-ts2d-result" class="v153-result-box" hidden></div>
+      </section>
     </div>
   `;
 
@@ -204,7 +285,8 @@ export function initUniversalExportTab(container, ctx = {}) {
     spritesheet: container.querySelector("#v153-exp-pane-spritesheet"),
     path_a: container.querySelector("#v153-exp-pane-path_a"),
     aseprite: container.querySelector("#v153-exp-pane-aseprite"),
-    single_html: container.querySelector("#v153-exp-pane-single_html")
+    single_html: container.querySelector("#v153-exp-pane-single_html"),
+    tileset_2d: container.querySelector("#v153-exp-pane-tileset_2d")
   };
 
   subBtns.forEach((btn) => {
@@ -540,6 +622,165 @@ export function initUniversalExportTab(container, ctx = {}) {
       notify(`Single HTML export failed: ${err.message}`, "error");
     } finally {
       btnHtml.disabled = false;
+    }
+  });
+
+  // 5. 2D Voxel Tileset (Wang-16 / Blob-47 + Godot 4.4 TileSet ZIP)
+  const ts2dElevPreset = container.querySelector("#v153-ts2d-elev-preset");
+  const ts2dElevInput = container.querySelector("#v153-ts2d-elev");
+  const btnTs2d = container.querySelector("#v153-btn-exp-ts2d");
+  const ts2dStatus = container.querySelector("#v153-ts2d-status");
+  const ts2dResult = container.querySelector("#v153-ts2d-result");
+
+  const ELEV_PRESET_VALUES = new Set(["42.8", "48.59", "90"]);
+  ts2dElevPreset.addEventListener("change", () => {
+    if (ts2dElevPreset.value !== "custom") {
+      ts2dElevInput.value = ts2dElevPreset.value;
+    }
+  });
+  ts2dElevInput.addEventListener("input", () => {
+    const raw = ts2dElevInput.value.trim();
+    const num = Number(raw);
+    const matched = Number.isFinite(num)
+      ? Array.from(ELEV_PRESET_VALUES).find((p) => Math.abs(Number(p) - num) < 0.005)
+      : null;
+    ts2dElevPreset.value = matched || "custom";
+  });
+
+  function fmtDimsPx(val) {
+    if (Array.isArray(val) && val.length >= 2) return `${esc(val[0])}×${esc(val[1])} px`;
+    if (val != null) return esc(val);
+    return "--";
+  }
+
+  let ts2dChannels = { preview: "", diffuse: "", normal: "", depth: "", ao: "" };
+  let ts2dActiveChannel = "preview";
+
+  function selectTs2dChannel(ch) {
+    const imgEl = ts2dResult.querySelector("#v153-ts2d-preview-img");
+    const tabs = ts2dResult.querySelectorAll("[data-ts2d-ch]");
+    const nextUrl = ts2dChannels[ch] || "";
+    if (!nextUrl) return;
+    ts2dActiveChannel = ch;
+    tabs.forEach((b) => b.classList.toggle("active", b.dataset.ts2dCh === ch));
+    if (imgEl) {
+      imgEl.src = nextUrl;
+      imgEl.alt = `2D Voxel Tileset (${ch})`;
+    }
+  }
+
+  btnTs2d.addEventListener("click", async () => {
+    const biome = container.querySelector("#v153-ts2d-biome").value;
+    const mode = container.querySelector("#v153-ts2d-mode").value;
+    const tile_vox = Math.round(Number(container.querySelector("#v153-ts2d-tile-vox").value));
+    const floors = Math.round(Number(container.querySelector("#v153-ts2d-floors").value));
+    const elev_deg = Number(ts2dElevInput.value);
+    const angles = Number(container.querySelector("#v153-ts2d-angles").value) || 1;
+    const seedRaw = container.querySelector("#v153-ts2d-seed").value.trim();
+    const seedParsed = seedRaw === "" ? 42 : Math.trunc(Number(seedRaw));
+    const godot_res_dir = container.querySelector("#v153-ts2d-godot-dir").value.trim();
+    const maps = Array.from(container.querySelectorAll("[data-ts2d-map]:checked")).map(
+      (el) => el.dataset.ts2dMap
+    );
+
+    if (!Number.isFinite(tile_vox) || tile_vox < 8 || tile_vox > 32) {
+      const msg = "Tile Voxel Size must be between 8 and 32.";
+      ts2dStatus.textContent = msg;
+      return notify(msg, "warn");
+    }
+    if (!Number.isFinite(floors) || floors < 1 || floors > 3) {
+      const msg = "Floors must be between 1 and 3.";
+      ts2dStatus.textContent = msg;
+      return notify(msg, "warn");
+    }
+    if (!Number.isFinite(elev_deg) || elev_deg < 15 || elev_deg > 90) {
+      const msg = "Elevation Angle must be between 15° and 90°.";
+      ts2dStatus.textContent = msg;
+      return notify(msg, "warn");
+    }
+
+    const payload = {
+      biome,
+      mode,
+      tile_vox,
+      floors,
+      elev_deg,
+      angles: angles === 4 ? 4 : 1,
+      maps,
+      seed: Number.isFinite(seedParsed) ? seedParsed : 42,
+      ...(godot_res_dir ? { godot_res_dir } : {})
+    };
+
+    btnTs2d.disabled = true;
+    ts2dStatus.textContent = "Generating tileset…";
+    try {
+      const res = await exportTileset(payload);
+      const meta = res.metadata || {};
+      const zipUrl = safeAssetUrl(res.zip_url);
+      ts2dChannels = {
+        preview: toPngDataUrl(res.preview_b64),
+        diffuse: toPngDataUrl(res.diffuse_b64),
+        normal: toPngDataUrl(res.normal_b64),
+        depth: toPngDataUrl(res.depth_b64),
+        ao: toPngDataUrl(res.ao_b64)
+      };
+
+      const channelDefs = [
+        ["preview", "Composite"],
+        ["diffuse", "Diffuse"],
+        ["normal", "Normal"],
+        ["depth", "Depth"],
+        ["ao", "AO"]
+      ];
+      ts2dActiveChannel = ts2dChannels[ts2dActiveChannel]
+        ? ts2dActiveChannel
+        : (channelDefs.find(([k]) => Boolean(ts2dChannels[k]))?.[0] || "preview");
+      const activeSrc = ts2dChannels[ts2dActiveChannel] || "";
+
+      ts2dResult.hidden = false;
+      ts2dResult.innerHTML = `
+        <div class="v153-res-row">
+          ${badgeHtml(Boolean(res.ok), "TILESET READY", "ERR")}
+          <strong>${esc(meta.biome || biome)} · ${esc(meta.mode || mode)}</strong>
+          <span class="v153-mono">${esc(res.zip_filename || "")}</span>
+          ${zipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(zipUrl)}" download>Download ZIP</a>` : ""}
+        </div>
+        <div class="v153-kv-grid">
+          <div><span>tile_size_px</span><strong>${fmtDimsPx(meta.tile_size_px)}</strong></div>
+          <div><span>atlas_cell_size_px</span><strong>${fmtDimsPx(meta.atlas_cell_size_px)}</strong></div>
+          <div><span>tile_count</span><strong>${esc(meta.tile_count ?? "--")}</strong></div>
+          <div><span>texture_origin_y</span><strong>${meta.texture_origin_y != null ? `${esc(meta.texture_origin_y)} px` : "--"}</strong></div>
+        </div>
+        <div class="seg-group seg-group-xs" id="v153-ts2d-channels" role="tablist" aria-label="Tileset Channel Preview">
+          ${channelDefs
+            .map(([key, label]) => {
+              const hasImg = Boolean(ts2dChannels[key]);
+              const activeCls = key === ts2dActiveChannel && hasImg ? " active" : "";
+              return `<button class="seg-btn${activeCls}" type="button" data-ts2d-ch="${key}"${hasImg ? "" : " disabled"}>${label}</button>`;
+            })
+            .join("")}
+        </div>
+        <div class="v153-strip-stage">
+          ${
+            activeSrc
+              ? `<img id="v153-ts2d-preview-img" class="v153-pixel-img v153-sheet-img" style="image-rendering: pixelated;" src="${esc(activeSrc)}" alt="2D Voxel Tileset (${esc(ts2dActiveChannel)})" />`
+              : `<div class="v153-empty-hint">No preview image returned.</div>`
+          }
+        </div>
+      `;
+
+      ts2dResult.querySelectorAll("[data-ts2d-ch]").forEach((btn) => {
+        btn.addEventListener("click", () => selectTs2dChannel(btn.dataset.ts2dCh));
+      });
+      ts2dStatus.textContent = `Ready (${meta.tile_count ?? "?"} tiles)`;
+      notify(`2D voxel tileset generated (${meta.biome || biome}, ${meta.mode || mode}).`, "info");
+    } catch (err) {
+      ts2dResult.hidden = false;
+      ts2dResult.innerHTML = `<div class="v153-msg-err">2D tileset export failed: ${esc(err.message)}</div>`;
+      ts2dStatus.textContent = `Error: ${err.message}`;
+      notify(`2D tileset export failed: ${err.message}`, "error");
+    } finally {
+      btnTs2d.disabled = false;
     }
   });
 

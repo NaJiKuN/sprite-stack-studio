@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import struct
 import uuid
@@ -14,7 +15,9 @@ from fastapi import APIRouter, HTTPException, Request
 
 from engine import aseprite_importer as engine_aseprite
 from engine import html_exporter as engine_html
+from engine import map_builder as engine_map
 from engine import spritesheet_exporter as engine_sheet
+from engine import tileset_exporter as engine_tileset
 
 from .security import (
     EXPORTS_DIR,
@@ -33,7 +36,78 @@ router = APIRouter(prefix="/api/v2", tags=["export-v2"])
 
 _VSVOX_DECODE_EXCS = (ValueError, EOFError, KeyError, struct.error, zlib.error)
 _ALLOWED_SHADOW_MODES = frozenset({"projected", "oval", "none"})
+_ALLOWED_TILESET_MODES = frozenset(engine_tileset.SUPPORTED_MODES)
+_ALLOWED_TILESET_MAPS = frozenset({"normal", "depth", "ao"})
+_SAFE_TILESET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_RES_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+
+
+def _validate_godot_res_dir(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="Field 'godot_res_dir' must be a string or null")
+    s = raw.strip()
+    if not s:
+        return None
+    if "\x00" in s or "\\" in s or "\r" in s or "\n" in s or '"' in s or "'" in s:
+        raise HTTPException(status_code=400, detail="Invalid characters in 'godot_res_dir'")
+    if "://" in s:
+        if not s.startswith("res://"):
+            raise HTTPException(status_code=400, detail="Field 'godot_res_dir' only allows the 'res://' scheme")
+        rel = s[len("res://"):]
+    else:
+        rel = s
+    if not rel or rel.startswith("/") or rel.startswith("~") or ":" in rel:
+        raise HTTPException(status_code=400, detail="Field 'godot_res_dir' must be a safe 'res://' or relative path")
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        raise HTTPException(status_code=400, detail="Field 'godot_res_dir' must specify a directory path")
+    for p in parts:
+        if p in (".", "..") or ".." in p or not _SAFE_RES_SEG_RE.fullmatch(p):
+            raise HTTPException(status_code=400, detail=f"Unsafe path segment in 'godot_res_dir': {p!r}")
+    return "res://" + "/".join(parts)
+
+
+def _validate_tileset_name(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="Field 'name' must be a string or null")
+    s = raw.strip()
+    if not s:
+        return None
+    if "\x00" in s or "/" in s or "\\" in s or ".." in s:
+        raise HTTPException(status_code=400, detail="Field 'name' must not contain path separators or '..'")
+    if not _SAFE_TILESET_NAME_RE.fullmatch(s) or not re.search(r"[A-Za-z0-9]", s):
+        raise HTTPException(
+            status_code=400,
+            detail="Field 'name' must be 1..64 alphanumeric, underscore, or dash characters",
+        )
+    return s
+
+
+def _validate_tileset_maps(raw: Any) -> list[str]:
+    if raw is None:
+        return ["normal", "depth", "ao"]
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="Field 'maps' must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, str):
+            raise HTTPException(status_code=400, detail=f"Field 'maps[{idx}]' must be a string")
+        m = entry.strip().lower()
+        if m not in _ALLOWED_TILESET_MAPS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid map '{m}'. Allowed: {sorted(_ALLOWED_TILESET_MAPS)}",
+            )
+        if m not in seen:
+            seen.add(m)
+            out.append(m)
+    return out
 
 
 async def _read_upload_capped(up: Any, max_bytes: int = _MAX_UPLOAD_BYTES) -> bytes:
@@ -301,3 +375,99 @@ async def api_v2_export_single_html(request: Request) -> dict[str, Any]:
     except BaseException:
         shutil.rmtree(work_dir, ignore_errors=True)
         raise
+
+
+@router.post("/export/tileset")
+async def api_v2_export_tileset(request: Request) -> dict[str, Any]:
+    fields, files = await parse_json_or_form(request)
+    try:
+        raw_biome = fields.get("biome", "temperate")
+        if raw_biome is None:
+            raw_biome = "temperate"
+        if not isinstance(raw_biome, str):
+            raise HTTPException(status_code=400, detail="Field 'biome' must be a string")
+        biome = raw_biome.strip().lower()
+        if biome not in engine_map.BIOME_CONFIGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported biome '{biome}'. Allowed: {sorted(engine_map.BIOME_CONFIGS)}",
+            )
+
+        raw_mode = fields.get("mode", "wang16")
+        if raw_mode is None:
+            raw_mode = "wang16"
+        if not isinstance(raw_mode, str):
+            raise HTTPException(status_code=400, detail="Field 'mode' must be a string")
+        mode = raw_mode.strip().lower()
+        if mode not in _ALLOWED_TILESET_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid mode '{mode}'. Allowed: {sorted(_ALLOWED_TILESET_MODES)}",
+            )
+
+        tile_vox = parse_int_field(fields.get("tile_vox"), "tile_vox", 16, min_val=8, max_val=32)
+        floors = parse_int_field(fields.get("floors"), "floors", 2, min_val=1, max_val=3)
+        elev_deg = parse_float_field(fields.get("elev_deg"), "elev_deg", 42.8, min_val=15.0, max_val=90.0)
+        assert elev_deg is not None
+        angles = parse_int_field(fields.get("angles"), "angles", 1)
+        if angles not in (1, 4):
+            raise HTTPException(status_code=400, detail=f"Field 'angles' must be 1 or 4 (got {angles})")
+        maps_list = _validate_tileset_maps(fields.get("maps"))
+        seed = parse_int_field(fields.get("seed"), "seed", 42)
+        godot_res_dir = _validate_godot_res_dir(fields.get("godot_res_dir"))
+        ts_name = _validate_tileset_name(fields.get("name"))
+    finally:
+        await close_uploads(files)
+
+    uid = uuid.uuid4().hex[:8]
+    work_dir = (EXPORTS_DIR / f"v2_tileset_{uid}").resolve()
+    out_dir = work_dir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        try:
+            raw_meta = engine_tileset.export_voxel_tileset(
+                biome=biome,
+                out_dir=out_dir,
+                mode=mode,
+                tile_vox=tile_vox,
+                floors=floors,
+                elev_deg=elev_deg,
+                angles=angles,
+                maps=maps_list,
+                seed=seed,
+                godot_res_dir=godot_res_dir,
+                name=ts_name,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Tileset export failed: {exc}") from exc
+
+        raw_files = dict(raw_meta.get("files") or {})
+        diffuse_b64 = png_bytes_to_data_url(Path(raw_files["diffuse"]).read_bytes())
+        normal_b64 = png_bytes_to_data_url(Path(raw_files["normal"]).read_bytes()) if "normal" in raw_files else None
+        depth_b64 = png_bytes_to_data_url(Path(raw_files["depth"]).read_bytes()) if "depth" in raw_files else None
+        ao_b64 = png_bytes_to_data_url(Path(raw_files["ao"]).read_bytes()) if "ao" in raw_files else None
+        preview_b64 = png_bytes_to_data_url(Path(raw_files["preview"]).read_bytes())
+
+        safe_export_name = sanitize_id(str(raw_meta.get("name") or f"{biome}_{mode}"), fallback="tileset")
+        zip_name = f"{safe_export_name}_tileset_{uid}.zip"
+        zip_directory(out_dir, EXPORTS_DIR / zip_name)
+
+        meta = dict(raw_meta)
+        meta["files"] = {k: Path(v).name for k, v in raw_files.items()}
+        for path_key in ("tileset_tres", "tileset_json"):
+            if meta.get(path_key):
+                meta[path_key] = Path(str(meta[path_key])).name
+
+        return {
+            "ok": True,
+            "zip_filename": zip_name,
+            "zip_url": f"/api/download-export/{quote(zip_name)}",
+            "diffuse_b64": diffuse_b64,
+            "normal_b64": normal_b64,
+            "depth_b64": depth_b64,
+            "ao_b64": ao_b64,
+            "preview_b64": preview_b64,
+            "metadata": meta,
+        }
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
