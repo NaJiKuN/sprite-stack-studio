@@ -14,6 +14,26 @@ from .pipeline import run_pipeline
 from .project import default_asset_overrides, load_project, merge_preset_with_overrides
 
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_safe_project_id(asset_id: str) -> str:
+    s = str(asset_id or "").strip()
+    if (
+        not s
+        or "\x00" in s
+        or "/" in s
+        or "\\" in s
+        or ".." in s
+        or ":" in s
+        or not _SAFE_ID_RE.fullmatch(s)
+    ):
+        raise ValueError(
+            f"Unsafe asset_id {asset_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..' or path separators."
+        )
+    return s
+
+
 def _safe_asset_dir(asset_id: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_\-]+", "_", str(asset_id).strip()).strip("_")
     return cleaned or "asset"
@@ -65,7 +85,11 @@ def run_batch_export(
 
         try:
             if respect_asset_overrides and proj_root is not None:
-                proj_file = proj_root / f"{asset_id}.ssproj"
+                proj_root_resolved = proj_root.resolve()
+                safe_proj_id = _validate_safe_project_id(asset_id)
+                proj_file = (proj_root_resolved / f"{safe_proj_id}.ssproj").resolve()
+                if not proj_file.is_relative_to(proj_root_resolved):
+                    raise ValueError(f"Refusing project override outside projects_dir: {asset_id!r}")
                 if proj_file.is_file():
                     proj_dict = load_project(proj_file)
                     item_preset, item_overrides = merge_preset_with_overrides(base_preset_copy, proj_dict)

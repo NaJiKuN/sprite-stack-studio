@@ -1306,6 +1306,162 @@ assert.equal(resolveRemappedSliceIdx(part, 7), 4);
         res = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"zRemapLut validation test failed:\n{res.stderr}")
 
+    def test_pass8_roster_builder_blocks_asset_id_traversal(self) -> None:
+        from engine.roster_builder import ROSTER_SCHEMA, build_faction_roster
+
+        cli_py = str(ROOT / "cli.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            out_dir = tmp_dir / "out"
+            escaped_dir = tmp_dir / "escaped"
+            mpath = tmp_dir / "roster_asset_esc.json"
+            mpath.write_text(
+                json.dumps(
+                    {
+                        "schema": ROSTER_SCHEMA,
+                        "units": [
+                            {
+                                "asset_id": "../escaped/cli_unit",
+                                "source_type": "vsvox",
+                                "source": str(SAMPLE_VSVOX),
+                                "require_team_mask": False,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep = build_faction_roster(mpath, out_dir=out_dir, force=True)
+            self.assertFalse(rep["ok"])
+            self.assertTrue(any("Unsafe asset_id" in e for e in rep["errors"]))
+            self.assertFalse(escaped_dir.exists())
+
+            proc = subprocess.run(
+                [sys.executable, "-W", "default", cli_py, "build-roster", str(mpath), "--out", str(out_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertFalse(escaped_dir.exists())
+
+    def test_pass8_roster_builder_blocks_faction_id_traversal(self) -> None:
+        from engine.roster_builder import ROSTER_SCHEMA, _emit_match_manifests, build_faction_roster
+
+        cli_py = str(ROOT / "cli.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            out_dir = tmp_dir / "out"
+            escaped_dir = tmp_dir / "escaped"
+            mpath = tmp_dir / "roster_fac_esc.json"
+            mpath.write_text(
+                json.dumps(
+                    {
+                        "schema": ROSTER_SCHEMA,
+                        "budget_mode": "match_partitioned",
+                        "factions": [{"id": "../../escaped/cli_fac", "team_color": "#ff3300"}],
+                        "units": [
+                            {
+                                "asset_id": "legit_unit",
+                                "faction": "../../escaped/cli_fac",
+                                "source_type": "vsvox",
+                                "source": str(SAMPLE_VSVOX),
+                                "require_team_mask": False,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep = build_faction_roster(mpath, out_dir=out_dir, force=True, budget_mode="match_partitioned")
+            self.assertFalse(rep["ok"])
+            self.assertTrue(any("Unsafe faction.id" in e for e in rep["errors"]))
+            self.assertTrue(any("Unsafe unit.faction" in e for e in rep["errors"]))
+            self.assertFalse(escaped_dir.exists())
+
+            proc = subprocess.run(
+                [sys.executable, "-W", "default", cli_py, "build-roster", str(mpath), "--out", str(out_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertFalse(escaped_dir.exists())
+
+            with self.assertRaises(ValueError):
+                _emit_match_manifests(out_dir, [{"id": "../../escaped/direct_fac"}], [])
+            self.assertFalse(escaped_dir.exists())
+
+    def test_pass8_ply_build_blocks_traversal_and_absolute_asset_id(self) -> None:
+        from engine.ply_dsl import build_vsvox_from_ply
+
+        base_spec = {
+            "schema": "vsply/1",
+            "asset_id": "../escape/pwn_ply",
+            "parts": [
+                {
+                    "id": "hull",
+                    "parent_id": None,
+                    "layers": [{"op": "extrude", "rect": [0, 0, 4, 4], "height": 2}],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            ply_out = tmp_dir / "ply_out"
+            abs_target = str(tmp_dir / "abs_pwn")
+            for bad_id in ("../escape/pwn_ply", abs_target, "bad\\win", "a\x00b", ".hidden"):
+                with self.subTest(asset_id=bad_id):
+                    spec = copy.deepcopy(base_spec)
+                    spec["asset_id"] = bad_id
+                    with self.assertRaises(ValueError):
+                        build_vsvox_from_ply(spec, out_dir=str(ply_out), strict=False)
+            self.assertFalse((tmp_dir / "escape").exists())
+            self.assertFalse((tmp_dir / "abs_pwn.vsvox").exists())
+            self.assertFalse((tmp_dir / "abs_pwn.vsvox.json").exists())
+
+    def test_pass8_batch_blocks_projects_dir_traversal(self) -> None:
+        from engine.batch import run_batch_export
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            proj_dir = tmp_dir / "projects"
+            outside_dir = tmp_dir / "outside"
+            out_dir = tmp_dir / "batch_out"
+            proj_dir.mkdir()
+            outside_dir.mkdir()
+            (outside_dir / "secret.ssproj").write_text(json.dumps({"asset_overrides": {}}), encoding="utf-8")
+
+            report = run_batch_export(
+                [{"asset_id": "../outside/secret", "source_path": str(tmp_dir / "missing_src")}],
+                {},
+                out_dir,
+                projects_dir=proj_dir,
+                respect_asset_overrides=True,
+                include_godot_adapter=False,
+            )
+            self.assertEqual(report["failed"], 1)
+            self.assertEqual(report["succeeded"], 0)
+            entry = report["results"][0]
+            self.assertFalse(entry["ok"])
+            self.assertFalse(entry["used_asset_overrides"])
+            self.assertIn("Unsafe asset_id", entry["error"])
+
+    def test_pass8_slice_importer_watch_blocks_traversal_asset_id(self) -> None:
+        from engine.slice_importer import _validate_safe_asset_id, watch_and_import_slices
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            dest_dir = tmp_dir / "dest"
+            for bad_id in ("../escape", "sub/name", "a\\b", ".dot", "a..b", "C:drive", "x\x00y"):
+                with self.subTest(asset_id=bad_id):
+                    with self.assertRaises(ValueError):
+                        _validate_safe_asset_id(bad_id)
+                    with self.assertRaises(ValueError):
+                        watch_and_import_slices(tmp_dir, dest_dir, bad_id, max_rebuilds=1)
+            self.assertFalse((tmp_dir / "escape.vsvox").exists())
+            self.assertFalse(dest_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

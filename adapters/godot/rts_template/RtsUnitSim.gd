@@ -863,6 +863,12 @@ func _assign_formation_targets(targets: Array[Dictionary], dest_x_q10: int, dest
 	var n: int = targets.size()
 	if n == 0:
 		return
+	var min_x: int = -flow.half_w_q10 + 16384
+	var max_x: int = flow.half_w_q10 - 16384
+	var min_y: int = -flow.half_d_q10 + 16384
+	var max_y: int = flow.half_d_q10 - 16384
+	var base_x: int = clampi(dest_x_q10, min_x, max_x)
+	var base_y: int = clampi(dest_y_q10, min_y, max_y)
 	var cols: int = maxi(1, _RtsFlowField.isqrt_i64(n - 1) + 1)
 	var spacing_q10: int = 28672
 	for i in range(n):
@@ -870,8 +876,8 @@ func _assign_formation_targets(targets: Array[Dictionary], dest_x_q10: int, dest
 		var row: int = i / cols
 		var ox: int = (col * 2 - (cols - 1)) * (spacing_q10 >> 1)
 		var oy: int = (row * 2 - ((n - 1) / cols)) * (spacing_q10 >> 1)
-		var gx: int = clampi(dest_x_q10 + ox, -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
-		var gy: int = clampi(dest_y_q10 + oy, -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
+		var gx: int = clampi(base_x + ox, min_x, max_x)
+		var gy: int = clampi(base_y + oy, min_y, max_y)
 		targets[i]["tx_q10"] = gx
 		targets[i]["ty_q10"] = gy
 		targets[i]["order_type"] = order_t
@@ -904,26 +910,30 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 			if args.size() >= 2:
 				var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
 				if not targets.is_empty():
-					_assign_formation_targets(targets, int(args[0]), int(args[1]), ORDER_MOVE)
+					var mx: int = clampi(int(args[0]), -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
+					var my: int = clampi(int(args[1]), -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
+					_assign_formation_targets(targets, mx, my, ORDER_MOVE)
 					if faction == 0:
-						move_marker_x_q10 = int(args[0])
-						move_marker_y_q10 = int(args[1])
+						move_marker_x_q10 = mx
+						move_marker_y_q10 = my
 						move_marker_ticks = 96
-						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(args[0]), "y_q10": int(args[1])})
+						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": mx, "y_q10": my})
 					ok = true
 
 		_RtsCommandJournal.CmdType.CMD_ATTACK_MOVE:
 			if args.size() >= 2:
 				var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
 				if not targets.is_empty():
-					_assign_formation_targets(targets, int(args[0]), int(args[1]), ORDER_ATTACK_MOVE)
+					var amx: int = clampi(int(args[0]), -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
+					var amy: int = clampi(int(args[1]), -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
+					_assign_formation_targets(targets, amx, amy, ORDER_ATTACK_MOVE)
 					for tu in targets:
 						tu["hold_fire"] = false
 					if faction == 0:
-						move_marker_x_q10 = int(args[0])
-						move_marker_y_q10 = int(args[1])
+						move_marker_x_q10 = amx
+						move_marker_y_q10 = amy
 						move_marker_ticks = 96
-						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(args[0]), "y_q10": int(args[1])})
+						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": amx, "y_q10": amy})
 					ok = true
 
 		_RtsCommandJournal.CmdType.CMD_PATROL:
@@ -1039,7 +1049,7 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 			if args.size() >= 1:
 				var nid: int = int(args[0])
 				var node_d: Dictionary = _find_resource_node(nid)
-				if not node_d.is_empty():
+				if not node_d.is_empty() and int(node_d.get("remaining_i64", 0)) > 0:
 					var targets: Array[Dictionary] = _collect_target_units(faction, args, 1)
 					var assigned: int = 0
 					for tu in targets:
@@ -1068,17 +1078,20 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 		_RtsCommandJournal.CmdType.CMD_CARVE_SPHERE:
 			if args.size() >= 5:
 				var uid_c: int = int(args[0])
+				var r_q10: int = int(args[4])
 				var u_c: Dictionary = _find_unit_by_uid(uid_c)
-				var eid_c: String = str(u_c["id"]) if not u_c.is_empty() else ""
-				carve_brick_sphere_q10(int(args[1]), int(args[2]), int(args[3]), int(args[4]), eid_c)
-				ok = true
+				if not u_c.is_empty() and bool(u_c["alive"]) and r_q10 > 0 and r_q10 <= 262144:
+					var eid_c: String = str(u_c["id"])
+					if not eid_c.is_empty():
+						carve_brick_sphere_q10(int(args[1]), int(args[2]), int(args[3]), r_q10, eid_c)
+						ok = true
 
 		_RtsCommandJournal.CmdType.CMD_DETONATE_BLAST:
 			if args.size() >= 4:
 				var b_layer: int = int(args[2])
 				var p0_q10: int = int(args[3])
-				if (b_layer == 0 or b_layer == 1) and p0_q10 > 0:
-					var r_cells: int = int(args[4]) if args.size() >= 5 else 6
+				var r_cells: int = int(args[4]) if args.size() >= 5 else 6
+				if (b_layer == 0 or b_layer == 1) and p0_q10 > 0 and r_cells > 0 and r_cells <= 64:
 					detonate_blast_q10(int(args[0]), int(args[1]), b_layer, p0_q10, r_cells, faction)
 					ok = true
 
@@ -1100,6 +1113,14 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 	return ok
 
 
+static func _dist_sq_le_q10(dx: int, dy: int, r: int) -> bool:
+	if r < 0 or r > 2147483647:
+		return false
+	if dx > r or dx < -r or dy > r or dy < -r:
+		return false
+	return (dx * dx + dy * dy) <= (r * r)
+
+
 func _execute_ability_q10(faction: int, caster_uid: int, req_tx_q10: int, req_ty_q10: int) -> bool:
 	var caster: Dictionary = _find_unit_by_uid(caster_uid)
 	if caster.is_empty() or not bool(caster["alive"]) or int(caster["faction"]) != faction:
@@ -1119,12 +1140,15 @@ func _execute_ability_q10(faction: int, caster_uid: int, req_tx_q10: int, req_ty
 	var tx: int = ux if (ab_range <= 0 or req_tx_q10 == -2147483647) else req_tx_q10
 	var ty: int = uy if (ab_range <= 0 or req_ty_q10 == -2147483647) else req_ty_q10
 	if ab_range > 0:
-		var dx_r: int = tx - ux; var dy_r: int = ty - uy
-		var d2_r: int = dx_r * dx_r + dy_r * dy_r
-		if d2_r > ab_range * ab_range:
+		if ab_range > 2147483647:
 			return false
+		if tx < ux - ab_range or tx > ux + ab_range or ty < uy - ab_range or ty > uy + ab_range:
+			return false
+		if not _dist_sq_le_q10(tx - ux, ty - uy, ab_range):
+			return false
+	tx = clampi(tx, -flow.half_w_q10, flow.half_w_q10)
+	ty = clampi(ty, -flow.half_d_q10, flow.half_d_q10)
 	var rad: int = maxi(1024, int(ab.get("radius_q10", 65536)))
-	var rad2: int = rad * rad
 	var dur: int = int(ab.get("duration_ticks", 180))
 	var heal_q10: int = int(ab.get("heal_q10", 0))
 
@@ -1135,31 +1159,27 @@ func _execute_ability_q10(faction: int, caster_uid: int, req_tx_q10: int, req_ty
 					continue
 				if bool(tu["is_static_building"]) and str(tu.get("role", "")) != "turret":
 					continue
-				var dx_e: int = int(tu["x_q10"]) - tx; var dy_e: int = int(tu["y_q10"]) - ty
-				if dx_e * dx_e + dy_e * dy_e <= rad2:
+				if _dist_sq_le_q10(int(tu["x_q10"]) - tx, int(tu["y_q10"]) - ty, rad):
 					tu["emp_stun_ticks"] = maxi(int(tu.get("emp_stun_ticks", 0)), dur)
 					tu["hit_flash_ticks"] = 8
 		"overcharge":
 			for tu in units:
 				if not bool(tu["alive"]) or int(tu["faction"]) != faction:
 					continue
-				var dx_o: int = int(tu["x_q10"]) - tx; var dy_o: int = int(tu["y_q10"]) - ty
-				if dx_o * dx_o + dy_o * dy_o <= rad2:
+				if _dist_sq_le_q10(int(tu["x_q10"]) - tx, int(tu["y_q10"]) - ty, rad):
 					tu["overcharge_ticks"] = maxi(int(tu.get("overcharge_ticks", 0)), dur)
 		"smoke_screen":
 			for tu in units:
 				if not bool(tu["alive"]) or int(tu["faction"]) != faction or bool(tu["is_static_building"]):
 					continue
-				var dx_s: int = int(tu["x_q10"]) - tx; var dy_s: int = int(tu["y_q10"]) - ty
-				if dx_s * dx_s + dy_s * dy_s <= rad2:
+				if _dist_sq_le_q10(int(tu["x_q10"]) - tx, int(tu["y_q10"]) - ty, rad):
 					tu["smoke_ticks"] = maxi(int(tu.get("smoke_ticks", 0)), dur)
 					tu["stealth_on"] = (int(tu["reveal_ticks"]) == 0)
 		"repair_pulse":
 			for tu in units:
 				if not bool(tu["alive"]) or int(tu["faction"]) != faction:
 					continue
-				var dx_h: int = int(tu["x_q10"]) - tx; var dy_h: int = int(tu["y_q10"]) - ty
-				if dx_h * dx_h + dy_h * dy_h <= rad2:
+				if _dist_sq_le_q10(int(tu["x_q10"]) - tx, int(tu["y_q10"]) - ty, rad):
 					tu["hp_q10"] = mini(int(tu["max_hp_q10"]), int(tu["hp_q10"]) + heal_q10)
 					tu["hp"] = float(int(tu["hp_q10"])) / float(Q10)
 		_:
@@ -1205,6 +1225,8 @@ func stamp_crater_q10(cx_q10: int, cy_q10: int, r_q10: int, depth_q10: int, rim_
 
 
 func carve_brick_sphere_q10(cx_q10: int, cy_q10: int, cz_q10: int, r_q10: int, entity_id: String = "") -> Dictionary:
+	if r_q10 <= 0 or r_q10 > 262144:
+		return {"cleared_bricks": 0, "dropped_floating": 0}
 	var res: Dictionary = flow.carve_brick_sphere_q10(cx_q10, cy_q10, cz_q10, r_q10)
 	if not entity_id.is_empty():
 		carve_history.append({

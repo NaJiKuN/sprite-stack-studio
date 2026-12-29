@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -758,6 +759,26 @@ def import_slices_to_vsvox(
     }
 
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_safe_asset_id(asset_id: str) -> str:
+    s = str(asset_id or "").strip()
+    if (
+        not s
+        or "\x00" in s
+        or "/" in s
+        or "\\" in s
+        or ".." in s
+        or ":" in s
+        or not _SAFE_ID_RE.fullmatch(s)
+    ):
+        raise ValueError(
+            f"Unsafe asset_id {asset_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..' or path separators."
+        )
+    return s
+
+
 def watch_and_import_slices(
     input_path: str | Path,
     out_dir: str | Path,
@@ -768,10 +789,14 @@ def watch_and_import_slices(
     **import_kwargs: Any,
 ) -> int:
     """Hot-reload watcher (`cli.py import-slices --watch`) rebuilding `.vsvox` + `.vsvox.json` in ~15-30 ms."""
+    asset_id = _validate_safe_asset_id(asset_id)
     src = Path(input_path)
-    dest_dir = Path(out_dir)
+    dest_dir = Path(out_dir).expanduser().resolve()
+    out_vs = (dest_dir / f"{asset_id}.vsvox").resolve()
+    out_manifest = (dest_dir / f"{asset_id}.vsvox.json").resolve()
+    if not out_vs.is_relative_to(dest_dir) or not out_manifest.is_relative_to(dest_dir):
+        raise ValueError(f"Refusing slice output outside out_dir: {asset_id!r}")
     dest_dir.mkdir(parents=True, exist_ok=True)
-    out_vs = dest_dir / f"{asset_id}.vsvox"
 
     def _snapshot_mtimes() -> dict[str, int]:
         if src.is_file():

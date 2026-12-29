@@ -33,7 +33,9 @@ const MAX_PLATFORMS := 128
 const MAX_STATIC_PROPS := 4096
 const MAX_RESOURCE_NODES := 256
 const MAX_CARVE_HISTORY := 4096
-const MAX_UNITS := 4096
+const MAX_UNITS := 512
+const MAX_JOURNAL_COMMANDS := 262144
+const MIN_CMD_BYTES := 20
 const MAX_BUILD_QUEUE := 64
 const MAX_PROJECTILES := 4096
 const MAX_BLAST_NODES := 18432 # GRID_CELLS (16384) + MAX_BRIDGES (2048)
@@ -170,6 +172,8 @@ static func decode_journal(bytes: PackedByteArray) -> Dictionary:
 	if ver != VSRJ_VERSION:
 		return {"ok": false, "error": "Unsupported VSRJ version: %d" % ver}
 	var cmd_count: int = spb.get_u32()
+	if cmd_count < 0 or cmd_count > MAX_JOURNAL_COMMANDS:
+		return {"ok": false, "error": "Invalid VSRJ command count: %d" % cmd_count}
 	var f_tick: int = spb.get_u32()
 	if f_tick < 0:
 		return {"ok": false, "error": "Invalid VSRJ final_tick: %d" % f_tick}
@@ -177,6 +181,8 @@ static func decode_journal(bytes: PackedByteArray) -> Dictionary:
 	var fnv_actual: int = _fnv1a_32_continue(fnv1a_32_bytes(bytes, 4, 12), bytes, 20, bytes.size() - 20)
 	if fnv_actual != fnv_expected:
 		return {"ok": false, "error": "VSRJ FNV-1a mismatch: expected=%d actual=%d" % [fnv_expected, fnv_actual]}
+	if cmd_count * MIN_CMD_BYTES + 8 > spb.get_available_bytes():
+		return {"ok": false, "error": "VSRJ command count exceeds buffer size: %d" % cmd_count}
 
 	var cmds: Array[Dictionary] = []
 	var max_cmd_tick: int = 0

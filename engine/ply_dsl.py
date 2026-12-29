@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from typing import Any
 
 import numpy as np
@@ -27,6 +28,25 @@ from .vsvox import write_vsvox_file, write_vsvox_manifest
 
 PLY_SCHEMA = "vsply/1"
 SUPPORTED_PLY_SCHEMAS = frozenset({PLY_SCHEMA})
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_safe_id(value: str, label: str = "asset_id") -> str:
+    s = str(value or "").strip()
+    if (
+        not s
+        or "\x00" in s
+        or "/" in s
+        or "\\" in s
+        or ".." in s
+        or ":" in s
+        or not _SAFE_ID_RE.fullmatch(s)
+    ):
+        raise ValueError(
+            f"Unsafe {label} {value!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..' or path separators."
+        )
+    return s
 
 VALID_PLY_OPS = frozenset(
     {
@@ -1547,6 +1567,9 @@ def build_vsvox_from_ply(
     if asset_id:
         bundle["asset_id"] = str(asset_id)
     aid = str(bundle["asset_id"])
+    if out_dir is not None:
+        aid = _validate_safe_id(aid, "asset_id")
+        bundle["asset_id"] = aid
     vsvox_bytes = compiled_csg_to_vsvox_bytes(
         bundle,
         ao_strength=ao_strength,
@@ -1568,8 +1591,12 @@ def build_vsvox_from_ply(
     if out_dir is not None:
         from pathlib import Path
         out_p = Path(out_dir).expanduser().resolve()
+        vs_target = (out_p / f"{aid}.vsvox").resolve()
+        manifest_target = (out_p / f"{aid}.vsvox.json").resolve()
+        if not vs_target.is_relative_to(out_p) or not manifest_target.is_relative_to(out_p):
+            raise ValueError(f"Refusing PLY output outside out_dir: {aid!r}")
         out_p.mkdir(parents=True, exist_ok=True)
-        vs_path = write_vsvox_file(out_p / f"{aid}.vsvox", vsvox_bytes)
+        vs_path = write_vsvox_file(vs_target, vsvox_bytes)
         manifest = write_vsvox_manifest(vs_path, vsvox_bytes)
         res["vsvox_path"] = str(vs_path)
         res["manifest"] = manifest
