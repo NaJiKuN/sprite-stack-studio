@@ -20,9 +20,11 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import tempfile
 import threading
 import time
@@ -2172,6 +2174,8 @@ def _build_sculta_preview_cached(
         )
     except HTTPException:
         raise
+    except (ValueError, EOFError, struct.error, OSError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid Sculta 3D bundle or mesh: {exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Sculta 3D pipeline failed: {exc}") from exc
 
@@ -2279,7 +2283,8 @@ async def api_import_sculta_bundle(request: Request) -> dict[str, Any]:
         )
         safe_stem = _sanitize_id(base_stem, fallback="sculta_upload")
         session_uid = uuid.uuid4().hex[:6]
-        asset_id = safe_stem if safe_stem.startswith("sculta_") else f"sculta_{safe_stem}_{session_uid}"
+        base_id = safe_stem if safe_stem.startswith("sculta_") else f"sculta_{safe_stem}"
+        asset_id = f"{base_id}_{session_uid}"
 
         session_dir = (SCULTA_UPLOADS_DIR / _sanitize_id(asset_id, fallback=f"sculta_{session_uid}")).resolve()
         if not _is_within(session_dir, SCULTA_UPLOADS_DIR):
@@ -2663,6 +2668,20 @@ async def api_import_slices(
     into a live cached `.vsvox` (VSVX v1 + TLV ANIM) binary for immediate Path B WebGL2 preview."""
     if not files:
         raise HTTPException(status_code=400, detail="No slice files uploaded")
+    if not math.isfinite(float(canonical_dz)) or not (0.0 < float(canonical_dz) <= 16.0):
+        raise HTTPException(status_code=400, detail="canonical_dz must be a finite number in (0.0, 16.0]")
+    if ao_strength is not None and (not math.isfinite(float(ao_strength)) or not (0.0 <= float(ao_strength) <= 2.0)):
+        raise HTTPException(status_code=400, detail="ao_strength must be a finite number in [0.0, 2.0]")
+    if slice_w is not None and not (0 <= int(slice_w) <= 512):
+        raise HTTPException(status_code=400, detail="slice_w must be an integer in [0, 512]")
+    if slice_h is not None and not (0 <= int(slice_h) <= 512):
+        raise HTTPException(status_code=400, detail="slice_h must be an integer in [0, 512]")
+    if frames is not None and not (0 <= int(frames) <= 64):
+        raise HTTPException(status_code=400, detail="frames must be an integer in [0, 64]")
+    z_order_norm = str(z_order or "").strip().lower()
+    if z_order_norm not in {"bottom-to-top", "top-to-bottom"}:
+        raise HTTPException(status_code=400, detail="z_order must be 'bottom-to-top' or 'top-to-bottom'")
+    z_order = z_order_norm
 
     with tempfile.TemporaryDirectory(prefix="vsvox_slices_") as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -2875,6 +2894,12 @@ def api_project_save(req: ProjectSaveRequest) -> dict[str, Any]:
         "pipeline_preset": _to_jsonable(req.pipeline_preset),
         "asset_overrides": _to_jsonable(req.asset_overrides),
     }
+    try:
+        json.dumps(project_dict, indent=2, ensure_ascii=False, allow_nan=False)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail="Project payload contains non-finite numbers (NaN/Inf)"
+        ) from exc
     try:
         engine_project.save_project(str(proj_path), project_dict)
     except Exception as exc:

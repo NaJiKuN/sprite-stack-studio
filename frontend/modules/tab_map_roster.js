@@ -2,7 +2,7 @@
  * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { mapsGenerate, mapsValidate, rosterBuild, simProbe, toPngDataUrl } from "./api_client.js?v=271";
+import { mapsGenerate, mapsValidate, rosterBuild, simProbe, toPngDataUrl, safeAssetUrl } from "./api_client.js?v=272";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -57,7 +57,8 @@ function esc(val) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function fmtNum(v, digits = 2) {
@@ -67,7 +68,7 @@ function fmtNum(v, digits = 2) {
 
 function badgeHtml(ok, passText = "PASS", warnText = "WARN") {
   const cls = ok ? "v153-badge v153-badge-pass" : "v153-badge v153-badge-warn";
-  return `<span class="${cls}">${ok ? passText : warnText}</span>`;
+  return `<span class="${cls}">${esc(ok ? passText : warnText)}</span>`;
 }
 
 export function initMapRosterTab(container, ctx = {}) {
@@ -241,12 +242,13 @@ export function initMapRosterTab(container, ctx = {}) {
     if (!v) return;
     const errs = Array.isArray(v.errors) ? v.errors : [];
     const warns = Array.isArray(v.warnings) ? v.warnings : [];
+    const safeDlUrl = safeAssetUrl(downloadUrl);
     mapValBox.hidden = false;
     mapValBox.innerHTML = `
       <div class="v153-res-row">
         ${badgeHtml(Boolean(v.ok) && errs.length === 0, "FAIR MAP", "ISSUES")}
         <span class="v153-mono">${esc(v.name || "map")} · ${esc(v.biome || "--")} · ${esc(v.players ?? "--")}P · ${esc(v.grid_w ?? "--")}×${esc(v.grid_d ?? "--")}</span>
-        ${downloadUrl ? `<a class="btn btn-xs btn-teal" href="${esc(downloadUrl)}" download>Download .vsmap.json</a>` : ""}
+        ${safeDlUrl ? `<a class="btn btn-xs btn-teal" href="${esc(safeDlUrl)}" download>Download .vsmap.json</a>` : ""}
       </div>
       <div class="v153-kv-grid">
         <div><span>Symmetry MAE</span><strong>${fmtNum(v.symmetry_mae_vox, 3)} vox</strong></div>
@@ -281,9 +283,10 @@ export function initMapRosterTab(container, ctx = {}) {
         cell_size
       });
       lastGeneratedMap = res.map || null;
-      if (res.preview_png_b64) {
+      const previewSrc = toPngDataUrl(res.preview_png_b64);
+      if (previewSrc) {
         mapPreviewWrap.innerHTML = `
-          <img class="v153-map-img" src="${toPngDataUrl(res.preview_png_b64)}" alt="RTS Map Preview" />
+          <img class="v153-map-img" src="${esc(previewSrc)}" alt="RTS Map Preview" />
         `;
       }
       renderMapValidation(res.validation || { ok: res.ok, name, biome, players, grid_w: grid, grid_d: grid }, res.download_url);

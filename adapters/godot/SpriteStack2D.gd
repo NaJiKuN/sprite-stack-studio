@@ -150,7 +150,7 @@ enum RenderMode {
 
 @export_enum("Off:0", "4-Neighbor:1", "8-Neighbor:2") var outline_mode: int = 0:
 	set(value):
-		outline_mode = value
+		outline_mode = clampi(value, 0, 2)
 		_mark_dirty()
 
 @export var outline_color: Color = Color(0.043, 0.055, 0.078, 1.0):

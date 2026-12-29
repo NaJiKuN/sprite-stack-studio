@@ -564,6 +564,48 @@ func _test_g25_cpu_lobby_replay() -> void:
 	_assert_true(miss_err != OK, "G25-CPU-LOBBY-REPLAY SpriteStack2D must fail when files.color PNG is missing (got %d)" % miss_err)
 	ss_miss.free()
 
+	# Pass-4 hardening regressions: RtsFlowField bounds/negative half_q10, RtsFactionDB non-dict entries, SpriteStack2D outline_mode clamp
+	var flow_chk = root_ctrl.sim.flow
+	_assert_true(flow_chk.sample_flow_q10(0, 0, 0, 16384, 0, -1, 0) == Vector2i.ZERO, "G25-CPU-LOBBY-REPLAY sample_flow_q10(faction=-1) must return ZERO")
+	_assert_true(flow_chk.sample_flow_q10(0, 0, 0, 16384, 0, 99, 0) == Vector2i.ZERO, "G25-CPU-LOBBY-REPLAY sample_flow_q10(faction=99) must return ZERO")
+	var eff_neg: int = int(flow_chk._effective_cell_cost(0, -1, 0, false, 1, 0))
+	var eff_oob: int = int(flow_chk._effective_cell_cost(0, 99, 0, false, 1, 0))
+	_assert_true(eff_neg >= 0 and eff_oob >= 0, "G25-CPU-LOBBY-REPLAY _effective_cell_cost invalid faction returned negative cost")
+	_assert_true(not flow_chk.is_build_footprint_valid_q10(0, 0, -1000), "G25-CPU-LOBBY-REPLAY is_build_footprint_valid_q10(half=-1000) must return false")
+	var valid_bx: int = 0
+	var valid_by: int = 0
+	var found_valid_cell: bool = false
+	for gy_f in range(0, int(flow_chk.cd), 4):
+		for gx_f in range(0, int(flow_chk.cw), 4):
+			var wx_f: int = int(flow_chk.cell_center_x_q10(gx_f))
+			var wy_f: int = int(flow_chk.cell_center_y_q10(gy_f))
+			if flow_chk.is_build_cell_valid_q10(wx_f, wy_f):
+				valid_bx = wx_f
+				valid_by = wy_f
+				found_valid_cell = true
+				break
+		if found_valid_cell:
+			break
+	if found_valid_cell:
+		_assert_true(not flow_chk.is_build_footprint_valid_q10(valid_bx, valid_by, -1000), "G25-CPU-LOBBY-REPLAY is_build_footprint_valid_q10 on valid cell with half=-1000 must return false")
+
+	var bad_fdb := _FactionDB.new()
+	var bad_fdb_ok: bool = bad_fdb.load_from_dict({
+		"schema": "vsfactions/1",
+		"part_rigs": {"bad": 123},
+		"clip_tables": {"bad": []},
+		"abilities": {"bad": true},
+		"factions": {"bad": "nope"},
+	})
+	_assert_true(bad_fdb_ok and not bad_fdb.part_rigs.has("bad") and not bad_fdb.clip_tables.has("bad") and not bad_fdb.abilities.has("bad") and not bad_fdb.factions.has("bad"), "G25-CPU-LOBBY-REPLAY RtsFactionDB.load_from_dict must skip non-dict entries cleanly")
+
+	var ss_clamp: Node2D = SS2DCls.new() as Node2D
+	ss_clamp.set("outline_mode", -1)
+	_assert_true(int(ss_clamp.get("outline_mode")) == 0, "G25-CPU-LOBBY-REPLAY SpriteStack2D outline_mode=-1 must clamp to 0 (got %d)" % int(ss_clamp.get("outline_mode")))
+	ss_clamp.set("outline_mode", 10)
+	_assert_true(int(ss_clamp.get("outline_mode")) == 2, "G25-CPU-LOBBY-REPLAY SpriteStack2D outline_mode=10 must clamp to 2 (got %d)" % int(ss_clamp.get("outline_mode")))
+	ss_clamp.free()
+
 	# Keyboard focus & lobby isolation: KEY_F1 while lobby visible (and KEY_L when inside live SceneTree viewport)
 	root_ctrl.lobby.open_lobby(root_ctrl.list_saved_replays())
 	if root_ctrl.lobby._tabs != null:

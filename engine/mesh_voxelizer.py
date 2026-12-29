@@ -708,7 +708,10 @@ def load_obj_meshes(
         if line.startswith("v "):
             toks = line.split()
             if len(toks) >= 4:
-                verts.append((float(toks[1]), float(toks[2]), float(toks[3])))
+                vx, vy, vz = float(toks[1]), float(toks[2]), float(toks[3])
+                if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+                    raise ValueError("OBJ contains non-finite vertex coordinate")
+                verts.append((vx, vy, vz))
         elif line.startswith(("o ", "g ")):
             name = line[2:].strip()
             if name:
@@ -737,6 +740,8 @@ def load_obj_meshes(
         return {}
 
     all_v = np.asarray(verts, dtype=np.float32)
+    if not np.all(np.isfinite(all_v)):
+        raise ValueError("OBJ contains non-finite vertex coordinate")
     out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for pname, flist in part_faces.items():
         if not flist:

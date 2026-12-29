@@ -46,6 +46,7 @@ ASE_FRAME_MAGIC = 0xF1FA
 MAX_PALETTE_SIZE = 65536
 MAX_CEL_DIM = 4096
 MAX_CEL_BYTES = 64 * 1024 * 1024
+MAX_ASE_FRAMES = 4096
 
 CHUNK_OLD_PALETTE_4 = 0x0004
 CHUNK_OLD_PALETTE_11 = 0x0011
@@ -211,17 +212,26 @@ def read_aseprite(path_or_bytes: str | Path | bytes | bytearray | memoryview) ->
     frame_durations: list[int] = []
     cels_per_frame: list[dict[int, AseCel]] = []
 
+    if int(num_frames) > MAX_ASE_FRAMES:
+        raise ValueError(f"Aseprite num_frames={int(num_frames)} exceeds cap ({MAX_ASE_FRAMES})")
+
     off = _HEADER_SIZE
     for f_idx in range(int(num_frames)):
         if off + _FRAME_HDR_SIZE > len(buf):
-            break
+            raise ValueError(
+                f"Truncated Aseprite frame header at frame {f_idx}/{int(num_frames)} (offset {off}, len {len(buf)})"
+            )
         f_bytes, f_magic, old_chunks, duration_ms, _f_res, new_chunks = struct.unpack_from(
             _FRAME_HDR_FMT, buf, off
         )
         if f_magic != ASE_FRAME_MAGIC:
             raise ValueError(f"Invalid frame {f_idx} magic 0x{f_magic:04X} at offset {off}")
+        if int(f_bytes) < _FRAME_HDR_SIZE or off + int(f_bytes) > len(buf):
+            raise ValueError(
+                f"Corrupt Aseprite frame byte length {int(f_bytes)} in frame {f_idx} at offset {off} (len {len(buf)})"
+            )
         chunk_count = int(new_chunks) if int(new_chunks) != 0 else int(old_chunks)
-        frame_end = min(len(buf), off + int(f_bytes))
+        frame_end = off + int(f_bytes)
         c_off = off + _FRAME_HDR_SIZE
         frame_durations.append(int(duration_ms))
         f_cels: dict[int, AseCel] = {}

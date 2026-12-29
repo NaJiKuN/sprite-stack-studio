@@ -42,6 +42,10 @@ def _build_default_vox_palette() -> np.ndarray:
 
 DEFAULT_VOX_PALETTE: np.ndarray = _build_default_vox_palette()
 
+MAX_VOX_EXTENT = 256
+MAX_VOX_VOLUME = 256 * 256 * 256
+MAX_VOX_CHILDREN = 4096
+
 
 def _read_vox_string(buf: memoryview, pos: int) -> tuple[str, int]:
     if pos + 4 > len(buf):
@@ -221,12 +225,18 @@ def parse_vox_file(path_or_bytes: str | Path | bytes) -> dict[str, Any]:
                         hidden_layers.add(int(layer_id))
 
             elif cid == b"nTRN":
+                if len(content) < 4:
+                    raise ValueError("Truncated VOX nTRN chunk")
                 (node_id,) = struct.unpack_from("<i", content, 0)
                 attrs, pos = _read_vox_dict(content, 4)
+                if pos + 16 > len(content):
+                    raise ValueError("Truncated VOX nTRN chunk header")
                 child_id, _reserved, layer_id, num_frames = struct.unpack_from("<iiii", content, pos)
                 pos += 16
+                if num_frames < 0 or num_frames > MAX_VOX_CHILDREN:
+                    raise ValueError(f"Invalid VOX nTRN num_frames={num_frames} (max {MAX_VOX_CHILDREN})")
                 frames: list[dict[str, str]] = []
-                for _ in range(max(0, num_frames)):
+                for _ in range(num_frames):
                     fdict, pos = _read_vox_dict(content, pos)
                     frames.append(fdict)
                 trn_nodes[int(node_id)] = {
@@ -238,13 +248,20 @@ def parse_vox_file(path_or_bytes: str | Path | bytes) -> dict[str, Any]:
                 child_ids.add(int(child_id))
 
             elif cid == b"nGRP":
+                if len(content) < 4:
+                    raise ValueError("Truncated VOX nGRP chunk")
                 (node_id,) = struct.unpack_from("<i", content, 0)
                 attrs, pos = _read_vox_dict(content, 4)
+                if pos + 4 > len(content):
+                    raise ValueError("Truncated VOX nGRP child count")
                 (num_children,) = struct.unpack_from("<i", content, pos)
                 pos += 4
-                children_list = list(
-                    struct.unpack_from(f"<{max(0, num_children)}i", content, pos)
-                )
+                remaining = len(content) - pos
+                if num_children < 0 or num_children > MAX_VOX_CHILDREN or num_children * 4 > remaining:
+                    raise ValueError(
+                        f"Invalid VOX nGRP num_children={num_children} (max {MAX_VOX_CHILDREN}, remaining={remaining}B)"
+                    )
+                children_list = list(struct.unpack_from(f"<{num_children}i", content, pos))
                 grp_nodes[int(node_id)] = {
                     "attrs": attrs,
                     "children": [int(c) for c in children_list],
@@ -252,12 +269,23 @@ def parse_vox_file(path_or_bytes: str | Path | bytes) -> dict[str, Any]:
                 child_ids.update(int(c) for c in children_list)
 
             elif cid == b"nSHP":
+                if len(content) < 4:
+                    raise ValueError("Truncated VOX nSHP chunk")
                 (node_id,) = struct.unpack_from("<i", content, 0)
                 attrs, pos = _read_vox_dict(content, 4)
+                if pos + 4 > len(content):
+                    raise ValueError("Truncated VOX nSHP model count")
                 (num_models,) = struct.unpack_from("<i", content, pos)
                 pos += 4
+                remaining = len(content) - pos
+                if num_models < 0 or num_models > MAX_VOX_CHILDREN or num_models * 8 > remaining:
+                    raise ValueError(
+                        f"Invalid VOX nSHP num_models={num_models} (max {MAX_VOX_CHILDREN}, remaining={remaining}B)"
+                    )
                 shp_models: list[tuple[int, dict[str, str]]] = []
-                for _ in range(max(0, num_models)):
+                for _ in range(num_models):
+                    if pos + 4 > len(content):
+                        raise ValueError("Truncated VOX nSHP model id")
                     (mid,) = struct.unpack_from("<i", content, pos)
                     pos += 4
                     mattrs, pos = _read_vox_dict(content, pos)
@@ -370,12 +398,16 @@ def parse_vox_file(path_or_bytes: str | Path | bytes) -> dict[str, Any]:
     all_xyz = np.concatenate(world_coords_list, axis=0)
     all_cidx = np.concatenate(world_cidx_list, axis=0)
 
-    x_min, y_min, z_min = all_xyz.min(axis=0).tolist()
-    x_max, y_max, z_max = all_xyz.max(axis=0).tolist()
+    x_min, y_min, z_min = (int(v) for v in all_xyz.min(axis=0).tolist())
+    x_max, y_max, z_max = (int(v) for v in all_xyz.max(axis=0).tolist())
 
-    W = int(x_max - x_min + 1)
-    D = int(y_max - y_min + 1)
-    Z = int(z_max - z_min + 1)
+    W = x_max - x_min + 1
+    D = y_max - y_min + 1
+    Z = z_max - z_min + 1
+    if W <= 0 or D <= 0 or Z <= 0 or max(W, D, Z) > MAX_VOX_EXTENT or (W * D * Z) > MAX_VOX_VOLUME:
+        raise ValueError(
+            f"VOX assembled scene bounds exceed cap ({W}x{D}x{Z}, max {MAX_VOX_EXTENT} per axis)"
+        )
 
     zz = all_xyz[:, 2] - int(z_min)
     yy = int(y_max) - all_xyz[:, 1]

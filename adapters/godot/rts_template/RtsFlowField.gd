@@ -583,7 +583,9 @@ func is_build_cell_valid_q10(cx_q10: int, cy_q10: int) -> bool:
 
 
 func is_build_footprint_valid_q10(cx_q10: int, cy_q10: int, half_q10: int) -> bool:
-	var h: int = maxi(0, half_q10)
+	if half_q10 < 0:
+		return false
+	var h: int = half_q10
 	if cx_q10 - h < -half_w_q10 or cx_q10 + h >= half_w_q10 or cy_q10 - h < -half_d_q10 or cy_q10 + h >= half_d_q10:
 		return false
 	var gx0: int = world_to_cell_x(cx_q10 - h)
@@ -1748,14 +1750,15 @@ func _effective_cell_cost(cidx: int, faction: int, domain: int, use_stealth: boo
 		if slope_ok_u8[cidx] == 0 and wet_cell_u8[cidx] == 0:
 			return COST_BLOCKED
 		return COST_BASE
+	var valid_f: bool = faction >= 0 and faction < num_factions and faction < explored_mask.size() and faction < faction_intel_u16.size() and faction < cell_flow_u8.size()
 	var bc: int = int(base_cost_l0[cidx])
 	if bc >= COST_BLOCKED:
 		# Respect FOW: enemy dynamic buildings in unexplored shroud don't magically block pathing!
-		if (brick_solid_mask_u16[cidx] & 0x03) != 0 and explored_mask[faction][cidx] == 0 and slope_ok_u8[cidx] != 0 and pier_blocked_u8[cidx] == 0 and wet_cell_u8[cidx] == 0:
+		if valid_f and (brick_solid_mask_u16[cidx] & 0x03) != 0 and explored_mask[faction][cidx] == 0 and slope_ok_u8[cidx] != 0 and pier_blocked_u8[cidx] == 0 and wet_cell_u8[cidx] == 0:
 			bc = COST_BASE
 		else:
 			return COST_BLOCKED
-	var intel: int = faction_intel_u16[faction][cidx]
+	var intel: int = faction_intel_u16[faction][cidx] if valid_f else 0
 	var conceal_q4: int = intel & 15
 	var conf_q4: int = (intel >> 4) & 15
 	var hazard_u8: int = (intel >> 8) & 255
@@ -1766,7 +1769,7 @@ func _effective_cell_cost(cidx: int, faction: int, domain: int, use_stealth: boo
 		var cost_cbo: int = mini(96, (hazard_u8 * (1024 + (conf_q4 << 5))) >> 12)
 		eff += cost_cbo
 	# Q10-ACL Anisotropic Counter-Flow Lane cost (`cell_flow_u8[faction]`, bias +8!)
-	var packed_fl: int = int(cell_flow_u8[faction][cidx])
+	var packed_fl: int = int(cell_flow_u8[faction][cidx]) if valid_f else 0x88
 	if packed_fl != 0x88 and (dir_x != 0 or dir_y != 0):
 		var fvx: int = (packed_fl & 15) - 8
 		var fvy: int = ((packed_fl >> 4) & 15) - 8
@@ -1933,6 +1936,8 @@ func sample_flow_q10(
 	x_q10: int, y_q10: int, layer: int, goal_x_q10: int, goal_y_q10: int,
 	faction: int, domain: int, use_stealth: bool = false
 ) -> Vector2i:
+	if faction < 0 or faction >= num_factions or faction >= cell_flow_u8.size():
+		return Vector2i.ZERO
 	var dx_g: int = goal_x_q10 - x_q10
 	var dy_g: int = goal_y_q10 - y_q10
 	if domain == DOMAIN_AIR:
