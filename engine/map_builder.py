@@ -148,11 +148,23 @@ BIOME_CONFIGS: dict[str, dict[str, Any]] = {
 }
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
 def float_to_q10(x: float) -> int:
     """Exact half-away-from-zero quantization matching GDScript `int(round(x * 1024.0))`."""
+    if isinstance(x, bool) or not math.isfinite(x):
+        raise ValueError(f"float_to_q10 requires a finite number, got {x!r}")
     if x == 0.0:
         return 0
-    return int(math.copysign(math.floor(abs(x * float(Q10_SCALE)) + 0.5), x))
+    scaled = float(x) * float(Q10_SCALE)
+    if not math.isfinite(scaled):
+        raise ValueError(f"float_to_q10 overflow while scaling {x!r}")
+    q = int(math.copysign(math.floor(abs(scaled) + 0.5), x))
+    if q < _INT64_MIN or q > _INT64_MAX:
+        raise ValueError(f"float_to_q10 result {q} out of signed int64 range for {x!r}")
+    return q
 
 
 def rfc1950_max_zlib_bytes(expected_raw_bytes: int) -> int:

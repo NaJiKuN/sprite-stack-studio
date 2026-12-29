@@ -737,6 +737,20 @@ export class VoxelGLRenderer {
 
     this.shaderBaseUrl = options.shaderBaseUrl || "/runtime/shaders";
     this.ready = false;
+    this._disposed = false;
+    this._contextLost = false;
+    this._onContextLost = (e) => {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      this._contextLost = true;
+      this.ready = false;
+    };
+    this._onContextRestored = () => {
+      this._contextLost = false;
+    };
+    if (this.canvas && typeof this.canvas.addEventListener === "function") {
+      this.canvas.addEventListener("webglcontextlost", this._onContextLost);
+      this.canvas.addEventListener("webglcontextrestored", this._onContextRestored);
+    }
 
     this.atlasLRU = new BucketedAtlasLRU({
       maxPages: options.maxAtlasPages || 4,
@@ -1362,12 +1376,91 @@ export class VoxelGLRenderer {
   }
 
   /**
+   * Release all GPU resources and detach context lifecycle listeners (idempotent).
+   */
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this.ready = false;
+    if (this.canvas && typeof this.canvas.removeEventListener === "function") {
+      this.canvas.removeEventListener("webglcontextlost", this._onContextLost);
+      this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored);
+    }
+    const gl = this.gl;
+    const canDelete = Boolean(gl && (typeof gl.isContextLost !== "function" || !gl.isContextLost()));
+    if (canDelete) {
+      for (const assetId of Array.from(this._uploadedAssets.keys())) {
+        this.unregisterAsset(assetId);
+      }
+      if (this.atlasLRU) {
+        for (const page of this.atlasLRU.pages || []) {
+          this._destroyImpostorAtlasPage(page.gpuHandle);
+          page.gpuHandle = null;
+        }
+        this.atlasLRU.pages = [];
+        if (this.atlasLRU._byKey && typeof this.atlasLRU._byKey.clear === "function") this.atlasLRU._byKey.clear();
+      }
+      if (this.shadowAtlasLRU) {
+        for (const page of this.shadowAtlasLRU.pages || []) {
+          this._destroyShadowAtlasPage(page.gpuHandle);
+          page.gpuHandle = null;
+        }
+        this.shadowAtlasLRU.pages = [];
+        if (this.shadowAtlasLRU._byKey && typeof this.shadowAtlasLRU._byKey.clear === "function") this.shadowAtlasLRU._byKey.clear();
+      }
+      if (this._artFbo) {
+        gl.deleteFramebuffer(this._artFbo.fbo);
+        gl.deleteTexture(this._artFbo.colorTex);
+        gl.deleteTexture(this._artFbo.emissiveTex);
+        gl.deleteTexture(this._artFbo.entityIdTex);
+        gl.deleteTexture(this._artFbo.depthTex);
+      }
+      if (this._outlineFbo) {
+        gl.deleteFramebuffer(this._outlineFbo.fbo);
+        gl.deleteTexture(this._outlineFbo.tex);
+      }
+      if (this._shadowFbo) {
+        gl.deleteFramebuffer(this._shadowFbo.fbo);
+        gl.deleteTexture(this._shadowFbo.tex);
+      }
+      for (const b of this._bloomFbos || []) {
+        gl.deleteFramebuffer(b.fbo);
+        gl.deleteTexture(b.tex);
+      }
+      if (this._oklabTex) gl.deleteTexture(this._oklabTex);
+      for (const vao of Object.values(this._vaos || {})) {
+        if (vao) gl.deleteVertexArray(vao);
+      }
+      for (const buf of Object.values(this._buffers || {})) {
+        if (buf) gl.deleteBuffer(buf);
+      }
+      for (const prog of Object.values(this._programs || {})) {
+        if (prog) gl.deleteProgram(prog);
+      }
+    }
+    this._uploadedAssets.clear();
+    this._artFbo = null;
+    this._outlineFbo = null;
+    this._shadowFbo = null;
+    this._bloomFbos = [];
+    this._oklabTex = null;
+    this._vaos = {};
+    this._buffers = {};
+    this._programs = {};
+    if (this.handback && typeof this.handback.clear === "function") this.handback.clear();
+    if (this.iconMelt && typeof this.iconMelt.reset === "function") this.iconMelt.reset();
+    this.gl = null;
+  }
+
+  /**
    * Render a complete frame of mixed entities (`Path B` Dual-Mode GPU Pipeline).
    *
    * @param {object} scene `{ entities, camera, lighting, options, dtSec }`
    */
   renderFrame(scene) {
-    if (!this.ready) return this.telemetry;
+    if (this._disposed || !this.ready || !this.gl || this._contextLost || (typeof this.gl.isContextLost === "function" && this.gl.isContextLost())) {
+      return this.telemetry;
+    }
     const gl = this.gl;
     const cam = scene.camera || {};
     const lighting = scene.lighting || {};
@@ -2014,7 +2107,7 @@ export class VoxelGLRenderer {
    */
   captureOfflineImpostorSnapshot(assetId, { facings = 16, elevDeg = 42.8 } = {}) {
     const upAsset = this._uploadedAssets.get(assetId);
-    if (!upAsset || !this.ready) return null;
+    if (this._disposed || !upAsset || !this.ready || !this.gl || this._contextLost || (typeof this.gl.isContextLost === "function" && this.gl.isContextLost())) return null;
     const gl = this.gl;
     const elevRad = (elevDeg * Math.PI) / 180;
     const sinE = Math.sin(elevRad), cosE = Math.cos(elevRad);

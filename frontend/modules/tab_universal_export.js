@@ -14,7 +14,7 @@ import {
   exportSingleHtml,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=272";
+} from "./api_client.js?v=273";
 
 function esc(val) {
   return String(val ?? "")

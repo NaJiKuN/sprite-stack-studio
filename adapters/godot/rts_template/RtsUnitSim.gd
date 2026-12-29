@@ -883,7 +883,9 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 	if flow == null:
 		return false
 	ensure_faction_db()
-	var faction: int = clampi(int(cmd.get("faction", 0)), 0, maxi(1, num_factions - 1))
+	var faction: int = int(cmd.get("faction", 0))
+	if faction < 0 or faction >= num_factions:
+		return false
 	var arch: String = get_faction_archetype(faction)
 	var ctype: int = int(cmd.get("cmd_type", 0))
 	var raw_args = cmd.get("args", PackedInt64Array())
@@ -894,7 +896,190 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 		for v in (raw_args as Array):
 			args.append(int(v))
 
-	if record_to_journal and journal != null and not replay_mode:
+	var ok: bool = false
+	match ctype:
+		_RtsCommandJournal.CmdType.CMD_MOVE:
+			if args.size() >= 2:
+				var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
+				if not targets.is_empty():
+					_assign_formation_targets(targets, int(args[0]), int(args[1]), ORDER_MOVE)
+					if faction == 0:
+						move_marker_x_q10 = int(args[0])
+						move_marker_y_q10 = int(args[1])
+						move_marker_ticks = 96
+						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(args[0]), "y_q10": int(args[1])})
+					ok = true
+
+		_RtsCommandJournal.CmdType.CMD_ATTACK_MOVE:
+			if args.size() >= 2:
+				var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
+				if not targets.is_empty():
+					_assign_formation_targets(targets, int(args[0]), int(args[1]), ORDER_ATTACK_MOVE)
+					for tu in targets:
+						tu["hold_fire"] = false
+					if faction == 0:
+						move_marker_x_q10 = int(args[0])
+						move_marker_y_q10 = int(args[1])
+						move_marker_ticks = 96
+						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(args[0]), "y_q10": int(args[1])})
+					ok = true
+
+		_RtsCommandJournal.CmdType.CMD_PATROL:
+			if args.size() >= 2:
+				var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
+				if not targets.is_empty():
+					var bx: int = clampi(int(args[0]), -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
+					var by: int = clampi(int(args[1]), -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
+					for tu in targets:
+						tu["order_type"] = ORDER_PATROL
+						tu["patrol_ax_q10"] = int(tu["x_q10"])
+						tu["patrol_ay_q10"] = int(tu["y_q10"])
+						tu["patrol_bx_q10"] = bx
+						tu["patrol_by_q10"] = by
+						tu["patrol_leg"] = 0
+						tu["tx_q10"] = bx
+						tu["ty_q10"] = by
+						tu["order_tx_q10"] = bx
+						tu["order_ty_q10"] = by
+						tu["harvest_target_id"] = -1
+						tu["settle_ticks"] = 0
+					if faction == 0:
+						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": bx, "y_q10": by})
+					ok = true
+
+		_RtsCommandJournal.CmdType.CMD_STOP:
+			var targets: Array[Dictionary] = _collect_target_units(faction, args, 0)
+			if not targets.is_empty():
+				for tu in targets:
+					tu["order_type"] = ORDER_NONE
+					tu["tx_q10"] = int(tu["x_q10"])
+					tu["ty_q10"] = int(tu["y_q10"])
+					tu["vx_q10"] = 0
+					tu["vy_q10"] = 0
+					tu["harvest_target_id"] = -1
+					tu["settle_ticks"] = 0
+				if faction == 0:
+					pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(targets[0]["x_q10"]), "y_q10": int(targets[0]["y_q10"])})
+				ok = true
+
+		_RtsCommandJournal.CmdType.CMD_HOLD_FIRE:
+			if args.size() >= 1:
+				var flag_v: int = int(args[0])
+				var targets: Array[Dictionary] = _collect_target_units(faction, args, 1)
+				if not targets.is_empty():
+					for tu in targets:
+						tu["hold_fire"] = (not bool(tu.get("hold_fire", false))) if flag_v < 0 else (flag_v != 0)
+					if faction == 0:
+						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(targets[0]["x_q10"]), "y_q10": int(targets[0]["y_q10"])})
+					ok = true
+
+		_RtsCommandJournal.CmdType.CMD_SET_RALLY:
+			if args.size() >= 3:
+				var fac_u: Dictionary = _find_unit_by_uid(int(args[0]))
+				if not fac_u.is_empty() and bool(fac_u["alive"]) and int(fac_u["faction"]) == faction and bool(fac_u["is_static_building"]):
+					fac_u["rally_x_q10"] = clampi(int(args[1]), -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
+					fac_u["rally_y_q10"] = clampi(int(args[2]), -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
+					if faction == 0:
+						pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(fac_u["rally_x_q10"]), "y_q10": int(fac_u["rally_y_q10"])})
+					ok = true
+
+		_RtsCommandJournal.CmdType.CMD_QUEUE_UNIT:
+			if args.size() >= 2:
+				var fac_u: Dictionary = _find_unit_by_uid(int(args[0]))
+				var ucode: int = int(args[1])
+				if not fac_u.is_empty() and bool(fac_u["alive"]) and int(fac_u["faction"]) == faction and bool(fac_u["is_static_building"]) and str(fac_u.get("role", "factory")) == "factory":
+					var spec_c: Dictionary = faction_db.get_unit_spec_by_code(arch, ucode)
+					if not spec_c.is_empty() and has_faction_prereqs(faction, spec_c.get("prereq_tags", [])):
+						var bq: Array = fac_u["build_queue"]
+						var cost: int = int(spec_c["cost_i64"])
+						if bq.size() < MAX_BUILD_QUEUE and int(credits_i64[faction]) >= cost:
+							credits_i64[faction] -= cost
+							bq.append(str(spec_c["spec_id"]))
+							if faction == 0:
+								pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(fac_u["x_q10"]), "y_q10": int(fac_u["y_q10"])})
+							ok = true
+
+		_RtsCommandJournal.CmdType.CMD_CANCEL_QUEUE:
+			if args.size() >= 2:
+				var fac_u: Dictionary = _find_unit_by_uid(int(args[0]))
+				if not fac_u.is_empty() and bool(fac_u["alive"]) and int(fac_u["faction"]) == faction and bool(fac_u["is_static_building"]):
+					var bq: Array = fac_u["build_queue"]
+					if not bq.is_empty():
+						var slot: int = int(args[1])
+						if slot < 0:
+							slot = bq.size() - 1
+						if slot >= 0 and slot < bq.size():
+							var sid_c: String = str(bq[slot])
+							var c_spec: Dictionary = faction_db.get_spec_by_id(arch, sid_c)
+							credits_i64[faction] += int(c_spec.get("cost_i64", 0))
+							bq.remove_at(slot)
+							if slot == 0:
+								fac_u["build_progress_ticks"] = 0
+							if faction == 0:
+								pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(fac_u["x_q10"]), "y_q10": int(fac_u["y_q10"])})
+							ok = true
+
+		_RtsCommandJournal.CmdType.CMD_PLACE_BUILDING:
+			if args.size() >= 3:
+				var bcode: int = int(args[0])
+				var bspec: Dictionary = faction_db.get_building_spec_by_code(arch, bcode)
+				if not bspec.is_empty() and has_faction_prereqs(faction, bspec.get("prereq_tags", [])):
+					var bcost: int = int(bspec["cost_i64"])
+					var cx_q10: int = int(args[1]); var cy_q10: int = int(args[2])
+					var fp_half: int = int(bspec.get("footprint_half_q10", 40960))
+					if int(credits_i64[faction]) >= bcost and is_build_footprint_valid_q10(cx_q10, cy_q10, fp_half):
+						var placed_uid: int = place_building_q10(str(bspec["spec_id"]), cx_q10, cy_q10, faction)
+						if placed_uid >= 0:
+							credits_i64[faction] -= bcost
+							ok = true
+
+		_RtsCommandJournal.CmdType.CMD_HARVEST:
+			if args.size() >= 1:
+				var nid: int = int(args[0])
+				var node_d: Dictionary = _find_resource_node(nid)
+				if not node_d.is_empty():
+					var targets: Array[Dictionary] = _collect_target_units(faction, args, 1)
+					if not targets.is_empty():
+						for tu in targets:
+							if int(tu["domain"]) == _RtsFlowField.DOMAIN_AIR:
+								continue
+							tu["order_type"] = ORDER_HARVEST
+							tu["harvest_target_id"] = nid
+							tu["tx_q10"] = int(node_d["x_q10"])
+							tu["ty_q10"] = int(node_d["y_q10"])
+							tu["settle_ticks"] = 0
+						if faction == 0:
+							pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(node_d["x_q10"]), "y_q10": int(node_d["y_q10"])})
+						ok = true
+
+		_RtsCommandJournal.CmdType.CMD_STAMP_CRATER:
+			if args.size() >= 4:
+				var rim: int = int(args[4]) if args.size() >= 5 else 1536
+				stamp_crater_q10(int(args[0]), int(args[1]), int(args[2]), int(args[3]), rim, faction)
+				ok = true
+
+		_RtsCommandJournal.CmdType.CMD_CARVE_SPHERE:
+			if args.size() >= 5:
+				var uid_c: int = int(args[0])
+				var u_c: Dictionary = _find_unit_by_uid(uid_c)
+				var eid_c: String = str(u_c["id"]) if not u_c.is_empty() else ""
+				carve_brick_sphere_q10(int(args[1]), int(args[2]), int(args[3]), int(args[4]), eid_c)
+				ok = true
+
+		_RtsCommandJournal.CmdType.CMD_DETONATE_BLAST:
+			if args.size() >= 4:
+				var r_cells: int = int(args[4]) if args.size() >= 5 else 6
+				detonate_blast_q10(int(args[0]), int(args[1]), int(args[2]), int(args[3]), r_cells, faction)
+				ok = true
+
+		_RtsCommandJournal.CmdType.CMD_USE_ABILITY:
+			if args.size() >= 1:
+				var caster_uid: int = int(args[0])
+				var tx_ab: int = int(args[1]) if args.size() >= 2 else -2147483647
+				var ty_ab: int = int(args[2]) if args.size() >= 3 else -2147483647
+				ok = _execute_ability_q10(faction, caster_uid, tx_ab, ty_ab)
+
+	if ok and record_to_journal and journal != null and not replay_mode:
 		var rec_tick: int = sim_tick if _in_fixed_tick else (sim_tick + 1)
 		journal.record({
 			"tick": rec_tick,
@@ -902,228 +1087,7 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 			"cmd_type": ctype,
 			"args": args,
 		})
-
-	match ctype:
-		_RtsCommandJournal.CmdType.CMD_MOVE:
-			if args.size() < 2:
-				return false
-			var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
-			if targets.is_empty():
-				return false
-			_assign_formation_targets(targets, int(args[0]), int(args[1]), ORDER_MOVE)
-			if faction == 0:
-				move_marker_x_q10 = int(args[0])
-				move_marker_y_q10 = int(args[1])
-				move_marker_ticks = 96
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(args[0]), "y_q10": int(args[1])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_ATTACK_MOVE:
-			if args.size() < 2:
-				return false
-			var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
-			if targets.is_empty():
-				return false
-			_assign_formation_targets(targets, int(args[0]), int(args[1]), ORDER_ATTACK_MOVE)
-			for tu in targets:
-				tu["hold_fire"] = false
-			if faction == 0:
-				move_marker_x_q10 = int(args[0])
-				move_marker_y_q10 = int(args[1])
-				move_marker_ticks = 96
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(args[0]), "y_q10": int(args[1])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_PATROL:
-			if args.size() < 2:
-				return false
-			var targets: Array[Dictionary] = _collect_target_units(faction, args, 2)
-			if targets.is_empty():
-				return false
-			var bx: int = clampi(int(args[0]), -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
-			var by: int = clampi(int(args[1]), -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
-			for tu in targets:
-				tu["order_type"] = ORDER_PATROL
-				tu["patrol_ax_q10"] = int(tu["x_q10"])
-				tu["patrol_ay_q10"] = int(tu["y_q10"])
-				tu["patrol_bx_q10"] = bx
-				tu["patrol_by_q10"] = by
-				tu["patrol_leg"] = 0
-				tu["tx_q10"] = bx
-				tu["ty_q10"] = by
-				tu["order_tx_q10"] = bx
-				tu["order_ty_q10"] = by
-				tu["harvest_target_id"] = -1
-				tu["settle_ticks"] = 0
-			if faction == 0:
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": bx, "y_q10": by})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_STOP:
-			var targets: Array[Dictionary] = _collect_target_units(faction, args, 0)
-			if targets.is_empty():
-				return false
-			for tu in targets:
-				tu["order_type"] = ORDER_NONE
-				tu["tx_q10"] = int(tu["x_q10"])
-				tu["ty_q10"] = int(tu["y_q10"])
-				tu["vx_q10"] = 0
-				tu["vy_q10"] = 0
-				tu["harvest_target_id"] = -1
-				tu["settle_ticks"] = 0
-			if faction == 0:
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(targets[0]["x_q10"]), "y_q10": int(targets[0]["y_q10"])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_HOLD_FIRE:
-			if args.size() < 1:
-				return false
-			var flag_v: int = int(args[0])
-			var targets: Array[Dictionary] = _collect_target_units(faction, args, 1)
-			if targets.is_empty():
-				return false
-			for tu in targets:
-				tu["hold_fire"] = (not bool(tu.get("hold_fire", false))) if flag_v < 0 else (flag_v != 0)
-			if faction == 0:
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(targets[0]["x_q10"]), "y_q10": int(targets[0]["y_q10"])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_SET_RALLY:
-			if args.size() < 3:
-				return false
-			var fac_u: Dictionary = _find_unit_by_uid(int(args[0]))
-			if fac_u.is_empty() or not bool(fac_u["alive"]) or int(fac_u["faction"]) != faction or not bool(fac_u["is_static_building"]):
-				return false
-			fac_u["rally_x_q10"] = clampi(int(args[1]), -flow.half_w_q10 + 16384, flow.half_w_q10 - 16384)
-			fac_u["rally_y_q10"] = clampi(int(args[2]), -flow.half_d_q10 + 16384, flow.half_d_q10 - 16384)
-			if faction == 0:
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(fac_u["rally_x_q10"]), "y_q10": int(fac_u["rally_y_q10"])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_QUEUE_UNIT:
-			if args.size() < 2:
-				return false
-			var fac_u: Dictionary = _find_unit_by_uid(int(args[0]))
-			var ucode: int = int(args[1])
-			if fac_u.is_empty() or not bool(fac_u["alive"]) or int(fac_u["faction"]) != faction or not bool(fac_u["is_static_building"]):
-				return false
-			if str(fac_u.get("role", "factory")) != "factory":
-				return false
-			var spec_c: Dictionary = faction_db.get_unit_spec_by_code(arch, ucode)
-			if spec_c.is_empty():
-				return false
-			if not has_faction_prereqs(faction, spec_c.get("prereq_tags", [])):
-				return false
-			var bq: Array = fac_u["build_queue"]
-			if bq.size() >= MAX_BUILD_QUEUE:
-				return false
-			var cost: int = int(spec_c["cost_i64"])
-			if int(credits_i64[faction]) < cost:
-				return false
-			credits_i64[faction] -= cost
-			bq.append(str(spec_c["spec_id"]))
-			if faction == 0:
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(fac_u["x_q10"]), "y_q10": int(fac_u["y_q10"])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_CANCEL_QUEUE:
-			if args.size() < 2:
-				return false
-			var fac_u: Dictionary = _find_unit_by_uid(int(args[0]))
-			if fac_u.is_empty() or not bool(fac_u["alive"]) or int(fac_u["faction"]) != faction or not bool(fac_u["is_static_building"]):
-				return false
-			var bq: Array = fac_u["build_queue"]
-			if bq.is_empty():
-				return false
-			var slot: int = int(args[1])
-			if slot < 0:
-				slot = bq.size() - 1
-			if slot < 0 or slot >= bq.size():
-				return false
-			var sid_c: String = str(bq[slot])
-			var c_spec: Dictionary = faction_db.get_spec_by_id(arch, sid_c)
-			credits_i64[faction] += int(c_spec.get("cost_i64", 0))
-			bq.remove_at(slot)
-			if slot == 0:
-				fac_u["build_progress_ticks"] = 0
-			if faction == 0:
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(fac_u["x_q10"]), "y_q10": int(fac_u["y_q10"])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_PLACE_BUILDING:
-			if args.size() < 3:
-				return false
-			var bcode: int = int(args[0])
-			var bspec: Dictionary = faction_db.get_building_spec_by_code(arch, bcode)
-			if bspec.is_empty():
-				return false
-			if not has_faction_prereqs(faction, bspec.get("prereq_tags", [])):
-				return false
-			var bcost: int = int(bspec["cost_i64"])
-			var cx_q10: int = int(args[1]); var cy_q10: int = int(args[2])
-			var fp_half: int = int(bspec.get("footprint_half_q10", 40960))
-			if int(credits_i64[faction]) < bcost or not is_build_footprint_valid_q10(cx_q10, cy_q10, fp_half):
-				return false
-			var placed_uid: int = place_building_q10(str(bspec["spec_id"]), cx_q10, cy_q10, faction)
-			if placed_uid < 0:
-				return false
-			credits_i64[faction] -= bcost
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_HARVEST:
-			if args.size() < 1:
-				return false
-			var nid: int = int(args[0])
-			var node_d: Dictionary = _find_resource_node(nid)
-			if node_d.is_empty():
-				return false
-			var targets: Array[Dictionary] = _collect_target_units(faction, args, 1)
-			if targets.is_empty():
-				return false
-			for tu in targets:
-				if int(tu["domain"]) == _RtsFlowField.DOMAIN_AIR:
-					continue
-				tu["order_type"] = ORDER_HARVEST
-				tu["harvest_target_id"] = nid
-				tu["tx_q10"] = int(node_d["x_q10"])
-				tu["ty_q10"] = int(node_d["y_q10"])
-				tu["settle_ticks"] = 0
-			if faction == 0:
-				pending_audio_events.append({"kind": "ui", "faction": faction, "x_q10": int(node_d["x_q10"]), "y_q10": int(node_d["y_q10"])})
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_STAMP_CRATER:
-			if args.size() < 4:
-				return false
-			var rim: int = int(args[4]) if args.size() >= 5 else 1536
-			stamp_crater_q10(int(args[0]), int(args[1]), int(args[2]), int(args[3]), rim, faction)
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_CARVE_SPHERE:
-			if args.size() < 5:
-				return false
-			var uid_c: int = int(args[0])
-			var u_c: Dictionary = _find_unit_by_uid(uid_c)
-			var eid_c: String = str(u_c["id"]) if not u_c.is_empty() else ""
-			carve_brick_sphere_q10(int(args[1]), int(args[2]), int(args[3]), int(args[4]), eid_c)
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_DETONATE_BLAST:
-			if args.size() < 4:
-				return false
-			var r_cells: int = int(args[4]) if args.size() >= 5 else 6
-			detonate_blast_q10(int(args[0]), int(args[1]), int(args[2]), int(args[3]), r_cells, faction)
-			return true
-
-		_RtsCommandJournal.CmdType.CMD_USE_ABILITY:
-			if args.size() < 1:
-				return false
-			var caster_uid: int = int(args[0])
-			var tx_ab: int = int(args[1]) if args.size() >= 2 else -2147483647
-			var ty_ab: int = int(args[2]) if args.size() >= 3 else -2147483647
-			return _execute_ability_q10(faction, caster_uid, tx_ab, ty_ab)
-
-	return false
+	return ok
 
 
 func _execute_ability_q10(faction: int, caster_uid: int, req_tx_q10: int, req_ty_q10: int) -> bool:

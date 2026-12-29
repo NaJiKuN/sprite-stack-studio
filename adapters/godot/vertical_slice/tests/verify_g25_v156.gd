@@ -641,10 +641,11 @@ func _test_g25_cpu_lobby_replay() -> void:
 	root_ctrl._panning = true
 	if root_ctrl.hud != null:
 		root_ctrl.hud.show_box_select = true
+		root_ctrl.hud._mm_dragging = true
 	root_ctrl.toggle_lobby()
 	_assert_true(root_ctrl.lobby.visible, "G25-CPU-LOBBY-REPLAY toggle_lobby() did not open lobby")
 	_assert_true((not root_ctrl._dragging_box) and (not root_ctrl._panning), "G25-CPU-LOBBY-REPLAY toggle_lobby() opening must reset _dragging_box and _panning")
-	_assert_true(root_ctrl.hud == null or not root_ctrl.hud.show_box_select, "G25-CPU-LOBBY-REPLAY toggle_lobby() opening must clear hud.show_box_select")
+	_assert_true(root_ctrl.hud == null or ((not root_ctrl.hud.show_box_select) and (not root_ctrl.hud._mm_dragging)), "G25-CPU-LOBBY-REPLAY toggle_lobby() opening must clear hud.show_box_select and hud._mm_dragging")
 	if root_ctrl.lobby._tabs != null:
 		root_ctrl.lobby._tabs.current_tab = 1
 	root_ctrl.debug_overlay.clear_layers()
@@ -665,12 +666,24 @@ func _test_g25_cpu_lobby_replay() -> void:
 	root_ctrl.toggle_lobby()
 	_assert_true(not root_ctrl.lobby.visible, "G25-CPU-LOBBY-REPLAY toggle_lobby() did not close lobby")
 
-	# Pass-5 (c) Live commands & F5 blocked during sim.replay_mode, camera zoom kept, F9 clears replay_mode
-	var snap_before_rep: PackedByteArray = root_ctrl._last_snapshot_bytes.duplicate()
-	var jour_before_rep: PackedByteArray = root_ctrl._last_journal_bytes.duplicate()
-	_assert_true(not snap_before_rep.is_empty(), "G25-CPU-LOBBY-REPLAY expected non-empty _last_snapshot_bytes before replay check")
+	# Pass-5 (c) & Pass-6: rebuild_match_rig clears stale snapshot/journal, play_saved_replay resets drags,
+	# live commands & F5 blocked during replay, F9 safe no-op when empty, replay completion badge & ESC exit.
+	var pre_save: Dictionary = root_ctrl.save_snapshot_and_journal()
+	_assert_true(bool(pre_save.get("ok", false)) and not root_ctrl._last_snapshot_bytes.is_empty(), "G25-CPU-LOBBY-REPLAY expected non-empty _last_snapshot_bytes after save_snapshot_and_journal")
+	root_ctrl._build_mode = true
+	root_ctrl._dragging_box = true
+	root_ctrl._panning = true
+	root_ctrl._pending_order_mode = "attack_move"
+	if root_ctrl.hud != null:
+		root_ctrl.hud._mm_dragging = true
+		root_ctrl.hud.show_box_select = true
 	var rep_p5: Dictionary = root_ctrl.play_saved_replay("g25_replay_check")
 	_assert_true(bool(rep_p5.get("ok", false)) and bool(root_ctrl.sim.replay_mode), "G25-CPU-LOBBY-REPLAY failed to enter replay_mode for pass-5 check")
+	_assert_true(root_ctrl._last_snapshot_bytes.is_empty() and root_ctrl._last_journal_bytes.is_empty(), "G25-CPU-LOBBY-REPLAY rebuild_match_rig() must clear stale _last_snapshot_bytes and _last_journal_bytes")
+	_assert_true((not root_ctrl._build_mode) and (not root_ctrl._dragging_box) and (not root_ctrl._panning) and root_ctrl._pending_order_mode.is_empty(), "G25-CPU-LOBBY-REPLAY play_saved_replay() must reset build/drag/pan/order state")
+	_assert_true(root_ctrl.hud == null or ((not root_ctrl.hud._mm_dragging) and (not root_ctrl.hud.show_box_select)), "G25-CPU-LOBBY-REPLAY play_saved_replay() must clear hud drag/box flags")
+	var snap_before_rep: PackedByteArray = root_ctrl._last_snapshot_bytes.duplicate()
+	var jour_before_rep: PackedByteArray = root_ctrl._last_journal_bytes.duplicate()
 	for _p5t in range(10):
 		root_ctrl.sim.step_fixed_tick()
 	for u_sel in root_ctrl.sim.units:
@@ -691,8 +704,8 @@ func _test_g25_cpu_lobby_replay() -> void:
 		root_ctrl.hud.build_mode_toggled.emit(true)
 	_assert_true(not root_ctrl._build_mode and root_ctrl._pending_order_mode.is_empty(), "G25-CPU-LOBBY-REPLAY HUD callbacks enabled build/order mode during replay")
 
-	# Hotkeys (A/P/S/H/Q/B/F5) blocked during replay
-	for kc in [KEY_A, KEY_P, KEY_S, KEY_H, KEY_Q, KEY_B, KEY_F5]:
+	# Hotkeys (A/P/S/H/Q/B/F5/F9) blocked/no-op during replay
+	for kc in [KEY_A, KEY_P, KEY_S, KEY_H, KEY_Q, KEY_B, KEY_F5, KEY_F9]:
 		var ev_k := InputEventKey.new()
 		ev_k.keycode = kc
 		ev_k.pressed = true
@@ -729,13 +742,73 @@ func _test_g25_cpu_lobby_replay() -> void:
 	root_ctrl._unhandled_input(ev_wu)
 	_assert_true(float(root_ctrl._cam_zoom) > p5_zoom_before, "G25-CPU-LOBBY-REPLAY camera wheel zoom blocked during replay")
 
-	# F9 restores live snapshot AND clears sim.replay_mode back to false
-	var ev_f9 := InputEventKey.new()
-	ev_f9.keycode = KEY_F9
-	ev_f9.pressed = true
-	root_ctrl._unhandled_input(ev_f9)
-	_assert_true(not bool(root_ctrl.sim.replay_mode), "G25-CPU-LOBBY-REPLAY KEY_F9/restore_snapshot_bytes() failed to clear sim.replay_mode")
-	_assert_true(int(root_ctrl.sim.sim_tick) == expected_tick and root_ctrl.sim.compute_sim_lockstep_hash() == expected_hash, "G25-CPU-LOBBY-REPLAY KEY_F9 restored wrong state (tick=%d hash=%d)" % [int(root_ctrl.sim.sim_tick), root_ctrl.sim.compute_sim_lockstep_hash()])
+	# Replay completion badge & KEY_ESCAPE cleanly exits replay_mode
+	while int(root_ctrl.sim.sim_tick) < int(root_ctrl._replay_target_tick):
+		root_ctrl.sim.step_fixed_tick()
+	if root_ctrl.hud != null:
+		root_ctrl.hud.update_hud_state(root_ctrl.sim, root_ctrl.autopilot_enabled, root_ctrl._replay_target_tick)
+		var empty_items: Array[Dictionary] = []
+		root_ctrl.hud.update_hud_units(empty_items, root_ctrl.sim.get_victory_state())
+		_assert_true(root_ctrl.hud._status_label.text.begins_with("[REPLAY COMPLETE "), "G25-CPU-LOBBY-REPLAY HUD missing REPLAY COMPLETE badge at target tick (got '%s')" % root_ctrl.hud._status_label.text)
+	var ev_esc := InputEventKey.new()
+	ev_esc.keycode = KEY_ESCAPE
+	ev_esc.pressed = true
+	root_ctrl._unhandled_input(ev_esc)
+	_assert_true(not bool(root_ctrl.sim.replay_mode), "G25-CPU-LOBBY-REPLAY KEY_ESCAPE failed to exit replay_mode")
+	_assert_true(int(root_ctrl._replay_target_tick) == 0 and root_ctrl._pending_order_mode.is_empty(), "G25-CPU-LOBBY-REPLAY KEY_ESCAPE did not reset _replay_target_tick/_pending_order_mode")
+	if root_ctrl.hud != null:
+		_assert_true(not root_ctrl.hud._status_label.text.begins_with("[REPLAY"), "G25-CPU-LOBBY-REPLAY HUD retained REPLAY badge after KEY_ESCAPE (got '%s')" % root_ctrl.hud._status_label.text)
+
+	# Pass-6 (a)-(b) apply_command rejects out-of-range factions & never records rejected commands to journal
+	var c0_pre: int = int(root_ctrl.sim.credits_i64[0])
+	var c1_pre: int = int(root_ctrl.sim.credits_i64[1])
+	var j_pre: int = root_ctrl.sim.journal.commands.size()
+	var fac_uid_p6: int = -1
+	for u_p6 in root_ctrl.sim.units:
+		if bool(u_p6["alive"]) and int(u_p6["faction"]) == 0 and bool(u_p6["is_static_building"]) and str(u_p6.get("role", "")) == "factory":
+			fac_uid_p6 = int(u_p6["uid"])
+			break
+	var bad_cmds: Array[Dictionary] = [
+		_Journal.make_command(root_ctrl.sim.sim_tick + 1, -1, _Journal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([fac_uid_p6, 0])),
+		_Journal.make_command(root_ctrl.sim.sim_tick + 1, 99, _Journal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([fac_uid_p6, 0])),
+		_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([999999, 0])),
+		_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_QUEUE_UNIT, PackedInt64Array([fac_uid_p6, 999])),
+		_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_PLACE_BUILDING, PackedInt64Array([999, 0, 0])),
+		_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, 9999, PackedInt64Array([0])),
+	]
+	for bcmd in bad_cmds:
+		var ok_bad: bool = root_ctrl.sim.apply_command(bcmd, true)
+		_assert_true(not ok_bad, "G25-CPU-LOBBY-REPLAY apply_command accepted invalid cmd: %s" % str(bcmd))
+	_assert_true(root_ctrl.sim.journal.commands.size() == j_pre, "G25-CPU-LOBBY-REPLAY rejected commands polluted journal (delta=%d)" % (root_ctrl.sim.journal.commands.size() - j_pre))
+	_assert_true(int(root_ctrl.sim.credits_i64[0]) == c0_pre and int(root_ctrl.sim.credits_i64[1]) == c1_pre, "G25-CPU-LOBBY-REPLAY rejected faction commands mutated credits")
+
+	# Pass-6 (d) Path-A NaN/INF scale guards & SpriteStackBatch2D.outline_mode clamp
+	var ss_nan: Node2D = SS2DCls.new() as Node2D
+	ss_nan.set("pixel_scale", NAN)
+	_assert_true(is_finite(float(ss_nan.get("pixel_scale"))) and float(ss_nan.get("pixel_scale")) == 2.0, "G25-CPU-LOBBY-REPLAY SpriteStack2D pixel_scale=NAN not guarded")
+	ss_nan.set("pixel_scale", INF)
+	_assert_true(is_finite(float(ss_nan.get("pixel_scale"))) and float(ss_nan.get("pixel_scale")) == 2.0, "G25-CPU-LOBBY-REPLAY SpriteStack2D pixel_scale=INF not guarded")
+	ss_nan.set("z_scale", NAN)
+	_assert_true(is_finite(float(ss_nan.get("z_scale"))) and float(ss_nan.get("z_scale")) == 1.0, "G25-CPU-LOBBY-REPLAY SpriteStack2D z_scale=NAN not guarded")
+	ss_nan.set("z_scale", -INF)
+	_assert_true(is_finite(float(ss_nan.get("z_scale"))) and float(ss_nan.get("z_scale")) == 1.0, "G25-CPU-LOBBY-REPLAY SpriteStack2D z_scale=-INF not guarded")
+	ss_nan.free()
+
+	var AC2DCls: GDScript = load("res://SpriteStackAngleCache2D.gd") as GDScript
+	var ac_nan: Node2D = AC2DCls.new() as Node2D
+	ac_nan.set("z_scale", NAN)
+	_assert_true(is_finite(float(ac_nan.get("z_scale"))) and float(ac_nan.get("z_scale")) == 1.0, "G25-CPU-LOBBY-REPLAY SpriteStackAngleCache2D z_scale=NAN not guarded")
+	ac_nan.set("z_scale", INF)
+	_assert_true(is_finite(float(ac_nan.get("z_scale"))) and float(ac_nan.get("z_scale")) == 1.0, "G25-CPU-LOBBY-REPLAY SpriteStackAngleCache2D z_scale=INF not guarded")
+	ac_nan.free()
+
+	var BatchCls: GDScript = load("res://SpriteStackBatch2D.gd") as GDScript
+	var sb_clamp: Node2D = BatchCls.new() as Node2D
+	sb_clamp.set("outline_mode", -5)
+	_assert_true(int(sb_clamp.get("outline_mode")) == 0, "G25-CPU-LOBBY-REPLAY SpriteStackBatch2D outline_mode=-5 must clamp to 0 (got %d)" % int(sb_clamp.get("outline_mode")))
+	sb_clamp.set("outline_mode", 99)
+	_assert_true(int(sb_clamp.get("outline_mode")) == 2, "G25-CPU-LOBBY-REPLAY SpriteStackBatch2D outline_mode=99 must clamp to 2 (got %d)" % int(sb_clamp.get("outline_mode")))
+	sb_clamp.free()
 
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)

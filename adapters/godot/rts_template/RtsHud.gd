@@ -308,6 +308,8 @@ func _format_status_text(match_state: String) -> String:
 	else:
 		base = "VoxelStack RTS (v1.5.6) | LMB: Pick/Box | RMB: Move | A/P/S/H: Orders | Q: Ability | B: Build | L: Lobby | F5/F9: Save/Load | F8: Autopilot"
 	if _mm_replay_mode:
+		if _mm_replay_target > 0 and _mm_replay_tick >= _mm_replay_target:
+			return "[REPLAY COMPLETE T=%d/%d — ESC/L] %s" % [_mm_replay_tick, _mm_replay_target, base]
 		return "[REPLAY T=%d/%d] %s" % [_mm_replay_tick, _mm_replay_target, base]
 	return base
 

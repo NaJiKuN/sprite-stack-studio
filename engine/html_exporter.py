@@ -361,14 +361,23 @@ function decodeRleFrames(b64, W, D, Z, frameCount) {{
   for (let fi = 0; fi < frameCount; fi++) {{
     const slices = [];
     for (let z = 0; z < Z; z++) {{
+      if (off + 2 > bytes.length) {{
+        throw new Error(`Truncated RLE stream at frame ${{fi}} slice ${{z}} (offset ${{off}}, length ${{bytes.length}})`);
+      }}
       const runCount = bytes[off] | (bytes[off + 1] << 8);
       off += 2;
+      if (off + runCount * 4 > bytes.length) {{
+        throw new Error(`Truncated RLE runs at frame ${{fi}} slice ${{z}} (need ${{off + runCount * 4}}, length ${{bytes.length}})`);
+      }}
       const sl = new Uint8Array(W * D);
       for (let r = 0; r < runCount; r++) {{
         const y = bytes[off++];
         const x0 = bytes[off++];
         const len = bytes[off++];
         const col = bytes[off++];
+        if (y >= D || x0 + len > W) {{
+          throw new Error(`RLE run out of bounds at frame ${{fi}} slice ${{z}}: y=${{y}}, x0=${{x0}}, len=${{len}} (dims ${{W}}x${{D}})`);
+        }}
         const rowOff = y * W;
         for (let k = 0; k < len; k++) sl[rowOff + x0 + k] = col;
       }}
@@ -544,7 +553,19 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
   const lightBtn = document.getElementById("vx-light");
   const metaEl = document.getElementById("vx-meta");
 
-  const frames = decodeRleFrames(__VS_DATA.rleB64, __VS_DATA.w, __VS_DATA.d, __VS_DATA.z, __VS_DATA.frameCount);
+  let frames;
+  try {{
+    frames = decodeRleFrames(__VS_DATA.rleB64, __VS_DATA.w, __VS_DATA.d, __VS_DATA.z, __VS_DATA.frameCount);
+  }} catch (err) {{
+    const msg = err && err.message ? err.message : String(err);
+    metaEl.textContent = `Viewer error: ${{msg}}`;
+    const banner = document.createElement("div");
+    banner.setAttribute("role", "alert");
+    banner.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(13,16,22,0.94);color:#fca5a5;font:13px/1.5 ui-monospace,Consolas,monospace;text-align:center;";
+    banner.textContent = `Failed to initialize Canvas2D viewer: ${{msg}}`;
+    document.body.appendChild(banner);
+    return;
+  }}
   const turntable = createTurntableCache(frames, __VS_DATA, __VS_TURNTABLE_STEPS, Math.max(72, __VS_TURNTABLE_STEPS * 2));
   const clipList = __VS_DATA.clips || [{{ id: "default", start: 0, count: 1, fps: 8, loop: true }}];
 
@@ -559,6 +580,11 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     elevRad: (__VS_DATA.defaultElevDeg * Math.PI) / 180,
     pixelScale: 4,
     cursorLight: true,
+    cursorLightX: 0,
+    cursorLightY: 0,
+    cursorLightColor: null,
+    cursorLightIntensity: null,
+    pointerActive: false,
     partCount: __VS_DATA.partCount,
     fps: 0,
     lastSpanCount: 0,
@@ -566,6 +592,8 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     lastX: 0,
     lastY: 0
   }};
+  let disposed = false;
+  let rafId = null;
 
   clipSel.innerHTML = "";
   for (const cid of state.clips) {{
@@ -642,10 +670,37 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     }},
     setCursorLight(enabled, x, y, color, intensity) {{
       state.cursorLight = Boolean(enabled);
+      if (Number.isFinite(x) && Number.isFinite(y)) {{
+        state.pointerActive = true;
+        state.cursorLightX = Number(x);
+        state.cursorLightY = Number(y);
+      }}
+      state.cursorLightColor = (Array.isArray(color) && color.length >= 3 && color.slice(0, 3).every(Number.isFinite))
+        ? color.slice(0, 3).map((c) => Math.max(0, Math.min(1, Number(c))))
+        : null;
+      state.cursorLightIntensity = Number.isFinite(intensity) ? Math.max(0, Number(intensity)) : null;
       lightBtn.classList.toggle("on", state.cursorLight);
       lightBtn.textContent = state.cursorLight ? "Rim Light: ON" : "Rim Light: OFF";
       renderOnce();
       return state.cursorLight;
+    }},
+    dispose() {{
+      if (disposed) return;
+      disposed = true;
+      if (rafId !== null) {{
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }}
+      window.removeEventListener("resize", resizeCanvas);
+      window.removeEventListener("message", onMessage);
+      clipSel.removeEventListener("change", onClipChange);
+      moodSel.removeEventListener("change", onMoodChange);
+      lightBtn.removeEventListener("click", onLightClick);
+      canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerup", onPointerUp);
+      canvas.removeEventListener("pointercancel", onPointerUp);
+      canvas.removeEventListener("wheel", onWheel);
     }},
     getMetrics() {{
       const st = turntable.stats();
@@ -668,7 +723,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     }}
   }};
 
-  window.addEventListener("message", (ev) => {{
+  const onMessage = (ev) => {{
     const msg = ev && ev.data;
     if (!msg || msg.type !== "voxel-viewer:command") return;
     if (msg.action === "setClip") window.VoxelViewer.setClip(msg.value);
@@ -678,39 +733,53 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
     }}
-  }});
-
-  clipSel.addEventListener("change", (e) => window.VoxelViewer.setClip(e.target.value));
-  moodSel.addEventListener("change", (e) => window.VoxelViewer.setMood(e.target.value));
-  lightBtn.addEventListener("click", () => {{
+  }};
+  const onClipChange = (e) => window.VoxelViewer.setClip(e.target.value);
+  const onMoodChange = (e) => window.VoxelViewer.setMood(e.target.value);
+  const onLightClick = () => {{
     state.cursorLight = !state.cursorLight;
     lightBtn.classList.toggle("on", state.cursorLight);
     lightBtn.textContent = state.cursorLight ? "Rim Light: ON" : "Rim Light: OFF";
     renderOnce();
-  }});
-
-  canvas.addEventListener("pointerdown", (e) => {{
+  }};
+  const onPointerDown = (e) => {{
     state.dragging = true;
     state.lastX = e.clientX;
     state.lastY = e.clientY;
     canvas.setPointerCapture(e.pointerId);
-  }});
-  canvas.addEventListener("pointermove", (e) => {{
+  }};
+  const onPointerMove = (e) => {{
     if (!state.dragging) return;
     state.camYawRad += (e.clientX - state.lastX) * 0.015;
     state.elevRad = Math.max(0.32, Math.min(1.40, state.elevRad + (e.clientY - state.lastY) * 0.008));
     state.lastX = e.clientX;
     state.lastY = e.clientY;
-  }});
-  canvas.addEventListener("pointerup", () => {{ state.dragging = false; }});
-  canvas.addEventListener("wheel", (e) => {{
+  }};
+  const onPointerUp = (e) => {{
+    state.dragging = false;
+    if (e && e.pointerId !== undefined && typeof canvas.hasPointerCapture === "function" && canvas.hasPointerCapture(e.pointerId)) {{
+      canvas.releasePointerCapture(e.pointerId);
+    }}
+  }};
+  const onWheel = (e) => {{
     e.preventDefault();
     state.pixelScale = Math.max(1, Math.min(8, state.pixelScale + (e.deltaY < 0 ? 1 : -1)));
-  }}, {{ passive: false }});
+  }};
+
+  window.addEventListener("message", onMessage);
+  clipSel.addEventListener("change", onClipChange);
+  moodSel.addEventListener("change", onMoodChange);
+  lightBtn.addEventListener("click", onLightClick);
+  canvas.addEventListener("pointerdown", onPointerDown);
+  canvas.addEventListener("pointermove", onPointerMove);
+  canvas.addEventListener("pointerup", onPointerUp);
+  canvas.addEventListener("pointercancel", onPointerUp);
+  canvas.addEventListener("wheel", onWheel, {{ passive: false }});
 
   let prevMs = performance.now();
   let fpsAccum = 0, fpsFrames = 0;
   function tick(nowMs) {{
+    if (disposed) return;
     const dt = Math.min(0.1, Math.max(0.001, (nowMs - prevMs) * 0.001));
     prevMs = nowMs;
     if (!state.paused) state.clipTime += dt;
@@ -724,10 +793,10 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
       metaEl.textContent = `${{state.partCount}} parts · Canvas2D · ${{st.cachedAngles}}/${{st.turntableSteps}} angles · ${{Math.round(state.fps)}} fps`;
     }}
     renderOnce();
-    requestAnimationFrame(tick);
+    rafId = requestAnimationFrame(tick);
   }}
   renderOnce();
-  requestAnimationFrame(tick);
+  rafId = requestAnimationFrame(tick);
 }})();
 """
     safe_script = _escape_script_close(js_runtime)
@@ -895,16 +964,37 @@ function _decodeB64ToBytes(b64) {{
     lastY: 0,
   }};
 
-  const renderer = new VoxelGLRenderer(canvas, {{ maxBakeCellsPerFrame: 12, maxBakeMsPerFrame: 2.0 }});
-  await renderer.init({{
-    dda: __VS_SHADERS.dda,
-    impostor: __VS_SHADERS.impostor,
-    post: __VS_SHADERS.post,
-  }});
+  const showViewerError = (err) => {{
+    const msg = err && err.message ? err.message : String(err);
+    metaEl.textContent = `Viewer error: ${{msg}}`;
+    const banner = document.createElement("div");
+    banner.setAttribute("role", "alert");
+    banner.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(13,16,22,0.94);color:#fca5a5;font:13px/1.5 ui-monospace,Consolas,monospace;text-align:center;";
+    banner.textContent = `Failed to initialize WebGL2 viewer: ${{msg}}`;
+    document.body.appendChild(banner);
+  }};
 
-  const bytes = _decodeB64ToBytes(__VS_VSVOX_B64);
-  const decoded = await decodeVsvox(bytes);
-  renderer.registerAsset(state.assetId, decoded);
+  let renderer;
+  let decoded;
+  try {{
+    renderer = new VoxelGLRenderer(canvas, {{ maxBakeCellsPerFrame: 12, maxBakeMsPerFrame: 2.0 }});
+    await renderer.init({{
+      dda: __VS_SHADERS.dda,
+      impostor: __VS_SHADERS.impostor,
+      post: __VS_SHADERS.post,
+    }});
+
+    const bytes = _decodeB64ToBytes(__VS_VSVOX_B64);
+    decoded = await decodeVsvox(bytes);
+    renderer.registerAsset(state.assetId, decoded);
+  }} catch (err) {{
+    if (renderer && typeof renderer.dispose === "function") renderer.dispose();
+    showViewerError(err);
+    return;
+  }}
+  let disposed = false;
+  let contextLost = false;
+  let rafId = null;
   state.partCount = Array.isArray(decoded.parts) ? decoded.parts.length : 0;
 
   const rawClips = Array.isArray(decoded.clips) && decoded.clips.length > 0
@@ -934,6 +1024,7 @@ function _decodeB64ToBytes(b64) {{
   resizeCanvas();
 
   function renderOnce(dtSec) {{
+    if (disposed || contextLost || !renderer) return;
     resizeCanvas();
     const moodCfg = MOODS[state.mood] || MOODS.noon;
     const pointLights = [];
@@ -1030,12 +1121,36 @@ function _decodeB64ToBytes(b64) {{
         state.sx = Number(x);
         state.syUp = Number(y);
       }}
-      state.cursorLightColor = (Array.isArray(color) && color.length >= 3 && color.slice(0, 3).every(Number.isFinite)) ? color.slice(0, 3) : null;
+      state.cursorLightColor = (Array.isArray(color) && color.length >= 3 && color.slice(0, 3).every(Number.isFinite))
+        ? color.slice(0, 3).map((c) => Math.max(0, Math.min(1, Number(c))))
+        : null;
       state.cursorLightIntensity = Number.isFinite(intensity) ? Math.max(0, Number(intensity)) : null;
       lightBtn.classList.toggle("on", state.cursorLight);
       lightBtn.textContent = state.cursorLight ? "Cursor Light: ON" : "Cursor Light: OFF";
       renderOnce(0.016);
       return state.cursorLight;
+    }},
+    dispose() {{
+      if (disposed) return;
+      disposed = true;
+      if (rafId !== null) {{
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }}
+      window.removeEventListener("resize", resizeCanvas);
+      window.removeEventListener("message", onMessage);
+      clipSel.removeEventListener("change", onClipChange);
+      moodSel.removeEventListener("change", onMoodChange);
+      lightBtn.removeEventListener("click", onLightClick);
+      canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerup", onPointerUp);
+      canvas.removeEventListener("pointercancel", onPointerUp);
+      canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      if (renderer && typeof renderer.dispose === "function") renderer.dispose();
+      renderer = null;
     }},
     getMetrics() {{
       return {{
@@ -1051,7 +1166,7 @@ function _decodeB64ToBytes(b64) {{
     }},
   }};
 
-  window.addEventListener("message", (ev) => {{
+  const onMessage = (ev) => {{
     const msg = ev && ev.data;
     if (!msg || msg.type !== "voxel-viewer:command") return;
     if (msg.action === "setClip") window.VoxelViewer.setClip(msg.value);
@@ -1061,24 +1176,22 @@ function _decodeB64ToBytes(b64) {{
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
     }}
-  }});
-
-  clipSel.addEventListener("change", (e) => window.VoxelViewer.setClip(e.target.value));
-  moodSel.addEventListener("change", (e) => window.VoxelViewer.setMood(e.target.value));
-  lightBtn.addEventListener("click", () => {{
+  }};
+  const onClipChange = (e) => window.VoxelViewer.setClip(e.target.value);
+  const onMoodChange = (e) => window.VoxelViewer.setMood(e.target.value);
+  const onLightClick = () => {{
     state.cursorLight = !state.cursorLight;
     lightBtn.classList.toggle("on", state.cursorLight);
     lightBtn.textContent = state.cursorLight ? "Cursor Light: ON" : "Cursor Light: OFF";
     renderOnce(0.016);
-  }});
-
-  canvas.addEventListener("pointerdown", (e) => {{
+  }};
+  const onPointerDown = (e) => {{
     state.dragging = true;
     state.lastX = e.clientX;
     state.lastY = e.clientY;
     canvas.setPointerCapture(e.pointerId);
-  }});
-  canvas.addEventListener("pointermove", (e) => {{
+  }};
+  const onPointerMove = (e) => {{
     const rect = canvas.getBoundingClientRect();
     const artW = Math.max(32, Math.ceil(canvas.width / state.pixelScale));
     const artH = Math.max(32, Math.ceil(canvas.height / state.pixelScale));
@@ -1091,17 +1204,65 @@ function _decodeB64ToBytes(b64) {{
       state.lastX = e.clientX;
       state.lastY = e.clientY;
     }}
-  }});
-  canvas.addEventListener("pointerup", () => {{ state.dragging = false; }});
-  canvas.addEventListener("wheel", (e) => {{
+  }};
+  const onPointerUp = (e) => {{
+    state.dragging = false;
+    if (e && e.pointerId !== undefined && typeof canvas.hasPointerCapture === "function" && canvas.hasPointerCapture(e.pointerId)) {{
+      canvas.releasePointerCapture(e.pointerId);
+    }}
+  }};
+  const onWheel = (e) => {{
     e.preventDefault();
     state.pixelScale = Math.max(1, Math.min(6, state.pixelScale + (e.deltaY < 0 ? 1 : -1)));
-  }}, {{ passive: false }});
+  }};
+  const onContextLost = (e) => {{
+    e.preventDefault();
+    contextLost = true;
+    if (rafId !== null) {{
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }}
+    metaEl.textContent = "WebGL2 context lost — waiting to restore…";
+  }};
+  const onContextRestored = async () => {{
+    if (disposed) return;
+    contextLost = false;
+    try {{
+      if (renderer && typeof renderer.dispose === "function") renderer.dispose();
+      renderer = new VoxelGLRenderer(canvas, {{ maxBakeCellsPerFrame: 12, maxBakeMsPerFrame: 2.0 }});
+      await renderer.init({{
+        dda: __VS_SHADERS.dda,
+        impostor: __VS_SHADERS.impostor,
+        post: __VS_SHADERS.post,
+      }});
+      renderer.registerAsset(state.assetId, decoded);
+      if (!disposed && !contextLost) {{
+        prevMs = performance.now();
+        renderOnce(0.016);
+        if (rafId === null) rafId = requestAnimationFrame(tick);
+      }}
+    }} catch (err) {{
+      showViewerError(err);
+    }}
+  }};
+
+  window.addEventListener("message", onMessage);
+  clipSel.addEventListener("change", onClipChange);
+  moodSel.addEventListener("change", onMoodChange);
+  lightBtn.addEventListener("click", onLightClick);
+  canvas.addEventListener("pointerdown", onPointerDown);
+  canvas.addEventListener("pointermove", onPointerMove);
+  canvas.addEventListener("pointerup", onPointerUp);
+  canvas.addEventListener("pointercancel", onPointerUp);
+  canvas.addEventListener("wheel", onWheel, {{ passive: false }});
+  canvas.addEventListener("webglcontextlost", onContextLost);
+  canvas.addEventListener("webglcontextrestored", onContextRestored);
 
   let prevMs = performance.now();
   let fpsAccum = 0;
   let fpsFrames = 0;
   function tick(nowMs) {{
+    if (disposed || contextLost) return;
     const dt = Math.min(0.1, Math.max(0.001, (nowMs - prevMs) * 0.001));
     prevMs = nowMs;
     if (!state.paused) state.clipTime += dt;
@@ -1114,10 +1275,10 @@ function _decodeB64ToBytes(b64) {{
       metaEl.textContent = `${{state.partCount}} parts · ${{Math.round(state.fps)}} fps · ${{state.pixelScale}}x`;
     }}
     renderOnce(dt);
-    requestAnimationFrame(tick);
+    rafId = requestAnimationFrame(tick);
   }}
   renderOnce(0.016);
-  requestAnimationFrame(tick);
+  rafId = requestAnimationFrame(tick);
 }})();
 """
 

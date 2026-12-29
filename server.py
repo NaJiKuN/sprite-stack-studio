@@ -1658,6 +1658,7 @@ async def api_upload(file: UploadFile = File(...)) -> dict[str, Any]:
         try:
             _get_or_render_vox_thumbnail(dest_path, size=160)
         except Exception as exc:
+            dest_path.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail=f"Failed to render .vox thumbnail: {exc}") from exc
 
         orig_W, orig_D, orig_H = parsed_vox["orig_size"]
