@@ -193,108 +193,123 @@ def _compute_auto_split_parts(
 
 
 def _run_single(args: argparse.Namespace) -> int:
+    from PIL import UnidentifiedImageError
+
     input_path = Path(args.input).expanduser().resolve()
     if not input_path.is_file():
         print(f"[error] Input sheet not found: {input_path}", file=sys.stderr)
         return 1
 
-    asset_id = _sanitize_id(args.asset_id) if args.asset_id else _infer_asset_id(input_path)
-    out_dir = Path(args.out).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        asset_id = _sanitize_id(args.asset_id) if args.asset_id else _infer_asset_id(input_path)
+        out_dir = Path(args.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-    preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
-    asset_overrides: dict[str, Any] = {}
+        preset = copy.deepcopy(engine_presets.get_default_preset(args.preset))
+        asset_overrides: dict[str, Any] = {}
 
-    if args.project:
-        proj_path = Path(args.project).expanduser().resolve()
-        if not proj_path.is_file():
-            print(f"[error] Project file not found: {proj_path}", file=sys.stderr)
-            return 1
-        proj = engine_project.load_project(str(proj_path))
-        preset, asset_overrides = engine_project.merge_preset_with_overrides(preset, proj)
-        if not args.asset_id and proj.get("asset_id"):
-            asset_id = _sanitize_id(str(proj["asset_id"]))
+        if args.project:
+            proj_path = Path(args.project).expanduser().resolve()
+            if not proj_path.is_file():
+                print(f"[error] Project file not found: {proj_path}", file=sys.stderr)
+                return 1
+            proj = engine_project.load_project(str(proj_path))
+            preset, asset_overrides = engine_project.merge_preset_with_overrides(preset, proj)
+            if not args.asset_id and proj.get("asset_id"):
+                asset_id = _sanitize_id(str(proj["asset_id"]))
 
-    preset = _apply_cli_preset_overrides(preset, args)
-    if args.clean_bg or getattr(args, "auto_align_fb", False):
-        pf = dict(asset_overrides.get("preflight", {}))
-        if args.clean_bg:
-            pf["clean_bg"] = True
-        if getattr(args, "auto_align_fb", False):
-            pf["auto_align_fb"] = True
-        asset_overrides["preflight"] = pf
+        preset = _apply_cli_preset_overrides(preset, args)
+        if args.clean_bg or getattr(args, "auto_align_fb", False):
+            pf = dict(asset_overrides.get("preflight", {}))
+            if args.clean_bg:
+                pf["clean_bg"] = True
+            if getattr(args, "auto_align_fb", False):
+                pf["auto_align_fb"] = True
+            asset_overrides["preflight"] = pf
 
-    include_maps = _parse_maps_flag(args.maps)
+        include_maps = _parse_maps_flag(args.maps)
 
-    t0 = time.perf_counter()
-    auto_split_tpl = getattr(args, "auto_split", None)
-    if auto_split_tpl:
-        fitted_parts, detected = _compute_auto_split_parts(
-            input_path, preset, asset_overrides, str(auto_split_tpl)
+        t0 = time.perf_counter()
+        auto_split_tpl = getattr(args, "auto_split", None)
+        if auto_split_tpl:
+            fitted_parts, detected = _compute_auto_split_parts(
+                input_path, preset, asset_overrides, str(auto_split_tpl)
+            )
+            asset_overrides["parts"] = fitted_parts
+            piv = detected.get("pivot", [0.5, 0.5])
+            z_norm = detected.get("z_collar_norm", detected.get("z_rotor_norm", detected.get("z_deck_norm", 0.0)))
+            print(
+                f"[auto-split] template={auto_split_tpl} parts={len(fitted_parts)} "
+                f"pivot=({piv[0]:.2f}, {piv[1]:.2f}) z>={z_norm * 100.0:.0f}% "
+                f"barrel={detected.get('has_barrel', False)}"
+            )
+
+        print(f"[bake] Asset: {asset_id} | Preset: {preset.get('category', args.preset)} | Input: {input_path}")
+        result = engine_pipeline.run_pipeline(
+            str(input_path),
+            pipeline_preset=preset,
+            asset_overrides=asset_overrides,
+            quality="bake",
         )
-        asset_overrides["parts"] = fitted_parts
-        piv = detected.get("pivot", [0.5, 0.5])
-        z_norm = detected.get("z_collar_norm", detected.get("z_rotor_norm", detected.get("z_deck_norm", 0.0)))
+
+        metadata = engine_exporter.export_asset_bundle(
+            result["baked_parts"],
+            result["view_bundle"],
+            preset,
+            str(out_dir),
+            asset_id,
+            include_maps=include_maps,
+            export_format=getattr(args, "format", "dual"),
+            precompute_df=getattr(args, "precompute_df", "auto"),
+            has_true_underside=str(result.get("source_mode") or "").lower() in ("vox", "sculta_3d", "glb"),
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        parts = metadata.get("parts", [])
+        vram = metadata.get("vram_estimate_mb", 0.0)
         print(
-            f"[auto-split] template={auto_split_tpl} parts={len(fitted_parts)} "
-            f"pivot=({piv[0]:.2f}, {piv[1]:.2f}) z>={z_norm * 100.0:.0f}% "
-            f"barrel={detected.get('has_barrel', False)}"
+            f"[done] Exported {len(parts)} part(s) to {out_dir} in {elapsed_ms:.1f} ms "
+            f"(VRAM est: {vram:.2f} MB)"
         )
+        if metadata.get("gpu_warning"):
+            print(f"[warn] GPU warning: {metadata['gpu_warning']}", file=sys.stderr)
 
-    print(f"[bake] Asset: {asset_id} | Preset: {preset.get('category', args.preset)} | Input: {input_path}")
-    result = engine_pipeline.run_pipeline(
-        str(input_path),
-        pipeline_preset=preset,
-        asset_overrides=asset_overrides,
-        quality="bake",
-    )
-
-    metadata = engine_exporter.export_asset_bundle(
-        result["baked_parts"],
-        result["view_bundle"],
-        preset,
-        str(out_dir),
-        asset_id,
-        include_maps=include_maps,
-        export_format=getattr(args, "format", "dual"),
-        precompute_df=getattr(args, "precompute_df", "auto"),
-        has_true_underside=str(result.get("source_mode") or "").lower() in ("vox", "sculta_3d", "glb"),
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    parts = metadata.get("parts", [])
-    vram = metadata.get("vram_estimate_mb", 0.0)
-    print(
-        f"[done] Exported {len(parts)} part(s) to {out_dir} in {elapsed_ms:.1f} ms "
-        f"(VRAM est: {vram:.2f} MB)"
-    )
-    if metadata.get("gpu_warning"):
-        print(f"[warn] GPU warning: {metadata['gpu_warning']}", file=sys.stderr)
-
-    if args.zip:
-        zip_path = out_dir.parent / f"{out_dir.name}.zip"
-        _zip_dir(out_dir, zip_path)
-        print(f"[zip]  Archive written to {zip_path}")
+        if args.zip:
+            zip_path = out_dir.parent / f"{out_dir.name}.zip"
+            _zip_dir(out_dir, zip_path)
+            print(f"[zip]  Archive written to {zip_path}")
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+        print(f"[error] Bake failed for '{input_path.name}': {exc}", file=sys.stderr)
+        return 1
 
     return 0
 
 
 def _run_batch(args: argparse.Namespace) -> int:
+    from PIL import UnidentifiedImageError
+
     batch_dir = Path(args.batch_dir).expanduser().resolve()
     out_root = Path(args.out).expanduser().resolve()
     projects_dir = Path(args.projects_dir).expanduser().resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
-
-    items = _discover_batch_items(batch_dir)
+    try:
+        out_root.mkdir(parents=True, exist_ok=True)
+        items = _discover_batch_items(batch_dir)
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+        print(f"[error] Batch discovery failed for '{batch_dir}': {exc}", file=sys.stderr)
+        return 1
     if not items:
         print(f"[error] No sprite sheets found in {batch_dir}", file=sys.stderr)
         return 1
 
-    preset = _apply_cli_preset_overrides(
-        copy.deepcopy(engine_presets.get_default_preset(args.preset)),
-        args,
-    )
-    include_maps = _parse_maps_flag(args.maps)
+    try:
+        preset = _apply_cli_preset_overrides(
+            copy.deepcopy(engine_presets.get_default_preset(args.preset)),
+            args,
+        )
+        include_maps = _parse_maps_flag(args.maps)
+    except (ValueError, KeyError) as exc:
+        print(f"[error] Invalid batch options: {exc}", file=sys.stderr)
+        return 1
     respect_overrides = not args.no_overrides
     auto_split_tpl = getattr(args, "auto_split", None)
 
@@ -411,7 +426,11 @@ def _run_batch(args: argparse.Namespace) -> int:
         if "include_maps" in sig.parameters:
             call_kwargs["include_maps"] = include_maps
 
-        summary = engine_batch.run_batch_export(**call_kwargs)
+        try:
+            summary = engine_batch.run_batch_export(**call_kwargs)
+        except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+            print(f"[error] Batch export failed: {exc}", file=sys.stderr)
+            return 1
     elapsed_s = time.perf_counter() - t0
     print(f"[done] Batch complete in {elapsed_s:.2f}s -> {out_root}")
 
@@ -420,7 +439,11 @@ def _run_batch(args: argparse.Namespace) -> int:
 
     if args.zip:
         zip_path = out_root.parent / f"{out_root.name}.zip"
-        _zip_dir(out_root, zip_path)
+        try:
+            _zip_dir(out_root, zip_path)
+        except OSError as exc:
+            print(f"[error] Failed to create zip '{zip_path}': {exc}", file=sys.stderr)
+            return 1
         print(f"[zip]  Batch archive written to {zip_path}")
 
     return 0
@@ -834,6 +857,9 @@ def _run_install_sdk(argv: list[str]) -> int:
         return 1
 
     out_dir = Path(args.out).expanduser().resolve()
+    if out_dir.exists() and not out_dir.is_dir():
+        print(f"[error] Output path exists and is not a directory: {out_dir}", file=sys.stderr)
+        return 1
     if args.clean and out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -998,12 +1024,19 @@ def _run_build_csg(argv: list[str]) -> int:
     t0 = time.perf_counter()
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        if not isinstance(spec, dict):
+            print(f"[error] Invalid CSG spec '{spec_path.name}': expected JSON object", file=sys.stderr)
+            return 1
         val = engine_csg.csg_validate(spec)
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] Failed to read CSG spec '{spec_path.name}': {exc}", file=sys.stderr)
         return 1
     out_dir = Path(args.out).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"[error] Failed to create output directory '{out_dir}': {exc}", file=sys.stderr)
+        return 1
     asset_id = _sanitize_id(args.asset_id or str(spec.get("asset_id") or spec_path.stem))
 
     if not val["ok"]:
@@ -1027,96 +1060,102 @@ def _run_build_csg(argv: list[str]) -> int:
     norm_info: dict[str, Any] | None = None
 
     if args.ref:
+        from PIL import UnidentifiedImageError
+
         ref_path = Path(args.ref).expanduser().resolve()
         if not ref_path.is_file():
             print(f"[error] Reference image not found: {ref_path}", file=sys.stderr)
             return 1
-        target_wdz = _parse_target_size_wdz(args.target_size)
-        norm = engine_inv.normalize_reference_image(
-            str(ref_path),
-            art_scale=args.art_scale,
-            target_size_wdz=target_wdz,
-            yaw_deg=float(args.yaw),
-            elev_deg=float(args.elev),
-            canonical_dz=can_dz,
-            strip_outline=args.strip_outline,
-        )
-        ref_rgba = norm["rgba"]
-        ref_alpha = norm["alpha"]
-        norm_info = {"scale_info": norm["scale_info"], "outline_info": norm["outline_info"], "tight_size_hw": list(norm["tight_size_hw"])}
-
-        pose = engine_inv.register_pose_huber_chamfer(
-            bundle["parts"],
-            ref_alpha,
-            canonical_dz=can_dz,
-            init_yaw_deg=float(args.yaw),
-            init_elev_deg=float(args.elev),
-            fix_pose=bool(args.fix_pose),
-        )
-        use_yaw = float(pose["yaw_deg"])
-        use_elev = float(pose["elev_deg"])
-        use_sc = pose["screen_center_xy"]
-
-        if args.fit:
-            fit_res = engine_inv.fit_csg_spec_to_reference(
-                spec,
-                ref_rgba,
-                yaw_deg=use_yaw,
-                elev_deg=use_elev,
-                screen_center_xy=use_sc,
-                drop_floating=bool(args.drop_floating),
+        try:
+            target_wdz = _parse_target_size_wdz(args.target_size)
+            norm = engine_inv.normalize_reference_image(
+                str(ref_path),
+                art_scale=args.art_scale,
+                target_size_wdz=target_wdz,
+                yaw_deg=float(args.yaw),
+                elev_deg=float(args.elev),
+                canonical_dz=can_dz,
+                strip_outline=args.strip_outline,
             )
-            spec = fit_res["spec"]
-            bundle = fit_res["compiled"]
-            if "screen_center_xy" in fit_res:
-                use_sc = fit_res["screen_center_xy"]
-            fit_meta = {
-                "init_iou": round(float(fit_res["init_iou"]), 4),
-                "final_iou": round(float(fit_res["final_iou"]), 4),
-                "evals": int(fit_res["evals"]),
-                "elapsed_ms": float(fit_res["elapsed_ms"]),
-            }
+            ref_rgba = norm["rgba"]
+            ref_alpha = norm["alpha"]
+            norm_info = {"scale_info": norm["scale_info"], "outline_info": norm["outline_info"], "tight_size_hw": list(norm["tight_size_hw"])}
 
-        sun_dir_for_sheet: tuple[float, float, float] | list[float] = (0.42, 0.48, 0.77)
-        if args.project_colors:
-            pal_colors = bundle.get("palette") or engine_palette.resolve_active_palette_colors(preset) or None
-            delight_meta = engine_inv.delight_and_project_albedo(
+            pose = engine_inv.register_pose_huber_chamfer(
+                bundle["parts"],
+                ref_alpha,
+                canonical_dz=can_dz,
+                init_yaw_deg=float(args.yaw),
+                init_elev_deg=float(args.elev),
+                fix_pose=bool(args.fix_pose),
+            )
+            use_yaw = float(pose["yaw_deg"])
+            use_elev = float(pose["elev_deg"])
+            use_sc = pose["screen_center_xy"]
+
+            if args.fit:
+                fit_res = engine_inv.fit_csg_spec_to_reference(
+                    spec,
+                    ref_rgba,
+                    yaw_deg=use_yaw,
+                    elev_deg=use_elev,
+                    screen_center_xy=use_sc,
+                    drop_floating=bool(args.drop_floating),
+                )
+                spec = fit_res["spec"]
+                bundle = fit_res["compiled"]
+                if "screen_center_xy" in fit_res:
+                    use_sc = fit_res["screen_center_xy"]
+                fit_meta = {
+                    "init_iou": round(float(fit_res["init_iou"]), 4),
+                    "final_iou": round(float(fit_res["final_iou"]), 4),
+                    "evals": int(fit_res["evals"]),
+                    "elapsed_ms": float(fit_res["elapsed_ms"]),
+                }
+
+            sun_dir_for_sheet: tuple[float, float, float] | list[float] = (0.42, 0.48, 0.77)
+            if args.project_colors:
+                pal_colors = bundle.get("palette") or engine_palette.resolve_active_palette_colors(preset) or None
+                delight_meta = engine_inv.delight_and_project_albedo(
+                    bundle["parts"],
+                    ref_rgba,
+                    yaw_deg=use_yaw,
+                    elev_deg=use_elev,
+                    screen_center_xy=use_sc,
+                    canonical_dz=can_dz,
+                    sun_az_deg=args.sun_az,
+                    sun_el_deg=args.sun_el,
+                    palette_colors=pal_colors,
+                    ao_strength=float(preset.get("ao_strength", 0.35)),
+                    use_csg_tags=True,
+                )
+                sun_dir_for_sheet = delight_meta["sun_dir"]
+
+            sheet, audit = engine_inv.build_critic_sheet_and_audit(
                 bundle["parts"],
                 ref_rgba,
                 yaw_deg=use_yaw,
                 elev_deg=use_elev,
                 screen_center_xy=use_sc,
                 canonical_dz=can_dz,
-                sun_az_deg=args.sun_az,
-                sun_el_deg=args.sun_el,
-                palette_colors=pal_colors,
-                ao_strength=float(preset.get("ao_strength", 0.35)),
-                use_csg_tags=True,
+                projection=args.projection,
+                sun_dir_w=sun_dir_for_sheet,
+                csg_validation=val,
+                extra_meta={
+                    "normalization": norm_info,
+                    "fit": fit_meta,
+                    "delight": delight_meta,
+                },
             )
-            sun_dir_for_sheet = delight_meta["sun_dir"]
-
-        sheet, audit = engine_inv.build_critic_sheet_and_audit(
-            bundle["parts"],
-            ref_rgba,
-            yaw_deg=use_yaw,
-            elev_deg=use_elev,
-            screen_center_xy=use_sc,
-            canonical_dz=can_dz,
-            projection=args.projection,
-            sun_dir_w=sun_dir_for_sheet,
-            csg_validation=val,
-            extra_meta={
-                "normalization": norm_info,
-                "fit": fit_meta,
-                "delight": delight_meta,
-            },
-        )
-        sheet.save(out_dir / f"{asset_id}_critic_sheet.png")
-        (out_dir / f"{asset_id}_diff_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
-        print(
-            f"[build-csg] Critic IoU={audit['silhouette_iou']:.4f} (gate={audit['iou_threshold']}) | "
-            f"dE={audit['mean_delta_e_oklab']:.4f} | pass={audit['pass_gate']}"
-        )
+            sheet.save(out_dir / f"{asset_id}_critic_sheet.png")
+            (out_dir / f"{asset_id}_diff_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
+            print(
+                f"[build-csg] Critic IoU={audit['silhouette_iou']:.4f} (gate={audit['iou_threshold']}) | "
+                f"dE={audit['mean_delta_e_oklab']:.4f} | pass={audit['pass_gate']}"
+            )
+        except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+            print(f"[error] build-csg --ref failed for '{asset_id}': {exc}", file=sys.stderr)
+            return 1
 
     # Save fitted/canonical .vscsg.json + binary .vsvox + anti-hallucination .vsvox.json manifest
     (out_dir / f"{asset_id}.vscsg.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
@@ -1472,7 +1511,15 @@ def _run_import_slices(argv: list[str]) -> int:
             if len(toks) != 2:
                 print(f"[error] invalid --slice-size '{args.slice_size}' (expected WxH)", file=sys.stderr)
                 return 1
-            slice_sz = (int(toks[0]), int(toks[1]))
+            sw, sh = int(toks[0]), int(toks[1])
+            if sw <= 0 or sh <= 0:
+                print(f"[error] invalid --slice-size '{args.slice_size}' (width and height must be > 0)", file=sys.stderr)
+                return 1
+            slice_sz = (sw, sh)
+
+        if args.frames is not None and int(args.frames) <= 0:
+            print(f"[error] invalid --frames {args.frames} (must be > 0)", file=sys.stderr)
+            return 1
 
         clips_arg = None
         if args.clips_json:
@@ -1647,6 +1694,13 @@ def _run_generate_map(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     map_name = args.name or f"{args.biome}_{args.players}p"
+    if int(args.splat_size) <= 0:
+        err_msg = f"splat-size must be > 0, got {args.splat_size}"
+        if args.json:
+            print(json.dumps({"ok": False, "map": map_name, "error": err_msg}, indent=2))
+        else:
+            print(f"[error] {err_msg}", file=sys.stderr)
+        return 1
     t0 = time.perf_counter()
     try:
         mdata = engine_map.generate_rts_map(
@@ -1827,6 +1881,13 @@ def _run_build_ply(argv: list[str]) -> int:
     t0 = time.perf_counter()
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        if not isinstance(spec, dict):
+            err_msg = f"Invalid PLY spec '{spec_path.name}': expected JSON object"
+            if args.json:
+                print(json.dumps({"ok": False, "error": err_msg}, indent=2))
+            else:
+                print(f"[error] {err_msg}", file=sys.stderr)
+            return 1
         val = engine_ply.ply_validate(spec)
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         if args.json:
@@ -1913,6 +1974,9 @@ def _run_author_check(argv: list[str]) -> int:
     try:
         if src.suffix.lower() == ".json":
             spec = json.loads(src.read_text(encoding="utf-8"))
+            if not isinstance(spec, dict):
+                print(json.dumps({"ok": False, "error": f"Invalid spec '{src.name}': expected JSON object"}, indent=2))
+                return 1
             schema_tag = str(spec.get("schema") or "vscsg/2")
             aid = _sanitize_id(args.asset_id or str(spec.get("asset_id") or src.stem))
             if schema_tag == engine_ply.PLY_SCHEMA:
@@ -2070,6 +2134,9 @@ def _run_export_single_html(argv: list[str]) -> int:
     if not vp.is_file():
         print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
         return 1
+    if int(args.steps) <= 0:
+        print(f"[error] invalid --steps {args.steps} (must be > 0)", file=sys.stderr)
+        return 1
     t0 = time.perf_counter()
     try:
         res = engine_html.export_vsvox_single_html(
@@ -2090,128 +2157,40 @@ def _run_export_single_html(argv: list[str]) -> int:
     return 0
 
 
-def _slice_doc_lines(path: Path, start_line: int, end_line: int) -> list[str]:
-    if not path.is_file():
-        return [f"[missing doc: {path}]"]
-    lines = path.read_text(encoding="utf-8").splitlines()
-    lo = max(0, start_line - 1)
-    hi = min(len(lines), end_line)
-    return lines[lo:hi]
-
-
 def _run_doc_route(argv: list[str]) -> int:
+    from engine import doc_router as engine_doc_router
+
     parser = argparse.ArgumentParser(
         prog="cli.py doc-route",
         description="Read-only targeted documentation router for LLM agents (reduces context waste).",
     )
-    parser.add_argument("topic", nargs="?", default=None, help="Topic: ply, csg, aseprite, map, roster, vfx, spritesheet, skill, stacking")
+    parser.add_argument("topic", nargs="?", default=None, help="Topic: " + ", ".join(engine_doc_router.DOC_ROUTE_TOPICS))
     parser.add_argument("--list", action="store_true", help="List available doc-route topics")
     parser.add_argument("--schema-json", action="store_true", help="Emit compact machine-readable JSON schema for the topic")
     args = parser.parse_args(argv)
 
-    builder_doc = STUDIO_ROOT / "docs" / "AI_MODEL_BUILDER_CONTRACT.md"
-    godot_doc = STUDIO_ROOT / "adapters" / "godot" / "README_GODOT4.md"
-    readme_doc = STUDIO_ROOT / "README.md"
-    skill_doc = STUDIO_ROOT / "skills" / "voxelstack-sprite-stacking" / "SKILL.md"
-
-    topics: dict[str, str] = {
-        "ply": "Declarative slice DSL vsply/1 (ascii_grid, loft, cut, engrave, solid_interior)",
-        "csg": "CSG vscsg/1-2 primitives, material_id LUT, BODY_PLANS",
-        "aseprite": "Aseprite clips[], slices import/export & hot-watch",
-        "map": "Deterministic vsmap/1 Q22.10 maps & Q10-FIM validation",
-        "roster": "Asset role validation & vsroster/1 Dual-Atlas SB budget",
-        "vfx": "VoxelVfxDirector 5-axis GPU particle recipes",
-        "spritesheet": "Path A SpriteStack2D/Batch2D & 2D spritesheet .tres export",
-        "skill": "Official 2D Sprite-Stacking Craft SKILL.md",
-        "stacking": "Alias for 'skill' (SKILL.md)",
-    }
-
+    topics = engine_doc_router.DOC_ROUTE_DESCRIPTIONS
     if args.list or not args.topic:
+        topic_list = engine_doc_router.list_doc_route_topics()
         if args.schema_json:
-            print(json.dumps({"topics": list(topics.keys()), "descriptions": topics}, indent=2))
+            print(json.dumps({"topics": topic_list, "descriptions": topics}, indent=2))
             return 0
         print("Available doc-route topics:")
-        for k, desc in topics.items():
-            print(f"  - {k:<12} {desc}")
+        for k in topic_list:
+            print(f"  - {k:<12} {topics[k]}")
         return 0 if args.list else 1
 
     topic = str(args.topic).strip().lower()
-    if topic not in topics:
-        print(f"[error] Unknown doc-route topic '{topic}'. Use --list to inspect valid topics.", file=sys.stderr)
+    try:
+        if args.schema_json:
+            print(json.dumps(engine_doc_router.get_doc_route_schema(topic), indent=2))
+            return 0
+        routed = engine_doc_router.resolve_doc_route(topic, STUDIO_ROOT)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"[error] {exc}", file=sys.stderr)
         return 1
 
-    if args.schema_json:
-        if topic == "ply":
-            from engine import ply_dsl as engine_ply
-            print(json.dumps(engine_ply.get_ply_schema_json(), indent=2))
-            return 0
-        if topic == "csg":
-            print(json.dumps({
-                "schema": "vscsg/2",
-                "body_plans": ["biped_trooper", "quadruped_mech", "tracked_hull", "vtol_craft", "turret_bunker"],
-                "ops": ["box", "chamfer_box", "wedge", "cylinder", "tube", "capsule", "polygon_extrude", "sphere", "ellipsoid", "voxel_list", "smooth_blend"],
-                "cli": "python3 cli.py build-csg <spec.json> --out <dir> [--ref ref.png --fit]",
-            }, indent=2))
-            return 0
-        if topic == "roster":
-            print(json.dumps({
-                "schema": "vsroster/1",
-                "limits": {"impostor_sb": 64, "shadow_sb": 16},
-                "cli": "python3 cli.py build-roster <manifest.json> [--out <dir>]",
-            }, indent=2))
-            return 0
-        if topic == "map":
-            print(json.dumps({
-                "schema": "vsmap/1",
-                "cli": "python3 cli.py generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>",
-            }, indent=2))
-            return 0
-        if topic == "spritesheet":
-            print(json.dumps({
-                "topic": "spritesheet",
-                "path_a": "python3 cli.py export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]",
-                "sheet": "python3 cli.py export-spritesheet <in.vsvox> --out <dir> --dirs 16",
-            }, indent=2))
-            return 0
-        print(json.dumps({"topic": topic, "description": topics[topic]}, indent=2))
-        return 0
-
-    if topic in ("skill", "stacking"):
-        if not skill_doc.is_file():
-            print(f"[error] SKILL.md not found: {skill_doc}", file=sys.stderr)
-            return 1
-        print(skill_doc.read_text(encoding="utf-8").rstrip())
-        return 0
-
-    if topic == "ply":
-        from engine import ply_dsl as engine_ply
-        sc = engine_ply.get_ply_schema_json()
-        lines = [
-            "# vsply/1 Declarative Slice DSL",
-            "CLI: python3 cli.py build-ply <spec.json> --out <dir>",
-            "Loop: python3 cli.py author-check <spec.json> --role <role>",
-            "Ops:",
-        ] + [f"  - {k}: {v}" for k, v in sc["ops"].items()] + [
-            "Guards: " + ", ".join(sc["guards"]),
-        ]
-        print("\n".join(lines))
-        return 0
-
-    if topic == "csg":
-        out = _slice_doc_lines(builder_doc, 1, 56)
-        out.append("\nBODY_PLANS: biped_trooper, quadruped_mech, tracked_hull, vtol_craft, turret_bunker")
-    elif topic == "aseprite":
-        out = _slice_doc_lines(builder_doc, 94, 145)
-    elif topic == "map":
-        out = _slice_doc_lines(readme_doc, 762, 803)
-    elif topic == "roster":
-        out = _slice_doc_lines(readme_doc, 690, 697) + [""] + _slice_doc_lines(readme_doc, 777, 787)
-    elif topic == "vfx":
-        out = _slice_doc_lines(builder_doc, 147, 162)
-    else:  # spritesheet
-        out = _slice_doc_lines(godot_doc, 11, 59)
-
-    print("\n".join(out[:58]).rstrip())
+    print(routed["text"])
     return 0
 
 

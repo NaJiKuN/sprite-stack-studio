@@ -75,4 +75,4 @@ Key audit gates (`look_round_audit.json` & `validate-asset`):
 - **Standalone `file://` HTML Viewers (`WebGL2` or ultra-light zero-WebGL `Canvas2D`):**
   `python3 cli.py export-single-html <in.vsvox> --out <viewer.html> [--mode webgl2|canvas2d] [--steps 48]`
 - **Targeted Doc / Schema Router:**
-  `python3 cli.py doc-route <ply|csg|aseprite|map|roster|vfx|spritesheet|skill> [--schema-json]`
+  `python3 cli.py doc-route <ply|csg|aseprite|map|roster|vfx|spritesheet|skill|stacking> [--schema-json]`

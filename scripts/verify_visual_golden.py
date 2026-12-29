@@ -76,7 +76,8 @@ def compute_windowed_ssim(img_a: np.ndarray, img_b: np.ndarray, win_size: int = 
 
 
 def load_rgb_u8(path: Path) -> np.ndarray:
-    return np.asarray(Image.open(path).convert("RGB"), dtype=np.uint8)
+    with Image.open(path) as opened:
+        return np.asarray(opened.convert("RGB"), dtype=np.uint8)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,7 +108,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[warn] Missing rendered artifact to record: {src}", file=sys.stderr)
                 continue
             # Store crisp 640x360 lossless PNG golden (compact in git while preserving exact art-pixel lattice!)
-            img = Image.open(src).convert("RGB")
+            with Image.open(src) as opened:
+                img = opened.convert("RGB")
             if img.width > 640:
                 img = img.resize((640, int(round(img.height * 640.0 / img.width))), Image.Resampling.NEAREST)
             dst = GOLDEN_DIR / name
@@ -134,8 +136,10 @@ def main(argv: list[str] | None = None) -> int:
             results.append({"file": gf.name, "status": "missing_live_artifact", "ok": False})
             all_ok = False
             continue
-        ref_img = Image.open(gf).convert("RGB")
-        cur_img = Image.open(cand).convert("RGB")
+        with Image.open(gf) as ref_opened:
+            ref_img = ref_opened.convert("RGB")
+        with Image.open(cand) as cur_opened:
+            cur_img = cur_opened.convert("RGB")
         if cur_img.size != ref_img.size:
             cur_img = cur_img.resize(ref_img.size, Image.Resampling.NEAREST)
         ssim = compute_windowed_ssim(np.asarray(ref_img), np.asarray(cur_img))

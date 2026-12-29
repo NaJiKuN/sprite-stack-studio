@@ -640,6 +640,13 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
       renderOnce();
       return state.mood;
     }},
+    setCursorLight(enabled, x, y, color, intensity) {{
+      state.cursorLight = Boolean(enabled);
+      lightBtn.classList.toggle("on", state.cursorLight);
+      lightBtn.textContent = state.cursorLight ? "Rim Light: ON" : "Rim Light: OFF";
+      renderOnce();
+      return state.cursorLight;
+    }},
     getMetrics() {{
       const st = turntable.stats();
       return {{
@@ -667,12 +674,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     if (msg.action === "setClip") window.VoxelViewer.setClip(msg.value);
     else if (msg.action === "seek") window.VoxelViewer.seek(msg.value);
     else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
-    else if (msg.action === "setCursorLight") {{
-      state.cursorLight = Boolean(msg.value);
-      lightBtn.classList.toggle("on", state.cursorLight);
-      lightBtn.textContent = state.cursorLight ? "Rim Light: ON" : "Rim Light: OFF";
-      renderOnce();
-    }}
+    else if (msg.action === "setCursorLight") window.VoxelViewer.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
     }}
@@ -881,6 +883,8 @@ function _decodeB64ToBytes(b64) {{
     elevRad: (__VS_DEFAULT_ELEV_DEG * Math.PI) / 180,
     pixelScale: 2,
     cursorLight: true,
+    cursorLightColor: null,
+    cursorLightIntensity: null,
     pointerActive: false,
     sx: 0,
     syUp: 0,
@@ -945,10 +949,10 @@ function _decodeB64ToBytes(b64) {{
         y: vrY,
         z: z_light,
         radius: 110,
-        r: 1.0,
-        g: 0.78,
-        b: 0.42,
-        intensity: state.mood === "cyber-night" ? 2.1 : 1.35,
+        r: state.cursorLightColor ? Number(state.cursorLightColor[0]) : 1.0,
+        g: state.cursorLightColor ? Number(state.cursorLightColor[1]) : 0.78,
+        b: state.cursorLightColor ? Number(state.cursorLightColor[2]) : 0.42,
+        intensity: state.cursorLightIntensity !== null && state.cursorLightIntensity !== undefined ? state.cursorLightIntensity : (state.mood === "cyber-night" ? 2.1 : 1.35),
         viewRelative: true,
       }});
     }}
@@ -1019,6 +1023,20 @@ function _decodeB64ToBytes(b64) {{
       renderOnce(0.016);
       return state.mood;
     }},
+    setCursorLight(enabled, x, y, color, intensity) {{
+      state.cursorLight = Boolean(enabled);
+      if (Number.isFinite(x) && Number.isFinite(y)) {{
+        state.pointerActive = true;
+        state.sx = Number(x);
+        state.syUp = Number(y);
+      }}
+      state.cursorLightColor = (Array.isArray(color) && color.length >= 3 && color.slice(0, 3).every(Number.isFinite)) ? color.slice(0, 3) : null;
+      state.cursorLightIntensity = Number.isFinite(intensity) ? Math.max(0, Number(intensity)) : null;
+      lightBtn.classList.toggle("on", state.cursorLight);
+      lightBtn.textContent = state.cursorLight ? "Cursor Light: ON" : "Cursor Light: OFF";
+      renderOnce(0.016);
+      return state.cursorLight;
+    }},
     getMetrics() {{
       return {{
         assetId: state.assetId,
@@ -1039,12 +1057,7 @@ function _decodeB64ToBytes(b64) {{
     if (msg.action === "setClip") window.VoxelViewer.setClip(msg.value);
     else if (msg.action === "seek") window.VoxelViewer.seek(msg.value);
     else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
-    else if (msg.action === "setCursorLight") {{
-      state.cursorLight = Boolean(msg.value);
-      lightBtn.classList.toggle("on", state.cursorLight);
-      lightBtn.textContent = state.cursorLight ? "Cursor Light: ON" : "Cursor Light: OFF";
-      renderOnce(0.016);
-    }}
+    else if (msg.action === "setCursorLight") window.VoxelViewer.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
     }}

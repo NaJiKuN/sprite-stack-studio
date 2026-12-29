@@ -7,6 +7,7 @@ import copy
 import io
 import json
 import math
+import shutil
 import struct
 import time
 import uuid
@@ -21,6 +22,7 @@ from PIL import Image, UnidentifiedImageError
 
 from engine import csg_voxel as engine_csg
 from engine import distance_field as engine_df
+from engine import doc_router as engine_doc_router
 from engine import inverse_ref as engine_inv
 from engine import maps as engine_maps
 from engine import materials as engine_materials
@@ -54,6 +56,22 @@ router = APIRouter(prefix="/api/v2", tags=["csg-ref"])
 
 _VSVOX_DECODE_EXCS = (ValueError, EOFError, KeyError, struct.error, zlib.error)
 _IMAGE_DECODE_EXCS = (UnidentifiedImageError, ValueError, OSError)
+_MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+
+
+async def _read_upload_capped(up: Any, max_bytes: int = _MAX_UPLOAD_BYTES) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = await up.read(1024 * 1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MiB)",
+            )
+    return bytes(buf)
 
 
 def _render_preview_png_b64(parts: list[engine_csg.CompiledCsgPart], canonical_dz: float = 1.0, elev_deg: float = 42.8) -> str:
@@ -167,11 +185,16 @@ async def api_v2_csg_build(request: Request) -> dict[str, Any]:
     out_dir = (EXPORTS_DIR / f"v2_csg_{aid}_{uid}").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     vs_filename = f"{aid}_{uid}.vsvox"
-    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vsvox_bytes)
-    # Also place a flat downloadable copy in EXPORTS_DIR root for /api/download-export
-    (EXPORTS_DIR / vs_filename).write_bytes(vsvox_bytes)
-    manifest = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
-    preview_b64 = _render_preview_png_b64(bundle["parts"], canonical_dz=float(bundle["canonical_dz"]), elev_deg=float(bundle.get("default_elev_deg", 42.8)))
+    try:
+        vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vsvox_bytes)
+        # Also place a flat downloadable copy in EXPORTS_DIR root for /api/download-export
+        (EXPORTS_DIR / vs_filename).write_bytes(vsvox_bytes)
+        manifest = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
+        preview_b64 = _render_preview_png_b64(bundle["parts"], canonical_dz=float(bundle["canonical_dz"]), elev_deg=float(bundle.get("default_elev_deg", 42.8)))
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        (EXPORTS_DIR / vs_filename).unlink(missing_ok=True)
+        raise
 
     return {
         "ok": True,
@@ -203,7 +226,7 @@ async def _handle_ref_refine(fields: dict[str, Any], files: dict[str, Any]) -> d
     ref_up = files.get("ref_file") or files.get("ref_image") or files.get("file")
     ref_path_raw = fields.get("ref_path")
     if ref_up is not None:
-        raw_bytes = await ref_up.read()
+        raw_bytes = await _read_upload_capped(ref_up)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded reference image is empty")
         try:
@@ -295,133 +318,138 @@ async def _handle_ref_refine(fields: dict[str, Any], files: dict[str, Any]) -> d
     uid = uuid.uuid4().hex[:8]
     out_dir = (EXPORTS_DIR / f"v2_ref_{aid}_{uid}").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    preset = copy.deepcopy(engine_presets.get_default_preset(str(fields.get("preset", "armor"))))
-    ref_rgba = norm["rgba"]
-    ref_alpha = norm["alpha"]
-
-    if parsed_spec is not None:
-        spec = parsed_spec
-        val = engine_csg.csg_validate(spec)
-        try:
-            bundle = engine_csg.compile_csg_spec(spec, strict=True)
-        except _VSVOX_DECODE_EXCS as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid CSG spec: {exc}") from exc
-        can_dz = float(bundle["canonical_dz"])
-        pose = engine_inv.register_pose_huber_chamfer(
-            bundle["parts"], ref_alpha, canonical_dz=can_dz, init_yaw_deg=yaw_deg, init_elev_deg=elev_deg,
-        )
-        fit_res = engine_inv.fit_csg_spec_to_reference(
-            spec, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
-            screen_center_xy=pose["screen_center_xy"],
-        )
-        bundle = fit_res["compiled"]
-        delight_meta = engine_inv.delight_and_project_albedo(
-            bundle["parts"], ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
-            screen_center_xy=fit_res["screen_center_xy"], canonical_dz=can_dz,
-            ao_strength=float(preset.get("ao_strength", 0.35)), use_csg_tags=True,
-        )
-        sheet, audit = engine_inv.build_critic_sheet_and_audit(
-            bundle["parts"], ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
-            screen_center_xy=fit_res["screen_center_xy"], canonical_dz=can_dz,
-            sun_dir_w=delight_meta["sun_dir"], csg_validation=val,
-        )
-        vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(bundle, precompute_df="on", has_true_underside=True)
-    else:
-        if model_up is not None:
-            ext = Path(str(model_up.filename or "model.vsvox")).suffix.lower() or ".vsvox"
-            src_p = out_dir / f"input{ext}"
-            src_p.write_bytes(await model_up.read())
-        else:
-            src_p = safe_resolve_path(str(model_path_raw), must_exist=True)
-            ext = src_p.suffix.lower()
-
-        can_dz = 1.0
-        if ext == ".vsvox":
-            try:
-                dec = engine_vsvox.decode_vsvox(src_p.read_bytes(), build_gpu_grids=True)
-            except _VSVOX_DECODE_EXCS as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox model: {exc}") from exc
-            p0 = dec["parts"][0]
-            occ = np.asarray(p0["occ"], dtype=bool)
-            Zp, Dp, Wp = occ.shape
-            base_rgb = np.zeros((Zp, Dp, Wp, 3), dtype=np.uint8)
-            base_rgb[occ] = np.asarray(p0.get("interior_rgb", (140, 140, 140)), dtype=np.uint8)
-            em_raw = np.zeros((Zp, Dp, Wp), dtype=np.float32)
-            sc = np.argwhere(engine_df.extract_skin_mask(occ))
-            if sc.shape[0] > 0:
-                base_rgb[sc[:, 0], sc[:, 1], sc[:, 2]] = np.asarray(p0["skin_tex0_rgb"], dtype=np.uint8)[: sc.shape[0]]
-                em_raw[sc[:, 0], sc[:, 1], sc[:, 2]] = (np.asarray(p0["skin_tex1_rgba"], dtype=np.uint8)[: sc.shape[0], 2] & 0x0F).astype(np.float32) / 15.0
-            can_dz = float(dec.get("canonical_dz", 1.0))
-        elif ext == ".vox":
-            try:
-                vx = engine_vox.load_vox_volume(src_p, target_footprint_px=0, quality="bake", mirror_x=False)
-            except _VSVOX_DECODE_EXCS as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vox model: {exc}") from exc
-            occ = np.asarray(vx["occ"], dtype=bool)
-            base_rgb = np.asarray(vx["base_rgb"], dtype=np.uint8)
-            em_raw = np.asarray(vx.get("emissive_override", np.zeros(occ.shape, dtype=np.float32)), dtype=np.float32)
-        elif ext in (".glb", ".obj"):
-            try:
-                mesh_dict, _ = engine_mv.load_mesh_parts(src_p)
-            except (*_VSVOX_DECODE_EXCS, OSError) as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid or corrupt mesh model: {exc}") from exc
-            verts_list = [v for (v, _f) in mesh_dict.values() if v.size]
-            if not verts_list:
-                raise HTTPException(status_code=400, detail="Mesh contains no geometry")
-            all_v = np.concatenate(verts_list, axis=0)
-            wmin, wmax = all_v.min(axis=0), all_v.max(axis=0)
-            span = np.maximum(wmax - wmin, 1e-4)
-            max_s = float(span.max())
-            W = max(8, int(round(36.0 * span[0] / max_s)))
-            D = max(8, int(round(36.0 * span[1] / max_s)))
-            Z = max(6, int(round(36.0 * span[2] / max_s)))
-            occ = np.zeros((Z, D, W), dtype=bool)
-            for verts, faces in mesh_dict.values():
-                if verts.size and faces.size:
-                    occ |= engine_mv.voxelize_mesh_to_grid(verts, faces, wmin, wmax, (Z, D, W))
-            base_rgb = np.full((Z, D, W, 3), 140, dtype=np.uint8)
-            em_raw = np.zeros((Z, D, W), dtype=np.float32)
-        else:
-            raise HTTPException(status_code=400, detail=f"Unsupported model extension '{ext}'")
-
-        Z, D, W = occ.shape
-        x_sym = engine_inv.estimate_symmetry_x(occ)
-        cp = engine_csg.CompiledCsgPart(
-            part_id="base_hull", parent_id=None, parent_idx=-1,
-            occ=occ.copy(), rgb=base_rgb.copy(), albedo_ao_rgb=None,
-            color_tag_ids=np.zeros((Z, D, W), dtype=np.int16), color_tag_names=["mesh"],
-            team_mask=np.zeros((Z, D, W), dtype=np.float32), emissive_mask=em_raw.copy(),
-            material_ids=np.full((Z, D, W), -1, dtype=np.int16),
-            pivot_xyz=(float(x_sym), float(D) * 0.5, 0.0), attach_xyz=(0.0, 0.0, 0.0), mirror_x=mirror_x,
-        )
-        parts_work = [cp]
-        pose = engine_inv.register_pose_huber_chamfer(
-            parts_work, ref_alpha, canonical_dz=can_dz, init_yaw_deg=yaw_deg, init_elev_deg=elev_deg,
-        )
-        if max_carve > 0:
-            engine_inv.apply_per_part_stereo_carve(
-                parts_work, ref_alpha, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
-                screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz, max_carve_depth=max_carve,
-            )
-        delight_meta = engine_inv.delight_and_project_albedo(
-            parts_work, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
-            screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz,
-            ao_strength=float(preset.get("ao_strength", 0.35)), use_csg_tags=False,
-        )
-        sheet, audit = engine_inv.build_critic_sheet_and_audit(
-            parts_work, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
-            screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz, sun_dir_w=delight_meta["sun_dir"],
-        )
-        vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
-            {"parts": parts_work, "canonical_dz": can_dz, "default_elev_deg": elev_deg, "palette": [], "sockets": []},
-            precompute_df="on", has_true_underside=True,
-        )
-
-    vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vsvox_bytes)
     flat_name = f"{aid}_ref_{uid}.vsvox"
-    (EXPORTS_DIR / flat_name).write_bytes(vsvox_bytes)
-    manifest = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
-    sheet.save(out_dir / f"{aid}_critic_sheet.png")
+    try:
+        preset = copy.deepcopy(engine_presets.get_default_preset(str(fields.get("preset", "armor"))))
+        ref_rgba = norm["rgba"]
+        ref_alpha = norm["alpha"]
+
+        if parsed_spec is not None:
+            spec = parsed_spec
+            val = engine_csg.csg_validate(spec)
+            try:
+                bundle = engine_csg.compile_csg_spec(spec, strict=True)
+            except _VSVOX_DECODE_EXCS as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid CSG spec: {exc}") from exc
+            can_dz = float(bundle["canonical_dz"])
+            pose = engine_inv.register_pose_huber_chamfer(
+                bundle["parts"], ref_alpha, canonical_dz=can_dz, init_yaw_deg=yaw_deg, init_elev_deg=elev_deg,
+            )
+            fit_res = engine_inv.fit_csg_spec_to_reference(
+                spec, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+                screen_center_xy=pose["screen_center_xy"],
+            )
+            bundle = fit_res["compiled"]
+            delight_meta = engine_inv.delight_and_project_albedo(
+                bundle["parts"], ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+                screen_center_xy=fit_res["screen_center_xy"], canonical_dz=can_dz,
+                ao_strength=float(preset.get("ao_strength", 0.35)), use_csg_tags=True,
+            )
+            sheet, audit = engine_inv.build_critic_sheet_and_audit(
+                bundle["parts"], ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+                screen_center_xy=fit_res["screen_center_xy"], canonical_dz=can_dz,
+                sun_dir_w=delight_meta["sun_dir"], csg_validation=val,
+            )
+            vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(bundle, precompute_df="on", has_true_underside=True)
+        else:
+            if model_up is not None:
+                ext = Path(str(model_up.filename or "model.vsvox")).suffix.lower() or ".vsvox"
+                src_p = out_dir / f"input{ext}"
+                src_p.write_bytes(await _read_upload_capped(model_up))
+            else:
+                src_p = safe_resolve_path(str(model_path_raw), must_exist=True)
+                ext = src_p.suffix.lower()
+
+            can_dz = 1.0
+            if ext == ".vsvox":
+                try:
+                    dec = engine_vsvox.decode_vsvox(src_p.read_bytes(), build_gpu_grids=True)
+                except _VSVOX_DECODE_EXCS as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox model: {exc}") from exc
+                p0 = dec["parts"][0]
+                occ = np.asarray(p0["occ"], dtype=bool)
+                Zp, Dp, Wp = occ.shape
+                base_rgb = np.zeros((Zp, Dp, Wp, 3), dtype=np.uint8)
+                base_rgb[occ] = np.asarray(p0.get("interior_rgb", (140, 140, 140)), dtype=np.uint8)
+                em_raw = np.zeros((Zp, Dp, Wp), dtype=np.float32)
+                sc = np.argwhere(engine_df.extract_skin_mask(occ))
+                if sc.shape[0] > 0:
+                    base_rgb[sc[:, 0], sc[:, 1], sc[:, 2]] = np.asarray(p0["skin_tex0_rgb"], dtype=np.uint8)[: sc.shape[0]]
+                    em_raw[sc[:, 0], sc[:, 1], sc[:, 2]] = (np.asarray(p0["skin_tex1_rgba"], dtype=np.uint8)[: sc.shape[0], 2] & 0x0F).astype(np.float32) / 15.0
+                can_dz = float(dec.get("canonical_dz", 1.0))
+            elif ext == ".vox":
+                try:
+                    vx = engine_vox.load_vox_volume(src_p, target_footprint_px=0, quality="bake", mirror_x=False)
+                except _VSVOX_DECODE_EXCS as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vox model: {exc}") from exc
+                occ = np.asarray(vx["occ"], dtype=bool)
+                base_rgb = np.asarray(vx["base_rgb"], dtype=np.uint8)
+                em_raw = np.asarray(vx.get("emissive_override", np.zeros(occ.shape, dtype=np.float32)), dtype=np.float32)
+            elif ext in (".glb", ".obj"):
+                try:
+                    mesh_dict, _ = engine_mv.load_mesh_parts(src_p)
+                except (*_VSVOX_DECODE_EXCS, OSError) as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid or corrupt mesh model: {exc}") from exc
+                verts_list = [v for (v, _f) in mesh_dict.values() if v.size]
+                if not verts_list:
+                    raise HTTPException(status_code=400, detail="Mesh contains no geometry")
+                all_v = np.concatenate(verts_list, axis=0)
+                wmin, wmax = all_v.min(axis=0), all_v.max(axis=0)
+                span = np.maximum(wmax - wmin, 1e-4)
+                max_s = float(span.max())
+                W = max(8, int(round(36.0 * span[0] / max_s)))
+                D = max(8, int(round(36.0 * span[1] / max_s)))
+                Z = max(6, int(round(36.0 * span[2] / max_s)))
+                occ = np.zeros((Z, D, W), dtype=bool)
+                for verts, faces in mesh_dict.values():
+                    if verts.size and faces.size:
+                        occ |= engine_mv.voxelize_mesh_to_grid(verts, faces, wmin, wmax, (Z, D, W))
+                base_rgb = np.full((Z, D, W, 3), 140, dtype=np.uint8)
+                em_raw = np.zeros((Z, D, W), dtype=np.float32)
+            else:
+                raise HTTPException(status_code=400, detail=f"Unsupported model extension '{ext}'")
+
+            Z, D, W = occ.shape
+            x_sym = engine_inv.estimate_symmetry_x(occ)
+            cp = engine_csg.CompiledCsgPart(
+                part_id="base_hull", parent_id=None, parent_idx=-1,
+                occ=occ.copy(), rgb=base_rgb.copy(), albedo_ao_rgb=None,
+                color_tag_ids=np.zeros((Z, D, W), dtype=np.int16), color_tag_names=["mesh"],
+                team_mask=np.zeros((Z, D, W), dtype=np.float32), emissive_mask=em_raw.copy(),
+                material_ids=np.full((Z, D, W), -1, dtype=np.int16),
+                pivot_xyz=(float(x_sym), float(D) * 0.5, 0.0), attach_xyz=(0.0, 0.0, 0.0), mirror_x=mirror_x,
+            )
+            parts_work = [cp]
+            pose = engine_inv.register_pose_huber_chamfer(
+                parts_work, ref_alpha, canonical_dz=can_dz, init_yaw_deg=yaw_deg, init_elev_deg=elev_deg,
+            )
+            if max_carve > 0:
+                engine_inv.apply_per_part_stereo_carve(
+                    parts_work, ref_alpha, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+                    screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz, max_carve_depth=max_carve,
+                )
+            delight_meta = engine_inv.delight_and_project_albedo(
+                parts_work, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+                screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz,
+                ao_strength=float(preset.get("ao_strength", 0.35)), use_csg_tags=False,
+            )
+            sheet, audit = engine_inv.build_critic_sheet_and_audit(
+                parts_work, ref_rgba, yaw_deg=float(pose["yaw_deg"]), elev_deg=float(pose["elev_deg"]),
+                screen_center_xy=pose["screen_center_xy"], canonical_dz=can_dz, sun_dir_w=delight_meta["sun_dir"],
+            )
+            vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+                {"parts": parts_work, "canonical_dz": can_dz, "default_elev_deg": elev_deg, "palette": [], "sockets": []},
+                precompute_df="on", has_true_underside=True,
+            )
+
+        vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vsvox_bytes)
+        (EXPORTS_DIR / flat_name).write_bytes(vsvox_bytes)
+        manifest = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
+        sheet.save(out_dir / f"{aid}_critic_sheet.png")
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        (EXPORTS_DIR / flat_name).unlink(missing_ok=True)
+        raise
 
     resp.update({
         "critic_sheet_b64": pil_to_data_url(sheet),
@@ -456,47 +484,50 @@ async def _handle_look_round(fields: dict[str, Any], files: dict[str, Any]) -> d
     aid_hint = fields.get("asset_id")
     work_dir = (EXPORTS_DIR / f"v2_look_round_{uid}").resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-
-    if vsvox_up is not None:
-        raw_bytes = await vsvox_up.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded .vsvox file is empty")
-        aid = sanitize_id(str(aid_hint or Path(str(vsvox_up.filename or "asset")).stem))
-        src_obj: Any = work_dir / f"{aid}.vsvox"
-        src_obj.write_bytes(raw_bytes)
-    elif vsvox_path_raw:
-        src_obj = safe_resolve_path(str(vsvox_path_raw), must_exist=True)
-        aid = sanitize_id(str(aid_hint or src_obj.stem))
-    elif spec_raw is not None:
-        spec = parse_json_field(spec_raw, "spec_json")
-        if not isinstance(spec, dict):
-            raise HTTPException(status_code=400, detail="Field 'spec_json' must decode to a JSON object")
-        val = engine_csg.csg_validate(spec)
-        if not val["ok"]:
-            raise HTTPException(status_code=400, detail={"message": "Invalid CSG spec", "validation": val})
-        src_obj = spec
-        aid = sanitize_id(str(aid_hint or spec.get("asset_id") or "csg_asset"))
-    elif isinstance(fields.get("parts"), list) and fields.get("schema"):
-        src_obj = dict(fields)
-        aid = sanitize_id(str(aid_hint or fields.get("asset_id") or "csg_asset"))
-    else:
-        raise HTTPException(status_code=400, detail="Provide 'vsvox_path', 'vsvox_file', or 'spec'")
-
     try:
-        res = engine_inv.render_look_round_strip(
-            src_obj, work_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
-        )
-    except _VSVOX_DECODE_EXCS as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid or corrupt asset for look-round: {exc}") from exc
-    strip_bytes = Path(res["strip_path"]).read_bytes()
-    return {
-        "ok": True,
-        "asset_id": res["asset_id"],
-        "strip_path": res["strip_path"],
-        "audit_path": res["audit_path"],
-        "strip_png_b64": png_bytes_to_data_url(strip_bytes),
-        "audit": res["audit"],
-    }
+        if vsvox_up is not None:
+            raw_bytes = await _read_upload_capped(vsvox_up)
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded .vsvox file is empty")
+            aid = sanitize_id(str(aid_hint or Path(str(vsvox_up.filename or "asset")).stem))
+            src_obj: Any = work_dir / f"{aid}.vsvox"
+            src_obj.write_bytes(raw_bytes)
+        elif vsvox_path_raw:
+            src_obj = safe_resolve_path(str(vsvox_path_raw), must_exist=True)
+            aid = sanitize_id(str(aid_hint or src_obj.stem))
+        elif spec_raw is not None:
+            spec = parse_json_field(spec_raw, "spec_json")
+            if not isinstance(spec, dict):
+                raise HTTPException(status_code=400, detail="Field 'spec_json' must decode to a JSON object")
+            val = engine_csg.csg_validate(spec)
+            if not val["ok"]:
+                raise HTTPException(status_code=400, detail={"message": "Invalid CSG spec", "validation": val})
+            src_obj = spec
+            aid = sanitize_id(str(aid_hint or spec.get("asset_id") or "csg_asset"))
+        elif isinstance(fields.get("parts"), list) and fields.get("schema"):
+            src_obj = dict(fields)
+            aid = sanitize_id(str(aid_hint or fields.get("asset_id") or "csg_asset"))
+        else:
+            raise HTTPException(status_code=400, detail="Provide 'vsvox_path', 'vsvox_file', or 'spec'")
+
+        try:
+            res = engine_inv.render_look_round_strip(
+                src_obj, work_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
+            )
+        except _VSVOX_DECODE_EXCS as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid or corrupt asset for look-round: {exc}") from exc
+        strip_bytes = Path(res["strip_path"]).read_bytes()
+        return {
+            "ok": True,
+            "asset_id": res["asset_id"],
+            "strip_path": res["strip_path"],
+            "audit_path": res["audit_path"],
+            "strip_png_b64": png_bytes_to_data_url(strip_bytes),
+            "audit": res["audit"],
+        }
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
 
 
 @router.post("/validate-asset")
@@ -513,8 +544,9 @@ async def _handle_validate_asset(fields: dict[str, Any], files: dict[str, Any]) 
     vsvox_up = files.get("vsvox_file") or files.get("file")
     vsvox_path_raw = fields.get("vsvox_path")
 
+    tmp_dir: Path | None = None
     if vsvox_up is not None:
-        raw_bytes = await vsvox_up.read()
+        raw_bytes = await _read_upload_capped(vsvox_up)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded .vsvox file is empty")
         uid = uuid.uuid4().hex[:8]
@@ -532,6 +564,9 @@ async def _handle_validate_asset(fields: dict[str, Any], files: dict[str, Any]) 
         return engine_roster.validate_vsvox_file(target_p, role=role)
     except _VSVOX_DECODE_EXCS as exc:
         raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @router.post("/ply/build")
@@ -566,28 +601,32 @@ async def api_v2_ply_build(request: Request) -> dict[str, Any]:
     uid = uuid.uuid4().hex[:8]
     out_dir = (EXPORTS_DIR / f"v2_ply_{aid}_{uid}").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        built = engine_ply.build_vsvox_from_ply(
-            spec,
-            out_dir=str(out_dir),
-            asset_id=aid,
-            ao_strength=ao_strength,
-            precompute_df="on",
-            has_true_underside=True,
-            drop_floating=bool(body.get("drop_floating", False)),
-            strict=True,
-        )
-    except _VSVOX_DECODE_EXCS as exc:
-        raise HTTPException(status_code=400, detail=f"PLY build failed: {exc}") from exc
     vs_filename = f"{aid}_{uid}.vsvox"
-    (EXPORTS_DIR / vs_filename).write_bytes(built["vsvox_bytes"])
-    bundle = built["bundle"]
-    preview_b64 = _render_preview_png_b64(
-        bundle["parts"],
-        canonical_dz=float(bundle["canonical_dz"]),
-        elev_deg=float(bundle.get("default_elev_deg", 42.8)),
-    )
+    try:
+        try:
+            built = engine_ply.build_vsvox_from_ply(
+                spec,
+                out_dir=str(out_dir),
+                asset_id=aid,
+                ao_strength=ao_strength,
+                precompute_df="on",
+                has_true_underside=True,
+                drop_floating=bool(body.get("drop_floating", False)),
+                strict=True,
+            )
+        except _VSVOX_DECODE_EXCS as exc:
+            raise HTTPException(status_code=400, detail=f"PLY build failed: {exc}") from exc
+        (EXPORTS_DIR / vs_filename).write_bytes(built["vsvox_bytes"])
+        bundle = built["bundle"]
+        preview_b64 = _render_preview_png_b64(
+            bundle["parts"],
+            canonical_dz=float(bundle["canonical_dz"]),
+            elev_deg=float(bundle.get("default_elev_deg", 42.8)),
+        )
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        (EXPORTS_DIR / vs_filename).unlink(missing_ok=True)
+        raise
 
     return {
         "ok": True,
@@ -623,294 +662,223 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
     uid = uuid.uuid4().hex[:8]
     work_dir = (EXPORTS_DIR / f"v2_author_check_{uid}").resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        role = str(fields.get("role", "any")).lower()
+        yaw_deg = parse_float_field(fields.get("yaw"), "yaw", 45.0)
+        assert yaw_deg is not None
+        elev_deg = parse_float_field(fields.get("elev"), "elev", None, min_val=5.0, max_val=89.0, allow_none=True)
+        preset = copy.deepcopy(engine_presets.get_default_preset(str(fields.get("preset", "armor"))))
+        ao_strength = parse_float_field(
+            fields.get("ao_strength"), "ao_strength", float(preset.get("ao_strength", 0.35)), min_val=0.0, max_val=2.0
+        )
+        assert ao_strength is not None
+        drop_floating = parse_bool_field(fields.get("drop_floating"), default=False)
 
-    role = str(fields.get("role", "any")).lower()
-    yaw_deg = parse_float_field(fields.get("yaw"), "yaw", 45.0)
-    assert yaw_deg is not None
-    elev_deg = parse_float_field(fields.get("elev"), "elev", None, min_val=5.0, max_val=89.0, allow_none=True)
-    preset = copy.deepcopy(engine_presets.get_default_preset(str(fields.get("preset", "armor"))))
-    ao_strength = parse_float_field(
-        fields.get("ao_strength"), "ao_strength", float(preset.get("ao_strength", 0.35)), min_val=0.0, max_val=2.0
-    )
-    assert ao_strength is not None
-    drop_floating = parse_bool_field(fields.get("drop_floating"), default=False)
+        vsvox_up = files.get("vsvox_file") or files.get("file")
+        vsvox_path_raw = fields.get("vsvox_path")
+        spec_raw = fields.get("spec_json")
+        if spec_raw is None:
+            spec_raw = fields.get("spec")
+        if spec_raw is None:
+            spec_raw = fields.get("ply_spec")
+        if spec_raw is None:
+            spec_raw = fields.get("csg_spec")
+        diagnostics: list[dict[str, Any]] = []
+        source_schema = "vsvox"
 
-    vsvox_up = files.get("vsvox_file") or files.get("file")
-    vsvox_path_raw = fields.get("vsvox_path")
-    spec_raw = fields.get("spec_json")
-    if spec_raw is None:
-        spec_raw = fields.get("spec")
-    if spec_raw is None:
-        spec_raw = fields.get("ply_spec")
-    if spec_raw is None:
-        spec_raw = fields.get("csg_spec")
-    diagnostics: list[dict[str, Any]] = []
-    source_schema = "vsvox"
+        if vsvox_up is not None:
+            aid = sanitize_id(str(fields.get("asset_id") or Path(str(vsvox_up.filename or "asset")).stem))
+            vsvox_path = work_dir / f"{aid}.vsvox"
+            raw_bytes = await _read_upload_capped(vsvox_up)
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded .vsvox file is empty")
+            vsvox_path.write_bytes(raw_bytes)
+            try:
+                engine_vsvox.write_vsvox_manifest(vsvox_path, raw_bytes)
+            except _VSVOX_DECODE_EXCS as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
+        elif vsvox_path_raw:
+            vsvox_path = safe_resolve_path(str(vsvox_path_raw), must_exist=True)
+            aid = sanitize_id(str(fields.get("asset_id") or vsvox_path.stem))
+        else:
+            if spec_raw is not None:
+                spec = parse_json_field(spec_raw, "spec_json")
+                if not isinstance(spec, dict):
+                    raise HTTPException(status_code=400, detail="Field 'spec_json' must decode to a JSON object")
+            elif isinstance(fields.get("parts"), list) and fields.get("schema"):
+                spec = dict(fields)
+            else:
+                raise HTTPException(status_code=400, detail="Provide 'spec', 'vsvox_path', or 'vsvox_file'")
 
-    if vsvox_up is not None:
-        aid = sanitize_id(str(fields.get("asset_id") or Path(str(vsvox_up.filename or "asset")).stem))
-        vsvox_path = work_dir / f"{aid}.vsvox"
-        raw_bytes = await vsvox_up.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded .vsvox file is empty")
-        vsvox_path.write_bytes(raw_bytes)
+            source_schema = str(spec.get("schema") or "vscsg/2")
+            aid = sanitize_id(str(fields.get("asset_id") or spec.get("asset_id") or "asset"))
+            if source_schema == engine_ply.PLY_SCHEMA:
+                val = engine_ply.ply_validate(spec)
+                if not val["ok"]:
+                    val_diags = engine_roster.attach_repair_hints(list(val["diagnostics"]))
+                    hints: list[str] = []
+                    for d in val_diags:
+                        h = str(d.get("repair_hint") or "").strip()
+                        if h and h not in hints:
+                            hints.append(h)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    return {
+                        "ok": False,
+                        "asset_id": aid,
+                        "source_schema": source_schema,
+                        "errors": val["errors"],
+                        "warnings": val["warnings"],
+                        "diagnostics": val_diags,
+                        "repair_hints": hints,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                try:
+                    built = engine_ply.build_vsvox_from_ply(
+                        spec, out_dir=str(work_dir), asset_id=aid,
+                        ao_strength=ao_strength, drop_floating=drop_floating, strict=True,
+                    )
+                except _VSVOX_DECODE_EXCS as exc:
+                    raise HTTPException(status_code=400, detail=f"PLY build failed: {exc}") from exc
+                vsvox_path = Path(built["vsvox_path"])
+                diagnostics = list(built["diagnostics"])
+            else:
+                val = engine_csg.csg_validate(spec)
+                if not val["ok"]:
+                    val_diags = engine_roster.attach_repair_hints(
+                        [{"code": "CSG_ERROR", "severity": "error", "message": e} for e in val["errors"]]
+                    )
+                    hints = []
+                    for d in val_diags:
+                        h = str(d.get("repair_hint") or "").strip()
+                        if h and h not in hints:
+                            hints.append(h)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    return {
+                        "ok": False,
+                        "asset_id": aid,
+                        "source_schema": source_schema,
+                        "errors": val["errors"],
+                        "warnings": val["warnings"],
+                        "diagnostics": val_diags,
+                        "repair_hints": hints,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                try:
+                    bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True)
+                    vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+                        bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
+                    )
+                except _VSVOX_DECODE_EXCS as exc:
+                    raise HTTPException(status_code=400, detail=f"CSG build failed: {exc}") from exc
+                vsvox_path = engine_vsvox.write_vsvox_file(work_dir / f"{aid}.vsvox", vsvox_bytes)
+                engine_vsvox.write_vsvox_manifest(vsvox_path, vsvox_bytes)
+
+        # Always pass the built .vsvox path so look-round runs in `vsvox_ndotl` mode!
         try:
-            engine_vsvox.write_vsvox_manifest(vsvox_path, raw_bytes)
+            lr = engine_inv.render_look_round_strip(
+                str(vsvox_path), work_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
+            )
+            strip_bytes = Path(lr["strip_path"]).read_bytes()
+            val_rep = engine_roster.validate_vsvox_file(vsvox_path, role=role)
         except _VSVOX_DECODE_EXCS as exc:
             raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
-    elif vsvox_path_raw:
-        vsvox_path = safe_resolve_path(str(vsvox_path_raw), must_exist=True)
-        aid = sanitize_id(str(fields.get("asset_id") or vsvox_path.stem))
-    else:
-        if spec_raw is not None:
-            spec = parse_json_field(spec_raw, "spec_json")
-            if not isinstance(spec, dict):
-                raise HTTPException(status_code=400, detail="Field 'spec_json' must decode to a JSON object")
-        elif isinstance(fields.get("parts"), list) and fields.get("schema"):
-            spec = dict(fields)
-        else:
-            raise HTTPException(status_code=400, detail="Provide 'spec', 'vsvox_path', or 'vsvox_file'")
+        aud = lr["audit"]
+        ang = aud["angle_audit"]
+        val_diags = list(val_rep.get("diagnostics") or [])
 
-        source_schema = str(spec.get("schema") or "vscsg/2")
-        aid = sanitize_id(str(fields.get("asset_id") or spec.get("asset_id") or "asset"))
-        if source_schema == engine_ply.PLY_SCHEMA:
-            val = engine_ply.ply_validate(spec)
-            if not val["ok"]:
-                val_diags = engine_roster.attach_repair_hints(list(val["diagnostics"]))
-                hints: list[str] = []
-                for d in val_diags:
-                    h = str(d.get("repair_hint") or "").strip()
-                    if h and h not in hints:
-                        hints.append(h)
-                return {
-                    "ok": False,
-                    "asset_id": aid,
-                    "source_schema": source_schema,
-                    "errors": val["errors"],
-                    "warnings": val["warnings"],
-                    "diagnostics": val_diags,
-                    "repair_hints": hints,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
-            try:
-                built = engine_ply.build_vsvox_from_ply(
-                    spec, out_dir=str(work_dir), asset_id=aid,
-                    ao_strength=ao_strength, drop_floating=drop_floating, strict=True,
-                )
-            except _VSVOX_DECODE_EXCS as exc:
-                raise HTTPException(status_code=400, detail=f"PLY build failed: {exc}") from exc
-            vsvox_path = Path(built["vsvox_path"])
-            diagnostics = list(built["diagnostics"])
-        else:
-            val = engine_csg.csg_validate(spec)
-            if not val["ok"]:
-                val_diags = engine_roster.attach_repair_hints(
-                    [{"code": "CSG_ERROR", "severity": "error", "message": e} for e in val["errors"]]
-                )
-                hints = []
-                for d in val_diags:
-                    h = str(d.get("repair_hint") or "").strip()
-                    if h and h not in hints:
-                        hints.append(h)
-                return {
-                    "ok": False,
-                    "asset_id": aid,
-                    "source_schema": source_schema,
-                    "errors": val["errors"],
-                    "warnings": val["warnings"],
-                    "diagnostics": val_diags,
-                    "repair_hints": hints,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
-            try:
-                bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True)
-                vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
-                    bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
-                )
-            except _VSVOX_DECODE_EXCS as exc:
-                raise HTTPException(status_code=400, detail=f"CSG build failed: {exc}") from exc
-            vsvox_path = engine_vsvox.write_vsvox_file(work_dir / f"{aid}.vsvox", vsvox_bytes)
-            engine_vsvox.write_vsvox_manifest(vsvox_path, vsvox_bytes)
+        lr_diags: list[dict[str, Any]] = []
+        if bool(aud["baked_shadow_audit"]["warning_flagged"]):
+            lr_diags.append({
+                "code": "BAKED_SHADOW",
+                "severity": "error",
+                "message": "Look-round audit flagged baked shadow/shading in albedo.",
+            })
+        if bool(aud.get("oklab_l_span_warning")):
+            lr_diags.append({
+                "code": "LOW_OKLAB_L_SPAN",
+                "severity": "warning",
+                "message": f"Oklab L_span={aud.get('oklab_l_span')} is below recommended contrast threshold.",
+            })
+        if bool(aud.get("flat_cutout_warning")):
+            lr_diags.append({
+                "code": "FLAT_CUTOUT",
+                "severity": "warning",
+                "message": f"Flat cutout mass ratio={aud.get('flat_cutout_mass_ratio')} indicates low z-relief.",
+            })
+        gap28 = float(ang.get("low_angle_gap_ratio_28deg", 0.0))
+        if gap28 > 0.05:
+            lr_diags.append({
+                "code": "LOW_ANGLE_GAP",
+                "severity": "warning",
+                "message": f"Low-angle (28 deg) gap ratio={gap28:.4f} exceeds 0.05 threshold.",
+            })
 
-    # Always pass the built .vsvox path so look-round runs in `vsvox_ndotl` mode!
-    try:
-        lr = engine_inv.render_look_round_strip(
-            str(vsvox_path), work_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
-        )
-        strip_bytes = Path(lr["strip_path"]).read_bytes()
-        val_rep = engine_roster.validate_vsvox_file(vsvox_path, role=role)
-    except _VSVOX_DECODE_EXCS as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
-    aud = lr["audit"]
-    ang = aud["angle_audit"]
-    val_diags = list(val_rep.get("diagnostics") or [])
+        all_diags = engine_roster.attach_repair_hints(diagnostics + val_diags + lr_diags)
+        repair_hints: list[str] = []
+        for d in all_diags:
+            h = str(d.get("repair_hint") or "").strip()
+            if h and h not in repair_hints:
+                repair_hints.append(h)
 
-    lr_diags: list[dict[str, Any]] = []
-    if bool(aud["baked_shadow_audit"]["warning_flagged"]):
-        lr_diags.append({
-            "code": "BAKED_SHADOW",
-            "severity": "error",
-            "message": "Look-round audit flagged baked shadow/shading in albedo.",
-        })
-    if bool(aud.get("oklab_l_span_warning")):
-        lr_diags.append({
-            "code": "LOW_OKLAB_L_SPAN",
-            "severity": "warning",
-            "message": f"Oklab L_span={aud.get('oklab_l_span')} is below recommended contrast threshold.",
-        })
-    if bool(aud.get("flat_cutout_warning")):
-        lr_diags.append({
-            "code": "FLAT_CUTOUT",
-            "severity": "warning",
-            "message": f"Flat cutout mass ratio={aud.get('flat_cutout_mass_ratio')} indicates low z-relief.",
-        })
-    gap28 = float(ang.get("low_angle_gap_ratio_28deg", 0.0))
-    if gap28 > 0.05:
-        lr_diags.append({
-            "code": "LOW_ANGLE_GAP",
-            "severity": "warning",
-            "message": f"Low-angle (28 deg) gap ratio={gap28:.4f} exceeds 0.05 threshold.",
-        })
-
-    all_diags = engine_roster.attach_repair_hints(diagnostics + val_diags + lr_diags)
-    repair_hints: list[str] = []
-    for d in all_diags:
-        h = str(d.get("repair_hint") or "").strip()
-        if h and h not in repair_hints:
-            repair_hints.append(h)
-
-    return {
-        "ok": bool(val_rep.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"]),
-        "asset_id": aid,
-        "source_schema": source_schema,
-        "vsvox_path": str(vsvox_path),
-        "strip_path": lr["strip_path"],
-        "strip_png_b64": png_bytes_to_data_url(strip_bytes),
-        "audit_path": lr["audit_path"],
-        "audit_summary": {
-            "baked_mode": aud["baked_shadow_audit"]["mode"],
-            "baked_warn": bool(aud["baked_shadow_audit"]["warning_flagged"]),
-            "oklab_l_span": aud["oklab_l_span"],
-            "orphan_speckle_ratio": aud["orphan_speckle_ratio"],
-            "flat_cutout_mass_ratio": aud["flat_cutout_mass_ratio"],
-            "gap28": ang["low_angle_gap_ratio_28deg"],
-            "sub_draws": ang["recommended_sub_draws"],
-        },
-        "validation": val_rep,
-        "diagnostics": all_diags,
-        "repair_hints": repair_hints,
-        "errors": list(val_rep.get("errors") or []),
-        "warnings": list(aud.get("warnings") or []) + list(val_rep.get("warnings") or []),
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-    }
-
-
-def _slice_doc_lines(path: Path, start_line: int, end_line: int) -> list[str]:
-    if not path.is_file():
-        return []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    lo = max(0, start_line - 1)
-    hi = min(len(lines), end_line)
-    return lines[lo:hi]
-
-
-_DOC_ROUTE_TOPICS: dict[str, str] = {
-    "ply": "Declarative slice DSL vsply/1 (ascii_grid, loft, cut, engrave, solid_interior)",
-    "csg": "CSG vscsg/1-2 primitives, material_id LUT, BODY_PLANS",
-    "aseprite": "Aseprite clips[], slices import/export & hot-watch",
-    "map": "Deterministic vsmap/1 Q22.10 maps & Q10-FIM validation",
-    "roster": "Asset role validation & vsroster/1 Dual-Atlas SB budget",
-    "vfx": "VoxelVfxDirector 5-axis GPU particle recipes",
-    "spritesheet": "Path A SpriteStack2D/Batch2D & 2D spritesheet .tres export",
-    "skill": "Official 2D Sprite-Stacking Craft SKILL.md",
-    "stacking": "Alias for 'skill' (SKILL.md)",
-}
-
-
-def _doc_route_schema(topic: str) -> dict[str, Any]:
-    if topic == "list":
-        return {"topics": list(_DOC_ROUTE_TOPICS.keys()), "descriptions": _DOC_ROUTE_TOPICS}
-    if topic == "ply":
-        return engine_ply.get_ply_schema_json()
-    if topic == "csg":
         return {
-            "schema": "vscsg/2",
-            "body_plans": ["biped_trooper", "quadruped_mech", "tracked_hull", "vtol_craft", "turret_bunker"],
-            "ops": ["box", "chamfer_box", "wedge", "cylinder", "tube", "capsule", "polygon_extrude", "sphere", "ellipsoid", "voxel_list", "smooth_blend"],
-            "cli": "python3 cli.py build-csg <spec.json> --out <dir> [--ref ref.png --fit]",
+            "ok": bool(val_rep.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"]),
+            "asset_id": aid,
+            "source_schema": source_schema,
+            "vsvox_path": str(vsvox_path),
+            "strip_path": lr["strip_path"],
+            "strip_png_b64": png_bytes_to_data_url(strip_bytes),
+            "audit_path": lr["audit_path"],
+            "audit_summary": {
+                "baked_mode": aud["baked_shadow_audit"]["mode"],
+                "baked_warn": bool(aud["baked_shadow_audit"]["warning_flagged"]),
+                "oklab_l_span": aud["oklab_l_span"],
+                "orphan_speckle_ratio": aud["orphan_speckle_ratio"],
+                "flat_cutout_mass_ratio": aud["flat_cutout_mass_ratio"],
+                "gap28": ang["low_angle_gap_ratio_28deg"],
+                "sub_draws": ang["recommended_sub_draws"],
+            },
+            "validation": val_rep,
+            "diagnostics": all_diags,
+            "repair_hints": repair_hints,
+            "errors": list(val_rep.get("errors") or []),
+            "warnings": list(aud.get("warnings") or []) + list(val_rep.get("warnings") or []),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
-    if topic == "roster":
-        return {
-            "schema": "vsroster/1",
-            "limits": {"impostor_sb": 64, "shadow_sb": 16},
-            "cli": "python3 cli.py build-roster <manifest.json> [--out <dir>]",
-        }
-    if topic == "map":
-        return {
-            "schema": "vsmap/1",
-            "cli": "python3 cli.py generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>",
-        }
-    if topic == "spritesheet":
-        return {
-            "topic": "spritesheet",
-            "path_a": "python3 cli.py export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]",
-            "sheet": "python3 cli.py export-spritesheet <in.vsvox> --out <dir> --dirs 16",
-        }
-    return {"topic": topic, "description": _DOC_ROUTE_TOPICS[topic]}
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
 
 
 @router.get("/doc-route/{topic}")
 async def api_v2_doc_route(topic: str, schema_json: bool = False) -> dict[str, Any]:
     t = str(topic or "").strip().lower()
-    if t != "list" and t not in _DOC_ROUTE_TOPICS:
+    if t == "list":
+        topics = engine_doc_router.list_doc_route_topics()
+        descs = engine_doc_router.DOC_ROUTE_DESCRIPTIONS
+        schema_obj: dict[str, Any] | None = (
+            {"topics": topics, "descriptions": dict(descs)} if schema_json else None
+        )
+        text = "Available doc-route topics:\n" + "\n".join(
+            f"  - {k:<12} {descs[k]}" for k in topics
+        )
+        return {
+            "ok": True,
+            "topic": t,
+            "schema": schema_obj,
+            "text": text,
+        }
+
+    try:
+        res = engine_doc_router.resolve_doc_route(t, STUDIO_ROOT)
+    except ValueError as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown doc-route topic '{topic}'. Valid topics: {', '.join(['list', *_DOC_ROUTE_TOPICS.keys()])}",
-        )
-
-    builder_doc = STUDIO_ROOT / "docs" / "AI_MODEL_BUILDER_CONTRACT.md"
-    godot_doc = STUDIO_ROOT / "adapters" / "godot" / "README_GODOT4.md"
-    readme_doc = STUDIO_ROOT / "README.md"
-    skill_doc = STUDIO_ROOT / "skills" / "voxelstack-sprite-stacking" / "SKILL.md"
-
-    schema_obj: dict[str, Any] | None = _doc_route_schema(t) if schema_json else None
-
-    if t == "list":
-        text = "Available doc-route topics:\n" + "\n".join(
-            f"  - {k:<12} {desc}" for k, desc in _DOC_ROUTE_TOPICS.items()
-        )
-    elif t in ("skill", "stacking"):
-        text = skill_doc.read_text(encoding="utf-8").rstrip() if skill_doc.is_file() else ""
-    elif t == "ply":
-        sc = engine_ply.get_ply_schema_json()
-        lines = [
-            "# vsply/1 Declarative Slice DSL",
-            "CLI: python3 cli.py build-ply <spec.json> --out <dir>",
-            "Loop: python3 cli.py author-check <spec.json> --role <role>",
-            "Ops:",
-        ] + [f"  - {k}: {v}" for k, v in sc["ops"].items()] + [
-            "Guards: " + ", ".join(sc["guards"]),
-        ]
-        text = "\n".join(lines)
-    elif t == "csg":
-        out = _slice_doc_lines(builder_doc, 1, 56)
-        out.append("\nBODY_PLANS: biped_trooper, quadruped_mech, tracked_hull, vtol_craft, turret_bunker")
-        text = "\n".join(out[:58]).rstrip()
-    elif t == "aseprite":
-        text = "\n".join(_slice_doc_lines(builder_doc, 94, 145)[:58]).rstrip()
-    elif t == "map":
-        text = "\n".join(_slice_doc_lines(readme_doc, 762, 803)[:58]).rstrip()
-    elif t == "roster":
-        out = _slice_doc_lines(readme_doc, 690, 697) + [""] + _slice_doc_lines(readme_doc, 777, 787)
-        text = "\n".join(out[:58]).rstrip()
-    elif t == "vfx":
-        text = "\n".join(_slice_doc_lines(builder_doc, 147, 162)[:58]).rstrip()
-    else:  # spritesheet
-        text = "\n".join(_slice_doc_lines(godot_doc, 11, 59)[:58]).rstrip()
+            detail=f"Unknown doc-route topic '{topic}'. Valid topics: {', '.join(['list', *engine_doc_router.DOC_ROUTE_TOPICS])}",
+        ) from exc
 
     return {
         "ok": True,
-        "topic": t,
-        "schema": schema_obj,
-        "text": text,
+        "topic": res["topic"],
+        "schema": res["schema"] if schema_json else None,
+        "text": res["text"],
     }

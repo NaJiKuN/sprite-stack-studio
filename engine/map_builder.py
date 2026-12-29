@@ -409,6 +409,11 @@ def generate_rts_map(
     gd = int(grid_d)
     if gw < 33 or gd < 33 or gw > 513 or gd > 513 or (gw % 2) == 0 or (gd % 2) == 0:
         raise ValueError(f"grid_w/grid_d must be odd integers in [33..513], got {gw}x{gd}")
+    if isinstance(cell_size, bool):
+        raise ValueError(f"cell_size must be a finite positive number, got {cell_size!r}")
+    cell_size = float(cell_size)
+    if not (math.isfinite(cell_size) and cell_size > 0.0):
+        raise ValueError(f"cell_size must be a finite positive number, got {cell_size!r}")
     s_sz = max(32, min(512, int(splat_size)))
 
     bcfg = BIOME_CONFIGS[biome_key]

@@ -14,7 +14,9 @@ from .types import ViewBundle
 def _ensure_pil(img: Image.Image | str | Path) -> Image.Image:
     if isinstance(img, Image.Image):
         return img
-    return Image.open(img)
+    with Image.open(img) as opened:
+        opened.load()
+        return opened.copy()
 
 
 def label_connected_components_4(mask: np.ndarray) -> tuple[np.ndarray, int]:
