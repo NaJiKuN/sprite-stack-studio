@@ -8,13 +8,14 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .image_safety import open_image_safe
 from .types import ViewBundle
 
 
 def _ensure_pil(img: Image.Image | str | Path) -> Image.Image:
     if isinstance(img, Image.Image):
         return img
-    with Image.open(img) as opened:
+    with open_image_safe(img) as opened:
         opened.load()
         return opened.copy()
 

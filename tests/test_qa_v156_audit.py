@@ -1786,6 +1786,189 @@ assert.equal(resolveRemappedSliceIdx(part, 7), 4);
             for cmd_name in dispatched:
                 self.assertIn(cmd_name, banner, f"Missing {cmd_name} in cli.py Subcommands banner")
 
+    def test_pass11_image_decompression_bomb_guards(self) -> None:
+        import struct
+        import tempfile
+        import warnings
+        import zlib
+        from pathlib import Path
+        from PIL import Image
+        from engine.image_safety import MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, open_image_safe, validate_image_dimensions
+        from engine import inverse_ref, pipeline, preflight, slice_importer
+
+        def _write_solid_rgba_png(path: Path, width: int, height: int) -> None:
+            def _chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+            row = b"\x00" + b"\x00" * (width * 4)
+            comp = zlib.compressobj(level=1)
+            idat_parts = [comp.compress(row) for _ in range(height)]
+            idat_parts.append(comp.flush())
+            idat = b"".join(idat_parts)
+            png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+            path.write_bytes(png)
+
+        # Direct helper boundary checks
+        with self.subTest(case="validate_image_dimensions"):
+            self.assertEqual(validate_image_dimensions(MAX_IMAGE_DIM, 4096), (MAX_IMAGE_DIM, 4096))
+            for bad_w, bad_h in ((0, 16), (16, 0), (-4, 16), (MAX_IMAGE_DIM + 1, 1), (8000, 8000), (True, 16)):
+                with self.assertRaises(ValueError):
+                    validate_image_dimensions(bad_w, bad_h)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            p_8k = td_path / "bomb_8000.png"
+            p_16k = td_path / "bomb_16384.png"
+            _write_solid_rgba_png(p_8k, 8000, 8000)
+            _write_solid_rgba_png(p_16k, 16384, 16384)
+            self.assertGreater(8000 * 8000, MAX_IMAGE_PIXELS)
+
+            def _open_with_cm(p: Path) -> None:
+                with open_image_safe(p):
+                    pass
+
+            for label, png_path in (("8000x8000", p_8k), ("16384x16384", p_16k)):
+                for entry_name, fn in (
+                    ("open_image_safe", _open_with_cm),
+                    ("preflight.inspect_sheet", lambda p: preflight.inspect_sheet(p)),
+                    ("slice_importer.import_slices_to_vsvox", lambda p: slice_importer.import_slices_to_vsvox(p, slice_size=(64, 64))),
+                    ("inverse_ref.normalize_reference_image", lambda p: inverse_ref.normalize_reference_image(str(p))),
+                    ("pipeline.run_pipeline", lambda p: pipeline.run_pipeline(str(p))),
+                ):
+                    with self.subTest(bomb=label, entry=entry_name):
+                        with warnings.catch_warnings(record=True) as caught:
+                            warnings.simplefilter("always", Image.DecompressionBombWarning)
+                            with self.assertRaises(ValueError):
+                                fn(png_path)
+                        bomb_warns = [w for w in caught if issubclass(w.category, Image.DecompressionBombWarning)]
+                        self.assertEqual(bomb_warns, [], f"Unexpected DecompressionBombWarning in {entry_name} ({label})")
+
+    def test_pass11_glb_indices_voxelize_bounds_and_obj_text(self) -> None:
+        import json
+        import struct
+        import warnings
+        import numpy as np
+        from engine.mesh_voxelizer import load_glb_scene_info, load_obj_meshes, voxelize_mesh_to_grid
+
+        def _make_glb(gltf_obj: dict, bin_bytes: bytes) -> bytes:
+            j = json.dumps(gltf_obj, separators=(",", ":")).encode("utf-8")
+            j += b" " * ((4 - len(j) % 4) % 4)
+            b = bin_bytes + b"\x00" * ((4 - len(bin_bytes) % 4) % 4)
+            total = 12 + 8 + len(j) + 8 + len(b)
+            return (
+                struct.pack("<III", 0x46546C67, 2, total)
+                + struct.pack("<II", len(j), 0x4E4F534A)
+                + j
+                + struct.pack("<II", len(b), 0x004E4942)
+                + b
+            )
+
+        verts_bin = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            dtype="<f4",
+        ).tobytes()
+
+        def _glb_with_indices(idx_bytes: bytes, comp_type: int, bcf: list | None = None) -> bytes:
+            buf = verts_bin + idx_bytes
+            gltf: dict = {
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": len(buf)}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": len(verts_bin)},
+                    {"buffer": 0, "byteOffset": len(verts_bin), "byteLength": len(idx_bytes)},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": comp_type, "count": 3, "type": "SCALAR"},
+                ],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+                "nodes": [{"name": "tri", "mesh": 0}],
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+            }
+            if bcf is not None:
+                gltf["materials"] = [{"pbrMetallicRoughness": {"baseColorFactor": bcf}}]
+                gltf["meshes"][0]["primitives"][0]["material"] = 0
+            return _make_glb(gltf, buf)
+
+        # 1. OOB index [0, 1, 999999] -> ValueError
+        with self.subTest(case="glb_oob_index"):
+            idx_oob = np.array([0, 1, 999999], dtype="<u4").tobytes()
+            with self.assertRaises(ValueError):
+                load_glb_scene_info(_glb_with_indices(idx_oob, 5125))
+
+        # 2. uint32 0xFFFFFFFF wrap -> ValueError (never casts to -1)
+        with self.subTest(case="glb_uint32_max_wrap"):
+            idx_wrap = np.array([0, 1, 0xFFFFFFFF], dtype="<u4").tobytes()
+            with self.assertRaises(ValueError):
+                load_glb_scene_info(_glb_with_indices(idx_wrap, 5125))
+
+        # 3. FLOAT (5126) indices -> ValueError
+        with self.subTest(case="glb_float_indices"):
+            idx_flt = np.array([0.0, 1.0, 2.0], dtype="<f4").tobytes()
+            with self.assertRaises(ValueError):
+                load_glb_scene_info(_glb_with_indices(idx_flt, 5126))
+
+        # 4. baseColorFactor extreme finite values clamped in float64 -> 0 RuntimeWarning
+        with self.subTest(case="glb_extreme_base_color_factor"):
+            idx_ok = np.array([0, 1, 2], dtype="<u2").tobytes()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                parts, cols = load_glb_scene_info(_glb_with_indices(idx_ok, 5123, [1e308, -1e308, 0.5, 1.0]))
+            rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+            self.assertEqual(rt_warns, [])
+            self.assertIn("tri", parts)
+            self.assertAlmostEqual(cols["tri"][0], 1.0, places=5)
+            self.assertAlmostEqual(cols["tri"][1], 0.0, places=5)
+            self.assertAlmostEqual(cols["tri"][2], 0.5, places=5)
+
+        # 5. Long raw OBJ text (> 5000 chars) does not raise OSError ENAMETOOLONG
+        with self.subTest(case="obj_long_raw_text"):
+            comment = "# " + ("a" * 5200) + "\n"
+            obj_text = comment + "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+            self.assertGreater(len(obj_text), 5000)
+            obj_parts = load_obj_meshes(obj_text)
+            self.assertIn("mesh", obj_parts)
+            self.assertEqual(obj_parts["mesh"][1].shape, (1, 3))
+
+        # 6. voxelize_mesh_to_grid shape / finiteness guards -> ValueError
+        tri_v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        tri_f = np.array([[0, 1, 2]], dtype=np.int32)
+        for label, verts, wmin, wmax, gshape in (
+            ("grid_1000", tri_v, [0, 0, 0], [1, 1, 1], (1000, 1000, 1000)),
+            ("grid_zero", tri_v, [0, 0, 0], [1, 1, 1], (0, 0, 0)),
+            ("nan_verts", np.array([[float("nan"), 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32), [0, 0, 0], [1, 1, 1], (8, 8, 8)),
+            ("nan_wmin", tri_v, [float("nan"), 0, 0], [1, 1, 1], (8, 8, 8)),
+            ("nan_wmax", tri_v, [0, 0, 0], [1, float("inf"), 1], (8, 8, 8)),
+        ):
+            with self.subTest(case=f"voxelize_{label}"):
+                with self.assertRaises(ValueError):
+                    voxelize_mesh_to_grid(verts, tri_f, wmin, wmax, gshape)
+
+    def test_pass11_slice_importer_rejects_nan_params(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from engine.slice_importer import import_slices_to_vsvox
+
+        with tempfile.TemporaryDirectory() as td:
+            png_path = Path(td) / "strip.png"
+            Image.new("RGBA", (8, 8), (200, 100, 50, 255)).save(png_path)
+            for label, kwargs in (
+                ("nan_canonical_dz", {"canonical_dz": float("nan")}),
+                ("inf_canonical_dz", {"canonical_dz": float("inf")}),
+                ("zero_canonical_dz", {"canonical_dz": 0.0}),
+                ("nan_ao_strength", {"ao_strength": float("nan")}),
+                ("neg_ao_strength", {"ao_strength": -0.1}),
+                ("nan_normal_sigma", {"normal_sigma": float("nan")}),
+                ("neg_normal_sigma", {"normal_sigma": -0.5}),
+            ):
+                with self.subTest(case=label):
+                    with self.assertRaises(ValueError):
+                        import_slices_to_vsvox(png_path, slice_size=(4, 4), **kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

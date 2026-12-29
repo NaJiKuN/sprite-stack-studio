@@ -42,6 +42,7 @@ from engine import APP_VERSION
 from engine import batch as engine_batch
 from engine import carver as engine_carver
 from engine import exporter as engine_exporter
+from engine.image_safety import open_image_safe
 from engine import pipeline as engine_pipeline
 from engine import preflight as engine_preflight
 from engine import presets as engine_presets
@@ -176,7 +177,7 @@ def _compute_auto_split_parts(
     view_offsets = pf_norm["view_offsets"]
     auto_align_fb = bool(pf_raw.get("auto_align_fb", preset.get("auto_align_fb", False)))
 
-    with Image.open(input_path) as img:
+    with open_image_safe(input_path) as img:
         extract_kwargs: dict[str, Any] = {
             "side_nose": side_nose,
             "view_offsets": view_offsets,
@@ -278,7 +279,7 @@ def _run_single(args: argparse.Namespace) -> int:
             zip_path = out_dir.parent / f"{out_dir.name}.zip"
             _zip_dir(out_dir, zip_path)
             print(f"[zip]  Archive written to {zip_path}")
-    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         print(f"[error] Bake failed for '{input_path.name}': {exc}", file=sys.stderr)
         return 1
 
@@ -294,7 +295,7 @@ def _run_batch(args: argparse.Namespace) -> int:
     try:
         out_root.mkdir(parents=True, exist_ok=True)
         items = _discover_batch_items(batch_dir)
-    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         print(f"[error] Batch discovery failed for '{batch_dir}': {exc}", file=sys.stderr)
         return 1
     if not items:
@@ -428,7 +429,7 @@ def _run_batch(args: argparse.Namespace) -> int:
 
         try:
             summary = engine_batch.run_batch_export(**call_kwargs)
-        except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+        except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
             print(f"[error] Batch export failed: {exc}", file=sys.stderr)
             return 1
     elapsed_s = time.perf_counter() - t0
@@ -1153,7 +1154,7 @@ def _run_build_csg(argv: list[str]) -> int:
                 f"[build-csg] Critic IoU={audit['silhouette_iou']:.4f} (gate={audit['iou_threshold']}) | "
                 f"dE={audit['mean_delta_e_oklab']:.4f} | pass={audit['pass_gate']}"
             )
-        except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+        except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
             print(f"[error] build-csg --ref failed for '{asset_id}': {exc}", file=sys.stderr)
             return 1
 
@@ -1459,7 +1460,7 @@ def _run_refine_ref(argv: list[str]) -> int:
 
         vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", vsvox_bytes)
         man = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
-    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         print(f"[error] refine-ref failed for '{src_path.name}': {exc}", file=sys.stderr)
         return 1
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1567,7 +1568,7 @@ def _run_import_slices(argv: list[str]) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", payload)
         man = engine_vsvox.write_vsvox_manifest(vs_path, payload)
-    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError) as exc:
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         print(f"[error] import-slices failed for '{src.name}': {exc}", file=sys.stderr)
         return 1
     ms = (time.perf_counter() - t0) * 1000.0

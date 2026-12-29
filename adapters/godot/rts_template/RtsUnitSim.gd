@@ -366,10 +366,20 @@ func _far_enough_from_nodes_q10(cx: int, cy: int, min_sep2: int, existing_nodes:
 	return true
 
 
+static func _sat_add_i64(a: int, b: int) -> int:
+	const I64_MAX := 9223372036854775807
+	const I64_MIN := -9223372036854775807 - 1
+	if b > 0 and a > I64_MAX - b:
+		return I64_MAX
+	if b < 0 and a < I64_MIN - b:
+		return I64_MIN
+	return a + b
+
+
 func _record_damage_dealt_q10(attacker_f: int, prev_hp_q10: int, new_hp_q10: int) -> void:
 	var dealt: int = maxi(0, prev_hp_q10 - new_hp_q10)
 	if dealt > 0 and attacker_f >= 0 and attacker_f < damage_dealt_q10_by_faction.size():
-		damage_dealt_q10_by_faction[attacker_f] += dealt
+		damage_dealt_q10_by_faction[attacker_f] = _sat_add_i64(int(damage_dealt_q10_by_faction[attacker_f]), dealt)
 
 
 func init_sim(_sdk_dir: String, terrain: Node, map_data: Dictionary = {}, match_cfg: Dictionary = {}) -> void:
@@ -1023,7 +1033,7 @@ func apply_command(cmd: Dictionary, record_to_journal: bool = true) -> bool:
 						if slot >= 0 and slot < bq.size():
 							var sid_c: String = str(bq[slot])
 							var c_spec: Dictionary = faction_db.get_spec_by_id(arch, sid_c)
-							credits_i64[faction] += int(c_spec.get("cost_i64", 0))
+							credits_i64[faction] = _sat_add_i64(int(credits_i64[faction]), int(c_spec.get("cost_i64", 0)))
 							bq.remove_at(slot)
 							if slot == 0:
 								fac_u["build_progress_ticks"] = 0
@@ -2012,14 +2022,16 @@ func _step_projectiles_q10() -> void:
 						var ddy: int = int(tgt_a["y_q10"]) - iy_q10
 						var sr_q10: int = splash_r * flow.cell_q10
 						if ddx * ddx + ddy * ddy <= sr_q10 * sr_q10:
-							var prev_hp_a: int = int(tgt_a["hp_q10"])
-							var new_hp_a: int = maxi(0, prev_hp_a - int(pr["damage_q10"]))
-							tgt_a["hp_q10"] = new_hp_a
-							if int(tgt_a["faction"]) != fac:
-								_record_damage_dealt_q10(fac, prev_hp_a, new_hp_a)
-							tgt_a["hit_flash_ticks"] = 10
-							if new_hp_a <= 0:
-								_kill_unit_q10(tgt_a)
+							var dmg_a: int = int(pr["damage_q10"])
+							if dmg_a > 0:
+								var prev_hp_a: int = int(tgt_a["hp_q10"])
+								var new_hp_a: int = maxi(0, prev_hp_a - dmg_a)
+								tgt_a["hp_q10"] = new_hp_a
+								if int(tgt_a["faction"]) != fac:
+									_record_damage_dealt_q10(fac, prev_hp_a, new_hp_a)
+								tgt_a["hit_flash_ticks"] = 10
+								if new_hp_a <= 0:
+									_kill_unit_q10(tgt_a)
 			elif (t & 1) == 0:
 				pending_vfx_events.append({
 					"kind": "projectile_trail", "proj_kind": kind, "faction": fac,
@@ -2087,15 +2099,17 @@ func _step_projectiles_q10() -> void:
 func _detonate_homing_q10(pr: Dictionary, ix_q10: int, iy_q10: int, iz_q10: int, tgt_m: Dictionary) -> void:
 	var fac: int = int(pr["faction"])
 	if not tgt_m.is_empty() and bool(tgt_m["alive"]):
-		var prev_hp_m: int = int(tgt_m["hp_q10"])
-		var new_hp_m: int = maxi(0, prev_hp_m - int(pr["damage_q10"]))
-		tgt_m["hp_q10"] = new_hp_m
-		if int(tgt_m["faction"]) != fac:
-			_record_damage_dealt_q10(fac, prev_hp_m, new_hp_m)
-		tgt_m["hit_flash_ticks"] = 8
-		pending_audio_events.append({"kind": "hit", "faction": int(tgt_m["faction"]), "x_q10": int(tgt_m["x_q10"]), "y_q10": int(tgt_m["y_q10"])})
-		if new_hp_m <= 0:
-			_kill_unit_q10(tgt_m)
+		var dmg_m: int = int(pr["damage_q10"])
+		if dmg_m > 0:
+			var prev_hp_m: int = int(tgt_m["hp_q10"])
+			var new_hp_m: int = maxi(0, prev_hp_m - dmg_m)
+			tgt_m["hp_q10"] = new_hp_m
+			if int(tgt_m["faction"]) != fac:
+				_record_damage_dealt_q10(fac, prev_hp_m, new_hp_m)
+			tgt_m["hit_flash_ticks"] = 8
+			pending_audio_events.append({"kind": "hit", "faction": int(tgt_m["faction"]), "x_q10": int(tgt_m["x_q10"]), "y_q10": int(tgt_m["y_q10"])})
+			if new_hp_m <= 0:
+				_kill_unit_q10(tgt_m)
 	pending_vfx_events.append({
 		"kind": "shockwave", "x_q10": ix_q10, "y_q10": iy_q10, "z_q10": iz_q10,
 		"radius_q10": 14336, "faction": fac,
@@ -2453,8 +2467,8 @@ func _step_unit_orders_q10(u: Dictionary) -> void:
 			if not best_fac.is_empty():
 				u["tx_q10"] = int(best_fac["x_q10"]); u["ty_q10"] = int(best_fac["y_q10"])
 				if best_fd2 <= 4849664000: # <= ~68 vox from factory center
-					credits_i64[fac] += cargo
-					harvest_income_total_i64[fac] += cargo
+					credits_i64[fac] = _sat_add_i64(int(credits_i64[fac]), cargo)
+					harvest_income_total_i64[fac] = _sat_add_i64(int(harvest_income_total_i64[fac]), cargo)
 					u["cargo_i64"] = 0
 					if rn.is_empty() or int(rn.get("remaining_i64", 0)) <= 0:
 						var next_id: int = -1

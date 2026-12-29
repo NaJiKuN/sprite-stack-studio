@@ -1152,6 +1152,146 @@ func _test_g25_cpu_lobby_replay() -> void:
 	_assert_true(int(flow_chk.atan2_bam(0, p9_i64_min)) == 2048 and int(flow_chk.atan2_bam(p9_i64_min, 0)) == 3072, "G25-CPU-LOBBY-REPLAY Pass-10 atan2_bam(INT64_MIN) mismatch (%d, %d)" % [int(flow_chk.atan2_bam(0, p9_i64_min)), int(flow_chk.atan2_bam(p9_i64_min, 0))])
 	_assert_true(int(flow_chk.atan2_bam(p9_i64_min, p9_i64_min)) == 2560, "G25-CPU-LOBBY-REPLAY Pass-10 atan2_bam(MIN,MIN) expected 2560, got %d" % int(flow_chk.atan2_bam(p9_i64_min, p9_i64_min)))
 
+	# Pass-11: Combat negative damage, FactionDB load clamping, int64 saturation, cast_3d_vision_q10 slope wrap
+	# (a) Negative damage_q10 homing & artillery projectiles do not heal targets
+	var p11_tgt_idx: int = -1
+	for ui_p11 in range(root_ctrl.sim.units.size()):
+		var u_p11: Dictionary = root_ctrl.sim.units[ui_p11]
+		if bool(u_p11["alive"]) and int(u_p11["faction"]) == 1 and not bool(u_p11["is_static_building"]):
+			p11_tgt_idx = ui_p11
+			break
+	_assert_true(p11_tgt_idx >= 0, "G25-CPU-LOBBY-REPLAY Pass-11 failed to find alive faction-1 target")
+	if p11_tgt_idx >= 0:
+		var p11_tgt: Dictionary = root_ctrl.sim.units[p11_tgt_idx]
+		var p11_hp0: int = int(p11_tgt["hp_q10"])
+		var p11_max_hp0: int = int(p11_tgt["max_hp_q10"])
+		var p11_dom0: int = int(p11_tgt["domain"])
+		var p11_lay0: int = int(p11_tgt["layer_id"])
+		var p11_flash0: int = int(p11_tgt["hit_flash_ticks"])
+		var p11_proj_bak: Array[Dictionary] = []
+		p11_proj_bak.assign(root_ctrl.sim.projectiles.duplicate(true))
+		var p11_vfx_sz0: int = root_ctrl.sim.pending_vfx_events.size()
+		var p11_aud_sz0: int = root_ctrl.sim.pending_audio_events.size()
+		var p11_dmg_bak: int = int(root_ctrl.sim.damage_dealt_q10_by_faction[0])
+		p11_tgt["domain"] = 0
+		p11_tgt["layer_id"] = 0
+		var p11_tx: int = int(p11_tgt["x_q10"])
+		var p11_ty: int = int(p11_tgt["y_q10"])
+		var p11_tz: int = int(p11_tgt["z_q10"])
+		root_ctrl.sim._detonate_homing_q10({
+			"faction": 0, "damage_q10": -20480,
+		}, p11_tx, p11_ty, p11_tz, p11_tgt)
+		_assert_true(int(p11_tgt["hp_q10"]) == p11_hp0 and int(p11_tgt["hp_q10"]) <= p11_max_hp0, "G25-CPU-LOBBY-REPLAY Pass-11 negative-damage homing healed target (%d -> %d)" % [p11_hp0, int(p11_tgt["hp_q10"])])
+		root_ctrl.sim.projectiles.clear()
+		root_ctrl.sim.projectiles.append({
+			"kind": _FactionDB.WEAPON_ARTILLERY, "faction": 0, "shooter_uid": -1,
+			"target_uid": int(p11_tgt["uid"]), "target_layer": 0,
+			"x0_q10": p11_tx, "y0_q10": p11_ty, "z0_q10": p11_tz,
+			"tx_q10": p11_tx, "ty_q10": p11_ty, "tz_q10": p11_tz,
+			"x_q10": p11_tx, "y_q10": p11_ty, "z_q10": p11_tz,
+			"vx_q10": 0, "vy_q10": 0, "vz_q10": 0,
+			"arc_h_q10": 0, "t_elapsed": 0, "t_total": 1,
+			"damage_q10": -20480, "splash_r_cells": 2, "blast_p_q10": 0, "crater_r_q10": 0,
+		})
+		root_ctrl.sim._step_projectiles_q10()
+		_assert_true(int(p11_tgt["hp_q10"]) == p11_hp0 and int(p11_tgt["hp_q10"]) <= p11_max_hp0, "G25-CPU-LOBBY-REPLAY Pass-11 negative-damage artillery healed target (%d -> %d)" % [p11_hp0, int(p11_tgt["hp_q10"])])
+		root_ctrl.sim.projectiles.assign(p11_proj_bak)
+		root_ctrl.sim.pending_vfx_events.resize(p11_vfx_sz0)
+		root_ctrl.sim.pending_audio_events.resize(p11_aud_sz0)
+		root_ctrl.sim.damage_dealt_q10_by_faction[0] = p11_dmg_bak
+		p11_tgt["hp_q10"] = p11_hp0
+		p11_tgt["domain"] = p11_dom0
+		p11_tgt["layer_id"] = p11_lay0
+		p11_tgt["hit_flash_ticks"] = p11_flash0
+
+	# (b) RtsFactionDB.load_from_dict clamps malformed negative numeric fields & ability heal_q10
+	var p11_db := _FactionDB.new()
+	var p11_db_ok: bool = p11_db.load_from_dict({
+		"schema": "vsfactions/1",
+		"abilities": {
+			"bad_ab": {"id": "bad_ab", "cooldown_ticks": -10, "duration_ticks": -5, "radius_vox": -8.0, "range_vox": -4.0, "heal_hp": -50.0},
+		},
+		"factions": {
+			"bad_fac": {
+				"buildings": [{
+					"spec_id": "bad_b", "hp_q10": -10240, "vision_r_q10": -1024, "range_r_q10": -1024,
+					"damage_q10": -20480, "footprint_half_q10": -2048, "radius_q10": -1024,
+				}],
+				"units": [{
+					"spec_id": "bad_u", "hp_q10": -10240, "speed_q10": -4096, "vision_r_q10": -1024,
+					"range_r_q10": -1024, "min_range_q10": 512, "damage_q10": -20480, "radius_q10": -1024,
+				}],
+			},
+		},
+	})
+	_assert_true(p11_db_ok, "G25-CPU-LOBBY-REPLAY Pass-11 load_from_dict(malformed) returned false")
+	var p11_u_spec: Dictionary = p11_db.get_spec_by_id("bad_fac", "bad_u")
+	var p11_b_spec: Dictionary = p11_db.get_spec_by_id("bad_fac", "bad_b")
+	var p11_ab_spec: Dictionary = p11_db.get_ability_spec("bad_ab")
+	_assert_true(int(p11_u_spec.get("hp_q10", 0)) == 1024 and int(p11_u_spec.get("speed_q10", -1)) == 0 and int(p11_u_spec.get("vision_r_q10", -1)) == 0 and int(p11_u_spec.get("range_r_q10", -1)) == 0 and int(p11_u_spec.get("min_range_q10", -1)) == 0 and int(p11_u_spec.get("damage_q10", -1)) == 0 and int(p11_u_spec.get("radius_q10", 0)) == 1024, "G25-CPU-LOBBY-REPLAY Pass-11 unit spec not clamped: %s" % str(p11_u_spec))
+	_assert_true(int(p11_b_spec.get("hp_q10", 0)) == 1024 and int(p11_b_spec.get("vision_r_q10", -1)) == 0 and int(p11_b_spec.get("range_r_q10", -1)) == 0 and int(p11_b_spec.get("damage_q10", -1)) == 0 and int(p11_b_spec.get("footprint_half_q10", -1)) == 0 and int(p11_b_spec.get("radius_q10", 0)) == 1024, "G25-CPU-LOBBY-REPLAY Pass-11 building spec not clamped: %s" % str(p11_b_spec))
+	_assert_true(int(p11_ab_spec.get("cooldown_ticks", -1)) >= 0 and int(p11_ab_spec.get("duration_ticks", -1)) == 0 and int(p11_ab_spec.get("radius_q10", -1)) == 0 and int(p11_ab_spec.get("range_q10", -1)) == 0 and int(p11_ab_spec.get("heal_q10", -1)) == 0, "G25-CPU-LOBBY-REPLAY Pass-11 ability spec not clamped: %s" % str(p11_ab_spec))
+
+	# (c) Saturating int64 add on credits_i64, harvest_income_total_i64, damage_dealt_q10_by_faction
+	var p11_cred0_bak: int = int(root_ctrl.sim.credits_i64[0])
+	var p11_harv0_bak: int = int(root_ctrl.sim.harvest_income_total_i64[0])
+	var p11_dmg0_bak: int = int(root_ctrl.sim.damage_dealt_q10_by_faction[0])
+	var p11_aud_bak_c: int = root_ctrl.sim.pending_audio_events.size()
+	root_ctrl.sim.damage_dealt_q10_by_faction[0] = p9_i64_max - 5
+	root_ctrl.sim._record_damage_dealt_q10(0, 1000, 0)
+	_assert_true(int(root_ctrl.sim.damage_dealt_q10_by_faction[0]) == p9_i64_max, "G25-CPU-LOBBY-REPLAY Pass-11 damage_dealt_q10_by_faction wrapped: %d" % int(root_ctrl.sim.damage_dealt_q10_by_faction[0]))
+	var p11_fac_idx: int = -1
+	var p11_wrk_idx: int = -1
+	for ui_s in range(root_ctrl.sim.units.size()):
+		var u_s: Dictionary = root_ctrl.sim.units[ui_s]
+		if bool(u_s["alive"]) and int(u_s["faction"]) == 0:
+			if p11_fac_idx < 0 and bool(u_s["is_static_building"]) and str(u_s.get("role", "")) == "factory":
+				p11_fac_idx = ui_s
+			elif p11_wrk_idx < 0 and not bool(u_s["is_static_building"]):
+				p11_wrk_idx = ui_s
+	_assert_true(p11_fac_idx >= 0 and p11_wrk_idx >= 0, "G25-CPU-LOBBY-REPLAY Pass-11 missing faction-0 factory/unit for saturation test")
+	if p11_fac_idx >= 0 and p11_wrk_idx >= 0:
+		var p11_fac: Dictionary = root_ctrl.sim.units[p11_fac_idx]
+		var p11_bq_bak: Array = (p11_fac["build_queue"] as Array).duplicate()
+		var p11_bp_bak: int = int(p11_fac.get("build_progress_ticks", 0))
+		var p11_arch0: String = root_ctrl.sim.get_faction_archetype(0)
+		var p11_uspec0: Dictionary = root_ctrl.sim.faction_db.get_unit_spec_by_code(p11_arch0, 0)
+		(p11_fac["build_queue"] as Array).append(str(p11_uspec0["spec_id"]))
+		root_ctrl.sim.credits_i64[0] = p9_i64_max - 10
+		var p11_cancel_ok: bool = root_ctrl.sim.apply_command(_Journal.make_command(root_ctrl.sim.sim_tick + 1, 0, _Journal.CmdType.CMD_CANCEL_QUEUE, PackedInt64Array([int(p11_fac["uid"]), (p11_fac["build_queue"] as Array).size() - 1])), false)
+		_assert_true(p11_cancel_ok and int(root_ctrl.sim.credits_i64[0]) == p9_i64_max, "G25-CPU-LOBBY-REPLAY Pass-11 CMD_CANCEL_QUEUE credits wrapped: %d" % int(root_ctrl.sim.credits_i64[0]))
+		p11_fac["build_queue"] = p11_bq_bak
+		p11_fac["build_progress_ticks"] = p11_bp_bak
+		var p11_wrk_bak: Dictionary = (root_ctrl.sim.units[p11_wrk_idx] as Dictionary).duplicate(true)
+		var p11_wrk: Dictionary = root_ctrl.sim.units[p11_wrk_idx]
+		p11_wrk["order_type"] = root_ctrl.sim.ORDER_HARVEST
+		p11_wrk["harvest_target_id"] = -1
+		p11_wrk["cargo_i64"] = 50
+		p11_wrk["x_q10"] = int(p11_fac["x_q10"])
+		p11_wrk["y_q10"] = int(p11_fac["y_q10"])
+		root_ctrl.sim.credits_i64[0] = p9_i64_max - 10
+		root_ctrl.sim.harvest_income_total_i64[0] = p9_i64_max - 10
+		root_ctrl.sim._step_unit_orders_q10(p11_wrk)
+		_assert_true(int(root_ctrl.sim.credits_i64[0]) == p9_i64_max and int(root_ctrl.sim.harvest_income_total_i64[0]) == p9_i64_max, "G25-CPU-LOBBY-REPLAY Pass-11 harvest deposit wrapped (cred=%d harv=%d)" % [int(root_ctrl.sim.credits_i64[0]), int(root_ctrl.sim.harvest_income_total_i64[0])])
+		root_ctrl.sim.units[p11_wrk_idx] = p11_wrk_bak
+	root_ctrl.sim.credits_i64[0] = p11_cred0_bak
+	root_ctrl.sim.harvest_income_total_i64[0] = p11_harv0_bak
+	root_ctrl.sim.damage_dealt_q10_by_faction[0] = p11_dmg0_bak
+	root_ctrl.sim.pending_audio_events.resize(p11_aud_bak_c)
+
+	# (d) cast_3d_vision_q10 slope wrap at extreme eye_z = INT64_MIN
+	var FlowCls_p11: GDScript = load("res://rts_template/RtsFlowField.gd") as GDScript
+	var p11_flow: RefCounted = FlowCls_p11.new() as RefCounted
+	p11_flow.init_from_terrain(null, {}, 2)
+	p11_flow.slab_floor_q10.fill(0)
+	p11_flow.water_level_q10 = -100000
+	p11_flow.brick_solid_mask_u16.fill(0)
+	p11_flow.cast_3d_vision_q10(0, 0, 64, 64, p9_i64_min, 10, 0)
+	var p11_vis_cnt: int = 0
+	for p11_vb in p11_flow._vis_buckets[0][0]:
+		p11_vis_cnt += int(p11_vb)
+	_assert_true(p11_vis_cnt < 317, "G25-CPU-LOBBY-REPLAY Pass-11 cast_3d_vision_q10(eye_z=INT64_MIN) wrapped (visible=%d, expected < 317)" % p11_vis_cnt)
+
 	# 8. Dispose cleanly + wipe temp directory
 	_dispose_rts_root_node(root_ctrl)
 	_rm_dir_recursive(tmp_dir)

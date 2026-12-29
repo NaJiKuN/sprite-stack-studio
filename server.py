@@ -49,6 +49,7 @@ from engine import batch as engine_batch
 from engine import carver as engine_carver
 from engine import cavity as engine_cavity
 from engine import exporter as engine_exporter
+from engine import image_safety as engine_image_safety
 from engine import kitbash as engine_kitbash
 from engine import materials as engine_materials
 from engine import palette as engine_palette
@@ -1616,7 +1617,7 @@ def api_asset_image(
         return FileResponse(target, media_type="image/png")
 
     try:
-        with Image.open(target) as img:
+        with engine_image_safety.open_image_safe(target) as img:
             buf = io.BytesIO()
             img.convert("RGBA").save(buf, format="PNG")
             return Response(content=buf.getvalue(), media_type="image/png")
@@ -1687,7 +1688,7 @@ async def api_upload(file: UploadFile = File(...)) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Invalid upload filename")
 
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
+        with engine_image_safety.open_image_safe(io.BytesIO(raw_bytes)) as img:
             img.load()
             img_w, img_h = int(img.width), int(img.height)
             inspect_info = engine_preflight.inspect_sheet(img)
@@ -1740,7 +1741,7 @@ def api_inspect_views(req: InspectViewsRequest) -> dict[str, Any]:
             )
             vb = vox_data["view_bundle"]
         else:
-            with Image.open(src_path) as img:
+            with engine_image_safety.open_image_safe(src_path) as img:
                 vb = _extract_four_views_from_preflight(
                     img,
                     pf,
@@ -1782,7 +1783,7 @@ def api_auto_align(req: AutoAlignRequest) -> dict[str, Any]:
 
     max_shift = max(1, min(32, int(req.max_shift)))
     try:
-        with Image.open(src_path) as img:
+        with engine_image_safety.open_image_safe(src_path) as img:
             vb = _extract_four_views_from_preflight(
                 img, pf, view_offsets=None, use_pf_offsets=False, quality="bake"
             )
@@ -1814,7 +1815,7 @@ def api_suggest_cavity(req: SuggestCavityRequest) -> dict[str, Any]:
         if _is_vox_path(src_path):
             vb = engine_vox.load_vox_volume(src_path, max_dim=224)["view_bundle"]
         else:
-            with Image.open(src_path) as img:
+            with engine_image_safety.open_image_safe(src_path) as img:
                 vb = _extract_four_views_from_preflight(img, pf, use_pf_offsets=True, quality="bake")
         masks = engine_cavity.suggest_cavity_masks(
             vb,
@@ -1885,7 +1886,7 @@ def api_auto_fit_split(req: AutoFitSplitRequest) -> dict[str, Any]:
                 z_height_px=int(vb.H),
             )
         else:
-            with Image.open(src_path) as img:
+            with engine_image_safety.open_image_safe(src_path) as img:
                 extract_kwargs: dict[str, Any] = {
                     "side_nose": side_nose,
                     "view_offsets": view_offsets,
@@ -2329,7 +2330,7 @@ async def api_import_sculta_bundle(request: Request) -> dict[str, Any]:
 
             # Validate uploaded texture sheet decodes cleanly as an image
             try:
-                with Image.open(io.BytesIO(tex_bytes)) as test_im:
+                with engine_image_safety.open_image_safe(io.BytesIO(tex_bytes)) as test_im:
                     test_im.load()
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Could not decode texture_sheet image: {exc}") from exc
@@ -2386,29 +2387,34 @@ async def api_import_sculta_bundle(request: Request) -> dict[str, Any]:
         if not _is_within(session_dir, SCULTA_UPLOADS_DIR):
             raise HTTPException(status_code=400, detail="Invalid Sculta session directory")
         session_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            glb_dest = session_dir / f"model{glb_ext}"
+            tex_dest = session_dir / f"views_hd{tex_ext}"
+            glb_dest.write_bytes(glb_bytes)
+            tex_dest.write_bytes(tex_bytes)
+            if meta_dict is not None:
+                (session_dir / "part_metadata.json").write_text(
+                    json.dumps(meta_dict, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
 
-        glb_dest = session_dir / f"model{glb_ext}"
-        tex_dest = session_dir / f"views_hd{tex_ext}"
-        glb_dest.write_bytes(glb_bytes)
-        tex_dest.write_bytes(tex_bytes)
-        if meta_dict is not None:
-            (session_dir / "part_metadata.json").write_text(
-                json.dumps(meta_dict, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
+            session = _register_sculta_session(
+                asset_id=asset_id,
+                bundle_dir=session_dir,
+                glb_path=glb_dest,
+                texture_sheet=tex_dest,
+                metadata=meta_dict,
             )
-
-        session = _register_sculta_session(
-            asset_id=asset_id,
-            bundle_dir=session_dir,
-            glb_path=glb_dest,
-            texture_sheet=tex_dest,
-            metadata=meta_dict,
-        )
-        default_cat = _detect_default_category(base_stem, category_group="sculta3d")
-        if not partial_preset.get("category"):
-            partial_preset = {**partial_preset, "category": default_cat}
-        preset = _merge_preset(partial_preset, asset_id=asset_id)
-        return _build_sculta_preview_cached(session, preset, overrides={}, quality=quality)
+            default_cat = _detect_default_category(base_stem, category_group="sculta3d")
+            if not partial_preset.get("category"):
+                partial_preset = {**partial_preset, "category": default_cat}
+            preset = _merge_preset(partial_preset, asset_id=asset_id)
+            return _build_sculta_preview_cached(session, preset, overrides={}, quality=quality)
+        except BaseException:
+            shutil.rmtree(session_dir, ignore_errors=True)
+            with _SCULTA_SESSIONS_LOCK:
+                _SCULTA_SESSIONS.pop(asset_id, None)
+            raise
 
     # JSON body path
     try:

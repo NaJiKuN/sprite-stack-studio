@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .image_safety import open_image_safe
 from .preflight import label_connected_components_4
 from .types import ViewBundle
 
@@ -263,7 +264,7 @@ def decode_canonical_mask(
         if "," in s and s.lower().startswith("data:"):
             s = s.split(",", 1)[1]
         raw_bytes = base64.b64decode(s)
-        with Image.open(BytesIO(raw_bytes)) as opened:
+        with open_image_safe(BytesIO(raw_bytes)) as opened:
             pil = opened.convert("RGBA")
         decoded = _decode_rgba_palette(np.asarray(pil, dtype=np.uint8), kind=kind)
         return _nearest_resample_2d(decoded, th, tw)
@@ -271,7 +272,7 @@ def decode_canonical_mask(
     if isinstance(mask_data, (bytes, bytearray)):
         if len(mask_data) == 0:
             return np.zeros((th, tw), dtype=np.int8)
-        with Image.open(BytesIO(mask_data)) as opened:
+        with open_image_safe(BytesIO(mask_data)) as opened:
             pil = opened.convert("RGBA")
         decoded = _decode_rgba_palette(np.asarray(pil, dtype=np.uint8), kind=kind)
         return _nearest_resample_2d(decoded, th, tw)

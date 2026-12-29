@@ -19,6 +19,7 @@ from PIL import Image
 
 from .carver import build_voxel_volume, compute_thin_protection_mask
 from .exporter import compute_atlas_metrics
+from .image_safety import open_image_safe
 from .maps import _apply_2d_brush_overrides_1d, compute_sdf_normals, shade_and_bake_maps
 from .mesh_voxelizer import (
     apply_axis_matrix,
@@ -88,7 +89,7 @@ def _load_source_image(source_img_or_path: Image.Image | str | Path) -> Image.Im
     if isinstance(source_img_or_path, Image.Image):
         return source_img_or_path.convert("RGBA")
     path = Path(source_img_or_path)
-    with Image.open(path) as img:
+    with open_image_safe(path) as img:
         return img.convert("RGBA")
 
 
@@ -1237,7 +1238,7 @@ def _load_individual_mask_views(
         return None
     views: list[np.ndarray] = []
     for idx, p in enumerate(paths):
-        with Image.open(p) as im:
+        with open_image_safe(p) as im:
             arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
         # Tight-crop to non-transparent bounding box if needed
         solid = arr[..., 3] >= 128
