@@ -1038,6 +1038,63 @@ class TestStudioV156Api(unittest.IsolatedAsyncioTestCase):
         st_bs, _, _ = await _asgi_call(server.app, "GET", "/static/foo\\bar.js")
         self.assertEqual(st_bs, 400)
 
+    async def test_pass9_rejects_unsafe_identifiers_http_400(self) -> None:
+        bad_id = "../escape"
+
+        # 1) /api/v2/csg/build and /api/v2/llm/author-check (vscsg/2)
+        csg_base = {
+            "schema": "vscsg/2",
+            "asset_id": "ok_csg",
+            "parts": [{"id": "hull", "parent_id": None, "ops": [{"type": "box", "min": [0, 0, 0], "max": [2, 2, 2]}]}],
+        }
+        csg_bad_asset = {**csg_base, "asset_id": bad_id}
+        csg_bad_part = {**csg_base, "parts": [{**csg_base["parts"][0], "id": bad_id}]}
+        for ep in ("/api/v2/csg/build", "/api/v2/llm/author-check"):
+            for label, spec in (("asset_id", csg_bad_asset), ("parts[].id", csg_bad_part)):
+                st, body = await _asgi_json(server.app, "POST", ep, {"spec": spec})
+                self.assertEqual(st, 400, f"{ep} ({label}) returned {st}: {body}")
+
+        # 2) /api/v2/ply/build and /api/v2/llm/author-check (vsply/1)
+        ply_base = _minimal_ply_spec("ok_ply")
+        ply_bad_asset = {**ply_base, "asset_id": bad_id}
+        ply_bad_part = {**ply_base, "parts": [{**ply_base["parts"][0], "id": bad_id}]}
+        for ep in ("/api/v2/ply/build", "/api/v2/llm/author-check"):
+            for label, spec in (("asset_id", ply_bad_asset), ("parts[].id", ply_bad_part)):
+                st, body = await _asgi_json(server.app, "POST", ep, {"spec": spec})
+                self.assertEqual(st, 400, f"{ep} ({label}) returned {st}: {body}")
+
+        # 3) /api/v2/roster/build (factions[].id, units[].faction, units[].asset_id)
+        trooper_src = str(ASSETS_DIR / "trooper.vsvox")
+        roster_cases = [
+            (
+                "factions[].id",
+                {
+                    "schema": "vsroster/1",
+                    "factions": [{"id": bad_id, "team_color": "#3dadea"}],
+                    "units": [],
+                },
+            ),
+            (
+                "units[].faction",
+                {
+                    "schema": "vsroster/1",
+                    "factions": [{"id": "vanguard", "team_color": "#3dadea"}],
+                    "units": [{"asset_id": "ok_u", "faction": bad_id, "source_type": "vsvox", "source": trooper_src}],
+                },
+            ),
+            (
+                "units[].asset_id",
+                {
+                    "schema": "vsroster/1",
+                    "factions": [{"id": "vanguard", "team_color": "#3dadea"}],
+                    "units": [{"asset_id": bad_id, "faction": "vanguard", "source_type": "vsvox", "source": trooper_src}],
+                },
+            ),
+        ]
+        for label, manifest in roster_cases:
+            st, body = await _asgi_json(server.app, "POST", "/api/v2/roster/build", {"manifest": manifest})
+            self.assertEqual(st, 400, f"/api/v2/roster/build ({label}) returned {st}: {body}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -572,6 +572,12 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
     schema = str(spec.get("schema", "")).strip()
     if schema not in SUPPORTED_PLY_SCHEMAS:
         add_err("INVALID_SCHEMA", f"Unsupported schema '{schema}'. Expected '{PLY_SCHEMA}'.")
+    raw_asset_id = spec.get("asset_id")
+    if raw_asset_id is not None and str(raw_asset_id) != "":
+        try:
+            _validate_safe_id(str(raw_asset_id), "asset_id")
+        except ValueError as exc:
+            add_err("UNSAFE_ID", str(exc))
     if "canonical_dz" in spec and spec["canonical_dz"] is not None:
         _ply_check_num(spec["canonical_dz"], "Spec canonical_dz", add_err, min_val=0.0, max_val=PLY_MAX_VOXEL_SIZE, min_exclusive=True)
     if "voxel_size" in spec and spec["voxel_size"] is not None:
@@ -597,6 +603,17 @@ def ply_validate(spec: dict[str, Any]) -> dict[str, Any]:
         pid = str(p.get("id", "")).strip()
         if not pid:
             add_err("MISSING_PART_ID", f"parts[{pi}] is missing non-empty 'id'.", op_idx=pi)
+            continue
+        try:
+            pid = _validate_safe_id(str(p.get("id", "")), f"parts[{pi}].id")
+        except ValueError as exc:
+            add_err(
+                "UNSAFE_ID",
+                str(exc),
+                part_id=pid,
+                op_idx=pi,
+                repair_hint="Use alphanumeric IDs matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..' or path separators.",
+            )
             continue
         if pid in seen_ids:
             add_err("DUPLICATE_PART_ID", f"Duplicate part id '{pid}'.", part_id=pid)
