@@ -32,6 +32,7 @@ uniform float inner_outline_alpha = 0.85;
 uniform int shading_bands = 0; // 0 = smooth legacy, >1 = Bayer-dithered quantized lightfield
 uniform float hue_shift_strength = 0.0; // 0.0 = disabled legacy, >0.001 = Linear Oklab ΔL=0 hue-shift
 uniform bool occlusion_dither_enabled = false;
+uniform bool decode_xray_alpha_tag = false;
 
 varying vec4 v_modulate;
 
@@ -121,8 +122,10 @@ void fragment() {
 		ivec2 max_c = max(ivec2(0), tex_sz - ivec2(1));
 		ivec2 px_coord = clamp(ivec2(floor(UV * vec2(tex_sz))), ivec2(0), max_c);
 		vec4 raw = texelFetch(TEXTURE, px_coord, 0);
-		int tag_byte = int(round(raw.a * 255.0));
-		if (tag_byte >= 8) {
+		int tag_byte = int(floor(raw.a * 255.0 + 0.5));
+		if (decode_xray_alpha_tag && tag_byte >= 3 && tag_byte <= 6) {
+			COLOR = vec4(raw.rgb, 1.0) * v_modulate;
+		} else if (tag_byte >= 8) {
 			vec3 out_rgb = raw.rgb;
 			if (outline_mode > 0) {
 				int tl = (px_coord.x > 0) ? int(round(texelFetch(TEXTURE, px_coord + ivec2(-1, 0), 0).a * 255.0)) : 0;
@@ -161,31 +164,93 @@ void fragment() {
 			COLOR = vec4(0.0);
 		}
 	} else {
-		vec4 base_col = texture(TEXTURE, UV);
+		vec4 base_col;
+		ivec2 tex_sz_e = ivec2(1);
+		ivec2 px_e = ivec2(0);
+		bool xray_decoded = false;
+		if (decode_xray_alpha_tag) {
+			tex_sz_e = textureSize(TEXTURE, 0);
+			px_e = clamp(ivec2(floor(UV * vec2(tex_sz_e))), ivec2(0), max(ivec2(0), tex_sz_e - ivec2(1)));
+			base_col = texelFetch(TEXTURE, px_e, 0);
+			int tag_byte_e = int(floor(base_col.a * 255.0 + 0.5));
+			if (tag_byte_e >= 3 && tag_byte_e <= 6) {
+				COLOR = vec4(base_col.rgb, 1.0) * v_modulate;
+				xray_decoded = true;
+			}
+		} else {
+			base_col = texture(TEXTURE, UV);
+		}
 
 		// Transparent pixels: optional crisp 4n/8n silhouette outline pass
-		if (base_col.a < 0.5) {
+		if (!xray_decoded && base_col.a < 0.5) {
 			if (outline_mode > 0 && base_col.a <= 0.01) {
 				vec2 px = TEXTURE_PIXEL_SIZE;
 				vec2 u_l = UV + vec2(-px.x, 0.0);
 				vec2 u_r = UV + vec2(px.x, 0.0);
 				vec2 u_u = UV + vec2(0.0, -px.y);
 				vec2 u_d = UV + vec2(0.0, px.y);
-				bool hit =
-					(uv_in_bounds(u_l) && texture(TEXTURE, u_l).a >= 0.5) ||
-					(uv_in_bounds(u_r) && texture(TEXTURE, u_r).a >= 0.5) ||
-					(uv_in_bounds(u_u) && texture(TEXTURE, u_u).a >= 0.5) ||
-					(uv_in_bounds(u_d) && texture(TEXTURE, u_d).a >= 0.5);
-				if (!hit && outline_mode >= 2) {
-					vec2 u_ul = UV + vec2(-px.x, -px.y);
-					vec2 u_ur = UV + vec2(px.x, -px.y);
-					vec2 u_dl = UV + vec2(-px.x, px.y);
-					vec2 u_dr = UV + vec2(px.x, px.y);
+				bool hit = false;
+				if (decode_xray_alpha_tag) {
+					ivec2 max_e = max(ivec2(0), tex_sz_e - ivec2(1));
+					if (uv_in_bounds(u_l)) {
+						float na = texelFetch(TEXTURE, clamp(px_e + ivec2(-1, 0), ivec2(0), max_e), 0).a;
+						int nt = int(floor(na * 255.0 + 0.5));
+						hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+					}
+					if (!hit && uv_in_bounds(u_r)) {
+						float na = texelFetch(TEXTURE, clamp(px_e + ivec2(1, 0), ivec2(0), max_e), 0).a;
+						int nt = int(floor(na * 255.0 + 0.5));
+						hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+					}
+					if (!hit && uv_in_bounds(u_u)) {
+						float na = texelFetch(TEXTURE, clamp(px_e + ivec2(0, -1), ivec2(0), max_e), 0).a;
+						int nt = int(floor(na * 255.0 + 0.5));
+						hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+					}
+					if (!hit && uv_in_bounds(u_d)) {
+						float na = texelFetch(TEXTURE, clamp(px_e + ivec2(0, 1), ivec2(0), max_e), 0).a;
+						int nt = int(floor(na * 255.0 + 0.5));
+						hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+					}
+					if (!hit && outline_mode >= 2) {
+						if (uv_in_bounds(UV + vec2(-px.x, -px.y))) {
+							float na = texelFetch(TEXTURE, clamp(px_e + ivec2(-1, -1), ivec2(0), max_e), 0).a;
+							int nt = int(floor(na * 255.0 + 0.5));
+							hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+						}
+						if (!hit && uv_in_bounds(UV + vec2(px.x, -px.y))) {
+							float na = texelFetch(TEXTURE, clamp(px_e + ivec2(1, -1), ivec2(0), max_e), 0).a;
+							int nt = int(floor(na * 255.0 + 0.5));
+							hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+						}
+						if (!hit && uv_in_bounds(UV + vec2(-px.x, px.y))) {
+							float na = texelFetch(TEXTURE, clamp(px_e + ivec2(-1, 1), ivec2(0), max_e), 0).a;
+							int nt = int(floor(na * 255.0 + 0.5));
+							hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+						}
+						if (!hit && uv_in_bounds(UV + vec2(px.x, px.y))) {
+							float na = texelFetch(TEXTURE, clamp(px_e + ivec2(1, 1), ivec2(0), max_e), 0).a;
+							int nt = int(floor(na * 255.0 + 0.5));
+							hit = hit || (na >= 0.5 && (nt < 3 || nt > 6));
+						}
+					}
+				} else {
 					hit =
-						(uv_in_bounds(u_ul) && texture(TEXTURE, u_ul).a >= 0.5) ||
-						(uv_in_bounds(u_ur) && texture(TEXTURE, u_ur).a >= 0.5) ||
-						(uv_in_bounds(u_dl) && texture(TEXTURE, u_dl).a >= 0.5) ||
-						(uv_in_bounds(u_dr) && texture(TEXTURE, u_dr).a >= 0.5);
+						(uv_in_bounds(u_l) && texture(TEXTURE, u_l).a >= 0.5) ||
+						(uv_in_bounds(u_r) && texture(TEXTURE, u_r).a >= 0.5) ||
+						(uv_in_bounds(u_u) && texture(TEXTURE, u_u).a >= 0.5) ||
+						(uv_in_bounds(u_d) && texture(TEXTURE, u_d).a >= 0.5);
+					if (!hit && outline_mode >= 2) {
+						vec2 u_ul = UV + vec2(-px.x, -px.y);
+						vec2 u_ur = UV + vec2(px.x, -px.y);
+						vec2 u_dl = UV + vec2(-px.x, px.y);
+						vec2 u_dr = UV + vec2(px.x, px.y);
+						hit =
+							(uv_in_bounds(u_ul) && texture(TEXTURE, u_ul).a >= 0.5) ||
+							(uv_in_bounds(u_ur) && texture(TEXTURE, u_ur).a >= 0.5) ||
+							(uv_in_bounds(u_dl) && texture(TEXTURE, u_dl).a >= 0.5) ||
+							(uv_in_bounds(u_dr) && texture(TEXTURE, u_dr).a >= 0.5);
+					}
 				}
 				if (hit) {
 					COLOR = outline_color * v_modulate;
@@ -195,7 +260,7 @@ void fragment() {
 			} else {
 				COLOR = vec4(0.0);
 			}
-		} else {
+		} else if (!xray_decoded) {
 			vec3 rgb = base_col.rgb;
 			vec4 norm_s = texture(normal_tex, UV);
 			vec4 em_s = texture(emissive_tex, UV);

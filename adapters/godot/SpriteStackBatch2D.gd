@@ -70,6 +70,7 @@ var _eff_scale: float = 2.0
 var _last_snapped_origin: Vector2 = Vector2.ZERO
 var _bound_units: Dictionary = {}
 var _swarm_batches: Dictionary = {}
+var _terrain_binding: Dictionary = {}
 var _point_light_count: int = 0
 var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
 var _point_light_col_int: PackedVector4Array = PackedVector4Array()
@@ -80,6 +81,263 @@ func _init() -> void:
 	_point_light_pos_rad.fill(Vector4.ZERO)
 	_point_light_col_int.resize(16)
 	_point_light_col_int.fill(Vector4.ZERO)
+
+
+static func _safe_finite_float(val: Variant, fallback: float) -> float:
+	var t: int = typeof(val)
+	if t != TYPE_INT and t != TYPE_FLOAT:
+		return fallback
+	var f: float = float(val)
+	return f if is_finite(f) else fallback
+
+
+static func _safe_finite_vec2(val: Variant, fallback: Vector2) -> Vector2:
+	if val is Vector2:
+		var v: Vector2 = val as Vector2
+		if is_finite(v.x) and is_finite(v.y):
+			return v
+	return fallback
+
+
+static func _safe_finite_color(val: Variant, fallback: Color) -> Color:
+	if val is Color:
+		var c: Color = val as Color
+		if is_finite(c.r) and is_finite(c.g) and is_finite(c.b) and is_finite(c.a):
+			return c
+	return fallback
+
+
+func _push_terrain_binding_to_material(fm: ShaderMaterial, binding: Dictionary, uws: float) -> void:
+	if fm == null:
+		return
+	var enabled: bool = bool(binding.get("enabled", false))
+	var hw_v: Variant = binding.get("heights_wet_tex", null)
+	var ft_v: Variant = binding.get("fow_tex", null)
+	var hw_tex: Texture2D = (hw_v as Texture2D) if (enabled and hw_v is Texture2D) else _empty_tex
+	var ft_tex: Texture2D = (ft_v as Texture2D) if (enabled and ft_v is Texture2D) else _empty_tex
+	var mmin: Vector2 = _safe_finite_vec2(binding.get("map_min_xy", Vector2(-512.0, -512.0)), Vector2(-512.0, -512.0))
+	var msz: Vector2 = _safe_finite_vec2(binding.get("map_size_xy", Vector2(1024.0, 1024.0)), Vector2(1024.0, 1024.0))
+	msz = Vector2(maxf(1.0, msz.x), maxf(1.0, msz.y))
+	var gds: Vector2 = _safe_finite_vec2(binding.get("grid_dims", Vector2(129.0, 129.0)), Vector2(129.0, 129.0))
+	gds = Vector2(maxf(2.0, gds.x), maxf(2.0, gds.y))
+	var xray_col: Color = _safe_finite_color(binding.get("xray_color", Color(0.35, 0.78, 1.0, 1.0)), Color(0.35, 0.78, 1.0, 1.0))
+
+	fm.set_shader_parameter("terrain_binding_enabled", enabled)
+	fm.set_shader_parameter("terrain_heights_wet_tex", hw_tex if hw_tex != null else _empty_tex)
+	fm.set_shader_parameter("terrain_fow_tex", ft_tex if ft_tex != null else _empty_tex)
+	fm.set_shader_parameter("terrain_fow_enabled", enabled and bool(binding.get("fow_enabled", false)))
+	fm.set_shader_parameter("terrain_map_min_xy", mmin)
+	fm.set_shader_parameter("terrain_map_size_xy", msz)
+	fm.set_shader_parameter("terrain_grid_dims", gds)
+	fm.set_shader_parameter("terrain_cell_size_vox", maxf(0.1, _safe_finite_float(binding.get("cell_size_vox", 8.0), 8.0)))
+	fm.set_shader_parameter("terrain_z_min_vox", _safe_finite_float(binding.get("z_min_vox", -32.0), -32.0))
+	fm.set_shader_parameter("terrain_z_max_vox", _safe_finite_float(binding.get("z_max_vox", 64.0), 64.0))
+	fm.set_shader_parameter("terrain_voxel_step_z", maxf(0.5, _safe_finite_float(binding.get("voxel_step_z", 1.5), 1.5)))
+	fm.set_shader_parameter("terrain_water_level_z", _safe_finite_float(binding.get("water_level_z", 0.0), 0.0))
+	fm.set_shader_parameter("terrain_cam_yaw_rad", _safe_finite_float(binding.get("cam_yaw_rad", 0.0), 0.0))
+	fm.set_shader_parameter("terrain_xray_enabled", bool(binding.get("xray_enabled", true)))
+	fm.set_shader_parameter("terrain_xray_color", Vector3(xray_col.r, xray_col.g, xray_col.b))
+	fm.set_shader_parameter("terrain_conforming_shadows", bool(binding.get("conforming_shadows", true)))
+	fm.set_shader_parameter("unit_world_scale", uws)
+
+
+func _resolve_swarm_uws(batch: Dictionary) -> float:
+	var t_enabled: bool = bool(_terrain_binding.get("enabled", false))
+	var t_ps: float = _safe_finite_float(_terrain_binding.get("terrain_pixel_scale", 0.0), 0.0)
+	var b_ps: float = clampf(float(batch.get("pixel_scale", default_pixel_scale)), 1.0, 8.0)
+	return (b_ps / t_ps) if (t_enabled and t_ps > 0.001) else 1.0
+
+
+func set_terrain_binding(binding: Dictionary) -> void:
+	_terrain_binding = binding.duplicate(false)
+	var t_enabled: bool = bool(_terrain_binding.get("enabled", false))
+	var z_min: float = _safe_finite_float(_terrain_binding.get("z_min_vox", -32.0), -32.0)
+	var z_max: float = _safe_finite_float(_terrain_binding.get("z_max_vox", 64.0), 64.0)
+	for child in get_children(false):
+		if child is _SpriteStack2D:
+			child.call("set_terrain_binding", _terrain_binding)
+	for sk in _swarm_batches.keys():
+		var batch: Dictionary = _swarm_batches[sk]
+		var uws: float = _resolve_swarm_uws(batch)
+		_push_terrain_binding_to_material(batch.get("main_material", null), _terrain_binding, uws)
+		_push_terrain_binding_to_material(batch.get("shadow_material", null), _terrain_binding, uws)
+		if t_enabled:
+			batch["z_min_vox"] = z_min
+			batch["z_max_vox"] = z_max
+		batch["unit_world_scale"] = uws
+		_rebuild_swarm_shadow_mesh(batch, float(batch.get("sun_elev_deg", 55.0)), float(batch.get("z_min_vox", -32.0)), float(batch.get("z_max_vox", 64.0)), uws)
+
+
+func _rebuild_swarm_shadow_mesh(
+	batch: Dictionary,
+	sun_elev: float,
+	z_min: float,
+	z_max: float,
+	uws: float
+) -> void:
+	var sq_env: float = sin(deg_to_rad(80.0))
+	var cos_max_env: float = cos(deg_to_rad(15.0))
+	var cos_min_env: float = cos(deg_to_rad(80.0))
+	var el_rad: float = deg_to_rad(clampf(sun_elev, 28.0, 85.0))
+	var az_rad: float = deg_to_rad(float(batch.get("sun_az_deg", 45.0)))
+	var lx: float = cos(el_rad) * cos(az_rad)
+	var ly: float = cos(el_rad) * sin(az_rad)
+	var lz: float = sin(el_rad)
+	var k_x: float = -lx / lz
+	var k_y: float = -ly / lz
+	var k_len: float = sqrt(k_x * k_x + k_y * k_y)
+	var world_dz_per_slice: float = float(batch.get("world_dz_per_slice", 1.0))
+	var native_eff_step_env: float = world_dz_per_slice * cos_max_env
+	var z0_e: int = int(batch.get("z0_e", 0))
+	var z1_e: int = int(batch.get("z1_e", 1))
+	var sh_pad_x: float = 0.0
+	var sh_pad_y_up: float = 0.0
+	var sh_pad_y_down: float = 0.0
+	var t_enabled: bool = bool(_terrain_binding.get("enabled", false))
+	var t_conf: bool = bool(_terrain_binding.get("conforming_shadows", true))
+	if t_enabled and t_conf:
+		var safe_uws: float = maxf(0.05, uws)
+		var max_z_abs: float = maxf(absf(float(z0_e)), float(maxi(0, z1_e - 1)))
+		var max_z_phys: float = max_z_abs * world_dz_per_slice
+		var max_drop: float = clampf(z_max - z_min, 0.0, 256.0)
+		var max_rise: float = minf(max_drop, max_z_phys * safe_uws + 1.5)
+		sh_pad_x = (max_drop * k_len) / safe_uws
+		sh_pad_y_up = maxf(max_rise * cos_max_env, max_drop * maxf(0.0, k_len * sq_env - cos_min_env)) / safe_uws
+		sh_pad_y_down = (max_drop * (k_len * sq_env + cos_max_env)) / safe_uws
+
+	var bounds: Dictionary = _SpriteStack2D.compute_quad_bounds_for_part(
+		int(batch.get("slice_w", 64)),
+		int(batch.get("slice_h", 64)),
+		batch.get("pivot_xy", Vector2(32.0, 32.0)),
+		Vector2.ZERO,
+		1.0,
+		sq_env,
+		z0_e,
+		z1_e,
+		native_eff_step_env,
+		world_dz_per_slice,
+		1.0,
+		k_x,
+		k_y,
+		0.0,
+		0.0,
+		2.0,
+		sh_pad_x,
+		sh_pad_y_up,
+		sh_pad_y_down
+	)
+	var new_shadow_mesh: ArrayMesh = _make_quad_array_mesh(bounds["shadow_rect"])
+	batch["shadow_mesh"] = new_shadow_mesh
+	batch["bounds"] = bounds
+	batch["sh_pad"] = float(bounds["sh_pad"])
+
+	var bands: Dictionary = batch.get("bands", {})
+	for bk in bands.keys():
+		var mmi_s: MultiMeshInstance2D = (bands[bk] as Dictionary).get("mmi_shadow", null)
+		if mmi_s != null and is_instance_valid(mmi_s) and mmi_s.multimesh != null:
+			mmi_s.multimesh.mesh = new_shadow_mesh
+	var free_pool: Array = batch.get("free_pool", [])
+	for fb in free_pool:
+		var mmi_sf: MultiMeshInstance2D = (fb as Dictionary).get("mmi_shadow", null)
+		if mmi_sf != null and is_instance_valid(mmi_sf) and mmi_sf.multimesh != null:
+			mmi_sf.multimesh.mesh = new_shadow_mesh
+
+
+func update_swarm_camera_and_sun(
+	yaw_deg: float,
+	pitch_deg: float,
+	sun_az_deg: float,
+	sun_elev_deg: float,
+	pixel_scale: float,
+	terrain_z_min: float,
+	terrain_z_max: float,
+	swarm_key: String = ""
+) -> void:
+	var safe_yaw: float = _safe_finite_float(yaw_deg, 35.0)
+	var safe_pitch: float = clampf(_safe_finite_float(pitch_deg, 45.0), 15.0, 80.0)
+	var safe_sun_az: float = _safe_finite_float(sun_az_deg, 45.0)
+	var safe_sun_el: float = clampf(_safe_finite_float(sun_elev_deg, 55.0), 5.0, 89.0)
+	var new_ps: float = clampf(_safe_finite_float(pixel_scale, default_pixel_scale), 1.0, 8.0)
+	var safe_zmin: float = _safe_finite_float(terrain_z_min, -32.0)
+	var safe_zmax: float = _safe_finite_float(terrain_z_max, 64.0)
+
+	var yaw_rad: float = deg_to_rad(safe_yaw)
+	var pitch_rad: float = deg_to_rad(safe_pitch)
+	var squash_y: float = sin(pitch_rad)
+	var cos_p: float = cos(pitch_rad)
+	var el_sun: float = deg_to_rad(safe_sun_el)
+	var az_sun: float = deg_to_rad(safe_sun_az)
+	var sun_v := Vector3(cos(el_sun) * cos(az_sun), cos(el_sun) * sin(az_sun), sin(el_sun))
+	var el_sh: float = deg_to_rad(clampf(safe_sun_el, 28.0, 85.0))
+	var shadow_k := Vector2(-cos(el_sh) * cos(az_sun) / sin(el_sh), -cos(el_sh) * sin(az_sun) / sin(el_sh))
+
+	var t_enabled: bool = bool(_terrain_binding.get("enabled", false))
+	var t_ps: float = _safe_finite_float(_terrain_binding.get("terrain_pixel_scale", 0.0), 0.0)
+
+	for sk in _swarm_batches.keys():
+		if not swarm_key.is_empty() and str(sk) != swarm_key:
+			continue
+		var batch: Dictionary = _swarm_batches[sk]
+		var old_ps: float = float(batch.get("pixel_scale", new_ps))
+		var old_el: float = float(batch.get("sun_elev_deg", safe_sun_el))
+		var old_zmin: float = float(batch.get("z_min_vox", safe_zmin))
+		var old_zmax: float = float(batch.get("z_max_vox", safe_zmax))
+		var old_uws: float = float(batch.get("unit_world_scale", 1.0))
+
+		var uws: float = (new_ps / t_ps) if (t_enabled and t_ps > 0.001) else 1.0
+		var world_dz_per_slice: float = float(batch.get("world_dz_per_slice", 1.0))
+		var native_eff_step: float = world_dz_per_slice * cos_p
+
+		batch["yaw_deg"] = safe_yaw
+		batch["pitch_deg"] = safe_pitch
+		batch["sun_az_deg"] = safe_sun_az
+		batch["sun_elev_deg"] = safe_sun_el
+		batch["pixel_scale"] = new_ps
+		batch["z_min_vox"] = safe_zmin
+		batch["z_max_vox"] = safe_zmax
+		batch["unit_world_scale"] = uws
+		batch["squash_y"] = squash_y
+
+		for fm in [batch.get("main_material", null), batch.get("shadow_material", null)]:
+			var mat: ShaderMaterial = fm as ShaderMaterial
+			if mat == null:
+				continue
+			mat.set_shader_parameter("part_angle", yaw_rad)
+			mat.set_shader_parameter("view_yaw", yaw_rad)
+			mat.set_shader_parameter("squash_y", squash_y)
+			mat.set_shader_parameter("native_eff_step", native_eff_step)
+			mat.set_shader_parameter("sun_dir", sun_v)
+			mat.set_shader_parameter("shadow_k", shadow_k)
+			mat.set_shader_parameter("unit_world_scale", uws)
+			mat.set_shader_parameter("terrain_z_min_vox", safe_zmin)
+			mat.set_shader_parameter("terrain_z_max_vox", safe_zmax)
+
+		var need_rebuild: bool = (
+			absf(old_el - safe_sun_el) > 1e-3
+			or absf(old_zmin - safe_zmin) > 1e-3
+			or absf(old_zmax - safe_zmax) > 1e-3
+			or absf(old_uws - uws) > 1e-3
+		)
+		if need_rebuild:
+			_rebuild_swarm_shadow_mesh(batch, safe_sun_el, safe_zmin, safe_zmax, uws)
+
+		if absf(old_ps - new_ps) > 1e-4:
+			var bands: Dictionary = batch["bands"]
+			for bk in bands.keys():
+				var band: Dictionary = bands[bk]
+				var positions: PackedVector2Array = band.get("positions", PackedVector2Array())
+				var band_origin: Vector2 = band["band_origin"]
+				var mmi_m: MultiMeshInstance2D = band.get("mmi_main", null)
+				var mmi_s: MultiMeshInstance2D = band.get("mmi_shadow", null)
+				var mm_m: MultiMesh = mmi_m.multimesh if (mmi_m != null and is_instance_valid(mmi_m)) else null
+				var mm_s: MultiMesh = mmi_s.multimesh if (mmi_s != null and is_instance_valid(mmi_s)) else null
+				var pcnt: int = positions.size()
+				for i in range(pcnt):
+					var xform := Transform2D(0.0, Vector2(new_ps, new_ps), 0.0, positions[i] - band_origin)
+					if mm_m != null and i < mm_m.instance_count:
+						mm_m.set_instance_transform_2d(i, xform)
+					if mm_s != null and i < mm_s.instance_count:
+						mm_s.set_instance_transform_2d(i, xform)
 
 
 func set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void:
@@ -277,6 +535,7 @@ func _ensure_batch_scaffolding() -> void:
 		_outline_material.set_shader_parameter("outline_color", outline_color)
 		_outline_material.set_shader_parameter("inner_outline_enabled", inner_outline_enabled)
 		_outline_material.set_shader_parameter("inner_outline_alpha", inner_outline_alpha)
+		_outline_material.set_shader_parameter("decode_xray_alpha_tag", true)
 
 	if _batch_sprite == null:
 		_batch_sprite = Sprite2D.new()
@@ -294,6 +553,9 @@ func _compute_base_eff_scale() -> float:
 		if child is _SpriteStack2D and bool(child.get("use_shared_outline_batch")):
 			var ps: float = clampf(float(child.get("pixel_scale")), 1.0, 8.0)
 			chosen = ps if chosen <= 0.0 else minf(chosen, ps)
+	for sk in _swarm_batches.keys():
+		var b_ps: float = clampf(float((_swarm_batches[sk] as Dictionary).get("pixel_scale", default_pixel_scale)), 1.0, 8.0)
+		chosen = b_ps if chosen <= 0.0 else minf(chosen, b_ps)
 	return chosen if chosen > 0.0 else default_pixel_scale
 
 
@@ -301,6 +563,8 @@ func _sync_child_batch_binding(node: Node) -> void:
 	if not (node is _SpriteStack2D):
 		return
 	node.call("set_unified_point_lights", _point_light_count, _point_light_pos_rad, _point_light_col_int)
+	if not _terrain_binding.is_empty():
+		node.call("set_terrain_binding", _terrain_binding)
 	if _batch_vp_root == null or _batch_shadow_group == null:
 		return
 	var unit := node as Node2D
@@ -379,6 +643,8 @@ func _process(_delta: float) -> void:
 	_batch_sprite.global_rotation = 0.0
 	_batch_sprite.global_scale = Vector2(eff_scale, eff_scale)
 	_batch_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_alpha)
+	_batch_shadow_group.global_rotation = 0.0
+	_batch_shadow_group.global_scale = Vector2.ONE
 
 	var view_rect := Rect2(min_pt, max_pt - min_pt).grow(cull_margin_px)
 	var cam_zoom: float = vp.get_canvas_transform().get_scale().x if vp != null else 1.0
@@ -497,16 +763,19 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 	var spf: int = int(p["slices_per_frame"])
 	var z1_e: int = z0_e + spf
 
+	var sq_env: float = sin(deg_to_rad(80.0))
+	var cos_max_env: float = cos(deg_to_rad(15.0))
+	var native_eff_step_env: float = world_dz_per_slice * cos_max_env
 	var bounds: Dictionary = _SpriteStack2D.compute_quad_bounds_for_part(
 		int(p["slice_w"]),
 		int(p["slice_h"]),
 		p["pivot_xy"],
 		Vector2.ZERO,
 		1.0,
-		squash_y,
+		sq_env,
 		z0_e,
 		z1_e,
-		native_eff_step,
+		native_eff_step_env,
 		world_dz_per_slice,
 		1.0,
 		k_x,
@@ -539,32 +808,63 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 		fm.set_shader_parameter("shadow_rgb", Vector3(loader.shadow_color.r, loader.shadow_color.g, loader.shadow_color.b))
 	main_mat.set_shader_parameter("shadow_only_pass", false)
 	main_mat.set_shader_parameter("encode_batch_id_alpha", enc_id)
+	main_mat.set_shader_parameter("encode_xray_alpha_tag", true)
 	main_mat.set_shader_parameter("unit_id_5b", 1 if enc_id else 0)
 	main_mat.set_shader_parameter("u_point_light_count", _point_light_count)
 	main_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
 	main_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 	shadow_mat.set_shader_parameter("shadow_only_pass", true)
 	shadow_mat.set_shader_parameter("encode_batch_id_alpha", false)
+	shadow_mat.set_shader_parameter("encode_xray_alpha_tag", false)
 	shadow_mat.set_shader_parameter("unit_id_5b", 0)
 
 	# Keep strong refs to textures/LUT so freeing loader cannot drop them
 	var tex_refs: Array = [p["color_tex"], p["normal_tex"], p["emissive_tex"], p["team_tex"], p["slice_lut_tex"]]
 	var ps: float = loader.pixel_scale
+	var sw_p: int = int(p["slice_w"])
+	var sh_p: int = int(p["slice_h"])
+	var piv_p: Vector2 = p["pivot_xy"]
+	var yaw_d: float = loader.yaw_deg
+	var pitch_d: float = loader.pitch_deg
+	var sun_az_d: float = loader.sun_az_deg
+	var sun_el_d: float = loader.sun_elev_deg
 	loader.free()
 
-	_swarm_batches[swarm_key] = {
+	var batch_dict: Dictionary = {
 		"main_mesh": main_mesh,
 		"shadow_mesh": shadow_mesh,
 		"main_material": main_mat,
 		"shadow_material": shadow_mat,
 		"tex_refs": tex_refs,
 		"bands": {},
+		"free_pool": [],
 		"pixel_scale": ps,
 		"bounds": bounds,
 		"squash_y": squash_y,
 		"sh_pad": float(bounds["sh_pad"]),
 		"cast_shadow": bool(config.get("cast_shadow", true)),
+		"slice_w": sw_p,
+		"slice_h": sh_p,
+		"pivot_xy": piv_p,
+		"z0_e": z0_e,
+		"z1_e": z1_e,
+		"world_dz_per_slice": world_dz_per_slice,
+		"yaw_deg": yaw_d,
+		"pitch_deg": pitch_d,
+		"sun_az_deg": sun_az_d,
+		"sun_elev_deg": sun_el_d,
+		"z_min_vox": _safe_finite_float(_terrain_binding.get("z_min_vox", -32.0), -32.0),
+		"z_max_vox": _safe_finite_float(_terrain_binding.get("z_max_vox", 64.0), 64.0),
+		"unit_world_scale": 1.0,
 	}
+	_swarm_batches[swarm_key] = batch_dict
+	if not _terrain_binding.is_empty():
+		var uws: float = _resolve_swarm_uws(batch_dict)
+		batch_dict["unit_world_scale"] = uws
+		_push_terrain_binding_to_material(main_mat, _terrain_binding, uws)
+		_push_terrain_binding_to_material(shadow_mat, _terrain_binding, uws)
+		if bool(_terrain_binding.get("enabled", false)):
+			_rebuild_swarm_shadow_mesh(batch_dict, sun_el_d, float(batch_dict["z_min_vox"]), float(batch_dict["z_max_vox"]), uws)
 	return OK
 
 
@@ -579,8 +879,10 @@ func set_swarm_instances(swarm_key: String, instances: Array) -> void:
 		var team_rgb := Color(1.0, 1.0, 1.0, 0.0)
 		var use_team: bool = false
 		var inst_ps: float = float(batch["pixel_scale"])
+		var cdata := Color(0.0, 0.0, 0.0, 0.0)
 		if raw_inst is Vector2:
 			pos = raw_inst
+			cdata = Color(pos.x, pos.y, 0.0, 0.0)
 		elif typeof(raw_inst) == TYPE_DICTIONARY:
 			var d: Dictionary = raw_inst
 			pos = d.get("pos", Vector2.ZERO)
@@ -589,83 +891,163 @@ func set_swarm_instances(swarm_key: String, instances: Array) -> void:
 			team_rgb = Color(c.r, c.g, c.b, 1.0 if use_team else 0.0)
 			if d.has("pixel_scale"):
 				inst_ps = clampf(float(d["pixel_scale"]), 1.0, 8.0)
+			if d.has("custom_data") and d["custom_data"] is Color:
+				cdata = d["custom_data"] as Color
+			elif d.has("world_pos") and d["world_pos"] is Vector3:
+				var wp: Vector3 = d["world_pos"] as Vector3
+				cdata = Color(wp.x, wp.y, wp.z, float(d.get("flags", 0)))
+			else:
+				cdata = Color(pos.x, pos.y, 0.0, float(d.get("flags", 0)))
 		var band_idx: int = 0 if y_band_height <= 0 else int(floor(pos.y / float(y_band_height)))
 		if not grouped.has(band_idx):
 			grouped[band_idx] = []
-		(grouped[band_idx] as Array).append({"pos": pos, "color": team_rgb, "pixel_scale": inst_ps})
+		(grouped[band_idx] as Array).append({"pos": pos, "color": team_rgb, "pixel_scale": inst_ps, "custom_data": cdata})
 
 	var bands: Dictionary = batch["bands"]
+	var free_pool: Array = batch.get("free_pool", [])
 	var stale_keys: Array = []
 	for bk in bands.keys():
 		if not grouped.has(bk):
 			stale_keys.append(bk)
 	for bk in stale_keys:
-		_free_swarm_band(bands[bk], not is_inside_tree())
+		var sb: Dictionary = bands[bk]
+		var mmi_m_s: MultiMeshInstance2D = sb.get("mmi_main", null)
+		if mmi_m_s != null and is_instance_valid(mmi_m_s):
+			mmi_m_s.visible = false
+			if mmi_m_s.multimesh != null:
+				mmi_m_s.multimesh.instance_count = 0
+		var mmi_s_s: MultiMeshInstance2D = sb.get("mmi_shadow", null)
+		if mmi_s_s != null and is_instance_valid(mmi_s_s):
+			mmi_s_s.visible = false
+			if mmi_s_s.multimesh != null:
+				mmi_s_s.multimesh.instance_count = 0
+		sb["count"] = 0
+		sb["custom_data"] = []
+		sb["positions"] = PackedVector2Array()
+		free_pool.append(sb)
 		bands.erase(bk)
+	batch["free_pool"] = free_pool
 
 	var cast_sh: bool = bool(batch.get("cast_shadow", true))
 	var main_mesh: ArrayMesh = batch["main_mesh"]
 	var shadow_mesh: ArrayMesh = batch["shadow_mesh"]
 	var main_mat: ShaderMaterial = batch["main_material"]
 	var shadow_mat: ShaderMaterial = batch["shadow_material"]
+	if is_inside_tree():
+		_batch_shadow_group.global_rotation = 0.0
+		_batch_shadow_group.global_scale = Vector2.ONE
 	var sh_group_gpos: Vector2 = _batch_shadow_group.global_position if is_inside_tree() else _batch_shadow_group.position
 	var eff_scale: float = maxf(0.05, _eff_scale)
 
 	for bk in grouped.keys():
 		var band_idx: int = int(bk)
 		var list: Array = grouped[bk]
-		var band_origin_world := Vector2.ZERO if y_band_height <= 0 else Vector2(0.0, float(band_idx * y_band_height))
+		list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+			var ay: float = (a["pos"] as Vector2).y
+			var by: float = (b["pos"] as Vector2).y
+			if absf(ay - by) > 1e-4:
+				return ay < by
+			return (a["pos"] as Vector2).x < (b["pos"] as Vector2).x
+		)
+		var band_origin_world := Vector2.ZERO if y_band_height <= 0 else Vector2(0.0, (float(band_idx) + 0.5) * float(y_band_height))
 		var band: Dictionary = bands.get(bk, {})
 		if band.is_empty():
-			var mmi_main := MultiMeshInstance2D.new()
-			mmi_main.name = "_SwarmMain_%s_%d" % [swarm_key, band_idx]
-			mmi_main.material = main_mat
-			mmi_main.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-			mmi_main.z_index = -1 if y_band_height <= 0 else 0
-			var mm_main := MultiMesh.new()
-			mm_main.transform_format = MultiMesh.TRANSFORM_2D
-			mm_main.use_colors = true
-			mm_main.mesh = main_mesh
-			mmi_main.multimesh = mm_main
-			_batch_vp_root.add_child(mmi_main)
+			if not free_pool.is_empty():
+				band = free_pool.pop_back()
+				var mmi_m_r: MultiMeshInstance2D = band.get("mmi_main", null)
+				if mmi_m_r != null and is_instance_valid(mmi_m_r):
+					mmi_m_r.name = "_SwarmMain_%s_%d" % [swarm_key, band_idx]
+					mmi_m_r.visible = true
+					mmi_m_r.z_index = -1 if y_band_height <= 0 else 0
+					if mmi_m_r.multimesh != null:
+						mmi_m_r.multimesh.mesh = main_mesh
+				var mmi_s_r: MultiMeshInstance2D = band.get("mmi_shadow", null)
+				if mmi_s_r != null and is_instance_valid(mmi_s_r):
+					mmi_s_r.name = "_SwarmShadow_%s_%d" % [swarm_key, band_idx]
+					mmi_s_r.visible = true
+					if mmi_s_r.multimesh != null:
+						mmi_s_r.multimesh.mesh = shadow_mesh
+				bands[bk] = band
+			else:
+				var mmi_main := MultiMeshInstance2D.new()
+				mmi_main.name = "_SwarmMain_%s_%d" % [swarm_key, band_idx]
+				mmi_main.material = main_mat
+				mmi_main.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+				mmi_main.z_index = -1 if y_band_height <= 0 else 0
+				var mm_main := MultiMesh.new()
+				mm_main.transform_format = MultiMesh.TRANSFORM_2D
+				mm_main.use_colors = true
+				mm_main.use_custom_data = true
+				mm_main.mesh = main_mesh
+				mmi_main.multimesh = mm_main
+				_batch_vp_root.add_child(mmi_main)
 
-			var mmi_shadow: MultiMeshInstance2D = null
-			if cast_sh:
-				mmi_shadow = MultiMeshInstance2D.new()
-				mmi_shadow.name = "_SwarmShadow_%s_%d" % [swarm_key, band_idx]
-				mmi_shadow.material = shadow_mat
-				mmi_shadow.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-				var mm_sh := MultiMesh.new()
-				mm_sh.transform_format = MultiMesh.TRANSFORM_2D
-				mm_sh.use_colors = false
-				mm_sh.mesh = shadow_mesh
-				mmi_shadow.multimesh = mm_sh
-				_batch_shadow_group.add_child(mmi_shadow)
+				var mmi_shadow: MultiMeshInstance2D = null
+				if cast_sh:
+					mmi_shadow = MultiMeshInstance2D.new()
+					mmi_shadow.name = "_SwarmShadow_%s_%d" % [swarm_key, band_idx]
+					mmi_shadow.material = shadow_mat
+					mmi_shadow.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+					var mm_sh := MultiMesh.new()
+					mm_sh.transform_format = MultiMesh.TRANSFORM_2D
+					mm_sh.use_colors = false
+					mm_sh.use_custom_data = true
+					mm_sh.mesh = shadow_mesh
+					mmi_shadow.multimesh = mm_sh
+					_batch_shadow_group.add_child(mmi_shadow)
 
-			band = {"mmi_main": mmi_main, "mmi_shadow": mmi_shadow, "band_origin": band_origin_world, "count": 0}
-			bands[bk] = band
+				band = {
+					"mmi_main": mmi_main,
+					"mmi_shadow": mmi_shadow,
+					"band_origin": band_origin_world,
+					"count": 0,
+					"custom_data": [],
+					"positions": PackedVector2Array(),
+				}
+				bands[bk] = band
 
 		var mmi_m: MultiMeshInstance2D = band["mmi_main"]
 		var mmi_s: MultiMeshInstance2D = band.get("mmi_shadow", null)
+		mmi_m.visible = true
+		if mmi_s != null and is_instance_valid(mmi_s):
+			mmi_s.visible = true
 		var mm_m: MultiMesh = mmi_m.multimesh
+		var mm_s: MultiMesh = mmi_s.multimesh if mmi_s != null else null
+		if not mm_m.use_custom_data:
+			mm_m.instance_count = 0
+			mm_m.use_custom_data = true
+		if mm_s != null and not mm_s.use_custom_data:
+			mm_s.instance_count = 0
+			mm_s.use_custom_data = true
 		var cnt: int = list.size()
 		mm_m.instance_count = cnt
-		var mm_s: MultiMesh = mmi_s.multimesh if mmi_s != null else null
 		if mm_s != null:
 			mm_s.instance_count = cnt
+		var cdata_mirror: Array = []
+		cdata_mirror.resize(cnt)
+		var pos_mirror := PackedVector2Array()
+		pos_mirror.resize(cnt)
 		for i in range(cnt):
 			var item: Dictionary = list[i]
 			var inst_world_pos: Vector2 = item["pos"]
 			var inst_ps: float = float(item["pixel_scale"])
+			var cdata: Color = item["custom_data"]
 			var xform := Transform2D(0.0, Vector2(inst_ps, inst_ps), 0.0, inst_world_pos - band_origin_world)
 			mm_m.set_instance_transform_2d(i, xform)
 			mm_m.set_instance_color(i, item["color"])
+			mm_m.set_instance_custom_data(i, cdata)
 			if mm_s != null:
 				mm_s.set_instance_transform_2d(i, xform)
+				mm_s.set_instance_custom_data(i, cdata)
+			cdata_mirror[i] = cdata
+			pos_mirror[i] = inst_world_pos
 		band["band_origin"] = band_origin_world
 		band["count"] = cnt
+		band["custom_data"] = cdata_mirror
+		band["positions"] = pos_mirror
 		mmi_m.z_index = -1 if y_band_height <= 0 else 0
 
+	batch["free_pool"] = free_pool
 	_update_swarm_band_transforms(_last_snapped_origin, sh_group_gpos, eff_scale, 1)
 
 
@@ -716,35 +1098,43 @@ func get_swarm_draw_call_count(swarm_key: String = "") -> int:
 	return total
 
 
-func _free_swarm_band(band: Dictionary, immediate: bool) -> void:
+func _free_swarm_band(band: Dictionary, _immediate: bool = true) -> void:
 	for k in ["mmi_main", "mmi_shadow"]:
 		var node: Node = band.get(k, null)
 		if node != null and is_instance_valid(node):
 			var p: Node = node.get_parent()
 			if p != null:
 				p.remove_child(node)
-			if immediate:
-				node.free()
-			else:
-				node.queue_free()
+			node.free()
 
 
 func clear_swarm_batch(swarm_key: String = "") -> void:
 	if swarm_key.is_empty():
-		_clear_all_swarm_batches(not is_inside_tree())
+		_clear_all_swarm_batches(true)
 		return
 	if not _swarm_batches.has(swarm_key):
 		return
-	var bands: Dictionary = _swarm_batches[swarm_key]["bands"]
+	var batch: Dictionary = _swarm_batches[swarm_key]
+	var bands: Dictionary = batch["bands"]
 	for bk in bands.keys():
-		_free_swarm_band(bands[bk], not is_inside_tree())
+		_free_swarm_band(bands[bk], true)
+	bands.clear()
+	var free_pool: Array = batch.get("free_pool", [])
+	for fb in free_pool:
+		_free_swarm_band(fb, true)
+	free_pool.clear()
 	_swarm_batches.erase(swarm_key)
 
 
-func _clear_all_swarm_batches(immediate: bool) -> void:
+func _clear_all_swarm_batches(_immediate: bool = true) -> void:
 	for sk in _swarm_batches.keys():
-		var bands: Dictionary = _swarm_batches[sk]["bands"]
+		var batch: Dictionary = _swarm_batches[sk]
+		var bands: Dictionary = batch["bands"]
 		for bk in bands.keys():
-			_free_swarm_band(bands[bk], immediate)
+			_free_swarm_band(bands[bk], true)
 		bands.clear()
+		var free_pool: Array = batch.get("free_pool", [])
+		for fb in free_pool:
+			_free_swarm_band(fb, true)
+		free_pool.clear()
 	_swarm_batches.clear()

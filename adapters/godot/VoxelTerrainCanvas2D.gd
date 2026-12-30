@@ -1039,12 +1039,38 @@ func compute_unit_occlusion(world_vs: Vector3, unit_height_vox: float = 12.0) ->
 	}
 
 
+## Return zero-VRAM shader binding dictionary shared with `SpriteStack2D` & `SpriteStackBatch2D`.
+func get_terrain_shader_binding() -> Dictionary:
+	var t_scale: float = get_global_transform().x.length() if is_inside_tree() else absf(scale.x)
+	var t_ps: float = maxf(0.001, pixel_scale * maxf(0.001, t_scale))
+	return {
+		"enabled": _loaded and _height_wet_tex != null,
+		"heights_wet_tex": _height_wet_tex,
+		"fow_tex": null,
+		"fow_enabled": false,
+		"map_min_xy": Vector2(-_world_half_w, -_world_half_d),
+		"map_size_xy": Vector2(float(maxi(1, _grid_w - 1)) * _cell_size, float(maxi(1, _grid_h - 1)) * _cell_size),
+		"grid_dims": Vector2(float(_grid_w), float(_grid_h)),
+		"cell_size_vox": _cell_size,
+		"z_min_vox": _z_min_vox,
+		"z_max_vox": _z_max_vox,
+		"voxel_step_z": voxel_step_z,
+		"water_level_z": _water_level_z,
+		"cam_yaw_rad": deg_to_rad(camera_yaw_deg),
+		"xray_enabled": unit_occlusion_enabled,
+		"xray_color": Color(0.35, 0.78, 1.0, 1.0),
+		"conforming_shadows": true,
+		"terrain_pixel_scale": t_ps,
+	}
+
+
 ## Project, align, and apply foreground cliff occlusion to a list of `SpriteStack2D` units.
 ## Each entry expects `{"node": Node2D, "world_pos": Vector3}` (or `"world_xy": Vector2`)
 ## with optional `"unit_height_vox": float`.
-func sync_sprite_stack_units(units: Array[Dictionary]) -> Array[Dictionary]:
+func sync_sprite_stack_units(units: Array[Dictionary], per_pixel_terrain_binding: bool = true) -> Array[Dictionary]:
 	var results: Array[Dictionary] = []
 	var terrain_xform: Transform2D = get_global_transform() if is_inside_tree() else Transform2D.IDENTITY
+	var binding: Dictionary = get_terrain_shader_binding() if per_pixel_terrain_binding else {}
 	for entry in units:
 		var node_v: Variant = entry.get("node", null)
 		if node_v == null or not (node_v is Node2D):
@@ -1083,6 +1109,11 @@ func sync_sprite_stack_units(units: Array[Dictionary]) -> Array[Dictionary]:
 		}
 		node.set("terrain_occlusion_alpha", unit_occlusion_alpha)
 		node.set("terrain_occlude_z_vox", float(occ["occluded_z_vox"]))
+		if per_pixel_terrain_binding:
+			if node.has_method("set_terrain_binding"):
+				node.call("set_terrain_binding", binding)
+			if node.has_method("set_unit_world_pos"):
+				node.call("set_unit_world_pos", wpos)
 
 		results.append({
 			"node": node,
@@ -1094,6 +1125,101 @@ func sync_sprite_stack_units(units: Array[Dictionary]) -> Array[Dictionary]:
 			"blocker_height_vox": float(occ["blocker_height_vox"]),
 		})
 	return results
+
+
+## Broadcast terrain binding, unified point lights, camera/sun state, unit sync,
+## and `MultiMesh` swarm instance updates to a `SpriteStackBatch2D` node.
+func sync_batch_2d(batch: Node2D, units: Array = [], swarm_specs: Dictionary = {}) -> Dictionary:
+	if batch == null or not is_instance_valid(batch):
+		return {"ok": false, "error": "invalid batch", "units": []}
+	var binding: Dictionary = get_terrain_shader_binding()
+	var terrain_xform: Transform2D = get_global_transform() if is_inside_tree() else Transform2D.IDENTITY
+
+	if batch.has_method("set_terrain_binding"):
+		batch.call("set_terrain_binding", binding)
+	sync_point_lights_to_batch(batch)
+	if batch.has_method("update_swarm_camera_and_sun"):
+		batch.call(
+			"update_swarm_camera_and_sun",
+			camera_yaw_deg,
+			pitch_deg,
+			sun_az_deg,
+			sun_elev_deg,
+			pixel_scale,
+			_z_min_vox,
+			_z_max_vox
+		)
+
+	var typed_units: Array[Dictionary] = []
+	for u in units:
+		if u is Dictionary:
+			typed_units.append(u as Dictionary)
+	var unit_results: Array[Dictionary] = sync_sprite_stack_units(typed_units, true)
+	var fow_on: bool = bool(binding.get("fow_enabled", false))
+	for ur in unit_results:
+		var unode: Node2D = ur.get("node", null) as Node2D
+		if unode == null or not is_instance_valid(unode):
+			continue
+		if not fow_on:
+			unode.visible = true
+		else:
+			var is_static: bool = bool(unode.get("fow_visible_in_explored"))
+			var wpos: Vector3 = ur["world_pos"]
+			var fstate: int = int(call("get_fow_state", Vector2(wpos.x, wpos.y))) if has_method("get_fow_state") else 2
+			unode.visible = fstate >= (1 if is_static else 2)
+
+	var swarm_counts: Dictionary = {}
+	if batch.has_method("set_swarm_instances"):
+		for sk_v in swarm_specs.keys():
+			var sk: String = str(sk_v)
+			var raw_list: Variant = swarm_specs[sk_v]
+			if not (raw_list is Array):
+				continue
+			var inst_out: Array = []
+			for raw_item in (raw_list as Array):
+				var wpos := Vector3.ZERO
+				var item_dict: Dictionary = {}
+				var flags: int = 0
+				if raw_item is Vector3:
+					wpos = raw_item as Vector3
+				elif raw_item is Vector2:
+					var wxy: Vector2 = raw_item as Vector2
+					var wz: float = sample_height(wxy.x, wxy.y)
+					if _water_level_z > NO_WATER_Z and is_flooded(wxy.x, wxy.y):
+						wz = _water_level_z
+					wpos = Vector3(wxy.x, wxy.y, wz)
+				elif raw_item is Dictionary:
+					var d: Dictionary = raw_item as Dictionary
+					item_dict = d.duplicate()
+					if d.has("world_pos") and d["world_pos"] is Vector3:
+						wpos = d["world_pos"] as Vector3
+					elif d.has("world_xy") and d["world_xy"] is Vector2:
+						var wxy: Vector2 = d["world_xy"] as Vector2
+						var wz: float = sample_height(wxy.x, wxy.y)
+						if _water_level_z > NO_WATER_Z and is_flooded(wxy.x, wxy.y):
+							wz = _water_level_z
+						wpos = Vector3(wxy.x, wxy.y, wz)
+					flags = int(d.get("flags", 0))
+					if d.has("xray_enabled"):
+						flags = (flags | 1) if bool(d["xray_enabled"]) else (flags & ~1)
+					if d.has("fow_visible_in_explored"):
+						flags = (flags | 2) if bool(d["fow_visible_in_explored"]) else (flags & ~2)
+				else:
+					continue
+				var cpos: Vector2 = terrain_xform * world_to_canvas_pos(wpos)
+				item_dict["pos"] = cpos
+				if not item_dict.has("pixel_scale"):
+					item_dict["pixel_scale"] = pixel_scale
+				item_dict["custom_data"] = Color(wpos.x, wpos.y, wpos.z, float(flags))
+				inst_out.append(item_dict)
+			batch.call("set_swarm_instances", sk, inst_out)
+			swarm_counts[sk] = inst_out.size()
+
+	return {
+		"ok": true,
+		"units": unit_results,
+		"swarm_counts": swarm_counts,
+	}
 
 
 static func _is_finite_num(v: Variant) -> bool:
