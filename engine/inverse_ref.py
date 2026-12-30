@@ -2288,25 +2288,30 @@ def audit_stack_angles(
     *,
     canonical_dz: float = 1.0,
     yaw_deg: float = 45.0,
+    low_angle_deg: float = 28.0,
 ) -> dict[str, Any]:
-    """Compare flat-slice projection (1 draw/slice) vs DDA reference at `28°` low tilt
-    and record gameplay `42.8°` silhouette fill readability.
+    """Compare flat-slice projection (1 draw/slice) vs DDA reference at `low_angle_deg`
+    (default `28°` low tilt) and record gameplay `42.8°` silhouette fill readability.
     """
+    low_deg = float(low_angle_deg)
+    if not math.isfinite(low_deg):
+        raise ValueError(f"low_angle_deg must be finite (got {low_angle_deg!r})")
+
     max_span = max([16] + [max(p.occ.shape) for p in parts])
     pad = 12
     H_c = max(32, max_span * 2 + pad * 2)
     W_c = max(32, max_span * 2 + pad * 2)
     sc_xy = (W_c * 0.5, H_c * 0.55)
 
-    dda_28 = render_parts_orthographic_dda(
-        parts, canvas_hw=(H_c, W_c), yaw_deg=yaw_deg, elev_deg=28.0,
+    dda_low = render_parts_orthographic_dda(
+        parts, canvas_hw=(H_c, W_c), yaw_deg=yaw_deg, elev_deg=low_deg,
         canonical_dz=canonical_dz, screen_center_xy=sc_xy, silhouette_only=True,
     )
-    ref_28 = dda_28["alpha"]
+    ref_low = dda_low["alpha"]
 
     def _project_flat_slices(sub_draws: int) -> np.ndarray:
         cov = np.zeros((H_c, W_c), dtype=bool)
-        cb = camera_basis_vs(yaw_deg, 28.0)
+        cb = camera_basis_vs(yaw_deg, low_deg)
         for cp in parts:
             Zp, Dp, Wp = cp.occ.shape
             if not cp.occ.any():
@@ -2331,12 +2336,12 @@ def audit_stack_angles(
         return cov
 
     flat_1 = _project_flat_slices(1)
-    gap_28 = float((ref_28 & (~flat_1)).sum()) / float(max(1, int(ref_28.sum())))
+    gap_low = float((ref_low & (~flat_1)).sum()) / float(max(1, int(ref_low.sum())))
     rec_sub = 1
-    if gap_28 > 0.02:
+    if gap_low > 0.02:
         for cand_sd in (2, 3, 4):
             rec_sub = cand_sd
-            if float((ref_28 & (~_project_flat_slices(cand_sd))).sum()) / float(max(1, int(ref_28.sum()))) <= 0.02:
+            if float((ref_low & (~_project_flat_slices(cand_sd))).sum()) / float(max(1, int(ref_low.sum()))) <= 0.02:
                 break
 
     dda_42 = render_parts_orthographic_dda(
@@ -2351,12 +2356,512 @@ def audit_stack_angles(
     else:
         fill_42 = 0.0
 
-    return {
-        "low_angle_deg": 28.0,
-        "low_angle_gap_ratio_28deg": round(gap_28, 4),
+    result: dict[str, Any] = {
+        "low_angle_deg": round(low_deg, 4),
+        "low_angle_gap_ratio": round(gap_low, 4),
         "recommended_sub_draws": int(rec_sub),
         "gameplay_angle_deg": 42.8,
         "silhouette_fill_ratio_42deg": round(fill_42, 4),
+    }
+    if abs(low_deg - 28.0) < 1e-4:
+        result["low_angle_gap_ratio_28deg"] = round(gap_low, 4)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# G5 Multi-Cue Visual Diff (Pure NumPy + Pillow)
+# ---------------------------------------------------------------------------
+
+
+def _register_uniform_bbox(rgba: np.ndarray, canvas_size: int) -> tuple[np.ndarray, dict[str, int]]:
+    """Crop tight alpha>=128 bbox and fit isotropically into (canvas_size-8)^2 centered."""
+    fg = rgba[..., 3] >= 128
+    out = np.zeros((canvas_size, canvas_size, 4), dtype=np.uint8)
+    if not fg.any():
+        return out, {"w": 0, "h": 0, "x0": 0, "y0": 0}
+    ys, xs = np.nonzero(fg)
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    w, h = x1 - x0, y1 - y0
+    crop = rgba[y0:y1, x0:x1].copy()
+    crop[..., 3] = np.where(crop[..., 3] >= 128, np.uint8(255), np.uint8(0))
+
+    inner = max(4, canvas_size - 8)
+    scale = float(inner) / float(max(w, h))
+    nw = max(1, min(inner, int(round(w * scale))))
+    nh = max(1, min(inner, int(round(h * scale))))
+    resized = np.asarray(
+        Image.fromarray(crop, mode="RGBA").resize((nw, nh), Image.Resampling.NEAREST),
+        dtype=np.uint8,
+    )
+    ox = (canvas_size - nw) // 2
+    oy = (canvas_size - nh) // 2
+    out[oy : oy + nh, ox : ox + nw, :3] = resized[..., :3]
+    out[oy : oy + nh, ox : ox + nw, 3] = np.where(resized[..., 3] >= 128, np.uint8(255), np.uint8(0))
+    return out, {"w": w, "h": h, "x0": x0, "y0": y0}
+
+
+def _erode4_n(mask: np.ndarray, iters: int) -> np.ndarray:
+    out = np.asarray(mask, dtype=bool).copy()
+    for _ in range(max(0, int(iters))):
+        out = _erode4_2d(out)
+    return out
+
+
+def _dilate_disk_2d(mask: np.ndarray, radius: int) -> np.ndarray:
+    r = max(0, int(radius))
+    m = np.asarray(mask, dtype=bool)
+    if r == 0 or not m.any():
+        return m.copy()
+    h, w = m.shape
+    p = np.pad(m, r, mode="constant", constant_values=False)
+    out = np.zeros((h, w), dtype=bool)
+    r2 = r * r
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dx * dx + dy * dy <= r2:
+                y0 = r + dy
+                x0 = r + dx
+                out |= p[y0 : y0 + h, x0 : x0 + w]
+    return out
+
+
+def _sobel_mag_rec709(rgba_u8: np.ndarray) -> np.ndarray:
+    f = rgba_u8[..., :3].astype(np.float32) * np.float32(1.0 / 255.0)
+    luma = (
+        np.float32(0.2126) * f[..., 0]
+        + np.float32(0.7152) * f[..., 1]
+        + np.float32(0.0722) * f[..., 2]
+    )
+    p = np.pad(luma, 1, mode="edge")
+    gx = (
+        (p[:-2, 2:] + 2.0 * p[1:-1, 2:] + p[2:, 2:])
+        - (p[:-2, :-2] + 2.0 * p[1:-1, :-2] + p[2:, :-2])
+    ) * np.float32(0.25)
+    gy = (
+        (p[2:, :-2] + 2.0 * p[2:, 1:-1] + p[2:, 2:])
+        - (p[:-2, :-2] + 2.0 * p[:-2, 1:-1] + p[:-2, 2:])
+    ) * np.float32(0.25)
+    return np.sqrt(gx * gx + gy * gy).astype(np.float32)
+
+
+def _edge_f1_pair(
+    e_render: np.ndarray,
+    e_ref: np.ndarray,
+    sobel_radius: int,
+) -> tuple[float, float, float]:
+    n_r = int(e_render.sum())
+    n_f = int(e_ref.sum())
+    if n_r == 0 and n_f == 0:
+        return (1.0, 1.0, 1.0)
+    if n_r == 0 or n_f == 0:
+        return (0.0, 0.0, 0.0)
+    ref_dil = _dilate_disk_2d(e_ref, sobel_radius)
+    ren_dil = _dilate_disk_2d(e_render, sobel_radius)
+    precision = float((e_render & ref_dil).sum()) / float(n_r)
+    recall = float((e_ref & ren_dil).sum()) / float(n_f)
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 1e-9 else 0.0
+    return (precision, recall, f1)
+
+
+def _rgb_u8_to_hsv(rgba_u8: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    f = rgba_u8[..., :3].astype(np.float32) * np.float32(1.0 / 255.0)
+    r, g, b = f[..., 0], f[..., 1], f[..., 2]
+    cmax = np.maximum(np.maximum(r, g), b)
+    cmin = np.minimum(np.minimum(r, g), b)
+    delta = cmax - cmin
+    s = np.where(cmax > 1e-6, delta / np.maximum(cmax, 1e-6), np.float32(0.0))
+    h = np.zeros_like(cmax)
+    nz = delta > 1e-6
+    mr = nz & (cmax == r)
+    mg = nz & (cmax == g) & (~mr)
+    mb = nz & (~mr) & (~mg)
+    h[mr] = (60.0 * ((g[mr] - b[mr]) / delta[mr])) % 360.0
+    h[mg] = (60.0 * (((b[mg] - r[mg]) / delta[mg]) + 2.0)) % 360.0
+    h[mb] = (60.0 * (((r[mb] - g[mb]) / delta[mb]) + 4.0)) % 360.0
+    return h, s, cmax
+
+
+def _parse_band_float(band: dict[str, Any], key: str, default: float) -> float:
+    raw = band.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(f"color_bands[{key!r}] must be a finite number, got bool")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"color_bands[{key!r}] must be a finite number, got {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"color_bands[{key!r}] must be finite, got {raw!r}")
+    return val
+
+
+def _hsv_band_mask(
+    h: np.ndarray,
+    s: np.ndarray,
+    v: np.ndarray,
+    fg: np.ndarray,
+    band: dict[str, Any],
+) -> np.ndarray:
+    if not isinstance(band, dict):
+        raise ValueError(f"color_bands entries must be dicts, got {type(band).__name__}")
+    h_min = _parse_band_float(band, "h_min", 0.0) % 360.0
+    raw_h_max = _parse_band_float(band, "h_max", 360.0)
+    if abs(raw_h_max - 360.0) < 1e-6:
+        h_max = 360.0
+    else:
+        h_max = raw_h_max % 360.0
+    s_min = _parse_band_float(band, "s_min", 0.25)
+    v_min = _parse_band_float(band, "v_min", 0.20)
+    if h_min <= h_max:
+        hm = (h >= h_min) & (h <= h_max)
+    else:
+        hm = (h >= h_min) | (h <= h_max)
+    return fg & hm & (s >= s_min) & (v >= v_min)
+
+
+def _auto_extract_chromatic_bands(
+    h: np.ndarray,
+    s: np.ndarray,
+    v: np.ndarray,
+    fg: np.ndarray,
+) -> list[dict[str, Any]]:
+    fg_count = int(fg.sum())
+    if fg_count == 0:
+        return []
+    chrom = fg & (s >= 0.25) & (v >= 0.20)
+    if not chrom.any():
+        return []
+    bins = np.clip((h[chrom] // 30.0).astype(np.int32), 0, 11)
+    counts = np.bincount(bins, minlength=12)
+    min_px = 0.02 * float(fg_count)
+    active = [int(i) for i in range(12) if float(counts[i]) >= min_px]
+    if not active:
+        return []
+
+    # Merge contiguous circular runs of at most 2 adjacent bins (60 deg cap) so boundary hues
+    # like red (355 deg / 5 deg) stay together without collapsing a full rainbow.
+    groups: list[list[int]] = []
+    if len(active) == 12:
+        groups = [[i] for i in active]
+    else:
+        # Start after a gap so wraparound runs stay contiguous
+        start_idx = 0
+        active_set = set(active)
+        for i in range(12):
+            if i in active_set and ((i - 1) % 12) not in active_set:
+                start_idx = i
+                break
+        visited: set[int] = set()
+        for off in range(12):
+            bi = (start_idx + off) % 12
+            if bi not in active_set or bi in visited:
+                continue
+            run = [bi]
+            visited.add(bi)
+            nxt = (bi + 1) % 12
+            if nxt in active_set and nxt not in visited:
+                run.append(nxt)
+                visited.add(nxt)
+            groups.append(run)
+
+    scored = sorted(
+        ((sum(int(counts[bi]) for bi in grp), grp) for grp in groups),
+        key=lambda item: (-item[0], item[1][0]),
+    )
+    bands: list[dict[str, Any]] = []
+    for _cnt, grp in scored[:4]:
+        h_min = float(grp[0] * 30)
+        h_max = float((grp[-1] + 1) * 30) % 360.0
+        if grp[-1] == 11:
+            h_max = 360.0
+        bands.append({
+            "name": f"hue_{int(h_min)}_{int(round(h_max))}",
+            "h_min": h_min,
+            "h_max": h_max,
+            "s_min": 0.25,
+            "v_min": 0.20,
+        })
+    return bands
+
+
+def _convex_hull_2d(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Andrew's Monotone Chain 2D convex hull on True pixels of `mask`."""
+    ys, xs = np.nonzero(mask)
+    if xs.size == 0:
+        return []
+    pts = sorted(set(zip(xs.tolist(), ys.tolist())))
+    if len(pts) <= 2:
+        return pts
+
+    def _cross(o: tuple[int, int], a: tuple[int, int], b: tuple[int, int]) -> int:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[int, int]] = []
+    for p in pts:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[int, int]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _rasterize_hull(mask: np.ndarray) -> np.ndarray:
+    h, w = mask.shape
+    hull = _convex_hull_2d(mask)
+    if not hull:
+        return np.zeros((h, w), dtype=bool)
+    canvas = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(canvas)
+    if len(hull) >= 3:
+        draw.polygon(hull, fill=255)
+    elif len(hull) == 2:
+        draw.line(hull, fill=255, width=1)
+    else:
+        draw.point(hull, fill=255)
+    return np.asarray(canvas, dtype=np.uint8) > 0
+
+
+def _composite_over_bg(rgba_u8: np.ndarray, bg_rgb: tuple[int, int, int] = (18, 22, 28)) -> np.ndarray:
+    out = np.empty((rgba_u8.shape[0], rgba_u8.shape[1], 3), dtype=np.uint8)
+    fg = rgba_u8[..., 3] >= 128
+    out[~fg] = bg_rgb
+    out[fg] = rgba_u8[fg, :3]
+    return out
+
+
+def compute_multi_cue_visual_diff(
+    render_rgba: np.ndarray,
+    ref_rgba: np.ndarray,
+    *,
+    color_bands: list[dict[str, Any]] | None = None,
+    out_panel_path: str | Any = None,
+    canvas_size: int = 128,
+    sobel_radius: int = 2,
+    edge_erode_px: int = 3,
+) -> dict[str, Any]:
+    """Compute G5 multi-cue visual comparison (pure NumPy + Pillow).
+
+    Metrics:
+    - Uniform-scale isotropic bbox registration into `canvas_size x canvas_size` (`silhouette_iou`, `aspect_ratio_err`).
+    - Internal Sobel Edge F1 (`sobel_radius`) with thin-sprite erosion fallback (`3 px -> 1 px -> 0 px`)
+      and vertical-flip `baseline_f1` + `f1_lift`.
+    - Configurable or chromatic-only auto-extracted HSV color bands (`coverage_delta`, `centroid_shift`).
+    - 2D convex-hull `hull_only_iou` (Andrew's Monotone Chain).
+    - Optional 4-panel visual diagnostic PNG at `out_panel_path`.
+    """
+    from pathlib import Path
+
+    cs = int(canvas_size)
+    sr = int(sobel_radius)
+    er = int(edge_erode_px)
+    if cs < 16:
+        raise ValueError(f"canvas_size must be >= 16 (got {canvas_size})")
+    if sr < 0:
+        raise ValueError(f"sobel_radius must be >= 0 (got {sobel_radius})")
+    if er < 0:
+        raise ValueError(f"edge_erode_px must be >= 0 (got {edge_erode_px})")
+
+    r_in = np.asarray(render_rgba, dtype=np.uint8)
+    f_in = np.asarray(ref_rgba, dtype=np.uint8)
+    if r_in.ndim != 3 or r_in.shape[2] != 4:
+        raise ValueError(f"render_rgba must have shape (H, W, 4), got {r_in.shape}")
+    if f_in.ndim != 3 or f_in.shape[2] != 4:
+        raise ValueError(f"ref_rgba must have shape (H, W, 4), got {f_in.shape}")
+
+    render_reg, r_box = _register_uniform_bbox(r_in, cs)
+    ref_reg, f_box = _register_uniform_bbox(f_in, cs)
+
+    render_mask = render_reg[..., 3] >= 128
+    ref_mask = ref_reg[..., 3] >= 128
+
+    inter_sil = int((render_mask & ref_mask).sum())
+    union_sil = int((render_mask | ref_mask).sum())
+    silhouette_iou = float(inter_sil) / float(union_sil) if union_sil > 0 else 0.0
+
+    w_r, h_r = r_box["w"], r_box["h"]
+    w_f, h_f = f_box["w"], f_box["h"]
+    if w_r > 0 and h_r > 0 and w_f > 0 and h_f > 0:
+        ar_r = float(w_r) / float(h_r)
+        ar_f = float(w_f) / float(h_f)
+        aspect_ratio_err = abs(ar_r - ar_f) / max(1e-4, ar_f)
+    elif w_r == 0 and h_r == 0 and w_f == 0 and h_f == 0:
+        aspect_ratio_err = 0.0
+    else:
+        aspect_ratio_err = 1.0
+
+    # Internal Sobel Edge F1 with thin-sprite erosion fallback (3 px -> 1 px -> 0 px)
+    eff_erode = er
+    render_int = _erode4_n(render_mask, eff_erode)
+    ref_int = _erode4_n(ref_mask, eff_erode)
+    if (int(render_int.sum()) < 16 or int(ref_int.sum()) < 16) and eff_erode > 1:
+        eff_erode = 1
+        render_int = _erode4_n(render_mask, 1)
+        ref_int = _erode4_n(ref_mask, 1)
+    if (int(render_int.sum()) == 0 or int(ref_int.sum()) == 0) and eff_erode > 0:
+        eff_erode = 0
+        render_int = render_mask.copy()
+        ref_int = ref_mask.copy()
+
+    def _extract_edges(grad: np.ndarray, interior: np.ndarray) -> np.ndarray:
+        if not interior.any():
+            return np.zeros_like(interior, dtype=bool)
+        vals = grad[interior]
+        if float(vals.max()) < 0.10:
+            return np.zeros_like(interior, dtype=bool)
+        thr = max(0.10, float(np.percentile(vals, 75.0)))
+        return interior & (grad >= thr)
+
+    grad_render = _sobel_mag_rec709(render_reg)
+    grad_ref = _sobel_mag_rec709(ref_reg)
+    e_render = _extract_edges(grad_render, render_int)
+    e_ref = _extract_edges(grad_ref, ref_int)
+    if union_sil == 0:
+        precision = 0.0
+        recall = 0.0
+        sobel_f1 = 0.0
+        baseline_f1 = 0.0
+        f1_lift = 0.0
+    else:
+        precision, recall, sobel_f1 = _edge_f1_pair(e_render, e_ref, sr)
+
+        # Vertical-flip baseline_f1
+        render_flip = render_reg[::-1, :, :]
+        flip_mask = render_flip[..., 3] >= 128
+        flip_int = _erode4_n(flip_mask, eff_erode)
+        grad_flip = _sobel_mag_rec709(render_flip)
+        e_flip = _extract_edges(grad_flip, flip_int)
+        _, _, baseline_f1 = _edge_f1_pair(e_flip, e_ref, sr)
+        f1_lift = sobel_f1 - baseline_f1
+
+    # Chromatic HSV color bands
+    ref_h, ref_s, ref_v = _rgb_u8_to_hsv(ref_reg)
+    ren_h, ren_s, ren_v = _rgb_u8_to_hsv(render_reg)
+    if color_bands is None:
+        active_bands = _auto_extract_chromatic_bands(ref_h, ref_s, ref_v, ref_mask)
+        bands_source = "auto_chromatic"
+    else:
+        active_bands = list(color_bands)
+        bands_source = "configured"
+
+    ref_fg_denom = float(max(1, int(ref_mask.sum())))
+    ren_fg_denom = float(max(1, int(render_mask.sum())))
+    band_results: list[dict[str, Any]] = []
+    norm_denom = max(1.0, float(cs))
+    for idx, b in enumerate(active_bands):
+        if not isinstance(b, dict):
+            raise ValueError(f"color_bands[{idx}] must be a dict, got {type(b).__name__}")
+        b_name = str(b.get("name") or f"band_{idx}")
+        b_h_min = _parse_band_float(b, "h_min", 0.0) % 360.0
+        raw_h_max = _parse_band_float(b, "h_max", 360.0)
+        b_h_max = 360.0 if abs(raw_h_max - 360.0) < 1e-6 else (raw_h_max % 360.0)
+        b_s_min = _parse_band_float(b, "s_min", 0.25)
+        b_v_min = _parse_band_float(b, "v_min", 0.20)
+
+        bm_ref = _hsv_band_mask(ref_h, ref_s, ref_v, ref_mask, b)
+        bm_ren = _hsv_band_mask(ren_h, ren_s, ren_v, render_mask, b)
+        ref_cov = float(bm_ref.sum()) / ref_fg_denom
+        ren_cov = float(bm_ren.sum()) / ren_fg_denom
+        cov_delta = abs(ren_cov - ref_cov)
+        if bm_ref.any() and bm_ren.any():
+            fy, fx = np.nonzero(bm_ref)
+            ry, rx = np.nonzero(bm_ren)
+            c_shift = math.hypot(float(rx.mean()) - float(fx.mean()), float(ry.mean()) - float(fy.mean())) / norm_denom
+        elif not bm_ref.any() and not bm_ren.any():
+            c_shift = 0.0
+        else:
+            c_shift = 1.0
+
+        band_results.append({
+            "name": b_name,
+            "h_min": round(b_h_min, 2),
+            "h_max": round(b_h_max, 2),
+            "s_min": round(b_s_min, 3),
+            "v_min": round(b_v_min, 3),
+            "ref_coverage": round(ref_cov, 4),
+            "render_coverage": round(ren_cov, 4),
+            "coverage_delta": round(cov_delta, 4),
+            "centroid_shift": round(c_shift, 4),
+        })
+
+    max_hsv_shift = max((item["centroid_shift"] for item in band_results), default=0.0)
+    max_hsv_cov_delta = max((item["coverage_delta"] for item in band_results), default=0.0)
+
+    # Hull-Only IoU (Andrew's Monotone Chain)
+    hull_ren = _rasterize_hull(render_mask)
+    hull_ref = _rasterize_hull(ref_mask)
+    hull_union = int((hull_ren | hull_ref).sum())
+    hull_only_iou = float((hull_ren & hull_ref).sum()) / float(hull_union) if hull_union > 0 else 0.0
+
+    panel_str: str | None = None
+    if out_panel_path is not None:
+        p_out = Path(out_panel_path).expanduser().resolve()
+        p_out.parent.mkdir(parents=True, exist_ok=True)
+
+        p_ref = _composite_over_bg(ref_reg)
+        p_ren = _composite_over_bg(render_reg)
+
+        p_sil = np.full((cs, cs, 3), (18, 22, 28), dtype=np.uint8)
+        p_sil[render_mask & ref_mask] = (52, 211, 153)
+        p_sil[ref_mask & (~render_mask)] = (244, 63, 94)
+        p_sil[render_mask & (~ref_mask)] = (56, 189, 248)
+
+        p_sob = np.full((cs, cs, 3), (18, 22, 28), dtype=np.uint8)
+        p_sob[ref_mask | render_mask] = (34, 40, 50)
+        p_sob[e_ref & (~e_render)] = (250, 204, 21)
+        p_sob[e_render & (~e_ref)] = (34, 211, 238)
+        p_sob[e_render & e_ref] = (74, 222, 128)
+
+        pad = 8
+        hdr_h = 30
+        lbl_h = 14
+        pw = 4 * cs + 5 * pad
+        ph = hdr_h + lbl_h + cs + pad
+        sheet = Image.new("RGB", (pw, ph), (14, 17, 22))
+        draw = ImageDraw.Draw(sheet)
+        hdr_txt = (
+            f"IoU={silhouette_iou:.3f}  "
+            f"Sobel F1={sobel_f1:.3f} / Base={baseline_f1:.3f}  "
+            f"Hull IoU={hull_only_iou:.3f}  "
+            f"HSV Shift={max_hsv_shift:.3f}"
+        )
+        draw.text((pad, 8), hdr_txt, fill=(226, 232, 240))
+        panels = [
+            (f"Ref ({cs}x{cs})", p_ref),
+            ("Render (Uniform-Reg)", p_ren),
+            ("Sil Diff (G/R/B)", p_sil),
+            ("Internal Sobel", p_sob),
+        ]
+        for idx, (label, arr) in enumerate(panels):
+            ox = pad + idx * (cs + pad)
+            draw.text((ox, hdr_h), label, fill=(148, 163, 184))
+            sheet.paste(Image.fromarray(arr, mode="RGB"), (ox, hdr_h + lbl_h))
+        sheet.save(p_out, format="PNG")
+        panel_str = str(p_out)
+
+    return {
+        "canvas_size": cs,
+        "sobel_radius": sr,
+        "requested_erode_px": er,
+        "effective_erode_px": eff_erode,
+        "render_bbox_wh": [w_r, h_r],
+        "ref_bbox_wh": [w_f, h_f],
+        "silhouette_iou": round(silhouette_iou, 4),
+        "aspect_ratio_err": round(aspect_ratio_err, 4),
+        "sobel_precision": round(precision, 4),
+        "sobel_recall": round(recall, 4),
+        "internal_sobel_f1": round(sobel_f1, 4),
+        "baseline_f1": round(baseline_f1, 4),
+        "f1_lift": round(f1_lift, 4),
+        "hull_only_iou": round(hull_only_iou, 4),
+        "color_bands_source": bands_source,
+        "color_bands": band_results,
+        "max_hsv_centroid_shift": round(max_hsv_shift, 4),
+        "max_hsv_coverage_delta": round(max_hsv_cov_delta, 4),
+        "panel_path": panel_str,
     }
 
 
@@ -2434,6 +2939,8 @@ def render_look_round_strip(
     elev_deg: float | None = None,
     sun_dir_w: tuple[float, float, float] = (0.42, 0.48, 0.77),
     asset_id: str | None = None,
+    ref_image_path: str | Any = None,
+    color_bands: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Render 6-pass Look-Round strip (`Albedo | Normal | Depth | Emissive | AO-Light | Final`)
     with `1x` top row + `4x NEAREST` bottom row and compute all 5 automated audit metrics.
@@ -2470,7 +2977,16 @@ def render_look_round_strip(
         src_p = Path(source_path_or_spec).expanduser().resolve()
         if src_p.suffix.lower() == ".json":
             spec = json.loads(src_p.read_text(encoding="utf-8"))
-            return render_look_round_strip(spec, out_path, yaw_deg=yaw_deg, elev_deg=elev_deg, sun_dir_w=sun_dir_w, asset_id=asset_id or src_p.stem)
+            return render_look_round_strip(
+                spec,
+                out_path,
+                yaw_deg=yaw_deg,
+                elev_deg=elev_deg,
+                sun_dir_w=sun_dir_w,
+                asset_id=asset_id or src_p.stem,
+                ref_image_path=ref_image_path,
+                color_bands=color_bands,
+            )
         dec = decode_vsvox(src_p.read_bytes())
         source_kind = "vsvox"
         aid = str(asset_id or src_p.stem)
@@ -2653,6 +3169,24 @@ def render_look_round_strip(
         "angle_audit": angle_audit,
         "warnings": warnings,
     }
+
+    if ref_image_path is not None:
+        ref_p = Path(ref_image_path).expanduser().resolve()
+        with open_image_safe(ref_p) as ref_im:
+            ref_rgba = np.asarray(ref_im.convert("RGBA"), dtype=np.uint8).copy()
+        render_rgba = np.empty((H1, W1, 4), dtype=np.uint8)
+        render_rgba[..., :3] = final_img
+        render_rgba[..., 3] = np.where(fg, np.uint8(255), np.uint8(0))
+        mc_diff = compute_multi_cue_visual_diff(
+            render_rgba,
+            ref_rgba,
+            color_bands=color_bands,
+            out_panel_path=out_path / "multi_cue_diff.png",
+        )
+        mc_json_path = out_path / "multi_cue_diff.json"
+        mc_json_path.write_text(json.dumps(mc_diff, indent=2) + "\n", encoding="utf-8")
+        audit_data["multi_cue_diff"] = mc_diff
+
     audit_path = out_path / "look_round_audit.json"
     audit_path.write_text(json.dumps(audit_data, indent=2) + "\n", encoding="utf-8")
 

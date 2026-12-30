@@ -548,12 +548,21 @@ def compute_voxel_ao(
     occ: np.ndarray,
     radius: int = 2,
     normals: np.ndarray | None = None,
+    *,
+    tangent_plane_guard: bool = False,
+    tangent_plane_threshold: float = 0.75,
 ) -> np.ndarray:
     """Fast vectorized multi-offset outward-hemisphere 26-neighbor Voxel AO in [0.35, 1.0].
 
     Uses an exact 3D interior shortcut (voxels completely enclosed within `radius` are
     mathematically 100% occluded -> 0.35) and evaluates 26-neighbor hemisphere sampling
     strictly on the surface band via compact flat 1D indexing.
+
+    When `tangent_plane_guard=True`, neighbor taps are discarded unless their
+    unnormalized voxel-unit signed height above the local tangent plane satisfies
+    `dot(offset_raw_vox, n) > tangent_plane_threshold` (default `0.75`). This
+    eliminates false AO darkening on convex staircases and convex spheres while
+    preserving genuine occlusion in concave caves and L-corners.
     """
     Z, D, W = occ.shape
     ao_out = np.ones((Z, D, W), dtype=np.float32)
@@ -598,6 +607,9 @@ def compute_voxel_ao(
     occ_sum = np.zeros(zz.size, dtype=np.float32)
     weight_sum = np.zeros(zz.size, dtype=np.float32)
     dot_buf = np.empty(zz.size, dtype=np.float32)
+    guard_active = bool(tangent_plane_guard)
+    guard_thr = float(tangent_plane_threshold)
+    dot_raw_buf = np.empty(zz.size, dtype=np.float32) if guard_active else None
 
     offsets_26: list[tuple[int, int, int, float, float, float, float]] = []
     for dz in (-1, 0, 1):
@@ -624,6 +636,14 @@ def compute_voxel_ao(
             dot_buf -= 0.12
             np.maximum(dot_buf, 0.0, out=dot_buf)
             dot_buf *= scale_w
+
+            if guard_active and dot_raw_buf is not None:
+                np.multiply(nx, float(dx * step), out=dot_raw_buf)
+                if dy != 0:
+                    dot_raw_buf += float(dy * step) * ny
+                if dz != 0:
+                    dot_raw_buf += float(dz * step) * nz
+                dot_buf[dot_raw_buf <= guard_thr] = 0.0
 
             delta_idx = (dz * step) * stride_z + (dy * step) * stride_y + (dx * step)
             weight_sum += dot_buf
