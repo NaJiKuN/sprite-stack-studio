@@ -1781,7 +1781,7 @@ assert.equal(resolveRemappedSliceIdx(part, 7), 4);
             self.assertIn("validate-asset", res.stdout)
             cli_src = cli_py.read_text(encoding="utf-8")
             dispatched = re.findall(r'raw_argv\[0\] == "([^"]+)"', cli_src)
-            self.assertEqual(len(dispatched), 21)
+            self.assertEqual(len(dispatched), 22)
             banner = res.stdout.split("Subcommands:", 1)[1]
             for cmd_name in dispatched:
                 self.assertIn(cmd_name, banner, f"Missing {cmd_name} in cli.py Subcommands banner")

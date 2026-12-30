@@ -1889,3 +1889,696 @@ def export_vsmap_to_godot_2d(
     }
     man_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
+
+
+VST2D_SCHEMA = "vst2d/1"
+VST2D_MAX_STATE_BYTES = 262144
+VST2D_MAX_CRATERS = 64
+VST2D_MAX_UNITS = 128
+VST2D_MAX_WORLD_XY = 8192.0
+
+_CANVAS2D_BIOMES: frozenset[str] = frozenset(
+    {"temperate", "desert", "arctic", "archipelago", "urban_ruins"}
+)
+_SAFE_RES_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SAFE_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_CLASS_NAME_LINE_RE = re.compile(r"^[ \t]*class_name[ \t]+\w+[ \t]*\r?\n?", re.MULTILINE)
+_CANVAS2D_BUNDLE_SCRIPTS: tuple[str, ...] = (
+    "VoxelTerrainCanvas2D.gd",
+    "SpriteStack2D.gd",
+    "SpriteStackBatch2D.gd",
+)
+_CANVAS2D_BUNDLE_SHADERS: tuple[str, ...] = (
+    "voxel_terrain_canvas2d.gdshader",
+    "sprite_stack.gdshader",
+    "sprite_stack_fast.gdshader",
+)
+
+
+def _has_control_chars(s: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
+
+
+def _validate_res_dir_str(
+    raw: Any,
+    field_name: str,
+    *,
+    allow_root: bool = False,
+) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"Field '{field_name}' must be a string or null")
+    s = raw.strip()
+    if not s:
+        return None
+    if _has_control_chars(s) or "\\" in s or '"' in s or "'" in s:
+        raise ValueError(f"Invalid characters in '{field_name}'")
+    if "://" in s:
+        if not s.startswith("res://"):
+            raise ValueError(f"Field '{field_name}' only allows the 'res://' scheme")
+        rel = s[len("res://") :]
+    else:
+        rel = s
+    if allow_root and rel.strip("/") == "":
+        return "res://"
+    if not rel or rel.startswith("/") or rel.startswith("~") or ":" in rel:
+        raise ValueError(f"Field '{field_name}' must be a safe 'res://' or relative path")
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        raise ValueError(f"Field '{field_name}' must specify a directory path")
+    for p in parts:
+        if p in (".", "..") or ".." in p or not _SAFE_RES_SEG_RE.fullmatch(p):
+            raise ValueError(f"Unsafe path segment in '{field_name}': {p!r}")
+    return "res://" + "/".join(parts)
+
+
+def _req_finite_float(
+    val: Any,
+    name: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    exclusive_min: bool = False,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Field '{name}' must be a finite number (got {type(val).__name__})")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"Field '{name}' must be finite")
+    if min_val is not None:
+        if exclusive_min and not (f > min_val):
+            raise ValueError(f"Field '{name}' must be > {min_val} (got {f})")
+        if not exclusive_min and f < min_val:
+            raise ValueError(f"Field '{name}' must be >= {min_val} (got {f})")
+    if max_val is not None and f > max_val:
+        raise ValueError(f"Field '{name}' must be <= {max_val} (got {f})")
+    return f
+
+
+def _req_int_range(val: Any, name: str, *, min_val: int, max_val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Field '{name}' must be an integer (got {type(val).__name__})")
+    if val < min_val or val > max_val:
+        raise ValueError(f"Field '{name}' must be in [{min_val}, {max_val}] (got {val})")
+    return int(val)
+
+
+def _req_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"Field '{name}' must be a boolean (got {type(val).__name__})")
+    return val
+
+
+def _req_xy(val: Any, name: str, *, max_abs: float | None = None) -> list[float]:
+    if not isinstance(val, (list, tuple)) or len(val) != 2:
+        raise ValueError(f"Field '{name}' must be a 2-element [x, y] list")
+    x = _req_finite_float(val[0], f"{name}[0]")
+    y = _req_finite_float(val[1], f"{name}[1]")
+    if max_abs is not None and (abs(x) > max_abs or abs(y) > max_abs):
+        raise ValueError(f"Field '{name}' coordinates must satisfy |xy| <= {max_abs}")
+    return [x, y]
+
+
+def _default_units_from_props(map_data: dict[str, Any], cell_q10: int) -> list[dict[str, Any]]:
+    del cell_q10  # props already store world Q10 coordinates
+    out: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for idx, pr in enumerate(map_data.get("props") or []):
+        if len(out) >= VST2D_MAX_UNITS:
+            break
+        if not isinstance(pr, dict):
+            continue
+        raw_id = str(pr.get("id") or f"prop_{idx}")
+        cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_id).strip("_-")[:56] or f"prop_{idx}"
+        uname = cleaned
+        suffix = 1
+        while uname in seen_names or not _SAFE_UNIT_NAME_RE.fullmatch(uname):
+            uname = f"{cleaned[:50]}_{suffix}"
+            suffix += 1
+        seen_names.add(uname)
+        wx = float(int(pr.get("x_q10", 0))) / float(Q10_SCALE)
+        wy = float(int(pr.get("y_q10", 0))) / float(Q10_SCALE)
+        if not (math.isfinite(wx) and math.isfinite(wy)):
+            continue
+        if abs(wx) > VST2D_MAX_WORLD_XY or abs(wy) > VST2D_MAX_WORLD_XY:
+            continue
+        out.append({"name": uname, "world_xy": [round(wx, 3), round(wy, 3)], "unit_height_vox": 12.0})
+    return out
+
+
+def _build_validated_vst2d_state(
+    map_data: dict[str, Any],
+    portable_map_path: str,
+    state_overrides: dict[str, Any] | None,
+    *,
+    cell_q10: int,
+) -> dict[str, Any]:
+    map_biome = str(map_data.get("biome", "temperate")).strip().lower()
+    if map_biome not in _CANVAS2D_BIOMES:
+        map_biome = "temperate"
+
+    state: dict[str, Any] = {
+        "schema": VST2D_SCHEMA,
+        "map_path": portable_map_path,
+        "biome": map_biome,
+        "camera": {
+            "center_vs": [0.0, 0.0],
+            "yaw_deg": 35.0,
+            "pitch_deg": 42.8,
+            "pixel_scale": 2.0,
+        },
+        "voxel": {
+            "snap_xy": 2.0,
+            "step_z": 1.5,
+        },
+        "lighting": {
+            "sun_az_deg": 315.0,
+            "sun_elev_deg": 56.5,
+            "shadow_strength": 0.56,
+            "shading_bands": 5,
+            "hue_shift_strength": 0.34,
+            "animate_water": True,
+        },
+        "occlusion": {
+            "enabled": True,
+            "alpha": 0.28,
+        },
+        "craters": [],
+        "units": _default_units_from_props(map_data, cell_q10),
+    }
+
+    if state_overrides is None:
+        return state
+    if not isinstance(state_overrides, dict):
+        raise ValueError("state_overrides must be a dict or null")
+
+    if "schema" in state_overrides and state_overrides["schema"] is not None:
+        if str(state_overrides["schema"]) != VST2D_SCHEMA:
+            raise ValueError(f"Expected state schema {VST2D_SCHEMA!r}, got {state_overrides['schema']!r}")
+
+    if "map_path" in state_overrides and state_overrides["map_path"] is not None:
+        raw_mp = state_overrides["map_path"]
+        if not isinstance(raw_mp, str):
+            raise ValueError("state['map_path'] must be a string")
+        if _has_control_chars(raw_mp) or "\\" in raw_mp or ".." in raw_mp:
+            raise ValueError("Unsafe characters or traversal in state['map_path']")
+    # Always overwrite exported state's map_path with portable map filename / godot_res_dir path
+    state["map_path"] = portable_map_path
+
+    if "biome" in state_overrides and state_overrides["biome"] is not None:
+        raw_b = state_overrides["biome"]
+        if not isinstance(raw_b, str):
+            raise ValueError("state['biome'] must be a string")
+        b_norm = raw_b.strip().lower()
+        if b_norm not in _CANVAS2D_BIOMES:
+            raise ValueError(f"Unsupported biome {raw_b!r}. Allowed: {sorted(_CANVAS2D_BIOMES)}")
+        state["biome"] = b_norm
+
+    if "camera" in state_overrides and state_overrides["camera"] is not None:
+        cam = state_overrides["camera"]
+        if not isinstance(cam, dict):
+            raise ValueError("state['camera'] must be a dict")
+        if "center_vs" in cam:
+            state["camera"]["center_vs"] = _req_xy(cam["center_vs"], "camera.center_vs")
+        if "yaw_deg" in cam:
+            state["camera"]["yaw_deg"] = _req_finite_float(cam["yaw_deg"], "camera.yaw_deg")
+        if "pitch_deg" in cam:
+            state["camera"]["pitch_deg"] = _req_finite_float(
+                cam["pitch_deg"], "camera.pitch_deg", min_val=15.0, max_val=80.0
+            )
+        if "pixel_scale" in cam:
+            state["camera"]["pixel_scale"] = _req_finite_float(
+                cam["pixel_scale"], "camera.pixel_scale", min_val=1.0, max_val=8.0
+            )
+
+    if "voxel" in state_overrides and state_overrides["voxel"] is not None:
+        vox = state_overrides["voxel"]
+        if not isinstance(vox, dict):
+            raise ValueError("state['voxel'] must be a dict")
+        if "snap_xy" in vox:
+            state["voxel"]["snap_xy"] = _req_finite_float(
+                vox["snap_xy"], "voxel.snap_xy", min_val=0.5, max_val=8.0
+            )
+        if "step_z" in vox:
+            state["voxel"]["step_z"] = _req_finite_float(
+                vox["step_z"], "voxel.step_z", min_val=0.5, max_val=8.0
+            )
+
+    if "lighting" in state_overrides and state_overrides["lighting"] is not None:
+        lgt = state_overrides["lighting"]
+        if not isinstance(lgt, dict):
+            raise ValueError("state['lighting'] must be a dict")
+        if "sun_az_deg" in lgt:
+            state["lighting"]["sun_az_deg"] = _req_finite_float(lgt["sun_az_deg"], "lighting.sun_az_deg")
+        if "sun_elev_deg" in lgt:
+            state["lighting"]["sun_elev_deg"] = _req_finite_float(
+                lgt["sun_elev_deg"], "lighting.sun_elev_deg", min_val=5.0, max_val=89.0
+            )
+        if "shadow_strength" in lgt:
+            state["lighting"]["shadow_strength"] = _req_finite_float(
+                lgt["shadow_strength"], "lighting.shadow_strength", min_val=0.0, max_val=1.0
+            )
+        if "shading_bands" in lgt:
+            state["lighting"]["shading_bands"] = _req_int_range(
+                lgt["shading_bands"], "lighting.shading_bands", min_val=0, max_val=8
+            )
+        if "hue_shift_strength" in lgt:
+            state["lighting"]["hue_shift_strength"] = _req_finite_float(
+                lgt["hue_shift_strength"], "lighting.hue_shift_strength", min_val=0.0, max_val=1.0
+            )
+        if "animate_water" in lgt:
+            state["lighting"]["animate_water"] = _req_bool(lgt["animate_water"], "lighting.animate_water")
+
+    if "occlusion" in state_overrides and state_overrides["occlusion"] is not None:
+        occ = state_overrides["occlusion"]
+        if not isinstance(occ, dict):
+            raise ValueError("state['occlusion'] must be a dict")
+        if "enabled" in occ:
+            state["occlusion"]["enabled"] = _req_bool(occ["enabled"], "occlusion.enabled")
+        if "alpha" in occ:
+            state["occlusion"]["alpha"] = _req_finite_float(
+                occ["alpha"], "occlusion.alpha", min_val=0.0, max_val=1.0
+            )
+
+    if "craters" in state_overrides and state_overrides["craters"] is not None:
+        raw_craters = state_overrides["craters"]
+        if not isinstance(raw_craters, list):
+            raise ValueError("state['craters'] must be a list")
+        if len(raw_craters) > VST2D_MAX_CRATERS:
+            raise ValueError(f"state['craters'] exceeds max count ({VST2D_MAX_CRATERS})")
+        validated_craters: list[dict[str, Any]] = []
+        for idx, cr in enumerate(raw_craters):
+            if not isinstance(cr, dict):
+                raise ValueError(f"craters[{idx}] must be a dict")
+            if "xy" not in cr:
+                raise ValueError(f"craters[{idx}].xy is required")
+            if "radius_vox" not in cr:
+                raise ValueError(f"craters[{idx}].radius_vox is required")
+            if "depth_vox" not in cr:
+                raise ValueError(f"craters[{idx}].depth_vox is required")
+            xy = _req_xy(cr["xy"], f"craters[{idx}].xy", max_abs=VST2D_MAX_WORLD_XY)
+            rad = _req_finite_float(
+                cr["radius_vox"], f"craters[{idx}].radius_vox", min_val=0.0, max_val=512.0, exclusive_min=True
+            )
+            dep = _req_finite_float(
+                cr["depth_vox"], f"craters[{idx}].depth_vox", min_val=0.0, max_val=256.0, exclusive_min=True
+            )
+            rim = _req_finite_float(
+                cr.get("rim_vox", 1.5), f"craters[{idx}].rim_vox", min_val=0.0, max_val=64.0
+            )
+            validated_craters.append(
+                {"xy": xy, "radius_vox": rad, "depth_vox": dep, "rim_vox": rim}
+            )
+        state["craters"] = validated_craters
+
+    if "units" in state_overrides and state_overrides["units"] is not None:
+        raw_units = state_overrides["units"]
+        if not isinstance(raw_units, list):
+            raise ValueError("state['units'] must be a list")
+        if len(raw_units) > VST2D_MAX_UNITS:
+            raise ValueError(f"state['units'] exceeds max count ({VST2D_MAX_UNITS})")
+        validated_units: list[dict[str, Any]] = []
+        for idx, u in enumerate(raw_units):
+            if not isinstance(u, dict):
+                raise ValueError(f"units[{idx}] must be a dict")
+            uname = u.get("name")
+            if not isinstance(uname, str) or not _SAFE_UNIT_NAME_RE.fullmatch(uname):
+                raise ValueError(f"units[{idx}].name must match ^[A-Za-z0-9_-]{{1,64}}$ (got {uname!r})")
+            if "world_xy" not in u:
+                raise ValueError(f"units[{idx}].world_xy is required")
+            wxy = _req_xy(u["world_xy"], f"units[{idx}].world_xy", max_abs=VST2D_MAX_WORLD_XY)
+            uh = _req_finite_float(
+                u.get("unit_height_vox", 12.0), f"units[{idx}].unit_height_vox", min_val=1.0, max_val=256.0
+            )
+            validated_units.append({"name": uname, "world_xy": wxy, "unit_height_vox": uh})
+        state["units"] = validated_units
+
+    return state
+
+
+def _render_canvas2d_preview(
+    heights_q10: np.ndarray,
+    splat: np.ndarray,
+    *,
+    biome: str,
+    cell_size: float,
+    water_level_z: float,
+    craters: list[dict[str, Any]],
+    units: list[dict[str, Any]],
+) -> Image.Image:
+    gd, gw = heights_q10.shape
+    s_sz = splat.shape[0]
+    h_vox = heights_q10.astype(np.float32) / float(Q10_SCALE)
+
+    palette_map = {
+        "temperate": ((64, 112, 62), (126, 102, 74), (104, 110, 118), (184, 166, 118)),
+        "desert": ((186, 146, 94), (154, 110, 68), (128, 96, 78), (218, 184, 126)),
+        "urban_ruins": ((88, 94, 100), (118, 122, 128), (64, 70, 78), (144, 148, 152)),
+        "arctic": ((196, 212, 224), (132, 146, 160), (96, 110, 128), (232, 240, 248)),
+        "archipelago": ((72, 134, 78), (142, 118, 86), (110, 114, 118), (214, 198, 144)),
+    }
+    cols = np.asarray(palette_map.get(biome, palette_map["temperate"]), dtype=np.float32)
+    w = splat.astype(np.float32) / 255.0
+    w_norm = w / np.maximum(w.sum(axis=-1, keepdims=True), 1e-4)
+    base_rgb = np.einsum("hwc,cd->hwd", w_norm, cols)
+
+    h_im = Image.fromarray(h_vox, mode="F").resize((s_sz, s_sz), Image.Resampling.BILINEAR)
+    h_arr = np.asarray(h_im, dtype=np.float32)
+    gy, gx = np.gradient(h_arr)
+    shade = np.clip(0.84 + 0.24 * (-gx - gy), 0.45, 1.22)
+    rgb_u8 = np.clip(np.round(base_rgb * shade[..., None]), 0.0, 255.0).astype(np.uint8)
+    underwater = h_arr < water_level_z
+    if underwater.any():
+        rgb_u8[underwater] = np.clip(
+            rgb_u8[underwater] * 0.45 + np.array([28.0, 72.0, 112.0]) * 0.55, 0.0, 255.0
+        ).astype(np.uint8)
+
+    im = Image.fromarray(rgb_u8, mode="RGB")
+    target_sz = max(256, min(512, max(s_sz, gw)))
+    if im.size != (target_sz, target_sz):
+        im = im.resize((target_sz, target_sz), Image.Resampling.NEAREST)
+
+    pw, ph = im.size
+    world_w = max(1e-3, float(gw - 1) * cell_size)
+    world_d = max(1e-3, float(gd - 1) * cell_size)
+    half_w = world_w * 0.5
+    half_d = world_d * 0.5
+    max_r = max(1, min(pw, ph) // 2)
+    draw = ImageDraw.Draw(im)
+
+    for cr in craters:
+        cx_w, cy_w = float(cr["xy"][0]), float(cr["xy"][1])
+        px = int(round(((cx_w + half_w) / world_w) * float(pw - 1)))
+        py = int(round(((cy_w + half_d) / world_d) * float(ph - 1)))
+        if px < -max_r or px >= pw + max_r or py < -max_r or py >= ph + max_r:
+            continue
+        r_px = int(round((float(cr["radius_vox"]) / world_w) * float(pw)))
+        r_px = max(3, min(r_px, max_r))
+        draw.ellipse((px - r_px, py - r_px, px + r_px, py + r_px), outline=(255, 110, 48), width=2)
+
+    unit_r = max(2, min(4, max_r))
+    for u in units:
+        ux_w, uy_w = float(u["world_xy"][0]), float(u["world_xy"][1])
+        px = int(round(((ux_w + half_w) / world_w) * float(pw - 1)))
+        py = int(round(((uy_w + half_d) / world_d) * float(ph - 1)))
+        if 0 <= px < pw and 0 <= py < ph:
+            draw.ellipse(
+                (px - unit_r, py - unit_r, px + unit_r, py + unit_r),
+                fill=(255, 224, 96),
+                outline=(18, 22, 28),
+            )
+    return im
+
+
+def _gd_escape_str(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "\\n")
+
+
+def _build_canvas2d_tscn(
+    *,
+    root_name: str,
+    terrain_script_path: str,
+    batch_script_path: str,
+    state_file_name: str,
+    godot_res_dir: str | None,
+) -> str:
+    if godot_res_dir is not None:
+        state_path_expr = f'"{godot_res_dir}/{state_file_name}"'
+    else:
+        state_path_expr = (
+            "base_dir.path_join(STATE_FILE_NAME) if not base_dir.is_empty() else STATE_FILE_NAME"
+        )
+
+    init_code = "\n".join(
+        [
+            "extends Node2D",
+            "",
+            f'const STATE_FILE_NAME := "{state_file_name}"',
+            "",
+            "func _ready() -> void:",
+            '\tvar terrain := get_node_or_null("TerrainCanvas")',
+            '\tvar batch := get_node_or_null("UnitsBatch")',
+            "\tif terrain == null:",
+            "\t\treturn",
+            "\tvar base_dir: String = scene_file_path.get_base_dir()",
+            f"\tvar state_path: String = {state_path_expr}",
+            '\tvar res: Dictionary = terrain.call("load_state_json", state_path)',
+            '\tif not bool(res.get("ok", false)) or batch == null:',
+            "\t\treturn",
+            "\tvar f := FileAccess.open(state_path, FileAccess.READ)",
+            "\tif f == null:",
+            "\t\treturn",
+            f"\tif f.get_length() > {VST2D_MAX_STATE_BYTES}:",
+            "\t\tf.close()",
+            "\t\treturn",
+            "\tvar raw_text: String = f.get_as_text()",
+            "\tf.close()",
+            "\tvar parsed: Variant = JSON.parse_string(raw_text)",
+            "\tif not (parsed is Dictionary):",
+            "\t\treturn",
+            "\tvar st: Dictionary = parsed as Dictionary",
+            '\tvar raw_units: Variant = st.get("units", [])',
+            "\tif not (raw_units is Array):",
+            "\t\treturn",
+            "\tvar specs: Array[Dictionary] = []",
+            "\tfor item in raw_units:",
+            "\t\tif not (item is Dictionary):",
+            "\t\t\tcontinue",
+            "\t\tvar u: Dictionary = item as Dictionary",
+            '\t\tvar uname: String = str(u.get("name", ""))',
+            "\t\tvar node_ref: Node = batch.get_node_or_null(uname)",
+            "\t\tif node_ref == null or not (node_ref is Node2D):",
+            "\t\t\tcontinue",
+            '\t\tvar wxy_raw: Variant = u.get("world_xy", [0.0, 0.0])',
+            "\t\tvar wxy := Vector2.ZERO",
+            "\t\tif wxy_raw is Array and (wxy_raw as Array).size() >= 2:",
+            "\t\t\twxy = Vector2(float(wxy_raw[0]), float(wxy_raw[1]))",
+            "\t\telif wxy_raw is Vector2:",
+            "\t\t\twxy = wxy_raw as Vector2",
+            "\t\tspecs.append({",
+            '\t\t\t"node": node_ref,',
+            '\t\t\t"world_xy": wxy,',
+            '\t\t\t"unit_height_vox": float(u.get("unit_height_vox", 12.0)),',
+            "\t\t})",
+            "\tif not specs.is_empty():",
+            '\t\tterrain.call("sync_sprite_stack_units", specs)',
+            "",
+        ]
+    )
+
+    escaped_code = _gd_escape_str(init_code)
+    lines = [
+        "[gd_scene load_steps=4 format=3]",
+        "",
+        f'[ext_resource type="Script" path="{terrain_script_path}" id="1_terrain"]',
+        f'[ext_resource type="Script" path="{batch_script_path}" id="2_batch"]',
+        "",
+        '[sub_resource type="GDScript" id="GDScript_init"]',
+        f'script/source = "{escaped_code}"',
+        "",
+        f'[node name="{root_name}" type="Node2D"]',
+        'script = SubResource("GDScript_init")',
+        "",
+        '[node name="TerrainCanvas" type="Node2D" parent="."]',
+        "z_index = -2",
+        'script = ExtResource("1_terrain")',
+        "",
+        '[node name="UnitsBatch" type="Node2D" parent="."]',
+        "y_sort_enabled = true",
+        'script = ExtResource("2_batch")',
+        "",
+        '[node name="HeroPointLight" type="PointLight2D" parent="."]',
+        "position = Vector2(0, -16)",
+        "energy = 0.85",
+        "color = Color(1, 0.96, 0.88, 1)",
+        "",
+        '[node name="Camera2D" type="Camera2D" parent="."]',
+        "enabled = true",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _copy_canvas2d_bundle_scripts(scripts_dir: Path) -> list[str]:
+    studio_root = Path(__file__).resolve().parent.parent
+    src_dir = studio_root / "adapters" / "godot"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    rel_files: list[str] = []
+
+    for fname in _CANVAS2D_BUNDLE_SCRIPTS:
+        src = src_dir / fname
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing required Godot script: {src}")
+        text = src.read_text(encoding="utf-8")
+        # Strip global class_name from bundled copies ONLY so Godot 4.4.1 never hits class hiding errors
+        stripped = _CLASS_NAME_LINE_RE.sub("", text)
+        dst = scripts_dir / fname
+        dst.write_text(stripped, encoding="utf-8")
+        rel_files.append(f"scripts/{fname}")
+
+    for fname in _CANVAS2D_BUNDLE_SHADERS:
+        src = src_dir / fname
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing required Godot shader: {src}")
+        dst = scripts_dir / fname
+        dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+        rel_files.append(f"scripts/{fname}")
+
+    return rel_files
+
+
+def export_vsmap_to_canvas2d_bundle(
+    map_path_or_dict: str | os.PathLike[str] | dict[str, Any],
+    out_dir: str | os.PathLike[str],
+    state_overrides: dict[str, Any] | None = None,
+    bundle_scripts: bool = True,
+    godot_res_dir: str | None = None,
+    scripts_res_dir: str = "res://",
+) -> dict[str, Any]:
+    """Export a `vsmap/1` map into a portable Godot 4.4 `VoxelTerrainCanvas2D` (`Track B`) bundle."""
+    if not isinstance(bundle_scripts, bool):
+        raise ValueError(f"Field 'bundle_scripts' must be a boolean (got {type(bundle_scripts).__name__})")
+
+    norm_godot_res = _validate_res_dir_str(godot_res_dir, "godot_res_dir", allow_root=False)
+    norm_scripts_res = _validate_res_dir_str(
+        scripts_res_dir if scripts_res_dir is not None else "res://",
+        "scripts_res_dir",
+        allow_root=True,
+    ) or "res://"
+
+    if isinstance(map_path_or_dict, dict):
+        map_data = map_path_or_dict
+        map_name = _safe_name(str(map_data.get("name", "map")), fallback="map")
+    else:
+        mp = Path(map_path_or_dict).expanduser().resolve()
+        map_data = load_rts_map(mp)
+        map_name = _safe_name(str(map_data.get("name") or mp.stem.replace(".vsmap", "")), fallback="map")
+
+    if not isinstance(map_data, dict):
+        raise ValueError("map_path_or_dict must resolve to a vsmap/1 dict")
+    if str(map_data.get("schema", "")) != "vsmap/1":
+        raise ValueError(f"Expected vsmap/1 schema, got {map_data.get('schema')!r}")
+
+    gw = _req_int_range(map_data.get("grid_w"), "grid_w", min_val=2, max_val=513)
+    gd = _req_int_range(map_data.get("grid_d"), "grid_d", min_val=2, max_val=513)
+    splat_sz = _req_int_range(map_data.get("splat_size"), "splat_size", min_val=16, max_val=512)
+    cell_q10 = _req_int_range(map_data.get("cell_size_q10", 8192), "cell_size_q10", min_val=1, max_val=1048576)
+    water_q10 = map_data.get("water_level_q10", 0)
+    if isinstance(water_q10, bool) or not isinstance(water_q10, int):
+        raise ValueError("Field 'water_level_q10' must be an integer")
+
+    expected_h = gw * gd * 4
+    expected_s = splat_sz * splat_sz * 4
+    heights_q10 = decode_heights_q10_b64(str(map_data["heights_q10_i32_zlib_b64"]), expected_h).reshape((gd, gw))
+    splat = decode_splat_rgba8_b64(str(map_data["splat_rgba8_zlib_b64"]), expected_s).reshape((splat_sz, splat_sz, 4))
+
+    map_fn = f"{map_name}.vsmap.json"
+    state_fn = f"{map_name}_state.vst2d.json"
+    scene_fn = f"{map_name}_canvas2d.tscn"
+    preview_fn = f"{map_name}_canvas2d_preview.png"
+    manifest_fn = "canvas2d_manifest.json"
+
+    portable_map_path = f"{norm_godot_res}/{map_fn}" if norm_godot_res is not None else map_fn
+    state_dict = _build_validated_vst2d_state(
+        map_data,
+        portable_map_path,
+        state_overrides,
+        cell_q10=cell_q10,
+    )
+
+    # Determine [ext_resource] paths for all 3 modes
+    if bundle_scripts:
+        if norm_godot_res is None:
+            terrain_script_ref = "scripts/VoxelTerrainCanvas2D.gd"
+            batch_script_ref = "scripts/SpriteStackBatch2D.gd"
+        else:
+            terrain_script_ref = f"{norm_godot_res}/scripts/VoxelTerrainCanvas2D.gd"
+            batch_script_ref = f"{norm_godot_res}/scripts/SpriteStackBatch2D.gd"
+    else:
+        scripts_prefix = norm_scripts_res if norm_scripts_res.endswith("/") else f"{norm_scripts_res}/"
+        terrain_script_ref = f"{scripts_prefix}VoxelTerrainCanvas2D.gd"
+        batch_script_ref = f"{scripts_prefix}SpriteStackBatch2D.gd"
+
+    out_path = Path(out_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    map_out = out_path / map_fn
+    state_out = out_path / state_fn
+    scene_out = out_path / scene_fn
+    preview_out = out_path / preview_fn
+    manifest_out = out_path / manifest_fn
+
+    # 1. Clean portable map copy
+    map_out.write_text(json.dumps(map_data, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+
+    # 2. vst2d/1 state JSON
+    state_text = json.dumps(state_dict, indent=2, allow_nan=False) + "\n"
+    if len(state_text.encode("utf-8")) > VST2D_MAX_STATE_BYTES:
+        raise ValueError(f"Exported vst2d/1 state exceeds {VST2D_MAX_STATE_BYTES} bytes cap")
+    state_out.write_text(state_text, encoding="utf-8")
+
+    # 3. Godot 4.4 Node2D scene
+    scene_root_name = re.sub(r"[^A-Za-z0-9_]", "_", f"{map_name}_canvas2d")
+    tscn_text = _build_canvas2d_tscn(
+        root_name=scene_root_name,
+        terrain_script_path=terrain_script_ref,
+        batch_script_path=batch_script_ref,
+        state_file_name=state_fn,
+        godot_res_dir=norm_godot_res,
+    )
+    scene_out.write_text(tscn_text, encoding="utf-8")
+
+    # 4. Crisp 2D terrain preview + crater/unit markers (clamped radius)
+    cell_size = float(cell_q10) / float(Q10_SCALE)
+    water_level_z = float(water_q10) / float(Q10_SCALE)
+    preview_im = _render_canvas2d_preview(
+        heights_q10,
+        splat,
+        biome=state_dict["biome"],
+        cell_size=cell_size,
+        water_level_z=water_level_z,
+        craters=state_dict["craters"],
+        units=state_dict["units"],
+    )
+    preview_im.save(preview_out, format="PNG")
+
+    # 5. Optional bundled scripts/shaders (class_name stripped on copied .gd only)
+    rel_files = [map_fn, state_fn, scene_fn, preview_fn, manifest_fn]
+    if bundle_scripts:
+        rel_files.extend(_copy_canvas2d_bundle_scripts(out_path / "scripts"))
+
+    # 6. Portable manifest
+    metadata: dict[str, Any] = {
+        "schema": VST2D_SCHEMA,
+        "map_name": map_name,
+        "biome": state_dict["biome"],
+        "grid_w": gw,
+        "grid_d": gd,
+        "cell_size_vox": round(cell_size, 4),
+        "crater_count": len(state_dict["craters"]),
+        "unit_count": len(state_dict["units"]),
+        "bundle_scripts": bool(bundle_scripts),
+        "godot_res_dir": norm_godot_res,
+        "scripts_res_dir": norm_scripts_res,
+        "map_file": map_fn,
+        "state_file": state_fn,
+        "scene_file": scene_fn,
+        "preview_file": preview_fn,
+        "manifest_file": manifest_fn,
+        "files": rel_files,
+    }
+    manifest_out.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+    return {
+        "ok": True,
+        "schema": VST2D_SCHEMA,
+        "out_dir": str(out_path),
+        "scene_path": str(scene_out),
+        "state_path": str(state_out),
+        "map_path": str(map_out),
+        "preview_path": str(preview_out),
+        "manifest_path": str(manifest_out),
+        "state_json": state_dict,
+        "metadata": metadata,
+    }

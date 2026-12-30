@@ -4,7 +4,7 @@ Covers:
 1. Standalone WebGL2 HTML exporter (`engine/html_exporter.py`) structural & Node.js runtime execution.
 2. Standalone Canvas2D HTML exporter unified 5 moods, `"night"` alias, and zero-WebGL guarantee.
 3. Studio Path B WebGL2 FX Lab (`frontend/viewer3d_gl.js`) syntax & live ES module DOM-stub contract.
-4. Service worker `voxelstack-shell-v277` atomic cache consistency + live ASGI HTTP 200 on every `SHELL_URLS` entry.
+4. Service worker `voxelstack-shell-v278` atomic cache consistency + live ASGI HTTP 200 on every `SHELL_URLS` entry.
 
 Uses only Python stdlib + `server.py` (no `pytest`, no `httpx`).
 """
@@ -47,7 +47,7 @@ EXPECTED_MOODS: dict[str, dict[str, int | float]] = {
     "cyber-night": {"hueShiftStrength": 0.42, "bloomStrength": 0.85, "groundTheme": 3},
 }
 
-EXPECTED_V277_FILES: tuple[str, ...] = (
+EXPECTED_V278_FILES: tuple[str, ...] = (
     "sw.js",
     "index.html",
     "app.js",
@@ -657,8 +657,8 @@ export class VoxelGLRenderer {
             )
 
             rewritten = (
-                src.replace('"/runtime/vsvox_loader.js?v=277"', '"./vsvox_loader_stub.mjs"')
-                .replace('"/runtime/voxel_gl_runtime.js?v=277"', '"./voxel_gl_runtime_stub.mjs"')
+                src.replace('"/runtime/vsvox_loader.js?v=278"', '"./vsvox_loader_stub.mjs"')
+                .replace('"/runtime/voxel_gl_runtime.js?v=278"', '"./voxel_gl_runtime_stub.mjs"')
             )
             self.assertIn("./vsvox_loader_stub.mjs", rewritten)
             self.assertIn("./voxel_gl_runtime_stub.mjs", rewritten)
@@ -885,10 +885,10 @@ console.log("VIEWER3D_GL_OK");
             out = self._run_node(node_bin, test_mjs)
             self.assertIn("VIEWER3D_GL_OK", out)
 
-    def test_frontend_sw_v277_atomic_cache_consistency_and_asgi_200(self) -> None:
+    def test_frontend_sw_v278_atomic_cache_consistency_and_asgi_200(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v277";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v278";', sw_text)
 
         frontend_dir = ROOT / "frontend"
         stale_hits: list[str] = []
@@ -896,14 +896,14 @@ console.log("VIEWER3D_GL_OK");
             if not path.is_file() or path.suffix.lower() not in {".js", ".mjs", ".html", ".css", ".json", ".webmanifest"}:
                 continue
             text = path.read_text(encoding="utf-8")
-            if "v276" in text or "v=276" in text:
+            if "v277" in text or "v=277" in text:
                 stale_hits.append(str(path.relative_to(ROOT)))
-        self.assertEqual(stale_hits, [], f"Found stale v276 references in: {stale_hits}")
+        self.assertEqual(stale_hits, [], f"Found stale v277 references in: {stale_hits}")
 
-        for rel in EXPECTED_V277_FILES:
+        for rel in EXPECTED_V278_FILES:
             fpath = frontend_dir / rel
             self.assertTrue(fpath.is_file(), f"Missing expected frontend file: {fpath}")
-            self.assertIn("?v=277", fpath.read_text(encoding="utf-8"), f"Expected ?v=277 in frontend/{rel}")
+            self.assertIn("?v=278", fpath.read_text(encoding="utf-8"), f"Expected ?v=278 in frontend/{rel}")
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")
