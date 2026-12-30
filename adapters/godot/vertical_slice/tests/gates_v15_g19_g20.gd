@@ -558,7 +558,7 @@ func _test_g19_v150_craft_and_compositors_headless() -> void:
 		var v: float = buf[sx - 1]
 		if int(floor(v)) != 0 or int(round((v - floor(v)) * 2048.0)) != sx:
 			cns_errs += 1
-	for k in range(9, 56):
+	for k in range(32, 97):
 		for sx in range(1, 2048):
 			buf[sx - 1] = float(k) + float(sx) * inv_p
 		for sx in range(1, 2048):
@@ -566,6 +566,12 @@ func _test_g19_v150_craft_and_compositors_headless() -> void:
 			if int(floor(v)) != k or int(round((v - floor(v)) * 2048.0)) != sx:
 				cns_errs += 1
 	_assert_true(cns_errs == 0, "G19 CNS-384 0.0 ULP INSTANCE_CUSTOM.x check had %d errors" % cns_errs)
+	var cns_k0: int = _VoxelWorldBatch3D.encode_cns384_k(0.0, 0.0)
+	var cns_kp: int = _VoxelWorldBatch3D.encode_cns384_k(deg_to_rad(11.25), 0.0)
+	var cns_kn: int = _VoxelWorldBatch3D.encode_cns384_k(deg_to_rad(-11.25), 0.0)
+	_assert_true(cns_k0 == 64, "G19 CNS-384 encode_cns384_k(0.0, 0.0) must be 64, got %d" % cns_k0)
+	_assert_true(cns_kp == 96, "G19 CNS-384 encode_cns384_k(+11.25 deg, 0.0) must be 96, got %d" % cns_kp)
+	_assert_true(cns_kn == 32, "G19 CNS-384 encode_cns384_k(-11.25 deg, 0.0) must be 32, got %d" % cns_kn)
 
 	var oprt_errs: int = 0
 	var boundary_y := [1, 2, 3, 255, 511, 512, 1023, 1024, 1535, 2046, 2047]

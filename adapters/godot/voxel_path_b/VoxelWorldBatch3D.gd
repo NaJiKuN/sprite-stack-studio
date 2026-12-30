@@ -277,13 +277,26 @@ static func resolve_child_world_pos_vs(
 ## Extract canonical `(yaw, pitch, roll)` in VoxelStack Z-up space from a unit quaternion.
 ## Matches ChassisSpringODE `R_z(yaw) * pure_swing(pitch, roll)` cleanly with zero gimbal mismatch.
 static func quat_to_zyx_vs(q: Quaternion) -> Vector3:
-	var fwd: Vector3 = q * Vector3(0.0, 1.0, 0.0)
-	var yaw: float = atan2(-fwd.x, fwd.y)
-	var q_tilt: Quaternion = (Quaternion(Vector3(0.0, 0.0, 1.0), -yaw) * q).normalized()
-	var up_loc: Vector3 = q_tilt * Vector3(0.0, 0.0, 1.0)
-	var roll: float = asin(clampf(up_loc.x, -1.0, 1.0))
-	var pitch: float = atan2(-up_loc.y, up_loc.z)
-	return Vector3(yaw, pitch, roll)
+	if q.length_squared() < 1e-12:
+		return Vector3.ZERO
+	var qn: Quaternion = q.normalized()
+	if qn.w < 0.0:
+		qn = -qn
+	var zw_len: float = sqrt(qn.z * qn.z + qn.w * qn.w)
+	var yaw: float
+	if zw_len > 1e-7:
+		yaw = 2.0 * atan2(qn.z, qn.w)
+	else:
+		var fwd: Vector3 = qn * Vector3(0.0, 1.0, 0.0)
+		yaw = atan2(-fwd.x, fwd.y)
+	var q_tilt: Quaternion = (Quaternion(Vector3(0.0, 0.0, 1.0), -yaw) * qn).normalized()
+	if q_tilt.w < 0.0:
+		q_tilt = -q_tilt
+	var v_len: float = sqrt(q_tilt.x * q_tilt.x + q_tilt.y * q_tilt.y)
+	if v_len < 1e-7:
+		return Vector3(yaw, 0.0, 0.0)
+	var mag: float = 2.0 * atan2(v_len, q_tilt.w)
+	return Vector3(yaw, (q_tilt.x / v_len) * mag, (q_tilt.y / v_len) * mag)
 
 
 ## Phase 5A: Signed 3-bit pivot-relative tread_mid_z encoder (`-10.0 + 3.0 * bin` covers `[-10..+11]` vox).
@@ -371,10 +384,10 @@ static func pack_obb_micro_custom_w(
 	return float(code15) * 4.0 + clampf(hb_ease, 0.0, 1.0)
 
 
-## Encode CNS-384 sub-facing delta k in [9..55] (k=32 -> d_yaw=0, k=0 -> identity) for 0.0 ULP INSTANCE_CUSTOM.x.
+## Encode CNS-384 sub-facing delta k in [32..96] (k=64 -> d_yaw=0, k=0 -> identity, covers +-11.25 deg for 16-facing parts at 0.0 ULP!).
 static func encode_cns384_k(rel_yaw_true: float, rel_yaw_baked: float) -> int:
-	var d_yaw: float = clampf(wrapf(rel_yaw_true - rel_yaw_baked, -PI, PI), -0.14, 0.14)
-	return 32 + clampi(int(round(d_yaw / (TAU / 1024.0))), -23, 23)
+	var d_yaw: float = clampf(wrapf(rel_yaw_true - rel_yaw_baked, -PI, PI), -0.20, 0.20)
+	return 64 + clampi(int(round(d_yaw / (TAU / 1024.0))), -32, 32)
 
 
 ## Encode OPRT-8 pure-swing 12-bit vr tilt in [0..4095] (0 -> flat identity) for 0.0 ULP INSTANCE_CUSTOM.y.
