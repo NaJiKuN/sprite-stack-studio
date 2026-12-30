@@ -1,10 +1,13 @@
-"""Regression tests for v1.5.8 math audit fixes in engine/map_builder.py (MP-1, MP-3)."""
+"""Regression tests for v1.5.8 math audit fixes in engine/map_builder.py (MP-1, MP-3) and engine/vsvox.py (MP-2, MP-4)."""
 
 from __future__ import annotations
 
 import math
+import struct
 import sys
+import tracemalloc
 import unittest
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from engine import map_builder as mb
+from engine import vsvox
 
 
 def _make_linear_slope_heights_q10(
@@ -146,6 +150,109 @@ class TestV158MathAuditRegressions(unittest.TestCase):
                     self.assertEqual(bool(nav["pier_blocked"][1, 1]), should_block)
                     expected_cost = mb.COST_BLOCKED if should_block else mb.COST_BASE
                     self.assertEqual(int(nav["cost_l0"][1, 1]), expected_cost)
+
+    @staticmethod
+    def _make_4x4x4_vsvox(palette_colors: list[str] | None = None) -> bytes:
+        occ = np.zeros((4, 4, 4), dtype=bool)
+        occ[1:3, 1:3, 1:3] = True
+        albedo = np.full((4, 4, 4, 3), 128, dtype=np.uint8)
+        normals = np.zeros((4, 4, 4, 3), dtype=np.float32)
+        normals[..., 2] = 1.0
+        zero_f = np.zeros((4, 4, 4), dtype=np.float32)
+        part = vsvox.VsvoxPartData(
+            part_id="box",
+            parent_idx=-1,
+            occ=occ,
+            albedo_ao_rgb=albedo,
+            normals=normals,
+            team_mask=zero_f,
+            emissive_mask=zero_f,
+        )
+        return vsvox.encode_vsvox(
+            [part],
+            canonical_size=(4, 4, 4),
+            palette_colors=palette_colors,
+            precompute_df=True,
+        )
+
+    @staticmethod
+    def _replace_first_part_occ_zlib(blob: bytes, new_occ_zlib: bytes) -> bytes:
+        hdr = struct.unpack_from(vsvox._HEADER_FMT, blob, 0)
+        parts_offset = hdr[11]
+        (pid_len,) = struct.unpack_from("<H", blob, parts_offset)
+        part_fixed_fmt = "<IhHHHfffffffffBBbHffBfHBHBBBBBI"
+        part_fixed_sz = struct.calcsize(part_fixed_fmt)
+        fixed_off = parts_offset + 2 + pid_len
+        fields = list(struct.unpack_from(part_fixed_fmt, blob, fixed_off))
+        old_occ_len = fields[-1]
+        fields[-1] = len(new_occ_zlib)
+        occ_start = fixed_off + part_fixed_sz
+        occ_end = occ_start + old_occ_len
+        return blob[:fixed_off] + struct.pack(part_fixed_fmt, *fields) + new_occ_zlib + blob[occ_end:]
+
+    def test_mp2_vsvox_zlib_bomb_rejected(self) -> None:
+        """MP-2: bounded RFC-1950 decompression rejects zlib bombs and truncated/corrupt streams."""
+        valid = self._make_4x4x4_vsvox()
+        dec = vsvox.decode_vsvox(valid)
+        self.assertEqual(len(dec["parts"]), 1)
+
+        bomb = zlib.compress(b"\x00" * 2097152, 9)
+        bomb_blob = self._replace_first_part_occ_zlib(valid, bomb)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ValueError):
+                vsvox.decode_vsvox(bomb_blob)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 512 * 1024, f"zlib bomb expanded unexpectedly: peak={peak} bytes")
+
+        # Truncated valid zlib stream (missing Adler-32 trailer)
+        hdr = struct.unpack_from(vsvox._HEADER_FMT, valid, 0)
+        parts_offset = hdr[11]
+        (pid_len,) = struct.unpack_from("<H", valid, parts_offset)
+        part_fixed_fmt = "<IhHHHfffffffffBBbHffBfHBHBBBBBI"
+        part_fixed_sz = struct.calcsize(part_fixed_fmt)
+        fixed_off = parts_offset + 2 + pid_len
+        old_occ_len = struct.unpack_from(part_fixed_fmt, valid, fixed_off)[-1]
+        occ_start = fixed_off + part_fixed_sz
+        valid_occ_zlib = valid[occ_start : occ_start + old_occ_len]
+
+        for bad_name, bad_payload in (
+            ("truncated_trailer", valid_occ_zlib[:-2]),
+            ("corrupt_header", b"\x00\x01\x02\x03"),
+        ):
+            with self.subTest(case=bad_name):
+                bad_blob = self._replace_first_part_occ_zlib(valid, bad_payload)
+                with self.assertRaises(ValueError):
+                    vsvox.decode_vsvox(bad_blob)
+
+        # Backwards compatibility: every .vsvox asset under adapters/godot decodes cleanly
+        godot_vsvox = sorted((REPO_ROOT / "adapters" / "godot").rglob("*.vsvox"))
+        self.assertGreater(len(godot_vsvox), 0)
+        for path in godot_vsvox:
+            with self.subTest(asset=str(path.relative_to(REPO_ROOT))):
+                parsed = vsvox.decode_vsvox(path.read_bytes(), build_gpu_grids=False)
+                self.assertGreater(len(parsed["parts"]), 0)
+
+    def test_mp4_vsvox_truncated_palette_raises_value_error(self) -> None:
+        """MP-4: truncated palette count or RGB triplets raise ValueError, not IndexError/struct.error."""
+        valid = self._make_4x4x4_vsvox(palette_colors=["#112233", "#445566", "#778899"])
+        dec = vsvox.decode_vsvox(valid)
+        self.assertEqual(dec["palette_rgb"], [(0x11, 0x22, 0x33), (0x44, 0x55, 0x66), (0x77, 0x88, 0x99)])
+
+        hdr = struct.unpack_from(vsvox._HEADER_FMT, valid, 0)
+        palette_offset = hdr[13]
+        self.assertGreater(palette_offset, 0)
+
+        for cut_name, end_pos in (
+            ("inside_count", palette_offset + 1),
+            ("mid_triplet", palette_offset + 2 + 4),
+            ("one_byte_short", palette_offset + 2 + 3 * 3 - 1),
+        ):
+            with self.subTest(case=cut_name):
+                with self.assertRaises(ValueError):
+                    vsvox.decode_vsvox(valid[:end_pos])
 
 
 if __name__ == "__main__":

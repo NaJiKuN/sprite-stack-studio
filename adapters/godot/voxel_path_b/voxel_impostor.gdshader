@@ -830,7 +830,8 @@ void fragment() {
 					vec4 pl_ci = point_lights_col_i[li];
 					pt_light += pl_ci.rgb * (pl_ci.a * p_term);
 					if (w_conv > 0.001) {
-						vec3 l_half = normalize(l_dir + view_vr);
+						vec3 lh_raw = l_dir + view_vr;
+						vec3 l_half = (dot(lh_raw, lh_raw) > 1e-6) ? normalize(lh_raw) : n_bevel;
 						pt_spec += pl_ci.rgb * (pl_ci.a * att * h_vis * pow(max(0.0, dot(n_bevel, l_half)), bevel_exp) * w_conv * 0.35);
 					}
 				}

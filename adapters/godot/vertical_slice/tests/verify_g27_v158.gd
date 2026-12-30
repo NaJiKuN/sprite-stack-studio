@@ -11,6 +11,7 @@ extends RefCounted
 const _VoxelTerrainCanvas2D := preload("res://VoxelTerrainCanvas2D.gd")
 const _SpriteStackBatch2D := preload("res://SpriteStackBatch2D.gd")
 const _SpriteStack2D := preload("res://SpriteStack2D.gd")
+const _VoxelAtlasLRU := preload("res://voxel_path_b/VoxelAtlasLRU.gd")
 
 const TEMP_ROOT := "/tmp/g27_tileset_test"
 const MAPS_DIR := "res://rts_template/maps"
@@ -382,6 +383,7 @@ func run_headless_gates(assert_cb: Callable, root_node: Node) -> void:
 	_test_g27_cpu_track_a()
 	_test_g27_cpu_track_b()
 	_test_g27_m2_regressions()
+	_test_g27_pb_math_regressions()
 	_cleanup_temp_root()
 	_root_node = null
 	_assert_fn = Callable()
@@ -723,6 +725,67 @@ func _test_g27_m2_regressions() -> void:
 	var orphans_d: int = maxi(0, int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - base_orphans)
 	_assert_true(orphans_d == 0, "G27-M2 orphan leak: delta=%d" % orphans_d)
 	print("PASS G27-M2-CPU: M2-01 wall_hit_z=%.2f | M2-02 dither_toggle=OK | M2-03 band_z_index=0 | M2-04 lut_4095_guard=OK | orphans=%d" % [wall_hit.z, orphans_d])
+
+
+func _test_g27_pb_math_regressions() -> void:
+	# PB-MATH-01..03 shader zero-length normalize guards
+	var env_glsl: String = FileAccess.get_file_as_string("res://voxel_path_b/rd/voxel_env_surf.glsl")
+	_assert_true(env_glsl.contains("dot(pm, pm) > 1e-6"), "G27-PB-MATH-01 voxel_env_surf.glsl missing zero-length pm guard")
+	var rm_sh: String = FileAccess.get_file_as_string("res://voxel_path_b/voxel_raymarch.gdshader")
+	_assert_true(rm_sh.contains("dot(h_raw, h_raw) > 1e-6"), "G27-PB-MATH-02 voxel_raymarch.gdshader missing zero-length h_raw guard")
+	_assert_true(rm_sh.contains("dot(lh_raw, lh_raw) > 1e-6"), "G27-PB-MATH-03 voxel_raymarch.gdshader missing zero-length lh_raw guard")
+	var imp_sh: String = FileAccess.get_file_as_string("res://voxel_path_b/voxel_impostor.gdshader")
+	_assert_true(imp_sh.contains("dot(lh_raw, lh_raw) > 1e-6"), "G27-PB-MATH-03 voxel_impostor.gdshader missing zero-length lh_raw guard")
+
+	# PB-MATH-07 VoxelAtlasLRU oversize reject & same-key tier upgrade
+	var lru := _VoxelAtlasLRU.new(2, 8, 5.0)
+	lru.begin_frame()
+	var big_res: Dictionary = lru.acquire("pb07_big", 255.0, 255.0)
+	_assert_true(str(big_res.get("status", "")) == "defer_raymarch" and big_res.get("slot") == null, "G27-PB-MATH-07 oversize 255x255 must defer_raymarch with null slot")
+	var big_frac: Dictionary = lru.acquire("pb07_big_frac", 254.1, 10.0)
+	_assert_true(str(big_frac.get("status", "")) == "defer_raymarch" and big_frac.get("slot") == null, "G27-PB-MATH-07 oversize 254.1x10 must defer_raymarch with null slot")
+	var tel0: Dictionary = lru.get_telemetry()
+	_assert_true(int(tel0.get("used_slots", -1)) == 0, "G27-PB-MATH-07 oversize rejects must not consume slots")
+
+	var shd_big: Dictionary = lru.acquire("shd|pb07_fac|part|0|52", 261.0, 186.0)
+	_assert_true(str(shd_big.get("status", "")) == "bake_now" and shd_big.get("slot") != null, "G27-PB-MATH-07 oversize shd| key must clamp & bake_now in tier 256")
+	if shd_big.get("slot") != null:
+		_assert_true(int(shd_big["slot"]["tier"]) == 256 and int(shd_big["slot"]["usable_size"]) == 254, "G27-PB-MATH-07 oversize shd| slot must use tier 256 (usable 254)")
+	var shd_big_hit: Dictionary = lru.acquire("shd|pb07_fac|part|0|52", 261.0, 186.0)
+	_assert_true(str(shd_big_hit.get("status", "")) == "hit", "G27-PB-MATH-07 repeat oversize shd| acquire must hit cache without churn")
+	lru.invalidate_key("shd|pb07_fac|part|0|52")
+
+	var sm_res: Dictionary = lru.acquire("pb07_same", 20.0, 20.0)
+	_assert_true(str(sm_res.get("status", "")) == "bake_now" and sm_res.get("slot") != null, "G27-PB-MATH-07 initial 20x20 acquire must bake_now")
+	_assert_true(sm_res.get("slot") != null and int(sm_res["slot"]["tier"]) == 32, "G27-PB-MATH-07 initial 20x20 must use tier 32")
+
+	var up_res: Dictionary = lru.acquire("pb07_same", 200.0, 200.0)
+	_assert_true(str(up_res.get("status", "")) == "bake_now" and up_res.get("slot") != null, "G27-PB-MATH-07 upgrade 200x200 must bake_now")
+	if up_res.get("slot") != null:
+		_assert_true(int(up_res["slot"]["tier"]) == 256, "G27-PB-MATH-07 upgrade 200x200 must allocate tier 256")
+		_assert_true(int(up_res["slot"]["usable_size"]) >= 200, "G27-PB-MATH-07 upgrade usable_size must be >= 200")
+	var tel1: Dictionary = lru.get_telemetry()
+	var occ1: Dictionary = tel1["tier_occupancy"]
+	_assert_true(int(tel1["used_slots"]) == 1 and int(occ1[32]["used"]) == 0 and int(occ1[256]["used"]) == 1, "G27-PB-MATH-07 tier upgrade leaked slot accounting: %s" % str(occ1))
+	var sb_used_sum: int = 0
+	for p in lru.pages:
+		for sb in p["super_blocks"]:
+			sb_used_sum += int(sb["used"])
+	_assert_true(sb_used_sum == 1, "G27-PB-MATH-07 SB used_sum=%d != 1 after upgrade" % sb_used_sum)
+
+	# Budget-exhausted tier upgrade must defer cleanly without dropping the existing undersized entry
+	var lru_b := _VoxelAtlasLRU.new(1, 1, 5.0)
+	lru_b.begin_frame()
+	var b0: Dictionary = lru_b.acquire("pb07_bud", 20.0, 20.0)
+	_assert_true(str(b0.get("status", "")) == "bake_now", "G27-PB-MATH-07 budget seed must bake_now")
+	lru_b.record_bake_duration(0.1)
+	var b1: Dictionary = lru_b.acquire("pb07_bud", 200.0, 200.0)
+	_assert_true(str(b1.get("status", "")) == "defer_raymarch" and b1.get("slot") == null, "G27-PB-MATH-07 budget-exhausted upgrade must defer_raymarch")
+	_assert_true(lru_b.has_key("pb07_bud") and int(lru_b.get_telemetry()["used_slots"]) == 1, "G27-PB-MATH-07 budget-exhausted upgrade must preserve existing slot")
+
+	lru_b.clear()
+	lru.clear()
+	print("PASS G27-PB-MATH: PB-MATH-01..03 guards=OK | PB-MATH-07 oversize=defer tier_upgrade=32->256 budget_defer=OK")
 
 
 # ---------------------------------------------------------------------------

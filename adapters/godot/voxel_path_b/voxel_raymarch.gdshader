@@ -759,7 +759,8 @@ void fragment() {
 		float sin_e = max(0.15, sin(elev_rad));
 		// Exact view vector in reflection pass flips Z -> -sin(E) so underside speculars match mirror ray!
 		vec3 view_vr = normalize(vec3(0.0, cos(elev_rad), u_reflection_pass ? -sin_e : sin_e));
-		vec3 half_v = normalize(sun_dir_vr + view_vr);
+		vec3 h_raw = sun_dir_vr + view_vr;
+		vec3 half_v = (dot(h_raw, h_raw) > 1e-6) ? normalize(h_raw) : vec3(0.0, 0.0, 1.0);
 		float spec = pow(max(0.0, dot(n_vr, half_v)), mix(64.0, 6.0, rough)) * spec_str * step(0.01, ndotl);
 
 		// SHAC + STAM (Unified RG16F Shadow Mask, Receiver Normal-Offset + tan(sun_el) bias + scale-aware OBB tilt drop + STAM)
@@ -855,7 +856,8 @@ void fragment() {
 					vec4 pl_ci = point_lights_col_i[li];
 					pt_light += pl_ci.rgb * (pl_ci.a * p_term);
 					if (w_conv > 0.001) {
-						vec3 l_half = normalize(l_dir + view_vr);
+						vec3 lh_raw = l_dir + view_vr;
+						vec3 l_half = (dot(lh_raw, lh_raw) > 1e-6) ? normalize(lh_raw) : n_bevel;
 						pt_spec += pl_ci.rgb * (pl_ci.a * att * h_vis * pow(max(0.0, dot(n_bevel, l_half)), bevel_exp) * w_conv * 0.35);
 					}
 				}

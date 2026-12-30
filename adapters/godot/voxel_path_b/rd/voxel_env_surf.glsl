@@ -174,7 +174,11 @@ void main() {
 			if (!below_water && abs(lat - half_tw) <= 2.2) {
 				b_i = max(b_i, int(round(clamp(str * 215.0, 0.0, 255.0))));
 			}
-			vec2 push_d = (dist > 0.5) ? normalize(mix(fdir, dp / dist, 0.5)) : fdir;
+			vec2 push_d = fdir;
+			if (dist > 0.5) {
+				vec2 pm = mix(fdir, dp / dist, 0.5);
+				push_d = (dot(pm, pm) > 1e-6) ? normalize(pm) : fdir;
+			}
 			bend_f = clamp(bend_f + push_d * (falloff * str * 0.85), vec2(-1.0), vec2(1.0));
 		} else if (etype == 2) {
 			// Helicopter radial downwash parting grass
