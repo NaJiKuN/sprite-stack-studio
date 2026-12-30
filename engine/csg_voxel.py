@@ -20,6 +20,14 @@ from .kitbash import KITBASH_MACRO_TYPES, expand_kitbash_macros
 from .maps import compute_sdf_normals, compute_voxel_ao
 from .materials import classify_material_ids
 from .palette import get_all_palettes, oklab_to_rgb_u8, parse_hex_palette, rgb_u8_to_oklab, snap_rgb_pts_oklab
+from .rig_kinematics import (
+    expand_clips_with_rig,
+    has_rig_spec_features,
+    normalize_bone_skeleton,
+    normalize_ik_list,
+    solve_frame_rig,
+    validate_bones_and_ik,
+)
 from .vsvox import VsvoxFrameData, VsvoxPartData, encode_vsvox
 
 CSG_SCHEMA = "vscsg/1"
@@ -727,6 +735,9 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
                     if list_key not in clip or clip[list_key] is None:
                         continue
                     entries = clip[list_key]
+                    if list_key == "frames" and isinstance(entries, int) and not isinstance(entries, bool):
+                        _check_int_field(entries, f"{clabel}.frames", errors, min_val=1, max_val=64)
+                        continue
                     if not isinstance(entries, list):
                         errors.append(f"{clabel}.{list_key} must be an array of objects.")
                         continue
@@ -739,6 +750,11 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
                             continue
                         if "frame" in kf and kf["frame"] is not None:
                             _check_int_field(kf["frame"], f"{klabel}.frame", errors, min_val=0)
+
+    if has_rig_spec_features(spec):
+        rig_errs, rig_warns = validate_bones_and_ik(spec)
+        errors.extend(rig_errs)
+        warnings.extend(rig_warns)
 
     return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings}
 
@@ -1318,11 +1334,12 @@ def _expand_ops_side_split(
                     op_r = copy.deepcopy(op)
                     op_r["mirror_x"] = False
                     op_r["_side_mirror_flip"] = not parent_mirror_flip
-                    bone_r = (
-                        eff_bone
-                        if (eff_bone.endswith("_l") or eff_bone.endswith("_r"))
-                        else f"{eff_bone}_r"
-                    )
+                    if eff_bone.endswith("_l"):
+                        bone_r = f"{eff_bone[:-2]}_r"
+                    elif eff_bone.endswith("_r"):
+                        bone_r = f"{eff_bone[:-2]}_l"
+                    else:
+                        bone_r = f"{eff_bone}_r"
                     op_r["bone"] = bone_r
                     piv_r = eff_pivot
                     if isinstance(piv_r, (list, tuple)) and len(piv_r) >= 3:
@@ -1388,10 +1405,12 @@ def _expand_ops_side_split(
             op_r = copy.deepcopy(op)
             op_r["mirror_x"] = False
             op_r["_side_mirror_flip"] = not parent_mirror_flip
-            if eff_bone and not (eff_bone.endswith("_l") or eff_bone.endswith("_r")):
-                op_r["bone"] = f"{eff_bone}_r"
+            if eff_bone and eff_bone.endswith("_l"):
+                op_r["bone"] = f"{eff_bone[:-2]}_r"
+            elif eff_bone and eff_bone.endswith("_r"):
+                op_r["bone"] = f"{eff_bone[:-2]}_l"
             elif eff_bone:
-                op_r["bone"] = eff_bone
+                op_r["bone"] = f"{eff_bone}_r"
             if isinstance(op_r.get("bone_pivot"), (list, tuple)) and len(op_r["bone_pivot"]) >= 3:
                 bp = op_r["bone_pivot"]
                 op_r["bone_pivot"] = [-float(bp[0]), float(bp[1]), float(bp[2])] if not parent_mirror_flip else [float(bp[0]), float(bp[1]), float(bp[2])]
@@ -1435,8 +1454,11 @@ def _resolve_bone_xform(
     root_bob_xyz: tuple[float, float, float],
     *,
     parent_xform: tuple[np.ndarray, np.ndarray, np.ndarray, bool] | None = None,
+    solved_xforms: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Return `(R, pivot, translate, is_rotated)` for one op (or composed child in `smooth_blend`) at one keyframe."""
+    if solved_xforms is not None and bone_name and bone_name in solved_xforms:
+        return solved_xforms[bone_name]
     if str(op.get("type", "")).lower() == "smooth_blend" and "_child_xforms_cache" not in op:
         # Recursive bounds fallback uses _op_bounds_local(op, False) seamlessly below.
         pass
@@ -1447,10 +1469,16 @@ def _resolve_bone_xform(
         xf = (np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32), t, False)
         return _compose_bone_xforms(parent_xform, xf) if parent_xform is not None else xf
 
-    rx = float(spec.get("rot_x", 0.0))
-    ry = float(spec.get("rot_y", 0.0))
-    rz = float(spec.get("rot_z", 0.0))
-    tr = _vec3_f(spec.get("translate", (0.0, 0.0, 0.0)))
+    if isinstance(spec.get("rot"), (list, tuple)) and len(spec["rot"]) >= 3:
+        rx, ry, rz = float(spec["rot"][0]), float(spec["rot"][1]), float(spec["rot"][2])
+    else:
+        rx = float(spec.get("rot_x", 0.0))
+        ry = float(spec.get("rot_y", 0.0))
+        rz = float(spec.get("rot_z", 0.0))
+    if isinstance(spec.get("pos"), (list, tuple)) and len(spec["pos"]) >= 3:
+        tr = _vec3_f(spec["pos"])
+    else:
+        tr = _vec3_f(spec.get("translate", (0.0, 0.0, 0.0)))
     piv_raw = spec.get("pivot", op.get("bone_pivot"))
     if piv_raw is not None:
         piv = np.asarray(_vec3_f(piv_raw), dtype=np.float32)
@@ -1480,6 +1508,7 @@ def _transformed_op_bounds_8corners(
     *,
     frame_bones: dict[str, Any] | None = None,
     root_bob_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    solved_xforms: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] | None = None,
 ) -> tuple[float, float, float, float, float, float]:
     """Transform all 8 AABB corners of an expanded op (recursively inside `smooth_blend`) so rotated limbs NEVER clip!"""
     if str(op.get("type", "")).lower() == "smooth_blend":
@@ -1495,10 +1524,10 @@ def _transformed_op_bounds_8corners(
                 continue
             ch_bone = str(ch.get("bone", "") or "")
             R_c, piv_c, t_c, _ = _resolve_bone_xform(
-                ch_bone, ch, fb, root_bob_xyz, parent_xform=parent_xf
+                ch_bone, ch, fb, root_bob_xyz, parent_xform=parent_xf, solved_xforms=solved_xforms
             )
             cx0, cx1, cy0, cy1, cz0, cz1 = _transformed_op_bounds_8corners(
-                ch, R_c, piv_c, t_c, frame_bones=fb, root_bob_xyz=root_bob_xyz
+                ch, R_c, piv_c, t_c, frame_bones=fb, root_bob_xyz=root_bob_xyz, solved_xforms=solved_xforms
             )
             ux0, ux1 = min(ux0, cx0), max(ux1, cx1)
             uy0, uy1 = min(uy0, cy0), max(uy1, cy1)
@@ -1661,6 +1690,7 @@ def _eval_smooth_blend_sdf_and_attrs(
     tag_to_id: dict[str, int],
     *,
     fallback_style: dict[str, Any] | None = None,
+    solved_xforms: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Recursively evaluate `smooth_blend` SDF (`float32`), blended attributes (`3D Bayer 4x4` in `h in [0.25, 0.75]` for features `>= 4 vox`)."""
     shape = gx.shape
@@ -1680,7 +1710,9 @@ def _eval_smooth_blend_sdf_and_attrs(
         fb_s["material_id"] = sb_op["material_id"]
 
     sb_bone = str(sb_op.get("bone", "") or "")
-    self_xf = _resolve_bone_xform(sb_bone, sb_op, frame_bones, root_bob_xyz, parent_xform=parent_xform)
+    self_xf = _resolve_bone_xform(
+        sb_bone, sb_op, frame_bones, root_bob_xyz, parent_xform=parent_xform, solved_xforms=solved_xforms
+    )
 
     d_acc = np.full(shape, np.float32(1e6), dtype=np.float32)
     rgb_acc = np.zeros(shape + (3,), dtype=np.uint8)
@@ -1716,12 +1748,13 @@ def _eval_smooth_blend_sdf_and_attrs(
                 tag_names,
                 tag_to_id,
                 fallback_style=fb_s,
+                solved_xforms=solved_xforms,
             )
             uniform_attrs = False
         else:
             ch_bone = str(ch.get("bone", "") or "")
             R_i, piv_i, t_i, is_rot_i = _resolve_bone_xform(
-                ch_bone, ch, frame_bones, root_bob_xyz, parent_xform=self_xf
+                ch_bone, ch, frame_bones, root_bob_xyz, parent_xform=self_xf, solved_xforms=solved_xforms
             )
             if is_rot_i:
                 dx = gx - (piv_i[0] + t_i[0])
@@ -1844,12 +1877,16 @@ def _apply_smooth_blend_to_grid(
     team: np.ndarray,
     emissive: np.ndarray,
     mat_ids: np.ndarray,
+    *,
+    solved_xforms: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] | None = None,
 ) -> None:
     """Evaluate a `smooth_blend` container op inside its tight local merged bbox and apply to `(occ, ...)`."""
     sb_bone = str(sb_op.get("bone", "") or "")
-    R_p, piv_p, t_p, _ = _resolve_bone_xform(sb_bone, sb_op, frame_bones, root_bob_xyz)
+    R_p, piv_p, t_p, _ = _resolve_bone_xform(
+        sb_bone, sb_op, frame_bones, root_bob_xyz, solved_xforms=solved_xforms
+    )
     bx0, bx1, by0, by1, bz0, bz1 = _transformed_op_bounds_8corners(
-        sb_op, R_p, piv_p, t_p, frame_bones=frame_bones, root_bob_xyz=root_bob_xyz
+        sb_op, R_p, piv_p, t_p, frame_bones=frame_bones, root_bob_xyz=root_bob_xyz, solved_xforms=solved_xforms
     )
     pad = 1.0
     ix_i = np.nonzero((xs >= bx0 - pad) & (xs <= bx1 + pad))[0]
@@ -1876,6 +1913,7 @@ def _apply_smooth_blend_to_grid(
         pid,
         tag_names,
         tag_to_id,
+        solved_xforms=solved_xforms,
     )
     solid = d_acc <= np.float32(0.0)
     if not solid.any():
@@ -2098,13 +2136,14 @@ def _compile_animated_csg_part(
     for fi, fd in enumerate(frame_defs):
         fbones = fd.get("bones") or {}
         bob = fd.get("bob_xyz", (0.0, 0.0, 0.0))
+        sxf = fd.get("solved_xforms")
         for op in expanded_ops:
             if str(op.get("mode", "add")).lower() != "add":
                 continue
             bname = str(op.get("bone", "") or "")
-            R, piv, trans, _ = _resolve_bone_xform(bname, op, fbones, bob)
+            R, piv, trans, _ = _resolve_bone_xform(bname, op, fbones, bob, solved_xforms=sxf)
             x0, x1, y0, y1, z0, z1 = _transformed_op_bounds_8corners(
-                op, R, piv, trans, frame_bones=fbones, root_bob_xyz=bob
+                op, R, piv, trans, frame_bones=fbones, root_bob_xyz=bob, solved_xforms=sxf
             )
             bx0 = min(bx0, x0); bx1 = max(bx1, x1)
             by0 = min(by0, y0); by1 = max(by1, y1)
@@ -2149,6 +2188,7 @@ def _compile_animated_csg_part(
     for fi, fd in enumerate(frame_defs):
         fbones = fd.get("bones") or {}
         bob = fd.get("bob_xyz", (0.0, 0.0, 0.0))
+        sxf = fd.get("solved_xforms")
         occ = np.zeros((Z, D, W), dtype=bool)
         rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
         tag_ids = np.full((Z, D, W), -1, dtype=np.int16)
@@ -2177,11 +2217,12 @@ def _compile_animated_csg_part(
                     team,
                     emissive,
                     mat_ids,
+                    solved_xforms=sxf,
                 )
                 continue
             mode = str(op.get("mode", "add")).lower()
             bname = str(op.get("bone", "") or "")
-            R, piv, trans, is_rot = _resolve_bone_xform(bname, op, fbones, bob)
+            R, piv, trans, is_rot = _resolve_bone_xform(bname, op, fbones, bob, solved_xforms=sxf)
             m = _eval_expanded_op_transformed(op, xs, ys, zs, R, piv, trans, is_rot)
             if not m.any():
                 continue
@@ -2303,12 +2344,77 @@ def compile_csg_spec(
     can_dz = float(spec.get("canonical_dz", 1.0))
 
     # Flatten clip keyframes and detect which parts animate (factorized: static children stay 1 frame!)
+    has_rig = has_rig_spec_features(spec)
+    bones_norm: dict[str, dict[str, Any]] = {}
+    topo_order: list[str] = []
+    ik_norm: list[dict[str, Any]] = []
+    rig_frames_meta: list[dict[str, Any]] = []
+
     flat_frames: list[dict[str, Any]] = []
     clips_meta: list[dict[str, Any]] = []
     animated_part_ids: set[str] = set()
-    if raw_clips:
+    if has_rig:
+        if spec.get("bones") is not None:
+            bones_norm, topo_order = normalize_bone_skeleton(spec.get("bones"))
+        if spec.get("ik") is not None and bones_norm:
+            ik_norm = normalize_ik_list(spec.get("ik"), bones_norm, spec.get("bones"))
+        if raw_clips:
+            part_bones: dict[str, set[str]] = {}
+            for pid in ordered_ids:
+                eops = _expand_ops_side_split(list(by_id[pid].get("ops") or []))
+                part_bones[pid] = _collect_bone_names(eops)
+            flat_frames, clips_meta = expand_clips_with_rig(spec)
+            for fd in flat_frames:
+                if bones_norm:
+                    rig_res = solve_frame_rig(
+                        bones_norm,
+                        topo_order,
+                        ik_norm,
+                        fd["bones"],
+                        fd.get("ik"),
+                        fd["bob_xyz"],
+                        snap_voxel_bob=bool(fd.get("snap_voxel_bob", False)),
+                        snap_bones=fd.get("snap_bones"),
+                    )
+                    fd["solved_xforms"] = rig_res["xforms"]
+                    fd["bob_xyz"] = rig_res["bob_xyz"]
+                    fd["bone_world_pos"] = rig_res["bone_world_pos"]
+                    fd["ik_solved"] = rig_res["ik_solved"]
+                    fd["ik_driven_bones"] = rig_res["ik_driven_bones"]
+                elif fd.get("snap_voxel_bob", False):
+                    b = fd["bob_xyz"]
+                    fd["bob_xyz"] = (float(round(b[0])), float(round(b[1])), float(round(b[2])))
+                    snap_set = set(fd["snap_bones"]) if isinstance(fd.get("snap_bones"), list) else None
+                    for bn, bspec in (fd.get("bones") or {}).items():
+                        if not isinstance(bspec, dict):
+                            continue
+                        if snap_set is not None and bn not in snap_set:
+                            continue
+                        if isinstance(bspec.get("pos"), list) and len(bspec["pos"]) >= 3:
+                            bspec["pos"] = [float(round(float(v))) for v in bspec["pos"][:3]]
+                        if isinstance(bspec.get("translate"), list) and len(bspec["translate"]) >= 3:
+                            bspec["translate"] = [float(round(float(v))) for v in bspec["translate"][:3]]
+                    fd["bone_world_pos"] = {}
+                    fd["ik_solved"] = {}
+                else:
+                    fd["bone_world_pos"] = {}
+                    fd["ik_solved"] = {}
+
+                t_pid = str(fd.get("part_id", "") or "").strip()
+                if t_pid and t_pid in by_id:
+                    animated_part_ids.add(t_pid)
+                else:
+                    active_b = set((fd.get("bones") or {}).keys())
+                    if fd.get("solved_xforms"):
+                        active_b.update(fd["solved_xforms"].keys())
+                    for pid, bset in part_bones.items():
+                        if bset.intersection(active_b):
+                            animated_part_ids.add(pid)
+            if flat_frames and not animated_part_ids and ordered_ids:
+                animated_part_ids.add(ordered_ids[0])
+    elif raw_clips:
         # Collect which part owns which expanded bone name (recursing into smooth_blend.children)
-        part_bones: dict[str, set[str]] = {}
+        part_bones = {}
         for pid in ordered_ids:
             eops = _expand_ops_side_split(list(by_id[pid].get("ops") or []))
             part_bones[pid] = _collect_bone_names(eops)
@@ -2364,7 +2470,7 @@ def compile_csg_spec(
         par_s = str(par).strip() if par not in (None, "") else None
         pidx = id_to_idx.get(par_s, -1) if par_s else -1
         ground_root = (pidx < 0) and (int(ps.get("caster_layer_default", 0)) == 0)
-        if pid in animated_part_ids and len(flat_frames) > 1:
+        if pid in animated_part_ids and (len(flat_frames) >= 1 if has_rig else len(flat_frames) > 1):
             compiled.append(
                 _compile_animated_csg_part(
                     ps,
@@ -2386,7 +2492,89 @@ def compile_csg_spec(
     socket_deltas_out: list[dict[str, Any]] = []
     sockets_raw = list(spec.get("sockets") or [])
 
-    if len(flat_frames) > 1:
+    if has_rig and flat_frames:
+        if len(flat_frames) > 1:
+            for pi, cp in enumerate(compiled):
+                if cp.parent_idx < 0:
+                    continue
+                par_id = compiled[cp.parent_idx].part_id
+                if par_id not in animated_part_ids:
+                    continue
+                for fi in range(1, len(flat_frames)):
+                    fd = flat_frames[fi]
+                    expl = fd["attach_deltas"].get(cp.part_id)
+                    if expl is not None:
+                        dxyz = _vec3_f(expl)
+                    else:
+                        b = fd["bob_xyz"]
+                        dxyz = (b[0] - bob0[0], b[1] - bob0[1], (b[2] - bob0[2]) * can_dz)
+                    if abs(dxyz[0]) + abs(dxyz[1]) + abs(dxyz[2]) > 1e-6:
+                        attach_deltas_out.append(
+                            {"part_idx": pi, "parent_frame_idx": fi, "delta_xyz": [dxyz[0], dxyz[1], dxyz[2]]}
+                        )
+
+        for fi, fd in enumerate(flat_frames):
+            sock_world_pos: dict[str, list[float]] = {}
+            sxf = fd.get("solved_xforms")
+            for si, sock in enumerate(sockets_raw):
+                if not isinstance(sock, dict):
+                    continue
+                sid = str(sock.get("id", f"sock_{si}"))
+                s_bone = str(sock.get("bone", "") or "").strip()
+                s_par = str(sock.get("parent_id", "") or "").strip()
+                base_off = sock.get("local_offset_px", (0.0, 0.0))
+                base_p = np.array([float(base_off[0]), float(base_off[1]), float(sock.get("local_z_px", 0.0))], dtype=np.float32)
+                base_piv = _vec3_f(sock.get("bone_pivot", (0.0, 0.0, 0.0)))
+
+                if sxf is not None and s_bone and s_bone in sxf:
+                    R, piv, trans, _ = sxf[s_bone]
+                    p_new = piv + (base_p - piv) @ R.T + trans
+                    dp = p_new - base_p
+                    dyaw = math.degrees(math.atan2(float(R[1, 0]), float(R[0, 0])))
+                elif s_bone and s_bone in fd["bones"]:
+                    R, piv, trans, _ = _resolve_bone_xform(s_bone, {"bone_pivot": base_piv}, fd["bones"], fd["bob_xyz"])
+                    p_new = piv + (base_p - piv) @ R.T + trans
+                    dp = p_new - base_p
+                    dyaw = math.degrees(math.atan2(float(R[1, 0]), float(R[0, 0])))
+                else:
+                    bob_f = np.asarray(fd["bob_xyz"], dtype=np.float32) if (not s_par or s_par in animated_part_ids) else np.zeros(3, dtype=np.float32)
+                    p_new = base_p + bob_f
+                    dp = np.zeros(3, dtype=np.float32)
+                    dyaw = 0.0
+
+                sock_world_pos[sid] = [float(p_new[0]), float(p_new[1]), float(p_new[2])]
+
+                if fi >= 1 and (not s_par or s_par in animated_part_ids):
+                    if sid in fd["socket_deltas"]:
+                        sd_raw = fd["socket_deltas"][sid]
+                        doff = sd_raw.get("delta_offset_px", (0.0, 0.0))
+                        dz = float(sd_raw.get("delta_z_px", 0.0))
+                        dyaw_e = float(sd_raw.get("delta_yaw_deg", 0.0))
+                        socket_deltas_out.append(
+                            {"socket_idx": si, "frame_idx": fi, "delta_offset_px": [float(doff[0]), float(doff[1])], "delta_z_px": dz, "delta_yaw_deg": dyaw_e}
+                        )
+                    elif s_bone and (abs(float(dp[0])) + abs(float(dp[1])) + abs(float(dp[2])) + abs(dyaw) > 1e-5):
+                        socket_deltas_out.append(
+                            {
+                                "socket_idx": si,
+                                "frame_idx": fi,
+                                "delta_offset_px": [float(dp[0]), float(dp[1])],
+                                "delta_z_px": float(dp[2]),
+                                "delta_yaw_deg": dyaw,
+                            }
+                        )
+
+            rig_frames_meta.append(
+                {
+                    "bone_world_pos": fd.get("bone_world_pos") or {},
+                    "ik_solved": fd.get("ik_solved") or {},
+                    "socket_world_pos": sock_world_pos,
+                    "bob_xyz": [float(v) for v in fd["bob_xyz"]],
+                    "duration_ms": float(fd.get("duration_ms", 100.0)),
+                    "events": list(fd.get("events") or []),
+                }
+            )
+    elif len(flat_frames) > 1:
         for pi, cp in enumerate(compiled):
             if cp.parent_idx < 0:
                 continue
@@ -2481,7 +2669,7 @@ def compile_csg_spec(
                 seed=sp_seed + idx_p * 37,
             )
 
-    return {
+    bundle_out: dict[str, Any] = {
         "validation": val,
         "asset_id": str(spec.get("asset_id", "csg_unit")),
         "canonical_dz": can_dz,
@@ -2493,6 +2681,14 @@ def compile_csg_spec(
         "socket_deltas": socket_deltas_out,
         "attach_deltas": attach_deltas_out,
     }
+    if has_rig:
+        bundle_out["motion_meta"] = {
+            "clips": clips_meta,
+            "bones": bones_norm,
+            "ik": ik_norm,
+            "rig_frames": rig_frames_meta,
+        }
+    return bundle_out
 
 
 def compiled_csg_to_vsvox_bytes(
