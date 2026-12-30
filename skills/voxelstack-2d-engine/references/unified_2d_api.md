@@ -1,0 +1,231 @@
+# Unified 2D GDScript API Reference
+
+Every identifier below is verified directly against the live GDScript files in `adapters/godot/` (and installed into `addons/sprite_stack_2d/` and `template_2d/` by `cli.py install-sdk`). In clean-room or user scripts, type SDK nodes as `Node2D` / `Node` and load them dynamically rather than referencing `class_name` types.
+
+See [SKILL.md](../SKILL.md) for the 4 footgun guards and architecture overview.
+
+---
+
+## 1. `VoxelTerrainCanvas2D` (`VoxelTerrainCanvas2D.gd`, `extends Node2D`)
+
+Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters, unified point lights, tactical layer (`fow_tex`, `tread_tex`, `u_tactical_rings[16]`), P1 conservative height pyramid, and atomic `vst2d/1` state serialization.
+
+### Constants & Presets
+
+| Constant | Value | Notes |
+| :--- | :--- | :--- |
+| `Q10_SCALE` | `1024` | Fixed-point scale for `vsmap/1` heights/cell size |
+| `NO_WATER_Z` | `-900.0` | Sentinel when map has no water plane |
+| `SHADER_PATH` | `"res://voxel_terrain_canvas2d.gdshader"` | Terrain raymarch shader |
+| `VST2D_SCHEMA` | `"vst2d/1"` | Required schema tag for save/load |
+| `MAX_STATE_JSON_BYTES` | `262144` | Hard cap (`256 KiB`) on `vst2d/1` JSON |
+| `MAX_CRATERS` | `64` | Max recorded crater entries in state |
+| `MAX_UNITS` | `128` | Max unit entries in state |
+| `MAX_WORLD_COORD` | `8192.0` | Bound for XY coordinates (`[-8192..8192]`) |
+| `MAX_Z_COORD` | `512.0` | Bound for Z coordinates (`[-512..512]`) |
+| `MAX_CRATER_RADIUS_VOX` | `512.0` | Max crater / tactical ring radius |
+| `MAX_CRATER_DEPTH_VOX` | `256.0` | Max crater depth |
+| `MAX_CRATER_RIM_VOX` | `64.0` | Max crater rim height |
+| `MAX_POINT_LIGHTS` | `16` | Shared terrain + unit/swarm light array cap |
+| `MAX_POINT_LIGHT_RADIUS_VOX` | `512.0` | Max point light radius (`(0..512]`) |
+| `MAX_POINT_LIGHT_INTENSITY` | `4.0` | Max point light intensity (`[0..4]`) |
+| `MAX_TACTICAL_RINGS` | `16` | Vector tactical ring array cap |
+| `MAX_RING_WIDTH_VOX` | `32.0` | Max ring stroke width (`(0..32]`) |
+| `PYR_B1` / `PYR_B2` / `PYR_MARGIN` | `8` / `4` / `0.05` | P1 pyramid block sizes (`L1=8x8`, `L2=32x32` cells) & safety margin |
+| `BIOME_PRESETS` | `Dictionary` | Keys: `temperate`, `desert`, `arctic`, `archipelago`, `urban_ruins` |
+
+### Exported Properties (`@export`)
+
+| Property | Type & Range | Default |
+| :--- | :--- | :--- |
+| `camera_center_vs` | `Vector2` | `Vector2.ZERO` |
+| `camera_yaw_deg` | `float` (`0.0..360.0`, step `0.5`) | `0.0` |
+| `pitch_deg` | `float` (`15.0..80.0`, step `0.5`) | `42.8` |
+| `pixel_scale` | `float` (`1.0..8.0`, step `1.0`) | `2.0` |
+| `voxel_snap_xy` | `float` (`0.5..8.0`, step `0.5`) | `2.0` |
+| `voxel_step_z` | `float` (`0.5..8.0`, step `0.25`) | `1.5` |
+| `sun_az_deg` | `float` (`0.0..360.0`, step `1.0`) | `315.0` |
+| `sun_elev_deg` | `float` (`5.0..89.0`, step `1.0`) | `56.5` |
+| `shadow_strength` | `float` (`0.0..1.0`, step `0.02`) | `0.56` |
+| `shading_bands` | `int` (`0..8`) | `5` |
+| `hue_shift_strength` | `float` (`0.0..1.0`, step `0.02`) | `0.34` |
+| `animate_water` | `bool` | `true` |
+| `unit_occlusion_enabled` | `bool` | `true` |
+| `unit_occlusion_alpha` | `float` (`0.0..1.0`, step `0.01`) | `0.28` |
+| `use_height_pyramid` | `bool` | `true` |
+
+### Public Methods
+
+**Map, Terrain, Camera & State (`vst2d/1`)**
+- `load_vsmap(path: String) -> Dictionary` — loads a `.vsmap.json` from disk.
+- `load_vsmap_dict(data: Dictionary) -> Dictionary` — returns `{ok, biome, grid_w, grid_h, vram_bytes, water_level_z}`.
+- `sample_height(wx: float, wy: float) -> float`
+- `is_flooded(wx: float, wy: float) -> bool`
+- `carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vox: float = 1.5) -> Dictionary` — mutates heights, scorch, and affected P1 pyramid blocks.
+- `world_to_canvas_pos(world_vs: Vector3) -> Vector2`
+- `canvas_to_world_pos(canvas_pos: Vector2) -> Vector3`
+- `compute_unit_occlusion(world_vs: Vector3, unit_height_vox: float = 12.0) -> Dictionary`
+- `export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary` — omits `point_lights` when empty and `tactical` when FoW is off and no rings exist.
+- `import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = true, base_dir: String = "") -> Dictionary` — atomic validation before mutation; returns `{ok, biome, map_path, crater_count, units, reloaded_map}`.
+- `save_state_json(path: String, units_meta: Array[Dictionary] = []) -> Dictionary`
+- `load_state_json(path: String) -> Dictionary`
+- `get_telemetry() -> Dictionary` — returns `{draw_calls, child_count, vram_bytes, crater_count, grid_w, grid_h, biome, loaded}`.
+- `get_pyramid_stats() -> Dictionary` — returns `{enabled, b1, b2, margin, l1_dims, l2_dims, l1_bytes, l2_bytes, total_bytes}`.
+
+**Unified Lights, Sync & Tactical Layer**
+- `set_point_lights(lights: Array) -> void` — entries: `{pos_vs: Vector3|[x,y,z], radius_vox: float, color: Color|[r,g,b], intensity: float}` (clamped/capped at `16`).
+- `clear_point_lights() -> void`
+- `get_point_lights_packed() -> Dictionary`
+- `sync_point_lights_to_batch(batch_or_units: Variant) -> void`
+- `get_terrain_shader_binding() -> Dictionary` — zero-VRAM binding dict (`enabled`, `heights_wet_tex`, `fow_tex`, `fow_enabled`, `map_min_xy`, `map_size_xy`, `grid_dims`, `cell_size_vox`, `z_min_vox`, `z_max_vox`, `voxel_step_z`, `water_level_z`, `cam_yaw_rad`, `xray_enabled`, `xray_color`, `conforming_shadows`, `terrain_pixel_scale`).
+- `sync_sprite_stack_units(units: Array[Dictionary], per_pixel_terrain_binding: bool = true) -> Array[Dictionary]`
+- `sync_batch_2d(batch: Node2D, units: Array = [], swarm_specs: Dictionary = {}) -> Dictionary` — broadcasts terrain binding, point lights, camera/sun, unit sync + FoW visibility, and swarm instance transforms; returns `{ok, units, swarm_counts}`.
+- `set_fow_enabled(enabled: bool) -> void` / `is_fow_enabled() -> bool`
+- `clear_fow(initial_byte: int = 0) -> void`
+- `reveal_fow_circle(world_xy: Vector2, radius_vox: float, visible_val: int = 255) -> void`
+- `decay_fow_visible_to_explored(explored_val: int = 128) -> void`
+- `get_fow_state(world_xy: Vector2) -> int` — `0` unexplored, `128` explored, `255` visible.
+- `stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void`
+- `stamp_tread_segment(from_xy: Vector2, to_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void`
+- `clear_tread_marks() -> void`
+- `flush_tactical_textures() -> void` — uploads dirty `fow_tex` and `tread_tex` buffers to the GPU.
+- `set_tactical_rings(rings: Array) -> void` — entries: `{pos_xy: Vector2|[x,y], radius_vox: float, width_vox: float = 1.5, color: Color|[r,g,b(,a)], dashed: bool = false}` (capped at `16`).
+- `clear_tactical_rings() -> void`
+
+---
+
+## 2. `SpriteStack2D` (`SpriteStack2D.gd`, `extends Node2D`)
+
+Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader` in `SINGLE_QUAD_FAST` (`1`) mode.
+
+### Constants & Enums
+
+- `EPS: float = 1e-6`
+- `MAX_FX_SPECKS: int = 32`
+- `enum RenderMode { LEGACY_PER_SLICE = 0, SINGLE_QUAD_FAST = 1 }`
+
+### Key Exported Properties (`@export`)
+
+| Property | Default | Notes |
+| :--- | :--- | :--- |
+| `render_mode` | `RenderMode.LEGACY_PER_SLICE` (`0`) | **Must set to `SINGLE_QUAD_FAST` (`1`)** for unified 2D parity |
+| `use_shared_outline_batch` | `false` | **Must set to `true`** when managed by `SpriteStackBatch2D` |
+| `manifest_path` | `""` | Path to Path A `metadata.json` |
+| `z_stride` | `1` (`1..8`) | Slice stepping for distant LOD |
+| `self_shadow_strength` | `0.0` (`0..1`) | Baked-free self-shadowing intensity |
+| `yaw_deg` / `pitch_deg` / `pixel_scale` | `35.0` / `45.0` / `2.0` | Camera projection (rotate unit via `set_part_angle_deg` instead of `yaw_deg`) |
+| `z_scale` / `restack_spacing` / `slice_spread` | `1.0` / `1.0` / `1.0` | Vertical scaling and explosion/restack spread |
+| `z_cutaway` / `z_clip` | `-1` / `1.0` | Cutaway slice index and normalized clip `[0..1]` |
+| `shadow_mode` / `shadow_color` | `0` (`Projected`) / `Color(0,0,0,0.42)` | `0=Projected`, `1=Oval`, `2=Off` |
+| `dynamic_sun` / `sun_az_deg` / `sun_elev_deg` | `true` / `45.0` / `55.0` | Sun vector |
+| `use_team_color` / `team_color` | `false` / `Color(0.18,0.77,0.84,1)` | Team recolor mask |
+| `auto_animate` / `current_clip` | `true` / `""` | Animation playback |
+| `turret_angle_deg` | `0.0` (`-180..180`) | Legacy turret yaw shortcut |
+| `palette_lock_override` / `shading_bands` / `hue_shift_strength` | `false` / `0` / `0.0` | Quantized cel/hue ramp controls |
+| `outline_mode` / `outline_color` | `0` (`Off`) / `Color(0.043,0.055,0.078,1)` | `0=Off`, `1=4-Neighbor`, `2=8-Neighbor` |
+| `yaw_snap_steps` | `0` (`0..128`) | Quantize yaw angle when `> 0` |
+| `slice_shear_xy` / `squash_stretch` | `Vector2.ZERO` / `1.0` | Kinetic tilt/squash |
+| `phase_lag_wave` / `phase_lag_amp` / `phase_lag_freq` | `false` / `0.0` / `2.5` | Secondary motion wave |
+| `ghost_opacity` | `1.0` (`0..1`) | Screen-door Bayer dissolve (`< 0.999` triggers X-Ray tag `4`) |
+| `pusher_cutout_enabled` / `pusher_local_px` / `pusher_body_half_xy` / `pusher_body_up` | `false` / `ZERO` / `(11,20)` / `15.0` | Occluding-foliage cutout capsule |
+| `emissive_blink_period` / `emissive_blink_duty` / `emissive_blink_phase` | `0.0` / `0.5` / `0.0` | Shader emissive blink |
+| `palette_row_enabled` / `palette_row_index` | `false` / `0` (`0..63`) | Palette-row swap (`0` atlas duplication) |
+| `terrain_occlude_z_vox` / `terrain_occlusion_alpha` | `0.0` / `0.28` | Terrain occlusion fallback Z & alpha |
+| `fow_visible_in_explored` | `false` | Keep visible in explored FoW state (`1`) |
+| `enable_muzzle_flash_fx` / `enable_dust_fx` | `true` / `true` | Built-in micro FX emitters |
+
+### Public Methods
+
+- `load_manifest(path: String) -> Error`
+- `set_render_mode(mode: int) -> void`
+- `set_terrain_binding(binding: Dictionary) -> void`
+- `set_unit_world_pos(wpos: Vector3) -> void`
+- `set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void`
+- `get_root_part_id() -> String`
+- `set_batch_id_encoding(encode_alpha: bool, uid_5b: int) -> void`
+- `set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: float, rebuild_standalone: bool = true) -> void`
+- `set_part_visible(part_id: String, is_visible: bool) -> void`
+- `set_part_angle_deg(part_id: String, angle_deg: float) -> void`
+- `clear_part_angle(part_id: String) -> void`
+- `play_clip(clip_name: String, restart: bool = false) -> void`
+- `slice_hit_ripple(dir_xy: Vector2 = Vector2.RIGHT, amp: float = 4.0, freq: float = 18.0, duration_sec: float = 0.32) -> void`
+- `trigger_slice_scatter(impulse: float = 42.0, gravity: float = 140.0, seed_val: int = 1) -> void` / `reset_slice_scatter() -> void`
+- `trigger_slice_build(duration_sec: float = 0.85, drop_height_px: float = 42.0, twist_rad: float = 0.65) -> void` / `reset_slice_build() -> void`
+- `apply_velocity_tilt(...) -> void`
+- `emit_dust_puff(...) -> void` / `emit_muzzle_flash(...) -> void`
+- `get_active_fx_count() -> int` / `clear_fx() -> void`
+- `set_pusher_world_pos(world_pos: Vector2) -> void`
+- `set_palette_rows_texture(tex: Texture2D, row_count: int = 0, col_count: int = 0) -> void`
+- `attach_socket_decal(...) -> void` / `detach_socket_decal(socket_id: String) -> void` / `clear_socket_decals() -> void`
+- `compute_shadow_throw_vector() -> Dictionary`
+- `get_socket_screen_pos(socket_id: String) -> Dictionary`
+- `trigger_fire(part_id: String = "", fire_group: String = "") -> Array[Dictionary]`
+- `static compute_quad_bounds_for_part(...)`
+- `static load_spritesheet_as_spriteframes(sheet_json_path: String) -> SpriteFrames`
+
+---
+
+## 3. `SpriteStackBatch2D` (`SpriteStackBatch2D.gd`, `extends Node2D`)
+
+Shared offscreen outline/shadow compositor and Y-banded `MultiMeshInstance2D` swarm manager (recycles idle bands via `free_pool`).
+
+### Exported Properties (`@export`)
+
+| Property | Default | Notes |
+| :--- | :--- | :--- |
+| `outline_mode` | `1` (`4-Neighbor`) | `0=Off`, `1=4-Neighbor`, `2=8-Neighbor` |
+| `inner_outline_enabled` | `false` | Enables ID-based (`tag_byte >= 8`) inner outlines |
+| `inner_outline_alpha` | `0.85` (`0..1`) | Inner outline opacity |
+| `outline_color` | `Color(0.043, 0.055, 0.078, 1.0)` | Shared outline color |
+| `default_pixel_scale` | `2.0` (`1..8`) | Fallback pixel scale |
+| `shadow_alpha` | `0.42` (`0..1`) | Shared shadow opacity |
+| `max_viewport_dim` | `2048` (`256..4096`) | Shared outline/shadow viewport cap |
+| `enable_frustum_culling` | `true` | Frustum cull units |
+| `cull_margin_px` | `128.0` (`0..512`) | Cull margin |
+| `zoom_adaptive_z_stride` | `true` | Adaptive z-stride at zoom-out |
+| `y_band_height` | `0` (`0..2048`) | `0` = single band; `> 0` enables Y-band sorting (e.g. `48`) |
+
+### All 7 Public Methods
+
+1. `set_terrain_binding(binding: Dictionary) -> void`
+2. `update_swarm_camera_and_sun(yaw_deg: float, pitch_deg: float, sun_az_deg: float, sun_elev_deg: float, pixel_scale: float, terrain_z_min: float, terrain_z_max: float, swarm_key: String = "") -> void`
+3. `set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void`
+4. `register_swarm_asset(swarm_key: String, manifest_path: String, config: Dictionary = {}) -> Error` — `config` keys: `pixel_scale`, `yaw_deg`, `pitch_deg`, `sun_az_deg`, `sun_elev_deg`, `z_scale`, `shadow_color`, `shading_bands`, `hue_shift_strength`, `self_shadow_strength`, `part_idx`.
+5. `set_swarm_instances(swarm_key: String, instances: Array) -> void` — accepts `Vector2` or `Dictionary` entries (`pos`, `world_pos`, `flags`, `team_rgb`, `use_team`, `pixel_scale`, `custom_data`). Flag bit `0` = X-Ray, bit `1` = `fow_visible_in_explored`.
+6. `get_swarm_draw_call_count(swarm_key: String = "") -> int`
+7. `clear_swarm_batch(swarm_key: String = "") -> void`
+
+---
+
+## 4. `SpriteStackAngleCache2D` (`SpriteStackAngleCache2D.gd`, `extends Node2D`)
+
+Lazy quantized-yaw 1-quad CPU LRU cache for mobile or low-end GPUs (`0` extra `SubViewport`s).
+
+- **Exported properties:** `steps` (`48`, `4..144`), `pitch_deg` (`45.0`), `z_scale` (`1.0`), `outline_mode` (`1`), `outline_color`, `include_shadow` (`true`), `shadow_color`, `max_cached_angles` (`72`, `8..256`).
+- **Public methods:**
+  - `load_manifest(path: String) -> Error`
+  - `quantize_angle_idx(yaw_deg: float) -> int`
+  - `get_angle_entry(yaw_deg: float) -> Dictionary`
+  - `prewarm_angles(count: int = -1) -> int`
+  - `apply_to_sprite(sprite: Sprite2D, yaw_deg: float, pixel_scale: float = 2.0) -> Dictionary`
+  - `clear_cache() -> void`
+  - `get_stats() -> Dictionary`
+
+---
+
+## 5. `Game2DController` (`template_2d/Game2DController.gd`, `extends Node2D`)
+
+Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. Loads SDK scripts dynamically from `["res://addons/sprite_stack_2d", "res://sprite_stack_2d", "res://"]` with zero SDK `class_name` annotations.
+
+- **Constants:** `MAP_NAMES` (`skirmish_valley`, `urban_ruins`, `arctic_ridge`, `archipelago_straits`, `desert_canyon`), `DEFAULT_MAP_NAME` (`"skirmish_valley"`), `SWARM_KEY_TREES` (`"pine_tree"`), `TREE_COUNT` (`24`), `TREE_SWARM_FLAGS` (`2`), `RENDER_MODE_SINGLE_QUAD_FAST` (`1`), `TANK_MOVE_SPEED` (`42.0`), `TROOPER_MOVE_SPEED` (`28.0`), `TANK_FOW_RADIUS` (`160.0`), `TROOPER_FOW_RADIUS` (`115.0`), `TANK_RANGE_VOX` (`140.0`), `TROOPER_RANGE_VOX` (`82.0`), `MAX_TRANSIENT_LIGHTS` (`16`), `MUZZLE_FLASH_SEC` (`0.16`), `EXPLOSION_FLASH_SEC` (`0.55`).
+- **Exported properties:** `initial_map_name` (`DEFAULT_MAP_NAME`), `quicksave_path` (`"user://game2d_quicksave.vst2d.json"`), `start_with_fow` (`true`), `start_with_xray` (`true`).
+- **Public methods:**
+  - `load_map(map_name: String) -> bool`
+  - `step_simulation(dt: float) -> void`
+  - `select_unit_by_id(unit_id: String, additive: bool = false) -> bool` / `select_all_units() -> void`
+  - `issue_move_order(target_xy: Vector2) -> int`
+  - `fire_artillery_at(target_xy: Vector2) -> Dictionary`
+  - `set_fow_enabled(enabled: bool) -> void` / `set_xray_enabled(enabled: bool) -> void` / `set_crater_tool_active(active: bool) -> void`
+  - `quicksave(path: String = "") -> Dictionary`
+  - `quickload(path: String = "") -> Dictionary` — updates active map name, syncs HUD selector, and respawns trees on dry cells when `reloaded_map` is `true`.
+  - `get_state_summary() -> Dictionary`

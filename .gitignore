@@ -22,3 +22,7 @@ Thumbs.db
 # Godot 4 local import cache
 .godot/
 *.godot_cache
+
+# Node / npm
+node_modules/
+*.tgz

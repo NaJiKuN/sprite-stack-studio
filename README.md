@@ -1,6 +1,6 @@
-# VoxelStack Studio v1.6.0
+# VoxelStack Studio v1.6.1
 
-A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` Articulated PNG/Aseprite Sprite-Stacking + **`Path A+ / Turbo`** `sprite_stack_fast.gdshader` Dual-Material `SingleQuadFast`, `1-DC MultiMesh Swarm`, `pusher_cutout`, `ghost_opacity`, `emissive_blink`, `palette_row` swap, `apply_velocity_tilt()`, `trigger_slice_build()`, `Billboard-at-Socket` decals, `_fx_rid` `z_index = 1` dust/muzzle FX, `terrain_occlude_z_vox` cliff occlusion, & lazy `SpriteStackAngleCache2D` + **Unified 2D Voxel-Like Engine & Tileset Pipeline (`v1.6.0`)** (`Track A` `export-tileset` / `export-map-2d` `Wang 16`/`Blob 47` Godot 4.4 `TileSet` + `TileMapLayer`, `Track B` `VoxelTerrainCanvas2D` `1 DC` heightfield raymarch w/ 2-level conservative height pyramid `249,418 B <= 256 KB`, unified `u_point_lights[16]`, per-pixel cliff occlusion + `X-Ray` `tag_byte=4`, terrain-conforming shadows + `360°` MultiMesh swarms via `sync_batch_2d`, hybrid `fow_tex` + 2-bit `256²` `tread_tex` + `u_tactical_rings[16]`, playable `template_2d/` via `--with-2d-template`, `vst2d/1` save/load, `export-terrain-2d`, & live WebGL2 Track B scene editor `track_b_editor_gl.js`) + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK** (`10` GLSL 450 RD shaders, `143`-line `LLM_CONTRACT.md`, official **`skills/voxelstack-sprite-stacking/SKILL.md`** + `cli.py doc-route --schema-json` + `author-check`, verified by modularized **`Gates G1–G29`** & isolated **`Gate G18-LLM`** with `0` SDK edits), a **Shippable Multi-Faction Pure-`int64` Lockstep RTS Stack (`vsfactions/1` 3-Faction Asymmetric Tech/Power Grid with `30` Unique Roster Assets + `RtsAtmosphereDirector` 5-Biome Grass/Wind/`#4B Valley Mist`/Pixel Weather + `RtsHeroLightPool` Priority `8/32` `2D-DDA` Hero PointLights + Pure-`int64` Artillery/AA-Homing Ballistics, Turrets & Abilities + `RtsMatchLobby` / `RtsMatchLobbyScene.tscn` Replay Browser + `RtsMatchAssetLoader` + `5` Symmetric `vsmap/1` Biome Maps + `VSRJ`/`VSRS v1–v2` Bit-Exact Replay/Snapshots + `RtsSkirmishAI` Multi-Faction Autopilot + `cli.py sim-probe` + In-Memory Procedural FM/Noise `RtsAudioBus` + `RtsDebugOverlay` `F1–F6` + Live Minimap + `SP-RFF/Q10-FIM/Q10-VFC/Q10-ACL` + 3D Shadowcasting FOW + `Q10-CBO` + `Q10-VSC` + `vsroster/1` Batch Faction Roster Pipeline)**, a **Cloneable RTS Starter Template (`install-sdk --with-template`)**, a **WebGL2 Reference Runtime & Standalone `file://` Single-File HTML Viewers (`export-single-html --mode webgl2|canvas2d` w/ Span-RLE `createTurntableCache`, Unified 5-Mood FX Lab & `window.VoxelViewer`)**, **Modular FastAPI `/api/v2/*` Routers (`ply/build`, `llm/author-check`, `sim/probe`, `export/tileset`, `maps/export-2d`, `maps/export-canvas2d`, `maps/load`, `maps/props`, `doc-route`) & Studio UI**, **Universal Spritesheet & Articulated Path A Exporters (`4`-map composite `dedup_slices` + `z_remap_lut`, pure-NumPy `Scale2x`/EPX `--scale2x-sizes`, `--maps normal,emissive,depth` + `CanvasTexture` `.tres` + `audit_clip_loop_seam`)**, **Z-Stacked Volumetric Character/Mech Animations (`VSVX v1 + TLV ANIM`)**, **Lossless Bidirectional Native `.aseprite` Import/Export (`import-slices --watch` ↔ `export-aseprite`)**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction, Declarative `vsply/1` Slice Compiler, Structural Rig Audit (`FLOATING_PIVOT`, `GROUND_Z_DETACHED`, `SIBLING_REST_OVERLAP`), `BODY_PLANS` + Oklab Surface Patterning, `Look-Round 6-Pass` + `audit_stack_angles`, & `vscsg/2` Kitbash Pipeline**.
+A portable, zero-framework **Dual-Mode 2.5D Sprite-Stacking & True-Voxel RTS Engine Studio** (`Path A` Articulated PNG/Aseprite Sprite-Stacking + **`Path A+ / Turbo`** `sprite_stack_fast.gdshader` Dual-Material `SingleQuadFast`, `1-DC MultiMesh Swarm`, `pusher_cutout`, `ghost_opacity`, `emissive_blink`, `palette_row` swap, `apply_velocity_tilt()`, `trigger_slice_build()`, `Billboard-at-Socket` decals, `_fx_rid` `z_index = 1` dust/muzzle FX, `terrain_occlude_z_vox` cliff occlusion, & lazy `SpriteStackAngleCache2D` + **Unified 2D Voxel-Like Engine & Tileset Pipeline (`v1.6.0`)** (`Track A` `export-tileset` / `export-map-2d` `Wang 16`/`Blob 47` Godot 4.4 `TileSet` + `TileMapLayer`, `Track B` `VoxelTerrainCanvas2D` `1 DC` heightfield raymarch w/ 2-level conservative height pyramid `249,418 B <= 256 KB`, unified `u_point_lights[16]`, per-pixel cliff occlusion + `X-Ray` `tag_byte=4`, terrain-conforming shadows + `360°` MultiMesh swarms via `sync_batch_2d`, hybrid `fow_tex` + 2-bit `256²` `tread_tex` + `u_tactical_rings[16]`, playable `template_2d/` via `--with-2d-template`, `vst2d/1` save/load, `export-terrain-2d`, & live WebGL2 Track B scene editor `track_b_editor_gl.js`) + `Path B` `.vsvox` Hybrid GPU Impostor / 6-DOF 3D SDF Ray-Marching) with a **Drop-In, AI-Native Godot 4.3+ RD Compute SDK** (`10` GLSL 450 RD shaders, `143`-line `LLM_CONTRACT.md`, **5-Skill Progressive-Disclosure AI Agent Skills Suite (`skills/`, `11` `references/*.md`) + zero-dependency `npx` installer (`voxelstack-skills`)** + `.agents/skills.json` + `cli.py doc-route --schema-json` + `author-check`, verified by modularized **`Gates G1–G29`** & isolated **`Gate G18-LLM`** with `0` SDK edits), a **Shippable Multi-Faction Pure-`int64` Lockstep RTS Stack (`vsfactions/1` 3-Faction Asymmetric Tech/Power Grid with `30` Unique Roster Assets + `RtsAtmosphereDirector` 5-Biome Grass/Wind/`#4B Valley Mist`/Pixel Weather + `RtsHeroLightPool` Priority `8/32` `2D-DDA` Hero PointLights + Pure-`int64` Artillery/AA-Homing Ballistics, Turrets & Abilities + `RtsMatchLobby` / `RtsMatchLobbyScene.tscn` Replay Browser + `RtsMatchAssetLoader` + `5` Symmetric `vsmap/1` Biome Maps + `VSRJ`/`VSRS v1–v2` Bit-Exact Replay/Snapshots + `RtsSkirmishAI` Multi-Faction Autopilot + `cli.py sim-probe` + In-Memory Procedural FM/Noise `RtsAudioBus` + `RtsDebugOverlay` `F1–F6` + Live Minimap + `SP-RFF/Q10-FIM/Q10-VFC/Q10-ACL` + 3D Shadowcasting FOW + `Q10-CBO` + `Q10-VSC` + `vsroster/1` Batch Faction Roster Pipeline)**, a **Cloneable RTS Starter Template (`install-sdk --with-template`)**, a **WebGL2 Reference Runtime & Standalone `file://` Single-File HTML Viewers (`export-single-html --mode webgl2|canvas2d` w/ Span-RLE `createTurntableCache`, Unified 5-Mood FX Lab & `window.VoxelViewer`)**, **Modular FastAPI `/api/v2/*` Routers (`ply/build`, `llm/author-check`, `sim/probe`, `export/tileset`, `maps/export-2d`, `maps/export-canvas2d`, `maps/load`, `maps/props`, `doc-route`) & Studio UI**, **Universal Spritesheet & Articulated Path A Exporters (`4`-map composite `dedup_slices` + `z_remap_lut`, pure-NumPy `Scale2x`/EPX `--scale2x-sizes`, `--maps normal,emissive,depth` + `CanvasTexture` `.tres` + `audit_clip_loop_seam`)**, **Z-Stacked Volumetric Character/Mech Animations (`VSVX v1 + TLV ANIM`)**, **Lossless Bidirectional Native `.aseprite` Import/Export (`import-slices --watch` ↔ `export-aseprite`)**, and a **pure NumPy+Pillow Closed-Loop 360° Inverse Reconstruction, Declarative `vsply/1` Slice Compiler, Structural Rig Audit (`FLOATING_PIVOT`, `GROUND_Z_DETACHED`, `SIBLING_REST_OVERLAP`), `BODY_PLANS` + Oklab Surface Patterning, `Look-Round 6-Pass` + `audit_stack_angles`, & `vscsg/2` Kitbash Pipeline**.
 
 Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **native `.aseprite` files / 2D Sprite-Stacking slice strips** (`import-slices` ↔ `export-aseprite`), **MagicaVoxel `.vox` files**, **Sculta 3D `.glb` bundles**, or a **single reference image** (`build-csg` / `refine-ref`) into classic sprite-stack atlases (`Path A`, with linear `Oklab ΔL=0` `SpriteStack2D` parity) or compact binary **`.vsvox` (`VSVX v1 + TLV`)** voxel volumes (`Path B`) — and assemble complete multi-faction armies (`cli.py build-roster`) and deterministic multi-biome, multi-layer `Q22.10` RTS maps (`cli.py generate-map` / `validate-map`) powered by **`ST-AN` structure-tensor anisotropic voxel normals**, exact Chebyshev $L_\infty$ distance fields, **`MDF-HCR` 4-step Chebyshev chromatic radiosity**, `2×RGBA8` Bucketed LRU Impostors (`32–256 px` with **`CNS-384`** sub-facing relighting, **`OPRT-8` `±8°` rigid-tilt impostors in `1 DC`**, **`16`-facing `IHES` elastic bending**, and unified convex **`GW-MBG`** bevel catchlights), `6-DOF` articulated ray-marching, **`4:1` stitched 2-Tier Concentric Clipmap terrain (`4096²` maps)**, **`1024×2 RGBA8` Gameplay FX LUT**, **`POST_OPAQUE` `112 B` PC single-radius `OS-HAO` + `OSCS` + `OPED` + `#4B Valley Mist` + `13-bit` Depth-Guarded `10-bit` Outlines**, **odd-exact `textureGather` Bilateral Bloom (`32 B` PC)**, **maphack-proof `128×128 RG8` 3D Shadowcasting Fog of War**, **`O(1)` 128-bit `BUILD_GRID` + `<= 32` tactical decals**, **Copy-on-First-Carve separable `RGBA8` voxel destruction + `Brick-Graph BFS` collapse**, **pier-abutted twin overpass bridges**, **L2-hot `256² R16F` 2D-DDA Hero PointLights**, **signed-`R8` `SHAC` (`s_quads[1024]`) + integer-step `CH-BPP` penumbra + `STAM` foliage translucency**, **`8/9` water reflections + `#3` `6-FPS` Shallow Caustics**, **sleep-safe & FOW-clipped `VoxelVfxDirector` (`<= 2` DCs)**, **split-center lockstep-isolated `add_camera_trauma()`**, **`9/9` Strategic Zoom Icon Melt (`<= 4` DCs)**, **64-bit Lockstep Desync Hashing (`20/60/144 Hz` exact)**, **windowed `8×8` SSIM Visual Golden QA**, **`2×2` AI Diagnostic Sheet + `capture_filmstrip_png()`**, and **5-pass Vulkan GPU timestamps**.
 
@@ -9,12 +9,14 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 ## Table of Contents
 
 - [Dual-Mode Architecture Overview](#dual-mode-architecture-overview)
+- [What's New in v1.6.1](#whats-new-in-v161)
 - [What's New in v1.6.0](#whats-new-in-v160)
 - [What's New in v1.5.9](#whats-new-in-v159)
 - [What's New in v1.5.8](#whats-new-in-v158)
 - [What's New in v1.5.7](#whats-new-in-v157)
-- [Release Milestones (`v1.0` → `v1.6.0`)](#release-milestones-v10--v160)
+- [Release Milestones (`v1.0` → `v1.6.1`)](#release-milestones-v10--v161)
 - [Quick Start](#quick-start)
+- [AI Agent Skills Suite (`5` Skills + Zero-Dep `npx` Installer)](#ai-agent-skills-suite-5-skills--zero-dep-npx-installer)
 - [Complete Feature Catalog & Examples](#complete-feature-catalog--examples)
   - [1. Classic 4-View Orthographic Baking (`Path A` + `Path B` Dual Export)](#1-classic-4-view-orthographic-baking-path-a--path-b-dual-export)
   - [2. MagicaVoxel `.vox` & Sculta 3D `.glb` Pipelines + `.vsvox.json` Manifest](#2-magicavoxel-vox--sculta-3d-glb-pipelines--vsvoxjson-manifest)
@@ -57,6 +59,22 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 | **RTS Maps, Lockstep Sim & Faction Pipeline (`v1.5.2–v1.5.4`)** | — | **`vsmap/1` `Q22.10` multi-biome maps** (`generate-map`/`validate-map`, pier-abutted twin bridges, RFC-1950 `decompress_dynamic(N+1)`), **`vsfactions/1` 3-faction tech/power grid** (`vanguard`, `synapse`, `nomad`, `2–3` players, pure-`int64` artillery/AA-homing ballistics, rotating turrets, `CMD_USE_ABILITY=14`, `cli.py sim-probe`), **pure-`int64` `128×128` Lockstep Core** (`SP-RFF + Q10-FIM` `0.83%`/`0.54%`/`D4=0`, `Q10-VFC` TTC + Zipper-Merge, `Q10-ACL` counter-flow lanes, **3D Shadowcasting FOW** up to `26` cells w/ zero building self-blindness, `K<=12` dual-slab `DDA`, `Q10-CBO` confined blast waveguide, fused `Q10-VSC` shadow concealment), & **`vsroster/1` `130+`-Asset Match-Partitioned Roster Pipeline (`build-roster` + `RtsMatchAssetLoader`)** (`64 SB` imp / `16 SB` shd, `0 B` non-participating factions) |
 | **Strategic Zoom (`9/9`)** | — | Smooth `0.32 s` dissolve (`0.42/0.48` hysteresis) → **`0` voxel parts drawn, `150–462+` units in `1` Instanced Icon Draw Call (`<= 4` total DCs, `0` new LRU bakes, `0` env/VFX DCs)** |
 | **AI-Native SDK, Lockstep & QA** | Instant PNG / `.aseprite` decode | `128×128×96` RG8 building loads in **`< 6 ms`**, `143`-line **`LLM_CONTRACT.md`** + `193`-line **`AI_MODEL_BUILDER_CONTRACT.md`** (`16/16` synced `material_id` table), `vscsg/2 smooth_blend` + `6` `kitbash_*` macros, objective `cli.py validate-asset`, `build-roster`, `generate-map`/`validate-map`, `compute_lockstep_hash()`, `verify_visual_golden.py` (`SSIM >= 0.992`), **`capture_ai_diagnostic_sheet()` + `capture_filmstrip_png()`** (`100%` opaque PNGs), `get_gpu_frame_timings()`, & `rig.run_scene_audit()` |
+
+---
+
+## What's New in v1.6.1
+
+**AI Agent Skills Suite (`5` Self-Contained Progressive-Disclosure Skills + `11` `references/*.md`), Zero-Dependency `npm`/`npx` Installer & Automated Anti-Drift Verification** — delivered across `4` gate-locked batches (`K1 -> K2 -> K3 -> K4`) with **`0 B` changes** to `engine/vsvox.py`, `requirements.txt`, `adapters/godot/voxel_path_b/*`, `adapters/godot/rts_template/*`, and `cli.py` (`22` subcommands):
+
+- **`K1` (`v1.6.1-s1`) — 5-Skill Suite, `.agents/skills.json` & `doc-route skills`:**
+  - Shipped `5` specialized Agent Skills (`voxelstack-studio`, `voxelstack-sprite-stacking`, `voxelstack-2d-engine`, `voxelstack-godot-path-b`, `voxelstack-maps-rosters-web`), each `<= 140` lines (`73–101` lines) with Agent Skills Open Standard YAML frontmatter, negative-activation guards, self-contained intra-skill links, and `11` detailed `references/*.md` files.
+  - Added `.agents/skills.json` (`{"entries": [{"path": "skills"}]}`) for zero-duplication Antigravity auto-discovery and registered the 13th `doc-route` topic **`skills`** (`python3 cli.py doc-route skills --schema-json` and `GET /api/v2/doc-route/skills`).
+- **`K2` (`v1.6.1-s2`) — `MIT` `LICENSE`, Zero-Dep `package.json` & Hardened `bin/voxelstack-skills.mjs`:**
+  - Added standard `MIT` `LICENSE`, `"type": "module"` `package.json` (`0` dependencies, Node `>= 18`), and non-interactive `bin/voxelstack-skills.mjs` (`list`, `install`, `uninstall`, `doctor`, `8` agents + `all`, `--scope project|global`, `--mode copy|symlink`) with `5` safety guards (`_npx` symlink refusal, `lstatSync` broken-symlink safety, deterministic cumulative `.voxelstack-skills-manifest.json`, `.agents/skills.json` self-collision refusal, and multiline YAML frontmatter + macOS `realpathSync`/Windows `EPERM` handling).
+- **`K3` (`v1.6.1-s3`) — Anti-Drift & Clean-Room Suites:**
+  - Added `tests/test_voxelstack_skills_cli.mjs` (`node --test`, covering all commands, agents, guards, and `npm pack --dry-run --json`) and `tests/test_v161_skills_and_npm.py` (verifying `cli.py` flags, `/api/v2/*` endpoints incl. `GET /api/v2/doc-route/skills`, GDScript symbols, Agent Skills frontmatter rules, and intra-skill link containment).
+- **`K4` (`v1.6.1`) — Atomic Version Bump & Docs:**
+  - Atomically bumped `VERSION` and `package.json` to **`1.6.1`** and documented immediate pre-publish `npx` commands alongside post-publish `npm` commands below.
 
 ---
 
@@ -151,10 +169,11 @@ Convert **4-view orthographic sprite sheets** (`TOP | SIDE | FRONT | BACK`), **n
 
 ---
 
-## Release Milestones (`v1.0` → `v1.6.0`)
+## Release Milestones (`v1.0` → `v1.6.1`)
 
 | Release / Commit | Key Capabilities Delivered |
 | :--- | :--- |
+| **`v1.6.1` (`K1→K4`)** | **AI Agent Skills Suite (`5` Skills + `11` `references/*.md`), Zero-Dependency `npx` Installer (`voxelstack-skills`), `MIT` `LICENSE`, `.agents/skills.json`, `doc-route skills` & Anti-Drift Suites (`engine/vsvox.py`, `requirements.txt`, `voxel_path_b/*`, `rts_template/*`, `cli.py` `0 B` frozen):** `5` self-contained `<= 140`-line skills (`voxelstack-studio`, `voxelstack-sprite-stacking`, `voxelstack-2d-engine`, `voxelstack-godot-path-b`, `voxelstack-maps-rosters-web`) with dual-context (`Studio Repo` vs `Exported Godot Project`) portability; `GET /api/v2/doc-route/skills` & `cli.py doc-route skills --schema-json` (`13` topics); `bin/voxelstack-skills.mjs` (`list`/`install`/`uninstall`/`doctor`, `8` agents + `all`, `5` safety guards, deterministic `.voxelstack-skills-manifest.json`); `tests/test_voxelstack_skills_cli.mjs` & `tests/test_v161_skills_and_npm.py`; atomic `VERSION`/`package.json` bump to **`1.6.1`**. |
 | **`v1.6.0` (`U1→W2`)** | **Unified `2D Voxel-Like` Engine, Playable `template_2d/`, 2-Level Height Pyramid, Live WebGL2 Track B Scene Editor & Gate `G29-v160` (`engine/vsvox.py`, `requirements.txt`, `voxel_path_b/*`, `rts_template/*` `0 B` frozen):** unified `u_point_lights[16]` (`+0 DC`), per-pixel cliff occlusion + `X-Ray` `tag_byte=4`, terrain-conforming shadows (`5..48` sun taps, river refraction) + `360°` MultiMesh swarms (`sync_batch_2d`, `free_pool`, `INSTANCE_CUSTOM`); hybrid `fow_tex` (`R8`, pre-split 4-tap) + 2-bit `256²` `tread_tex` (`R8`) + `u_tactical_rings[16]`; playable `adapters/godot/template_2d/` (`--with-2d-template`, `grizzly_v2`/`trooper`/`pine_tree`); 2-level conservative height pyramid (`FixAABB + Analytical 2D Grid DDA`, `249,418 B <= 256 KB`); `frontend/modules/track_b_editor_gl.js` (7-texture GLSL ES 3.00, sculpt/crater/BFS, `20`-step `Undo/Redo`, RFC-1950 zlib), `GET /api/v2/maps/load`, `GET /api/v2/maps/props`, `16 MiB` streaming caps, `sw.js` **`voxelstack-shell-v279`** (`32` URLs, `22` JS files); Gate **`G29-v160`** (`196/196` Python, `13/13` Node.js, `0` leaked RIDs). |
 | **`v1.5.9` (`H1→H4`)** | **10 Precision Hardenings (`M3-01..M3-07`, `PB-MATH-04..06`) + `Track B` `VoxelTerrainCanvas2D` Scene Bridge (`vst2d/1`) & Gate `G28-v159` (`engine/vsvox.py`, `requirements.txt`, `LLM_CONTRACT.md=143`, `VoxelDebrisRig.gd`, `rd/*.glsl` `0 B` frozen):** `L1` bridge hazard decay (`M3-01`), circular `ceil isqrt` `OPRT-8` + zero-truncating spring + Pure-Swing parity (`M3-02/06`), unshifted `WEAPON_AA_HOMING` + `180°` evasion (`M3-03`), upper-32-bit `fnv1a_step` + length-prefixed `build_queue` hash (`M3-04/05`), `Q12` rational `atan2_bam <= 0.647 BAM` (`M3-07`), official **`v1.5.9 Lockstep Hash = 3592460399058673855`** (`20/60/144 Hz + Repeat + VSRS + Replay`); exact `quat_to_zyx_vs()` (`PB-MATH-04`), `CNS-384` center `64` (`[32..96]`, `0.0 ULP`, `PB-MATH-05`), parabolic `stamp_crater()` rim (`PB-MATH-06`); `VoxelTerrainCanvas2D` `vst2d/1` save/load, `cli.py export-terrain-2d`, `POST /api/v2/maps/export-canvas2d`, Web Studio Track B UI (`voxelstack-shell-v278`); Gate **`G28-v159`** (`G1–G28` Headless + Live Vulkan, `Golden SSIM v142=0.994749 / v143=0.999959`). |
 | **`v1.0` (`c3fd3b1`)** | Dual-mode `.vsvox` v1 codec (`RG8/RGBA8` + `df_zlib` + `MaterialLUT`), exact Chebyshev $L_\infty$ DF, WebGL2 Path B runtime (`runtime/voxel_gl_runtime.js` + `/runtime/path_b_demo.html`), `/api/vsvox/{build_token}`, and base Godot 4 adapter. |
@@ -238,6 +257,76 @@ python3 cli.py build-roster faction_roster.json --out ./roster_out --json
 
 # Windowed 8x8 SSIM Visual Golden QA (SSIM >= 0.992)
 python3 scripts/verify_visual_golden.py --check
+```
+
+---
+
+## AI Agent Skills Suite (`5` Skills + Zero-Dep `npx` Installer)
+
+VoxelStack Studio ships `5` self-contained, progressive-disclosure **Agent Skills** (`SKILL.md` `<= 140` lines each + `11` `references/*.md` files) backed by a zero-dependency Node `>= 18` ESM installer (`bin/voxelstack-skills.mjs`). Each skill separates **Studio Repo** commands/paths (`python3 cli.py ...`, `adapters/godot/...`) from **Exported Godot Project** paths (`addons/...`, `template_2d/`, `rts_template/`), and every skill's frontmatter explicitly excludes generic non-VoxelStack projects to prevent false activation in global scopes.
+
+### Install Commands
+
+**Standard Agent Skills Open Standard (immediate):**
+```bash
+npx skills add NaJiKuN/sprite-stack-studio
+```
+
+**Immediate Pre-Publish GitHub `npx` Installer (works right now without npmjs publish):**
+```bash
+npx github:NaJiKuN/sprite-stack-studio list
+npx github:NaJiKuN/sprite-stack-studio install --agent antigravity --scope project
+npx github:NaJiKuN/sprite-stack-studio doctor
+npx github:NaJiKuN/sprite-stack-studio uninstall --agent antigravity --scope project
+```
+
+**Post-Publish `npm` Registry Commands (once published to npmjs.org):**
+```bash
+npx voxelstack-skills install --agent claude --scope project
+npm install -g voxelstack-skills
+```
+
+### Antigravity Zero-Duplication Repo Auto-Discovery
+
+Inside this repository, `.agents/skills.json` points directly to `skills/` (`{"entries": [{"path": "skills"}]}`), so Antigravity discovers all `5` skills automatically with zero duplicated files.
+
+### Supported Agents (`8` + `all`)
+
+Pass `--agent <name|list|all>`, `--scope project|global` (default: `project`), `--skills all|<name,...>`, `--mode copy|symlink` (default: `copy`), `--dry-run`, `--force`, or `--json`:
+
+| `--agent` | Project Path (`--scope project`) | Global Path (`--scope global`) |
+| :--- | :--- | :--- |
+| `antigravity` *(default)* | `.agents/skills` | `~/.gemini/config/skills` |
+| `claude` | `.claude/skills` | `~/.claude/skills` |
+| `cursor` | `.cursor/skills` | `~/.cursor/skills` |
+| `codex` | `.codex/skills` | `~/.codex/skills` |
+| `windsurf` | `.windsurf/skills` | `~/.codeium/windsurf/skills` |
+| `copilot` | `.github/skills` | `~/.copilot/skills` |
+| `cline` | `.cline/skills` | `~/.cline/skills` |
+| `opencode` | `.opencode/skills` | `~/.config/opencode/skills` |
+
+**5 Installer Safety Guards (`bin/voxelstack-skills.mjs`):**
+1. Refuses `--mode symlink` when running from an ephemeral `_npx` cache (suggests `--mode copy`, override with `--force`).
+2. Uses `lstatSync` (`safeLstat`) across `install`, `uninstall`, and `doctor` so broken symlinks are detected and replaced cleanly without `EEXIST`.
+3. Writes a deterministic, cumulatively merged `.voxelstack-skills-manifest.json` in the target root (sorted keys, zero timestamps, zero local absolute paths) to preserve third-party skills and prior selective installs.
+4. Refuses `--agent antigravity --scope project` self-collision when `<cwd>/.agents/skills.json` already resolves to the source `skills/` directory (override with `--force`).
+5. Uses a multiline YAML frontmatter parser (`>`, `>-`, `|`, `|-`, quoted scalars) with `realpathSync` ancestor traversal-safety (macOS `/var -> /private/var`) and clear Windows `EPERM` symlink guidance.
+
+### The 5 Progressive-Disclosure Skills (`11` `references/*.md`)
+
+| Skill | `SKILL.md` | References (`references/*.md`) | Scope & Dual-Context Portability |
+| :--- | :---: | :--- | :--- |
+| `voxelstack-studio` | `101` lines | `cli_command_map.md`, `verification_gates.md` | Onboarding, 2D vs 3D track routing, `22` `cli.py` subcommands, `13` `doc-route` topics & gate map (`Studio Repo` + `Exported Godot Project` overview). |
+| `voxelstack-sprite-stacking` | `92` lines | `vscsg2_reference.md`, `vsply1_reference.md`, `author_check_gates.md` | `.vsvox`, `vscsg/2`, `vsply/1`, `.aseprite`, `author-check`, `export-path-a`, `import-slices` (`Studio Repo` authoring + exported Path A slice parity). |
+| `voxelstack-2d-engine` | `73` lines | `unified_2d_api.md`, `vst2d_and_export.md` | `SpriteStack2D`, `SpriteStackBatch2D`, `SpriteStackAngleCache2D`, `VoxelTerrainCanvas2D`, `vst2d/1`, `export-tileset` / `export-map-2d` / `export-terrain-2d` (`Studio Repo` CLI vs `Exported Godot Project` `addons/sprite_stack_2d/` + `template_2d/`). |
+| `voxelstack-godot-path-b` | `75` lines | `path_b_runtime_and_vfx.md`, `rts_lockstep_and_factions.md` | `VoxelViewportRig`, `VoxelWorldBatch3D`, `HeightMapTerrain`, `VoxelVfxDirector`, `RtsUnitSim`, `factions_v1.json`, `.vsrj`, `VSRS v2`, `sim-probe` (`Studio Repo` `adapters/godot/` vs `Exported Godot Project` `addons/voxel_path_b/` + `rts_template/`). |
+| `voxelstack-maps-rosters-web` | `78` lines | `rest_api_v2.md`, `maps_rosters_webgl2.md` | `vsmap/1` (`Q22.10`), `vsroster/1`, FastAPI `/api/v2/*` routers & security caps, `track_b_editor_gl.js`, `.aseprite` bridge & `export-single-html` (`window.VoxelViewer`) (`Studio Repo` pipeline & web runtime). |
+
+### CLI & REST Discovery
+
+```bash
+python3 cli.py doc-route skills --schema-json
+curl -s http://127.0.0.1:8765/api/v2/doc-route/skills
 ```
 
 ---
@@ -1431,13 +1520,22 @@ xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
 
 ```text
 sprite_stack_studio/
-├── VERSION                                 # Single source of truth (1.6.0)
-├── cli.py                                  # Headless CLI (22 subcommands): 4-view, import-vox/3d/slices (--watch), export-aseprite/spritesheet/path-a (--no-dedup, --scale2x-sizes)/single-html (--mode webgl2|canvas2d, --steps)/tileset/map-2d/terrain-2d, install-sdk (--with-template, --with-2d-template), build-csg, build-ply, author-check, refine-ref, look-round, validate-asset, generate/validate-map, build-roster, sim-probe, doc-route (--schema-json)
+├── VERSION                                 # Single source of truth (1.6.1)
+├── package.json                            # Zero-dep ESM package ("voxelstack-skills", v1.6.1, Node >= 18)
+├── LICENSE                                 # MIT License
+├── .agents/skills.json                     # Antigravity zero-duplication auto-discovery -> skills/
+├── bin/
+│   └── voxelstack-skills.mjs               # Zero-dep npx installer CLI (list, install, uninstall, doctor; 8 agents + all; 5 safety guards)
+├── cli.py                                  # Headless CLI (22 subcommands): 4-view, import-vox/3d/slices (--watch), export-aseprite/spritesheet/path-a (--no-dedup, --scale2x-sizes)/single-html (--mode webgl2|canvas2d, --steps)/tileset/map-2d/terrain-2d, install-sdk (--with-template, --with-2d-template), build-csg, build-ply, author-check, refine-ref, look-round, validate-asset, generate/validate-map, build-roster, sim-probe, doc-route (--schema-json; 13 topics incl. skills)
 ├── server.py                               # FastAPI studio backend & legacy REST API (+ mounted /api/v2/* routers & /modules/*.js)
 ├── server_routers/                         # Modular FastAPI v2 routers (security.py [16 MiB streaming caps], csg_ref.py [+ ply/build, llm/author-check], maps_roster.py [+ maps/export-2d, maps/export-canvas2d, maps/load, maps/props], spritesheet.py [+ export/tileset])
 ├── frontend/                               # Studio Web UI (+ modules/: api_client, tab_csg_ref, tab_map_roster, tab_universal_export, track_b_editor_gl; sw.js voxelstack-shell-v279, 32 URLs)
-├── skills/
-│   └── voxelstack-sprite-stacking/SKILL.md # Official Agent Skill (78 lines): vsply/1, author-check, Path A+ / AngleCache / Scale2x, rig diagnostics & 28°/42.8° angle QA
+├── skills/                                 # 5 progressive-disclosure Agent Skills (<= 140 lines each) + 11 references/*.md
+│   ├── voxelstack-studio/                  # SKILL.md (101 lines) + references/{cli_command_map,verification_gates}.md
+│   ├── voxelstack-sprite-stacking/         # SKILL.md (92 lines) + references/{vscsg2_reference,vsply1_reference,author_check_gates}.md
+│   ├── voxelstack-2d-engine/               # SKILL.md (73 lines) + references/{unified_2d_api,vst2d_and_export}.md
+│   ├── voxelstack-godot-path-b/            # SKILL.md (75 lines) + references/{path_b_runtime_and_vfx,rts_lockstep_and_factions}.md
+│   └── voxelstack-maps-rosters-web/        # SKILL.md (78 lines) + references/{rest_api_v2,maps_rosters_webgl2}.md
 ├── engine/
 │   ├── vsvox.py                            # Binary .vsvox (VSVX v1 + TLV ANIM) codec + build_vsvox_manifest (.vsvox.json) — 0 B core change
 │   ├── ply_dsl.py                          # Pure-NumPy zero-eval vsply/1 declarative slice compiler + shared audit_rig_geometry() (FLOATING_PIVOT, GROUND_Z_DETACHED, SIBLING_REST_OVERLAP)

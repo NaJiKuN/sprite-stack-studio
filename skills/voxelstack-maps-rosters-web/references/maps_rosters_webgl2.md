@@ -1,0 +1,101 @@
+# Maps, Rosters, WebGL2 Track B & Exporters Reference
+
+Back to [SKILL.md](../SKILL.md).
+
+## 1. Deterministic RTS Maps (`vsmap/1`, Q22.10)
+
+Implemented in `engine/map_builder.py` (pure stdlib + NumPy).
+
+### Schema Fields
+`schema` (`"vsmap/1"`), `name`, `biome`, `players`, `seed`, `grid_w`, `grid_d`, `cell_size_q10` (default `8192` = `8.0 vox`), `water_level_q10`, `heights_q10_bytes`, `heights_q10_i32_zlib_b64`, `splat_size`, `splat_rgba8_bytes`, `splat_rgba8_zlib_b64`, `biome_colors`, `lighting`, `nav_spec`, `spawns`, `platforms`, `props`.
+
+- **Quantization**: `Q10_SCALE = 1024` (`1024 = 1.0 vox`), little-endian `<i4`, exact half-away-from-zero (`float_to_q10`) matching GDScript `int(round(x * 1024.0))`.
+- **Vertex vs dual-cell stride**: height grid is `grid_w × grid_d` (odd `33..513` in generator); dual nav cells are `(grid_w - 1) × (grid_d - 1)`.
+- **RFC-1950 bounds**: `rfc1950_max_zlib_bytes(n)` and `rfc1950_max_b64_len(n)` cap compressed and Base64 payload sizes before bounded `zlib.decompressobj().decompress(comp, expected_bytes + 1)`.
+- **5 Biomes**: `temperate`, `desert` (alias `arid`), `arctic`, `archipelago`, `urban_ruins` (alias `urban`).
+- **Default `nav_spec`** (5 map-specific keys): `slope_tan2_q20` (`249438`), `pier_block_local_x` (`[[0, 28], [68, 96]]`), `water_block_q10` (`1024`), `sun_az_bam` (`3584`), `sun_tan_el_q10` (`1547`).
+- **Validation output** (`validate_rts_map`): `ok`, `schema`, `name`, `biome`, `players`, `grid_w`, `grid_d`, `dual_cells`, `platform_count`, `symmetry_mae_vox`, `build_area_parity_pct`, `q10_fim_parity_pct`, `errors`, `warnings`.
+
+### CLI Flags (exact)
+- `python3 cli.py generate-map --biome <name> --players 2 --seed 42 --name <id> --grid 129 --cell-size 8.0 --splat-size 128 --out <file> --json`
+- `python3 cli.py validate-map <map_file> --json`
+- `python3 cli.py export-tileset --biome <name> --mode wang16|blob47 --tile-vox 16 --floors 2 --elev-deg 42.8 --angles 1|4 --maps normal,depth,ao --seed 42 --godot-res-dir <res> --name <id> --out <dir>`
+- `python3 cli.py export-map-2d <map_file> --mode wang16|blob47 --tile-vox 16 --floors 2 --elev-deg 42.8 --seed 42 --godot-res-dir <res> --out <dir>`
+- `python3 cli.py export-terrain-2d <map_file> --out <dir> --yaw-deg <f> --pitch-deg <f> --pixel-scale <f> --state-json <file> --godot-res-dir <res> --scripts-res-dir res:// --no-bundle-scripts`
+
+## 2. Faction Roster Builder (`vsroster/1`) & Dual-Atlas LRU Budget
+
+Implemented in `engine/roster_builder.py` (exact 1:1 mirror of `VoxelAtlasLRU.gd` + `VoxelWorldBatch3D.gd`).
+
+| Constant | Value | Meaning |
+| :--- | :---: | :--- |
+| `SUPER_BLOCK_SIZE` | `512` | Square super-block texture size (px) |
+| `GUTTER_PX` | `1` | Per-cell atlas border (`MAX_ATLAS_CELL_INNER_PX = 254`) |
+| `SLAB_TIERS` | `(32, 64, 96, 128, 192, 256)` | Cell tier sizes (px) |
+| `MAX_IMPOSTOR_SUPER_BLOCKS` | `64` | 4 pages × 16 SB (`IMPOSTOR_BYTES_PER_SB = 512*512*8`) |
+| `MAX_SHADOW_SUPER_BLOCKS` | `16` | 1 page × 16 SB (`max_pages = 1`, `SHADOW_BYTES_PER_SB = 512*512*1`) |
+| RTS live gate target | `Shadow SB <= 13/16` | Verified 3-FFA steady headroom (`14/64` Impostor, `12/16` Shadow) |
+| `MIN_RIVAL_OKLAB_DE` | `0.18` | Minimum rival faction color separation |
+| `MIN_TEAM_MASK_RATIO` | `0.01` | Minimum faction team-mask coverage per unit |
+| `MAX_VRAM_BYTES_1V1` / `3FFA` | `64 MiB` / `96 MiB` | Matchup VRAM caps |
+
+- **Budget modes**: engine accepts `auto`, `all_facings`, `match_partitioned` (`auto` chooses `match_partitioned` when `len(units) > 24` or `len(factions) >= 3 and len(units) > 16`). REST `/api/v2/roster/build` defaults to `match_partitioned` and accepts `global` (mapped to `all_facings`).
+- **Artifacts**: incremental SHA-256 `.vsroster_cache.json`, `roster_report.json`, and `match_manifests/` (`vsmatchmanifest/1`).
+- **CLI**: `python3 cli.py build-roster <manifest> --out <dir> --force --json`
+
+## 3. Live WebGL2 Track B Editor & PWA Shell
+
+Implemented in `frontend/modules/track_b_editor_gl.js` (ES module, Node-importable) and `frontend/modules/tab_map_roster.js`.
+
+### 7 GLSL ES 3.00 (`#version 300 es`) Textures
+| Unit | Uniform | Format | Contents |
+| :---: | :--- | :--- | :--- |
+| 0 | `heights_wet_tex` | `RG32F` | `R = height_vox`, `G = wet (0/1)` |
+| 1 | `splat_tex` | `RGBA8` | `R = c0`, `G = c1`, `B = road`, `A = cliff` |
+| 2 | `scorch_tex` | `R8` | Scorch marks `[0..1]` |
+| 3 | `fow_tex` | `R8` | Fog-of-war: `0 = SHROUD`, `128 = EXPLORED`, `255 = VISIBLE` |
+| 4 | `tread_tex` | `R8` | 2-bit packed vehicle tread marks |
+| 5 | `pyr_l1_tex` | `R32F` | P1 L1 `8×8` conservative max height (`PYR_B1 = 8`) |
+| 6 | `pyr_l2_tex` | `R32F` | P1 L2 `32×32` conservative max height (`PYR_B2 = 4` L1 blocks) |
+
+### Key Constants & Behavior
+- **Limits**: `MAX_MARCH_STEPS = 512`, `MAX_POINT_LIGHTS = 16`, `MAX_TACTICAL_RINGS = 16`, `MAX_CRATERS = 64`, `MAX_UNITS = 128`, `PYR_MARGIN = 0.05`, `NO_WATER_Z = -900.0`.
+- **Tools**: terrain sculpt brushes `raise`, `lower`, `smooth`, `flatten`, `road`, `crater` (with BFS flood & wet clearing), plus editor modes `orbit`, `prop`, `light`.
+- **Undo/Redo**: `MAX_UNDO_STEPS = 20` with full pyramid rebuild and `u_z_min`/`u_z_max` refresh.
+- **RFC-1950 Transport**: `zlibCompressRfc1950` / `zlibDecompressRfc1950` use concurrent write/read draining (Web Streams `CompressionStream("deflate")` in browser, `node:zlib` in Node) to avoid deadlocks above 64 KB; `bytesToBase64Chunked` uses `BASE64_CHUNK_BYTES = 16384`.
+- **`tab_map_roster.js`**: connects left map/2D/`vst2d/1` panel (enforcing 256 KB limit on imported `vst2d/1` JSON, `yaw_deg`, `pitch_deg` in `15..80`, `pixel_scale` in `1.0..8.0`) and right Dual-Atlas SB gauge + roster builder + `sim/probe` panel.
+- **Service Worker (`frontend/sw.js`)**: `CACHE_NAME = "voxelstack-shell-v279"`, `32` `SHELL_URLS`, network-first, bypasses non-`GET`, cross-origin, and `/api/`.
+
+## 4. Bidirectional `.aseprite` Bridge
+
+Implemented in `engine/aseprite_importer.py` (pure Python `struct + zlib + numpy`).
+
+- Binary header magic `0xA5E0` (128 B), frame magic `0xF1FA` (16 B), chunks `0x2004` Layer, `0x2005` Cel (Raw/Linked/Compressed), `0x2018` Tags (frame-0 `clips` source of truth), `0x2019` / `0x0004` / `0x0011` Palette, `0x2020` User Data.
+- **Layer contract per part group**: `color`, `@emissive` (`@em`), `@team` (`@team_mask`), `@material` (`@mat`), optional `@pivot`.
+- **Reorder-proof `@meta` layer**: hidden layer storing `0x2020` JSON scanned by name regardless of layer index; preserves sockets, clips, `pivot'_p = pivot_meta + (origin_canvas_i - [x'_0, y'_0, z'_0])`, and **`ao_baked`** (Zero-AO² guard: sets `eff_ao = 0.0` on re-import when `ao_baked` is `true`).
+- **CLI**:
+  - `python3 cli.py export-aseprite <vsvox_file> --out <file.aseprite>` (short flag `-o`)
+  - `python3 cli.py import-slices <input> --out <dir> --asset-id <id> --part-id base_hull --slice-size <n> --frames <n> --z-order bottom-to-top|top-to-bottom --clips-json <f> --sockets-json <f> --ao-strength <f> --normal-sigma 0.85 --canonical-dz <f> --elev <f> --precompute-df on|off|auto --watch --watch-once`
+
+## 5. Single-File HTML Exporter & `window.VoxelViewer`
+
+Implemented in `engine/html_exporter.py` (zero-CORS classic IIFE `<script>` safe when opened directly from disk without a server).
+
+- **Modes**: `webgl2` (embeds `voxel_dda.glsl`, `voxel_impostor.glsl`, `voxel_post.glsl`, runtime modules, and 10 extracted symbols from `runtime/sprite_stack_runtime.js`) and `canvas2d` (compact <= 254-color palette Span-RLE turntable).
+- **Moods** (both modes): `studio`, `noon`, `dusk`, `desert-haze`, `cyber-night` (`"night"` aliases `"cyber-night"`).
+- **CLI**: `python3 cli.py export-single-html <vsvox_file> --out <viewer.html> --title <str> --mode webgl2|canvas2d --steps 48`
+
+### `window.VoxelViewer` API
+| Method | Modes | Behavior |
+| :--- | :--- | :--- |
+| `setClip(clipId)` | `webgl2`, `canvas2d` | Switches active clip if present, resets `clipTime = 0`, resumes playback |
+| `seek(timeSec)` | `webgl2`, `canvas2d` | Seeks to `max(0, timeSec)` and pauses |
+| `setMood(moodName)` | `webgl2`, `canvas2d` | Applies lighting mood (`"night"` -> `"cyber-night"`, fallback `"noon"`) |
+| `setCursorLight(enabled, x, y, color, intensity)` | `webgl2`, `canvas2d` | Toggles dynamic cursor/rim light |
+| `dispose()` | `webgl2`, `canvas2d` | Cancels `requestAnimationFrame`, removes listeners, frees GL renderer |
+| `getMetrics()` | `webgl2`, `canvas2d` | Returns `assetId`, `clips`, `activeClip`, `clipTime`, `mood`, `partCount`, `fps`, `cursorLight` (+ `paused`, `dustPreview`, `muzzleFlash` in `webgl2`; `mode`, `cachedAngles`, `turntableSteps`, `cacheHits`, `cacheMisses`, `spanCount` in `canvas2d`) |
+| `setPlaying(playing)` | `webgl2` only | Toggles playback state |
+| `triggerFire()` | `webgl2` only | Triggers recoil curve + muzzle flash |
+| `setDustPreview(enabled)` | `webgl2` only | Toggles tilt/dust preview |
+
+`postMessage` protocol: send `{ type: "voxel-viewer:command", action, value, requestId, ... }` to receive `{ type: "voxel-viewer:state", requestId, metrics }`.
