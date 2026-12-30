@@ -1,0 +1,115 @@
+# `vscsg/2` Hierarchical Procedural Voxel CSG Reference
+
+Source of truth: `engine/csg_voxel.py`, `engine/kitbash.py`, `engine/materials.py`, `engine/types.py`.
+Valid schemas: `"vscsg/1"`, `"vscsg/2"`. Compiled directly into `.vsvox` via:
+
+```bash
+python3 cli.py build-csg <spec.json> --out <dir> [--asset-id <id>] [--ref <img.png>] [--fit] [--project-colors] [--strip-outline auto|0|1] [--projection ortho|perspective] [--yaw 45.0] [--elev 42.8] [--fix-pose] [--sun-az <deg>] [--sun-el <deg>] [--art-scale <n>] [--target-size WxDxZ] [--preset armor] [--drop-floating]
+```
+
+REST: `POST /api/v2/csg/build`.
+
+## 1. Root & Part Fields
+
+Root spec fields:
+- `schema`: `"vscsg/1"` or `"vscsg/2"`
+- `asset_id`: safe ID matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`
+- `canonical_dz`: finite float in `(0, 16.0]` (default `1.0`)
+- `default_elev_deg`: float (default `42.8`)
+- `voxel_size`: optional finite float in `(0, 16.0]`
+- `palette`: optional array of hex colors (triggers Oklab palette lock)
+- `surface_patterns`: optional `true` or list (default when `true`: `["panel_seams", "rivet_trim", "bayer_weathering"]`), plus `surface_pattern_seed` (default `1`) and `surface_pattern_max_delta_l` (default `0.07`)
+- `parts[]`: non-empty array; at least one root part with `parent_id: null`
+- `sockets[]`: optional array referencing valid `parent_id`
+- `clips[]`: optional array of articulated frame clips
+
+Part fields (`parts[]`):
+- `id`: unique safe ID
+- `parent_id`: parent part `id` or `null` (cycles rejected by `csg_validate()`)
+- `attach_xyz`: `[x, y, z]` attachment point in parent local space
+- `pivot_xyz`: `[x, y, z]` local rotation pivot
+- `attach_mode`: `"free"` (default) or `"roof_locked"`
+- `base_yaw_deg`: float (default `0.0`)
+- `caster_layer_default`: `0` (ground, default) or `1` (elevated/aircraft)
+- `motion`: optional dict (e.g. `{"mode": "spin"|"sweep", "axis": "z", "speed_deg_s": 36.0, "sweep_deg": 75.0, "direction": 1|-1}`)
+- `recoil`: optional dict (e.g. `{"enabled": true, "distance_px": 2.0, "duration_ms": 160, "fire_mode": "simultaneous"|"alternate", "rpm": 120}`)
+- `ops[]`: non-empty array with at least one `"mode": "add"` op (or `kitbash_*` macro)
+
+## 2. `BODY_PLANS` Templates (`build_csg_from_body_plan`)
+
+| Plan Key | Structure & Rig | Default Motion / Recoil / Clips |
+| --- | --- | --- |
+| `biped_trooper` | Single root `body` using `smooth_blend` (`k: 1.4`) torso/head/mirrored capsule limbs, visor, team badge, rifle | `sockets`: `muzzle_0`; `clips`: `walk` (`fps: 8.0`, `shadow_stride: 2`, `hip_bob_z`, `leg_l/leg_r/arm_l/arm_r`) |
+| `quadruped_mech` | `legs` (root) -> `torso` (`roof_locked`) -> `gun` | `torso` sweep `45 deg`; `gun` recoil `simultaneous`; `clips`: `walk` (`leg_f_l/r`, `leg_b_l/r`) |
+| `tracked_hull` | `hull` (root, wedge glacis + mirrored treads) -> `turret` (`roof_locked`) -> `gun` | `turret` sweep `75 deg`; `gun` recoil `simultaneous`; `sockets`: `muzzle_0` |
+| `vtol_craft` | `fuselage` (root, `caster_layer_default: 1`) -> `rotor_l` & `rotor_r` (`caster_layer_default: 1`) | Counter-rotating spin `+/-720 deg/s`; `sockets`: `exhaust_l`, `exhaust_r` |
+| `turret_bunker` | `bunker` (root, concrete `material_id: 6`) -> `turret` (`roof_locked`) -> `gun` | `turret` sweep `90 deg`; twin tubes, recoil `alternate`; `sockets`: `muzzle_0` |
+
+Overrides supported by `build_csg_from_body_plan(plan_name, overrides)`: `asset_id`, `canonical_dz`, `default_elev_deg`, `palette`, `scale`, `primary_color`, `secondary_color`, `emissive_color`, `surface_patterns` (alias `patterns`), `surface_pattern_seed`, `surface_pattern_max_delta_l`.
+
+## 3. Core `ops[]` Primitives (`VALID_OP_TYPES`)
+
+Shared optional op fields: `mode` (`"add"` default | `"subtract"`), `color` (hex or `[r,g,b]`), `team` (`0..1`), `emissive` (`0..1`), `material_id` (`0..15`), `mirror_x` (`bool`), `bone` (`str`), `bone_pivot` (`[x,y,z]`), `tag` (`str`).
+
+| Op `type` | Required / Key Geometry Params | Notes |
+| --- | --- | --- |
+| `box` | `min: [x,y,z]`, `max: [x,y,z]` | Axis-aligned box (`min < max`, extent `<= 256`) |
+| `chamfer_box` | `min`, `max`, `chamfer_xy?`, `chamfer_z?`, `chamfer_z_bottom?` | Beveled armored block |
+| `wedge` | `min`, `max`, `slope_axis?` (`"+y"`, `"y"`, `"-y"`, `"+x"`, `"x"`, `"-x"`), `slope_bottom?` | Sloped glacis/nose; `slope_axis` defaults to `"+y"` |
+| `cylinder` | `center?`, `radius` (`> 0`), `height` (`> 0`), `axis?` (`"x"\|"y"\|"z"`, default `"z"`) | Solid cylinder |
+| `tube` | `p0: [x,y,z]`, `p1: [x,y,z]`, `radius` (`> 0`), `inner_radius?` | Barrel/pipe segment along `p0->p1` |
+| `capsule` | `p0: [x,y,z]`, `p1: [x,y,z]`, `radius` (`> 0`) | Rounded limb/strut along `p0->p1` |
+| `polygon_extrude` | `points_2d` (`>= 3` `[u,v]` verts), `t0`, `t1` (`t0 < t1`), `axis?` (`"x"\|"y"\|"z"`, default `"x"`) | Extruded 2D polygon |
+| `sphere` | `center?`, `radius` (scalar or `[rx,ry,rz]`) | Sphere primitive |
+| `ellipsoid` | `center?`, `radius` (`[rx,ry,rz]` or scalar) | Ellipsoid canopy/hull |
+| `voxel_list` | `voxels` (non-empty list of `[x,y,z]`, max `65536` entries) | Explicit sparse voxels |
+| `smooth_blend` | `k` (default `2.0`, `>= 0`), `children[]` (non-empty, >= 1 `"add"` child) | Smooth-min organic SDF blend. Allowed child types: `box`, `chamfer_box`, `cylinder`, `capsule`, `sphere`, `ellipsoid`, nested `smooth_blend` |
+
+Validation caps (`engine/csg_voxel.py`): `CSG_MAX_COORD = 512.0`, `CSG_MAX_EXTENT = 256.0`, `CSG_MAX_AXIS_VOXELS = 256`, `CSG_MAX_VOLUME_VOXELS = 16777216` (`256^3`), `CSG_MAX_VOXEL_SIZE = 16.0`, `CSG_MAX_VOXEL_LIST_LEN = 65536`, `MAX_OP_DEPTH = 32`.
+
+## 4. `kitbash_*` Macro Expansion (`engine/kitbash.py`)
+
+`expand_kitbash_macros()` deterministically expands these 6 macro types before validation and compilation:
+
+| Macro `type` | Key Parameters & Defaults | Expanded Output |
+| --- | --- | --- |
+| `kitbash_treads` | `x_offset` (`6.0`), `width` (`7.0`), `length` (`32.0`), `height` (`6.0`), `z0` (`0.0`), `y_center` (`0.0`), `color` (`#30363e`), `trim_color` (`#6e7682`), `armor_color` (`#9aa4b0`), `material_id` (`5`), `mirror_x` (`true`), `team` (`0.0`) | Rubber tread belt + front/rear sprockets + armored sponson |
+| `kitbash_turret_octa` | `width` (`14.0`), `depth` (`18.0`), `height` (`8.0`), `z0` (`0.0`), `y_offset` (`0.0`), `color` (`#aeb6be`), `accent_color` (`#56606c`), `team` (`0.0`), `material_id` (`1`) | Octagonal turret body + crown + cupola + rear bustle |
+| `kitbash_rotor_blades` | `radius` (`15.0`), `hub_radius` (`2.5`), `blade_width` (`2.0`), `z0` (`0.0`), `blades` (`4`), `color` (`#2c323a`), `tip_color` (`#ebbc2d`), `material_id` (`12`) | Hub + 2 or 4 blades with hazard tips (`material_id: 14`) |
+| `kitbash_biped_rig` | `hip_z` (`10.0`), `leg_x` (`4.0`), `leg_w` (`3.0`), `foot_len` (`6.0`), `color` (`#7e8c9a`), `pelvis_color` (`#566270`), `boot_color` (`#303640`), `team` (`0.35`) | Pelvis + mirrored `leg` bone limbs & boots (`bone_pivot: [leg_x, 0, hip_z]`) |
+| `kitbash_radar_dish` | `center` (`[0,0,0]`), `radius` (`6.0`), `mast_h` (`7.0`), `color` (`#ced6e0`), `accent_color` (`#48525e`) | Mast + chamfered dish + feed horn tube |
+| `kitbash_factory_bay` | `min` (`[-24,-20,0]`), `max` (`[24,20,28]`), `bay_width` (`w*0.42`), `bay_height` (`h*0.52`), `wall_color` (`#848c98`), `trim_color` (`#4c5460`), `hazard_color` (`#e8ba24`), `team` (`0.0`) | Plinth + factory core + recessed front bay subtract + hazard lintel (`material_id: 14`) |
+
+## 5. 4-Bit `material_id` LUT (`0..15`, `engine/materials.py`)
+
+| ID | Class | Rough | Spec | Metal | Fresnel | Preview Hex |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | Matte Armor | 0.82 | 0.15 | 0.05 | 0.04 | `#6b7280` |
+| 1 | Painted Steel | 0.58 | 0.35 | 0.25 | 0.08 | `#3b82f6` |
+| 2 | Brushed Metal | 0.38 | 0.65 | 0.78 | 0.18 | `#cbd5e1` |
+| 3 | Polished Chrome | 0.16 | 0.92 | 0.95 | 0.32 | `#f8fafc` |
+| 4 | Glass / Canopy | 0.12 | 0.90 | 0.10 | 0.55 | `#38bdf8` |
+| 5 | Rubber / Treads | 0.92 | 0.06 | 0.00 | 0.02 | `#1f2937` |
+| 6 | Concrete / Stone | 0.88 | 0.08 | 0.00 | 0.03 | `#9ca3af` |
+| 7 | Sand / Dirt | 0.94 | 0.04 | 0.00 | 0.02 | `#d6b27a` |
+| 8 | Foliage / Organic | 0.78 | 0.12 | 0.00 | 0.05 | `#22c55e` |
+| 9 | Wood / Crate | 0.80 | 0.14 | 0.00 | 0.04 | `#a16207` |
+| 10 | Wet / Gloss | 0.20 | 0.85 | 0.05 | 0.45 | `#0ea5e9` |
+| 11 | Ceramic / Composite | 0.42 | 0.52 | 0.12 | 0.14 | `#e2e8f0` |
+| 12 | Dark Gunmetal | 0.46 | 0.55 | 0.72 | 0.16 | `#475569` |
+| 13 | Copper / Brass | 0.34 | 0.72 | 0.88 | 0.22 | `#d97706` |
+| 14 | Hazard / Plastic | 0.45 | 0.42 | 0.05 | 0.10 | `#eab308` |
+| 15 | Energy / Emissive | 0.15 | 0.80 | 0.00 | 0.30 | `#a855f7` |
+
+Exact `@material` decoding uses only `MATERIAL_PREVIEW_COLORS` RGB matches or raw grayscale `R==G==B<=15` (no Euclidean nearest-color fallback).
+
+## 6. `clips[]`, `bones`, `sockets[]`, and `socket_deltas`
+
+- **Sockets:** `id`, `parent_id`, `kind` (`"muzzle"`, `"exhaust"`, `"light"`, `"custom"`), `local_offset_px: [x, y]`, `local_z_px`, `yaw_deg`, optional `fire_group`, `bone`, `bone_pivot`.
+- **Clips (`clips[]`):** `id` (or `name`), optional `part_id`, `fps` (`(0, 240]`, default `10.0`), `loop` (default `true`), `shadow_stride` (`1..64`, default `1`), `frame_count`/`count` (`1..64`), `start`, and `frames[]` (or `keyframes[]`, max `64` entries).
+- **Per-frame bone animation:**
+  - `hip_bob_z` (or `bob_xyz: [x, y, z]`): frame 0 baseline is normalized so `delta_xyz(frame 0) === (0, 0, 0)`; child parts of animated parents emit sparse `attach_deltas` (`part_idx`, `parent_frame_idx`, `delta_xyz`).
+  - `bones`: map of expanded bone name (e.g. `leg_l`, `leg_r`, `arm_l`, `arm_r` from `mirror_x: true` ops tagged with `"bone": "leg"`) to transform dicts (e.g. `{"rot_x": 26.0, "rot_z": 0.0}`).
+  - `socket_deltas`: either explicit per-frame `socket_deltas[socket_id]` (`delta_offset_px`, `delta_z_px`, `delta_yaw_deg`) or automatically derived from a socket's `bone` + `bone_pivot` transform for frames `>= 1`.
+
+See [SKILL.md](../SKILL.md) and [author_check_gates.md](./author_check_gates.md) for the closed-loop verification workflow.

@@ -1,0 +1,54 @@
+# VoxelStack Studio — Complete `cli.py` Command Map (22 Subcommands)
+
+Return to [SKILL.md](../SKILL.md). See also [verification_gates.md](./verification_gates.md).
+
+Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not invent flags or subcommands.
+
+## 1. Asset Authoring, Auditing & Refinement
+
+| Subcommand | Positional | Verified Flags | Purpose |
+| :--- | :--- | :--- | :--- |
+| `build-csg` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--ref`, `--fit`, `--project-colors`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset`, `--drop-floating` | Compile hierarchical `vscsg/1-2` JSON (+ optional `--ref` fit/de-light) to `.vsvox` + `.vsvox.json` |
+| `build-ply` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--preset`, `--drop-floating`, `--json` | Compile declarative `vsply/1` slice spec JSON to `.vsvox` + `.vsvox.json` |
+| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating` | Closed LLM check: build `.vsvox`, run `look-round` (`vsvox_ndotl`) + `validate-asset`, print compact JSON |
+| `look-round` | `source` | `--out` / `-o` (req), `--yaw`, `--elev`, `--asset-id` | Render 6-pass Look-Round strip (1x + 4x NEAREST) and 5-metric audit JSON |
+| `refine-ref` | `model_input` | `--ref` (req), `--out` / `-o` (req), `--asset-id`, `--split`, `--mirror-x`, `--max-carve`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset` | Refine `.glb`/`.obj`/`.vox`/`.vsvox` against a reference image (pose, carve, de-light, split) |
+| `validate-asset` | `vsvox_file` | `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--json` | Validate GPU budgets, 32px slab fit, 26-conn floating voxels, sockets & role invariants |
+
+## 2. Import & Round-Trip Conversion
+
+| Subcommand | Positional | Verified Flags | Purpose |
+| :--- | :--- | :--- | :--- |
+| `import-3d` | `bundle_dir` | `--out` / `-o`, `--preset` / `-p`, `--asset-id`, `--slices`, `--scale`, `--layout` (`auto_grid\|grid\|horizontal\|vertical`), `--padding`, `--normal-convention` (`opengl\|directx`), `--rounding`, `--symmetry` / `--no-symmetry`, `--faction-team` (`atc\|vid\|hfs`), `--maps`, `--zip`, `--no-runtime`, `--format` (`dual\|stack\|vsvox`), `--precompute-df` (`auto\|on\|off`) | Bake Sculta 3D GLB bundle (`model.glb` + locked views) |
+| `import-vox` | `vox_input` | `--out` / `-o` (req), `--asset-id`, `--preset`, `--format` (`vsvox\|dual\|stack`), `--precompute-df` (`on\|auto\|off`), `--sockets-json`, `--mirror-x`, `--no-runtime`, `--include-adapters` | Convert MagicaVoxel `.vox` file/dir into `.vsvox` + `.vsvox.json` |
+| `import-slices` | `input` | `--out` (req), `--asset-id`, `--part-id`, `--slice-size`, `--frames`, `--z-order` (`bottom-to-top\|top-to-bottom`), `--clips-json`, `--sockets-json`, `--ao-strength`, `--normal-sigma`, `--canonical-dz`, `--elev`, `--precompute-df` (`on\|off\|auto`), `--watch`, `--watch-once` | Compile `.aseprite`/`.ase`, Path A `metadata.json`, raw PNG strip, or named clips dir into `.vsvox` |
+| `export-aseprite` | `vsvox_file` | `-o` / `--out` (req) | Losslessly export `.vsvox` into multi-part/animated `.aseprite` with `@meta` |
+
+## 3. 2D, Path A, Terrain & Standalone Web Export
+
+| Subcommand | Positional | Verified Flags | Purpose |
+| :--- | :--- | :--- | :--- |
+| `export-spritesheet` | `vsvox_file` | `--out` / `-o` (req), `--dirs`, `--shadow` (`projected\|oval\|none`), `--outline` (`0\|1\|2`), `--maps`, `--godot-res-dir`, `--asset-id` | Export multi-direction spritesheet + Godot 4 `SpriteFrames` `.tres` |
+| `export-path-a` | `vsvox_file` | `--out` / `-o` (req), `--scale`, `--scale2x-sizes`, `--asset-id`, `--no-dedup` | Export articulated `.vsvox` to unflattened Path A slice atlases + `metadata.json` |
+| `export-tileset` | *(none)* | `--biome` (req), `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--angles` (`1\|4`), `--maps`, `--seed`, `--godot-res-dir`, `--name` | Export voxel-baked 2D biome tileset + Godot 4.4 `TileSet` `.tres` + companion maps |
+| `export-map-2d` | `map_file` | `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--seed`, `--godot-res-dir` | Convert `vsmap/1` JSON into Godot 4.4 stacked `TileMapLayer` `.tscn` + tileset |
+| `export-terrain-2d` | `map_file` | `--out` / `-o` (req), `--yaw-deg`, `--pitch-deg`, `--pixel-scale`, `--state-json`, `--godot-res-dir`, `--scripts-res-dir`, `--no-bundle-scripts` | Export `vsmap/1` JSON into portable Godot 4.4 `VoxelTerrainCanvas2D` (Track B) bundle |
+| `export-single-html` | `vsvox_file` | `--out` / `-o` (req), `--title`, `--mode` (`webgl2\|canvas2d`), `--steps` | Export `.vsvox` to zero-CORS self-contained HTML viewer (`window.VoxelViewer`) |
+
+## 4. Maps, Rosters, Simulation, SDK & Docs
+
+| Subcommand | Positional | Verified Flags | Purpose |
+| :--- | :--- | :--- | :--- |
+| `generate-map` | *(none)* | `--biome`, `--players`, `--seed`, `--name`, `--grid`, `--cell-size`, `--splat-size`, `--out` / `-o` (req), `--json` | Generate deterministic Q22.10 multi-biome RTS map (`vsmap/1`) |
+| `validate-map` | `map_file` | `--json` | Validate `vsmap/1` RFC-1950 bounds, 2-layer Q10-FIM reachability & symmetry |
+| `build-roster` | `manifest` | `--out` / `-o`, `--force`, `--json` | Build, validate & dual-atlas LRU audit a multi-faction `vsroster/1` roster |
+| `sim-probe` | *(none)* | `--factions`, `--ticks`, `--map`, `--seed`, `--godot`, `--json` | Run deterministic headless Godot skirmish balance probe and emit JSON |
+| `install-sdk` | *(none)* | `--out` / `-o` (req), `--clean`, `--with-template`, `--with-2d-template` | Install Path B SDK + sibling `sprite_stack_2d/` (+ optional RTS/2D starter templates) |
+| `doc-route` | `topic` (opt) | `--list`, `--schema-json` | Read-only targeted documentation & JSON schema router (13 topics) |
+
+## 5. Legacy Root Bake Mode (Not a Subcommand)
+
+When invoked without a subcommand name, `cli.py` accepts root sprite-sheet baking flags:
+
+- Modes (mutually exclusive): `--input` / `-i`, `--batch-dir` / `-b`, `--list-presets`, `--version`
+- Common options: `--out` / `-o`, `--preset` / `-p`, `--asset-id`, `--project`, `--projects-dir`, `--no-overrides`, `--slices`, `--scale`, `--layout`, `--padding`, `--normal-convention`, `--rounding`, `--symmetry`, `--photo-hull` / `--no-photo-hull`, `--photo-hull-strength`, `--auto-align-fb`, `--format` (`dual\|stack\|vsvox`), `--precompute-df` (`auto\|on\|off`), `--auto-split` (`defense_turret\|heli_rotors\|warship_guns`), `--faction-team` (`atc\|vid\|hfs`), `--clean-bg`, `--maps`, `--zip`, `--json-summary`

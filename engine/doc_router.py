@@ -19,6 +19,7 @@ DOC_ROUTE_DESCRIPTIONS: dict[str, str] = {
     "tilemap": "Alias for 'tileset' (export-tileset & export-map-2d)",
     "skill": "Official 2D Sprite-Stacking Craft SKILL.md",
     "stacking": "Alias for 'skill' (SKILL.md)",
+    "skills": "Alias for 'skill' (5-skill Agent Skills Suite & npx installer)",
 }
 
 DOC_ROUTE_TOPICS: tuple[str, ...] = tuple(DOC_ROUTE_DESCRIPTIONS.keys())
@@ -254,6 +255,38 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
                 "rotation": "360°",
             },
         }
+    if t in ("skill", "stacking", "skills"):
+        return {
+            "topic": "skill",
+            "aliases": ["stacking", "skills"],
+            "skills": [
+                {
+                    "name": "voxelstack-studio",
+                    "purpose": "Studio quick-start onboarding, 2D vs 3D track router, CLI map & verification gates",
+                },
+                {
+                    "name": "voxelstack-sprite-stacking",
+                    "purpose": "Asset authoring & QA for .vsvox, vscsg/2, vsply/1, .aseprite, author-check & Path A slices",
+                },
+                {
+                    "name": "voxelstack-2d-engine",
+                    "purpose": "Unified 2D engine: SpriteStack2D, SpriteStackBatch2D, VoxelTerrainCanvas2D & vst2d/1",
+                },
+                {
+                    "name": "voxelstack-godot-path-b",
+                    "purpose": "Godot 4 Path B 3D runtime (VoxelViewportRig, VFX) & deterministic RTS Lockstep",
+                },
+                {
+                    "name": "voxelstack-maps-rosters-web",
+                    "purpose": "vsmap/1 maps, vsroster/1 faction rosters, REST API v2, WebGL2 editor & single-HTML export",
+                },
+            ],
+            "install": [
+                "npx skills add NaJiKuN/sprite-stack-studio",
+                "npx github:NaJiKuN/sprite-stack-studio install",
+                "npx voxelstack-skills install",
+            ],
+        }
     return {"topic": t, "description": DOC_ROUTE_DESCRIPTIONS[t]}
 
 
@@ -273,7 +306,7 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
     source = ""
     text = ""
 
-    if t in ("skill", "stacking"):
+    if t in ("skill", "stacking", "skills"):
         source = "skills/voxelstack-sprite-stacking/SKILL.md"
         if not skill_doc.is_file():
             raise FileNotFoundError(f"Documentation file not found: {skill_doc}")
@@ -281,6 +314,17 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
             text = skill_doc.read_text(encoding="utf-8").strip()
         except UnicodeDecodeError as exc:
             raise ValueError(f"Documentation file is not valid UTF-8: {skill_doc}: {exc}") from exc
+        footer_lines = [
+            "",
+            "---",
+            "",
+            "## VoxelStack Studio Agent Skills Suite (5 Skills)",
+            *[f"- `{entry['name']}` — {entry['purpose']}" for entry in schema_obj["skills"]],
+            "",
+            "Install commands:",
+            *[f"- `{cmd}`" for cmd in schema_obj["install"]],
+        ]
+        text = text + "\n" + "\n".join(footer_lines)
     elif t == "ply":
         source = "dynamic:engine.ply_dsl"
         lines = [
