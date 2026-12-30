@@ -31,6 +31,28 @@ const PYR_B1: int = 8
 const PYR_B2: int = 4 # 4 L1 blocks = 32 cells
 const PYR_MARGIN: float = 0.05
 
+# v1.6.4 W1: Enhanced water defaults (single source of truth for exports, export omission, & import reset)
+const DEFAULT_WATER_ENHANCED: bool = false
+const DEFAULT_WATER_LAYERS_MASK: int = 63
+const DEFAULT_WATER_QUANTIZE_LEVELS: float = 8.0
+const DEFAULT_CAUSTICS_STRENGTH: float = 0.32
+const DEFAULT_RIPPLE_STRENGTH: float = 0.55
+const DEFAULT_SHORE_FOAM_RINGS: float = 3.0
+const DEFAULT_BED_REFRACTION_STRENGTH: float = 0.45
+const DEFAULT_WATER_WAVE_AMP: float = 0.45
+const DEFAULT_WAKE_TRAIL_BUDGET: int = 64
+const WATER_STATE_KEYS: PackedStringArray = [
+	"enhanced",
+	"layers_mask",
+	"quantize_levels",
+	"caustics_strength",
+	"ripple_strength",
+	"shore_foam_rings",
+	"bed_refraction_strength",
+	"wave_amp",
+	"trail_budget",
+]
+
 const BIOME_PRESETS: Dictionary = {
 	"temperate": {
 		"c0": Vector3(0.32, 0.46, 0.24),
@@ -169,6 +191,63 @@ const BIOME_PRESETS: Dictionary = {
 		use_height_pyramid = value
 		_sync_pyramid_uniforms()
 		_request_redraw()
+
+@export_group("Enhanced Water (v1.6.4)")
+@export var water_enhanced: bool = DEFAULT_WATER_ENHANCED:
+	set(value):
+		water_enhanced = value
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(0, 63, 1) var water_layers_mask: int = DEFAULT_WATER_LAYERS_MASK:
+	set(value):
+		water_layers_mask = clampi(value, 0, 63)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 16.0, 1.0) var water_quantize_levels: float = DEFAULT_WATER_QUANTIZE_LEVELS:
+	set(value):
+		water_quantize_levels = clampf(value if is_finite(value) else DEFAULT_WATER_QUANTIZE_LEVELS, 0.0, 16.0)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 1.0, 0.02) var caustics_strength: float = DEFAULT_CAUSTICS_STRENGTH:
+	set(value):
+		caustics_strength = clampf(value if is_finite(value) else DEFAULT_CAUSTICS_STRENGTH, 0.0, 1.0)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 1.0, 0.02) var ripple_strength: float = DEFAULT_RIPPLE_STRENGTH:
+	set(value):
+		ripple_strength = clampf(value if is_finite(value) else DEFAULT_RIPPLE_STRENGTH, 0.0, 1.0)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 6.0, 0.5) var shore_foam_rings: float = DEFAULT_SHORE_FOAM_RINGS:
+	set(value):
+		shore_foam_rings = clampf(value if is_finite(value) else DEFAULT_SHORE_FOAM_RINGS, 0.0, 6.0)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 1.0, 0.02) var bed_refraction_strength: float = DEFAULT_BED_REFRACTION_STRENGTH:
+	set(value):
+		bed_refraction_strength = clampf(value if is_finite(value) else DEFAULT_BED_REFRACTION_STRENGTH, 0.0, 1.0)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 3.0, 0.05) var water_wave_amp: float = DEFAULT_WATER_WAVE_AMP:
+	set(value):
+		water_wave_amp = clampf(value if is_finite(value) else DEFAULT_WATER_WAVE_AMP, 0.0, 3.0)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_range(20, 128, 1) var wake_trail_budget: int = DEFAULT_WAKE_TRAIL_BUDGET:
+	set(value):
+		wake_trail_budget = clampi(value, 20, 128)
+		_sync_water_uniforms()
+		_request_redraw()
+
+@export_group("")
 
 # Map state (CPU source of truth)
 var _loaded: bool = false
@@ -322,6 +401,7 @@ func _ensure_material() -> void:
 		material = _material
 		_push_point_lights_to_material()
 		_push_rings_to_material()
+		_sync_water_uniforms()
 	elif material != _material:
 		material = _material
 
@@ -567,6 +647,61 @@ func _sync_lighting_uniforms() -> void:
 	_material.set_shader_parameter("animate_water", animate_water)
 	_material.set_shader_parameter("time_sec", _time_sec)
 	_push_point_lights_to_material()
+
+
+func _sync_water_uniforms() -> void:
+	if _material == null:
+		return
+	_material.set_shader_parameter("water_enhanced", water_enhanced)
+	_material.set_shader_parameter("water_layers_mask", clampi(water_layers_mask, 0, 63))
+	_material.set_shader_parameter("water_quantize_levels", clampf(water_quantize_levels, 0.0, 16.0))
+	_material.set_shader_parameter("caustics_strength", clampf(caustics_strength, 0.0, 1.0))
+	_material.set_shader_parameter("ripple_strength", clampf(ripple_strength, 0.0, 1.0))
+	_material.set_shader_parameter("shore_foam_rings", clampf(shore_foam_rings, 0.0, 6.0))
+	_material.set_shader_parameter("bed_refraction_strength", clampf(bed_refraction_strength, 0.0, 1.0))
+	_material.set_shader_parameter("water_wave_amp", clampf(water_wave_amp, 0.0, 3.0))
+
+
+func _reset_water_defaults() -> void:
+	water_enhanced = DEFAULT_WATER_ENHANCED
+	water_layers_mask = DEFAULT_WATER_LAYERS_MASK
+	water_quantize_levels = DEFAULT_WATER_QUANTIZE_LEVELS
+	caustics_strength = DEFAULT_CAUSTICS_STRENGTH
+	ripple_strength = DEFAULT_RIPPLE_STRENGTH
+	shore_foam_rings = DEFAULT_SHORE_FOAM_RINGS
+	bed_refraction_strength = DEFAULT_BED_REFRACTION_STRENGTH
+	water_wave_amp = DEFAULT_WATER_WAVE_AMP
+	wake_trail_budget = DEFAULT_WAKE_TRAIL_BUDGET
+
+
+func _is_water_default() -> bool:
+	return (
+		water_enhanced == DEFAULT_WATER_ENHANCED
+		and water_layers_mask == DEFAULT_WATER_LAYERS_MASK
+		and is_equal_approx(water_quantize_levels, DEFAULT_WATER_QUANTIZE_LEVELS)
+		and is_equal_approx(caustics_strength, DEFAULT_CAUSTICS_STRENGTH)
+		and is_equal_approx(ripple_strength, DEFAULT_RIPPLE_STRENGTH)
+		and is_equal_approx(shore_foam_rings, DEFAULT_SHORE_FOAM_RINGS)
+		and is_equal_approx(bed_refraction_strength, DEFAULT_BED_REFRACTION_STRENGTH)
+		and is_equal_approx(water_wave_amp, DEFAULT_WATER_WAVE_AMP)
+		and wake_trail_budget == DEFAULT_WAKE_TRAIL_BUDGET
+	)
+
+
+## Deterministic 3-harmonic wave elevation matching shader eval_water_wave_z verbatim.
+static func compute_water_wave_offset(world_xy: Vector2, time_sec: float, amp: float) -> float:
+	if not is_finite(amp) or amp <= 1e-5 or not is_finite(world_xy.x) or not is_finite(world_xy.y) or not is_finite(time_sec):
+		return 0.0
+	var w1: float = sin(world_xy.x * 0.095 + world_xy.y * 0.055 - time_sec * 1.65) * 0.52
+	var w2: float = sin(-world_xy.x * 0.060 + world_xy.y * 0.130 + time_sec * 1.20) * 0.31
+	var w3: float = cos(world_xy.x * 0.175 - world_xy.y * 0.115 - time_sec * 2.35) * 0.17
+	return (w1 + w2 + w3) * amp
+
+
+## Sample water surface world Z at world_xy and time_sec (negative uses current terrain time).
+func sample_water_wave_z(world_xy: Vector2, time_sec: float = -1.0) -> float:
+	var t: float = (_time_sec if animate_water else 0.0) if time_sec < 0.0 else time_sec
+	return _water_level_z + compute_water_wave_offset(world_xy, t, water_wave_amp)
 
 
 func _sync_biome_uniforms(bcols: Dictionary = {}) -> void:
@@ -1107,6 +1242,7 @@ func clear_tactical_rings() -> void:
 func _sync_all_uniforms() -> void:
 	_sync_camera_uniforms()
 	_sync_lighting_uniforms()
+	_sync_water_uniforms()
 	if _loaded:
 		_sync_grid_uniforms()
 	else:
@@ -1326,6 +1462,7 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	_sync_grid_uniforms()
 	_sync_biome_uniforms(_biome_colors)
 	_sync_lighting_uniforms()
+	_sync_water_uniforms()
 	_sync_camera_uniforms()
 	_request_redraw()
 	return {
@@ -1690,6 +1827,7 @@ func compute_unit_occlusion(world_vs: Vector3, unit_height_vox: float = 12.0) ->
 func get_terrain_shader_binding() -> Dictionary:
 	var t_scale: float = get_global_transform().x.length() if is_inside_tree() else absf(scale.x)
 	var t_ps: float = maxf(0.001, pixel_scale * maxf(0.001, t_scale))
+	var preset: Dictionary = BIOME_PRESETS.get(_biome, BIOME_PRESETS["temperate"])
 	return {
 		"enabled": _loaded and _height_wet_tex != null,
 		"heights_wet_tex": _height_wet_tex,
@@ -1708,6 +1846,10 @@ func get_terrain_shader_binding() -> Dictionary:
 		"xray_color": Color(0.35, 0.78, 1.0, 1.0),
 		"conforming_shadows": true,
 		"terrain_pixel_scale": t_ps,
+		"water_time_sec": _time_sec if animate_water else 0.0,
+		"water_wave_amp": water_wave_amp,
+		"water_enhanced": water_enhanced,
+		"water_shallow_rgb": preset["water_shallow"],
 	}
 
 
@@ -1965,6 +2107,18 @@ func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
 		out["tactical"] = {
 			"fow_enabled": _fow_enabled,
 			"rings": _tactical_rings.duplicate(true),
+		}
+	if not _is_water_default():
+		out["water"] = {
+			"enhanced": water_enhanced,
+			"layers_mask": water_layers_mask,
+			"quantize_levels": water_quantize_levels,
+			"caustics_strength": caustics_strength,
+			"ripple_strength": ripple_strength,
+			"shore_foam_rings": shore_foam_rings,
+			"bed_refraction_strength": bed_refraction_strength,
+			"wave_amp": water_wave_amp,
+			"trail_budget": wake_trail_budget,
 		}
 	return out
 
@@ -2292,6 +2446,94 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 				validated_rings.append(rg_check["dict"])
 		has_tactical = true
 
+	var has_water: bool = false
+	var w_enhanced: bool = DEFAULT_WATER_ENHANCED
+	var w_layers_mask: int = DEFAULT_WATER_LAYERS_MASK
+	var w_quantize_levels: float = DEFAULT_WATER_QUANTIZE_LEVELS
+	var w_caustics_strength: float = DEFAULT_CAUSTICS_STRENGTH
+	var w_ripple_strength: float = DEFAULT_RIPPLE_STRENGTH
+	var w_shore_foam_rings: float = DEFAULT_SHORE_FOAM_RINGS
+	var w_bed_refraction_strength: float = DEFAULT_BED_REFRACTION_STRENGTH
+	var w_wave_amp: float = DEFAULT_WATER_WAVE_AMP
+	var w_trail_budget: int = DEFAULT_WAKE_TRAIL_BUDGET
+	if state.has("water"):
+		var wat_v: Variant = state["water"]
+		if typeof(wat_v) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "water must be a dictionary"}
+		var wd: Dictionary = wat_v as Dictionary
+		for wk in wd.keys():
+			if typeof(wk) != TYPE_STRING or not WATER_STATE_KEYS.has(wk as String):
+				return {"ok": false, "error": "water contains unknown key: %s" % str(wk)}
+		if wd.has("enhanced"):
+			if typeof(wd["enhanced"]) != TYPE_BOOL:
+				return {"ok": false, "error": "water.enhanced must be a boolean"}
+			w_enhanced = wd["enhanced"] as bool
+		if wd.has("layers_mask"):
+			var lm_v: Variant = wd["layers_mask"]
+			if not _is_finite_num(lm_v):
+				return {"ok": false, "error": "water.layers_mask must be an integer in [0..63]"}
+			var lmf: float = float(lm_v)
+			if floor(lmf) != lmf or lmf < 0.0 or lmf > 63.0:
+				return {"ok": false, "error": "water.layers_mask must be an integer in [0..63]"}
+			w_layers_mask = int(lmf)
+		if wd.has("quantize_levels"):
+			var ql_v: Variant = wd["quantize_levels"]
+			if not _is_finite_num(ql_v):
+				return {"ok": false, "error": "water.quantize_levels must be a finite number"}
+			var qlf: float = float(ql_v)
+			if qlf < 0.0 or qlf > 16.0:
+				return {"ok": false, "error": "water.quantize_levels out of range [0.0..16.0]"}
+			w_quantize_levels = qlf
+		if wd.has("caustics_strength"):
+			var cs_v: Variant = wd["caustics_strength"]
+			if not _is_finite_num(cs_v):
+				return {"ok": false, "error": "water.caustics_strength must be a finite number"}
+			var csf: float = float(cs_v)
+			if csf < 0.0 or csf > 1.0:
+				return {"ok": false, "error": "water.caustics_strength out of range [0.0..1.0]"}
+			w_caustics_strength = csf
+		if wd.has("ripple_strength"):
+			var rs_v: Variant = wd["ripple_strength"]
+			if not _is_finite_num(rs_v):
+				return {"ok": false, "error": "water.ripple_strength must be a finite number"}
+			var rsf: float = float(rs_v)
+			if rsf < 0.0 or rsf > 1.0:
+				return {"ok": false, "error": "water.ripple_strength out of range [0.0..1.0]"}
+			w_ripple_strength = rsf
+		if wd.has("shore_foam_rings"):
+			var sf_v: Variant = wd["shore_foam_rings"]
+			if not _is_finite_num(sf_v):
+				return {"ok": false, "error": "water.shore_foam_rings must be a finite number"}
+			var sff: float = float(sf_v)
+			if sff < 0.0 or sff > 6.0:
+				return {"ok": false, "error": "water.shore_foam_rings out of range [0.0..6.0]"}
+			w_shore_foam_rings = sff
+		if wd.has("bed_refraction_strength"):
+			var br_v: Variant = wd["bed_refraction_strength"]
+			if not _is_finite_num(br_v):
+				return {"ok": false, "error": "water.bed_refraction_strength must be a finite number"}
+			var brf: float = float(br_v)
+			if brf < 0.0 or brf > 1.0:
+				return {"ok": false, "error": "water.bed_refraction_strength out of range [0.0..1.0]"}
+			w_bed_refraction_strength = brf
+		if wd.has("wave_amp"):
+			var wa_v: Variant = wd["wave_amp"]
+			if not _is_finite_num(wa_v):
+				return {"ok": false, "error": "water.wave_amp must be a finite number"}
+			var waf: float = float(wa_v)
+			if waf < 0.0 or waf > 3.0:
+				return {"ok": false, "error": "water.wave_amp out of range [0.0..3.0]"}
+			w_wave_amp = waf
+		if wd.has("trail_budget"):
+			var tb_v: Variant = wd["trail_budget"]
+			if not _is_finite_num(tb_v):
+				return {"ok": false, "error": "water.trail_budget must be an integer in [20..128]"}
+			var tbf: float = float(tb_v)
+			if floor(tbf) != tbf or tbf < 20.0 or tbf > 128.0:
+				return {"ok": false, "error": "water.trail_budget must be an integer in [20..128]"}
+			w_trail_budget = int(tbf)
+		has_water = true
+
 	var resolved_map_path: String = ""
 	if not map_path_val.is_empty():
 		var is_abs: bool = (
@@ -2366,6 +2608,9 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 			_material.set_shader_parameter("z_min_vox", _z_min_vox)
 			_material.set_shader_parameter("z_max_vox", _z_max_vox)
 
+	if not has_water:
+		_reset_water_defaults()
+
 	# --- Phase 3: Apply state overrides, sync uniforms, replay craters ---
 	if has_biome:
 		if biome_val != _biome:
@@ -2412,6 +2657,17 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 	elif not reloaded_map:
 		set_fow_enabled(false)
 		clear_tactical_rings()
+
+	if has_water:
+		water_enhanced = w_enhanced
+		water_layers_mask = w_layers_mask
+		water_quantize_levels = w_quantize_levels
+		caustics_strength = w_caustics_strength
+		ripple_strength = w_ripple_strength
+		shore_foam_rings = w_shore_foam_rings
+		bed_refraction_strength = w_bed_refraction_strength
+		water_wave_amp = w_wave_amp
+		wake_trail_budget = w_trail_budget
 
 	_sync_all_uniforms()
 	_request_redraw()
