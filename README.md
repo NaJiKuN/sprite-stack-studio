@@ -6,7 +6,7 @@
 
 *Author once in 4-View, `.aseprite`, `.vox`, `.glb`, `vscsg/2`, or `vsply/1` — ship crisp pixel-locked `2D` worlds (`1 DC`, `<= 256 KB` VRAM) or full `6-DOF` Godot 4 RD Compute `3D` RTS battlefields (`CombatDC <= 18`, pure-`int64` Lockstep) with built-in AI Agent Skills.*
 
-[![Version](https://img.shields.io/badge/version-v1.6.2-2ea44f?style=flat-square)](VERSION)
+[![Version](https://img.shields.io/badge/version-v1.6.3-2ea44f?style=flat-square)](VERSION)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-ff6b35?style=flat-square)](https://najikun.github.io/sprite-stack-studio/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Godot 4.3+ / 4.4+](https://img.shields.io/badge/Godot-4.3%2B%20%2F%204.4%2B-478cbf?style=flat-square)](adapters/godot/README_GODOT4.md)
@@ -45,7 +45,7 @@ Building crisp, pixel-aligned 2.5D/3D voxel games and RTS battlefields usually f
 
 - **Dual-Mode Rendering from One Source:** Export the same voxel asset to **Path A** (ultra-light 2D sprite-stacking & unified 2D canvas terrain) or **Path B** (compact binary `.vsvox` volumes rendered by 10 GLSL 450 RD Compute shaders with LRU impostors and 6-DOF ray-marching).
 - **Zero Engine Lock-In & Drop-In SDK:** Ship directly into any Godot 4.3+/4.4+ project via `cli.py install-sdk`, run in any browser with the zero-framework WebGL2 / Canvas2D runtimes, or share zero-CORS standalone `.html` turntables.
-- **Deterministic & Hardware-Budgeted:** Hard-capped draw calls (`1 DC` 2D terrain, `<= 18` 3D combat DCs, `<= 4` strategic zoom DCs), pure-`int64` `Q10` lockstep simulation across `20/60/144 Hz`, and `239` automated Python + `34` Node.js + `G1–G29` Godot Vulkan gates.
+- **Deterministic & Hardware-Budgeted:** Hard-capped draw calls (`1 DC` 2D terrain, `<= 18` 3D combat DCs, `<= 4` strategic zoom DCs), pure-`int64` `Q10` lockstep simulation across `20/60/144 Hz`, and `261` automated Python + `34` Node.js + `G1–G29` Godot Vulkan gates.
 - **AI-Native by Design:** Ships with a `143`-line frozen SDK contract (`LLM_CONTRACT.md`), closed-loop visual QA (`author-check`, `look-round`), machine-routable docs (`doc-route`), and `5` progressive-disclosure Agent Skills installable via `npx`.
 
 ---
@@ -176,6 +176,9 @@ npx voxelstack-skills install --agent claude --scope project
   - `ST-AN` structure-tensor anisotropic normals (`0.0000°` flat cube error, `0` zebra striping on `2:1` slopes), exact `3D` Chebyshev $L_\infty$ distance fields, and opt-in convex-staircase AO guard `compute_voxel_ao(..., tangent_plane_guard=True)`.
   - **Blender `.vsvox` / Path A Bridge (`adapters/blender/export_vsvox_from_blender.py`):** Mesh-to-voxel export reusing `mesh_voxelizer` with smallest-island surface coloring, hierarchy/sockets/clips, and optional Path A export.
   - **G5 Multi-Cue Visual Diff (`cli.py look-round --ref`, `author-check --ref`):** Structural rig audits, `Look-Round` 6-pass angle audits (`28°` / `42.8°`), `author-check` (`<= 40`-line JSON), role-budget `validate-asset`, plus Internal Sobel F1 + HSV color bands + convex hull IoU (`multi_cue_diff.json`).
+- **Infantry Rig, `2-Bone Analytic IK` & Safe AST Clips (`v1.6.3`, `engine/rig_kinematics.py`, `engine/csg_voxel.py`):** Hierarchical `bones` (`parent`, `pivot`, `inherit_rot`, auto `_l`/`_r` mirror), length-clamped `2-Bone Analytic IK` (`start`/`target`/`lengths`/`pole`/`joint`/`end`), zero-`eval` `ast.parse` cyclic `channels` + Pose-to-Pose `keys[]` (`tween`, `ease`, `duration_ms`, `events`), and `snap_voxel_bob: true`.
+- **Organic SDF Primitives & `<= 80`-Line Infantry Kits (`v1.6.3`, `engine/spec_kits.py`):** `revolve` (`angle_range`), tapered `spline_tube`, `shell`, `chamfer`/`groove` `smooth_blend`, plus `extends`/`remove`/`use` with `infantry_humanoid` (`6` clips) and `6` modular infantry kits (`sculpted_head`, `combat_helmet`, `assault_rifle`, `shoulder_pauldron`, `tactical_cloak`, `field_backpack`).
+- **Infantry Motion QA & LLM Iteration Flags (`v1.6.3`, `engine/motion_qa.py`):** `ground_speed` (`vox_per_s`, `px_per_s`, `uneven`), A-B-A `boil` (excluding `emissive`), `review.keep` + `hidden` occlusion audit, Aseprite JSON/`.tres`/sidecar `events` + `durations_ms` in `export-spritesheet`, and `--arcs`, `--focus`, `--changes` on `look-round` / `author-check`.
 
 ### 2. Unified 2D Voxel-Like Engine (`Path A+ / Turbo` + `Track A` & `Track B`)
 - **High-Throughput 2D Units (`addons/sprite_stack_2d/`):**
@@ -307,7 +310,7 @@ VoxelStack Studio ships `5` self-contained, progressive-disclosure Agent Skills 
 | Skill | Focus & Trigger Scope | `SKILL.md` | References |
 | :--- | :--- | :---: | :--- |
 | [`voxelstack-studio`](skills/voxelstack-studio/SKILL.md) | Onboarding, 2D vs Path B 3D architecture router, `22` CLI subcommands, `13` `doc-route` topics | `102` lines | `cli_command_map.md`, `verification_gates.md` |
-| [`voxelstack-sprite-stacking`](skills/voxelstack-sprite-stacking/SKILL.md) | `vscsg/2`, `vsply/1`, `author-check`, `export-path-a`, `import-slices`, `.aseprite`, craft invariants | `92` lines | `vscsg2_reference.md`, `vsply1_reference.md`, `author_check_gates.md` |
+| [`voxelstack-sprite-stacking`](skills/voxelstack-sprite-stacking/SKILL.md) | `vscsg/2`, `vsply/1`, `author-check`, `export-path-a`, `import-slices`, `.aseprite`, craft invariants | `93` lines | `vscsg2_reference.md`, `vsply1_reference.md`, `author_check_gates.md` |
 | [`voxelstack-2d-engine`](skills/voxelstack-2d-engine/SKILL.md) | `SpriteStack2D`, `SpriteStackBatch2D`, `SpriteStackAngleCache2D`, `VoxelTerrainCanvas2D`, `vst2d/1`, `template_2d/` | `73` lines | `unified_2d_api.md`, `vst2d_and_export.md` |
 | [`voxelstack-godot-path-b`](skills/voxelstack-godot-path-b/SKILL.md) | `VoxelViewportRig`, `VoxelWorldBatch3D`, `HeightMapTerrain`, `VoxelVfxDirector`, `rts_template/`, `VSRS v2` / `.vsrj` | `75` lines | `path_b_runtime_and_vfx.md`, `rts_lockstep_and_factions.md` |
 | [`voxelstack-maps-rosters-web`](skills/voxelstack-maps-rosters-web/SKILL.md) | `vsmap/1`, `vsroster/1`, `/api/v2/*` routers & security limits, `track_b_editor_gl.js`, `window.VoxelViewer` | `78` lines | `rest_api_v2.md`, `maps_rosters_webgl2.md` |
@@ -320,9 +323,9 @@ VoxelStack Studio ships `5` self-contained, progressive-disclosure Agent Skills 
 
 ## Verification & Engineering Benchmarks
 
-| Metric / Gate | Enforced Bar | Measured (`v1.6.2`) |
+| Metric / Gate | Enforced Bar | Measured (`v1.6.3`) |
 | :--- | :---: | :---: |
-| Python Unit, API, Pipeline & Anti-Drift Suites | `0` failures · `0 ResourceWarning` | **`239 / 239` PASS** |
+| Python Unit, API, Pipeline & Anti-Drift Suites | `0` failures · `0 ResourceWarning` | **`261 / 261` PASS** |
 | Node.js Math, WebGL2 Deform & Skills CLI (`node --test`) | `0` failures · `0` external deps | **`34 / 34` PASS** (`14` CLI + `13` Math + `7` `v1.6.2`) |
 | Frontend & Runtime JS Syntax + `sw.js` Cache | `22/22` `node --check` · `32` `SHELL_URLS` | **`22 / 22` PASS** (`voxelstack-shell-v279`) |
 | Godot 4.4.1 Modular Gates (`G1–G29`, Headless + Live Vulkan) | `10/10` RD GLSL 450 · `0` leaked RIDs | **PASS** (`orphans_delta = 0`) |
@@ -334,7 +337,7 @@ VoxelStack Studio ships `5` self-contained, progressive-disclosure Agent Skills 
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Full Python test & Anti-Drift suite (239 tests, 0 ResourceWarning)
+# 1. Full Python test & Anti-Drift suite (261 tests, 0 ResourceWarning)
 python3 -W default -m unittest discover -s tests -p "test_*.py"
 
 # 2. Node.js WebGL2 deform, Skills CLI & math tests (34 tests) + JS syntax (22 scripts) + npm pack
@@ -358,13 +361,13 @@ python3 cli.py sim-probe --factions vanguard,synapse,nomad --ticks 120 --json
 
 ```text
 sprite_stack_studio/
-├── VERSION, LICENSE, package.json      # v1.6.2 single source of truth, MIT License, zero-dep npm package
+├── VERSION, LICENSE, package.json      # v1.6.3 single source of truth, MIT License, zero-dep npm package
 ├── .agents/skills.json                 # Antigravity zero-duplication skill discovery -> skills/
 ├── .claude-plugin/                     # Claude Code plugin & marketplace manifests (voxelstack-skills)
 ├── bin/voxelstack-skills.mjs           # Zero-dependency npx skills installer (8 agents + 5 safety guards)
 ├── cli.py                              # Headless CLI (22 subcommands: build, import, export, QA, sim-probe, doc-route)
 ├── server.py & server_routers/         # FastAPI Web Studio backend & modular /api/v2/* routers (16 MiB caps)
-├── engine/                             # Pure-Python compilers (.vsvox, vscsg/2, vsply/1, .aseprite, vsmap/1, vsroster/1, ST-AN, Track A/B, HTML)
+├── engine/                             # Pure-Python compilers (.vsvox, vscsg/2, rig/IK, spec_kits, motion_qa, vsply/1, .aseprite, vsmap/1, vsroster/1, ST-AN, Track A/B, HTML)
 ├── frontend/ & runtime/                # Zero-framework WebGL2 Studio (sw.js v279), Track B editor & standalone runtimes
 ├── skills/                             # 5 progressive-disclosure AI Agent Skills (<= 140 lines each) + 11 references/*.md
 ├── adapters/blender/                   # Blender .vsvox / Path A export bridge (mesh_voxelizer + smallest-island coloring)
@@ -376,7 +379,7 @@ sprite_stack_studio/
 │   └── vertical_slice/                             # Reference physical showcase, 38 .vsvox assets & Gates G1–G29
 ├── scripts/                            # Asset builders, SSIM golden runner & Vulkan GPU benchmark profiler
 ├── docs/                               # Deep engine reference, AI builder contract, dev plan & showcase media
-└── tests/                              # 239 Python tests, 34 Node.js tests & SSIM golden baselines
+└── tests/                              # 261 Python tests, 34 Node.js tests & SSIM golden baselines
 ```
 
 ---

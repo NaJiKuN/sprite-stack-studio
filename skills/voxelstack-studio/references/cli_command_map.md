@@ -8,10 +8,10 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 
 | Subcommand | Positional | Verified Flags | Purpose |
 | :--- | :--- | :--- | :--- |
-| `build-csg` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--ref`, `--fit`, `--project-colors`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset`, `--drop-floating` | Compile hierarchical `vscsg/1-2` JSON (+ optional `--ref` fit/de-light) to `.vsvox` + `.vsvox.json` |
+| `build-csg` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--ref`, `--fit`, `--project-colors`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset`, `--kit-dir`, `--drop-floating` | Compile hierarchical `vscsg/1-2` JSON (+ optional `--ref` fit/de-light) to `.vsvox` + `.vsvox.json` |
 | `build-ply` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--preset`, `--drop-floating`, `--json` | Compile declarative `vsply/1` slice spec JSON to `.vsvox` + `.vsvox.json` |
-| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating`, `--ref`, `--color-bands` | Closed LLM check: build `.vsvox`, run `look-round` (`vsvox_ndotl`) + `validate-asset` (+ optional `G5` multi-cue `--ref`), print `<= 40`-line JSON |
-| `look-round` | `source` | `--out` / `-o` (req), `--yaw`, `--elev`, `--asset-id`, `--ref`, `--color-bands` | Render 6-pass Look-Round strip (1x + 4x NEAREST), 5-metric audit JSON (+ optional `G5` `multi_cue_diff.png`/`.json`) |
+| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes` | Closed LLM check: build `.vsvox`, run `look-round` (`vsvox_ndotl`) + `validate-asset` (+ optional `G5` multi-cue `--ref`), print `<= 40`-line JSON |
+| `look-round` | `source` | `--out` / `-o` (req), `--yaw`, `--elev`, `--asset-id`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes` | Render 6-pass Look-Round strip (1x + 4x NEAREST), 5-metric audit JSON (+ optional `G5` `multi_cue_diff.png`/`.json`) |
 | `refine-ref` | `model_input` | `--ref` (req), `--out` / `-o` (req), `--asset-id`, `--split`, `--mirror-x`, `--max-carve`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset` | Refine `.glb`/`.obj`/`.vox`/`.vsvox` against a reference image (pose, carve, de-light, split) |
 | `validate-asset` | `vsvox_file` | `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--json` | Validate GPU budgets, 32px slab fit, 26-conn floating voxels, sockets & role invariants |
 
@@ -28,7 +28,7 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 
 | Subcommand | Positional | Verified Flags | Purpose |
 | :--- | :--- | :--- | :--- |
-| `export-spritesheet` | `vsvox_file` | `--out` / `-o` (req), `--dirs`, `--shadow` (`projected\|oval\|none`), `--outline` (`0\|1\|2`), `--maps`, `--godot-res-dir`, `--asset-id` | Export multi-direction spritesheet + Godot 4 `SpriteFrames` `.tres` |
+| `export-spritesheet` | `vsvox_file` | `--out` / `-o` (req), `--dirs`, `--shadow` (`projected\|oval\|none`), `--outline` (`0\|1\|2`), `--maps`, `--godot-res-dir`, `--asset-id`, `--aseprite-json` / `--no-aseprite-json` | Export multi-direction spritesheet + Godot 4 `SpriteFrames` `.tres` + Aseprite JSON |
 | `export-path-a` | `vsvox_file` | `--out` / `-o` (req), `--scale`, `--scale2x-sizes`, `--asset-id`, `--no-dedup` | Export articulated `.vsvox` to unflattened Path A slice atlases + `metadata.json` |
 | `export-tileset` | *(none)* | `--biome` (req), `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--angles` (`1\|4`), `--maps`, `--seed`, `--godot-res-dir`, `--name` | Export voxel-baked 2D biome tileset + Godot 4.4 `TileSet` `.tres` + companion maps |
 | `export-map-2d` | `map_file` | `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--seed`, `--godot-res-dir` | Convert `vsmap/1` JSON into Godot 4.4 stacked `TileMapLayer` `.tscn` + tileset |

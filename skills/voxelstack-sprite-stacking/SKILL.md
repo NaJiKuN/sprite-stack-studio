@@ -24,9 +24,10 @@ Dual-context scope: **Studio Repo** runs `python3 cli.py ...` and reads `engine/
 Need a new 3D / Sprite-Stacked RTS asset?
  |
  +-- Mechanical / Articulated Vehicle, Mech, Turret, Biped, or VTOL?
- |     --> Author `vscsg/2` JSON or start from `BODY_PLANS`
- |         (`biped_trooper`, `quadruped_mech`, `tracked_hull`, `vtol_craft`, `turret_bunker`)
- |         CLI: `python3 cli.py build-csg <spec.json> --out <dir> [--ref <img.png> --fit]`
+ |     --> Author `vscsg/2` JSON, start from `BODY_PLANS`, or use `extends: "infantry_humanoid"`
+ |         + modular Kits (`sculpted_head`, `combat_helmet`, `assault_rifle`, `shoulder_pauldron`,
+ |         `tactical_cloak`, `field_backpack`) with `bones`, `2-Bone IK`, and safe AST clips.
+ |         CLI: `python3 cli.py build-csg <spec.json> --out <dir> [--kit-dir <dir>] [--ref <img.png> --fit]`
  |         Ref: [vscsg2_reference.md](./references/vscsg2_reference.md)
  |
  +-- Layered Architectural / Prop / Declarative Slice Stack?
@@ -83,9 +84,9 @@ Core audit gates & structural rig diagnostics (`diagnostics[]`):
 
 ## 5. Progressive References
 
-- [vscsg2_reference.md](./references/vscsg2_reference.md) — `BODY_PLANS`, `ops[]`, `smooth_blend`, `kitbash_*` macros, `material_id 0..15`, `clips[]`, `bones`, `socket_deltas`.
+- [vscsg2_reference.md](./references/vscsg2_reference.md) — `BODY_PLANS`, `ops[]` (`revolve`, `spline_tube`, `shell`, `smooth_blend` `blend_mode`), `kitbash_*` macros, `material_id 0..15`, `bones`, `2-Bone IK`, safe AST `clips[]`, `snap_voxel_bob`, `extends`/`use` Kits.
 - [vsply1_reference.md](./references/vsply1_reference.md) — `vsply/1` schema, 7 slice ops, `anchor_pins`, `solid_interior`, bounds & safety guards.
-- [author_check_gates.md](./references/author_check_gates.md) — `author-check` JSON contract, `look-round` metrics, `G5 Multi-Cue Visual Diff` (`--ref`), convex-staircase `AO` guard, `3-View Turnaround` pitfalls, Blender bridge (`adapters/blender/export_vsvox_from_blender.py`), role budgets, diagnostic codes & repair hints.
+- [author_check_gates.md](./references/author_check_gates.md) — `author-check` JSON contract, `look-round` metrics, infantry `Modeler -> Animator -> Critic` Motion QA (`ground_speed`, `boil`, `review.keep`/`hidden`, `--arcs`, `--focus`, `--changes`, `_aseprite.json`), `G5 Multi-Cue Visual Diff` (`--ref`), Blender bridge, role budgets & repair hints.
 
 ## 6. Targeted Doc / Schema Router
 

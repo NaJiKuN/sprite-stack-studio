@@ -1,10 +1,10 @@
 # `vscsg/2` Hierarchical Procedural Voxel CSG Reference
 
-Source of truth: `engine/csg_voxel.py`, `engine/kitbash.py`, `engine/materials.py`, `engine/types.py`.
+Source of truth: `engine/csg_voxel.py`, `engine/rig_kinematics.py`, `engine/spec_kits.py`, `engine/kitbash.py`, `engine/materials.py`, `engine/types.py`.
 Valid schemas: `"vscsg/1"`, `"vscsg/2"`. Compiled directly into `.vsvox` via:
 
 ```bash
-python3 cli.py build-csg <spec.json> --out <dir> [--asset-id <id>] [--ref <img.png>] [--fit] [--project-colors] [--strip-outline auto|0|1] [--projection ortho|perspective] [--yaw 45.0] [--elev 42.8] [--fix-pose] [--sun-az <deg>] [--sun-el <deg>] [--art-scale <n>] [--target-size WxDxZ] [--preset armor] [--drop-floating]
+python3 cli.py build-csg <spec.json> --out <dir> [--asset-id <id>] [--ref <img.png>] [--fit] [--project-colors] [--strip-outline auto|0|1] [--projection ortho|perspective] [--yaw 45.0] [--elev 42.8] [--fix-pose] [--sun-az <deg>] [--sun-el <deg>] [--art-scale <n>] [--target-size WxDxZ] [--preset armor] [--kit-dir <dir>] [--drop-floating]
 ```
 
 REST: `POST /api/v2/csg/build`.
@@ -20,6 +20,11 @@ Root spec fields:
 - `palette`: optional array of hex colors (triggers Oklab palette lock)
 - `surface_patterns`: optional `true` or list (default when `true`: `["panel_seams", "rivet_trim", "bayer_weathering"]`), plus `surface_pattern_seed` (default `1`) and `surface_pattern_max_delta_l` (default `0.07`)
 - `parts[]`: non-empty array; at least one root part with `parent_id: null`
+- `bones`: optional hierarchical bone dictionary (see §6)
+- `ik[]`: optional 2-bone analytic IK constraint list (see §6)
+- `snap_voxel_bob` / `snap_bones`: optional integer bob snapping to prevent idle pixel boil (see §6)
+- `extends`, `remove`, `use[]`: optional inheritance/kit composition directives (see §7)
+- `review`: optional `{"keep": [...], "strict": false}` feature visibility rules (see [author_check_gates.md](./author_check_gates.md))
 - `sockets[]`: optional array referencing valid `parent_id`
 - `clips[]`: optional array of articulated frame clips
 
@@ -49,7 +54,7 @@ Overrides supported by `build_csg_from_body_plan(plan_name, overrides)`: `asset_
 
 ## 3. Core `ops[]` Primitives (`VALID_OP_TYPES`)
 
-Shared optional op fields: `mode` (`"add"` default | `"subtract"`), `color` (hex or `[r,g,b]`), `team` (`0..1`), `emissive` (`0..1`), `material_id` (`0..15`), `mirror_x` (`bool`), `bone` (`str`), `bone_pivot` (`[x,y,z]`), `tag` (`str`).
+Shared optional op fields: `mode` (`"add"` default | `"subtract"`), `color` (hex or `[r,g,b]`), `team` (`0..1`), `emissive` (`0..1`), `material_id` (`0..15`), `mirror_x` (`bool`), `bone` (`str`), `bone_pivot` (`[x,y,z]`), `tag` (`str`), `shell` (`float > 0` or `{"thickness": t}` on SDF ops & `smooth_blend`, evaluating `abs(d) - 0.5 * thickness`).
 
 | Op `type` | Required / Key Geometry Params | Notes |
 | --- | --- | --- |
@@ -63,7 +68,9 @@ Shared optional op fields: `mode` (`"add"` default | `"subtract"`), `color` (hex
 | `sphere` | `center?`, `radius` (scalar or `[rx,ry,rz]`) | Sphere primitive |
 | `ellipsoid` | `center?`, `radius` (`[rx,ry,rz]` or scalar) | Ellipsoid canopy/hull |
 | `voxel_list` | `voxels` (non-empty list of `[x,y,z]`, max `65536` entries) | Explicit sparse voxels |
-| `smooth_blend` | `k` (default `2.0`, `>= 0`), `children[]` (non-empty, >= 1 `"add"` child) | Smooth-min organic SDF blend. Allowed child types: `box`, `chamfer_box`, `cylinder`, `capsule`, `sphere`, `ellipsoid`, nested `smooth_blend` |
+| `revolve` | `profile` (`>= 2` `[r, h]` pts, `r >= 0`), `axis?` (`"z"\|"x"\|"y"`), `center?`, `angle_range?` (`[deg_min, deg_max]`, default `[0, 360]`), `thickness?` | Exact 2D polygon SDF revolved around `axis` with angular sector clip (helmets, pauldrons, domes) |
+| `spline_tube` | `points` (`2..16` `[x,y,z]` pts), `radius` (scalar or `[r0, r1]`) or `radii` (`>= 2`), `samples?` (`4..64`, default `20`) | Piecewise-interpolated `sdRoundCone` SDF chain (cloaks, straps, cables, organic hoses) |
+| `smooth_blend` | `k` (default `2.0`, `>= 0`), `blend_mode?` (`"smooth"\|"chamfer"\|"groove"`), `groove_depth?` (`> 0`), `children[]` (non-empty, >= 1 `"add"` child) | Organic SDF blend (`chamfer`: 45° bevel; `groove`: seam cutout at `groove_depth`). Allowed child types: `box`, `chamfer_box`, `cylinder`, `capsule`, `sphere`, `ellipsoid`, `revolve`, `spline_tube`, nested `smooth_blend` |
 
 Validation caps (`engine/csg_voxel.py`): `CSG_MAX_COORD = 512.0`, `CSG_MAX_EXTENT = 256.0`, `CSG_MAX_AXIS_VOXELS = 256`, `CSG_MAX_VOLUME_VOXELS = 16777216` (`256^3`), `CSG_MAX_VOXEL_SIZE = 16.0`, `CSG_MAX_VOXEL_LIST_LEN = 65536`, `MAX_OP_DEPTH = 32`.
 
@@ -103,13 +110,33 @@ Validation caps (`engine/csg_voxel.py`): `CSG_MAX_COORD = 512.0`, `CSG_MAX_EXTEN
 
 Exact `@material` decoding uses only `MATERIAL_PREVIEW_COLORS` RGB matches or raw grayscale `R==G==B<=15` (no Euclidean nearest-color fallback).
 
-## 6. `clips[]`, `bones`, `sockets[]`, and `socket_deltas`
+## 6. `bones`, `2-Bone IK`, `clips[]`, Safe AST Expressions & `socket_deltas`
 
+- **Hierarchical `bones` (`engine/rig_kinematics.py`):** map bone name -> `{parent: str|null, pivot: [x,y,z], pos?: [x,y,z], rot?: [rx,ry,rz], inherit_rot?: true, mirror_x?: false}`.
+  - Setting `mirror_x: true` auto-generates the `_l`/`_r` mirror pair (negating `pivot[0]`, `pos[0]`, `rot[1]`, `rot[2]` and swapping lateral parent suffixes).
+  - Unknown parents and hierarchy cycles are rejected during `csg_validate()`. FK guarantees zero-gap joint continuity in topological order.
+- **`2-Bone Analytic IK` (`ik[]`):** `{id, start (bone or [x,y,z]), joint, end?, upper?, lengths?: [l1,l2], pole: [x,y,z], target: [x,y,z], mirror_x?: false}`.
+  - Clamps target distance to `[|l1 - l2| + eps, (l1 + l2) * (1 - 1e-5)]` and falls back to a deterministic perpendicular axis if `pole` is parallel to `target - start`. Re-propagates FK to descendant bones (`end` hands/feet) and drives `socket_deltas` from the solved world transform.
 - **Sockets:** `id`, `parent_id`, `kind` (`"muzzle"`, `"exhaust"`, `"light"`, `"custom"`), `local_offset_px: [x, y]`, `local_z_px`, `yaw_deg`, optional `fire_group`, `bone`, `bone_pivot`.
-- **Clips (`clips[]`):** `id` (or `name`), optional `part_id`, `fps` (`(0, 240]`, default `10.0`), `loop` (default `true`), `shadow_stride` (`1..64`, default `1`), `frame_count`/`count` (`1..64`), `start`, and `frames[]` (or `keyframes[]`, max `64` entries).
-- **Per-frame bone animation:**
-  - `hip_bob_z` (or `bob_xyz: [x, y, z]`): frame 0 baseline is normalized so `delta_xyz(frame 0) === (0, 0, 0)`; child parts of animated parents emit sparse `attach_deltas` (`part_idx`, `parent_frame_idx`, `delta_xyz`).
-  - `bones`: map of expanded bone name (e.g. `leg_l`, `leg_r`, `arm_l`, `arm_r` from `mirror_x: true` ops tagged with `"bone": "leg"`) to transform dicts (e.g. `{"rot_x": 26.0, "rot_z": 0.0}`).
-  - `socket_deltas`: either explicit per-frame `socket_deltas[socket_id]` (`delta_offset_px`, `delta_z_px`, `delta_yaw_deg`) or automatically derived from a socket's `bone` + `bone_pivot` transform for frames `>= 1`.
+- **Clips (`clips[]`):** `id` (or `name`), optional `part_id`, `fps` (`(0, 240]`, default `10.0`), `loop` (default `true`), `shadow_stride` (`1..64`, default `1`), `snap_voxel_bob?`, `snap_bones?`. Total expanded animation frames across a spec must be `<= 64`. Three authoring forms:
+  1. **Explicit keyframes:** `frames: [{hip_bob_z?, bob_xyz?, bones?, ik?, duration_ms?, events?, attach_deltas?, socket_deltas?}]`.
+  2. **Cyclic AST expressions:** `frames: int (1..64)` + optional `channels: {name: expr}` + expression strings inside `hip_bob_z`, `bob_xyz`, `bones`, `ik`, plus `durations_ms[]` and `events: {"<idx>": [...]}`.
+     - Zero `eval()`/`exec()`/`compile()` — strictly `ast.parse(..., mode="eval")` (`<= 256` chars, `<= 64` AST nodes, `|exp| <= 12`, `|base| <= 1e4`, `|result| <= 1e9`).
+     - Vars: `f`, `n`, `t`, `p` (`2*pi*t`), `pi`, `tau`, plus earlier `channels`. Functions: `sin`, `cos`, `abs`, `sqrt`, `min`, `max`, `clamp`, `smoothstep`, `pulse`.
+  3. **Pose-to-Pose `keys[]`:** `keys: [{pose: {bones?, ik?, hip_bob_z?, bob_xyz?}, tween: 0..16, ease: "linear"|"in"|"out"|"inout", duration_ms?, events?}]`.
+- **`snap_voxel_bob` & `socket_deltas`:**
+  - Setting `snap_voxel_bob: true` (root or clip level, optionally scoped by `snap_bones[]`) rounds root bob and bone translations to integer voxels to eliminate idle pixel boil.
+  - `hip_bob_z`/`bob_xyz` normalize frame 0 so `delta_xyz(frame 0) === (0, 0, 0)`; child parts emit sparse `attach_deltas`. `socket_deltas` are either explicit or derived automatically from the solved bone (including IK-driven hands).
+
+## 7. Parametric Inheritance & Infantry Kits (`engine/spec_kits.py`)
+
+`resolve_spec_inheritance()` runs before macro expansion and validation, attributing errors with origin labels (`extends:...`, `kit:... (as ...)`) while blocking path traversal and `extends` cycles (`max_depth = 8`).
+
+- **`extends`:** `"infantry_humanoid"` (built-in) or a safe relative `.json` path (rooted at spec parent dir or `--kit-dir`). Merges `bones` by key and `ik`/`parts`/`sockets`/`clips` by `id` (appends `ops` unless `replace_ops: true`).
+- **`remove`:** list of op `tag` strings or structured `{ops?, parts?, bones?, ik?, sockets?, clips?}` object.
+- **`use[]`:** `[{kit, as?, at_bone?, at_part?, offset?: [dx,dy,dz], scale?, mirror_x?, with?: {...}}]` with safe typed `"$param"` / `"${param}"` substitution (zero `eval()`). Inherits bone `pivot`, tags ops with `as`, mounts kit `sockets`, and merges kit `review.keep`.
+- **`BUILTIN_TEMPLATES["infantry_humanoid"]`:** `role: "infantry"` compliant (`<= 28` vox, `>= 2x2` limbs, `0` floating components), full bone + `2-Bone IK` rig, and `6` clips (`idle` with `snap_voxel_bob: true`, `walk`, `run`, `fire`, `melee`, `die`; `27` frames total).
+- **`BUILTIN_KITS` (6 modular kits enabling `<= 80`-line trooper specs):**
+  `sculpted_head` (groove-blended jaw/brow/visor), `combat_helmet` (`revolve` + `shell` + visor), `assault_rifle` (`muzzle_0` socket), `shoulder_pauldron` (sector `revolve` + `team` emblem), `tactical_cloak` (`spline_tube` + `shell`), `field_backpack` (`chamfer_box` + `spline_tube` straps + `emissive` LED).
 
 See [SKILL.md](../SKILL.md) and [author_check_gates.md](./author_check_gates.md) for the closed-loop verification workflow.
