@@ -182,12 +182,13 @@ static func atan2_bam(dy: int, dx: int) -> int:
 	var ay: int = absi(dy)
 	var lo: int = mini(ax, ay)
 	var hi: int = maxi(ax, ay)
-	while lo > 0x001FFFFFFFFFFFFF:
+	while hi > 0x0003FFFFFFFFFFFF:
 		lo >>= 1
 		hi >>= 1
-	# r in [0..1024]: atan(r) ~= (r * (652 - ((140 * r) >> 10))) >> 10 in BAM [0..512]
-	var r: int = (lo << 10) / maxi(1, hi)
-	var ang: int = (r * (652 - ((140 * r) >> 10))) >> 10
+	var rv: int = ((lo << 12) + (hi >> 1)) / maxi(1, hi)
+	var r2v: int = (rv * rv + 2048) >> 12
+	var den: int = 67108864 + 8413 * r2v
+	var ang: int = (rv * (10670368 + 495 * r2v) + (den >> 1)) / den
 	if ay > ax:
 		ang = 1024 - ang
 	if dx < 0:
@@ -205,8 +206,12 @@ static func angle_diff_bam(target_bam: int, cur_bam: int) -> int:
 
 
 static func fnv1a_step(h: int, val: int) -> int:
-	var x: int = (h ^ (val & 0xFFFFFFFF)) & 0x3FFFFFFFFFFFFFFF
-	return ((x * 1099511628211) & 0x3FFFFFFFFFFFFFFF)
+	var lo: int = val & 0xFFFFFFFF
+	var hi: int = (val >> 32) & 0xFFFFFFFF
+	var x: int = (h ^ lo) & 0x3FFFFFFFFFFFFFFF
+	x = (x * 1099511628211) & 0x3FFFFFFFFFFFFFFF
+	x = (x ^ hi) & 0x3FFFFFFFFFFFFFFF
+	return (x * 1099511628211) & 0x3FFFFFFFFFFFFFFF
 
 
 static func _eikonal_q4(a: int, b: int, w: int) -> int:
@@ -1746,6 +1751,16 @@ func decay_cbo_hazards_tick() -> void:
 						fi[cidx] = (v & 0x00FF) | (hz << 8)
 						if hz > 0:
 							any_rem = true
+					var b_lut: int = bridge_cell_lut_u16[cidx]
+					if b_lut >= 0 and (GRID_CELLS + b_lut) < fi.size():
+						var f1: int = GRID_CELLS + b_lut
+						var v1: int = fi[f1]
+						var hz1: int = (v1 >> 8) & 255
+						if hz1 > 0:
+							hz1 = maxi(0, hz1 - 3)
+							fi[f1] = (v1 & 0x00FF) | (hz1 << 8)
+							if hz1 > 0:
+								any_rem = true
 			if any_rem:
 				new_mask |= (1 << sid)
 		hazard_sector_mask_u64[f] = new_mask

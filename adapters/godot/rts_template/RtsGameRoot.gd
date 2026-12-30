@@ -1303,7 +1303,10 @@ func _apply_visual_secondary_kinematics(dt_clamped: float, inv_q10: float) -> vo
 		var total_p: float = clamped_pr.x
 		var total_r: float = clamped_pr.y
 		if absf(vis_pitch) > 1e-5 or absf(vis_roll) > 1e-5 or Vector2(base_p, base_r).length() > MAX_OPRT8_RAD:
-			ent["quat_vs"] = (Quaternion(Vector3(0.0, 0.0, 1.0), yaw_rad) * Quaternion(Vector3(1.0, 0.0, 0.0), total_p) * Quaternion(Vector3(0.0, 1.0, 0.0), total_r)).normalized()
+			var q_yaw_v := Quaternion(Vector3(0.0, 0.0, 1.0), yaw_rad)
+			var v_mag: float = clamped_pr.length()
+			var q_tilt_v: Quaternion = Quaternion(Vector3(total_p / v_mag, total_r / v_mag, 0.0), v_mag) if v_mag >= 1e-7 else Quaternion.IDENTITY
+			ent["quat_vs"] = (q_yaw_v * q_tilt_v).normalized()
 		max_tilt_deg = maxf(max_tilt_deg, rad_to_deg(clamped_pr.length()))
 	_v157_fx_telemetry["max_visual_tilt_deg"] = max_tilt_deg
 
