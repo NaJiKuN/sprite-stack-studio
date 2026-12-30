@@ -11,6 +11,7 @@ import copy
 import math
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -58,6 +59,8 @@ SMOOTH_BLEND_CHILD_TYPES = frozenset(
         "capsule",
         "sphere",
         "ellipsoid",
+        "revolve",
+        "spline_tube",
     }
 )
 VALID_OP_TYPES = frozenset(
@@ -72,9 +75,25 @@ VALID_OP_TYPES = frozenset(
         "sphere",
         "ellipsoid",
         "voxel_list",
+        "revolve",
+        "spline_tube",
         "smooth_blend",
     }
 )
+_SDF_OP_TYPES = frozenset(
+    {
+        "box",
+        "chamfer_box",
+        "cylinder",
+        "capsule",
+        "tube",
+        "sphere",
+        "ellipsoid",
+        "revolve",
+        "spline_tube",
+    }
+)
+VALID_BLEND_MODES = frozenset({"smooth", "chamfer", "groove"})
 
 
 def _build_bayer_3d_4x4() -> np.ndarray:
@@ -118,6 +137,8 @@ class CompiledCsgPart:
     motion: dict[str, Any] = field(default_factory=dict)
     recoil: dict[str, Any] = field(default_factory=dict)
     extra_frames: list[dict[str, Any]] = field(default_factory=list)
+    op_tag_ids: np.ndarray | None = None  # (Z, D, W) int16 (-1 untagged, 0..M-1 tag index)
+    op_tag_names: list[str] = field(default_factory=list)
 
 
 def _parse_color_u8(val: Any) -> tuple[int, int, int]:
@@ -359,6 +380,147 @@ def _check_finite_vec(
     return out if ok else None
 
 
+def _extract_shell_thickness(op: dict[str, Any]) -> float | None:
+    """Return validated positive shell thickness if present on `op`, else None."""
+    sh = op.get("shell")
+    if sh is None:
+        return None
+    if isinstance(sh, dict):
+        sh = sh.get("thickness")
+    if isinstance(sh, bool) or not isinstance(sh, (int, float, np.number)):
+        return None
+    val = float(sh)
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
+def _sample_spline_tube(
+    points: Any,
+    radii: list[float],
+    samples: int = 20,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample a 2..16-point spline curve uniformly over `u in [0, 1]` with linearly interpolated radii.
+
+    - 2 pts: linear
+    - 3 pts: exact quadratic Bézier
+    - 4 pts: exact cubic Bézier
+    - >= 5 pts: Catmull-Rom spline with reflected endpoints
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    m = len(pts)
+    n_seg = max(4, min(64, int(samples)))
+    u = np.linspace(0.0, 1.0, n_seg + 1, dtype=np.float64)
+    if m == 2:
+        curve = (1.0 - u)[:, None] * pts[0] + u[:, None] * pts[1]
+    elif m == 3:
+        om = 1.0 - u
+        curve = (
+            (om * om)[:, None] * pts[0]
+            + (2.0 * om * u)[:, None] * pts[1]
+            + (u * u)[:, None] * pts[2]
+        )
+    elif m == 4:
+        om = 1.0 - u
+        curve = (
+            (om ** 3)[:, None] * pts[0]
+            + (3.0 * (om ** 2) * u)[:, None] * pts[1]
+            + (3.0 * om * (u ** 2))[:, None] * pts[2]
+            + (u ** 3)[:, None] * pts[3]
+        )
+    else:
+        ext = np.vstack([2.0 * pts[0] - pts[1], pts, 2.0 * pts[-1] - pts[-2]])
+        seg_f = u * float(m - 1)
+        seg_i = np.minimum(np.floor(seg_f).astype(np.int32), m - 2)
+        t = (seg_f - seg_i)[:, None]
+        t2 = t * t
+        t3 = t2 * t
+        p0 = ext[seg_i]
+        p1 = ext[seg_i + 1]
+        p2 = ext[seg_i + 2]
+        p3 = ext[seg_i + 3]
+        curve = 0.5 * (
+            (2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+        )
+    r_arr = np.asarray(radii, dtype=np.float64)
+    if r_arr.size == 1:
+        r_samp = np.full(u.shape, float(r_arr[0]), dtype=np.float64)
+    else:
+        r_samp = np.interp(u, np.linspace(0.0, 1.0, r_arr.size), r_arr)
+    return curve.astype(np.float32), r_samp.astype(np.float32)
+
+
+def _extract_spline_radii(op: dict[str, Any]) -> list[float]:
+    """Return validated positive control radii list from `radii` or `radius`."""
+    raw_radii = op.get("radii")
+    if isinstance(raw_radii, (list, tuple)) and len(raw_radii) >= 1:
+        return [float(r) for r in raw_radii]
+    raw_rad = op.get("radius")
+    if isinstance(raw_rad, (list, tuple)) and len(raw_rad) >= 1:
+        return [float(r) for r in raw_rad]
+    if raw_rad is not None and not isinstance(raw_rad, bool):
+        return [float(raw_rad)]
+    return [1.0]
+
+
+def _annotate_errors_with_origin(
+    errors: list[str],
+    origin_map: dict[str, str],
+    spec: dict[str, Any] | None = None,
+) -> list[str]:
+    """Append `[origin: <source>]` to validation error strings matching keys in `origin_map`."""
+    if not origin_map or not errors:
+        return errors
+    clips_list = spec.get("clips") if isinstance(spec, dict) and isinstance(spec.get("clips"), list) else []
+    out: list[str] = []
+    for err in errors:
+        if "[origin:" in err:
+            out.append(err)
+            continue
+        origin: str | None = None
+        m = re.search(r"Part '([^']+)' ops\[(\d+)\]", err)
+        if m:
+            pid, oi = m.group(1), m.group(2)
+            origin = origin_map.get(f"parts.{pid}.ops[{oi}]")
+        else:
+            m = re.search(r"Part '([^']+)'", err)
+            if m:
+                origin = origin_map.get(f"parts.{m.group(1)}")
+        if origin is None:
+            m = re.search(r"Socket '([^']+)'", err)
+            if m:
+                origin = origin_map.get(f"sockets.{m.group(1)}")
+        if origin is None:
+            m = re.search(r"\bbones\.([A-Za-z0-9._-]+)", err) or re.search(r"[Bb]one '([^']+)'", err)
+            if m:
+                origin = origin_map.get(f"bones.{m.group(1)}")
+        if origin is None:
+            m = re.search(r"\bik\.([A-Za-z0-9._-]+)", err) or re.search(r"IK '([^']+)'", err)
+            if m:
+                origin = origin_map.get(f"ik.{m.group(1)}")
+        if origin is None:
+            m = re.search(r"\bclips\.([A-Za-z0-9._-]+)", err) or re.search(r"[Cc]lip '([^']+)'", err)
+            if m:
+                origin = origin_map.get(f"clips.{m.group(1)}")
+        if origin is None:
+            m = re.search(r"\bclips\[(\d+)\]", err)
+            if m:
+                ci = int(m.group(1))
+                origin = origin_map.get(f"clips[{ci}]")
+                if origin is None and 0 <= ci < len(clips_list) and isinstance(clips_list[ci], dict):
+                    cid = str(clips_list[ci].get("id") or clips_list[ci].get("name") or "").strip()
+                    if cid:
+                        origin = origin_map.get(f"clips.{cid}")
+        if origin:
+            out.append(f"{err} [origin: {origin}]")
+        else:
+            out.append(err)
+    return out
+
+
 def _validate_csg_op(
     op: Any,
     pid: str,
@@ -414,7 +576,7 @@ def _validate_csg_op(
             _check_finite_num(sz, f"{prefix} size", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
     if "inner_radius" in op and op["inner_radius"] is not None:
         _check_finite_num(op["inner_radius"], f"{prefix} inner_radius", errors, min_val=0.0, max_val=CSG_MAX_EXTENT)
-    if "points" in op and op["points"] is not None:
+    if otype != "spline_tube" and "points" in op and op["points"] is not None:
         pts_extra = op["points"]
         if isinstance(pts_extra, list):
             for idx_p, pt in enumerate(pts_extra):
@@ -422,6 +584,35 @@ def _validate_csg_op(
                     _check_finite_vec(pt, len(pt), f"{prefix} points[{idx_p}]", errors, max_abs=CSG_MAX_COORD)
                 else:
                     _check_finite_num(pt, f"{prefix} points[{idx_p}]", errors, min_val=-CSG_MAX_COORD, max_val=CSG_MAX_COORD)
+
+    if "shell" in op and op["shell"] is not None:
+        if otype not in _SDF_OP_TYPES and otype != "smooth_blend":
+            errors.append(
+                f"{prefix} 'shell' modifier is only supported on SDF ops ({sorted(_SDF_OP_TYPES | {'smooth_blend'})})."
+            )
+        else:
+            sh = op["shell"]
+            if isinstance(sh, dict):
+                if "thickness" not in sh:
+                    errors.append(f"{prefix} shell object requires 'thickness' (> 0).")
+                else:
+                    _check_finite_num(
+                        sh["thickness"],
+                        f"{prefix} shell.thickness",
+                        errors,
+                        min_val=0.0,
+                        max_val=CSG_MAX_EXTENT,
+                        min_exclusive=True,
+                    )
+            else:
+                _check_finite_num(
+                    sh,
+                    f"{prefix} shell",
+                    errors,
+                    min_val=0.0,
+                    max_val=CSG_MAX_EXTENT,
+                    min_exclusive=True,
+                )
 
     if otype in ("box", "chamfer_box", "wedge"):
         if "min" not in op or "max" not in op:
@@ -516,8 +707,116 @@ def _validate_csg_op(
                     vals = [c[ax] for c in vxs_coords]
                     if (max(vals) - min(vals)) > CSG_MAX_EXTENT:
                         errors.append(f"{prefix} voxel span along {an} exceeds max {CSG_MAX_EXTENT}.")
+    elif otype == "revolve":
+        prof = op.get("profile")
+        if not isinstance(prof, list) or len(prof) < 2:
+            errors.append(f"{prefix} requires 'profile' with >= 2 finite [r, h] points.")
+        else:
+            rs: list[float] = []
+            hs: list[float] = []
+            for idx_p, pt in enumerate(prof):
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    errors.append(f"{prefix} profile[{idx_p}] must be a [r, h] pair of finite numbers.")
+                    continue
+                rv = _check_finite_num(
+                    pt[0],
+                    f"{prefix} profile[{idx_p}][0]",
+                    errors,
+                    min_val=0.0,
+                    max_val=CSG_MAX_EXTENT,
+                )
+                hv = _check_finite_num(
+                    pt[1],
+                    f"{prefix} profile[{idx_p}][1]",
+                    errors,
+                    min_val=-CSG_MAX_COORD,
+                    max_val=CSG_MAX_COORD,
+                )
+                if rv is not None:
+                    rs.append(rv)
+                if hv is not None:
+                    hs.append(hv)
+            if rs and (max(rs) - min(rs)) > CSG_MAX_EXTENT:
+                errors.append(f"{prefix} profile r span ({max(rs) - min(rs):.1f}) exceeds max {CSG_MAX_EXTENT}.")
+            if hs and (max(hs) - min(hs)) > CSG_MAX_EXTENT:
+                errors.append(f"{prefix} profile h span ({max(hs) - min(hs):.1f}) exceeds max {CSG_MAX_EXTENT}.")
+        if "center" in op and op["center"] is not None:
+            _check_finite_vec(op["center"], 3, f"{prefix} center", errors, max_abs=CSG_MAX_COORD)
+        ax = str(op.get("axis", "z")).lower()
+        if ax not in ("x", "y", "z"):
+            errors.append(f"{prefix} invalid axis '{ax}'.")
+        if "angle_range" in op and op["angle_range"] is not None:
+            ar = op["angle_range"]
+            if not isinstance(ar, (list, tuple)) or len(ar) != 2:
+                errors.append(f"{prefix} angle_range must be [deg_min, deg_max].")
+            else:
+                d0 = _check_finite_num(ar[0], f"{prefix} angle_range[0]", errors, min_val=-720.0, max_val=720.0)
+                d1 = _check_finite_num(ar[1], f"{prefix} angle_range[1]", errors, min_val=-720.0, max_val=720.0)
+                if d0 is not None and d1 is not None and d0 >= d1:
+                    errors.append(f"{prefix} angle_range requires deg_min < deg_max (got {d0} >= {d1}).")
+        if "thickness" in op and op["thickness"] is not None:
+            _check_finite_num(
+                op["thickness"],
+                f"{prefix} thickness",
+                errors,
+                min_val=0.0,
+                max_val=CSG_MAX_EXTENT,
+                min_exclusive=True,
+            )
+    elif otype == "spline_tube":
+        pts = op.get("points")
+        if not isinstance(pts, list) or len(pts) < 2 or len(pts) > 16:
+            errors.append(f"{prefix} requires 'points' with 2..16 finite [x,y,z] control points.")
+        else:
+            coords: list[list[float]] = []
+            for idx_p, pt in enumerate(pts):
+                vec = _check_finite_vec(pt, 3, f"{prefix} points[{idx_p}]", errors, max_abs=CSG_MAX_COORD)
+                if vec is not None:
+                    coords.append(vec)
+            if coords:
+                for ax_i, an in enumerate(("x", "y", "z")):
+                    vals = [c[ax_i] for c in coords]
+                    if (max(vals) - min(vals)) > CSG_MAX_EXTENT:
+                        errors.append(f"{prefix} points span along {an} ({max(vals) - min(vals):.1f}) exceeds max {CSG_MAX_EXTENT}.")
+        has_radii = "radii" in op and op["radii"] is not None
+        has_radius = "radius" in op and op["radius"] is not None
+        if has_radii:
+            rr = op["radii"]
+            if not isinstance(rr, (list, tuple)) or len(rr) < 2:
+                errors.append(f"{prefix} 'radii' must be an array of >= 2 positive finite numbers.")
+            else:
+                for ir, rv in enumerate(rr):
+                    _check_finite_num(rv, f"{prefix} radii[{ir}]", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+        elif has_radius:
+            rad = op["radius"]
+            if isinstance(rad, (list, tuple)):
+                if len(rad) != 2:
+                    errors.append(f"{prefix} 'radius' array must be [r0, r1] with positive finite numbers.")
+                else:
+                    for ir, rv in enumerate(rad):
+                        _check_finite_num(rv, f"{prefix} radius[{ir}]", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+            else:
+                _check_finite_num(rad, f"{prefix} radius", errors, min_val=0.0, max_val=CSG_MAX_EXTENT, min_exclusive=True)
+        else:
+            errors.append(f"{prefix} requires 'radius' or 'radii'.")
+        if "samples" in op and op["samples"] is not None:
+            _check_int_field(op["samples"], f"{prefix} samples", errors, min_val=4, max_val=64)
     elif otype == "smooth_blend":
         _check_finite_num(op.get("k", 2.0), f"{prefix} k", errors, min_val=0.0, max_val=CSG_MAX_EXTENT)
+        bmode = str(op.get("blend_mode", "smooth")).strip().lower()
+        if bmode not in VALID_BLEND_MODES:
+            errors.append(
+                f"{prefix} invalid blend_mode '{bmode}'. Valid modes: {sorted(VALID_BLEND_MODES)}"
+            )
+        if "groove_depth" in op and op["groove_depth"] is not None:
+            _check_finite_num(
+                op["groove_depth"],
+                f"{prefix} groove_depth",
+                errors,
+                min_val=0.0,
+                max_val=CSG_MAX_EXTENT,
+                min_exclusive=True,
+            )
         children = op.get("children")
         if not isinstance(children, list) or len(children) == 0:
             errors.append(f"{prefix} requires non-empty 'children' array.")
@@ -558,7 +857,7 @@ def _validate_csg_op(
     return mode == "add"
 
 
-def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
+def csg_validate(spec: dict[str, Any], *, base_dir: str | Path | None = None) -> dict[str, Any]:
     """Self-repairing schema validator for `vscsg/1` and `vscsg/2` specs.
 
     Catches common VLM authoring mistakes (`min >= max`, cyclic `parent_id`, non-positive radius,
@@ -573,6 +872,15 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
     depth_err = _check_csg_op_depth(spec)
     if depth_err is not None:
         return {"ok": False, "errors": [depth_err], "warnings": []}
+    from .spec_kits import resolve_spec_inheritance
+
+    try:
+        spec, origin_map = resolve_spec_inheritance(spec, base_dir=base_dir)
+    except ValueError as exc:
+        return {"ok": False, "errors": [str(exc)], "warnings": []}
+    depth_err = _check_csg_op_depth(spec)
+    if depth_err is not None:
+        return {"ok": False, "errors": _annotate_errors_with_origin([depth_err], origin_map), "warnings": []}
     if "schema" in spec and str(spec.get("schema")).strip() not in SUPPORTED_CSG_SCHEMAS:
         errors.append(
             f"Unsupported schema '{spec.get('schema')}'. Expected one of {sorted(SUPPORTED_CSG_SCHEMAS)}."
@@ -756,6 +1064,9 @@ def csg_validate(spec: dict[str, Any]) -> dict[str, Any]:
         errors.extend(rig_errs)
         warnings.extend(rig_warns)
 
+    if origin_map and errors:
+        errors = _annotate_errors_with_origin(errors, origin_map, spec=spec)
+
     return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings}
 
 
@@ -799,6 +1110,31 @@ def _op_bounds_local(op: dict[str, Any], mirror_x: bool) -> tuple[float, float, 
         rad = op["radius"]
         rx, ry, rz = _vec3_f(rad) if isinstance(rad, (list, tuple)) else (float(rad), float(rad), float(rad))
         x0, x1, y0, y1, z0, z1 = cx - rx, cx + rx, cy - ry, cy + ry, cz - rz, cz + rz
+    elif otype == "revolve":
+        cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
+        prof = np.asarray(op["profile"], dtype=np.float64)
+        r_max = float(prof[:, 0].max())
+        h_min, h_max = float(prof[:, 1].min()), float(prof[:, 1].max())
+        t_pad = 0.5 * float(op.get("thickness", 0.0)) if op.get("thickness") is not None else 0.0
+        r_pad = r_max + t_pad
+        ax = str(op.get("axis", "z")).lower()
+        if ax == "z":
+            x0, x1, y0, y1, z0, z1 = cx - r_pad, cx + r_pad, cy - r_pad, cy + r_pad, cz + h_min - t_pad, cz + h_max + t_pad
+        elif ax == "y":
+            x0, x1, y0, y1, z0, z1 = cx - r_pad, cx + r_pad, cy + h_min - t_pad, cy + h_max + t_pad, cz - r_pad, cz + r_pad
+        else:
+            x0, x1, y0, y1, z0, z1 = cx + h_min - t_pad, cx + h_max + t_pad, cy - r_pad, cy + r_pad, cz - r_pad, cz + r_pad
+    elif otype == "spline_tube":
+        pts_raw = np.asarray(op["points"], dtype=np.float64)
+        radii = _extract_spline_radii(op)
+        if len(pts_raw) >= 5:
+            curve_pts, _ = _sample_spline_tube(pts_raw, radii, int(op.get("samples", 20)))
+            all_pts = np.vstack([pts_raw, curve_pts.astype(np.float64)])
+        else:
+            all_pts = pts_raw
+        r_pad = max(radii) + 0.5
+        x0, y0, z0 = float(all_pts[:, 0].min()) - r_pad, float(all_pts[:, 1].min()) - r_pad, float(all_pts[:, 2].min()) - r_pad
+        x1, y1, z1 = float(all_pts[:, 0].max()) + r_pad, float(all_pts[:, 1].max()) + r_pad, float(all_pts[:, 2].max()) + r_pad
     elif otype == "voxel_list":
         arr = np.asarray(op["voxels"], dtype=np.float64)
         x0, y0, z0 = float(arr[:, 0].min()), float(arr[:, 1].min()), float(arr[:, 2].min())
@@ -806,6 +1142,9 @@ def _op_bounds_local(op: dict[str, Any], mirror_x: bool) -> tuple[float, float, 
     elif otype == "smooth_blend":
         k_val = max(0.0, float(op.get("k", 2.0)))
         pad = float(math.ceil(0.5 * k_val) + 1)
+        shell_t_sb = _extract_shell_thickness(op)
+        if shell_t_sb is not None:
+            pad += 0.5 * shell_t_sb
         ux0, uy0, uz0 = 1e9, 1e9, 1e9
         ux1, uy1, uz1 = -1e9, -1e9, -1e9
         for ch in op.get("children") or []:
@@ -824,6 +1163,14 @@ def _op_bounds_local(op: dict[str, Any], mirror_x: bool) -> tuple[float, float, 
         z0, z1 = uz0 - pad, uz1 + pad
     else:
         return (0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+
+    if otype in _SDF_OP_TYPES:
+        shell_t = _extract_shell_thickness(op)
+        if shell_t is not None:
+            spad = 0.5 * shell_t
+            x0, x1 = x0 - spad, x1 + spad
+            y0, y1 = y0 - spad, y1 + spad
+            z0, z1 = z0 - spad, z1 + spad
 
     if mirror_x:
         x0, x1 = min(x0, -x1), max(x1, -x0)
@@ -855,6 +1202,25 @@ def _eval_op_mask(
     Z, D, W = len(zs), len(ys), len(xs)
     x_eval = -xs if mirror_flip else xs
     otype = str(op.get("type", "")).lower()
+
+    if otype in ("revolve", "spline_tube") or (
+        _extract_shell_thickness(op) is not None and otype in _SDF_OP_TYPES
+    ):
+        bx0, bx1, by0, by1, bz0, bz1 = _op_bounds_local(op, False)
+        if mirror_flip:
+            bx0, bx1 = -bx1, -bx0
+        pad = 1.0
+        ix_i = np.nonzero((xs >= bx0 - pad) & (xs <= bx1 + pad))[0]
+        iy_i = np.nonzero((ys >= by0 - pad) & (ys <= by1 + pad))[0]
+        iz_i = np.nonzero((zs >= bz0 - pad) & (zs <= bz1 + pad))[0]
+        out = np.zeros((Z, D, W), dtype=bool)
+        if ix_i.size == 0 or iy_i.size == 0 or iz_i.size == 0:
+            return out
+        gz, gy, gx = np.meshgrid(zs[iz_i], ys[iy_i], xs[ix_i], indexing="ij")
+        out[np.ix_(iz_i, iy_i, ix_i)] = (
+            _sdf_op_on_3d_coords(op, gx, gy, gz, mirror_flip) <= np.float32(0.0)
+        )
+        return out
 
     if otype == "box":
         x0, y0, z0 = _vec3_f(op["min"])
@@ -1103,6 +1469,9 @@ def compile_csg_part(
     tag_ids = np.full((Z, D, W), -1, dtype=np.int16)
     tag_names: list[str] = []
     tag_to_id: dict[str, int] = {}
+    op_tag_ids = np.full((Z, D, W), -1, dtype=np.int16)
+    op_tag_names: list[str] = []
+    op_tag_to_id: dict[str, int] = {}
     team = np.zeros((Z, D, W), dtype=np.float32)
     emissive = np.zeros((Z, D, W), dtype=np.float32)
     mat_ids = np.full((Z, D, W), -1, dtype=np.int16)
@@ -1127,6 +1496,9 @@ def compile_csg_part(
                 team,
                 emissive,
                 mat_ids,
+                op_tag_ids=op_tag_ids,
+                op_tag_names=op_tag_names,
+                op_tag_to_id=op_tag_to_id,
             )
             continue
         op_mir = bool(op.get("mirror_x", False))
@@ -1139,6 +1511,7 @@ def compile_csg_part(
         if mode == "subtract":
             occ[m] = False
             tag_ids[m] = -1
+            op_tag_ids[m] = -1
             team[m] = 0.0
             emissive[m] = 0.0
             mat_ids[m] = -1
@@ -1150,9 +1523,19 @@ def compile_csg_part(
                 tid = len(tag_names)
                 tag_to_id[tname] = tid
                 tag_names.append(tname)
+            otname = str(op.get("tag", "") or "").strip()
+            if otname:
+                otid = op_tag_to_id.get(otname)
+                if otid is None:
+                    otid = len(op_tag_names)
+                    op_tag_to_id[otname] = otid
+                    op_tag_names.append(otname)
+            else:
+                otid = -1
             occ[m] = True
             rgb[m] = col
             tag_ids[m] = tid
+            op_tag_ids[m] = otid
             team[m] = float(max(0.0, min(1.0, float(op.get("team", 0.0)))))
             emissive[m] = float(max(0.0, min(1.0, float(op.get("emissive", 0.0)))))
             if op.get("material_id") is not None:
@@ -1173,6 +1556,7 @@ def compile_csg_part(
                 keep = cc_labels == main_cc
                 occ &= keep
                 tag_ids[~keep] = -1
+                op_tag_ids[~keep] = -1
                 team[~keep] = 0.0
                 emissive[~keep] = 0.0
                 mat_ids[~keep] = -1
@@ -1189,6 +1573,7 @@ def compile_csg_part(
         occ = np.ascontiguousarray(occ[cz0:cz1, cy0:cy1, cx0:cx1])
         rgb = np.ascontiguousarray(rgb[cz0:cz1, cy0:cy1, cx0:cx1])
         tag_ids = np.ascontiguousarray(tag_ids[cz0:cz1, cy0:cy1, cx0:cx1])
+        op_tag_ids = np.ascontiguousarray(op_tag_ids[cz0:cz1, cy0:cy1, cx0:cx1])
         team = np.ascontiguousarray(team[cz0:cz1, cy0:cy1, cx0:cx1])
         emissive = np.ascontiguousarray(emissive[cz0:cz1, cy0:cy1, cx0:cx1])
         mat_ids = np.ascontiguousarray(mat_ids[cz0:cz1, cy0:cy1, cx0:cx1])
@@ -1222,6 +1607,8 @@ def compile_csg_part(
         floating_components=floating_cnt,
         motion=dict(part_spec.get("motion") or {}),
         recoil=dict(part_spec.get("recoil") or {}),
+        op_tag_ids=op_tag_ids,
+        op_tag_names=op_tag_names,
     )
 
 
@@ -1514,6 +1901,9 @@ def _transformed_op_bounds_8corners(
     if str(op.get("type", "")).lower() == "smooth_blend":
         k_val = max(0.0, float(op.get("k", 2.0)))
         pad = float(math.ceil(0.5 * k_val) + 1)
+        shell_t_sb = _extract_shell_thickness(op)
+        if shell_t_sb is not None:
+            pad += 0.5 * shell_t_sb
         is_rot_p = bool(np.any(np.abs(R - np.eye(3, dtype=np.float32)) > 1e-5))
         parent_xf = (R, piv, trans, is_rot_p)
         ux0, uy0, uz0 = 1e9, 1e9, 1e9
@@ -1566,9 +1956,10 @@ def _sdf_op_on_3d_coords(
     rz: np.ndarray,
     mirror_flip: bool,
 ) -> np.ndarray:
-    """Closed-form analytical Euclidean SDF (`float32`, `sdf <= 0` solid) for `smooth_blend` primitives."""
+    """Closed-form analytical Euclidean SDF (`float32`, `sdf <= 0` solid) for `smooth_blend` & shell primitives."""
     x_e = -rx if mirror_flip else rx
     otype = str(op.get("type", "")).lower()
+    d_out: np.ndarray | None = None
 
     if otype == "box":
         x0, y0, z0 = _vec3_f(op["min"])
@@ -1580,9 +1971,9 @@ def _sdf_op_on_3d_coords(
         qz = np.abs(rz - np.float32(cz)) - np.float32(bz)
         out_d = np.sqrt(np.maximum(qx, 0.0) ** 2 + np.maximum(qy, 0.0) ** 2 + np.maximum(qz, 0.0) ** 2)
         in_d = np.minimum(np.maximum(qx, np.maximum(qy, qz)), np.float32(0.0))
-        return (out_d + in_d).astype(np.float32)
+        d_out = (out_d + in_d).astype(np.float32)
 
-    if otype == "chamfer_box":
+    elif otype == "chamfer_box":
         x0, y0, z0 = _vec3_f(op["min"])
         x1, y1, z1 = _vec3_f(op["max"])
         cx, cy, cz_mid = 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)
@@ -1614,9 +2005,9 @@ def _sdf_op_on_3d_coords(
             ezb = np.float32(z0 + cz_bot) - rz
             d = np.maximum(d, (dx + ezb - np.float32(lim_xb)) * inv_sqrt2)
             d = np.maximum(d, (dy + ezb - np.float32(lim_yb)) * inv_sqrt2)
-        return d.astype(np.float32)
+        d_out = d.astype(np.float32)
 
-    if otype == "cylinder":
+    elif otype == "cylinder":
         cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
         r = float(op["radius"])
         h = float(op["height"])
@@ -1632,12 +2023,12 @@ def _sdf_op_on_3d_coords(
             axial = np.abs(x_e - np.float32(cx + 0.5 * h))
         dx_c = radial - np.float32(r)
         dy_c = axial - np.float32(0.5 * h)
-        return (
+        d_out = (
             np.minimum(np.maximum(dx_c, dy_c), np.float32(0.0))
             + np.sqrt(np.maximum(dx_c, 0.0) ** 2 + np.maximum(dy_c, 0.0) ** 2)
         ).astype(np.float32)
 
-    if otype in ("capsule", "tube"):
+    elif otype in ("capsule", "tube"):
         p0 = np.asarray(_vec3_f(op["p0"]), dtype=np.float32)
         p1 = np.asarray(_vec3_f(op["p1"]), dtype=np.float32)
         r = np.float32(float(op["radius"]))
@@ -1647,14 +2038,15 @@ def _sdf_op_on_3d_coords(
         ba = p1 - p0
         ba2 = float(np.dot(ba, ba))
         if ba2 < 1e-8:
-            return (np.sqrt(pax * pax + pay * pay + paz * paz) - r).astype(np.float32)
-        h_proj = np.clip((pax * ba[0] + pay * ba[1] + paz * ba[2]) / np.float32(ba2), np.float32(0.0), np.float32(1.0))
-        dx = pax - ba[0] * h_proj
-        dy = pay - ba[1] * h_proj
-        dz = paz - ba[2] * h_proj
-        return (np.sqrt(dx * dx + dy * dy + dz * dz) - r).astype(np.float32)
+            d_out = (np.sqrt(pax * pax + pay * pay + paz * paz) - r).astype(np.float32)
+        else:
+            h_proj = np.clip((pax * ba[0] + pay * ba[1] + paz * ba[2]) / np.float32(ba2), np.float32(0.0), np.float32(1.0))
+            dx = pax - ba[0] * h_proj
+            dy = pay - ba[1] * h_proj
+            dz = paz - ba[2] * h_proj
+            d_out = (np.sqrt(dx * dx + dy * dy + dz * dz) - r).astype(np.float32)
 
-    if otype in ("sphere", "ellipsoid"):
+    elif otype in ("sphere", "ellipsoid"):
         cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
         rad = op["radius"]
         rx_r, ry_r, rz_r = _vec3_f(rad) if isinstance(rad, (list, tuple)) else (float(rad), float(rad), float(rad))
@@ -1662,18 +2054,150 @@ def _sdf_op_on_3d_coords(
         qy = ry - np.float32(cy)
         qz = rz - np.float32(cz)
         if abs(rx_r - ry_r) < 1e-5 and abs(rx_r - rz_r) < 1e-5:
-            return (np.sqrt(qx * qx + qy * qy + qz * qz) - np.float32(rx_r)).astype(np.float32)
-        rx_s = np.float32(max(1e-5, rx_r))
-        ry_s = np.float32(max(1e-5, ry_r))
-        rz_s = np.float32(max(1e-5, rz_r))
-        k0 = np.sqrt((qx / rx_s) ** 2 + (qy / ry_s) ** 2 + (qz / rz_s) ** 2)
-        k1 = np.sqrt((qx / (rx_s * rx_s)) ** 2 + (qy / (ry_s * ry_s)) ** 2 + (qz / (rz_s * rz_s)) ** 2)
-        min_r = np.float32(min(rx_r, ry_r, rz_r))
-        return np.where(k0 < 1e-5, -min_r, k0 * (k0 - np.float32(1.0)) / np.maximum(k1, np.float32(1e-8))).astype(
-            np.float32
-        )
+            d_out = (np.sqrt(qx * qx + qy * qy + qz * qz) - np.float32(rx_r)).astype(np.float32)
+        else:
+            rx_s = np.float32(max(1e-5, rx_r))
+            ry_s = np.float32(max(1e-5, ry_r))
+            rz_s = np.float32(max(1e-5, rz_r))
+            k0 = np.sqrt((qx / rx_s) ** 2 + (qy / ry_s) ** 2 + (qz / rz_s) ** 2)
+            k1 = np.sqrt((qx / (rx_s * rx_s)) ** 2 + (qy / (ry_s * ry_s)) ** 2 + (qz / (rz_s * rz_s)) ** 2)
+            min_r = np.float32(min(rx_r, ry_r, rz_r))
+            d_out = np.where(k0 < 1e-5, -min_r, k0 * (k0 - np.float32(1.0)) / np.maximum(k1, np.float32(1e-8))).astype(
+                np.float32
+            )
 
-    return np.full(rx.shape, np.float32(1e6), dtype=np.float32)
+    elif otype == "revolve":
+        cx, cy, cz = _vec3_f(op.get("center", (0.0, 0.0, 0.0)))
+        px = x_e - np.float32(cx)
+        py = ry - np.float32(cy)
+        pz = rz - np.float32(cz)
+        ax = str(op.get("axis", "z")).lower()
+        if ax == "z":
+            u_c, v_c, h_c = px, py, pz
+        elif ax == "y":
+            u_c, v_c, h_c = px, pz, py
+        else:
+            u_c, v_c, h_c = py, pz, px
+        rho = np.sqrt(u_c * u_c + v_c * v_c)
+        prof = np.asarray(op["profile"], dtype=np.float64)
+        n_pts = len(prof)
+        n_seg = n_pts if n_pts >= 3 else 1
+        min_d2 = np.full(rho.shape, np.float32(1e12), dtype=np.float32)
+        computed_edge = False
+        for pass_skip_axis in (True, False):
+            for i in range(n_seg):
+                ar, ah = float(prof[i, 0]), float(prof[i, 1])
+                br, bh = float(prof[(i + 1) % n_pts, 0]), float(prof[(i + 1) % n_pts, 1])
+                if pass_skip_axis and n_pts >= 3 and ar <= 1e-6 and br <= 1e-6:
+                    continue
+                computed_edge = True
+                er, eh = br - ar, bh - ah
+                e2 = er * er + eh * eh
+                pr = rho - np.float32(ar)
+                ph = h_c - np.float32(ah)
+                if e2 < 1e-12:
+                    d2 = pr * pr + ph * ph
+                else:
+                    t_seg = np.clip(
+                        (pr * np.float32(er) + ph * np.float32(eh)) / np.float32(e2),
+                        np.float32(0.0),
+                        np.float32(1.0),
+                    )
+                    dr = pr - np.float32(er) * t_seg
+                    dh = ph - np.float32(eh) * t_seg
+                    d2 = dr * dr + dh * dh
+                min_d2 = np.minimum(min_d2, d2)
+            if computed_edge:
+                break
+        d_abs = np.sqrt(min_d2)
+        if n_pts >= 3:
+            inside = _point_in_polygon_2d(rho, h_c, prof)
+            d_2d = np.where(inside, -d_abs, d_abs).astype(np.float32)
+        else:
+            thick = float(op.get("thickness", 0.0)) if op.get("thickness") is not None else 0.0
+            d_2d = (d_abs - np.float32(0.5 * thick)).astype(np.float32)
+        ar_cfg = op.get("angle_range")
+        if isinstance(ar_cfg, (list, tuple)) and len(ar_cfg) == 2:
+            deg_min, deg_max = float(ar_cfg[0]), float(ar_cfg[1])
+            if (deg_max - deg_min) < (360.0 - 1e-4):
+                a0 = math.radians(deg_min)
+                a1 = math.radians(deg_max)
+                span = a1 - a0
+                d0 = u_c * np.float32(math.sin(a0)) - v_c * np.float32(math.cos(a0))
+                d1 = -u_c * np.float32(math.sin(a1)) + v_c * np.float32(math.cos(a1))
+                d_sec = np.maximum(d0, d1) if span <= math.pi else np.minimum(d0, d1)
+                d_2d = np.maximum(d_2d, d_sec).astype(np.float32)
+        d_out = d_2d
+
+    elif otype == "spline_tube":
+        radii = _extract_spline_radii(op)
+        n_samples = int(op.get("samples", 20))
+        curve, r_samp = _sample_spline_tube(op["points"], radii, n_samples)
+        d_acc = np.full(x_e.shape, np.float32(1e6), dtype=np.float32)
+        for i in range(len(curve) - 1):
+            a = curve[i]
+            b = curve[i + 1]
+            r1 = float(r_samp[i])
+            r2 = float(r_samp[i + 1])
+            ba = b - a
+            l2 = float(np.dot(ba, ba))
+            pax = x_e - a[0]
+            pay = ry - a[1]
+            paz = rz - a[2]
+            if l2 < 1e-12:
+                d_seg = np.sqrt(pax * pax + pay * pay + paz * paz) - np.float32(max(r1, r2))
+            elif abs(r1 - r2) < 1e-6:
+                h_c = np.clip(
+                    (pax * ba[0] + pay * ba[1] + paz * ba[2]) / np.float32(l2),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+                dx = pax - ba[0] * h_c
+                dy = pay - ba[1] * h_c
+                dz = paz - ba[2] * h_c
+                d_seg = np.sqrt(dx * dx + dy * dy + dz * dz) - np.float32(r1)
+            else:
+                rr = np.float32(r1 - r2)
+                a2 = float(l2) - float(r1 - r2) * float(r1 - r2)
+                if a2 <= 1e-10:
+                    d1 = np.sqrt(pax * pax + pay * pay + paz * paz) - np.float32(r1)
+                    dbx = x_e - b[0]
+                    dby = ry - b[1]
+                    dbz = rz - b[2]
+                    d2 = np.sqrt(dbx * dbx + dby * dby + dbz * dbz) - np.float32(r2)
+                    d_seg = np.minimum(d1, d2)
+                else:
+                    l2_f = np.float32(l2)
+                    il2 = np.float32(1.0 / l2)
+                    a2_f = np.float32(a2)
+                    sqrt_a2 = np.float32(math.sqrt(a2))
+                    sqrt_l2 = np.float32(math.sqrt(l2))
+                    y = pax * ba[0] + pay * ba[1] + paz * ba[2]
+                    z = y - l2_f
+                    xx = pax * l2_f - ba[0] * y
+                    xy = pay * l2_f - ba[1] * y
+                    xz = paz * l2_f - ba[2] * y
+                    x2 = xx * xx + xy * xy + xz * xz
+                    sqrt_x2 = np.sqrt(x2)
+                    y2 = y * y * l2_f
+                    z2 = z * z * l2_f
+                    d_top = np.sqrt(x2 + z2) * il2 - np.float32(r2)
+                    d_bot = np.sqrt(x2 + y2) * il2 - np.float32(r1)
+                    mid_x = np.sqrt(np.maximum(np.float32(0.0), x2 * a2_f * il2))
+                    d_mid = (mid_x + y * rr) * il2 - np.float32(r1)
+                    cond_top = (z * sqrt_a2 * sqrt_l2) > (rr * sqrt_x2)
+                    cond_bot = (y * sqrt_a2 * sqrt_l2) < (rr * sqrt_x2)
+                    d_seg = np.where(cond_top, d_top, np.where(cond_bot, d_bot, d_mid))
+            d_acc = np.minimum(d_acc, d_seg)
+        d_out = d_acc.astype(np.float32)
+
+    if d_out is None:
+        return np.full(rx.shape, np.float32(1e6), dtype=np.float32)
+
+    shell_t = _extract_shell_thickness(op)
+    if shell_t is not None:
+        d_out = (np.abs(d_out) - np.float32(0.5 * shell_t)).astype(np.float32)
+    return d_out
 
 
 def _eval_smooth_blend_sdf_and_attrs(
@@ -1691,11 +2215,21 @@ def _eval_smooth_blend_sdf_and_attrs(
     *,
     fallback_style: dict[str, Any] | None = None,
     solved_xforms: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Recursively evaluate `smooth_blend` SDF (`float32`), blended attributes (`3D Bayer 4x4` in `h in [0.25, 0.75]` for features `>= 4 vox`)."""
+    op_tag_names: list[str] | None = None,
+    op_tag_to_id: dict[str, int] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Recursively evaluate `smooth_blend` SDF (`float32`), blended attributes (`3D Bayer 4x4` in `h in [0.25, 0.75]` for features `>= 4 vox`), and per-voxel `op_tag` ids."""
     shape = gx.shape
     k_val = max(0.0, float(sb_op.get("k", 2.0)))
     k_f = np.float32(k_val)
+    blend_mode = str(sb_op.get("blend_mode", "smooth")).strip().lower()
+    if blend_mode not in VALID_BLEND_MODES:
+        blend_mode = "smooth"
+    groove_depth = (
+        float(sb_op["groove_depth"])
+        if sb_op.get("groove_depth") is not None
+        else 0.5 * k_val
+    )
 
     fb_s = dict(fallback_style or {})
     if "color" in sb_op:
@@ -1708,6 +2242,8 @@ def _eval_smooth_blend_sdf_and_attrs(
         fb_s["emissive"] = sb_op["emissive"]
     if "material_id" in sb_op:
         fb_s["material_id"] = sb_op["material_id"]
+    if sb_op.get("tag"):
+        fb_s["tag"] = str(sb_op["tag"]).strip()
 
     sb_bone = str(sb_op.get("bone", "") or "")
     self_xf = _resolve_bone_xform(
@@ -1717,6 +2253,7 @@ def _eval_smooth_blend_sdf_and_attrs(
     d_acc = np.full(shape, np.float32(1e6), dtype=np.float32)
     rgb_acc = np.zeros(shape + (3,), dtype=np.uint8)
     tag_acc = np.full(shape, -1, dtype=np.int16)
+    op_tag_acc = np.full(shape, -1, dtype=np.int16)
     team_acc = np.zeros(shape, dtype=np.float32)
     em_acc = np.zeros(shape, dtype=np.float32)
     mat_acc = np.full(shape, -1, dtype=np.int16)
@@ -1735,6 +2272,7 @@ def _eval_smooth_blend_sdf_and_attrs(
                 em_i,
                 mat_i,
                 feat_i,
+                op_tag_i,
             ) = _eval_smooth_blend_sdf_and_attrs(
                 ch,
                 gx,
@@ -1749,6 +2287,8 @@ def _eval_smooth_blend_sdf_and_attrs(
                 tag_to_id,
                 fallback_style=fb_s,
                 solved_xforms=solved_xforms,
+                op_tag_names=op_tag_names,
+                op_tag_to_id=op_tag_to_id,
             )
             uniform_attrs = False
         else:
@@ -1779,6 +2319,15 @@ def _eval_smooth_blend_sdf_and_attrs(
                 tid_i = len(tag_names)
                 tag_to_id[tname_i] = tid_i
                 tag_names.append(tname_i)
+            otname_i = str(ch.get("tag", fb_s.get("tag", "")) or "").strip()
+            if otname_i and op_tag_names is not None and op_tag_to_id is not None:
+                otid_i = op_tag_to_id.get(otname_i)
+                if otid_i is None:
+                    otid_i = len(op_tag_names)
+                    op_tag_to_id[otname_i] = otid_i
+                    op_tag_names.append(otname_i)
+            else:
+                otid_i = -1
             tm_scalar = float(max(0.0, min(1.0, float(ch.get("team", fb_s.get("team", 0.0))))))
             em_scalar = float(max(0.0, min(1.0, float(ch.get("emissive", fb_s.get("emissive", 0.0))))))
             mid_raw = ch.get("material_id", fb_s.get("material_id"))
@@ -1789,16 +2338,29 @@ def _eval_smooth_blend_sdf_and_attrs(
             if not has_acc:
                 continue
             if k_val > 1e-6:
-                h_sub = np.clip(
-                    np.float32(0.5) + np.float32(0.5) * (d_i + d_acc) / k_f,
-                    np.float32(0.0),
-                    np.float32(1.0),
-                )
-                d_acc = -(
-                    d_i * (np.float32(1.0) - h_sub)
-                    + (-d_acc) * h_sub
-                    - k_f * h_sub * (np.float32(1.0) - h_sub)
-                )
+                if blend_mode == "chamfer":
+                    inv_sqrt2 = np.float32(0.70710678)
+                    d_acc = np.maximum(
+                        np.maximum(d_acc, -d_i),
+                        (d_acc + k_f - d_i) * inv_sqrt2,
+                    )
+                elif blend_mode == "groove":
+                    seam = np.maximum(
+                        np.float32(0.0),
+                        np.float32(1.0) - np.abs(d_acc + d_i) / k_f,
+                    )
+                    d_acc = np.maximum(d_acc, -d_i) + np.float32(groove_depth) * seam
+                else:
+                    h_sub = np.clip(
+                        np.float32(0.5) + np.float32(0.5) * (d_i + d_acc) / k_f,
+                        np.float32(0.0),
+                        np.float32(1.0),
+                    )
+                    d_acc = -(
+                        d_i * (np.float32(1.0) - h_sub)
+                        + (-d_acc) * h_sub
+                        - k_f * h_sub * (np.float32(1.0) - h_sub)
+                    )
             else:
                 d_acc = np.maximum(d_acc, -d_i)
             continue
@@ -1808,6 +2370,7 @@ def _eval_smooth_blend_sdf_and_attrs(
             if uniform_attrs:
                 rgb_acc[:] = col_i
                 tag_acc[:] = tid_i
+                op_tag_acc[:] = otid_i
                 team_acc[:] = tm_scalar
                 em_acc[:] = em_scalar
                 mat_acc[:] = mid_scalar
@@ -1815,6 +2378,7 @@ def _eval_smooth_blend_sdf_and_attrs(
             else:
                 rgb_acc = rgb_i
                 tag_acc = tag_i
+                op_tag_acc = op_tag_i
                 team_acc = tm_i
                 em_acc = em_i
                 mat_acc = mat_i
@@ -1823,19 +2387,34 @@ def _eval_smooth_blend_sdf_and_attrs(
             continue
 
         if k_val > 1e-6:
-            h = np.clip(
-                np.float32(0.5) + np.float32(0.5) * (d_i - d_acc) / k_f,
-                np.float32(0.0),
-                np.float32(1.0),
-            )
-            d_new = d_i * (np.float32(1.0) - h) + d_acc * h - k_f * h * (np.float32(1.0) - h)
-            blend_zone = (h >= np.float32(0.25)) & (h <= np.float32(0.75))
-            if uniform_attrs:
-                large_feat = (feat_acc >= np.float32(4.0)) & (np.float32(feat_scalar) >= np.float32(4.0))
+            if blend_mode == "chamfer":
+                inv_sqrt2 = np.float32(0.70710678)
+                d_new = np.minimum(
+                    np.minimum(d_acc, d_i),
+                    (d_acc - k_f + d_i) * inv_sqrt2,
+                )
+                choose_acc = d_acc <= d_i
+            elif blend_mode == "groove":
+                seam = np.maximum(
+                    np.float32(0.0),
+                    np.float32(1.0) - np.abs(d_acc - d_i) / k_f,
+                )
+                d_new = np.minimum(d_acc, d_i) + np.float32(groove_depth) * seam
+                choose_acc = d_acc <= d_i
             else:
-                large_feat = (feat_acc >= np.float32(4.0)) & (feat_i >= np.float32(4.0))
-            u_bayer = (h - np.float32(0.25)) * np.float32(2.0)
-            choose_acc = np.where(blend_zone & large_feat, u_bayer > bayer_sub, h >= np.float32(0.5))
+                h = np.clip(
+                    np.float32(0.5) + np.float32(0.5) * (d_i - d_acc) / k_f,
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+                d_new = d_i * (np.float32(1.0) - h) + d_acc * h - k_f * h * (np.float32(1.0) - h)
+                blend_zone = (h >= np.float32(0.25)) & (h <= np.float32(0.75))
+                if uniform_attrs:
+                    large_feat = (feat_acc >= np.float32(4.0)) & (np.float32(feat_scalar) >= np.float32(4.0))
+                else:
+                    large_feat = (feat_acc >= np.float32(4.0)) & (feat_i >= np.float32(4.0))
+                u_bayer = (h - np.float32(0.25)) * np.float32(2.0)
+                choose_acc = np.where(blend_zone & large_feat, u_bayer > bayer_sub, h >= np.float32(0.5))
         else:
             d_new = np.minimum(d_acc, d_i)
             choose_acc = d_acc <= d_i
@@ -1846,6 +2425,7 @@ def _eval_smooth_blend_sdf_and_attrs(
             if uniform_attrs:
                 rgb_acc[pick_i] = col_i
                 tag_acc[pick_i] = tid_i
+                op_tag_acc[pick_i] = otid_i
                 team_acc[pick_i] = tm_scalar
                 em_acc[pick_i] = em_scalar
                 mat_acc[pick_i] = mid_scalar
@@ -1853,12 +2433,17 @@ def _eval_smooth_blend_sdf_and_attrs(
             else:
                 rgb_acc[pick_i] = rgb_i[pick_i]
                 tag_acc[pick_i] = tag_i[pick_i]
+                op_tag_acc[pick_i] = op_tag_i[pick_i]
                 team_acc[pick_i] = tm_i[pick_i]
                 em_acc[pick_i] = em_i[pick_i]
                 mat_acc[pick_i] = mat_i[pick_i]
                 feat_acc[pick_i] = feat_i[pick_i]
 
-    return d_acc, rgb_acc, tag_acc, team_acc, em_acc, mat_acc, feat_acc
+    shell_t = _extract_shell_thickness(sb_op)
+    if shell_t is not None and has_acc:
+        d_acc = (np.abs(d_acc) - np.float32(0.5 * shell_t)).astype(np.float32)
+
+    return d_acc, rgb_acc, tag_acc, team_acc, em_acc, mat_acc, feat_acc, op_tag_acc
 
 
 def _apply_smooth_blend_to_grid(
@@ -1879,6 +2464,9 @@ def _apply_smooth_blend_to_grid(
     mat_ids: np.ndarray,
     *,
     solved_xforms: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, bool]] | None = None,
+    op_tag_ids: np.ndarray | None = None,
+    op_tag_names: list[str] | None = None,
+    op_tag_to_id: dict[str, int] | None = None,
 ) -> None:
     """Evaluate a `smooth_blend` container op inside its tight local merged bbox and apply to `(occ, ...)`."""
     sb_bone = str(sb_op.get("bone", "") or "")
@@ -1901,7 +2489,7 @@ def _apply_smooth_blend_to_grid(
     iz_m = np.floor(zs[iz_i] - np.float32(0.5)).astype(np.int32) & 3
     bayer_sub = _BAYER_3D_4X4[iz_m[:, None, None], iy_m[None, :, None], ix_m[None, None, :]]
 
-    d_acc, rgb_b, tag_b, tm_b, em_b, mat_b, _feat_b = _eval_smooth_blend_sdf_and_attrs(
+    d_acc, rgb_b, tag_b, tm_b, em_b, mat_b, _feat_b, op_tag_b = _eval_smooth_blend_sdf_and_attrs(
         sb_op,
         gx,
         gy,
@@ -1914,6 +2502,8 @@ def _apply_smooth_blend_to_grid(
         tag_names,
         tag_to_id,
         solved_xforms=solved_xforms,
+        op_tag_names=op_tag_names,
+        op_tag_to_id=op_tag_to_id,
     )
     solid = d_acc <= np.float32(0.0)
     if not solid.any():
@@ -1937,6 +2527,10 @@ def _apply_smooth_blend_to_grid(
         team[sub_ix] = tm_sub
         emissive[sub_ix] = em_sub
         mat_ids[sub_ix] = mat_sub
+        if op_tag_ids is not None:
+            ot_sub = op_tag_ids[sub_ix]
+            ot_sub[solid] = -1
+            op_tag_ids[sub_ix] = ot_sub
     else:
         occ_sub = occ[sub_ix]
         rgb_sub = rgb[sub_ix]
@@ -1956,6 +2550,10 @@ def _apply_smooth_blend_to_grid(
         team[sub_ix] = tm_sub
         emissive[sub_ix] = em_sub
         mat_ids[sub_ix] = mat_sub
+        if op_tag_ids is not None:
+            ot_sub = op_tag_ids[sub_ix]
+            ot_sub[solid] = op_tag_b[solid]
+            op_tag_ids[sub_ix] = ot_sub
 
 
 def _eval_op_on_3d_coords(
@@ -1968,6 +2566,11 @@ def _eval_op_on_3d_coords(
     """Evaluate exact implicit CSG membership on arbitrary inverse-transformed 3D coordinates `(rx, ry, rz)`."""
     x_e = -rx if mirror_flip else rx
     otype = str(op.get("type", "")).lower()
+
+    if otype in ("revolve", "spline_tube") or (
+        _extract_shell_thickness(op) is not None and otype in _SDF_OP_TYPES
+    ):
+        return _sdf_op_on_3d_coords(op, rx, ry, rz, mirror_flip) <= np.float32(0.0)
 
     if otype == "box":
         x0, y0, z0 = _vec3_f(op["min"])
@@ -2183,6 +2786,8 @@ def _compile_animated_csg_part(
     compiled_frames: list[dict[str, Any]] = []
     tag_names_f0: list[str] = []
     tag_ids_f0: np.ndarray | None = None
+    op_tag_names_f0: list[str] = []
+    op_tag_ids_f0: np.ndarray | None = None
     floating_f0 = 0
 
     for fi, fd in enumerate(frame_defs):
@@ -2194,6 +2799,9 @@ def _compile_animated_csg_part(
         tag_ids = np.full((Z, D, W), -1, dtype=np.int16)
         tag_names: list[str] = []
         tag_to_id: dict[str, int] = {}
+        op_tag_ids = np.full((Z, D, W), -1, dtype=np.int16)
+        op_tag_names: list[str] = []
+        op_tag_to_id: dict[str, int] = {}
         team = np.zeros((Z, D, W), dtype=np.float32)
         emissive = np.zeros((Z, D, W), dtype=np.float32)
         mat_ids = np.full((Z, D, W), -1, dtype=np.int16)
@@ -2218,6 +2826,9 @@ def _compile_animated_csg_part(
                     emissive,
                     mat_ids,
                     solved_xforms=sxf,
+                    op_tag_ids=op_tag_ids,
+                    op_tag_names=op_tag_names,
+                    op_tag_to_id=op_tag_to_id,
                 )
                 continue
             mode = str(op.get("mode", "add")).lower()
@@ -2229,6 +2840,7 @@ def _compile_animated_csg_part(
             if mode == "subtract":
                 occ[m] = False
                 tag_ids[m] = -1
+                op_tag_ids[m] = -1
                 team[m] = 0.0
                 emissive[m] = 0.0
                 mat_ids[m] = -1
@@ -2240,9 +2852,19 @@ def _compile_animated_csg_part(
                     tid = len(tag_names)
                     tag_to_id[tname] = tid
                     tag_names.append(tname)
+                otname = str(op.get("tag", "") or "").strip()
+                if otname:
+                    otid = op_tag_to_id.get(otname)
+                    if otid is None:
+                        otid = len(op_tag_names)
+                        op_tag_to_id[otname] = otid
+                        op_tag_names.append(otname)
+                else:
+                    otid = -1
                 occ[m] = True
                 rgb[m] = col
                 tag_ids[m] = tid
+                op_tag_ids[m] = otid
                 team[m] = float(max(0.0, min(1.0, float(op.get("team", 0.0)))))
                 emissive[m] = float(max(0.0, min(1.0, float(op.get("emissive", 0.0)))))
                 if op.get("material_id") is not None:
@@ -2261,12 +2883,15 @@ def _compile_animated_csg_part(
                 keep = cc_labels == main_cc
                 occ &= keep
                 tag_ids[~keep] = -1
+                op_tag_ids[~keep] = -1
                 team[~keep] = 0.0
                 emissive[~keep] = 0.0
                 mat_ids[~keep] = -1
         if fi == 0:
             tag_names_f0 = tag_names
             tag_ids_f0 = tag_ids
+            op_tag_names_f0 = op_tag_names
+            op_tag_ids_f0 = op_tag_ids
             floating_f0 = fcnt
         compiled_frames.append(
             {
@@ -2275,6 +2900,8 @@ def _compile_animated_csg_part(
                 "team_mask": team,
                 "emissive_mask": emissive,
                 "material_ids": mat_ids,
+                "op_tag_ids": op_tag_ids,
+                "op_tag_names": list(op_tag_names),
             }
         )
 
@@ -2302,6 +2929,8 @@ def _compile_animated_csg_part(
         motion=dict(part_spec.get("motion") or {}),
         recoil=dict(part_spec.get("recoil") or {}),
         extra_frames=compiled_frames[1:],
+        op_tag_ids=op_tag_ids_f0 if op_tag_ids_f0 is not None else np.full((Z, D, W), -1, dtype=np.int16),
+        op_tag_names=op_tag_names_f0,
     )
 
 
@@ -2310,13 +2939,22 @@ def compile_csg_spec(
     *,
     drop_floating: bool = False,
     strict: bool = True,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate and compile a complete `vscsg/1` specification (+ optional parametric `clips`)."""
     depth_err = _check_csg_op_depth(spec)
     if depth_err is not None:
         raise ValueError(depth_err)
+    from .spec_kits import resolve_spec_inheritance
+
+    spec, origin_map = resolve_spec_inheritance(spec, base_dir=base_dir)
+    depth_err = _check_csg_op_depth(spec)
+    if depth_err is not None:
+        raise ValueError(_annotate_errors_with_origin([depth_err], origin_map)[0])
     spec = expand_kitbash_macros(spec)
-    val = csg_validate(spec)
+    val = csg_validate(spec, base_dir=base_dir)
+    if origin_map and val.get("errors"):
+        val["errors"] = _annotate_errors_with_origin(val["errors"], origin_map, spec=spec)
     if strict and not val["ok"]:
         raise ValueError("Invalid CSG spec:\n  - " + "\n  - ".join(val["errors"]))
 
@@ -2680,7 +3318,10 @@ def compile_csg_spec(
         "clips": clips_meta,
         "socket_deltas": socket_deltas_out,
         "attach_deltas": attach_deltas_out,
+        "origin_map": dict(origin_map),
     }
+    if "review" in spec and spec.get("review") is not None:
+        bundle_out["review"] = copy.deepcopy(spec.get("review"))
     if has_rig:
         bundle_out["motion_meta"] = {
             "clips": clips_meta,
@@ -3333,13 +3974,32 @@ def _scale_op_in_place(op: dict[str, Any], s: float) -> None:
     if "radius" in op:
         rad = op["radius"]
         if isinstance(rad, (list, tuple)):
-            op["radius"] = [round(float(v) * s, 3) for v in rad[:3]]
-        else:
+            op["radius"] = [round(float(v) * s, 3) for v in rad]
+        elif rad is not None and not isinstance(rad, bool):
             op["radius"] = round(float(rad) * s, 3)
-    if "height" in op:
-        op["height"] = round(float(op["height"]) * s, 3)
-    if "k" in op:
-        op["k"] = round(float(op["k"]) * s, 3)
+    if "radii" in op and isinstance(op["radii"], (list, tuple)):
+        op["radii"] = [round(float(v) * s, 3) for v in op["radii"]]
+    if "profile" in op and isinstance(op["profile"], list):
+        op["profile"] = [
+            [round(float(pt[0]) * s, 3), round(float(pt[1]) * s, 3)]
+            for pt in op["profile"]
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2
+        ]
+    if "points" in op and isinstance(op["points"], list):
+        op["points"] = [
+            [round(float(v) * s, 3) for v in pt[:3]]
+            for pt in op["points"]
+            if isinstance(pt, (list, tuple)) and len(pt) >= 3
+        ]
+    if "shell" in op and op["shell"] is not None:
+        sh = op["shell"]
+        if isinstance(sh, dict) and "thickness" in sh and not isinstance(sh["thickness"], bool):
+            sh["thickness"] = round(float(sh["thickness"]) * s, 3)
+        elif not isinstance(sh, (bool, dict)):
+            op["shell"] = round(float(sh) * s, 3)
+    for skey in ("height", "k", "thickness", "groove_depth"):
+        if skey in op and op[skey] is not None and not isinstance(op[skey], bool):
+            op[skey] = round(float(op[skey]) * s, 3)
     for ckey in ("chamfer_xy", "chamfer_z", "chamfer_z_bottom"):
         if ckey in op:
             op[ckey] = round(float(op[ckey]) * s, 3)

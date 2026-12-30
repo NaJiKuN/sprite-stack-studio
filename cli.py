@@ -1047,6 +1047,7 @@ def _build_build_csg_parser() -> argparse.ArgumentParser:
     p.add_argument("--art-scale", type=int, default=None, help="Explicit integer pixel-art upscale factor on --ref")
     p.add_argument("--target-size", type=str, default=None, help="Optional WxDxZ target voxel size for high-res concept art")
     p.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
+    p.add_argument("--kit-dir", type=str, default=None, help="Optional root directory for resolving extends/use relative JSON files")
     p.add_argument("--drop-floating", action="store_true", help="Automatically remove disconnected floating voxel dust")
     return p
 
@@ -1066,13 +1067,14 @@ def _run_build_csg(argv: list[str]) -> int:
         print(f"[error] CSG spec not found: {spec_path}", file=sys.stderr)
         return 1
 
+    base_dir = Path(args.kit_dir).expanduser().resolve() if args.kit_dir else spec_path.parent
     t0 = time.perf_counter()
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         if not isinstance(spec, dict):
             print(f"[error] Invalid CSG spec '{spec_path.name}': expected JSON object", file=sys.stderr)
             return 1
-        val = engine_csg.csg_validate(spec)
+        val = engine_csg.csg_validate(spec, base_dir=base_dir)
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] Failed to read CSG spec '{spec_path.name}': {exc}", file=sys.stderr)
         return 1
@@ -1093,7 +1095,12 @@ def _run_build_csg(argv: list[str]) -> int:
         return 2
 
     try:
-        bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+        bundle = engine_csg.compile_csg_spec(
+            spec,
+            drop_floating=bool(args.drop_floating),
+            strict=True,
+            base_dir=base_dir,
+        )
     except (ValueError, OSError, EOFError) as exc:
         print(f"[error] CSG compile failed: {exc}", file=sys.stderr)
         return 1
@@ -2309,11 +2316,16 @@ def _run_author_check(argv: list[str]) -> int:
                 vs_path = Path(built["vsvox_path"])
                 build_diags = list(built["diagnostics"])
             else:
-                val = engine_csg.csg_validate(spec)
+                val = engine_csg.csg_validate(spec, base_dir=src.parent)
                 if not val["ok"]:
                     print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
                     return 2
-                bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+                bundle = engine_csg.compile_csg_spec(
+                    spec,
+                    drop_floating=bool(args.drop_floating),
+                    strict=True,
+                    base_dir=src.parent,
+                )
                 vs_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
                     bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
                 )
@@ -2454,12 +2466,29 @@ def _run_look_round(argv: list[str]) -> int:
             return 1
     t0 = time.perf_counter()
     try:
+        lr_source: Path | dict[str, Any] = src
+        lr_asset_id: str | None = args.asset_id
+        if src.suffix.lower() == ".json":
+            spec_raw = json.loads(src.read_text(encoding="utf-8"))
+            if isinstance(spec_raw, dict) and str(spec_raw.get("schema") or "") != "vsply/1":
+                from engine import csg_voxel as engine_csg
+                from engine import spec_kits as engine_kits
+                val = engine_csg.csg_validate(spec_raw, base_dir=src.parent)
+                if not val["ok"]:
+                    print(f"[error] Invalid CSG spec ({len(val['errors'])} errors):", file=sys.stderr)
+                    for e in val["errors"]:
+                        print(f"  - {e}", file=sys.stderr)
+                    return 2
+                resolved_spec, _ = engine_kits.resolve_spec_inheritance(spec_raw, base_dir=src.parent)
+                lr_source = resolved_spec
+                if lr_asset_id is None:
+                    lr_asset_id = str(resolved_spec.get("asset_id") or src.stem)
         res = engine_inv.render_look_round_strip(
-            src,
+            lr_source,
             args.out,
             yaw_deg=float(args.yaw),
             elev_deg=args.elev,
-            asset_id=args.asset_id,
+            asset_id=lr_asset_id,
             ref_image_path=args.ref,
             color_bands=color_bands,
         )
