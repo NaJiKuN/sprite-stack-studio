@@ -93,6 +93,10 @@ func clear() -> void:
 
 
 func record(cmd: Dictionary) -> void:
+	var tick: int = int(cmd.get("tick", 0))
+	if tick < 0 or tick > 0xFFFFFFFF:
+		push_error("VSRJ command tick out of u32 range [0, %d]: %d" % [0xFFFFFFFF, tick])
+		return
 	var raw_args = cmd.get("args", PackedInt64Array())
 	var packed := PackedInt64Array()
 	if raw_args is PackedInt64Array:
@@ -101,12 +105,12 @@ func record(cmd: Dictionary) -> void:
 		for v in (raw_args as Array):
 			packed.append(int(v))
 	commands.append({
-		"tick": int(cmd.get("tick", 0)),
+		"tick": tick,
 		"faction": int(cmd.get("faction", 0)),
 		"cmd_type": int(cmd.get("cmd_type", 0)),
 		"args": packed,
 	})
-	final_tick = maxi(final_tick, int(cmd.get("tick", 0)))
+	final_tick = maxi(final_tick, tick)
 
 
 func get_commands_for_tick(tick: int) -> Array[Dictionary]:
@@ -126,6 +130,14 @@ static func _fnv1a_32_continue(h: int, data: PackedByteArray, offset: int = 0, l
 
 func encode_journal(p_final_tick: int = -1, p_final_hash: int = 0) -> PackedByteArray:
 	var use_tick: int = maxi(p_final_tick, final_tick) if p_final_tick >= 0 else final_tick
+	if use_tick < 0 or use_tick > 0xFFFFFFFF:
+		push_error("VSRJ final_tick out of u32 range [0, %d]: %d" % [0xFFFFFFFF, use_tick])
+		return PackedByteArray()
+	for c in commands:
+		var ct: int = int(c["tick"])
+		if ct < 0 or ct > 0xFFFFFFFF:
+			push_error("VSRJ command tick out of u32 range [0, %d]: %d" % [0xFFFFFFFF, ct])
+			return PackedByteArray()
 	var use_hash: int = p_final_hash if p_final_tick >= 0 else final_hash_i64
 	final_tick = use_tick
 	final_hash_i64 = use_hash
@@ -190,6 +202,10 @@ static func decode_journal(bytes: PackedByteArray) -> Dictionary:
 		if spb.get_available_bytes() < 20:
 			return {"ok": false, "error": "Truncated VSRJ command header"}
 		var t: int = spb.get_64()
+		if t < 0:
+			return {"ok": false, "error": "VSRJ negative command tick: %d" % t}
+		if t > f_tick:
+			return {"ok": false, "error": "VSRJ command tick (%d) > final_tick (%d)" % [t, f_tick]}
 		var fac: int = spb.get_32()
 		var ctype: int = spb.get_32()
 		var argc: int = spb.get_u32()
@@ -221,6 +237,8 @@ static func decode_journal(bytes: PackedByteArray) -> Dictionary:
 
 func save_journal_file(path: String, p_final_tick: int = -1, p_final_hash: int = 0) -> bool:
 	var bytes: PackedByteArray = encode_journal(p_final_tick, p_final_hash)
+	if bytes.is_empty():
+		return false
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
 		return false

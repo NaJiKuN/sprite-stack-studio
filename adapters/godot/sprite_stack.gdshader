@@ -31,6 +31,7 @@ uniform float inner_outline_alpha = 0.85;
 
 uniform int shading_bands = 0; // 0 = smooth legacy, >1 = Bayer-dithered quantized lightfield
 uniform float hue_shift_strength = 0.0; // 0.0 = disabled legacy, >0.001 = Linear Oklab ΔL=0 hue-shift
+uniform bool occlusion_dither_enabled = false;
 
 varying vec4 v_modulate;
 
@@ -282,7 +283,14 @@ void fragment() {
 				rgb = best_rgb;
 			}
 
-			COLOR = vec4(rgb, base_col.a) * v_modulate;
+			if (occlusion_dither_enabled && v_modulate.a < 0.999) {
+				if (v_modulate.a <= 0.01 || bayer4x4(ivec2(floor(FRAGCOORD.xy))) >= clamp(v_modulate.a, 0.0, 1.0)) {
+					discard;
+				}
+				COLOR = vec4(rgb * v_modulate.rgb, 1.0);
+			} else {
+				COLOR = vec4(rgb, base_col.a) * v_modulate;
+			}
 		}
 	}
 }

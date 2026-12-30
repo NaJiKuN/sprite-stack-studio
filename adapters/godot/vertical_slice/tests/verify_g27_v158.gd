@@ -54,6 +54,13 @@ var _vk_img_prev: Image = null
 var _vk_img_pre_crater: Image = null
 var _vk_img_lit_a: Image = null
 var _vk_img_ta_off: Image = null
+var _vk_img_m201_wall: Image = null
+var _vk_m2_vp: SubViewport = null
+var _vk_m2_unit: Node2D = null
+var _vk_m2_ref_px: int = 0
+var _vk_m2_occ_px: int = 0
+var _vk_m2_zero_px: int = 0
+var _vk_m201_diff: float = 0.0
 var _vk_yaw_diffs: Array[float] = []
 var _vk_crater_diff: float = 0.0
 var _vk_norm_delta_135: float = 0.0
@@ -168,6 +175,68 @@ static func _make_synthetic_cliff_vsmap(
 		"splat_rgba8_bytes": raw_s.size(),
 		"splat_rgba8_zlib_b64": Marshalls.raw_to_base64(comp_s),
 	}
+
+
+static func _make_tall_thin_wall_vsmap(with_wall: bool) -> Dictionary:
+	var gw: int = 33
+	var gd: int = 33
+	var cell_sz: float = 8.0
+	var hw: float = float(gw - 1) * cell_sz * 0.5
+	var hd: float = float(gd - 1) * cell_sz * 0.5
+
+	var spb := StreamPeerBuffer.new()
+	spb.big_endian = false
+	for iy in range(gd):
+		var wy: float = float(iy) * cell_sz - hd
+		for ix in range(gw):
+			var wx: float = float(ix) * cell_sz - hw
+			var h: float = 0.0
+			if ix == 0 and iy == 0:
+				h = -48.0 # forces z_min_vox = -56.0
+			elif ix == gw - 1 and iy == gd - 1:
+				h = 176.0 # forces z_max_vox = 180.0 (z_span = 236.0)
+			elif with_wall and absf(wx) <= 48.0 and wy >= 0.0 and wy <= 8.0:
+				h = 40.0
+			spb.put_32(int(round(h * 1024.0)))
+	var raw_h: PackedByteArray = spb.data_array
+	var comp_h: PackedByteArray = raw_h.compress(FileAccess.COMPRESSION_DEFLATE)
+
+	var s_sz: int = 32
+	var raw_s := PackedByteArray()
+	raw_s.resize(s_sz * s_sz * 4)
+	for i in range(s_sz * s_sz):
+		var o: int = i * 4
+		raw_s[o] = 220
+		raw_s[o + 1] = 35
+		raw_s[o + 2] = 0
+		raw_s[o + 3] = 0
+	var comp_s: PackedByteArray = raw_s.compress(FileAccess.COMPRESSION_DEFLATE)
+
+	return {
+		"schema": "vsmap/1",
+		"name": "g27_tall_thin_wall",
+		"biome": "desert",
+		"grid_w": gw,
+		"grid_d": gd,
+		"cell_size_q10": int(round(cell_sz * 1024.0)),
+		"water_level_q10": -999 * 1024,
+		"heights_q10_bytes": raw_h.size(),
+		"heights_q10_i32_zlib_b64": Marshalls.raw_to_base64(comp_h),
+		"splat_size": s_sz,
+		"splat_rgba8_bytes": raw_s.size(),
+		"splat_rgba8_zlib_b64": Marshalls.raw_to_base64(comp_s),
+	}
+
+
+static func _count_alpha_pixels(img: Image, min_a: float) -> int:
+	if img == null or img.is_empty():
+		return 0
+	var cnt: int = 0
+	for y in range(img.get_height()):
+		for x in range(img.get_width()):
+			if img.get_pixel(x, y).a > min_a:
+				cnt += 1
+	return cnt
 
 
 func _generate_track_a_bundle() -> Dictionary:
@@ -312,6 +381,7 @@ func run_headless_gates(assert_cb: Callable, root_node: Node) -> void:
 	_root_node = root_node
 	_test_g27_cpu_track_a()
 	_test_g27_cpu_track_b()
+	_test_g27_m2_regressions()
 	_cleanup_temp_root()
 	_root_node = null
 	_assert_fn = Callable()
@@ -534,6 +604,125 @@ func _test_g27_cpu_track_b() -> void:
 	print("PASS G27-CPU-TRACK-B: maps=%d/5 (max_vram=%d<=262144) | roundtrip_max_err=%.4f<=0.50 | flood/dry craters OK | occ 0°=%.1f 180°=%.1f | orphans=%d" % [
 		maps_ok, max_vram, max_rt_err, float(occ0.get("occluded_z_vox", 0.0)), float(occ180.get("occluded_z_vox", 0.0)), orphans_d,
 	])
+
+
+func _test_g27_m2_regressions() -> void:
+	var base_orphans: int = int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
+
+	# M2-01: Dynamic march budget & tall thin-wall CPU parity at low pitch
+	var sh_code: String = FileAccess.get_file_as_string("res://voxel_terrain_canvas2d.gdshader")
+	_assert_true(sh_code.contains("const int MAX_MARCH_STEPS = 256;"), "G27-M2-01 shader MAX_MARCH_STEPS must be 256")
+	_assert_true(sh_code.contains("max_dz_xy") and sh_code.contains("eff_step_z"), "G27-M2-01 shader must compute horizontal-safe dynamic step_count")
+	var terr := _VoxelTerrainCanvas2D.new()
+	terr.pitch_deg = 15.0
+	terr.camera_yaw_deg = 0.0
+	terr.camera_center_vs = Vector2.ZERO
+	terr.pixel_scale = 2.0
+	_assert_true(bool(terr.load_vsmap_dict(_make_tall_thin_wall_vsmap(true)).get("ok", false)), "G27-M2-01 tall thin wall vsmap failed to load")
+	var wall_cpos: Vector2 = terr.world_to_canvas_pos(Vector3(0.0, 4.0, 20.0))
+	var wall_hit: Vector3 = terr.canvas_to_world_pos(wall_cpos)
+	_assert_true(wall_hit.z >= 18.0, "G27-M2-01 CPU canvas_to_world_pos missed tall thin wall at pitch=15° (hit_z=%.2f)" % wall_hit.z)
+	terr.free()
+
+	# M2-02: LEGACY_PER_SLICE occlusion uses Bayer dither uniform instead of pow(..., 1/occ_layers)
+	var pa_paths: Dictionary = _export_path_a_assets()
+	var grizzly_meta: String = str(pa_paths.get("grizzly_v2", ""))
+	var u_leg := _SpriteStack2D.new()
+	u_leg.auto_animate = false
+	u_leg.render_mode = _SpriteStack2D.RenderMode.LEGACY_PER_SLICE
+	_assert_true(u_leg.load_manifest(grizzly_meta) == OK, "G27-M2-02 failed to load grizzly_v2")
+	u_leg.terrain_occlusion_alpha = 0.28
+	u_leg.terrain_occlude_z_vox = 999.0
+	u_leg._render_stack()
+	var mat0: ShaderMaterial = u_leg._parts[0]["material"] as ShaderMaterial
+	_assert_true(bool(mat0.get_shader_parameter("occlusion_dither_enabled")), "G27-M2-02 occlusion_dither_enabled must be true when occluded")
+	_assert_true(not bool(u_leg._has_active_shadow), "G27-M2-02 shadow must be suppressed when terrain_occlude_z_vox > 0.5")
+	u_leg.terrain_occlusion_alpha = 0.0
+	u_leg._render_stack()
+	_assert_true(not bool(u_leg._has_active_shadow), "G27-M2-02 shadow must stay suppressed at alpha=0.0")
+	u_leg.terrain_occlude_z_vox = 0.0
+	u_leg._render_stack()
+	_assert_true(not bool(mat0.get_shader_parameter("occlusion_dither_enabled")), "G27-M2-02 occlusion_dither_enabled must reset to false when unoccluded")
+
+	# M2-03: SpriteStackBatch2D keeps mmi.z_index == 0 when y_band_height > 0
+	var batch := _SpriteStackBatch2D.new()
+	batch.y_band_height = 64
+	if _root_node != null:
+		_root_node.add_child(batch)
+	_assert_true(batch.register_swarm_asset("m2_swarm", grizzly_meta) == OK, "G27-M2-03 failed to register swarm asset")
+	var insts: Array[Dictionary] = [
+		{"pos": Vector2(0.0, -10.0), "pixel_scale": 1.0, "color": Color.WHITE},
+		{"pos": Vector2(0.0, 100.0), "pixel_scale": 1.0, "color": Color.WHITE},
+	]
+	batch.set_swarm_instances("m2_swarm", insts)
+	var bands: Dictionary = batch._swarm_batches["m2_swarm"]["bands"]
+	_assert_true(bands.has(-1) and bands.has(1), "G27-M2-03 expected bands -1 and 1 for y=-10 and y=100")
+	for bk in [-1, 1]:
+		if bands.has(bk):
+			var mmi: MultiMeshInstance2D = bands[bk]["mmi_main"]
+			_assert_true(mmi.z_index == 0, "G27-M2-03 band %d mmi.z_index=%d != 0 (breaks sort_children_by_y)" % [bk, mmi.z_index])
+	batch.y_band_height = 0
+	batch.set_swarm_instances("m2_swarm", insts)
+	var bands0: Dictionary = batch._swarm_batches["m2_swarm"]["bands"]
+	_assert_true(bands0.has(0) and (bands0[0]["mmi_main"] as MultiMeshInstance2D).z_index == -1, "G27-M2-03 y_band_height=0 must keep mmi.z_index==-1")
+	batch.clear_swarm_batch()
+	if _root_node != null and batch.get_parent() == _root_node:
+		_root_node.remove_child(batch)
+	batch.free()
+	u_leg.free()
+
+	# M2-04: 12-bit LUT packing rejects atlas/coordinate > 4095 without silent clamping
+	var lut_bad_w: ImageTexture = _SpriteStack2D._build_slice_lut_tex(64, 64, 1, 1, {
+		"width": 4200, "height": 64, "cols": 65, "origin_x": 0, "origin_y": 0, "stride_x": 64, "stride_y": 64,
+	})
+	var lut_bad_h: ImageTexture = _SpriteStack2D._build_slice_lut_tex(64, 64, 1, 1, {
+		"width": 64, "height": 4100, "cols": 1, "origin_x": 0, "origin_y": 0, "stride_x": 64, "stride_y": 64,
+	})
+	var lut_bad_ox: ImageTexture = _SpriteStack2D._build_slice_lut_tex(64, 64, 1, 1, {
+		"cols": 2, "origin_x": 4100, "origin_y": 0, "stride_x": 64, "stride_y": 64,
+	})
+	_assert_true(lut_bad_w == null and lut_bad_h == null and lut_bad_ox == null, "G27-M2-04 _build_slice_lut_tex must return null on coords/dims > 4095")
+
+	var big_dir: String = TEMP_ROOT.path_join("m2_big_atlas")
+	DirAccess.make_dir_recursive_absolute(big_dir)
+	var big_png: String = big_dir.path_join("big.png")
+	var big_img := Image.create(4100, 16, false, Image.FORMAT_RGBA8)
+	big_img.fill(Color(0.8, 0.2, 0.2, 1.0))
+	_assert_true(big_img.save_png(big_png) == OK, "G27-M2-04 failed to save synthetic 4100x16 atlas")
+	var big_meta_path: String = big_dir.path_join("metadata.json")
+	var big_meta := {
+		"asset_id": "m2_big_atlas",
+		"canonical_size": [16, 16, 1],
+		"working_size": [16, 16, 1],
+		"slice_count": 1,
+		"parts": [{
+			"id": "base_hull",
+			"slice_size": [16, 16],
+			"slice_count": 1,
+			"frame_count": 1,
+			"slices_per_frame": 1,
+			"z_offset": 0,
+			"atlas": {"cols": 1, "rows": 1, "width": 4100, "height": 16, "cell_padding": 0, "stride_x": 16, "stride_y": 16},
+			"files": {"color": "big.png"},
+		}],
+	}
+	var f_big := FileAccess.open(big_meta_path, FileAccess.WRITE)
+	_assert_true(f_big != null, "G27-M2-04 failed to write synthetic metadata.json")
+	if f_big != null:
+		f_big.store_string(JSON.stringify(big_meta))
+		f_big.close()
+	var u_big := _SpriteStack2D.new()
+	u_big.auto_animate = false
+	u_big.render_mode = _SpriteStack2D.RenderMode.SINGLE_QUAD_FAST
+	_assert_true(u_big.load_manifest(big_meta_path) == OK, "G27-M2-04 load_manifest on 4100px atlas should still succeed via fallback")
+	_assert_true(not bool(u_big._fast_ready), "G27-M2-04 4100px atlas must disable _fast_ready")
+	_assert_true(u_big._parts.size() == 1 and u_big._parts[0]["fast_material"] == null, "G27-M2-04 4100px atlas must not build corrupted fast_material")
+	u_big._render_stack()
+	u_big.free()
+
+	var orphans_d: int = maxi(0, int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - base_orphans)
+	_assert_true(orphans_d == 0, "G27-M2 orphan leak: delta=%d" % orphans_d)
+	print("PASS G27-M2-CPU: M2-01 wall_hit_z=%.2f | M2-02 dither_toggle=OK | M2-03 band_z_index=0 | M2-04 lut_4095_guard=OK | orphans=%d" % [wall_hit.z, orphans_d])
 
 
 # ---------------------------------------------------------------------------
@@ -861,6 +1050,91 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 			var lum_on: float = _patch_mean_luma(img, sc_center, 48)
 			_vk_ta_lum_delta = lum_on - lum_off
 			_assert_true(_vk_ta_lum_delta > 0.04, "G27-VK-TERRAIN-2D Track A PointLight2D delta=%.4f <= 0.04 (off=%.3f on=%.3f)" % [_vk_ta_lum_delta, lum_off, lum_on])
+			# Transition to Phase 5: M2-01 tall thin-wall Vulkan check
+			if _vk_track_a_root != null and is_instance_valid(_vk_track_a_root):
+				_vk_track_a_root.visible = false
+			_vk_light.visible = false
+			_vk_modulate.color = Color.WHITE
+			_vk_cam.position = Vector2.ZERO
+			_vk_cam.zoom = Vector2.ONE
+			_vk_terrain.visible = true
+			_vk_terrain.pitch_deg = 15.0
+			_vk_terrain.camera_yaw_deg = 0.0
+			_vk_terrain.camera_center_vs = Vector2.ZERO
+			_vk_terrain.pixel_scale = 2.0
+			_vk_terrain.load_vsmap_dict(_make_tall_thin_wall_vsmap(true))
+			_vk_phase = 5
+			_vk_sub = 0
+		return false
+
+	# Phase 5: M2-01 live Vulkan tall z_span=236 low-pitch thin-wall render (wall vs flat control)
+	if _vk_phase == 5:
+		_vk_wait += 1
+		if _vk_wait < 3:
+			return false
+		_vk_wait = 0
+		var img: Image = _capture_vk_vp()
+		if _vk_sub == 0:
+			_vk_img_m201_wall = img
+			_vk_terrain.load_vsmap_dict(_make_tall_thin_wall_vsmap(false))
+			_vk_sub = 1
+		else:
+			var wall_cpos: Vector2 = _vk_terrain.world_to_canvas_pos(Vector3(0.0, 4.0, 20.0))
+			var sc_pt: Vector2 = wall_cpos + Vector2(float(VP_W) * 0.5, float(VP_H) * 0.5)
+			var l_wall: float = _patch_mean_luma(_vk_img_m201_wall, sc_pt, 4)
+			var l_flat: float = _patch_mean_luma(img, sc_pt, 4)
+			_vk_m201_diff = absf(l_wall - l_flat)
+			_assert_true(_vk_m201_diff > 0.03, "G27-M2-01 Vulkan tall thin wall tunneled through (wall=%.3f flat=%.3f diff=%.4f <= 0.03)" % [l_wall, l_flat, _vk_m201_diff])
+
+			# Transition to Phase 6: M2-02 live Vulkan LEGACY_PER_SLICE occlusion in transparent 256x256 SubViewport
+			_vk_m2_vp = SubViewport.new()
+			_vk_m2_vp.size = Vector2i(256, 256)
+			_vk_m2_vp.disable_3d = true
+			_vk_m2_vp.transparent_bg = true
+			_vk_m2_vp.use_hdr_2d = false
+			_vk_m2_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+			_vk_m2_vp.canvas_item_default_texture_filter = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_NEAREST
+			_root_node.add_child(_vk_m2_vp)
+
+			_vk_m2_unit = _SpriteStack2D.new()
+			_vk_m2_unit.auto_animate = false
+			_vk_m2_unit.render_mode = _SpriteStack2D.RenderMode.LEGACY_PER_SLICE
+			_vk_m2_unit.use_shared_outline_batch = false
+			_vk_m2_unit.position = Vector2(128.0, 192.0)
+			_vk_m2_unit.z_scale = 2.0
+			_vk_m2_vp.add_child(_vk_m2_unit)
+			_vk_m2_unit.load_manifest(str(_vk_pa_paths["grizzly_v2"]))
+			_vk_m2_unit.terrain_occlude_z_vox = 999.0
+			_vk_m2_unit.terrain_occlusion_alpha = 1.0
+			_vk_m2_unit._render_stack()
+			_vk_phase = 6
+			_vk_sub = 0
+		return false
+
+	# Phase 6: M2-02 alpha=1.0 reference vs alpha=0.28 Bayer dither vs alpha=0.0 zero leak
+	if _vk_phase == 6:
+		_vk_wait += 1
+		if _vk_wait < 3:
+			return false
+		_vk_wait = 0
+		var img_m2: Image = _vk_m2_vp.get_texture().get_image()
+		if _vk_sub == 0:
+			_vk_m2_ref_px = _count_alpha_pixels(img_m2, 0.5)
+			_assert_true(_vk_m2_ref_px > 100, "G27-M2-02 reference alpha=1.0 occluded pixel count too small: %d" % _vk_m2_ref_px)
+			_vk_m2_unit.terrain_occlusion_alpha = 0.28
+			_vk_m2_unit._render_stack()
+			_vk_sub = 1
+		elif _vk_sub == 1:
+			_vk_m2_occ_px = _count_alpha_pixels(img_m2, 0.5)
+			var ratio: float = float(_vk_m2_occ_px) / maxf(1.0, float(_vk_m2_ref_px))
+			_assert_true(_vk_m2_occ_px > 0 and ratio >= 0.12 and ratio <= 0.45, "G27-M2-02 LEGACY_PER_SLICE alpha=0.28 ratio=%.3f out of [0.12..0.45] (occ=%d ref=%d)" % [ratio, _vk_m2_occ_px, _vk_m2_ref_px])
+			_vk_m2_unit.terrain_occlusion_alpha = 0.0
+			_vk_m2_unit._render_stack()
+			_vk_sub = 2
+		else:
+			_vk_m2_zero_px = _count_alpha_pixels(img_m2, 0.01)
+			_assert_true(_vk_m2_zero_px == 0, "G27-M2-02 LEGACY_PER_SLICE alpha=0.0 leaked %d px" % _vk_m2_zero_px)
+			_assert_true(not bool(_vk_m2_unit._has_active_shadow), "G27-M2-02 LEGACY_PER_SLICE alpha=0.0 must suppress shadow")
 			_dispose_vk_scene()
 			_vk_phase = 4
 			_vk_sub = 0
@@ -872,12 +1146,13 @@ func step_vulkan_gate(assert_fn: Callable) -> bool:
 		if _vk_wait >= 2:
 			var orphans_d: int = maxi(0, int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - _vk_baseline_orphans)
 			_assert_true(orphans_d == 0, "G27-VK-TERRAIN-2D orphan leak after dispose: delta=%d" % orphans_d)
-			print("PASS G27-VK-TERRAIN-2D: dc=%d ch=%d | yaw_diffs=[%.3f,%.3f,%.3f] | crater_diff=%.3f | NORM135=+%.3f NORM270=+%.3f | TrackA_light=+%.3f | occ=OK | captured=%s | orphans=%d" % [
+			print("PASS G27-VK-TERRAIN-2D: dc=%d ch=%d | yaw_diffs=[%.3f,%.3f,%.3f] | crater_diff=%.3f | NORM135=+%.3f NORM270=+%.3f | TrackA_light=+%.3f | M2-01_diff=%.3f M2-02=%d/%d/%d | occ=OK | captured=%s | orphans=%d" % [
 				_vk_terrain_dc, _vk_terrain_children,
 				_vk_yaw_diffs[0] if _vk_yaw_diffs.size() > 0 else 0.0,
 				_vk_yaw_diffs[1] if _vk_yaw_diffs.size() > 1 else 0.0,
 				_vk_yaw_diffs[2] if _vk_yaw_diffs.size() > 2 else 0.0,
 				_vk_crater_diff, _vk_norm_delta_135, _vk_norm_delta_270, _vk_ta_lum_delta,
+				_vk_m201_diff, _vk_m2_occ_px, _vk_m2_ref_px, _vk_m2_zero_px,
 				str(_vk_captured), orphans_d,
 			])
 			return true
@@ -919,6 +1194,13 @@ func _dispose_vk_scene() -> void:
 	_vk_img_pre_crater = null
 	_vk_img_lit_a = null
 	_vk_img_ta_off = null
+	_vk_img_m201_wall = null
+	_vk_m2_unit = null
+	if _vk_m2_vp != null and is_instance_valid(_vk_m2_vp):
+		if _vk_m2_vp.get_parent() != null:
+			_vk_m2_vp.get_parent().remove_child(_vk_m2_vp)
+		_vk_m2_vp.free()
+	_vk_m2_vp = null
 	_vk_units.clear()
 	_vk_occ_unit = null
 	_vk_track_a_root = null

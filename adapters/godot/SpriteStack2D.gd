@@ -410,6 +410,7 @@ var _fire_cursor_by_key: Dictionary = {}
 # Rendering resources & pooled RenderingServer canvas items
 var _shader: Shader = null
 var _fast_shader: Shader = null
+var _fast_ready: bool = true
 var _shadow_shader: Shader = null
 var _shadow_material: ShaderMaterial = null
 var _empty_tex: ImageTexture = null
@@ -769,6 +770,11 @@ static func _build_slice_lut_tex(
 	spf: int,
 	atlas: Dictionary
 ) -> ImageTexture:
+	var atlas_w: int = int(atlas.get("width", 0))
+	var atlas_h: int = int(atlas.get("height", 0))
+	if atlas_w > 4095 or atlas_h > 4095 or sw > 4095 or sh > 4095:
+		push_warning("SpriteStack2D: atlas/slice (%dx%d, slice %dx%d) exceeds 12-bit LUT limit (4095 px); rejecting fast-mode LUT." % [atlas_w, atlas_h, sw, sh])
+		return null
 	var total: int = maxi(1, fc * spf)
 	var cols: int = int(atlas["cols"])
 	var origin_x: int = int(atlas["origin_x"])
@@ -790,8 +796,8 @@ static func _build_slice_lut_tex(
 		var phys_idx: int = lut[aidx] if (aidx < lut.size()) else aidx
 		var col: int = phys_idx % cols
 		var row: int = phys_idx / cols
-		src_xs[aidx] = origin_x + col * stride_x
-		src_ys[aidx] = origin_y + row * stride_y
+		var sx: int = origin_x + col * stride_x
+		var sy: int = origin_y + row * stride_y
 		var tx: int = 0
 		var ty: int = 0
 		var tw: int = sw
@@ -802,10 +808,21 @@ static func _build_slice_lut_tex(
 			ty = tr.y
 			tw = tr.z
 			th = tr.w
+		var tw_c: int = maxi(0, tw)
+		var th_c: int = maxi(0, th)
+		if (
+			sx < 0 or sx > 4095 or sy < 0 or sy > 4095
+			or tx < 0 or tx > 4095 or ty < 0 or ty > 4095
+			or tw_c > 4095 or th_c > 4095
+		):
+			push_warning("SpriteStack2D: LUT entry %d (src=%d,%d tight=%d,%d,%d,%d) exceeds 12-bit range [0..4095]; rejecting fast-mode LUT." % [aidx, sx, sy, tx, ty, tw_c, th_c])
+			return null
+		src_xs[aidx] = sx
+		src_ys[aidx] = sy
 		tr_xs[aidx] = tx
 		tr_ys[aidx] = ty
-		tr_ws[aidx] = maxi(0, tw)
-		tr_hs[aidx] = maxi(0, th)
+		tr_ws[aidx] = tw_c
+		tr_hs[aidx] = th_c
 		empties[aidx] = 1 if (tw <= 0 or th <= 0) else 0
 
 	var img := Image.create(total, 1, false, Image.FORMAT_RGBAF)
@@ -897,6 +914,7 @@ func _load_texture_path(img_path: String) -> Texture2D:
 
 func _clear_loaded_asset() -> void:
 	_parts.clear()
+	_fast_ready = true
 	_sockets.clear()
 	_clips.clear()
 	_clip_order.clear()
@@ -1215,33 +1233,42 @@ func load_manifest(path: String) -> Error:
 				"tight_rects": tight_rects,
 				"z_remap_lut": z_remap_lut,
 			}
-			var slice_lut_tex: ImageTexture = _build_slice_lut_tex(sw, sh, fc, spf, atlas_meta)
-
-			# Allocate TWO independent ShaderMaterials per part for SingleQuadFast:
-			# fast_material (shadow_only_pass=false permanently) and
-			# fast_shadow_material (shadow_only_pass=true permanently).
-			var fast_mat := ShaderMaterial.new()
-			var fast_sh_mat := ShaderMaterial.new()
-			if _fast_shader != null:
-				fast_mat.shader = _fast_shader
-				fast_sh_mat.shader = _fast_shader
-			for fm in [fast_mat, fast_sh_mat]:
-				fm.set_shader_parameter("color_tex", color_tex if color_tex != null else _empty_tex)
-				fm.set_shader_parameter("normal_tex", normal_tex if normal_tex != null else _empty_tex)
-				fm.set_shader_parameter("emissive_tex", emissive_tex if emissive_tex != null else _empty_tex)
-				fm.set_shader_parameter("team_tex", team_tex if team_tex != null else _empty_tex)
-				fm.set_shader_parameter("slice_lut_tex", slice_lut_tex)
-				fm.set_shader_parameter("lut_count", maxi(1, fc * spf))
-				fm.set_shader_parameter("slice_size", Vector2(float(sw), float(sh)))
-				fm.set_shader_parameter("pivot_xy", Vector2(
-					float(piv_arr[0]) if piv_arr.size() > 0 else sw * 0.5,
-					float(piv_arr[1]) if piv_arr.size() > 1 else sh * 0.5
-				))
-				fm.set_shader_parameter("is_multimesh_swarm", false)
-			fast_mat.set_shader_parameter("shadow_only_pass", false)
-			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
-			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
-			fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
+			var slice_lut_tex: ImageTexture = null
+			var fast_mat: ShaderMaterial = null
+			var fast_sh_mat: ShaderMaterial = null
+			if tex_w > 4095 or tex_h > 4095 or sw > 4095 or sh > 4095:
+				_fast_ready = false
+				push_warning("SpriteStack2D: part '%s' atlas (%dx%d, slice %dx%d) exceeds 12-bit LUT limit (4095 px); disabling SINGLE_QUAD_FAST and falling back to LEGACY_PER_SLICE." % [pid, tex_w, tex_h, sw, sh])
+			else:
+				slice_lut_tex = _build_slice_lut_tex(sw, sh, fc, spf, atlas_meta)
+				if slice_lut_tex == null:
+					_fast_ready = false
+				else:
+					# Allocate TWO independent ShaderMaterials per part for SingleQuadFast:
+					# fast_material (shadow_only_pass=false permanently) and
+					# fast_shadow_material (shadow_only_pass=true permanently).
+					fast_mat = ShaderMaterial.new()
+					fast_sh_mat = ShaderMaterial.new()
+					if _fast_shader != null:
+						fast_mat.shader = _fast_shader
+						fast_sh_mat.shader = _fast_shader
+					for fm in [fast_mat, fast_sh_mat]:
+						fm.set_shader_parameter("color_tex", color_tex if color_tex != null else _empty_tex)
+						fm.set_shader_parameter("normal_tex", normal_tex if normal_tex != null else _empty_tex)
+						fm.set_shader_parameter("emissive_tex", emissive_tex if emissive_tex != null else _empty_tex)
+						fm.set_shader_parameter("team_tex", team_tex if team_tex != null else _empty_tex)
+						fm.set_shader_parameter("slice_lut_tex", slice_lut_tex)
+						fm.set_shader_parameter("lut_count", maxi(1, fc * spf))
+						fm.set_shader_parameter("slice_size", Vector2(float(sw), float(sh)))
+						fm.set_shader_parameter("pivot_xy", Vector2(
+							float(piv_arr[0]) if piv_arr.size() > 0 else sw * 0.5,
+							float(piv_arr[1]) if piv_arr.size() > 1 else sh * 0.5
+						))
+						fm.set_shader_parameter("is_multimesh_swarm", false)
+					fast_mat.set_shader_parameter("shadow_only_pass", false)
+					fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
+					fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
+					fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
 
 			var part_entry: Dictionary = {
 				"id": pid,
@@ -1867,6 +1894,7 @@ func _update_part_shader_uniforms() -> void:
 			mat.set_shader_parameter("cell_uv_bounds", Vector4(0.0, 0.0, 1.0, 1.0))
 			mat.set_shader_parameter("shading_bands", shading_bands)
 			mat.set_shader_parameter("hue_shift_strength", hue_shift_strength)
+			mat.set_shader_parameter("occlusion_dither_enabled", terrain_occlude_z_vox > 0.001)
 
 		var fast_mat: ShaderMaterial = p.get("fast_material", null)
 		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
@@ -2568,6 +2596,7 @@ func _render_stack() -> void:
 	var use_fast_quad: bool = (
 		render_mode == RenderMode.SINGLE_QUAD_FAST
 		and _fast_shader != null
+		and _fast_ready
 		and not _scatter_active
 		and not _build_active
 	)
@@ -2822,14 +2851,7 @@ func _render_stack() -> void:
 			RenderingServer.canvas_item_set_transform(rid, Transform2D(0.0, Vector2(draw_scale, draw_scale), 0.0, Vector2.ZERO))
 			RenderingServer.canvas_item_add_texture_rect(rid, main_rect, (p["color_tex"] as Texture2D).get_rid())
 	else:
-		var occ_slice_alpha: float = terrain_occlusion_alpha
-		if terrain_occlude_z_vox > 0.001 and terrain_occlusion_alpha > 0.01:
-			var occ_z_count: int = 0
-			for oz in range(min_z, draw_max_z):
-				if float(oz) * z_phys_step < terrain_occlude_z_vox:
-					occ_z_count += 1
-			var occ_layers: float = maxf(1.0, float(occ_z_count) * float(sub_draws))
-			occ_slice_alpha = 1.0 - pow(1.0 - clampf(terrain_occlusion_alpha, 0.0, 0.999), 1.0 / occ_layers)
+		var occ_slice_alpha: float = clampf(terrain_occlusion_alpha, 0.0, 1.0)
 		for z in range(min_z, draw_max_z):
 			var z_y_base: float = float(z) * native_eff_step
 			var z0_phys: float = float(z) * z_phys_step

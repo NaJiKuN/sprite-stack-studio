@@ -769,7 +769,7 @@ def build_dual_cell_nav_grids(
     water_block_q10 = int(nav_spec.get("water_block_q10", DEFAULT_NAV_SPEC["water_block_q10"]))
     pier_ranges = nav_spec.get("pier_block_local_x", DEFAULT_NAV_SPEC["pier_block_local_x"])
 
-    slope_limit_sq = ((slope_tan2_q20 * cell_size_q10) >> 10) * (cell_size_q10 >> 10)
+    slope_limit_sq = (slope_tan2_q20 * cell_size_q10 * cell_size_q10) >> 20
     slope_ok = (dhx * dhx + dhy * dhy) <= slope_limit_sq
 
     # Wet river connectivity on dual cells (`cell_h < water_level_q10`)
@@ -813,7 +813,8 @@ def build_dual_cell_nav_grids(
                 wx_q10 = gx * cell_size_q10 + (cell_size_q10 >> 1) - half_w_q10
                 along_q10 = (wx_q10 - px_q10) if axis == "x" else (wy_q10 - py_q10)
                 # local_x = 48 + along / scale
-                local_x_q10 = (48 * Q10_SCALE) + (along_q10 * Q10_SCALE) // sc_q10
+                span_q = abs(along_q10 * Q10_SCALE) // sc_q10
+                local_x_q10 = (48 * Q10_SCALE) + (-span_q if along_q10 < 0 else span_q)
                 for pr in pier_ranges:
                     lo_q10 = int(pr[0]) * Q10_SCALE
                     hi_q10 = int(pr[1]) * Q10_SCALE

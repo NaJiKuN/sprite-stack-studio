@@ -7,6 +7,7 @@ extends RefCounted
 const _Terrain := preload("res://voxel_path_b/HeightMapTerrain.gd")
 const _Sim := preload("res://rts_template/RtsUnitSim.gd")
 const _Journal := preload("res://rts_template/RtsCommandJournal.gd")
+const _SkirmishAI := preload("res://rts_template/RtsSkirmishAI.gd")
 const _AudioBus := preload("res://rts_template/RtsAudioBus.gd")
 const _SpriteStack2D := preload("res://SpriteStack2D.gd")
 const _SpriteStackBatch2D := preload("res://SpriteStackBatch2D.gd")
@@ -152,6 +153,23 @@ func _test_g22_replay_headless() -> void:
 		_assert_true(sh.compute_sim_lockstep_hash() == int(hashes[180]), "G22-REPLAY Autopilot dt_u=%d mismatch" % dt_u)
 		_free_sim(th)
 	_replay_hash = int(hashes[180])
+	# M3-08: reject tick >= 2^32 instead of emitting a corrupt truncated-header VSRJ
+	var j_ovf := _Journal.new()
+	var ovf_tick: int = (1 << 32) + 10
+	j_ovf.record(_Journal.make_command(ovf_tick, 0, _Journal.CmdType.CMD_STOP))
+	_assert_true(j_ovf.commands.is_empty() and j_ovf.final_tick == 0, "G22-REPLAY M3-08 record() accepted tick >= 2^32")
+	_assert_true(j_ovf.encode_journal(ovf_tick, 123).is_empty(), "G22-REPLAY M3-08 encode_journal() accepted final_tick >= 2^32")
+	j_ovf.commands.append(_Journal.make_command(ovf_tick, 0, _Journal.CmdType.CMD_STOP))
+	_assert_true(j_ovf.encode_journal(10, 123).is_empty(), "G22-REPLAY M3-08 encode_journal() accepted cmd tick >= 2^32")
+	# M3-09: decode_journal() rejects negative command tick (-50)
+	var neg_pay := StreamPeerBuffer.new(); neg_pay.big_endian = false
+	neg_pay.put_64(-50); neg_pay.put_32(0); neg_pay.put_32(_Journal.CmdType.CMD_STOP); neg_pay.put_u32(0); neg_pay.put_64(0)
+	var neg_hdr := StreamPeerBuffer.new(); neg_hdr.big_endian = false
+	neg_hdr.put_data(_Journal.VSRJ_MAGIC.to_ascii_buffer()); neg_hdr.put_u32(1); neg_hdr.put_u32(1); neg_hdr.put_u32(10)
+	neg_hdr.put_u32(_Journal._fnv1a_32_continue(_Journal.fnv1a_32_bytes(neg_hdr.data_array, 4, 12), neg_pay.data_array))
+	var neg_bytes: PackedByteArray = neg_hdr.data_array; neg_bytes.append_array(neg_pay.data_array)
+	var neg_dec: Dictionary = _Journal.decode_journal(neg_bytes)
+	_assert_true(not bool(neg_dec.get("ok", true)) and str(neg_dec.get("error", "")).find("negative") >= 0, "G22-REPLAY M3-09 decode_journal() accepted negative tick")
 	print("PASS G22-REPLAY: T=[60,61,62,90,120,180] Replay+Resume+Autopilot(20/60/144Hz)=MATCH (%d)" % _replay_hash)
 
 
@@ -195,6 +213,12 @@ func _test_g22_econ_ai_headless() -> void:
 			var args: PackedInt64Array = c["args"]
 			if args.size() >= 2 and absi(int(args[0]) - 90 * 1024) < 16384 and absi(int(args[1])) < 16384: fow_leaks += 1
 	_assert_true(fow_leaks == 0 and int(s_ai.ai_states[1]["phase"]) != 3, "G22-ECON-AI FOW leak detected (%d)" % fow_leaks)
+	# M3-10: uniform 16-vox floor grid snapping in RtsSkirmishAI (+16383 -> 0, -16383 -> -16384)
+	var ai_grid := _SkirmishAI.new(1)
+	var mock_sim := _GridMockSim.new()
+	var sp_pos: Vector2i = ai_grid._find_build_spot_q10(mock_sim, {"x_q10": 16383 - 114688, "y_q10": 16383}, 16384)
+	var sp_neg: Vector2i = ai_grid._find_build_spot_q10(mock_sim, {"x_q10": -16383 - 114688, "y_q10": -16383}, 16384)
+	_assert_true(sp_pos == Vector2i(0, 0) and sp_neg == Vector2i(-16384, -16384), "G22-ECON-AI M3-10 grid snap mismatch: pos=%s neg=%s" % [str(sp_pos), str(sp_neg)])
 	_free_sim(t_ai)
 	print("PASS G22-ECON-AI: Harvest + Queue/Rally + Orders + AI_FOW(leaks=0)")
 
@@ -352,3 +376,8 @@ func cleanup() -> void:
 	if _rts_root != null and is_instance_valid(_rts_root): _rts_root.queue_free()
 	_pa_holder = null; _pa_batch = null; _rts_root = null; _root_node = null; _root_vp = null
 	_cleanup_temp_dir(); _assert_fn = Callable()
+
+
+class _GridMockSim extends RefCounted:
+	func is_build_footprint_valid_q10(_cx: int, _cy: int, _half_q10: int) -> bool:
+		return true

@@ -578,7 +578,7 @@ func set_swarm_instances(swarm_key: String, instances: Array) -> void:
 			mmi_main.name = "_SwarmMain_%s_%d" % [swarm_key, band_idx]
 			mmi_main.material = main_mat
 			mmi_main.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-			mmi_main.z_index = -1 if y_band_height == 0 else band_idx
+			mmi_main.z_index = -1 if y_band_height <= 0 else 0
 			var mm_main := MultiMesh.new()
 			mm_main.transform_format = MultiMesh.TRANSFORM_2D
 			mm_main.use_colors = true
@@ -621,7 +621,7 @@ func set_swarm_instances(swarm_key: String, instances: Array) -> void:
 				mm_s.set_instance_transform_2d(i, xform)
 		band["band_origin"] = band_origin_world
 		band["count"] = cnt
-		mmi_m.z_index = -1 if y_band_height == 0 else band_idx
+		mmi_m.z_index = -1 if y_band_height <= 0 else 0
 
 	_update_swarm_band_transforms(_last_snapped_origin, sh_group_gpos, eff_scale, 1)
 
@@ -648,7 +648,7 @@ func _update_swarm_band_transforms(
 			var band_origin_world: Vector2 = band["band_origin"]
 			var mmi_main: MultiMeshInstance2D = band.get("mmi_main", null)
 			if mmi_main != null and is_instance_valid(mmi_main):
-				mmi_main.z_index = -1 if y_band_height == 0 else int(bk)
+				mmi_main.z_index = -1 if y_band_height <= 0 else 0
 				mmi_main.transform = Transform2D(
 					0.0,
 					Vector2(inv_s, inv_s),

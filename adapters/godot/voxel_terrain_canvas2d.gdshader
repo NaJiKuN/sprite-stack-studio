@@ -49,7 +49,7 @@ uniform vec3 strata_dark_rgb = vec3(0.24, 0.21, 0.19);
 
 varying vec2 v_canvas_px;
 
-const int MAX_MARCH_STEPS = 64;
+const int MAX_MARCH_STEPS = 256;
 const int SHADOW_MARCH_STEPS = 10;
 
 // ---- Color space helpers (matching sprite_stack_fast.gdshader) ----
@@ -215,8 +215,9 @@ void fragment() {
 	float z_hi = max(z_max_vox, z_min_vox + 1.0);
 	float z_lo = min(z_min_vox, z_hi - 1.0);
 	float z_span = z_hi - z_lo;
-	float base_dz = max(0.5, voxel_step_z);
-	int step_count = clamp(int(ceil(z_span / base_dz)), 8, MAX_MARCH_STEPS - 1);
+	float max_dz_xy = 0.5 * max(1.0, cell_size_vox) * max(0.15, squash_y) / max(0.1, cos_p);
+	float eff_step_z = min(max(0.5, voxel_step_z), max_dz_xy);
+	int step_count = clamp(int(ceil(z_span / eff_step_z)), 8, MAX_MARCH_STEPS - 1);
 	float step_dz = z_span / float(step_count);
 
 	bool hit = false;

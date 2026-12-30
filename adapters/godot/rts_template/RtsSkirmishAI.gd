@@ -91,8 +91,8 @@ func _find_build_spot_q10(sim: RefCounted, anchor_u: Dictionary, half_q10: int) 
 		[180224, 0], [-180224, 0], [0, 180224], [0, -180224],
 	]
 	for off in RINGS:
-		var cx: int = ((ax + int(off[0])) / 16384) * 16384
-		var cy: int = ((ay + int(off[1])) / 16384) * 16384
+		var cx: int = ((ax + int(off[0])) >> 14) << 14
+		var cy: int = ((ay + int(off[1])) >> 14) << 14
 		if sim.is_build_footprint_valid_q10(cx, cy, half_q10):
 			return Vector2i(cx, cy)
 	return Vector2i(2147483647, 2147483647)

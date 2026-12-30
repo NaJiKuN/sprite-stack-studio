@@ -357,9 +357,9 @@ export function computeAsymmetricShadowLayout({
   const uvBiasX = -minX * uvScaleX;
   const uvBiasY = -minYUp * uvScaleY;
 
-  // Separate Sunward Frustum Culling expansion (in Y-down screen coords, toward -k_throw)
+  // Separate Sunward Frustum Culling expansion (in Y-down screen coords, toward -k_throw and +Z)
   const airThrowX = -zAirMax * kxCam;
-  const airThrowYDown = -zAirMax * kyCam * sinE;
+  const airThrowYDown = -zAirMax * (kyCam * sinE + cosE);
   const cullExpandRight = padRight + (airThrowX > 0 ? Math.ceil(airThrowX) : 0);
   const cullExpandLeft = padLeft + (airThrowX < 0 ? Math.ceil(-airThrowX) : 0);
   const cullExpandBottom = padBottom + (airThrowYDown > 0 ? Math.ceil(airThrowYDown) : 0);
