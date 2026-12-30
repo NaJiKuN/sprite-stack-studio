@@ -1171,7 +1171,7 @@ BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
                     "lift_l": "max(0.0, 1.1 * cos(p))",
                     "lift_r": "max(0.0, -1.1 * cos(p))",
                 },
-                "hip_bob_z": "0.35 * abs(sin(p))",
+                "hip_bob_z": "-0.35 * abs(sin(p))",
                 "bones": {
                     "spine": {"rot": [3.0, 0.0, "4.0 * sin(p)"]},
                     "chest": {"rot": [2.0, 0.0, "-4.0 * sin(p)"]},
@@ -1196,7 +1196,7 @@ BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
                     "lift_l": "max(0.0, 1.7 * cos(p))",
                     "lift_r": "max(0.0, -1.7 * cos(p))",
                 },
-                "hip_bob_z": "0.6 * abs(sin(p))",
+                "hip_bob_z": "-0.6 * abs(sin(p))",
                 "bones": {
                     "spine": {"rot": [10.0, 0.0, "7.0 * sin(p)"]},
                     "chest": {"rot": [6.0, 0.0, "-7.0 * sin(p)"]},

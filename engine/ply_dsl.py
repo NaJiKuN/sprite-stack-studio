@@ -131,6 +131,10 @@ REPAIR_HINTS: dict[str, str] = {
     "INVALID_NUMBER": "Use finite numeric values (no NaN/Inf/booleans) within allowed ranges.",
     "INVALID_HEIGHT": "Set height/extrude/z_height to a finite positive value in (0, 256].",
     "BOUNDS_EXCEEDED": "Keep coordinates in [-512, 512] and part/rect/canvas extents <= 256 voxels.",
+    "HIGH_BOIL": "Enable snap_voxel_bob=true on idle/walk clips or soften fractional motion to eliminate A-B-A flicker.",
+    "KEEP_FEATURE_BELOW_MIN": "Thicken or reposition the flagged review.keep feature so visible pixels meet min_px across views.",
+    "HIDDEN_CRITICAL_FEATURE": "Shift the occluded critical feature outward or adjust pose so it is visible past the occluding part.",
+    "UNEVEN_GROUND_SPEED": "Keep grounded foot displacement per frame duration uniform across left and right strides.",
 }
 
 

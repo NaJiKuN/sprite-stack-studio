@@ -409,9 +409,16 @@ def _build_godot4_frames_tres(
         for fr in anim["frames"]:
             f_idx = int(fr["frame_idx"])
             sub_id = f"AtlasTexture_d{d_idx:02d}_f{f_idx:02d}"
+            dur_rel = max(0.01, float(fr.get("duration_rel", 1.0)))
+            if abs(dur_rel - 1.0) <= 1e-4:
+                dur_s = "1.0"
+            else:
+                dur_s = f"{dur_rel:.4f}".rstrip("0")
+                if dur_s.endswith("."):
+                    dur_s += "0"
             frame_strs.append(
                 "{\n"
-                '"duration": 1.0,\n'
+                f'"duration": {dur_s},\n'
                 f'"texture": SubResource("{sub_id}")\n'
                 "}"
             )
@@ -445,6 +452,8 @@ def export_vsvox_spritesheet(
     shadow_alpha: int = 96,
     cell_padding: int = 1,
     asset_id: str | None = None,
+    emit_aseprite_json: bool = True,
+    motion_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export a `.vsvox` asset to a multi-direction, multi-clip 2D spritesheet + Godot 4 `.tres` + loop-seam audit."""
     if not isinstance(dirs, int) or isinstance(dirs, bool) or not (1 <= dirs <= 128):
@@ -675,32 +684,160 @@ def export_vsvox_spritesheet(
         Image.fromarray(depth_sheet, mode="RGBA").save(out_path / dp_filename, format="PNG", optimize=True)
         maps_meta["depth"] = dp_filename
 
-    # Build animations map + run loop-seam audit on looping clips (count >= 2)
-    animations: dict[str, dict[str, Any]] = {}
-    loop_seam_audit: dict[str, dict[str, Any]] = {}
+    # Auto-load sidecar motion_meta from <asset>.vsvox.json when not explicitly provided
+    eff_motion_meta = motion_meta
+    if eff_motion_meta is None:
+        from . import motion_qa as engine_mqa
+        eff_motion_meta = engine_mqa.load_vsvox_motion_meta(vp)
 
+    clip_meta_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(eff_motion_meta, dict):
+        raw_cm = eff_motion_meta.get("clips")
+        if isinstance(raw_cm, list):
+            for cm_entry in raw_cm:
+                if isinstance(cm_entry, dict) and cm_entry.get("id") is not None:
+                    clip_meta_by_id[str(cm_entry["id"])] = cm_entry
+        elif isinstance(raw_cm, dict):
+            for cm_k, cm_v in raw_cm.items():
+                if isinstance(cm_v, dict):
+                    clip_meta_by_id[str(cm_k)] = cm_v
+
+    # Merge sidecar/explicit motion_meta onto raw_clips FIRST so ground_speed fallback preserves all clips
+    enriched_clips: list[dict[str, Any]] = []
+    clip_records: list[tuple[dict[str, Any], str, int, int, float, bool, float, list[float] | None, dict[str, list[str]]]] = []
     for c in raw_clips:
         cid = str(c.get("id", "default"))
         c_start = max(0, int(c.get("start", 0)))
         c_cnt = max(1, int(c.get("count", 1)))
-        c_fps = max(0.001, float(c.get("fps", 8.0)))
+        raw_fps = c.get("fps", 8.0)
+        if isinstance(raw_fps, bool) or not isinstance(raw_fps, (int, float)) or not math.isfinite(float(raw_fps)) or float(raw_fps) <= 0.0:
+            c_fps = 8.0
+        else:
+            c_fps = max(0.001, float(raw_fps))
         c_loop = bool(c.get("loop", True))
+        base_frame_ms = 1000.0 / c_fps
+
+        cm = clip_meta_by_id.get(cid) or {}
+        raw_durs = cm.get("durations_ms") if isinstance(cm.get("durations_ms"), list) else c.get("durations_ms")
+        clip_durs_ms: list[float] | None = None
+        if isinstance(raw_durs, list) and len(raw_durs) == c_cnt:
+            sanitized_durs: list[float] = []
+            for v in raw_durs:
+                if (
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                    and float(v) > 0.0
+                ):
+                    sanitized_durs.append(max(1.0, float(v)))
+                else:
+                    sanitized_durs.append(base_frame_ms)
+            clip_durs_ms = sanitized_durs
+
+        raw_ev = cm.get("events") if cm.get("events") is not None else c.get("events")
+        clip_events_norm: dict[str, list[str]] = {}
+        if isinstance(raw_ev, dict):
+            for ek, ev_list in raw_ev.items():
+                if isinstance(ev_list, list):
+                    names = [str(x) for x in ev_list if str(x)]
+                    if names:
+                        clip_events_norm[str(ek)] = names
+
+        ec = dict(c)
+        if clip_durs_ms is not None:
+            ec["durations_ms"] = [round(d, 3) for d in clip_durs_ms]
+        if clip_events_norm:
+            ec["events"] = {k: list(v) for k, v in clip_events_norm.items()}
+        enriched_clips.append(ec)
+        clip_records.append((c, cid, c_start, c_cnt, c_fps, c_loop, base_frame_ms, clip_durs_ms, clip_events_norm))
+
+    ground_speed_map: dict[str, Any] = {}
+    if isinstance(eff_motion_meta, dict) and isinstance(eff_motion_meta.get("ground_speed"), dict):
+        ground_speed_map = dict(eff_motion_meta["ground_speed"])
+    elif len(needed_frames) >= 2:
+        from . import motion_qa as engine_mqa
+        gs_rig = eff_motion_meta.get("rig_frames") if isinstance(eff_motion_meta, dict) else None
+        ground_speed_map = engine_mqa.compute_ground_speed(
+            gs_rig,
+            enriched_clips,
+            canonical_dz=can_dz,
+            elev_deg=eff_elev,
+            parts_by_frame={fi: frame_bundles[fi][0] for fi in needed_frames},
+        )
+
+    # Build animations map + Aseprite JSON + run loop-seam audit on looping clips (count >= 2)
+    animations: dict[str, dict[str, Any]] = {}
+    loop_seam_audit: dict[str, dict[str, Any]] = {}
+    ase_frames: list[dict[str, Any]] = []
+    ase_frame_tags: list[dict[str, Any]] = []
+    ase_events: list[dict[str, Any]] = []
+
+    for _c, cid, c_start, c_cnt, c_fps, c_loop, base_frame_ms, clip_durs_ms, clip_events_norm in clip_records:
 
         clip_frames_idx = [((c_start + k) % max_fc if max_fc > 1 else 0) for k in range(c_cnt)]
         for d_idx in range(n_dirs):
             anim_name = f"{cid}_d{d_idx:02d}"
-            frames_meta: list[dict[str, int]] = []
-            for fi in clip_frames_idx:
+            frames_meta: list[dict[str, Any]] = []
+            f_start = len(ase_frames)
+            for k, fi in enumerate(clip_frames_idx):
                 col_i = frame_col_map[fi]
-                frames_meta.append(
+                fx = int(col_i * stride_x)
+                fy = int(d_idx * stride_y)
+                dur_ms = clip_durs_ms[k] if clip_durs_ms is not None else base_frame_ms
+                dur_rel = max(0.01, round(dur_ms / base_frame_ms, 4))
+                ev_names = clip_events_norm.get(str(k), [])
+
+                fr_entry: dict[str, Any] = {
+                    "frame_idx": int(fi),
+                    "x": fx,
+                    "y": fy,
+                    "w": int(cell_w),
+                    "h": int(cell_h),
+                }
+                if clip_durs_ms is not None:
+                    fr_entry["duration_ms"] = round(dur_ms, 3)
+                    fr_entry["duration_rel"] = dur_rel
+                if ev_names:
+                    fr_entry["events"] = list(ev_names)
+                frames_meta.append(fr_entry)
+
+                ase_frames.append(
                     {
-                        "frame_idx": int(fi),
-                        "x": int(col_i * stride_x),
-                        "y": int(d_idx * stride_y),
-                        "w": int(cell_w),
-                        "h": int(cell_h),
+                        "filename": f"{aid}_{cid}_d{d_idx:02d}_f{k:02d}.png",
+                        "frame": {"x": fx, "y": fy, "w": int(cell_w), "h": int(cell_h)},
+                        "rotated": False,
+                        "trimmed": False,
+                        "spriteSourceSize": {"x": 0, "y": 0, "w": int(cell_w), "h": int(cell_h)},
+                        "sourceSize": {"w": int(cell_w), "h": int(cell_h)},
+                        "duration": max(1, int(round(dur_ms))),
                     }
                 )
+                if ev_names:
+                    ase_events.append(
+                        {
+                            "clip": cid,
+                            "dir_idx": int(d_idx),
+                            "anim": anim_name,
+                            "frame_index": int(f_start + k),
+                            "clip_frame": int(k),
+                            "names": list(ev_names),
+                        }
+                    )
+
+            f_end = len(ase_frames) - 1
+            tag_entry: dict[str, Any] = {
+                "name": anim_name,
+                "from": int(f_start),
+                "to": int(f_end),
+                "direction": "forward",
+                "clip": cid,
+                "dir_idx": int(d_idx),
+                "loop": c_loop,
+            }
+            if not c_loop:
+                tag_entry["repeat"] = "1"
+            ase_frame_tags.append(tag_entry)
+
             animations[anim_name] = {
                 "clip_id": cid,
                 "dir_idx": int(d_idx),
@@ -752,10 +889,36 @@ def export_vsvox_spritesheet(
         "cols": n_cols,
         "rows": n_rows,
         "maps": maps_meta,
-        "clips": raw_clips,
+        "clips": enriched_clips,
         "animations": animations,
         "loop_seam_audit": loop_seam_audit,
+        "ground_speed": ground_speed_map,
     }
+    if ase_events:
+        sheet_meta["events"] = ase_events
+
+    if emit_aseprite_json:
+        ase_filename = f"{aid}_aseprite.json"
+        ase_payload: dict[str, Any] = {
+            "frames": ase_frames,
+            "meta": {
+                "app": "VoxelStack Studio",
+                "version": "1.6.3",
+                "image": sheet_filename,
+                "format": "RGBA8888",
+                "size": {"w": int(sheet_w), "h": int(sheet_h)},
+                "scale": "1",
+                "frameTags": ase_frame_tags,
+                "events": ase_events,
+                "ground_speed": ground_speed_map,
+            },
+        }
+        (out_path / ase_filename).write_text(
+            json.dumps(ase_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        sheet_meta["aseprite_json"] = ase_filename
+
     json_filename = f"{aid}_sheet.json"
     (out_path / json_filename).write_text(
         json.dumps(sheet_meta, indent=2, ensure_ascii=False) + "\n",

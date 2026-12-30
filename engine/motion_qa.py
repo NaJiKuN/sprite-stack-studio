@@ -1,0 +1,1880 @@
+"""Infantry Motion QA, Sidecar Manifest Enrichment, and LLM Token-Saver Renderers.
+
+Pure Python stdlib + NumPy + Pillow only (zero new dependencies).
+Persists extended motion metadata in `<asset>.vsvox.json["motion_meta"]` while keeping
+`engine/vsvox.py` completely frozen (`0 B` diff).
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import statistics
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from .csg_voxel import CompiledCsgPart, resolve_part_world_transforms
+from .inverse_ref import (
+    _erode4_2d,
+    camera_basis_vs,
+    render_parts_orthographic_dda,
+)
+from .ply_dsl import get_repair_hint
+from .spritesheet_exporter import vsvox_decoded_to_compiled_parts
+from .vsvox import decode_vsvox
+
+NAMED_VIEWS: dict[str, float] = {
+    "front": 0.0,
+    "iso_fr": 45.0,
+    "right": 90.0,
+    "iso_br": 135.0,
+    "back": 180.0,
+    "iso_bl": 225.0,
+    "left": 270.0,
+    "iso_fl": 315.0,
+}
+
+_SAFE_FILE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_name(value: str, default: str = "item") -> str:
+    s = _SAFE_FILE_RE.sub("_", str(value or "").strip()).strip("._-")
+    return s[:96] or default
+
+
+def _json_safe(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.floating,)):
+        v = float(obj)
+        return v if math.isfinite(v) else 0.0
+    if isinstance(obj, np.ndarray):
+        return _json_safe(obj.tolist())
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(x) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    return str(obj)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    raw = (json.dumps(_json_safe(payload), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, raw)
+
+
+def _atomic_save_png(path: Path, img: Image.Image) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp.png", dir=str(path.parent))
+    os.close(fd)
+    try:
+        img.save(tmp_name, format="PNG")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _manifest_path_for(vsvox_path: str | Path) -> Path:
+    vp = Path(vsvox_path)
+    return vp.parent / f"{vp.name}.json"
+
+
+def _make_diag(
+    code: str,
+    message: str,
+    *,
+    severity: str = "warning",
+    **extra: Any,
+) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "code": code,
+        "severity": severity,
+        "message": message,
+        "repair_hint": get_repair_hint(code),
+    }
+    d.update(extra)
+    return d
+
+
+def _is_compiled_bundle(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    parts = obj.get("parts")
+    if not isinstance(parts, list):
+        return False
+    return len(parts) == 0 or isinstance(parts[0], CompiledCsgPart)
+
+
+def _total_frames_from_parts_and_clips(
+    parts: list[CompiledCsgPart],
+    clips_meta: list[dict[str, Any]],
+) -> int:
+    n = 1
+    for cp in parts:
+        n = max(n, 1 + len(cp.extra_frames))
+    for c in clips_meta:
+        n = max(n, int(c.get("start", 0)) + int(c.get("count", 0)))
+    return n
+
+
+def _extract_bundle_parts_at_frame(
+    parts: list[CompiledCsgPart],
+    frame_idx: int,
+    canonical_dz: float,
+    attach_deltas: list[dict[str, Any]] | None = None,
+) -> list[CompiledCsgPart]:
+    """Return world-resolved `CompiledCsgPart` views for `frame_idx` from a compiled CSG bundle."""
+    att_map: dict[tuple[int, int], tuple[float, float, float]] = {}
+    for ad in attach_deltas or []:
+        att_map[(int(ad.get("part_idx", -1)), int(ad.get("parent_frame_idx", 0)))] = tuple(
+            float(v) for v in (ad.get("delta_xyz") or (0.0, 0.0, 0.0))[:3]
+        )
+
+    can_dz = max(1e-5, float(canonical_dz))
+    out: list[CompiledCsgPart] = []
+    for pi, cp in enumerate(parts):
+        fc = 1 + len(cp.extra_frames)
+        p_fi = (int(frame_idx) % fc) if fc > 1 else 0
+        if p_fi == 0:
+            occ = cp.occ
+            rgb = cp.rgb
+            albedo_ao = cp.albedo_ao_rgb
+            team = cp.team_mask
+            em = cp.emissive_mask
+            mat = cp.material_ids
+            ot_ids = cp.op_tag_ids
+            ot_names = cp.op_tag_names
+        else:
+            ef = cp.extra_frames[p_fi - 1]
+            occ = ef["occ"]
+            rgb = ef["rgb"]
+            albedo_ao = ef.get("albedo_ao_rgb")
+            team = ef.get("team_mask", cp.team_mask)
+            em = ef.get("emissive_mask", cp.emissive_mask)
+            mat = ef.get("material_ids", cp.material_ids)
+            ot_ids = ef.get("op_tag_ids", cp.op_tag_ids)
+            ot_names = ef.get("op_tag_names", cp.op_tag_names)
+
+        ax, ay, az = cp.attach_xyz
+        if 0 <= cp.parent_idx < len(parts):
+            par_fc = 1 + len(parts[cp.parent_idx].extra_frames)
+            par_fi = (int(frame_idx) % par_fc) if par_fc > 1 else 0
+            dxyz = att_map.get((pi, par_fi))
+            if dxyz is not None:
+                ax += dxyz[0]
+                ay += dxyz[1]
+                az += dxyz[2] / can_dz
+
+        out.append(
+            CompiledCsgPart(
+                part_id=cp.part_id,
+                parent_id=cp.parent_id,
+                parent_idx=cp.parent_idx,
+                occ=occ,
+                rgb=rgb,
+                albedo_ao_rgb=albedo_ao,
+                color_tag_ids=cp.color_tag_ids,
+                color_tag_names=list(cp.color_tag_names),
+                team_mask=team,
+                emissive_mask=em,
+                material_ids=mat,
+                pivot_xyz=cp.pivot_xyz,
+                attach_xyz=(ax, ay, az),
+                attach_mode=cp.attach_mode,
+                base_yaw_deg=cp.base_yaw_deg,
+                mirror_x=cp.mirror_x,
+                caster_layer_default=cp.caster_layer_default,
+                floating_components=cp.floating_components,
+                motion=dict(cp.motion),
+                recoil=dict(cp.recoil),
+                extra_frames=[],
+                op_tag_ids=ot_ids,
+                op_tag_names=list(ot_names or []),
+            )
+        )
+    resolve_part_world_transforms(out, canonical_dz=can_dz)
+    return out
+
+
+class _MotionSource:
+    """Unified read-only adapter over either a `compiled_bundle` dict or a `.vsvox` path."""
+
+    def __init__(self, source_or_bundle: Any, motion_meta: dict[str, Any] | None = None) -> None:
+        self.dec: dict[str, Any] | None = None
+        self.bundle: dict[str, Any] | None = None
+        self._frame_cache: dict[int, list[CompiledCsgPart]] = {}
+
+        if _is_compiled_bundle(source_or_bundle):
+            b = source_or_bundle
+            self.bundle = b
+            self.asset_id = str(b.get("asset_id") or "asset")
+            self.canonical_dz = float(b.get("canonical_dz", 1.0))
+            self.default_elev_deg = float(b.get("default_elev_deg", 42.8))
+            self.attach_deltas = list(b.get("attach_deltas") or [])
+            self.sockets = list(b.get("sockets") or [])
+            mm = motion_meta if isinstance(motion_meta, dict) else (b.get("motion_meta") if isinstance(b.get("motion_meta"), dict) else {})
+            self.clips_meta = list(mm.get("clips") if mm.get("clips") is not None else (b.get("clips") or []))
+            self.bones = dict(mm.get("bones") or {})
+            self.ik = list(mm.get("ik") or [])
+            self.rig_frames = list(mm.get("rig_frames") or [])
+            self.review = copy.deepcopy(mm.get("review") if mm.get("review") is not None else b.get("review"))
+            self.parts_f0: list[CompiledCsgPart] = list(b.get("parts") or [])
+            self.total_frames = _total_frames_from_parts_and_clips(self.parts_f0, self.clips_meta)
+        else:
+            vp = Path(source_or_bundle).expanduser().resolve()
+            dec = decode_vsvox(vp.read_bytes())
+            self.dec = dec
+            self.asset_id = vp.stem
+            self.canonical_dz = float(dec.get("canonical_dz", 1.0))
+            self.default_elev_deg = float(dec.get("default_elev_deg", 42.8))
+            self.attach_deltas = list(dec.get("attach_deltas") or [])
+            self.sockets = list(dec.get("sockets") or [])
+            mm = motion_meta if isinstance(motion_meta, dict) else (load_vsvox_motion_meta(vp) or {})
+            self.clips_meta = list(mm.get("clips") if mm.get("clips") is not None else (dec.get("clips") or []))
+            self.bones = dict(mm.get("bones") or {})
+            self.ik = list(mm.get("ik") or [])
+            self.rig_frames = list(mm.get("rig_frames") or [])
+            self.review = copy.deepcopy(mm.get("review"))
+            self.parts_f0, _ = vsvox_decoded_to_compiled_parts(dec, frame_idx=0)
+            self._frame_cache[0] = self.parts_f0
+            max_fc = max((int(p.get("frame_count", 1)) for p in dec.get("parts") or []), default=1)
+            for c in self.clips_meta:
+                max_fc = max(max_fc, int(c.get("start", 0)) + int(c.get("count", 0)))
+            self.total_frames = max(1, max_fc)
+
+    def parts_at(self, frame_idx: int) -> list[CompiledCsgPart]:
+        fi = max(0, int(frame_idx))
+        cached = self._frame_cache.get(fi)
+        if cached is not None:
+            return cached
+        if self.bundle is not None:
+            pts = _extract_bundle_parts_at_frame(self.parts_f0, fi, self.canonical_dz, self.attach_deltas)
+        else:
+            assert self.dec is not None
+            pts, _ = vsvox_decoded_to_compiled_parts(self.dec, frame_idx=fi)
+        self._frame_cache[fi] = pts
+        return pts
+
+    def all_parts_by_frame(self) -> dict[int, list[CompiledCsgPart]]:
+        return {fi: self.parts_at(fi) for fi in range(self.total_frames)}
+
+
+def _parts_world_bounds_points(parts: list[CompiledCsgPart], canonical_dz: float) -> np.ndarray:
+    """Return `(N, 3)` float64 world voxel centers across all occupied voxels of `parts`."""
+    chunks: list[np.ndarray] = []
+    for cp in parts:
+        if not cp.occ.any():
+            continue
+        cz, cy, cx = np.nonzero(cp.occ)
+        wyr = math.radians(float(cp.world_yaw_deg))
+        cw, sw = math.cos(wyr), math.sin(wyr)
+        lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+        ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+        lz = (cz.astype(np.float64) + 0.5 - cp.pivot_xyz[2]) * canonical_dz
+        wx = cp.world_pos_vs[0] + cw * lx - sw * ly
+        wy = cp.world_pos_vs[1] + sw * lx + cw * ly
+        wz = cp.world_pos_vs[2] + lz
+        chunks.append(np.stack((wx, wy, wz), axis=-1))
+    if not chunks:
+        return np.zeros((0, 3), dtype=np.float64)
+    return np.concatenate(chunks, axis=0)
+
+
+def _compute_canvas_for_points(
+    pts_w: np.ndarray,
+    yaw_deg: float,
+    elev_deg: float,
+    *,
+    pad: int = 4,
+    min_size: int = 16,
+) -> tuple[tuple[int, int], tuple[float, float]]:
+    if pts_w.shape[0] == 0:
+        return ((min_size, min_size), (float(min_size) * 0.5, float(min_size) * 0.5))
+    cb = camera_basis_vs(yaw_deg, elev_deg)
+    sx = pts_w @ cb["right"]
+    sy = pts_w @ cb["up"]
+    cx_px = float(math.ceil(-float(sx.min()) + pad))
+    cy_px = float(math.ceil(float(sy.max()) + pad))
+    W = max(min_size, int(math.ceil(cx_px + float(sx.max()) + pad)))
+    H = max(min_size, int(math.ceil(cy_px - float(sy.min()) + pad)))
+    return ((H, W), (cx_px, cy_px))
+
+
+def _project_world_point(
+    pt_xyz: list[float] | tuple[float, float, float] | np.ndarray,
+    cb: dict[str, Any],
+    screen_center_xy: tuple[float, float],
+    canonical_dz: float = 1.0,
+) -> tuple[float, float]:
+    p = np.array([float(pt_xyz[0]), float(pt_xyz[1]), float(pt_xyz[2]) * canonical_dz], dtype=np.float64)
+    sx = float(screen_center_xy[0] + float(np.dot(p, cb["right"])))
+    sy = float(screen_center_xy[1] - float(np.dot(p, cb["up"])))
+    return (sx, sy)
+
+
+# ---------------------------------------------------------------------------
+# 1 & 2. Sidecar `.vsvox.json["motion_meta"]` Persistence
+# ---------------------------------------------------------------------------
+
+
+def load_vsvox_motion_meta(vsvox_path: str | Path) -> dict[str, Any] | None:
+    """Safely load `motion_meta` from `<vsvox_path>.json` if present and valid."""
+    vp = Path(vsvox_path)
+    if vp.suffix.lower() != ".vsvox":
+        return None
+    mp = _manifest_path_for(vp)
+    if not mp.is_file():
+        return None
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    mm = data.get("motion_meta") if isinstance(data, dict) else None
+    return mm if isinstance(mm, dict) else None
+
+
+def enrich_vsvox_manifest_with_motion_meta(
+    vsvox_path: str | Path,
+    compiled_bundle: dict[str, Any],
+    *,
+    ground_speed: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach additive `"motion_meta"` to `<vsvox_path>.json` while keeping `vsvox-manifest/1` keys untouched."""
+    vp = Path(vsvox_path)
+    mp = _manifest_path_for(vp)
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+
+    mm = compiled_bundle.get("motion_meta") if isinstance(compiled_bundle.get("motion_meta"), dict) else {}
+    clips_meta = list(mm.get("clips") if mm.get("clips") is not None else (compiled_bundle.get("clips") or []))
+    bones = dict(mm.get("bones") or {})
+    ik = list(mm.get("ik") or [])
+    rig_frames = list(mm.get("rig_frames") or [])
+    review = copy.deepcopy(mm.get("review") if mm.get("review") is not None else compiled_bundle.get("review"))
+    can_dz = float(compiled_bundle.get("canonical_dz", 1.0))
+    elev_deg = float(compiled_bundle.get("default_elev_deg", 42.8))
+
+    gs = ground_speed
+    if gs is None:
+        parts_by_frame: dict[int, list[CompiledCsgPart]] | None = None
+        if not rig_frames and _is_compiled_bundle(compiled_bundle) and clips_meta:
+            src = _MotionSource(compiled_bundle)
+            parts_by_frame = src.all_parts_by_frame()
+        gs = compute_ground_speed(
+            rig_frames,
+            clips_meta,
+            canonical_dz=can_dz,
+            elev_deg=elev_deg,
+            parts_by_frame=parts_by_frame,
+        )
+
+    manifest["motion_meta"] = _json_safe(
+        {
+            "clips": clips_meta,
+            "bones": bones,
+            "ik": ik,
+            "rig_frames": rig_frames,
+            "ground_speed": gs,
+            "review": review,
+        }
+    )
+    _atomic_write_json(mp, manifest)
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# 3. Ground Speed Metric (Rig IK primary + Voxel Foot Fallback)
+# ---------------------------------------------------------------------------
+
+
+def _track_side(name: str) -> str:
+    low = name.lower()
+    if low.endswith("_l") or "left" in low or "_l_" in low:
+        return "l"
+    if low.endswith("_r") or "right" in low or "_r_" in low:
+        return "r"
+    return "c"
+
+
+def _is_finite_real(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _parse_point3(raw: Any) -> tuple[float, float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) < 3:
+        return None
+    if not (_is_finite_real(raw[0]) and _is_finite_real(raw[1]) and _is_finite_real(raw[2])):
+        return None
+    return (float(raw[0]), float(raw[1]), float(raw[2]))
+
+
+def _discover_foot_tracks(
+    rig_frames: list[dict[str, Any]],
+    foot_bones: list[str] | None = None,
+) -> dict[str, dict[int, tuple[float, float, float]]]:
+    """Return `{track_name: {global_frame_idx: (x, y, z)}}` from `ik_solved` or `bone_world_pos`."""
+    ik_tracks: dict[str, dict[int, tuple[float, float, float]]] = {}
+    bone_tracks: dict[str, dict[int, tuple[float, float, float]]] = {}
+    explicit_set = {str(b) for b in foot_bones} if foot_bones else None
+
+    for fi, rf in enumerate(rig_frames):
+        if not isinstance(rf, dict):
+            continue
+        ik_s = rf.get("ik_solved") or {}
+        if isinstance(ik_s, dict):
+            for key, entry in ik_s.items():
+                klow = str(key).lower()
+                if ("leg" in klow or "foot" in klow) and isinstance(entry, dict):
+                    pt = _parse_point3(entry.get("end"))
+                    if pt is not None:
+                        ik_tracks.setdefault(str(key), {})[fi] = pt
+        bwp = rf.get("bone_world_pos") or {}
+        if isinstance(bwp, dict):
+            for key, pos in bwp.items():
+                ks = str(key)
+                klow = ks.lower()
+                match = (
+                    (explicit_set is not None and ks in explicit_set)
+                    or (explicit_set is None and (klow in ("foot_l", "foot_r") or "foot" in klow))
+                )
+                if match:
+                    pt = _parse_point3(pos)
+                    if pt is not None:
+                        bone_tracks.setdefault(ks, {})[fi] = pt
+
+    if explicit_set is not None and bone_tracks:
+        return bone_tracks
+    if ik_tracks:
+        return ik_tracks
+    return bone_tracks
+
+
+def _fallback_voxel_foot_tracks(
+    parts_by_frame: dict[int, list[Any]],
+    canonical_dz: float,
+) -> dict[str, dict[int, tuple[float, float, float]]]:
+    """Extract left (`x < 0`) and right (`x >= 0`) bottom-slice (`z in [0, 2]`) voxel centroids."""
+    tracks: dict[str, dict[int, tuple[float, float, float]]] = {"foot_l": {}, "foot_r": {}}
+    for fi, parts in parts_by_frame.items():
+        if not parts:
+            continue
+        pts = _parts_world_bounds_points(parts, canonical_dz)
+        if pts.shape[0] == 0:
+            continue
+        # Bottom slice z in [0, 2] (small float tolerance for voxel centers)
+        bm = (pts[:, 2] >= -0.5) & (pts[:, 2] <= 2.5)
+        if not bm.any():
+            z0 = float(pts[:, 2].min())
+            bm = pts[:, 2] <= z0 + 2.0
+        sub = pts[bm]
+        lm = sub[:, 0] < 0.0
+        rm = sub[:, 0] >= 0.0
+        if lm.any():
+            c = sub[lm].mean(axis=0)
+            tracks["foot_l"][int(fi)] = (float(c[0]), float(c[1]), float(c[2]))
+        if rm.any():
+            c = sub[rm].mean(axis=0)
+            tracks["foot_r"][int(fi)] = (float(c[0]), float(c[1]), float(c[2]))
+    return {k: v for k, v in tracks.items() if v}
+
+
+def compute_ground_speed(
+    rig_frames: list[dict[str, Any]] | None,
+    clips_meta: list[dict[str, Any]] | None,
+    *,
+    canonical_dz: float = 1.0,
+    elev_deg: float = 42.8,
+    foot_bones: list[str] | None = None,
+    ground_tol: float = 0.5,
+    parts_by_frame: dict[int, list[Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Measure horizontal grounded foot speed (`vox_per_s`, `px_per_s`, `px_per_s_iso_y`, `uneven`) per clip."""
+    clips = list(clips_meta or [])
+    if not clips:
+        return {}
+
+    rframes = list(rig_frames or [])
+    tracks = _discover_foot_tracks(rframes, foot_bones=foot_bones) if rframes else {}
+    source = "rig_ik"
+    if not tracks and parts_by_frame:
+        tracks = _fallback_voxel_foot_tracks(parts_by_frame, canonical_dz)
+        source = "voxel_foot_fallback"
+
+    tol_f = float(ground_tol) if _is_finite_real(ground_tol) and float(ground_tol) >= 0.0 else 0.5
+    elev_f = float(elev_deg) if _is_finite_real(elev_deg) else 42.8
+    sin_elev = math.sin(math.radians(elev_f))
+    out: dict[str, dict[str, Any]] = {}
+
+    for c in clips:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id", ""))
+        start_raw = c.get("start", 0)
+        count_raw = c.get("count", 0)
+        fps_raw = c.get("fps", 0.0)
+        start = int(start_raw) if _is_finite_real(start_raw) else 0
+        count = int(count_raw) if _is_finite_real(count_raw) else 0
+        fps = float(fps_raw) if _is_finite_real(fps_raw) else 0.0
+        loop = bool(c.get("loop", True))
+
+        if not cid or count < 2 or not (math.isfinite(fps) and fps > 0.0) or not tracks:
+            if cid:
+                out[cid] = {
+                    "vox_per_s": 0.0,
+                    "px_per_s": 0.0,
+                    "px_per_s_iso_y": 0.0,
+                    "uneven": 0.0,
+                    "stride_samples": 0,
+                    "source": source,
+                    "warning_flagged": False,
+                }
+            continue
+
+        base_dur_ms = 1000.0 / fps
+        raw_durs = c.get("durations_ms")
+        if isinstance(raw_durs, list) and len(raw_durs) == count:
+            dur_ms = [
+                float(x) if (_is_finite_real(x) and float(x) > 0.0) else base_dur_ms
+                for x in raw_durs
+            ]
+        else:
+            dur_ms = [base_dur_ms] * count
+        dt_s = [max(1e-4, d / 1000.0) for d in dur_ms]
+
+        pairs = [(k, k + 1) for k in range(count - 1)]
+        if loop:
+            pairs.append((count - 1, 0))
+
+        all_samples: list[tuple[str, float]] = []
+        for tname, tmap in tracks.items():
+            side = _track_side(tname)
+            pts: list[tuple[float, float, float] | None] = [tmap.get(start + k) for k in range(count)]
+            valid_pts = [p for p in pts if p is not None]
+            if len(valid_pts) < 2:
+                continue
+            z_min = min(p[2] for p in valid_pts)
+            grounded = [(p is not None and p[2] <= z_min + tol_f) for p in pts]
+            for k, kn in pairs:
+                if grounded[k] and grounded[kn]:
+                    p0 = pts[k]
+                    p1 = pts[kn]
+                    assert p0 is not None and p1 is not None
+                    ds = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                    v = ds / dt_s[k]
+                    if math.isfinite(v):
+                        all_samples.append((side, v))
+
+        pos_speeds = [v for _, v in all_samples if v > 1e-4]
+        if pos_speeds:
+            vox_per_s = round(float(statistics.median(pos_speeds)), 4)
+            mean_v = float(sum(pos_speeds)) / float(len(pos_speeds))
+            cv_or_spread = (
+                (max(pos_speeds) - min(pos_speeds)) / max(mean_v, 1e-4)
+                if len(pos_speeds) >= 2
+                else 0.0
+            )
+            l_speeds = [v for s, v in all_samples if s == "l" and v > 1e-4]
+            r_speeds = [v for s, v in all_samples if s == "r" and v > 1e-4]
+            if l_speeds and r_speeds:
+                med_l = float(statistics.median(l_speeds))
+                med_r = float(statistics.median(r_speeds))
+                lr_asym = abs(med_l - med_r) / max(0.5 * (med_l + med_r), 1e-4)
+            else:
+                lr_asym = 0.0
+            uneven = round(float(max(cv_or_spread, lr_asym)), 4)
+            stride_samples = len(pos_speeds)
+        else:
+            vox_per_s = 0.0
+            uneven = 0.0
+            stride_samples = 0
+
+        out[cid] = {
+            "vox_per_s": vox_per_s,
+            "px_per_s": round(vox_per_s, 4),
+            "px_per_s_iso_y": round(vox_per_s * sin_elev, 4),
+            "uneven": uneven,
+            "stride_samples": stride_samples,
+            "source": source,
+            "warning_flagged": bool(uneven > 0.25 and stride_samples >= 2),
+        }
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 4. Interior Pixel Boil (A-B-A Flicker) Metric
+# ---------------------------------------------------------------------------
+
+
+def compute_boil_metric(
+    frames_rgba: list[np.ndarray] | np.ndarray,
+    frames_emissive: list[np.ndarray] | np.ndarray | None = None,
+    *,
+    loop: bool = True,
+    color_tol: int = 4,
+    idle_thresh: float = 0.03,
+    general_thresh: float = 0.08,
+    is_idle: bool = False,
+) -> dict[str, Any]:
+    """Measure interior 3-frame A-B-A flicker ratio, excluding emissive pixels (`> 0.15`)."""
+    frames = [np.asarray(f, dtype=np.uint8) for f in frames_rgba]
+    n = len(frames)
+    thresh = float(idle_thresh if is_idle else general_thresh)
+    if n < 3:
+        return {
+            "boil_ratio": 0.0,
+            "boil_max_frame_ratio": 0.0,
+            "boil_pixel_count": 0,
+            "interior_pixel_count": 0,
+            "frames_checked": 0,
+            "threshold": thresh,
+            "warning_flagged": False,
+        }
+
+    em_list: list[np.ndarray] | None = None
+    if frames_emissive is not None:
+        em_list = [np.asarray(e, dtype=np.float32) for e in frames_emissive]
+
+    triplets = [(i - 1, i, i + 1) for i in range(1, n - 1)]
+    if loop:
+        triplets.append((n - 1, 0, 1))
+        triplets.append((n - 2, n - 1, 0))
+
+    ratios: list[float] = []
+    total_boil = 0
+    total_interior = 0
+    tol = int(color_tol)
+
+    for ip, ic, inx in triplets:
+        fp, fc, fn = frames[ip], frames[ic], frames[inx]
+        shared = (fp[..., 3] >= 128) & (fc[..., 3] >= 128) & (fn[..., 3] >= 128)
+        interior = _erode4_2d(shared)
+        if int(interior.sum()) < 8:
+            interior = shared
+        if em_list is not None:
+            em_mask = (em_list[ip] > 0.15) | (em_list[ic] > 0.15) | (em_list[inx] > 0.15)
+            interior = interior & (~em_mask)
+        int_cnt = int(interior.sum())
+        if int_cnt == 0:
+            ratios.append(0.0)
+            continue
+
+        rgb_p = fp[..., :3].astype(np.int16)
+        rgb_c = fc[..., :3].astype(np.int16)
+        rgb_n = fn[..., :3].astype(np.int16)
+        diff_ab = np.max(np.abs(rgb_c - rgb_p), axis=-1)
+        diff_ac = np.max(np.abs(rgb_n - rgb_p), axis=-1)
+        flicker = interior & (diff_ab > tol) & (diff_ac <= tol)
+        fcnt = int(flicker.sum())
+        ratios.append(float(fcnt) / float(int_cnt))
+        total_boil += fcnt
+        total_interior += int_cnt
+
+    boil_ratio = float(np.mean(ratios)) if ratios else 0.0
+    boil_max = float(np.max(ratios)) if ratios else 0.0
+    return {
+        "boil_ratio": round(boil_ratio, 5),
+        "boil_max_frame_ratio": round(boil_max, 5),
+        "boil_pixel_count": int(total_boil),
+        "interior_pixel_count": int(total_interior),
+        "frames_checked": len(triplets),
+        "threshold": thresh,
+        "warning_flagged": bool(boil_ratio > thresh),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Review `keep` & `hidden` Feature Visibility Audit
+# ---------------------------------------------------------------------------
+
+
+def _parse_view_angles(views_raw: Any, dirs: int) -> list[float]:
+    if isinstance(views_raw, (list, tuple)) and views_raw:
+        out: list[float] = []
+        for v in views_raw:
+            if isinstance(v, str):
+                key = v.strip().lower()
+                if key in NAMED_VIEWS:
+                    out.append(NAMED_VIEWS[key])
+                else:
+                    try:
+                        out.append(float(key))
+                    except ValueError:
+                        continue
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                out.append(float(v))
+        if out:
+            return out
+    n = max(1, int(dirs))
+    return [float(i) * (360.0 / float(n)) for i in range(n)]
+
+
+def _sample_representative_frames(total_frames: int, max_samples: int = 6) -> list[int]:
+    if total_frames <= 1:
+        return [0]
+    if total_frames <= max_samples:
+        return list(range(total_frames))
+    idxs = {0}
+    step = float(total_frames - 1) / float(max(1, max_samples - 1))
+    for k in range(max_samples):
+        idxs.add(int(round(k * step)))
+    return sorted(idxs)
+
+
+def _match_feature_masks(
+    parts: list[CompiledCsgPart],
+    feat_name: str,
+    rule: dict[str, Any],
+    *,
+    bones: dict[str, Any] | None = None,
+    rig_frame: dict[str, Any] | None = None,
+    canonical_dz: float = 1.0,
+) -> list[np.ndarray]:
+    """Return per-part boolean masks selecting voxels belonging to `feat_name`."""
+    explicit_tag = str(rule.get("tag") or "").strip()
+    explicit_part = str(rule.get("part") or "").strip()
+    explicit_bone = str(rule.get("bone") or "").strip()
+    can_dz = max(1e-5, float(canonical_dz))
+
+    def _tag_mask(cp: CompiledCsgPart, tname: str) -> np.ndarray | None:
+        if cp.op_tag_ids is None or not cp.op_tag_names or tname not in cp.op_tag_names:
+            return None
+        tid = cp.op_tag_names.index(tname)
+        m = cp.occ & (cp.op_tag_ids == tid)
+        return m if m.any() else None
+
+    def _bone_sphere_masks(bname: str, radius: float = 3.0) -> list[np.ndarray]:
+        out_m = [np.zeros_like(cp.occ, dtype=bool) for cp in parts]
+        bpos: tuple[float, float, float] | None = None
+        if isinstance(rig_frame, dict):
+            bwp = rig_frame.get("bone_world_pos") or {}
+            if isinstance(bwp, dict) and bname in bwp:
+                bpos = _parse_point3(bwp[bname])
+        if bpos is None and isinstance(bones, dict) and isinstance(bones.get(bname), dict):
+            bpos = _parse_point3(bones[bname].get("pivot"))
+        if bpos is None:
+            return out_m
+        bx, by, bz = bpos
+        r2 = float(radius) * float(radius)
+        for pi, cp in enumerate(parts):
+            if not cp.occ.any():
+                continue
+            cz, cy, cx = np.nonzero(cp.occ)
+            wyr = math.radians(float(cp.world_yaw_deg))
+            cw, sw = math.cos(wyr), math.sin(wyr)
+            lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+            ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+            lz = (cz.astype(np.float64) + 0.5 - cp.pivot_xyz[2]) * can_dz
+            wx = cp.world_pos_vs[0] + cw * lx - sw * ly
+            wy = cp.world_pos_vs[1] + sw * lx + cw * ly
+            wz = (cp.world_pos_vs[2] + lz) / can_dz
+            d2 = (wx - bx) ** 2 + (wy - by) ** 2 + (wz - bz) ** 2
+            hit = d2 <= r2
+            if hit.any():
+                out_m[pi][cz[hit], cy[hit], cx[hit]] = True
+        return out_m
+
+    masks: list[np.ndarray] = [np.zeros_like(cp.occ, dtype=bool) for cp in parts]
+    matched = False
+
+    if explicit_tag:
+        for pi, cp in enumerate(parts):
+            tm = _tag_mask(cp, explicit_tag)
+            if tm is not None:
+                masks[pi] = tm
+                matched = True
+        if (
+            not matched
+            and explicit_tag.lower() in ("visor", "eyes", "glow")
+            and all(cp.op_tag_ids is None for cp in parts)
+        ):
+            for pi, cp in enumerate(parts):
+                em_m = cp.occ & (cp.emissive_mask > 0.5)
+                if em_m.any():
+                    masks[pi] = em_m
+                    matched = True
+        return masks
+
+    if explicit_part:
+        for pi, cp in enumerate(parts):
+            if cp.part_id == explicit_part and cp.occ.any():
+                masks[pi] = cp.occ.copy()
+                matched = True
+        return masks
+
+    if explicit_bone:
+        for pi, cp in enumerate(parts):
+            tm = _tag_mask(cp, explicit_bone)
+            if tm is not None:
+                masks[pi] = tm
+                matched = True
+        if matched:
+            return masks
+        for pi, cp in enumerate(parts):
+            if cp.part_id == explicit_bone and cp.occ.any():
+                masks[pi] = cp.occ.copy()
+                matched = True
+        if matched:
+            return masks
+        if isinstance(bones, dict) and explicit_bone in bones:
+            return _bone_sphere_masks(explicit_bone)
+        return masks
+
+    # Implicit lookup by feature name: exact tag -> exact part -> emissive fallback
+    for pi, cp in enumerate(parts):
+        tm = _tag_mask(cp, feat_name)
+        if tm is not None:
+            masks[pi] = tm
+            matched = True
+    if matched:
+        return masks
+
+    for pi, cp in enumerate(parts):
+        if cp.part_id == feat_name and cp.occ.any():
+            masks[pi] = cp.occ.copy()
+            matched = True
+    if matched:
+        return masks
+
+    if feat_name.lower() in ("visor", "eyes", "glow"):
+        for pi, cp in enumerate(parts):
+            em_m = cp.occ & (cp.emissive_mask > 0.5)
+            if em_m.any():
+                masks[pi] = em_m
+                matched = True
+    return masks
+
+
+def _clone_part_masked(cp: CompiledCsgPart, mask: np.ndarray) -> CompiledCsgPart:
+    return CompiledCsgPart(
+        part_id=cp.part_id,
+        parent_id=cp.parent_id,
+        parent_idx=cp.parent_idx,
+        occ=mask,
+        rgb=cp.rgb,
+        albedo_ao_rgb=cp.albedo_ao_rgb,
+        color_tag_ids=cp.color_tag_ids,
+        color_tag_names=cp.color_tag_names,
+        team_mask=cp.team_mask,
+        emissive_mask=cp.emissive_mask,
+        material_ids=cp.material_ids,
+        pivot_xyz=cp.pivot_xyz,
+        attach_xyz=cp.attach_xyz,
+        attach_mode=cp.attach_mode,
+        base_yaw_deg=cp.base_yaw_deg,
+        mirror_x=cp.mirror_x,
+        caster_layer_default=cp.caster_layer_default,
+        world_pos_vs=cp.world_pos_vs,
+        world_yaw_deg=cp.world_yaw_deg,
+        op_tag_ids=cp.op_tag_ids,
+        op_tag_names=cp.op_tag_names,
+    )
+
+
+def _dominant_occluder_label(
+    parts: list[CompiledCsgPart],
+    full_dda: dict[str, np.ndarray],
+    feat_proj_mask: np.ndarray,
+) -> str:
+    hit_part = full_dda["hit_part"]
+    hit_vox = full_dda["hit_vox"]
+    valid = feat_proj_mask & full_dda["alpha"] & (hit_part >= 0)
+    if not valid.any():
+        return "unknown"
+    counts: dict[str, int] = {}
+    ys, xs = np.nonzero(valid)
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        pi = int(hit_part[y, x])
+        if not (0 <= pi < len(parts)):
+            continue
+        cp = parts[pi]
+        vz, vy, vx = int(hit_vox[y, x, 0]), int(hit_vox[y, x, 1]), int(hit_vox[y, x, 2])
+        label = cp.part_id
+        if (
+            cp.op_tag_ids is not None
+            and cp.op_tag_names
+            and 0 <= vz < cp.op_tag_ids.shape[0]
+            and 0 <= vy < cp.op_tag_ids.shape[1]
+            and 0 <= vx < cp.op_tag_ids.shape[2]
+        ):
+            tid = int(cp.op_tag_ids[vz, vy, vx])
+            if 0 <= tid < len(cp.op_tag_names):
+                label = cp.op_tag_names[tid]
+        counts[label] = counts.get(label, 0) + 1
+    if not counts:
+        return "unknown"
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def _audit_keep_and_hidden_src(
+    src: _MotionSource,
+    review_cfg: dict[str, Any] | None = None,
+    *,
+    dirs: int = 8,
+    elev_deg: float = 42.8,
+) -> dict[str, Any]:
+    """Internal `audit_keep_and_hidden` operating directly on an already-loaded `_MotionSource`."""
+    rcfg = review_cfg if isinstance(review_cfg, dict) else (src.review if isinstance(src.review, dict) else {})
+    strict = bool(rcfg.get("strict", False))
+
+    keep_rules: dict[str, dict[str, Any]] = {}
+    raw_keep = rcfg.get("keep")
+    if isinstance(raw_keep, dict):
+        for fname, rval in raw_keep.items():
+            if isinstance(rval, dict):
+                keep_rules[str(fname)] = dict(rval)
+            elif isinstance(rval, (int, float)) and not isinstance(rval, bool):
+                keep_rules[str(fname)] = {"min_px": int(rval)}
+    elif isinstance(raw_keep, list):
+        for idx, entry in enumerate(raw_keep):
+            if isinstance(entry, dict):
+                fname = str(
+                    entry.get("name")
+                    or entry.get("tag")
+                    or entry.get("part")
+                    or entry.get("bone")
+                    or f"feature_{idx}"
+                ).strip()
+                if not fname:
+                    fname = f"feature_{idx}"
+                keep_rules[fname] = dict(entry)
+            elif isinstance(entry, str) and entry.strip():
+                keep_rules[entry.strip()] = {"min_px": 4}
+    for cp_name in rcfg.get("critical_parts") or []:
+        cs = str(cp_name).strip()
+        if cs and cs not in keep_rules:
+            keep_rules[cs] = {"part": cs, "min_px": 4}
+
+    if not keep_rules:
+        return {
+            "keep_ok": True,
+            "strict": strict,
+            "features": {},
+            "hidden_findings": [],
+            "diagnostics": [],
+        }
+
+    eff_elev = float(elev_deg)
+    rep_frames = _sample_representative_frames(src.total_frames, max_samples=6)
+    can_dz = src.canonical_dz
+
+    # Precompute union canvas per angle across representative frames
+    full_dda_cache: dict[tuple[int, float], dict[str, np.ndarray]] = {}
+    canvas_cache: dict[float, tuple[tuple[int, int], tuple[float, float]]] = {}
+
+    def _get_canvas(yaw: float) -> tuple[tuple[int, int], tuple[float, float]]:
+        key = round(float(yaw) % 360.0, 3)
+        if key not in canvas_cache:
+            pts_list = [_parts_world_bounds_points(src.parts_at(fi), can_dz) for fi in rep_frames]
+            pts_u = np.concatenate([p for p in pts_list if p.shape[0] > 0], axis=0) if any(p.shape[0] > 0 for p in pts_list) else np.zeros((0, 3), dtype=np.float64)
+            canvas_cache[key] = _compute_canvas_for_points(pts_u, yaw, eff_elev, pad=4)
+        return canvas_cache[key]
+
+    def _get_full_dda(fi: int, yaw: float) -> dict[str, np.ndarray]:
+        key = (fi, round(float(yaw) % 360.0, 3))
+        if key not in full_dda_cache:
+            hw, cxy = _get_canvas(yaw)
+            full_dda_cache[key] = render_parts_orthographic_dda(
+                src.parts_at(fi),
+                canvas_hw=hw,
+                yaw_deg=yaw,
+                elev_deg=eff_elev,
+                canonical_dz=can_dz,
+                screen_center_xy=cxy,
+                silhouette_only=True,
+            )
+        return full_dda_cache[key]
+
+    features_out: dict[str, dict[str, Any]] = {}
+    hidden_findings: list[dict[str, Any]] = []
+    diagnostics: list[dict[str, Any]] = []
+    keep_ok = True
+
+    for feat_name, rule in keep_rules.items():
+        raw_min_px = rule.get("min_px", 4)
+        min_px = max(0, int(raw_min_px)) if _is_finite_real(raw_min_px) else 4
+        view_angles = _parse_view_angles(rule.get("views"), dirs)
+        min_vis_seen = 10**9
+        max_vis_seen = 0
+        min_proj_seen = 10**9
+        worst_view = view_angles[0] if view_angles else 0.0
+        worst_frame = rep_frames[0]
+        feat_hidden_count = 0
+        found_any_voxel = False
+
+        for fi in rep_frames:
+            parts = src.parts_at(fi)
+            rf_i = src.rig_frames[fi] if fi < len(src.rig_frames) and isinstance(src.rig_frames[fi], dict) else None
+            feat_masks = _match_feature_masks(
+                parts,
+                feat_name,
+                rule,
+                bones=src.bones,
+                rig_frame=rf_i,
+                canonical_dz=can_dz,
+            )
+            has_voxels = any(m.any() for m in feat_masks)
+            if has_voxels:
+                found_any_voxel = True
+            feat_subset = [_clone_part_masked(cp, m) for cp, m in zip(parts, feat_masks) if m.any()]
+            feat_orig_indices = [pi for pi, m in enumerate(feat_masks) if m.any()]
+
+            for yaw in view_angles:
+                full_dda = _get_full_dda(fi, yaw)
+                hw, cxy = _get_canvas(yaw)
+                if not feat_subset:
+                    proj_px = 0
+                    vis_px = 0
+                else:
+                    f_dda = render_parts_orthographic_dda(
+                        feat_subset,
+                        canvas_hw=hw,
+                        yaw_deg=yaw,
+                        elev_deg=eff_elev,
+                        canonical_dz=can_dz,
+                        screen_center_xy=cxy,
+                        silhouette_only=True,
+                    )
+                    proj_mask = f_dda["alpha"]
+                    proj_px = int(proj_mask.sum())
+                    vis_mask = np.zeros_like(proj_mask, dtype=bool)
+                    if proj_px > 0:
+                        hp = full_dda["hit_part"]
+                        hv = full_dda["hit_vox"]
+                        for pi in feat_orig_indices:
+                            pm = proj_mask & full_dda["alpha"] & (hp == pi)
+                            if not pm.any():
+                                continue
+                            hvp = hv[pm]
+                            vz, vy, vx = hvp[:, 0], hvp[:, 1], hvp[:, 2]
+                            fm = feat_masks[pi]
+                            ok_b = (
+                                (vz >= 0) & (vz < fm.shape[0])
+                                & (vy >= 0) & (vy < fm.shape[1])
+                                & (vx >= 0) & (vx < fm.shape[2])
+                            )
+                            hit_feat = np.zeros(vz.shape[0], dtype=bool)
+                            if ok_b.any():
+                                hit_feat[ok_b] = fm[vz[ok_b], vy[ok_b], vx[ok_b]]
+                            vis_mask[pm] |= hit_feat
+                    vis_px = int(vis_mask.sum())
+
+                    if proj_px > 0 and vis_px == 0:
+                        feat_hidden_count += 1
+                        occluder = _dominant_occluder_label(parts, full_dda, proj_mask)
+                        hidden_findings.append(
+                            {
+                                "feature": feat_name,
+                                "yaw_deg": round(float(yaw), 2),
+                                "frame_idx": int(fi),
+                                "projected_px": proj_px,
+                                "occluded_by": occluder,
+                            }
+                        )
+                        diagnostics.append(
+                            _make_diag(
+                                "HIDDEN_CRITICAL_FEATURE",
+                                f"Critical feature '{feat_name}' is completely hidden ({proj_px} projected px) by '{occluder}' at yaw={yaw:.1f}°, frame={fi}.",
+                                severity="error" if strict else "warning",
+                                feature=feat_name,
+                                yaw_deg=round(float(yaw), 2),
+                                frame_idx=int(fi),
+                                occluded_by=occluder,
+                            )
+                        )
+
+                if vis_px < min_vis_seen:
+                    min_vis_seen = vis_px
+                    worst_view = float(yaw)
+                    worst_frame = int(fi)
+                max_vis_seen = max(max_vis_seen, vis_px)
+                min_proj_seen = min(min_proj_seen, proj_px)
+
+        if min_vis_seen == 10**9:
+            min_vis_seen = 0
+        if min_proj_seen == 10**9:
+            min_proj_seen = 0
+        feat_ok = found_any_voxel and (min_vis_seen >= min_px) and (feat_hidden_count == 0)
+        if not feat_ok:
+            keep_ok = False
+        if not found_any_voxel:
+            diagnostics.append(
+                _make_diag(
+                    "KEEP_FEATURE_BELOW_MIN",
+                    f"Feature '{feat_name}' matched 0 voxels across sampled frames (min_px={min_px}).",
+                    severity="error" if strict else "warning",
+                    feature=feat_name,
+                    visible_px=0,
+                    min_px=int(min_px),
+                    yaw_deg=round(worst_view, 2),
+                    frame_idx=int(worst_frame),
+                )
+            )
+        elif min_vis_seen < min_px:
+            diagnostics.append(
+                _make_diag(
+                    "KEEP_FEATURE_BELOW_MIN",
+                    f"Feature '{feat_name}' visible pixels {min_vis_seen} < min_px {min_px} at yaw={worst_view:.1f}°, frame={worst_frame}.",
+                    severity="error" if strict else "warning",
+                    feature=feat_name,
+                    visible_px=int(min_vis_seen),
+                    min_px=int(min_px),
+                    yaw_deg=round(worst_view, 2),
+                    frame_idx=int(worst_frame),
+                )
+            )
+        features_out[feat_name] = {
+            "ok": feat_ok,
+            "found_voxels": found_any_voxel,
+            "min_px": int(min_px),
+            "min_visible_px": int(min_vis_seen),
+            "max_visible_px": int(max_vis_seen),
+            "min_projected_px": int(min_proj_seen),
+            "worst_yaw_deg": round(worst_view, 2),
+            "worst_frame_idx": int(worst_frame),
+            "hidden_views": int(feat_hidden_count),
+        }
+
+    return {
+        "keep_ok": keep_ok,
+        "strict": strict,
+        "features": features_out,
+        "hidden_findings": hidden_findings,
+        "diagnostics": diagnostics,
+    }
+
+
+def audit_keep_and_hidden(
+    compiled_bundle: dict[str, Any],
+    review_cfg: dict[str, Any] | None = None,
+    *,
+    dirs: int = 8,
+    elev_deg: float = 42.8,
+) -> dict[str, Any]:
+    """Audit `review.keep` minimum visibility and detect critical features hidden behind occluders."""
+    src = _MotionSource(compiled_bundle)
+    return _audit_keep_and_hidden_src(src, review_cfg, dirs=dirs, elev_deg=elev_deg)
+
+
+# ---------------------------------------------------------------------------
+# 6. LLM Token-Saver Diagnostic Renderers (`--arcs`, `--focus`, `--changes`)
+# ---------------------------------------------------------------------------
+
+
+def _cool_to_warm_rgb(u: float) -> tuple[int, int, int]:
+    """Progressive cool (blue/cyan) -> mid (yellow) -> warm (orange/red) tint in [0, 1]."""
+    u = max(0.0, min(1.0, float(u)))
+    if u < 0.5:
+        t = u * 2.0
+        r = int(round(45 + t * (245 - 45)))
+        g = int(round(145 + t * (215 - 145)))
+        b = int(round(255 + t * (70 - 255)))
+    else:
+        t = (u - 0.5) * 2.0
+        r = int(round(245 + t * (255 - 245)))
+        g = int(round(215 + t * (82 - 215)))
+        b = int(round(70 + t * (55 - 70)))
+    return (r, g, b)
+
+
+def _draw_dashed_polyline(
+    draw: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    color: tuple[int, int, int],
+    width: int = 2,
+) -> None:
+    if len(pts) < 2:
+        return
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        draw.line([(x0, y0), (x1, y1)], fill=color, width=width)
+
+
+def _top_centroid_world(parts: list[CompiledCsgPart], canonical_dz: float) -> list[float] | None:
+    pts = _parts_world_bounds_points(parts, canonical_dz)
+    if pts.shape[0] == 0:
+        return None
+    z_max = float(pts[:, 2].max())
+    top = pts[pts[:, 2] >= z_max - 2.0]
+    c = top.mean(axis=0)
+    return [float(c[0]), float(c[1]), float(c[2]) / max(1e-5, canonical_dz)]
+
+
+def render_motion_arcs_sheet(
+    source_or_bundle: Any,
+    clip_name: str,
+    out_path: str | Path,
+    *,
+    yaw_deg: float = 45.0,
+    elev_deg: float = 42.8,
+    scale: int = 4,
+    motion_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Render side-by-side 3/4 + side-profile ghosted motion arcs with IK/socket/head trajectories & events."""
+    src = _MotionSource(source_or_bundle, motion_meta=motion_meta)
+    available = [str(c.get("id", "")) for c in src.clips_meta if isinstance(c, dict)]
+    clip = next((c for c in src.clips_meta if isinstance(c, dict) and str(c.get("id", "")) == clip_name), None)
+    if clip is None:
+        raise ValueError(f"Unknown clip {clip_name!r}. Available clips: {available}")
+
+    start = int(clip.get("start", 0))
+    count = max(1, int(clip.get("count", 1)))
+    sc = max(2, int(scale))
+    out_p = Path(out_path)
+    eff_elev = float(elev_deg)
+    can_dz = src.canonical_dz
+
+    frame_indices = [start + k for k in range(count)]
+    pts_union_list = [_parts_world_bounds_points(src.parts_at(fi), can_dz) for fi in frame_indices]
+    pts_union = (
+        np.concatenate([p for p in pts_union_list if p.shape[0] > 0], axis=0)
+        if any(p.shape[0] > 0 for p in pts_union_list)
+        else np.zeros((0, 3), dtype=np.float64)
+    )
+
+    # Collect 3D tracks across clip frames
+    tracks_3d: dict[str, list[tuple[int, list[float]]]] = {}
+    clip_events: dict[int, list[str]] = {}
+    raw_ev = clip.get("events") or {}
+    if isinstance(raw_ev, dict):
+        for k_str, ev_list in raw_ev.items():
+            try:
+                ki = int(k_str)
+            except (TypeError, ValueError):
+                continue
+            if ev_list:
+                clip_events.setdefault(ki, []).extend(str(e) for e in ev_list)
+
+    for k, fi in enumerate(frame_indices):
+        rf = src.rig_frames[fi] if fi < len(src.rig_frames) and isinstance(src.rig_frames[fi], dict) else {}
+        for ev in rf.get("events") or []:
+            evs = str(ev)
+            if evs not in clip_events.get(k, []):
+                clip_events.setdefault(k, []).append(evs)
+
+        for sid, sp in (rf.get("socket_world_pos") or {}).items():
+            if isinstance(sp, (list, tuple)) and len(sp) >= 3:
+                tracks_3d.setdefault(f"socket:{sid}", []).append((k, [float(sp[0]), float(sp[1]), float(sp[2])]))
+        for cid, ik_e in (rf.get("ik_solved") or {}).items():
+            if isinstance(ik_e, dict):
+                if isinstance(ik_e.get("joint"), (list, tuple)) and len(ik_e["joint"]) >= 3:
+                    tracks_3d.setdefault(f"ik_joint:{cid}", []).append((k, [float(v) for v in ik_e["joint"][:3]]))
+                if isinstance(ik_e.get("end"), (list, tuple)) and len(ik_e["end"]) >= 3:
+                    tracks_3d.setdefault(f"ik_end:{cid}", []).append((k, [float(v) for v in ik_e["end"][:3]]))
+        bwp = rf.get("bone_world_pos") or {}
+        if "head" in bwp and isinstance(bwp["head"], (list, tuple)) and len(bwp["head"]) >= 3:
+            tracks_3d.setdefault("head", []).append((k, [float(v) for v in bwp["head"][:3]]))
+        else:
+            tc = _top_centroid_world(src.parts_at(fi), can_dz)
+            if tc is not None:
+                tracks_3d.setdefault("head", []).append((k, tc))
+
+    def _track_color(tname: str) -> tuple[int, int, int]:
+        if tname.startswith("socket:"):
+            return (255, 224, 64)
+        if tname.startswith("ik_end:"):
+            return (255, 90, 210)
+        if tname.startswith("ik_joint:"):
+            return (70, 235, 255)
+        return (120, 255, 140)
+
+    panels: list[tuple[str, Image.Image]] = []
+    events_marked = 0
+    for label, view_yaw in ((f"{clip_name} @ {yaw_deg:.0f}°", float(yaw_deg)), (f"{clip_name} side @ {(yaw_deg + 90.0) % 360.0:.0f}°", float(yaw_deg) + 90.0)):
+        hw, cxy = _compute_canvas_for_points(pts_union, view_yaw, eff_elev, pad=6, min_size=20)
+        H1, W1 = hw
+        cb = camera_basis_vs(view_yaw, eff_elev)
+
+        acc = np.full((H1, W1, 3), 18.0, dtype=np.float32)
+        for k, fi in enumerate(frame_indices):
+            u = float(k) / float(max(1, count - 1))
+            dda = render_parts_orthographic_dda(
+                src.parts_at(fi),
+                canvas_hw=(H1, W1),
+                yaw_deg=view_yaw,
+                elev_deg=eff_elev,
+                canonical_dz=can_dz,
+                screen_center_xy=cxy,
+                shaded=True,
+            )
+            fg = dda["alpha"]
+            if not fg.any():
+                continue
+            tint = np.asarray(_cool_to_warm_rgb(u), dtype=np.float32)
+            base = dda["rgba"][..., :3].astype(np.float32)
+            ghost = base * 0.55 + tint * 0.45
+            a_blend = 0.22 + 0.68 * (u ** 1.4)
+            acc[fg] = acc[fg] * (1.0 - a_blend) + ghost[fg] * a_blend
+
+        p_im = Image.fromarray(np.clip(np.round(acc), 0, 255).astype(np.uint8), mode="RGB").resize(
+            (W1 * sc, H1 * sc), Image.Resampling.NEAREST
+        )
+        draw = ImageDraw.Draw(p_im)
+
+        # Draw trajectories
+        for tname, samples in tracks_3d.items():
+            pts_2d = []
+            for _k, p3 in samples:
+                sx, sy = _project_world_point(p3, cb, cxy, can_dz)
+                pts_2d.append((sx * sc, sy * sc))
+            col = _track_color(tname)
+            _draw_dashed_polyline(draw, pts_2d, col, width=max(1, sc // 2))
+            for idx_p, (px, py) in enumerate(pts_2d):
+                r = 2 if idx_p < len(pts_2d) - 1 else 3
+                draw.ellipse([(px - r, py - r), (px + r, py + r)], fill=col)
+
+        # Draw enlarged event rings & labels
+        ev_offsets = 0
+        for k in sorted(clip_events.keys()):
+            if not (0 <= k < count):
+                continue
+            ev_names = clip_events[k]
+            for ev_nm in ev_names:
+                anchor_3d: list[float] | None = None
+                el = ev_nm.lower()
+                if "muzzle" in el or "fire" in el:
+                    for tn, smp in tracks_3d.items():
+                        if tn.startswith("socket:"):
+                            m = next((p for kk, p in smp if kk == k), None)
+                            if m is not None:
+                                anchor_3d = m
+                                break
+                elif "footstep" in el:
+                    want = "_l" if el.endswith("_l") else ("_r" if el.endswith("_r") else "")
+                    for tn, smp in tracks_3d.items():
+                        if tn.startswith("ik_end:") and (not want or want in tn.lower()):
+                            m = next((p for kk, p in smp if kk == k), None)
+                            if m is not None:
+                                anchor_3d = m
+                                break
+                if anchor_3d is None and "head" in tracks_3d:
+                    anchor_3d = next((p for kk, p in tracks_3d["head"] if kk == k), None)
+                if anchor_3d is None:
+                    anchor_3d = _top_centroid_world(src.parts_at(frame_indices[k]), can_dz) or [0.0, 0.0, 0.0]
+
+                sx, sy = _project_world_point(anchor_3d, cb, cxy, can_dz)
+                px, py = sx * sc, sy * sc
+                rr = max(5, sc + 2)
+                draw.ellipse([(px - rr, py - rr), (px + rr, py + rr)], outline=(255, 240, 90), width=2)
+                lbl = f"f{k}:{ev_nm}"
+                lx = max(2, min(W1 * sc - 80, px + rr + 2))
+                ly = max(2, min(H1 * sc - 12, py - 6 + (ev_offsets % 3) * 10))
+                draw.text((lx, ly), lbl, fill=(255, 246, 150))
+                ev_offsets += 1
+                if label == f"{clip_name} @ {yaw_deg:.0f}°":
+                    events_marked += 1
+
+        panels.append((label, p_im))
+
+    pad_x, hdr_h = 10, 18
+    total_w = pad_x + sum(im.width + pad_x for _, im in panels)
+    total_h = hdr_h + max(im.height for _, im in panels) + pad_x
+    sheet = Image.new("RGB", (total_w, total_h), (12, 15, 20))
+    sd = ImageDraw.Draw(sheet)
+    x_cur = pad_x
+    for lbl, im in panels:
+        sd.text((x_cur, 3), lbl, fill=(220, 232, 245))
+        sheet.paste(im, (x_cur, hdr_h))
+        x_cur += im.width + pad_x
+
+    _atomic_save_png(out_p, sheet)
+    return {
+        "clip": clip_name,
+        "path": str(out_p),
+        "frame_count": count,
+        "events_marked": events_marked,
+        "tracks": sorted(tracks_3d.keys()),
+    }
+
+
+def _locate_focus_aabb(
+    src: _MotionSource,
+    focus_target: str,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Return `(world_min_xyz, world_max_xyz, matched_kind)` for a tag, part, or bone name."""
+    parts = src.parts_f0
+    can_dz = src.canonical_dz
+
+    # 1. op_tag_names
+    pts_match: list[np.ndarray] = []
+    for cp in parts:
+        if cp.op_tag_ids is not None and cp.op_tag_names and focus_target in cp.op_tag_names:
+            tid = cp.op_tag_names.index(focus_target)
+            m = cp.occ & (cp.op_tag_ids == tid)
+            if m.any():
+                cz, cy, cx = np.nonzero(m)
+                wyr = math.radians(float(cp.world_yaw_deg))
+                cw, sw = math.cos(wyr), math.sin(wyr)
+                lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+                ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+                lz = (cz.astype(np.float64) + 0.5 - cp.pivot_xyz[2]) * can_dz
+                pts_match.append(
+                    np.stack(
+                        (
+                            cp.world_pos_vs[0] + cw * lx - sw * ly,
+                            cp.world_pos_vs[1] + sw * lx + cw * ly,
+                            cp.world_pos_vs[2] + lz,
+                        ),
+                        axis=-1,
+                    )
+                )
+    if pts_match:
+        all_p = np.concatenate(pts_match, axis=0)
+        return all_p.min(axis=0), all_p.max(axis=0), "tag"
+
+    # 2. part_id
+    for cp in parts:
+        if cp.part_id == focus_target and cp.occ.any():
+            all_p = _parts_world_bounds_points([cp], can_dz)
+            return all_p.min(axis=0), all_p.max(axis=0), "part"
+
+    # 3. bone name
+    if focus_target in src.bones:
+        bdef = src.bones[focus_target]
+        piv = bdef.get("pivot") or [0.0, 0.0, 0.0]
+        if src.rig_frames and isinstance(src.rig_frames[0], dict):
+            bwp = src.rig_frames[0].get("bone_world_pos") or {}
+            if focus_target in bwp:
+                piv = bwp[focus_target]
+        p_c = np.array([float(piv[0]), float(piv[1]), float(piv[2]) * can_dz], dtype=np.float64)
+        half = np.array([4.0, 4.0, 4.0 * can_dz], dtype=np.float64)
+        return p_c - half, p_c + half, "bone"
+
+    avail_tags = sorted({t for cp in parts for t in (cp.op_tag_names or [])})
+    avail_parts = sorted({cp.part_id for cp in parts})
+    avail_bones = sorted(src.bones.keys())
+    raise ValueError(
+        f"Unknown focus target {focus_target!r}. "
+        f"Available tags={avail_tags}, parts={avail_parts}, bones={avail_bones}"
+    )
+
+
+def render_focus_sheet(
+    source_or_bundle: Any,
+    focus_target: str,
+    out_path: str | Path,
+    *,
+    elev_deg: float = 42.8,
+    scale: int = 6,
+    motion_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Render tight padded crops around `focus_target` across 0°/45°/90°/180° at `scale`x NEAREST."""
+    src = _MotionSource(source_or_bundle, motion_meta=motion_meta)
+    wmin, wmax, matched_kind = _locate_focus_aabb(src, focus_target)
+    sc = max(4, min(8, int(scale)))
+    eff_elev = float(elev_deg)
+    can_dz = src.canonical_dz
+    out_p = Path(out_path)
+
+    # 8 corners of target 3D AABB
+    corners = np.array(
+        [[x, y, z] for x in (wmin[0], wmax[0]) for y in (wmin[1], wmax[1]) for z in (wmin[2], wmax[2])],
+        dtype=np.float64,
+    )
+    angles = [0.0, 45.0, 90.0, 180.0]
+    labels = ["0° Front", "45° 3/4", "90° Side", "180° Back"]
+    panels: list[tuple[str, Image.Image]] = []
+
+    for lbl, yaw in zip(labels, angles):
+        hw, cxy = _compute_canvas_for_points(corners, yaw, eff_elev, pad=3, min_size=12)
+        dda = render_parts_orthographic_dda(
+            src.parts_f0,
+            canvas_hw=hw,
+            yaw_deg=yaw,
+            elev_deg=eff_elev,
+            canonical_dz=can_dz,
+            screen_center_xy=cxy,
+            shaded=True,
+        )
+        rgb = np.full((hw[0], hw[1], 3), 18, dtype=np.uint8)
+        fg = dda["alpha"]
+        rgb[fg] = dda["rgba"][fg, :3]
+        im = Image.fromarray(rgb, mode="RGB").resize((hw[1] * sc, hw[0] * sc), Image.Resampling.NEAREST)
+        panels.append((lbl, im))
+
+    pad_x, hdr_h, foot_h = 10, 20, 18
+    total_w = pad_x + sum(max(im.width, 72) + pad_x for _, im in panels)
+    max_h = max(im.height for _, im in panels)
+    total_h = hdr_h + max_h + foot_h
+    sheet = Image.new("RGB", (total_w, total_h), (12, 15, 20))
+    sd = ImageDraw.Draw(sheet)
+    x_cur = pad_x
+    for lbl, im in panels:
+        col_w = max(im.width, 72)
+        sd.text((x_cur, 4), f"{lbl} ({focus_target})", fill=(220, 232, 245))
+        sheet.paste(im, (x_cur, hdr_h))
+        x_cur += col_w + pad_x
+
+    # 4-voxel scale bar at bottom
+    bar_px = 4 * sc
+    by = hdr_h + max_h + 7
+    sd.line([(pad_x, by), (pad_x + bar_px, by)], fill=(120, 220, 255), width=2)
+    sd.text((pad_x + bar_px + 6, by - 5), f"4 vox ({sc}x, {matched_kind})", fill=(170, 200, 225))
+
+    _atomic_save_png(out_p, sheet)
+    return {
+        "target": focus_target,
+        "matched_kind": matched_kind,
+        "path": str(out_p),
+        "scale": sc,
+        "angles": [int(a) for a in angles],
+    }
+
+
+def _pad_rgba_to(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
+    h, w = arr.shape[:2]
+    if h == target_h and w == target_w:
+        return arr
+    out = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+    oy = (target_h - h) // 2
+    ox = (target_w - w) // 2
+    out[oy : oy + h, ox : ox + w] = arr
+    return out
+
+
+def render_changes_sheet(
+    source_or_bundle: Any,
+    out_dir: str | Path,
+    *,
+    asset_id: str = "asset",
+    elev_deg: float = 42.8,
+    angles: tuple[float, ...] = (0.0, 45.0, 90.0, 180.0),
+    motion_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare current 1x views against cached previous renders and write `changes_strip.png` for changed angles only."""
+    src = _MotionSource(source_or_bundle, motion_meta=motion_meta)
+    out_p = Path(out_dir).expanduser().resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    cache_dir = out_p / ".look_round_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_aid = _safe_name(asset_id or src.asset_id, default="asset")
+    state_path = cache_dir / f"{safe_aid}_state.json"
+
+    prev_state: dict[str, Any] | None = None
+    if state_path.is_file():
+        try:
+            prev_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_state = None
+    is_baseline = prev_state is None
+
+    pts_w = _parts_world_bounds_points(src.parts_f0, src.canonical_dz)
+    eff_elev = float(elev_deg)
+
+    cur_hashes: dict[str, str] = {}
+    changed_angles: list[float] = []
+    unchanged_angles: list[float] = []
+    total_changed_px = 0
+    diff_rows: list[tuple[float, Image.Image, Image.Image, Image.Image, int]] = []
+    cur_pngs_to_save: list[tuple[Path, Image.Image]] = []
+
+    prev_angles_map = (prev_state or {}).get("angles") or {}
+
+    for ang in angles:
+        ang_f = float(ang)
+        ang_key = f"{ang_f:.1f}"
+        ang_tag = _safe_name(ang_key.replace(".", "p"))
+        hw, cxy = _compute_canvas_for_points(pts_w, ang_f, eff_elev, pad=4, min_size=16)
+        dda = render_parts_orthographic_dda(
+            src.parts_f0,
+            canvas_hw=hw,
+            yaw_deg=ang_f,
+            elev_deg=eff_elev,
+            canonical_dz=src.canonical_dz,
+            screen_center_xy=cxy,
+            shaded=True,
+        )
+        cur_rgba = dda["rgba"]
+        cur_hash = hashlib.sha256(cur_rgba.tobytes()).hexdigest()
+        cur_hashes[ang_key] = cur_hash
+
+        cached_png = cache_dir / f"{safe_aid}_angle_{ang_tag}.png"
+        cur_pngs_to_save.append((cached_png, Image.fromarray(cur_rgba, mode="RGBA")))
+
+        if is_baseline:
+            unchanged_angles.append(ang_f)
+            continue
+
+        prev_entry = prev_angles_map.get(ang_key)
+        if not cached_png.is_file() or not isinstance(prev_entry, dict):
+            changed_angles.append(ang_f)
+            continue
+
+        with Image.open(cached_png) as pim:
+            prev_rgba = np.asarray(pim.convert("RGBA"), dtype=np.uint8)
+
+        mh = max(prev_rgba.shape[0], cur_rgba.shape[0])
+        mw = max(prev_rgba.shape[1], cur_rgba.shape[1])
+        p_pad = _pad_rgba_to(prev_rgba, mh, mw)
+        c_pad = _pad_rgba_to(cur_rgba, mh, mw)
+        diff_mask = np.any(c_pad != p_pad, axis=-1)
+        changed_px = int(diff_mask.sum())
+
+        if changed_px == 0 and prev_entry.get("sha256") == cur_hash:
+            unchanged_angles.append(ang_f)
+            continue
+        if changed_px == 0:
+            unchanged_angles.append(ang_f)
+            continue
+
+        changed_angles.append(ang_f)
+        total_changed_px += changed_px
+
+        def _flatten_rgb(arr: np.ndarray) -> np.ndarray:
+            bg = np.full((arr.shape[0], arr.shape[1], 3), 18, dtype=np.uint8)
+            m = arr[..., 3] >= 128
+            bg[m] = arr[m, :3]
+            return bg
+
+        bef_rgb = _flatten_rgb(p_pad)
+        aft_rgb = _flatten_rgb(c_pad)
+        dif_rgb = np.full((mh, mw, 3), 18, dtype=np.uint8)
+        dif_rgb[diff_mask] = np.array([255, 72, 160], dtype=np.uint8)
+
+        sc = 4
+        diff_rows.append(
+            (
+                ang_f,
+                Image.fromarray(bef_rgb, mode="RGB").resize((mw * sc, mh * sc), Image.Resampling.NEAREST),
+                Image.fromarray(aft_rgb, mode="RGB").resize((mw * sc, mh * sc), Image.Resampling.NEAREST),
+                Image.fromarray(dif_rgb, mode="RGB").resize((mw * sc, mh * sc), Image.Resampling.NEAREST),
+                changed_px,
+            )
+        )
+
+    strip_path_out: str | None = None
+    if (not is_baseline) and diff_rows:
+        pad_x, hdr_h, gap_y = 8, 18, 10
+        row_w = max(b.width + a.width + d.width + 4 * pad_x for _, b, a, d, _ in diff_rows)
+        row_h = sum(hdr_h + b.height + gap_y for _, b, _, _, _ in diff_rows) + pad_x
+        strip_im = Image.new("RGB", (row_w, row_h), (12, 15, 20))
+        sd = ImageDraw.Draw(strip_im)
+        y_cur = pad_x
+        for ang_f, bef_im, aft_im, dif_im, cpx in diff_rows:
+            sd.text((pad_x, y_cur), f"{ang_f:.0f}°  Before | After | Diff ({cpx} px changed)", fill=(225, 232, 244))
+            y_img = y_cur + hdr_h
+            strip_im.paste(bef_im, (pad_x, y_img))
+            strip_im.paste(aft_im, (pad_x * 2 + bef_im.width, y_img))
+            strip_im.paste(dif_im, (pad_x * 3 + bef_im.width + aft_im.width, y_img))
+            y_cur = y_img + bef_im.height + gap_y
+
+        sp = out_p / "changes_strip.png"
+        _atomic_save_png(sp, strip_im)
+        strip_path_out = str(sp)
+
+    # Atomically update cached PNGs + state manifest
+    for png_path, im in cur_pngs_to_save:
+        _atomic_save_png(png_path, im)
+    _atomic_write_json(
+        state_path,
+        {
+            "asset_id": safe_aid,
+            "angles": {k: {"sha256": v} for k, v in cur_hashes.items()},
+        },
+    )
+
+    return {
+        "is_baseline": is_baseline,
+        "changed_angles": changed_angles,
+        "unchanged_angles": unchanged_angles,
+        "total_changed_px": total_changed_px,
+        "strip_path": strip_path_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Unified Motion QA Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def _render_clip_rgba_and_emissive(
+    src: _MotionSource,
+    clip: dict[str, Any],
+    yaw_deg: float,
+    elev_deg: float,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    start = int(clip.get("start", 0))
+    count = int(clip.get("count", 0))
+    if count < 1:
+        return [], []
+    fidxs = [start + k for k in range(count)]
+    pts_list = [_parts_world_bounds_points(src.parts_at(fi), src.canonical_dz) for fi in fidxs]
+    pts_u = (
+        np.concatenate([p for p in pts_list if p.shape[0] > 0], axis=0)
+        if any(p.shape[0] > 0 for p in pts_list)
+        else np.zeros((0, 3), dtype=np.float64)
+    )
+    hw, cxy = _compute_canvas_for_points(pts_u, yaw_deg, elev_deg, pad=4, min_size=16)
+
+    rgba_frames: list[np.ndarray] = []
+    em_frames: list[np.ndarray] = []
+    for fi in fidxs:
+        parts = src.parts_at(fi)
+        dda = render_parts_orthographic_dda(
+            parts,
+            canvas_hw=hw,
+            yaw_deg=yaw_deg,
+            elev_deg=elev_deg,
+            canonical_dz=src.canonical_dz,
+            screen_center_xy=cxy,
+            shaded=True,
+        )
+        rgba_frames.append(dda["rgba"])
+        em_img = np.zeros(hw, dtype=np.float32)
+        hp = dda["hit_part"]
+        hv = dda["hit_vox"]
+        for pi, cp in enumerate(parts):
+            pm = dda["alpha"] & (hp == pi)
+            if not pm.any():
+                continue
+            hvp = hv[pm]
+            em_img[pm] = cp.emissive_mask[hvp[:, 0], hvp[:, 1], hvp[:, 2]]
+        em_frames.append(em_img)
+    return rgba_frames, em_frames
+
+
+def run_motion_qa_bundle(
+    source_or_bundle: Any,
+    *,
+    out_dir: str | Path | None = None,
+    yaw_deg: float = 45.0,
+    elev_deg: float | None = None,
+    arcs_clip: str | None = None,
+    focus_target: str | None = None,
+    changes_only: bool = False,
+    asset_id: str | None = None,
+    motion_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run ground speed, per-clip boil, review keep/hidden audit, and optional diagnostic sheet renderers."""
+    src = _MotionSource(source_or_bundle, motion_meta=motion_meta)
+    eff_elev = float(elev_deg if elev_deg is not None else src.default_elev_deg)
+    eff_aid = str(asset_id or src.asset_id)
+
+    parts_by_frame: dict[int, list[CompiledCsgPart]] | None = None
+    if not src.rig_frames and src.clips_meta:
+        parts_by_frame = src.all_parts_by_frame()
+
+    ground_speed = compute_ground_speed(
+        src.rig_frames,
+        src.clips_meta,
+        canonical_dz=src.canonical_dz,
+        elev_deg=eff_elev,
+        parts_by_frame=parts_by_frame,
+    )
+
+    warnings: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
+
+    for cid, gs in ground_speed.items():
+        if gs.get("warning_flagged"):
+            msg = f"Clip '{cid}' has uneven grounded stride speed (uneven={gs['uneven']:.3f} > 0.25)."
+            warnings.append(msg)
+            diagnostics.append(_make_diag("UNEVEN_GROUND_SPEED", msg, clip=cid, uneven=gs["uneven"]))
+
+    boil: dict[str, dict[str, Any]] = {}
+    for clip in src.clips_meta:
+        if not isinstance(clip, dict):
+            continue
+        cid = str(clip.get("id", ""))
+        if not cid or int(clip.get("count", 0)) < 3:
+            continue
+        rgba_f, em_f = _render_clip_rgba_and_emissive(src, clip, yaw_deg, eff_elev)
+        b_res = compute_boil_metric(
+            rgba_f,
+            em_f,
+            loop=bool(clip.get("loop", True)),
+            is_idle=("idle" in cid.lower()),
+        )
+        boil[cid] = b_res
+        if b_res["warning_flagged"]:
+            msg = f"Clip '{cid}' boil ratio {b_res['boil_ratio']:.4f} exceeds {b_res['threshold']:.3f}."
+            warnings.append(msg)
+            diagnostics.append(_make_diag("HIGH_BOIL", msg, clip=cid, boil_ratio=b_res["boil_ratio"]))
+
+    keep_audit: dict[str, Any] | None = None
+    if isinstance(src.review, dict) and (src.review.get("keep") or src.review.get("critical_parts")):
+        keep_audit = _audit_keep_and_hidden_src(src, src.review, elev_deg=eff_elev)
+        for d in keep_audit.get("diagnostics") or []:
+            diagnostics.append(d)
+            warnings.append(str(d.get("message", "")))
+
+    arcs_res: dict[str, Any] | None = None
+    focus_res: dict[str, Any] | None = None
+    changes_res: dict[str, Any] | None = None
+
+    if out_dir is not None:
+        od = Path(out_dir).expanduser().resolve()
+        od.mkdir(parents=True, exist_ok=True)
+        if arcs_clip:
+            arcs_res = render_motion_arcs_sheet(
+                source_or_bundle,
+                arcs_clip,
+                od / f"motion_arcs_{_safe_name(arcs_clip)}.png",
+                yaw_deg=yaw_deg,
+                elev_deg=eff_elev,
+                motion_meta=motion_meta,
+            )
+        if focus_target:
+            focus_res = render_focus_sheet(
+                source_or_bundle,
+                focus_target,
+                od / f"focus_{_safe_name(focus_target)}.png",
+                elev_deg=eff_elev,
+                motion_meta=motion_meta,
+            )
+        if changes_only:
+            changes_res = render_changes_sheet(
+                source_or_bundle,
+                od,
+                asset_id=eff_aid,
+                elev_deg=eff_elev,
+                motion_meta=motion_meta,
+            )
+
+    return _json_safe(
+        {
+            "ground_speed": ground_speed,
+            "boil": boil,
+            "keep_audit": keep_audit,
+            "arcs": arcs_res,
+            "focus": focus_res,
+            "changes": changes_res,
+            "warnings": warnings,
+            "diagnostics": diagnostics,
+        }
+    )
