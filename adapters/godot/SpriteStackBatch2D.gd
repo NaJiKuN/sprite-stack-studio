@@ -690,6 +690,10 @@ func _process(_delta: float) -> void:
 				st_rid,
 				Transform2D(0.0, (unit.global_position - snapped_origin) / eff_scale)
 			)
+			RenderingServer.canvas_item_set_modulate(
+				st_rid,
+				Color(unit.modulate.r, unit.modulate.g, unit.modulate.b, 1.0)
+			)
 		var sh_rid: RID = unit.get("_shadow_root_rid")
 		if sh_rid.is_valid():
 			RenderingServer.canvas_item_set_visible(sh_rid, vis and bool(unit.get("_has_active_shadow")))

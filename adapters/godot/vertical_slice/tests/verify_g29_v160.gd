@@ -64,6 +64,9 @@ var _img_fow_shroud_empty: Image = null
 var _img_fow_shroud: Image = null
 var _img_fow_exp: Image = null
 var _img_fow_vis: Image = null
+var _img_mod_bg: Image = null
+var _img_mod_full: Image = null
+var _img_mod_half: Image = null
 var _orbit_imgs: Array[Image] = []
 var _orbit_orphans_base: int = 0
 
@@ -905,6 +908,22 @@ func _test_cpu_template_2d(assert_cb: Callable, root_node: Node) -> bool:
 	_g29_cpu_tpl_vis_ql = vis_post_ql
 	assert_cb.call(vis_post_ql == 5, "G29-CPU template vis_post_ql=%d != 5" % vis_post_ql)
 
+	# Cross-map F5 (desert_canyon) -> load_map("skirmish_valley") -> F9 regression check
+	assert_cb.call(bool(sc.call("load_map", "desert_canyon")), "G29-CPU template failed to load desert_canyon")
+	var qs_dc: String = TEMP_ROOT.path_join("qs_dc.vst2d.json")
+	assert_cb.call(bool((sc.call("quicksave", qs_dc) as Dictionary).get("ok", false)), "G29-CPU template desert_canyon quicksave failed")
+	assert_cb.call(bool(sc.call("load_map", "skirmish_valley")), "G29-CPU template failed to switch back to skirmish_valley")
+	var ql_dc: Dictionary = sc.call("quickload", qs_dc) as Dictionary
+	assert_cb.call(bool(ql_dc.get("ok", false)), "G29-CPU template cross-map quickload failed")
+	var sum_dc: Dictionary = sc.call("get_state_summary") as Dictionary
+	assert_cb.call(str(sum_dc.get("map_name", "")) == "desert_canyon", "G29-CPU cross-map quickload map_name=%s != desert_canyon" % str(sum_dc.get("map_name", "")))
+	assert_cb.call(int(sum_dc.get("tree_count", 0)) == 24 and int(sum_dc.get("flooded_trees", -1)) == 0, "G29-CPU cross-map quickload trees=%d flooded=%d expected 24/0" % [int(sum_dc.get("tree_count", 0)), int(sum_dc.get("flooded_trees", -1))])
+	var hud_node: Node = sc.get("_hud") as Node
+	if hud_node != null:
+		var map_opt: OptionButton = hud_node.get("_map_opt") as OptionButton
+		if map_opt != null and map_opt.selected >= 0:
+			assert_cb.call(map_opt.get_item_text(map_opt.selected) == "desert_canyon", "G29-CPU cross-map quickload HUD selector=%s != desert_canyon" % map_opt.get_item_text(map_opt.selected))
+
 	if need_manual_exit and sc.has_method("_exit_tree"):
 		sc.call("_exit_tree")
 	_free_sync(sc)
@@ -937,6 +956,9 @@ func start_vulkan_gate(root_node: Node) -> void:
 	_img_fow_shroud = null
 	_img_fow_exp = null
 	_img_fow_vis = null
+	_img_mod_bg = null
+	_img_mod_full = null
+	_img_mod_half = null
 	_orbit_imgs.clear()
 	_vk_pyr_idx = 0
 	_vk_pyr_off_img = null
@@ -1405,13 +1427,120 @@ func step_vulkan_gate(assert_cb: Callable) -> bool:
 		print("PASS G29-VK-PYRAMID-PARITY: views=%d/%d | max_mae=%.6f<=1e-4 | min_ssim=%.6f>=0.9999 | total_diff_px=%d" % [
 			_vk_pyr_idx, _vk_pyr_cfgs.size(), _g29_vk_pyr_max_mae, _g29_vk_pyr_min_ssim, _g29_vk_pyr_diff_px,
 		])
-		_vk_batch.visible = true
+		# ---- Phase 4c: inner_outline_enabled alpha + per-unit RGB modulate regressions ----
+		var cliff_map_m: Dictionary = _build_synthetic_map(129, 129, 8.0, func(_x: float, y: float) -> float:
+			if y < 0.0:
+				return 0.0
+			if y < 12.0:
+				return (y / 12.0) * 38.0
+			return 38.0
+		)
+		_vk_terr.load_vsmap_dict(cliff_map_m)
+		_vk_terr.set("animate_water", false)
 		_vk_terr.set("use_height_pyramid", true)
+		_vk_terr.camera_center_vs = Vector2(0.0, 0.0)
+		_vk_terr.camera_yaw_deg = 0.0
+		_vk_terr.pitch_deg = 26.0
+		_vk_terr.pixel_scale = 2.0
+		_vk_terr.unit_occlusion_alpha = 0.85
+		_vk_terr.unit_occlusion_enabled = true
+		_vk_batch.visible = true
+		_vk_batch.outline_mode = 2
+		_vk_batch.inner_outline_enabled = true
+		_vk_batch.modulate = Color.WHITE
+		_vk_tank.modulate = Color.WHITE
+		_vk_tank.shadow_mode = 2
+		_vk_tank.set_part_angle_deg("grizzly-turret", 0.0)
+		_sync_single_tank(Vector2(0.0, -24.0), [], false)
+		return false
+
+	if _vk_tick == 104:
+		_img_mod_bg = _grab_vp()
+		_sync_single_tank(Vector2(0.0, -24.0), [], true)
+		return false
+
+	if _vk_tick == 107:
+		_img_mod_full = _grab_vp()
+		_vk_batch.modulate = Color(1.0, 1.0, 1.0, 0.5)
+		return false
+
+	if _vk_tick == 110:
+		_img_mod_half = _grab_vp()
+		_vk_batch.modulate = Color.WHITE
+		_vk_tank.modulate = Color(0.5, 0.5, 0.5, 1.0)
+		return false
+
+	if _vk_tick == 113:
+		var img_unit_dim: Image = _grab_vp()
+		var p_mod: Vector2i = _world_to_vp_px(_vk_terr, Vector3(0.0, -24.0, 14.0))
+		var mod_r: Rect2i = _make_rect_around(p_mod, 44, 40)
+		var body_a_sum: float = 0.0
+		var body_a_n: int = 0
+		var xray_a_sum: float = 0.0
+		var xray_a_n: int = 0
+		var body_l_full: float = 0.0
+		var body_l_dim: float = 0.0
+		var body_px_n: int = 0
+		for y in range(maxi(0, mod_r.position.y), mini(VP_H, mod_r.end.y)):
+			for x in range(maxi(0, mod_r.position.x), mini(VP_W, mod_r.end.x)):
+				var cb: Color = _img_mod_bg.get_pixel(x, y)
+				var cf: Color = _img_mod_full.get_pixel(x, y)
+				var ch: Color = _img_mod_half.get_pixel(x, y)
+				var cd: Color = img_unit_dim.get_pixel(x, y)
+				var dr: float = cf.r - cb.r
+				var dg: float = cf.g - cb.g
+				var db: float = cf.b - cb.b
+				var maxd: float = maxf(absf(dr), maxf(absf(dg), absf(db)))
+				if maxd <= 0.12:
+					continue
+				var is_xray: bool = (cf.b > cf.r + 0.10 and cf.b > 0.32 and cf.g > 0.25)
+				var ratio_sum: float = 0.0
+				var ratio_c: int = 0
+				if absf(dr) > 0.10:
+					ratio_sum += (ch.r - cb.r) / dr
+					ratio_c += 1
+				if absf(dg) > 0.10:
+					ratio_sum += (ch.g - cb.g) / dg
+					ratio_c += 1
+				if absf(db) > 0.10:
+					ratio_sum += (ch.b - cb.b) / db
+					ratio_c += 1
+				if is_xray:
+					if ratio_c > 0:
+						xray_a_sum += ratio_sum / float(ratio_c)
+						xray_a_n += 1
+				else:
+					# Skip pure dark outline pixels so body RGB/alpha stats reflect opaque surface texels
+					if _luma(cf) > 0.12:
+						if ratio_c > 0:
+							body_a_sum += ratio_sum / float(ratio_c)
+							body_a_n += 1
+						body_l_full += _luma(cf)
+						body_l_dim += _luma(cd)
+						body_px_n += 1
+		var body_a_est: float = body_a_sum / maxf(1.0, float(body_a_n))
+		var xray_a_est: float = xray_a_sum / maxf(1.0, float(xray_a_n))
+		var dim_drop: float = (body_l_full - body_l_dim) / maxf(1.0, float(body_px_n))
+		assert_cb.call(body_a_n > 30 and xray_a_n > 30, "G29-VK inner_outline alpha sample too small: body=%d xray=%d" % [body_a_n, xray_a_n])
+		assert_cb.call(absf(body_a_est - 0.5) < 0.08, "G29-VK inner_outline body alpha_est=%.3f != 0.5" % body_a_est)
+		assert_cb.call(absf(xray_a_est - 0.5) < 0.08, "G29-VK inner_outline xray alpha_est=%.3f != 0.5" % xray_a_est)
+		assert_cb.call(absf(body_a_est - xray_a_est) < 0.08, "G29-VK inner_outline alpha mismatch: body=%.3f xray=%.3f" % [body_a_est, xray_a_est])
+		assert_cb.call(body_px_n > 30 and dim_drop > 0.08, "G29-VK unit.modulate RGB darkening failed: n=%d drop=%.4f <= 0.08" % [body_px_n, dim_drop])
+		print("PASS G29-VK-MODULATE: body_a=%.3f xray_a=%.3f (n=%d/%d) | unit_dim_drop=%.3f (n=%d)" % [
+			body_a_est, xray_a_est, body_a_n, xray_a_n, dim_drop, body_px_n,
+		])
+		_vk_tank.modulate = Color.WHITE
+		_vk_tank.shadow_mode = 0
+		_vk_batch.modulate = Color.WHITE
+		_vk_batch.inner_outline_enabled = false
+		_img_mod_bg = null
+		_img_mod_full = null
+		_img_mod_half = null
 		# ---- Phase 5: Hero Showcase Capture -> docs/media/v160_unified_2d_showcase.png ----
 		_setup_showcase_scene()
 		return false
 
-	if _vk_tick == 105:
+	if _vk_tick == 117:
 		var shot: Image = _grab_vp()
 		var out_abs: String = _showcase_abs_path()
 		DirAccess.make_dir_recursive_absolute(out_abs.get_base_dir())
@@ -1421,14 +1550,14 @@ func step_vulkan_gate(assert_cb: Callable) -> bool:
 		assert_cb.call(_g29_vk_showcase_saved, "G29-VK showcase save failed (err=%d stddev=%.4f path=%s)" % [err, stddev, out_abs])
 		return false
 
-	if _vk_tick == 106:
+	if _vk_tick == 118:
 		_dispose_vk_nodes()
 		return false
 
-	if _vk_tick == 107:
+	if _vk_tick == 119:
 		return false
 
-	if _vk_tick >= 108:
+	if _vk_tick >= 120:
 		var orphans_after: int = int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
 		_g29_vk_orphans_delta = maxi(0, orphans_after - _vk_orphans_before)
 		assert_cb.call(orphans_after <= _vk_orphans_before, "G29-VK orphan leak after 2-frame drain: before=%d after=%d" % [_vk_orphans_before, orphans_after])
@@ -1596,6 +1725,9 @@ func cleanup() -> void:
 	_img_fow_shroud = null
 	_img_fow_exp = null
 	_img_fow_vis = null
+	_img_mod_bg = null
+	_img_mod_full = null
+	_img_mod_half = null
 	_orbit_imgs.clear()
 	_vk_pyr_off_img = null
 	_rm_dir_recursive(TEMP_ROOT)

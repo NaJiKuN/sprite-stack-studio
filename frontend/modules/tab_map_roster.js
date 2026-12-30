@@ -17,8 +17,10 @@ import {
 import {
   TrackBEditorGL,
   normalizeTrackBBiome,
+  validateCraterEntry,
   validatePointLights,
-  validateTactical
+  validateTactical,
+  validateUnitEntry
 } from "./track_b_editor_gl.js?v=279";
 
 const SIM_FACTION_PRESETS = [
@@ -1050,28 +1052,34 @@ export function initMapRosterTab(container, ctx = {}) {
 
     let nextCraters = [];
     if (parsed.craters !== undefined) {
-      if (
-        !Array.isArray(parsed.craters) ||
-        parsed.craters.length > 64 ||
-        !parsed.craters.every((c) => c && typeof c === "object" && !Array.isArray(c))
-      ) {
+      if (!Array.isArray(parsed.craters) || parsed.craters.length > 64) {
         notify("Invalid vst2d/1 craters[] (must be array of <= 64 objects).", "error");
         return;
       }
-      nextCraters = cloneTrackBCraters(parsed.craters);
+      for (let i = 0; i < parsed.craters.length; i++) {
+        const check = validateCraterEntry(parsed.craters[i]);
+        if (!check.ok) {
+          notify(`Invalid vst2d/1 craters[${i}]: ${check.error}`, "error");
+          return;
+        }
+        nextCraters.push(check.value);
+      }
     }
 
     let nextUnits = [];
     if (parsed.units !== undefined) {
-      if (
-        !Array.isArray(parsed.units) ||
-        parsed.units.length > 128 ||
-        !parsed.units.every((u) => u && typeof u === "object" && !Array.isArray(u))
-      ) {
+      if (!Array.isArray(parsed.units) || parsed.units.length > 128) {
         notify("Invalid vst2d/1 units[] (must be array of <= 128 objects).", "error");
         return;
       }
-      nextUnits = cloneTrackBUnits(parsed.units);
+      for (let i = 0; i < parsed.units.length; i++) {
+        const check = validateUnitEntry(parsed.units[i]);
+        if (!check.ok) {
+          notify(`Invalid vst2d/1 units[${i}]: ${check.error}`, "error");
+          return;
+        }
+        nextUnits.push(check.value);
+      }
     }
 
     const plCheck = validatePointLights(parsed.point_lights);

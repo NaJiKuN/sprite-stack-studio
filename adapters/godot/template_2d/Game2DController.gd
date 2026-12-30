@@ -911,6 +911,14 @@ func quickload(path: String = "") -> Dictionary:
 					u["world_z"] = _sample_ground_z(nxy)
 					u["has_target"] = false
 
+	if bool(res.get("reloaded_map", false)):
+		var loaded_name: String = str(res.get("map_path", "")).get_file().trim_suffix(".vsmap.json")
+		if MAP_NAMES.has(loaded_name):
+			_current_map_name = loaded_name
+			if _hud != null and _hud.has_method("sync_map_selector"):
+				_hud.call("sync_map_selector", _current_map_name)
+		_spawn_trees()
+
 	_transient_lights.clear()
 	_reveal_all_friendly_fow(true)
 	_rebuild_tactical_rings()

@@ -141,7 +141,7 @@ void fragment() {
 					out_rgb = mix(out_rgb, outline_color.rgb, clamp(inner_outline_alpha, 0.0, 1.0));
 				}
 			}
-			COLOR = vec4(out_rgb * v_modulate.rgb, 1.0);
+			COLOR = vec4(out_rgb, 1.0) * v_modulate;
 		} else if (outline_mode > 0 && tag_byte <= 2) {
 			bool hit =
 				(px_coord.x > 0 && int(round(texelFetch(TEXTURE, px_coord + ivec2(-1, 0), 0).a * 255.0)) >= 8) ||

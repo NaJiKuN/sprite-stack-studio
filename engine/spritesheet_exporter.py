@@ -822,6 +822,7 @@ def export_vsvox_to_path_a(
 
     baked_parts: list[BakedPart] = []
     recoil_by_part: dict[str, dict[str, Any]] = {}
+    attach_z_phys_by_id: dict[str, float] = {}
     z_offset_by_id: dict[str, int] = {}
     z_base_by_id: dict[str, float] = {}
 
@@ -835,6 +836,7 @@ def export_vsvox_to_path_a(
         parent_id = str(raw_parts[pidx]["id"]) if 0 <= pidx < n_parts else None
 
         z_off = int(round(world_piv_z[pi] / can_dz - piv[2]))
+        attach_z_phys_by_id[str(p["id"])] = round(float(att[2]), 4)
         z_offset_by_id[str(p["id"])] = z_off
         z_base_by_id[str(p["id"])] = float(piv[2])
 
@@ -980,6 +982,10 @@ def export_vsvox_to_path_a(
 
     # Preserve exact .vsvox canonical_dz & socket Z slices and enrich with clips/attach_deltas/socket_deltas
     metadata["canonical_dz"] = round(can_dz, 6)
+    for pm in metadata.get("parts") or []:
+        pid = str(pm.get("id", ""))
+        if pid in attach_z_phys_by_id:
+            pm["attach_z_phys"] = attach_z_phys_by_id[pid]
     for sm in metadata.get("sockets") or []:
         par_id = str(sm.get("parent_id", ""))
         zb = z_base_by_id.get(par_id, 0.0)
@@ -1125,6 +1131,10 @@ def export_vsvox_to_path_a(
             )
             sc_meta["canonical_dz"] = round(can_dz, 6)
             sc_meta["scale2x_factor"] = round(sv, 4)
+            for pm in sc_meta.get("parts") or []:
+                pid = str(pm.get("id", ""))
+                if pid in attach_z_phys_by_id:
+                    pm["attach_z_phys"] = attach_z_phys_by_id[pid]
             for sm in sc_meta.get("sockets") or []:
                 par_id = str(sm.get("parent_id", ""))
                 zb = z_base_by_id.get(par_id, 0.0)
