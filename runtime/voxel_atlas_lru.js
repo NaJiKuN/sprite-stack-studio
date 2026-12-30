@@ -334,11 +334,28 @@ export class BucketedAtlasLRU {
    * @returns {{ status: "hit"|"bake_now"|"defer_raymarch", slot: object|null }}
    */
   acquire(key, cellW, cellH) {
+    const needW = Math.max(1, Math.ceil(cellW));
+    const needH = Math.max(1, Math.ceil(cellH));
+    const needDim = Math.max(needW, needH);
+    const tier = selectSlabTier(needW, needH);
+    const maxUsable = tier - TILE_GUTTER_PX * 2;
+    if (needW > maxUsable || needH > maxUsable) {
+      this.stats.deferredToRayMarch += 1;
+      return { status: "defer_raymarch", slot: null };
+    }
+
     const existing = this._byKey.get(key);
     if (existing) {
-      this.stats.hits += 1;
-      this._touchLRU(this._tiers.get(existing.tier), existing);
-      return { status: "hit", slot: existing };
+      if (existing.usableSize >= needDim) {
+        this.stats.hits += 1;
+        this._touchLRU(this._tiers.get(existing.tier), existing);
+        return { status: "hit", slot: existing };
+      }
+      if (!this.canBakeMore()) {
+        this.stats.deferredToRayMarch += 1;
+        return { status: "defer_raymarch", slot: null };
+      }
+      this.invalidateKey(key);
     }
 
     this.stats.misses += 1;
@@ -347,7 +364,6 @@ export class BucketedAtlasLRU {
       return { status: "defer_raymarch", slot: null };
     }
 
-    const tier = selectSlabTier(cellW, cellH);
     const tierObj = this._tiers.get(tier);
 
     let slot = null;

@@ -1,10 +1,10 @@
-"""Batch T3 (`v1.5.8-s3`) Web Terrain 2D API, Security & v276 Cache Contract Tests.
+"""Batch T3 (`v1.5.8-s3`) Web Terrain 2D API, Security & v277 Cache Contract Tests.
 
 Covers:
 1. `POST /api/v2/export/tileset` (`wang16`, `blob47`, `48.59°` / `angles=4`, `maps=[]`).
 2. `POST /api/v2/maps/export-2d` (repo `map_path` and inline `vsmap/1` `map` dict).
 3. Security & input validation negative controls (path traversal, invalid biome/mode/ranges).
-4. Frontend `voxelstack-shell-v276` cache consistency, live ASGI HTTP 200 on every shell asset,
+4. Frontend `voxelstack-shell-v277` cache consistency, live ASGI HTTP 200 on every shell asset,
    UI wiring tokens, and `node --check` across `frontend/*.js`, `frontend/modules/*.js`, `runtime/*.js`.
 
 Uses pure Python stdlib + `unittest` + raw ASGI scope (zero `httpx`, zero `pytest`).
@@ -313,19 +313,19 @@ class TestV158WebTerrain2DApi(unittest.IsolatedAsyncioTestCase):
                 st, _res = await _asgi_json(server.app, "POST", "/api/v2/maps/export-2d", payload)
                 self.assertIn(st, expected, f"{label} expected {expected}, got {st}")
 
-    async def test_04_frontend_v276_cache_wiring_and_node_check(self) -> None:
+    async def test_04_frontend_v277_cache_wiring_and_node_check(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v276";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v277";', sw_text)
 
         stale_hits: list[str] = []
         for path in sorted(FRONTEND_DIR.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in {".js", ".mjs", ".html", ".css", ".json", ".webmanifest"}:
                 continue
             text = path.read_text(encoding="utf-8")
-            if "v275" in text or "?v=275" in text:
+            if "v276" in text or "?v=276" in text:
                 stale_hits.append(str(path.relative_to(REPO_ROOT)))
-        self.assertEqual(stale_hits, [], f"Found stale v275 references in frontend/: {stale_hits}")
+        self.assertEqual(stale_hits, [], f"Found stale v276 references in frontend/: {stale_hits}")
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS/PRECACHE_ASSETS from frontend/sw.js")

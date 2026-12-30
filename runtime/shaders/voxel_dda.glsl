@@ -595,7 +595,7 @@ void main() {
     vec3 halfV = halfLen > 1e-4 ? (halfRaw / halfLen) : nVR;
     float specPow = mix(64.0, 6.0, roughness);
     float spec = pow(max(0.0, dot(nVR, halfV)), specPow) * specStr * step(0.01, ndotl);
-    float rim = pow(clamp(1.0 - max(0.0, dot(nVR, viewVR)), 0.0, 1.0), 2.5) * fresStr;
+    float fresQ = floor(pow(clamp(1.0 - max(0.0, dot(nVR, viewVR)), 0.0, 1.0), 2.5) * 3.0 + 0.5) / 3.0 * fresStr;
 
     // Ground-projected 3D shadow lookup (Gate 3.3: + Z_w * k_throw, G > 0 elevated casters only)
     float shadowMul = 1.0;
@@ -614,8 +614,10 @@ void main() {
         }
     }
 
-    vec3 directLight = (uSunColor * (0.38 + 0.82 * ndotl) + vec3(spec * 0.45)) * shadowMul;
-    vec3 lit = rgb * (uAmbientColor + directLight) + vec3(rim * 0.25);
+    float diffGain = mix(1.0, 0.58, metallic);
+    vec3 specCol = mix(uSunColor, uSunColor * rgb, metallic) * (spec * 0.45 * shadowMul);
+    vec3 fresCol = mix(vec3(0.75, 0.82, 0.92), rgb, metallic) * (fresQ * 0.35);
+    vec3 lit = rgb * (uAmbientColor + uSunColor * (0.38 + 0.82 * ndotl) * shadowMul) * diffGain + specCol + fresCol;
 
     // View-Relative Socket Point Lights (up to 32)
     vec3 relHit = hitWorld - uCamCenter;

@@ -332,11 +332,28 @@ func _allocate_super_block_for_tier(tier: int) -> bool:
 ## Look up a cached slot; if absent, allocate/evict O(1) slot if per-frame budget permits.
 ## Returns `{ status: "hit"|"bake_now"|"defer_raymarch", slot: Dictionary|null }`.
 func acquire(key: String, cell_w: float, cell_h: float) -> Dictionary:
+	var req_px: int = int(ceil(maxf(cell_w, cell_h)))
+	var max_usable: int = int(SLAB_TIERS[SLAB_TIERS.size() - 1]) - 2 * GUTTER_PX
+	if req_px > max_usable:
+		# Shadow keys have no raymarch fallback in VoxelWorldBatch3D; clamp to max tier usable size
+		# so oversize shadows still allocate and hit cache cleanly without invalidation churn.
+		if key.begins_with("shd|"):
+			req_px = max_usable
+		else:
+			stats["deferred_to_raymarch"] = int(stats["deferred_to_raymarch"]) + 1
+			return {"status": "defer_raymarch", "slot": null}
+
 	if _by_key.has(key):
 		var existing: Dictionary = _by_key[key]
-		stats["hits"] = int(stats["hits"]) + 1
-		_touch_lru(_tiers[int(existing["tier"])], existing)
-		return {"status": "hit", "slot": existing}
+		if int(existing.get("usable_size", 0)) >= req_px:
+			stats["hits"] = int(stats["hits"]) + 1
+			_touch_lru(_tiers[int(existing["tier"])], existing)
+			return {"status": "hit", "slot": existing}
+		if not has_bake_budget():
+			stats["misses"] = int(stats["misses"]) + 1
+			stats["deferred_to_raymarch"] = int(stats["deferred_to_raymarch"]) + 1
+			return {"status": "defer_raymarch", "slot": null}
+		invalidate_key(key)
 
 	stats["misses"] = int(stats["misses"]) + 1
 	if not has_bake_budget():

@@ -349,7 +349,13 @@ export async function decodeVsvox(input, options = {}) {
   // Optional palette lock
   const paletteRgb = [];
   if ((flags & FLAG_HAS_PALETTE_LOCK) && paletteOffset > 0) {
+    if (paletteOffset + 2 > bytes.byteLength) {
+      throw new Error("Truncated VSVX palette section");
+    }
     const pCnt = dv.getUint16(paletteOffset, true);
+    if (paletteOffset + 2 + pCnt * 3 > bytes.byteLength) {
+      throw new Error("Truncated VSVX palette section");
+    }
     let pOff = paletteOffset + 2;
     for (let i = 0; i < pCnt; i++) {
       paletteRgb.push([bytes[pOff], bytes[pOff + 1], bytes[pOff + 2]]);

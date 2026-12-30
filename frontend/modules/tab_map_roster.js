@@ -2,7 +2,7 @@
  * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { mapsGenerate, mapsValidate, mapsExport2d, rosterBuild, simProbe, toPngDataUrl, safeAssetUrl } from "./api_client.js?v=276";
+import { mapsGenerate, mapsValidate, mapsExport2d, rosterBuild, simProbe, toPngDataUrl, safeAssetUrl } from "./api_client.js?v=277";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },

@@ -84,6 +84,22 @@ def _unpack_str(buf: bytes, offset: int) -> tuple[str, int]:
     return s, offset + ln
 
 
+def _decompress_exact(comp_bytes: bytes, expected_len: int, label: str) -> bytes:
+    """Decompress an RFC-1950 zlib stream with an exact output byte bound (MP-2)."""
+    if expected_len < 0:
+        raise ValueError(f"Invalid/oversized VSVX zlib stream ({label})")
+    try:
+        dobj = zlib.decompressobj()
+        raw = dobj.decompress(comp_bytes, expected_len + 1)
+        if len(raw) <= expected_len and not dobj.unconsumed_tail:
+            raw += dobj.flush(expected_len + 1 - len(raw))
+    except zlib.error as exc:
+        raise ValueError(f"Invalid/oversized VSVX zlib stream ({label})") from exc
+    if len(raw) != expected_len or not dobj.eof or dobj.unconsumed_tail:
+        raise ValueError(f"Invalid/oversized VSVX zlib stream ({label})")
+    return raw
+
+
 @dataclass
 class VsvoxFrameData:
     """Single additional animation pose frame (`k >= 1`) matching parent part's `(Z, D, W)` grid."""
@@ -636,8 +652,12 @@ def decode_vsvox(data: bytes | bytearray | memoryview, build_gpu_grids: bool = T
 
     palette_rgb: list[tuple[int, int, int]] = []
     if (flags & FLAG_HAS_PALETTE_LOCK) and palette_offset > 0:
+        if palette_offset + 2 > len(buf):
+            raise ValueError("Truncated VSVX palette section")
         (p_cnt,) = struct.unpack_from("<H", buf, palette_offset)
         p_off = palette_offset + 2
+        if p_off + 3 * p_cnt > len(buf):
+            raise ValueError("Truncated VSVX palette section")
         for _ in range(p_cnt):
             palette_rgb.append((buf[p_off], buf[p_off + 1], buf[p_off + 2]))
             p_off += 3
@@ -707,16 +727,16 @@ def decode_vsvox(data: bytes | bytearray | memoryview, build_gpu_grids: bool = T
         ) = struct.unpack_from(part_fixed_fmt, buf, off)
         off += part_fixed_sz
 
-        occ_bits = zlib.decompress(buf[off : off + occ_zlib_len])
-        off += occ_zlib_len
         total_vox = int(W) * int(D) * int(Z)
+        occ_bits = _decompress_exact(buf[off : off + occ_zlib_len], (total_vox + 7) // 8, f"part '{part_id}' occ")
+        off += occ_zlib_len
         occ_flat = np.unpackbits(np.frombuffer(occ_bits, dtype=np.uint8), bitorder="little")[:total_vox]
         occ = occ_flat.astype(bool).reshape((Z, D, W))
 
         (df_zlib_len,) = struct.unpack_from("<I", buf, off)
         off += 4
         if df_zlib_len > 0:
-            df_raw = zlib.decompress(buf[off : off + df_zlib_len])
+            df_raw = _decompress_exact(buf[off : off + df_zlib_len], total_vox, f"part '{part_id}' df")
             off += df_zlib_len
             df_u8 = np.frombuffer(df_raw, dtype=np.uint8).reshape((Z, D, W)).copy()
         else:
@@ -724,9 +744,9 @@ def decode_vsvox(data: bytes | bytearray | memoryview, build_gpu_grids: bool = T
 
         skin_count, skin0_len, skin1_len = struct.unpack_from("<III", buf, off)
         off += 12
-        skin0_raw = zlib.decompress(buf[off : off + skin0_len])
+        skin0_raw = _decompress_exact(buf[off : off + skin0_len], int(skin_count) * 3, f"part '{part_id}' skin0")
         off += skin0_len
-        skin1_raw = zlib.decompress(buf[off : off + skin1_len])
+        skin1_raw = _decompress_exact(buf[off : off + skin1_len], int(skin_count) * 4, f"part '{part_id}' skin1")
         off += skin1_len
 
         pre_grid_u8 = None
@@ -734,9 +754,9 @@ def decode_vsvox(data: bytes | bytearray | memoryview, build_gpu_grids: bool = T
             (grid_zlib_len,) = struct.unpack_from("<I", buf, off)
             off += 4
             if grid_zlib_len > 0:
-                g_raw = zlib.decompress(buf[off : off + grid_zlib_len])
-                off += grid_zlib_len
                 ch = 2 if grid_mode == 0 else 4
+                g_raw = _decompress_exact(buf[off : off + grid_zlib_len], total_vox * ch, f"part '{part_id}' grid")
+                off += grid_zlib_len
                 pre_grid_u8 = np.frombuffer(g_raw, dtype=np.uint8).reshape((Z, D, W, ch)).copy()
 
         skin_tex0_rgb = (
@@ -858,23 +878,32 @@ def decode_vsvox(data: bytes | bytearray | memoryview, build_gpu_grids: bool = T
                     for _k in range(1, f_cnt):
                         (fo_len,) = struct.unpack_from("<I", buf, aoff)
                         aoff += 4
-                        fo_bits = zlib.decompress(buf[aoff : aoff + fo_len])
+                        fo_bits = _decompress_exact(
+                            buf[aoff : aoff + fo_len], (total_vox_p + 7) // 8, f"part '{pdict['id']}' frame {_k} occ"
+                        )
                         aoff += fo_len
                         fo_occ = np.unpackbits(np.frombuffer(fo_bits, dtype=np.uint8), bitorder="little")[:total_vox_p].astype(bool).reshape((Z_p, D_p, W_p))
 
                         (fd_len,) = struct.unpack_from("<I", buf, aoff)
                         aoff += 4
                         if fd_len > 0:
-                            fd_u8 = np.frombuffer(zlib.decompress(buf[aoff : aoff + fd_len]), dtype=np.uint8).reshape((Z_p, D_p, W_p)).copy()
+                            fd_raw = _decompress_exact(
+                                buf[aoff : aoff + fd_len], total_vox_p, f"part '{pdict['id']}' frame {_k} df"
+                            )
+                            fd_u8 = np.frombuffer(fd_raw, dtype=np.uint8).reshape((Z_p, D_p, W_p)).copy()
                             aoff += fd_len
                         else:
                             fd_u8 = None
 
                         fsc, fs0_len, fs1_len = struct.unpack_from("<III", buf, aoff)
                         aoff += 12
-                        fs0_raw = zlib.decompress(buf[aoff : aoff + fs0_len])
+                        fs0_raw = _decompress_exact(
+                            buf[aoff : aoff + fs0_len], int(fsc) * 3, f"part '{pdict['id']}' frame {_k} skin0"
+                        )
                         aoff += fs0_len
-                        fs1_raw = zlib.decompress(buf[aoff : aoff + fs1_len])
+                        fs1_raw = _decompress_exact(
+                            buf[aoff : aoff + fs1_len], int(fsc) * 4, f"part '{pdict['id']}' frame {_k} skin1"
+                        )
                         aoff += fs1_len
                         fs0 = np.frombuffer(fs0_raw, dtype=np.uint8).reshape((fsc, 3)).copy() if fsc > 0 else np.zeros((0, 3), dtype=np.uint8)
                         fs1 = np.frombuffer(fs1_raw, dtype=np.uint8).reshape((fsc, 4)).copy() if fsc > 0 else np.zeros((0, 4), dtype=np.uint8)
@@ -884,7 +913,12 @@ def decode_vsvox(data: bytes | bytearray | memoryview, build_gpu_grids: bool = T
                             (fg_len,) = struct.unpack_from("<I", buf, aoff)
                             aoff += 4
                             if fg_len > 0:
-                                fg_u8 = np.frombuffer(zlib.decompress(buf[aoff : aoff + fg_len]), dtype=np.uint8).reshape((Z_p, D_p, W_p, ch_p)).copy()
+                                fg_raw = _decompress_exact(
+                                    buf[aoff : aoff + fg_len],
+                                    total_vox_p * ch_p,
+                                    f"part '{pdict['id']}' frame {_k} grid",
+                                )
+                                fg_u8 = np.frombuffer(fg_raw, dtype=np.uint8).reshape((Z_p, D_p, W_p, ch_p)).copy()
                                 aoff += fg_len
 
                         if build_gpu_grids and fg_u8 is None:

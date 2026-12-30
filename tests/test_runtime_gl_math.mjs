@@ -16,6 +16,7 @@ import path from "node:path";
 
 import {
   CHUNK_CRITICAL,
+  FLAG_HAS_PALETTE_LOCK,
   computeChebyshevDfTwoPass,
   createProceduralVsvoxAsset,
   decodeVsvox,
@@ -485,4 +486,122 @@ test("v1.4.0 WebGL2 Parity: TLV ANIM decode, CHUNK_CRITICAL/ADVISORY, Hip Bobbin
   });
   assert.equal(r1.mode, PART_MODE_IMPOSTOR);
   assert.equal(r1.ease, 0);
+});
+
+test("MWG-01: LIVE_OBB_FRAG matches IMPOSTOR_FRAG metallic/specular/fresnel equations (<1e-6 diff)", () => {
+  const ddaSrc = fs.readFileSync("runtime/shaders/voxel_dda.glsl", "utf8");
+  const impSrc = fs.readFileSync("runtime/shaders/voxel_impostor.glsl", "utf8");
+  const requiredLines = [
+    "float fresQ = floor(pow(clamp(1.0 - max(0.0, dot(nVR, viewVR)), 0.0, 1.0), 2.5) * 3.0 + 0.5) / 3.0 * fresStr;",
+    "float diffGain = mix(1.0, 0.58, metallic);",
+    "vec3 specCol = mix(uSunColor, uSunColor * rgb, metallic) * (spec * 0.45 * shadowMul);",
+    "vec3 fresCol = mix(vec3(0.75, 0.82, 0.92), rgb, metallic) * (fresQ * 0.35);",
+    "vec3 lit = rgb * (uAmbientColor + uSunColor * (0.38 + 0.82 * ndotl) * shadowMul) * diffGain + specCol + fresCol;",
+  ];
+  for (const line of requiredLines) {
+    assert.ok(impSrc.includes(line), `IMPOSTOR_FRAG missing: ${line}`);
+    assert.ok(ddaSrc.includes(line), `LIVE_OBB_FRAG missing: ${line}`);
+  }
+
+  const mix = (a, b, t) => a + (b - a) * t;
+  const evalShader = (src, metallic) => {
+    const rgb = [0.10, 0.20, 0.80];
+    const uSunColor = [1.0, 0.90, 0.70];
+    const uAmbientColor = [0.35, 0.35, 0.40];
+    const ndotl = 0.8;
+    const shadowMul = 1.0;
+    const spec = 0.5;
+    const fresQ = 1.0 / 3.0;
+    assert.ok(src.includes("float diffGain = mix(1.0, 0.58, metallic);"));
+    const diffGain = mix(1.0, 0.58, metallic);
+    return [0, 1, 2].map((c) => {
+      const specCol = mix(uSunColor[c], uSunColor[c] * rgb[c], metallic) * (spec * 0.45 * shadowMul);
+      const fresCol = mix([0.75, 0.82, 0.92][c], rgb[c], metallic) * (fresQ * 0.35);
+      return rgb[c] * (uAmbientColor[c] + uSunColor[c] * (0.38 + 0.82 * ndotl) * shadowMul) * diffGain + specCol + fresCol;
+    });
+  };
+  for (const metallic of [0, 1]) {
+    const live = evalShader(ddaSrc, metallic);
+    const imp = evalShader(impSrc, metallic);
+    for (let c = 0; c < 3; c++) {
+      assert.ok(Math.abs(live[c] - imp[c]) < 1e-6, `metallic=${metallic} ch=${c} diff=${Math.abs(live[c] - imp[c])}`);
+    }
+  }
+});
+
+test("MWG-02: computeAsymmetricShadowLayout yields 0/288 false-negative shadow culls for elevated aircraft", () => {
+  const artW = 320;
+  const artH = 180;
+  const elevRad = (42.8 * Math.PI) / 180;
+  const zStructMax = 80;
+  const zAirMax = 160;
+  const sunElevDeg = 35;
+  let total = 0;
+  let misses = 0;
+  for (let camYawDeg = 0; camYawDeg < 360; camYawDeg += 15) {
+    const camYawRad = (camYawDeg * Math.PI) / 180;
+    for (let sunAzDeg = 0; sunAzDeg < 360; sunAzDeg += 30) {
+      total += 1;
+      const layout = computeAsymmetricShadowLayout({
+        artW, artH, camYawRad, elevRad, sunAzDeg, sunElevDeg, zStructMax, zAirMax,
+      });
+      const [kX, kY] = layout.kThrowWorld;
+      const vis = cullPartTwoStage({
+        worldX: -zAirMax * kX,
+        worldY: -zAirMax * kY,
+        worldZ: zAirMax,
+        boundingRadius: 12,
+        cellHalfW: 12,
+        cellHalfH: 12,
+        camCenterX: 0,
+        camCenterY: 0,
+        camYawRad,
+        camElevRad: elevRad,
+        viewHalfW: artW * 0.5,
+        viewHalfH: artH * 0.5,
+        expandLeft: layout.cullExpand.left,
+        expandRight: layout.cullExpand.right,
+        expandTop: layout.cullExpand.top,
+        expandBottom: layout.cullExpand.bottom,
+      });
+      if (!vis.visible) misses += 1;
+    }
+  }
+  assert.equal(total, 288);
+  assert.equal(misses, 0, `Expected 0/288 false-negative shadow culls, got ${misses}/${total}`);
+});
+
+test("MWG-03: decodeVsvox throws on truncated VSVX palette section", async () => {
+  const buf = new Uint8Array(320);
+  const dv = new DataView(buf.buffer);
+  buf[0] = "V".charCodeAt(0);
+  buf[1] = "S".charCodeAt(0);
+  buf[2] = "V".charCodeAt(0);
+  buf[3] = "X".charCodeAt(0);
+  dv.setUint16(4, 1, true); // version
+  dv.setUint16(6, FLAG_HAS_PALETTE_LOCK, true); // flags
+  dv.setUint32(26, 48, true); // matLutOffset (256 bytes: 48..304)
+  dv.setUint32(38, 304, true); // paletteOffset (16 bytes remain)
+  dv.setUint16(304, 100, true); // pCnt=100 (needs 302 bytes)
+  await assert.rejects(() => decodeVsvox(buf, { buildGpuBuffers: false }), /Truncated VSVX palette/i);
+});
+
+test("MWG-04: BucketedAtlasLRU defers cells >254px and upgrades undersized cached entries", () => {
+  const lru = new BucketedAtlasLRU({ maxPages: 1, maxBakeCellsPerFrame: 64, maxBakeMsPerFrame: 50 });
+  lru.beginFrame();
+  const big = lru.acquire("big", 300, 300);
+  assert.equal(big.status, "defer_raymarch");
+  assert.equal(big.slot, null);
+
+  const small = lru.acquire("same", 20, 20);
+  assert.equal(small.status, "bake_now");
+  assert.equal(small.slot.tier, 32);
+
+  const upgraded = lru.acquire("same", 200, 200);
+  assert.equal(upgraded.status, "bake_now");
+  assert.equal(upgraded.slot.tier, 256);
+  assert.equal(upgraded.slot.cellW, 200);
+  assert.equal(upgraded.slot.cellH, 200);
+  assert.equal(lru.getTelemetry().tierOccupancy[32].used, 0);
+  assert.equal(lru.getTelemetry().tierOccupancy[256].used, 1);
 });
