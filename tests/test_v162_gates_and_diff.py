@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -658,6 +659,100 @@ class TestAoTangentPlaneGuard(unittest.TestCase):
         self.assertLess(float(ao_corn_guard[1, 2, 2]), 0.98)
         self.assertLess(float(ao_corn_guard[1, 2, 8]), 0.98)
         self.assertEqual(float(ao_corn_guard[1, 8, 8]), 1.0)
+
+
+class TestGithubPagesShowcase(unittest.TestCase):
+    DOCS_INDEX = REPO_ROOT / "docs" / "index.html"
+    DOCS_NOJEKYLL = REPO_ROOT / "docs" / ".nojekyll"
+    BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_github_pages_demo.py"
+
+    def test_docs_showcase_assets_and_static_contracts(self) -> None:
+        self.assertTrue(self.DOCS_INDEX.is_file(), f"Missing {self.DOCS_INDEX}")
+        self.assertTrue(self.DOCS_NOJEKYLL.is_file(), f"Missing {self.DOCS_NOJEKYLL}")
+        self.assertEqual(self.DOCS_NOJEKYLL.stat().st_size, 0, ".nojekyll must be empty")
+
+        doc = self.DOCS_INDEX.read_text(encoding="utf-8")
+
+        # Zero parent-relative refs (../), external CDN script/link tags, or local paths
+        self.assertNotIn("../", doc, "docs/index.html must not contain '../' relative paths")
+        self.assertIsNone(
+            re.search(r'(?:src|href)\s*=\s*["\'][^"\']*\.\./', doc, flags=re.IGNORECASE),
+            "Found '../' in src/href attribute",
+        )
+        self.assertIsNone(
+            re.search(r'(?:fetch\s*\(|url\s*\()\s*["\']?[^"\')]*\.\./', doc, flags=re.IGNORECASE),
+            "Found '../' in fetch()/url()",
+        )
+        self.assertIsNone(
+            re.search(r'<(?:script|link)\b[^>]*\b(?:src|href)\s*=\s*["\']https?://', doc, flags=re.IGNORECASE),
+            "docs/index.html must not reference external CDN <script> or <link> URLs",
+        )
+        for forbidden in ("file://", "/tmp/", "/root/"):
+            self.assertNotIn(forbidden, doc, f"docs/index.html must not contain {forbidden!r}")
+
+        # Required showcase viewer API, defaults, version badge, and WebGL2 fallback copy
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertIn(f"v{version}", doc)
+        self.assertIn("window.VoxelViewer", doc)
+        self.assertIn("setViewMode", doc)
+        self.assertIn('__VS_INITIAL_VIEW_MODE = "wipe"', doc)
+        self.assertIn("__VS_DEPTH_BUCKETS = true", doc)
+        self.assertIn('rel="icon" type="image/svg+xml" href="data:image/svg+xml,', doc)
+        self.assertIn("WebGL2 unavailable", doc)
+        self.assertIn("npx voxelstack-skills install --all", doc)
+        self.assertIn("/plugin marketplace add NaJiKuN/sprite-stack-studio", doc)
+        self.assertIn("https://github.com/NaJiKuN/sprite-stack-studio", doc)
+
+    @unittest.skipUnless(shutil.which("node"), "node binary not available")
+    def test_inline_scripts_pass_node_check(self) -> None:
+        doc = self.DOCS_INDEX.read_text(encoding="utf-8")
+        scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", doc, flags=re.IGNORECASE)
+        self.assertGreaterEqual(len(scripts), 1, "Expected at least one inline <script> block")
+        with tempfile.TemporaryDirectory(prefix="vs_pages_js_") as td:
+            td_path = Path(td)
+            for idx, src in enumerate(scripts):
+                js_path = td_path / f"inline_{idx}.js"
+                js_path.write_text(src, encoding="utf-8")
+                proc = subprocess.run(
+                    ["node", "--check", str(js_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"inline_{idx}.js failed node --check:\n{proc.stderr}",
+                )
+
+    def test_generator_runs_cleanly_in_tempdir(self) -> None:
+        self.assertTrue(self.BUILD_SCRIPT.is_file(), f"Missing {self.BUILD_SCRIPT}")
+        with tempfile.TemporaryDirectory(prefix="vs_pages_build_") as td:
+            out_html = Path(td) / "sub" / "index.html"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-W",
+                    "error::ResourceWarning",
+                    str(self.BUILD_SCRIPT),
+                    "--out",
+                    str(out_html),
+                    "--vsvox",
+                    str(SAMPLE_VSVOX),
+                    "--nojekyll",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"build_github_pages_demo.py failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertTrue(out_html.is_file())
+            self.assertTrue((out_html.parent / ".nojekyll").is_file())
+            self.assertGreater(out_html.stat().st_size, 50_000)
 
 
 if __name__ == "__main__":
