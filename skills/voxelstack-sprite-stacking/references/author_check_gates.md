@@ -75,4 +75,32 @@ Shared across `CompiledCsgPart[]` and decoded `.vsvox` parts (`engine/ply_dsl.py
 - `export-aseprite` -> `import-slices`: verify hidden `@meta` layer retains `pivot`, `sockets`, `socket_deltas`, `clips`, and `canonical_dz` even if layers are reordered.
 - `export-single-html --mode webgl2|canvas2d`: verify `window.VoxelViewer.setClip()`, `seek()`, `setMood()`, and `getMetrics()` work headlessly with zero external network fetches.
 
+## 7. `G5 Multi-Cue Visual Diff` (`--ref`), Convex `AO` Guard, Blender Bridge & Pitfalls
+
+### `G5 Multi-Cue Visual Diff` (`engine/inverse_ref.py:compute_multi_cue_visual_diff`)
+
+```bash
+python3 cli.py look-round <source> --out <dir> --ref <ref.png> [--color-bands <bands.json_or_inline>]
+python3 cli.py author-check <source> --out <dir> --role any --ref <ref.png> [--color-bands <bands.json_or_inline>]
+```
+
+- **Pipeline:** uniform-scale isotropic bbox registration into `128×128` (`canvas_size=128`, preserves aspect ratio errors) -> Internal Sobel Edge F1 (`sobel_radius=2`, `edge_erode_px=3` with automatic thin-sprite fallback `3 px -> 1 px -> 0 px` logged in `effective_erode_px`) + vertical-flip `baseline_f1` & `f1_lift` -> HSV color bands (auto-extracts chromatic-only pixels `S >= 0.25, V >= 0.20`, excludes `< 2%` coverage, supports wraparound `h_min > h_max`) -> 2D convex-hull `hull_only_iou`.
+- **Outputs:** writes full breakdown to `out_dir/multi_cue_diff.json` and 4-panel visual strip to `out_dir/multi_cue_diff.png`. On `author-check --ref`, stdout carries only the compact `multi_cue_summary` (`silhouette_iou`, `internal_sobel_f1`, `baseline_f1`, `hull_only_iou`, `max_hsv_shift`, `panel_path`) and compacts to 1 line whenever pretty JSON would exceed **`40` lines**.
+- **Negative controls & pitfalls:**
+  - Always pass `--color-bands` as an inline JSON array starting with `[` or a valid file path (malformed/empty/`NaN`/`Inf`/`bool` values exit `1` cleanly).
+  - Non-empty flat silhouettes keep `internal_sobel_f1 = 1.0`, while both-empty alpha inputs return `0.0` across all Sobel metrics.
+  - **`1`-voxel bounding margin rule:** keep at least `1` transparent voxel margin inside reference/authored grids so Sobel/bbox cropping and `Scale2x` outline extraction never clip edge detail.
+  - **`3-View Turnaround` pitfall:** never average or blindly overlay front/side/top turnarounds onto mismatched perspective angles; match `--yaw`/`--elev` and orthographic framing before interpreting `G5` `silhouette_iou` or `aspect_ratio_err`.
+
+### Convex-Staircase `AO` Guard (`engine/maps.py:compute_voxel_ao`)
+
+- Opt-in parameters: `compute_voxel_ao(occ, radius=2, normals=None, *, tangent_plane_guard=False, tangent_plane_threshold=0.75)`.
+- When `tangent_plane_guard=True`, neighbor taps are discarded unless `dot(offset_raw_vox, n) > 0.75` (eliminates false self-occlusion along curved convex spheres and `2:1` stepped ramps while keeping concave corner darkening intact). Default remains `False` for zero drift on golden assets.
+
+### Blender Bridge (`adapters/blender/export_vsvox_from_blender.py`)
+
+- Reuses `engine.mesh_voxelizer.voxelize_mesh_to_grid()` for watertight 3-axis occupancy and `engine.spritesheet_exporter.export_vsvox_to_path_a()` for Path A export (no re-implemented ray-parity).
+- **Smallest-island color priority:** sorts mesh islands descending by AABB/surface size (largest first -> smallest last) so eyes, visors, badges, and headlights always overwrite overlapping hull voxels for `rgb`, `material_id`, `emissive`, and `team_mask`.
+- Pure Python/NumPy core (`bpy` import guarded with `try/except ImportError`) supports multi-part hierarchy (`parent_id`, `attach_xyz`, `pivot_xyz`), `socket_*` / `VS_SOCKET_*` empties, and `clips[]`; verified offline by `tests/test_v162_blender_bridge.py`.
+
 Return to [SKILL.md](../SKILL.md).

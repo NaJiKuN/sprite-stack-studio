@@ -302,6 +302,8 @@ def _extract_gd_symbols(path: Path) -> set[str]:
         syms.add(m.group(1))
     for m in re.finditer(r"^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\b", text, re.M):
         syms.add(m.group(1))
+    for m in re.finditer(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b", text, re.M):
+        syms.add(m.group(1))
     for m in re.finditer(r"^\s*enum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", text, re.M | re.S):
         syms.add(m.group(1))
         for item in m.group(2).split(","):
@@ -755,6 +757,45 @@ class TestPackageAndProtectedCounts(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
+
+    def test_claude_plugin_and_marketplace_manifests(self) -> None:
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
+        plugin_path = REPO_ROOT / ".claude-plugin" / "plugin.json"
+        self.assertTrue(plugin_path.is_file(), "Missing .claude-plugin/plugin.json")
+        plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
+        self.assertEqual(plugin.get("name"), "voxelstack-skills")
+        self.assertEqual(plugin.get("version"), version)
+        self.assertEqual(plugin.get("license"), "MIT")
+        skills_rel = plugin.get("skills")
+        self.assertIsInstance(skills_rel, str)
+        skills_path = (REPO_ROOT / skills_rel).resolve()
+        self.assertEqual(skills_path, SKILLS_DIR.resolve())
+        discovered = {
+            child.name
+            for child in skills_path.iterdir()
+            if child.is_dir() and (child / "SKILL.md").is_file()
+        }
+        self.assertEqual(discovered, set(EXPECTED_SKILLS))
+
+        mkt_path = REPO_ROOT / ".claude-plugin" / "marketplace.json"
+        self.assertTrue(mkt_path.is_file(), "Missing .claude-plugin/marketplace.json")
+        mkt = json.loads(mkt_path.read_text(encoding="utf-8"))
+        self.assertEqual(mkt.get("name"), "voxelstack-studio")
+        self.assertEqual(mkt.get("metadata", {}).get("version"), version)
+        plugins = mkt.get("plugins")
+        self.assertIsInstance(plugins, list)
+        matches = [p for p in plugins if p.get("name") == "voxelstack-skills"]
+        self.assertEqual(len(matches), 1, "marketplace.json must declare voxelstack-skills once")
+        entry = matches[0]
+        self.assertEqual(entry.get("source"), "./")
+        self.assertEqual(entry.get("version"), version)
+        self.assertEqual(entry.get("license"), "MIT")
+        self.assertNotIn(
+            "skills",
+            entry,
+            "marketplace.json plugin entry must not duplicate 'skills' from plugin.json",
+        )
 
     def test_protected_counts_unchanged(self) -> None:
         subcommands, _flags, _root = _extract_cli_spec()

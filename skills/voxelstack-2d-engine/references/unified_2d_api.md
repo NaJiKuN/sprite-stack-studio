@@ -133,6 +133,10 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 | `terrain_occlude_z_vox` / `terrain_occlusion_alpha` | `0.0` / `0.28` | Terrain occlusion fallback Z & alpha |
 | `fow_visible_in_explored` | `false` | Keep visible in explored FoW state (`1`) |
 | `enable_muzzle_flash_fx` / `enable_dust_fx` | `true` / `true` | Built-in micro FX emitters |
+| `deform_shear_xy` / `deform_twist_z` / `deform_squash_z` | `ZERO` / `0.0` / `1.0` | Opt-in inverse deformation (`deform_squash_z` in `0.05..3.0`, `deform_twist_z` in `-π..π`) |
+| `deform_wave_amp_xy` / `deform_wave_freq` / `deform_wave_phase` / `deform_wave_anchor_z` | `ZERO` / `1.0` / `0.0` / `0.0` | Analytical wave sway (`freq` `0..16`, `anchor_z` `0..0.99`) |
+| `curved_soft_ink` / `curved_soft_ink_strength` | `false` / `0.55` | Softens shading jumps on curved interiors (`0 px` change on axis-aligned cubes; preserves `1 px` outer silhouette) |
+| `form_preserving_emissive` | `false` | Keeps `ndotl`/rim 3D shading under emissive boost with soft `max-channel` clamp |
 
 ### Public Methods
 
@@ -160,8 +164,16 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 - `compute_shadow_throw_vector() -> Dictionary`
 - `get_socket_screen_pos(socket_id: String) -> Dictionary`
 - `trigger_fire(part_id: String = "", fire_group: String = "") -> Array[Dictionary]`
+- `configure_deform_spring(stiffness: float, damping: float) -> void` / `trigger_deform_spring_impulse(dv: Vector3) -> void` / `set_deform_spring_target(t: Vector3) -> void` / `reset_deform_spring() -> void` — drives `deform_shear_xy` and `deform_squash_z` via inner class `SpringVec3` (`ceil(dt * 240)` semi-implicit Euler sub-steps, auto-sleeps when settled).
+- `static deform_point_3d(p: Vector3, params: Dictionary) -> Vector3` / `static undeform_point_3d(p: Vector3, params: Dictionary) -> Vector3`
 - `static compute_quad_bounds_for_part(...)`
 - `static load_spritesheet_as_spriteframes(sheet_json_path: String) -> SpriteFrames`
+
+### `v1.6.2` Pitfalls & Negative Controls (`G1–G3`)
+
+- **Closed-form inverse deformation (`G3`):** Keep `deform_*` at neutral defaults (`has_deform == false`) when unused so `static_ray` and Z-run skip run at zero extra cost. When active, `sprite_stack_fast.gdshader` scans expanded output slices `z_out` (up to `512` steps, preventing `deform_squash_z > 1.0` clipping/Venetian blinds), normalizes `u` across the whole unit `(min_z..dyn_max_z)`, and applies `undeform_unit_xy` before subtracting `part_rx_ry` in main + both shadow passes (`use_conforming_shadow`, `shadow_only_pass`). Round-trip `||undeform_point_3d(deform_point_3d(p)) - p|| < 1e-5`.
+- **`curved_soft_ink` ordering:** Applied strictly after `ndotl` and self-shadowing, and *before* `shading_bands`, `Oklab ΔL=0`, and `palette_lock_enabled`. Always preserves the `1 px` outer silhouette and `SpriteStackBatch2D` alpha tags.
+- **Low-angle gaps (`G1`) & sub-half-pixel crawl (`G2`):** At shallow elevation (`14°`), `sub_draws = 1` opens slicing gaps (`gap > 0.15`); use `recommended_sub_draws` from `look-round` / `audit_stack_angles(..., low_angle_deg=14.0)`. Keep integer-snapped projection enabled to guarantee `< 0.5 px` crawl under camera panning.
 
 ---
 

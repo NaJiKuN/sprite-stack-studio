@@ -109,3 +109,30 @@ python3 -W default -m unittest discover -s tests -p "test_*.py"
 node --test tests/test_runtime_gl_math.mjs
 for f in frontend/*.js frontend/modules/*.js runtime/*.js; do node --check "$f" || exit 1; done
 ```
+
+## 6. `v1.6.2` Negative-Control Gates (`G1–G5`), Blender Bridge & Claude Code Marketplace
+
+Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G29` tags above):
+
+```bash
+python3 -W error::ResourceWarning -m unittest tests/test_v162_gates_and_diff.py tests/test_v162_blender_bridge.py tests/test_v161_skills_and_npm.py -v
+node --test tests/test_v162_webgl_deform.mjs tests/test_voxelstack_skills_cli.mjs
+```
+
+| Gate | Suite | Contract & Negative Control |
+| :--- | :--- | :--- |
+| `G1` | `tests/test_v162_gates_and_diff.py` | `audit_stack_angles(..., low_angle_deg=14.0)` flags `14°` gaps (`gap > 0.15` at `sub_draws=1`) and closes them (`<= 0.02`) at `recommended_sub_draws` |
+| `G2` | `tests/test_v162_gates_and_diff.py` | Integer-snapped projection eliminates sub-half-pixel crawl (`< 0.5 px`) vs unsnapped negative control |
+| `G3` | `tests/test_v162_gates_and_diff.py`, `tests/test_v162_webgl_deform.mjs` | Analytical `deform_point_3d` / `undeform_point_3d` round-trip error `< 1e-5` (including `squash_z = 2.0`, `0.25`, root anchor) + `SpringVec3` `240 Hz` sub-step stability + `curved_soft_ink` `0 px` delta on hard-edged cubes |
+| `G4` | `tests/test_v162_webgl_deform.mjs` | `D24 Depth-Bucket` (`depthBuckets: true`, `stableSlot`, deterministic `entityId`) yields `0 px` diff in `oColor`/`oEntityId` on reversed coplanar draw order vs negative control (`depthBuckets: false`) |
+| `G5` + `AO` | `tests/test_v162_gates_and_diff.py` | `compute_multi_cue_visual_diff()` (`--ref` on `look-round`/`author-check` with `<= 40`-line stdout) catches aspect stretch, vertical flip, thin-sprite fallback (`3 px -> 1 px`), and HSV badge shift; `compute_voxel_ao(..., tangent_plane_guard=True)` kills convex-sphere & `2:1` ramp self-occlusion |
+| Blender Bridge | `tests/test_v162_blender_bridge.py` | `adapters/blender/export_vsvox_from_blender.py` (`voxelize_mesh_to_grid` + smallest-island color priority + `export_vsvox_to_path_a`) passes without `bpy` installed |
+
+Claude Code Marketplace install & manifest check:
+
+```text
+/plugin marketplace add NaJiKuN/sprite-stack-studio
+/plugin install voxelstack-skills
+```
+
+Verify `.claude-plugin/plugin.json` declares `"skills": "./skills/"`, `.claude-plugin/marketplace.json` points `"source": "./"` without duplicating `"skills"`, and both match `VERSION`. `npm pack --dry-run --json` remains exactly `21` files (no `.claude-plugin/` leak).

@@ -10,8 +10,8 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 | :--- | :--- | :--- | :--- |
 | `build-csg` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--ref`, `--fit`, `--project-colors`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset`, `--drop-floating` | Compile hierarchical `vscsg/1-2` JSON (+ optional `--ref` fit/de-light) to `.vsvox` + `.vsvox.json` |
 | `build-ply` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--preset`, `--drop-floating`, `--json` | Compile declarative `vsply/1` slice spec JSON to `.vsvox` + `.vsvox.json` |
-| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating` | Closed LLM check: build `.vsvox`, run `look-round` (`vsvox_ndotl`) + `validate-asset`, print compact JSON |
-| `look-round` | `source` | `--out` / `-o` (req), `--yaw`, `--elev`, `--asset-id` | Render 6-pass Look-Round strip (1x + 4x NEAREST) and 5-metric audit JSON |
+| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating`, `--ref`, `--color-bands` | Closed LLM check: build `.vsvox`, run `look-round` (`vsvox_ndotl`) + `validate-asset` (+ optional `G5` multi-cue `--ref`), print `<= 40`-line JSON |
+| `look-round` | `source` | `--out` / `-o` (req), `--yaw`, `--elev`, `--asset-id`, `--ref`, `--color-bands` | Render 6-pass Look-Round strip (1x + 4x NEAREST), 5-metric audit JSON (+ optional `G5` `multi_cue_diff.png`/`.json`) |
 | `refine-ref` | `model_input` | `--ref` (req), `--out` / `-o` (req), `--asset-id`, `--split`, `--mirror-x`, `--max-carve`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset` | Refine `.glb`/`.obj`/`.vox`/`.vsvox` against a reference image (pose, carve, de-light, split) |
 | `validate-asset` | `vsvox_file` | `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--json` | Validate GPU budgets, 32px slab fit, 26-conn floating voxels, sockets & role invariants |
 
@@ -33,7 +33,7 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 | `export-tileset` | *(none)* | `--biome` (req), `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--angles` (`1\|4`), `--maps`, `--seed`, `--godot-res-dir`, `--name` | Export voxel-baked 2D biome tileset + Godot 4.4 `TileSet` `.tres` + companion maps |
 | `export-map-2d` | `map_file` | `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--seed`, `--godot-res-dir` | Convert `vsmap/1` JSON into Godot 4.4 stacked `TileMapLayer` `.tscn` + tileset |
 | `export-terrain-2d` | `map_file` | `--out` / `-o` (req), `--yaw-deg`, `--pitch-deg`, `--pixel-scale`, `--state-json`, `--godot-res-dir`, `--scripts-res-dir`, `--no-bundle-scripts` | Export `vsmap/1` JSON into portable Godot 4.4 `VoxelTerrainCanvas2D` (Track B) bundle |
-| `export-single-html` | `vsvox_file` | `--out` / `-o` (req), `--title`, `--mode` (`webgl2\|canvas2d`), `--steps` | Export `.vsvox` to zero-CORS self-contained HTML viewer (`window.VoxelViewer`) |
+| `export-single-html` | `vsvox_file` | `--out` / `-o` (req), `--title`, `--mode` (`webgl2\|canvas2d`), `--steps`, `--view-mode` (`final\|sprite_stack\|normals\|volume_ao\|wipe`) | Export `.vsvox` to zero-CORS self-contained HTML viewer (`window.VoxelViewer`) |
 
 ## 4. Maps, Rosters, Simulation, SDK & Docs
 

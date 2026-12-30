@@ -68,7 +68,7 @@ Key `server_routers/security.py` invariants:
 ## References
 
 - [REST API v2 & Security Reference](./references/rest_api_v2.md) — complete 20-endpoint table across `csg_ref.py`, `maps_roster.py`, `spritesheet.py`, and `security.py` invariants.
-- [Maps, Rosters, WebGL2 & Exporters Reference](./references/maps_rosters_webgl2.md) — verified `vsmap/1`, `vsroster/1`, `track_b_editor_gl.js`, `tab_map_roster.js`, `.aseprite`, and `window.VoxelViewer` contracts.
+- [Maps, Rosters, WebGL2 & Exporters Reference](./references/maps_rosters_webgl2.md) — verified `vsmap/1`, `vsroster/1`, `track_b_editor_gl.js`, `tab_map_roster.js`, `.aseprite`, `D24 Depth-Bucket`, live `SPRITE STACK` (`marchStack`), diagonal wipe `window.VoxelViewer.setViewMode(...)`, and `gl.finish()` pitfalls.
 
 ## Quick Self-Check
 

@@ -69,5 +69,5 @@ python3 cli.py export-terrain-2d map.vsmap.json --out exports/terrain_2d --pitch
 
 ## References
 
-- [Unified 2D GDScript API Reference](./references/unified_2d_api.md) — verified public `func`, `@export var`, `const`, and `enum` signatures for `VoxelTerrainCanvas2D`, `SpriteStack2D`, `SpriteStackBatch2D`, `SpriteStackAngleCache2D`, and `Game2DController`.
+- [Unified 2D GDScript API Reference](./references/unified_2d_api.md) — verified public `func`, `@export var`, `const`, and `enum` signatures for `VoxelTerrainCanvas2D`, `SpriteStack2D` (incl. `v1.6.2` opt-in `deform_*`, `SpringVec3`, `curved_soft_ink`, `form_preserving_emissive`), `SpriteStackBatch2D`, `SpriteStackAngleCache2D`, and `Game2DController`.
 - [`vst2d/1` Schema, Exporters & Clean-Room Godot 4.4 Snippet](./references/vst2d_and_export.md) — complete `vst2d/1` JSON schema, exact `cli.py` flags, `/api/v2/maps/export-2d` & `/api/v2/maps/export-canvas2d` REST endpoints, and a copy-paste exported-project GDScript controller.

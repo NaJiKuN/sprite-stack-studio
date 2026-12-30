@@ -98,4 +98,5 @@ REST equivalent: `GET /api/v2/doc-route/<topic>` (returns JSON with `ok`, `topic
 ## 6. Reference Manuals
 
 - Full table of all 22 CLI subcommands and verified flags: [cli_command_map.md](./references/cli_command_map.md)
-- Automated verification gates (`author-check`, `validate-*`, `sim-probe`, `G1-G29`, visual golden, clean-room `install-sdk`): [verification_gates.md](./references/verification_gates.md)
+- Automated verification gates (`author-check`, `validate-*`, `sim-probe`, `G1-G29`, `G1–G5` negative controls, visual golden, clean-room `install-sdk`): [verification_gates.md](./references/verification_gates.md)
+- Claude Code Marketplace (`.claude-plugin/`): `/plugin marketplace add NaJiKuN/sprite-stack-studio` then `/plugin install voxelstack-skills` (no duplicate `"skills"` key in `marketplace.json`).

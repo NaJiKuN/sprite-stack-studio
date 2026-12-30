@@ -83,7 +83,7 @@ Implemented in `engine/html_exporter.py` (zero-CORS classic IIFE `<script>` safe
 
 - **Modes**: `webgl2` (embeds `voxel_dda.glsl`, `voxel_impostor.glsl`, `voxel_post.glsl`, runtime modules, and 10 extracted symbols from `runtime/sprite_stack_runtime.js`) and `canvas2d` (compact <= 254-color palette Span-RLE turntable).
 - **Moods** (both modes): `studio`, `noon`, `dusk`, `desert-haze`, `cyber-night` (`"night"` aliases `"cyber-night"`).
-- **CLI**: `python3 cli.py export-single-html <vsvox_file> --out <viewer.html> --title <str> --mode webgl2|canvas2d --steps 48`
+- **CLI**: `python3 cli.py export-single-html <vsvox_file> --out <viewer.html> --title <str> --mode webgl2|canvas2d --steps 48 --view-mode final|sprite_stack|normals|volume_ao|wipe`
 
 ### `window.VoxelViewer` API
 | Method | Modes | Behavior |
@@ -94,8 +94,15 @@ Implemented in `engine/html_exporter.py` (zero-CORS classic IIFE `<script>` safe
 | `setCursorLight(enabled, x, y, color, intensity)` | `webgl2`, `canvas2d` | Toggles dynamic cursor/rim light |
 | `dispose()` | `webgl2`, `canvas2d` | Cancels `requestAnimationFrame`, removes listeners, frees GL renderer |
 | `getMetrics()` | `webgl2`, `canvas2d` | Returns `assetId`, `clips`, `activeClip`, `clipTime`, `mood`, `partCount`, `fps`, `cursorLight` (+ `paused`, `dustPreview`, `muzzleFlash` in `webgl2`; `mode`, `cachedAngles`, `turntableSteps`, `cacheHits`, `cacheMisses`, `spanCount` in `canvas2d`) |
+| `setViewMode(mode, opts)` | `webgl2`, `canvas2d` | Switches view mode (`final`, `sprite_stack`/`stack`, `normals`, `volume_ao`/`ao`, `wipe`/`diagonal_wipe`; `canvas2d` supports `final` & `sprite_stack`). Optional `opts`: `{ stackGap, wipeOffset }` (`stackGap` clamped `0..0.75`) |
 | `setPlaying(playing)` | `webgl2` only | Toggles playback state |
 | `triggerFire()` | `webgl2` only | Triggers recoil curve + muzzle flash |
 | `setDustPreview(enabled)` | `webgl2` only | Toggles tilt/dust preview |
 
-`postMessage` protocol: send `{ type: "voxel-viewer:command", action, value, requestId, ... }` to receive `{ type: "voxel-viewer:state", requestId, metrics }`.
+`postMessage` protocol: send `{ type: "voxel-viewer:command", action, value, requestId, ... }` (supports `setViewMode` with `value` and optional `opts`) to receive `{ type: "voxel-viewer:state", requestId, metrics }`.
+
+### `v1.6.2` WebGL2 `D24 Depth-Bucket`, `SPRITE STACK` & Pitfalls (`G4`)
+
+- **Deterministic `D24 Depth-Bucket` (`runtime/voxel_gl_runtime.js`):** Opt-in via `depthBuckets: true` (`depthSlots` clamped `2..256`, default `64` when enabled; `1` when disabled). Computes order-independent `stableSlot` via `computeStableDepthSlot(entityKey, partKey, totalSlots)` and stable `entityId` via `computeStableEntityId(entityKey)` (FNV-1a 32-bit, independent of array index `ei`). Packs `entityId + stableSlot * 256.0` into `aInstMeta.x` (`LIVE_OBB`) and `stableSlot` into `aInstMeta.w` (`IMPOSTOR`), applying `computeD24BucketDepth(rawDepth, slot, totalSlots)` for `G4` `0 px` draw-order invariance on coplanar overlapping instances.
+- **Live `SPRITE STACK` (`marchStack`) & Diagonal Wipe (`runtime/shaders/voxel_dda.glsl`, `voxel_post.glsl`):** `uViewMode` (`0=final`, `1=sprite_stack`, `2=normals`, `3=volume_ao`, `4=wipe`), `uStackGap` (default `0.38`), `uWipeOffset`. `marchStack` handles `6-DOF` rays (`dG.z >= 0`, horizontal `|dG.z| < 1e-5`, cutaway `cell.x == 0`), splits `wipe` into 4 bands (`FINAL | SPRITE STACK | NORMALS | VOLUME AO`), disables outlines on modes `1..3` (and masks `wipe` outlines to `FINAL` so `1 px` air gaps stay clean), and quantizes composite wipe seams to art-pixel UV centers with bloom suppressed over `NORMALS`/`VOLUME AO`.
+- **Headless WebGL2 / SwiftShader `gl.finish()` readback pitfall:** Before pixel readbacks (`readPixels`, canvas screenshots, or `G4` parity checks) in headless Chromium/SwiftShader, issue `gl.finish()` after `renderFrame()` and read back within the same frame/tick (or with `preserveDrawingBuffer: true`); otherwise asynchronous tiling returns stale or zeroed pixels even when shaders compiled cleanly.
