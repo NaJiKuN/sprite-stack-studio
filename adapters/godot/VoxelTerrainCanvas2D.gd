@@ -13,6 +13,14 @@ extends Node2D
 const Q10_SCALE: int = 1024
 const NO_WATER_Z: float = -900.0
 const SHADER_PATH := "res://voxel_terrain_canvas2d.gdshader"
+const VST2D_SCHEMA: String = "vst2d/1"
+const MAX_STATE_JSON_BYTES: int = 262144
+const MAX_CRATERS: int = 64
+const MAX_UNITS: int = 128
+const MAX_WORLD_COORD: float = 8192.0
+const MAX_CRATER_RADIUS_VOX: float = 512.0
+const MAX_CRATER_DEPTH_VOX: float = 256.0
+const MAX_CRATER_RIM_VOX: float = 64.0
 
 const BIOME_PRESETS: Dictionary = {
 	"temperate": {
@@ -166,6 +174,13 @@ var _heights: PackedFloat32Array = PackedFloat32Array()
 var _wet_mask: PackedByteArray = PackedByteArray()
 var _height_wet_buf: PackedFloat32Array = PackedFloat32Array()
 var _scorch_buf: PackedByteArray = PackedByteArray()
+var _base_heights: PackedFloat32Array = PackedFloat32Array()
+var _base_wet_mask: PackedByteArray = PackedByteArray()
+var _base_z_min_vox: float = -32.0
+var _base_z_max_vox: float = 64.0
+var _source_map_path: String = ""
+var _biome_colors: Dictionary = {}
+var _crater_log: Array[Dictionary] = []
 
 var _height_wet_img: Image = null
 var _height_wet_tex: ImageTexture = null
@@ -334,7 +349,7 @@ func _sync_lighting_uniforms() -> void:
 	_material.set_shader_parameter("time_sec", _time_sec)
 
 
-func _sync_biome_uniforms(bcols: Dictionary) -> void:
+func _sync_biome_uniforms(bcols: Dictionary = {}) -> void:
 	if _material == null:
 		return
 	var preset: Dictionary = BIOME_PRESETS.get(_biome, BIOME_PRESETS["temperate"])
@@ -382,7 +397,10 @@ func load_vsmap(path: String) -> Dictionary:
 	var parsed: Variant = JSON.parse_string(txt)
 	if not (parsed is Dictionary):
 		return {"ok": false, "error": "Invalid JSON object in map file: %s" % path}
-	return load_vsmap_dict(parsed as Dictionary)
+	var res: Dictionary = load_vsmap_dict(parsed as Dictionary)
+	if bool(res.get("ok", false)):
+		_source_map_path = path
+	return res
 
 
 ## Load a `vsmap/1` Dictionary with strict RFC-1950 `decompress_dynamic(expected + 1)` guards.
@@ -490,7 +508,13 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	_wet_mask = new_wet
 	_height_wet_buf = new_hw
 	_scorch_buf = new_scorch
+	_base_heights = new_heights.duplicate()
+	_base_wet_mask = new_wet.duplicate()
+	_base_z_min_vox = _z_min_vox
+	_base_z_max_vox = _z_max_vox
+	_crater_log.clear()
 	_crater_count = 0
+	_source_map_path = ""
 
 	var hw_bytes: PackedByteArray = _height_wet_buf.to_byte_array()
 	var splat_bytes: PackedByteArray = raw_s.duplicate()
@@ -532,10 +556,11 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	var bcols_raw: Variant = data.get("biome_colors", {})
 	if bcols_raw is Dictionary:
 		bcols = bcols_raw as Dictionary
+	_biome_colors = bcols.duplicate(true)
 
 	_loaded = true
 	_sync_grid_uniforms()
-	_sync_biome_uniforms(bcols)
+	_sync_biome_uniforms(_biome_colors)
 	_sync_lighting_uniforms()
 	_sync_camera_uniforms()
 	_request_redraw()
@@ -589,7 +614,23 @@ func is_flooded(wx: float, wy: float) -> bool:
 
 ## Deform terrain in-place with a crater bowl, subtle rim, scorch mark, and local river BFS flood.
 func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vox: float = 1.5) -> Dictionary:
-	if not _loaded or _heights.is_empty() or radius_vox <= 0.0 or depth_vox <= 0.0:
+	if (
+		not _loaded
+		or _heights.is_empty()
+		or not is_finite(world_xy.x)
+		or not is_finite(world_xy.y)
+		or absf(world_xy.x) > MAX_WORLD_COORD
+		or absf(world_xy.y) > MAX_WORLD_COORD
+		or not is_finite(radius_vox)
+		or radius_vox <= 0.0
+		or radius_vox > MAX_CRATER_RADIUS_VOX
+		or not is_finite(depth_vox)
+		or depth_vox <= 0.0
+		or depth_vox > MAX_CRATER_DEPTH_VOX
+		or not is_finite(rim_vox)
+		or rim_vox < 0.0
+		or rim_vox > MAX_CRATER_RIM_VOX
+	):
 		return {"ok": false, "breached_water": false, "flooded_cells": 0, "dirty_rect": Rect2i(), "update_ms": 0.0}
 
 	var outer_r: float = radius_vox * 1.35
@@ -640,6 +681,16 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 				if sc_val > _scorch_buf[idx]:
 					_scorch_buf[idx] = sc_val
 
+	if touched == 0:
+		return {
+			"ok": false,
+			"breached_water": false,
+			"flooded_cells": 0,
+			"dirty_rect": Rect2i(),
+			"update_ms": 0.0,
+			"crater_count": _crater_count,
+		}
+
 	# Local topological BFS flood propagation from existing neighboring wet cells only.
 	var breached_water: bool = false
 	var flooded_cells: int = 0
@@ -685,8 +736,14 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 	var update_ms: float = float(Time.get_ticks_usec() - t0) / 1000.0
 
 	_crater_count += 1
+	_crater_log.append({
+		"xy": [world_xy.x, world_xy.y],
+		"radius_vox": radius_vox,
+		"depth_vox": depth_vox,
+		"rim_vox": rim_vox,
+	})
 	return {
-		"ok": touched > 0,
+		"ok": true,
 		"breached_water": breached_water,
 		"flooded_cells": flooded_cells,
 		"dirty_rect": Rect2i(ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1),
@@ -865,6 +922,531 @@ func sync_sprite_stack_units(units: Array[Dictionary]) -> Array[Dictionary]:
 			"blocker_height_vox": float(occ["blocker_height_vox"]),
 		})
 	return results
+
+
+static func _is_finite_num(v: Variant) -> bool:
+	var t: int = typeof(v)
+	if t != TYPE_INT and t != TYPE_FLOAT:
+		return false
+	return is_finite(float(v))
+
+
+static func _is_safe_unit_name(s: String) -> bool:
+	if s.is_empty() or s.length() > 64:
+		return false
+	for i in range(s.length()):
+		var c: int = s.unicode_at(i)
+		var ok: bool = (
+			(c >= 48 and c <= 57)
+			or (c >= 65 and c <= 90)
+			or (c >= 97 and c <= 122)
+			or c == 95
+			or c == 45
+		)
+		if not ok:
+			return false
+	return true
+
+
+static func _is_safe_map_path(mp: String) -> bool:
+	for i in range(mp.length()):
+		var c: int = mp.unicode_at(i)
+		if c == 0 or c == 92:
+			return false
+	if mp.contains(".."):
+		return false
+	return true
+
+
+## Export deterministic `vst2d/1` scene state as a JSON-serializable Dictionary.
+func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
+	var norm_units: Array[Dictionary] = []
+	for entry in units_meta:
+		var u_name: String = str(entry.get("name", ""))
+		var wx: float = 0.0
+		var wy: float = 0.0
+		var wxy_v: Variant = entry.get("world_xy", null)
+		if wxy_v is Vector2:
+			var wv: Vector2 = wxy_v as Vector2
+			wx = wv.x
+			wy = wv.y
+		elif wxy_v is Array and (wxy_v as Array).size() >= 2:
+			var wa: Array = wxy_v as Array
+			wx = float(wa[0])
+			wy = float(wa[1])
+		elif entry.has("world_pos") and entry["world_pos"] is Vector3:
+			var wp: Vector3 = entry["world_pos"] as Vector3
+			wx = wp.x
+			wy = wp.y
+		var u_h: float = float(entry.get("unit_height_vox", 12.0))
+		norm_units.append({
+			"name": u_name,
+			"world_xy": [wx, wy],
+			"unit_height_vox": u_h,
+		})
+
+	return {
+		"schema": VST2D_SCHEMA,
+		"map_path": _source_map_path,
+		"biome": _biome,
+		"camera": {
+			"center_vs": [camera_center_vs.x, camera_center_vs.y],
+			"yaw_deg": camera_yaw_deg,
+			"pitch_deg": pitch_deg,
+			"pixel_scale": pixel_scale,
+		},
+		"voxel": {
+			"snap_xy": voxel_snap_xy,
+			"step_z": voxel_step_z,
+		},
+		"lighting": {
+			"sun_az_deg": sun_az_deg,
+			"sun_elev_deg": sun_elev_deg,
+			"shadow_strength": shadow_strength,
+			"shading_bands": shading_bands,
+			"hue_shift_strength": hue_shift_strength,
+			"animate_water": animate_water,
+		},
+		"occlusion": {
+			"enabled": unit_occlusion_enabled,
+			"alpha": unit_occlusion_alpha,
+		},
+		"craters": _crater_log.duplicate(true),
+		"units": norm_units,
+	}
+
+
+## Atomically validate and apply a `vst2d/1` scene state Dictionary.
+func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = true, base_dir: String = "") -> Dictionary:
+	# --- Phase 1: Atomic Pre-Validation (zero mutations before all checks pass) ---
+	if typeof(state.get("schema", null)) != TYPE_STRING or str(state.get("schema", "")) != VST2D_SCHEMA:
+		return {"ok": false, "error": "Unsupported state schema: %s" % str(state.get("schema", ""))}
+
+	var map_path_val: String = ""
+	if state.has("map_path"):
+		var mp_v: Variant = state["map_path"]
+		if typeof(mp_v) != TYPE_STRING:
+			return {"ok": false, "error": "map_path must be a string"}
+		map_path_val = mp_v as String
+		if not _is_safe_map_path(map_path_val):
+			return {"ok": false, "error": "Unsafe map_path rejected"}
+
+	var has_biome: bool = false
+	var biome_val: String = _biome
+	if state.has("biome"):
+		var b_v: Variant = state["biome"]
+		if typeof(b_v) != TYPE_STRING:
+			return {"ok": false, "error": "biome must be a string"}
+		biome_val = (b_v as String).to_lower()
+		if not BIOME_PRESETS.has(biome_val):
+			return {"ok": false, "error": "Unknown biome preset: %s" % biome_val}
+		has_biome = true
+
+	var has_cam_center: bool = false
+	var cam_center_val: Vector2 = camera_center_vs
+	var has_cam_yaw: bool = false
+	var cam_yaw_val: float = camera_yaw_deg
+	var has_cam_pitch: bool = false
+	var cam_pitch_val: float = pitch_deg
+	var has_cam_pixel_scale: bool = false
+	var cam_pixel_scale_val: float = pixel_scale
+	if state.has("camera"):
+		var cam_v: Variant = state["camera"]
+		if typeof(cam_v) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "camera must be a dictionary"}
+		var cd: Dictionary = cam_v as Dictionary
+		if cd.has("center_vs"):
+			var cv_v: Variant = cd["center_vs"]
+			if typeof(cv_v) != TYPE_ARRAY or (cv_v as Array).size() != 2:
+				return {"ok": false, "error": "camera.center_vs must be a 2-element array"}
+			var cva: Array = cv_v as Array
+			if not _is_finite_num(cva[0]) or not _is_finite_num(cva[1]):
+				return {"ok": false, "error": "camera.center_vs entries must be finite numbers"}
+			has_cam_center = true
+			cam_center_val = Vector2(float(cva[0]), float(cva[1]))
+		if cd.has("yaw_deg"):
+			var y_v: Variant = cd["yaw_deg"]
+			if not _is_finite_num(y_v):
+				return {"ok": false, "error": "camera.yaw_deg must be a finite number"}
+			has_cam_yaw = true
+			cam_yaw_val = float(y_v)
+		if cd.has("pitch_deg"):
+			var p_v: Variant = cd["pitch_deg"]
+			if not _is_finite_num(p_v):
+				return {"ok": false, "error": "camera.pitch_deg must be a finite number"}
+			var pf: float = float(p_v)
+			if pf < 15.0 or pf > 80.0:
+				return {"ok": false, "error": "camera.pitch_deg out of range [15.0..80.0]"}
+			has_cam_pitch = true
+			cam_pitch_val = pf
+		if cd.has("pixel_scale"):
+			var ps_v: Variant = cd["pixel_scale"]
+			if not _is_finite_num(ps_v):
+				return {"ok": false, "error": "camera.pixel_scale must be a finite number"}
+			var psf: float = float(ps_v)
+			if psf < 1.0 or psf > 8.0:
+				return {"ok": false, "error": "camera.pixel_scale out of range [1.0..8.0]"}
+			has_cam_pixel_scale = true
+			cam_pixel_scale_val = psf
+
+	var has_vox_snap: bool = false
+	var vox_snap_val: float = voxel_snap_xy
+	var has_vox_step: bool = false
+	var vox_step_val: float = voxel_step_z
+	if state.has("voxel"):
+		var vox_v: Variant = state["voxel"]
+		if typeof(vox_v) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "voxel must be a dictionary"}
+		var vd: Dictionary = vox_v as Dictionary
+		if vd.has("snap_xy"):
+			var sn_v: Variant = vd["snap_xy"]
+			if not _is_finite_num(sn_v):
+				return {"ok": false, "error": "voxel.snap_xy must be a finite number"}
+			var snf: float = float(sn_v)
+			if snf < 0.5 or snf > 8.0:
+				return {"ok": false, "error": "voxel.snap_xy out of range [0.5..8.0]"}
+			has_vox_snap = true
+			vox_snap_val = snf
+		if vd.has("step_z"):
+			var st_v: Variant = vd["step_z"]
+			if not _is_finite_num(st_v):
+				return {"ok": false, "error": "voxel.step_z must be a finite number"}
+			var stf: float = float(st_v)
+			if stf < 0.5 or stf > 8.0:
+				return {"ok": false, "error": "voxel.step_z out of range [0.5..8.0]"}
+			has_vox_step = true
+			vox_step_val = stf
+
+	var has_lit_az: bool = false
+	var lit_az_val: float = sun_az_deg
+	var has_lit_elev: bool = false
+	var lit_elev_val: float = sun_elev_deg
+	var has_lit_shadow: bool = false
+	var lit_shadow_val: float = shadow_strength
+	var has_lit_bands: bool = false
+	var lit_bands_val: int = shading_bands
+	var has_lit_hue: bool = false
+	var lit_hue_val: float = hue_shift_strength
+	var has_lit_water: bool = false
+	var lit_water_val: bool = animate_water
+	if state.has("lighting"):
+		var lit_v: Variant = state["lighting"]
+		if typeof(lit_v) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "lighting must be a dictionary"}
+		var ld: Dictionary = lit_v as Dictionary
+		if ld.has("sun_az_deg"):
+			var az_v: Variant = ld["sun_az_deg"]
+			if not _is_finite_num(az_v):
+				return {"ok": false, "error": "lighting.sun_az_deg must be a finite number"}
+			has_lit_az = true
+			lit_az_val = float(az_v)
+		if ld.has("sun_elev_deg"):
+			var el_v: Variant = ld["sun_elev_deg"]
+			if not _is_finite_num(el_v):
+				return {"ok": false, "error": "lighting.sun_elev_deg must be a finite number"}
+			var elf: float = float(el_v)
+			if elf < 5.0 or elf > 89.0:
+				return {"ok": false, "error": "lighting.sun_elev_deg out of range [5.0..89.0]"}
+			has_lit_elev = true
+			lit_elev_val = elf
+		if ld.has("shadow_strength"):
+			var sh_v: Variant = ld["shadow_strength"]
+			if not _is_finite_num(sh_v):
+				return {"ok": false, "error": "lighting.shadow_strength must be a finite number"}
+			var shf: float = float(sh_v)
+			if shf < 0.0 or shf > 1.0:
+				return {"ok": false, "error": "lighting.shadow_strength out of range [0.0..1.0]"}
+			has_lit_shadow = true
+			lit_shadow_val = shf
+		if ld.has("shading_bands"):
+			var sb_v: Variant = ld["shading_bands"]
+			if not _is_finite_num(sb_v):
+				return {"ok": false, "error": "lighting.shading_bands must be a finite number"}
+			var sbf: float = float(sb_v)
+			if floor(sbf) != sbf or sbf < 0.0 or sbf > 8.0:
+				return {"ok": false, "error": "lighting.shading_bands must be an integer in [0..8]"}
+			has_lit_bands = true
+			lit_bands_val = int(sbf)
+		if ld.has("hue_shift_strength"):
+			var hs_v: Variant = ld["hue_shift_strength"]
+			if not _is_finite_num(hs_v):
+				return {"ok": false, "error": "lighting.hue_shift_strength must be a finite number"}
+			var hsf: float = float(hs_v)
+			if hsf < 0.0 or hsf > 1.0:
+				return {"ok": false, "error": "lighting.hue_shift_strength out of range [0.0..1.0]"}
+			has_lit_hue = true
+			lit_hue_val = hsf
+		if ld.has("animate_water"):
+			var aw_v: Variant = ld["animate_water"]
+			if typeof(aw_v) != TYPE_BOOL:
+				return {"ok": false, "error": "lighting.animate_water must be a boolean"}
+			has_lit_water = true
+			lit_water_val = aw_v as bool
+
+	var has_occ_enabled: bool = false
+	var occ_enabled_val: bool = unit_occlusion_enabled
+	var has_occ_alpha: bool = false
+	var occ_alpha_val: float = unit_occlusion_alpha
+	if state.has("occlusion"):
+		var occ_v: Variant = state["occlusion"]
+		if typeof(occ_v) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "occlusion must be a dictionary"}
+		var od: Dictionary = occ_v as Dictionary
+		if od.has("enabled"):
+			var oe_v: Variant = od["enabled"]
+			if typeof(oe_v) != TYPE_BOOL:
+				return {"ok": false, "error": "occlusion.enabled must be a boolean"}
+			has_occ_enabled = true
+			occ_enabled_val = oe_v as bool
+		if od.has("alpha"):
+			var oa_v: Variant = od["alpha"]
+			if not _is_finite_num(oa_v):
+				return {"ok": false, "error": "occlusion.alpha must be a finite number"}
+			var oaf: float = float(oa_v)
+			if oaf < 0.0 or oaf > 1.0:
+				return {"ok": false, "error": "occlusion.alpha out of range [0.0..1.0]"}
+			has_occ_alpha = true
+			occ_alpha_val = oaf
+
+	# Copy craters into local array BEFORE mutating `_crater_log` (prevents self-aliasing wipe).
+	var validated_craters: Array[Dictionary] = []
+	if state.has("craters"):
+		var cr_v: Variant = state["craters"]
+		if typeof(cr_v) != TYPE_ARRAY:
+			return {"ok": false, "error": "craters must be an array"}
+		var cr_arr: Array = cr_v as Array
+		if cr_arr.size() > MAX_CRATERS:
+			return {"ok": false, "error": "craters exceeds max count (%d)" % MAX_CRATERS}
+		for i in range(cr_arr.size()):
+			var ce_v: Variant = cr_arr[i]
+			if typeof(ce_v) != TYPE_DICTIONARY:
+				return {"ok": false, "error": "craters[%d] must be a dictionary" % i}
+			var ce: Dictionary = ce_v as Dictionary
+			var cxy_v: Variant = ce.get("xy", null)
+			if typeof(cxy_v) != TYPE_ARRAY or (cxy_v as Array).size() != 2:
+				return {"ok": false, "error": "craters[%d].xy must be a 2-element array" % i}
+			var cxy: Array = cxy_v as Array
+			if not _is_finite_num(cxy[0]) or not _is_finite_num(cxy[1]):
+				return {"ok": false, "error": "craters[%d].xy entries must be finite numbers" % i}
+			var cx: float = float(cxy[0])
+			var cy: float = float(cxy[1])
+			if absf(cx) > MAX_WORLD_COORD or absf(cy) > MAX_WORLD_COORD:
+				return {"ok": false, "error": "craters[%d].xy out of bounds [-8192..8192]" % i}
+			var cr_rad_v: Variant = ce.get("radius_vox", null)
+			if not _is_finite_num(cr_rad_v):
+				return {"ok": false, "error": "craters[%d].radius_vox must be a finite number" % i}
+			var cr_rad: float = float(cr_rad_v)
+			if cr_rad <= 0.0 or cr_rad > MAX_CRATER_RADIUS_VOX:
+				return {"ok": false, "error": "craters[%d].radius_vox out of range (0.0..512.0]" % i}
+			var cr_dep_v: Variant = ce.get("depth_vox", null)
+			if not _is_finite_num(cr_dep_v):
+				return {"ok": false, "error": "craters[%d].depth_vox must be a finite number" % i}
+			var cr_dep: float = float(cr_dep_v)
+			if cr_dep <= 0.0 or cr_dep > MAX_CRATER_DEPTH_VOX:
+				return {"ok": false, "error": "craters[%d].depth_vox out of range (0.0..256.0]" % i}
+			var cr_rim: float = 1.5
+			if ce.has("rim_vox"):
+				var cr_rim_v: Variant = ce["rim_vox"]
+				if not _is_finite_num(cr_rim_v):
+					return {"ok": false, "error": "craters[%d].rim_vox must be a finite number" % i}
+				cr_rim = float(cr_rim_v)
+				if cr_rim < 0.0 or cr_rim > MAX_CRATER_RIM_VOX:
+					return {"ok": false, "error": "craters[%d].rim_vox out of range [0.0..64.0]" % i}
+			validated_craters.append({
+				"xy": [cx, cy],
+				"radius_vox": cr_rad,
+				"depth_vox": cr_dep,
+				"rim_vox": cr_rim,
+			})
+
+	var validated_units: Array[Dictionary] = []
+	if state.has("units"):
+		var un_v: Variant = state["units"]
+		if typeof(un_v) != TYPE_ARRAY:
+			return {"ok": false, "error": "units must be an array"}
+		var un_arr: Array = un_v as Array
+		if un_arr.size() > MAX_UNITS:
+			return {"ok": false, "error": "units exceeds max count (%d)" % MAX_UNITS}
+		for i in range(un_arr.size()):
+			var ue_v: Variant = un_arr[i]
+			if typeof(ue_v) != TYPE_DICTIONARY:
+				return {"ok": false, "error": "units[%d] must be a dictionary" % i}
+			var ue: Dictionary = ue_v as Dictionary
+			var un_name_v: Variant = ue.get("name", null)
+			if typeof(un_name_v) != TYPE_STRING or not _is_safe_unit_name(un_name_v as String):
+				return {"ok": false, "error": "units[%d].name must match ^[A-Za-z0-9_-]{1,64}$" % i}
+			var uwxy_v: Variant = ue.get("world_xy", null)
+			if typeof(uwxy_v) != TYPE_ARRAY or (uwxy_v as Array).size() != 2:
+				return {"ok": false, "error": "units[%d].world_xy must be a 2-element array" % i}
+			var uwxy: Array = uwxy_v as Array
+			if not _is_finite_num(uwxy[0]) or not _is_finite_num(uwxy[1]):
+				return {"ok": false, "error": "units[%d].world_xy entries must be finite numbers" % i}
+			var ux: float = float(uwxy[0])
+			var uy: float = float(uwxy[1])
+			if absf(ux) > MAX_WORLD_COORD or absf(uy) > MAX_WORLD_COORD:
+				return {"ok": false, "error": "units[%d].world_xy out of bounds [-8192..8192]" % i}
+			var uh: float = 12.0
+			if ue.has("unit_height_vox"):
+				var uh_v: Variant = ue["unit_height_vox"]
+				if not _is_finite_num(uh_v):
+					return {"ok": false, "error": "units[%d].unit_height_vox must be a finite number" % i}
+				uh = float(uh_v)
+				if uh < 1.0 or uh > 256.0:
+					return {"ok": false, "error": "units[%d].unit_height_vox out of range [1.0..256.0]" % i}
+			validated_units.append({
+				"name": un_name_v as String,
+				"world_xy": [ux, uy],
+				"unit_height_vox": uh,
+			})
+
+	var resolved_map_path: String = ""
+	if not map_path_val.is_empty():
+		var is_abs: bool = (
+			map_path_val.begins_with("res://")
+			or map_path_val.begins_with("user://")
+			or map_path_val.is_absolute_path()
+		)
+		if not is_abs and not base_dir.is_empty():
+			resolved_map_path = base_dir.path_join(map_path_val)
+		else:
+			resolved_map_path = map_path_val
+
+	var needs_map_reload: bool = (
+		reload_map_if_needed
+		and not resolved_map_path.is_empty()
+		and (not _loaded or _source_map_path != resolved_map_path)
+	)
+	if not needs_map_reload and not _loaded and not validated_craters.is_empty():
+		return {"ok": false, "error": "Cannot replay craters without a loaded map"}
+
+	# --- Phase 2: Load map first (if needed) so state overrides take precedence ---
+	var reloaded_map: bool = false
+	if needs_map_reload:
+		var load_res: Dictionary = load_vsmap(resolved_map_path)
+		if not bool(load_res.get("ok", false)):
+			return {"ok": false, "error": "Failed to load map: %s" % str(load_res.get("error", resolved_map_path))}
+		reloaded_map = true
+
+	# Otherwise restore clean baseline and rebuild GPU `_height_wet_buf` even if `craters` is empty.
+	if not reloaded_map and _loaded and _base_heights.size() == _grid_w * _grid_h:
+		_heights = _base_heights.duplicate()
+		_wet_mask = _base_wet_mask.duplicate()
+		var n: int = _grid_w * _grid_h
+		if _height_wet_buf.size() != n * 2:
+			_height_wet_buf.resize(n * 2)
+		for i in range(n):
+			_height_wet_buf[i * 2] = _heights[i]
+			_height_wet_buf[i * 2 + 1] = float(_wet_mask[i])
+		if _scorch_buf.size() != n:
+			_scorch_buf.resize(n)
+		_scorch_buf.fill(0)
+		_z_min_vox = _base_z_min_vox
+		_z_max_vox = _base_z_max_vox
+		_crater_log.clear()
+		_crater_count = 0
+		if _height_wet_img != null and _height_wet_tex != null:
+			_height_wet_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_RGF, _height_wet_buf.to_byte_array())
+			_height_wet_tex.update(_height_wet_img)
+		if _scorch_img != null and _scorch_tex != null:
+			_scorch_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
+			_scorch_tex.update(_scorch_img)
+		if _material != null:
+			_material.set_shader_parameter("z_min_vox", _z_min_vox)
+			_material.set_shader_parameter("z_max_vox", _z_max_vox)
+
+	# --- Phase 3: Apply state overrides, sync uniforms, replay craters ---
+	if has_biome:
+		if biome_val != _biome:
+			_biome_colors = {}
+		_biome = biome_val
+		_sync_biome_uniforms(_biome_colors)
+	if has_cam_center:
+		camera_center_vs = cam_center_val
+	if has_cam_yaw:
+		camera_yaw_deg = cam_yaw_val
+	if has_cam_pitch:
+		pitch_deg = cam_pitch_val
+	if has_cam_pixel_scale:
+		pixel_scale = cam_pixel_scale_val
+	if has_vox_snap:
+		voxel_snap_xy = vox_snap_val
+	if has_vox_step:
+		voxel_step_z = vox_step_val
+	if has_lit_az:
+		sun_az_deg = lit_az_val
+	if has_lit_elev:
+		sun_elev_deg = lit_elev_val
+	if has_lit_shadow:
+		shadow_strength = lit_shadow_val
+	if has_lit_bands:
+		shading_bands = lit_bands_val
+	if has_lit_hue:
+		hue_shift_strength = lit_hue_val
+	if has_lit_water:
+		animate_water = lit_water_val
+	if has_occ_enabled:
+		unit_occlusion_enabled = occ_enabled_val
+	if has_occ_alpha:
+		unit_occlusion_alpha = occ_alpha_val
+
+	_sync_all_uniforms()
+	_request_redraw()
+
+	for c_entry in validated_craters:
+		var cxy: Array = c_entry["xy"] as Array
+		carve_crater(
+			Vector2(float(cxy[0]), float(cxy[1])),
+			float(c_entry["radius_vox"]),
+			float(c_entry["depth_vox"]),
+			float(c_entry["rim_vox"])
+		)
+
+	return {
+		"ok": true,
+		"biome": _biome,
+		"map_path": _source_map_path,
+		"crater_count": _crater_count,
+		"units": validated_units,
+		"reloaded_map": reloaded_map,
+	}
+
+
+## Save deterministic `vst2d/1` state JSON to disk.
+func save_state_json(path: String, units_meta: Array[Dictionary] = []) -> Dictionary:
+	if path.is_empty():
+		return {"ok": false, "error": "Empty state path"}
+	var state: Dictionary = export_scene_state_dict(units_meta)
+	var json_txt: String = JSON.stringify(state, "\t")
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return {"ok": false, "error": "Failed to open state file for writing: %s" % path}
+	f.store_string(json_txt)
+	f.close()
+	return {
+		"ok": true,
+		"path": path,
+		"bytes": json_txt.to_utf8_buffer().size(),
+		"crater_count": _crater_count,
+	}
+
+
+## Load deterministic `vst2d/1` state JSON from disk with pre-read size cap.
+func load_state_json(path: String) -> Dictionary:
+	if path.is_empty() or not FileAccess.file_exists(path):
+		return {"ok": false, "error": "State file not found: %s" % path}
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {"ok": false, "error": "Failed to open state file: %s" % path}
+	var flen: int = f.get_length()
+	if flen < 0 or flen > MAX_STATE_JSON_BYTES:
+		f.close()
+		return {"ok": false, "error": "State JSON exceeds max size (%d bytes)" % MAX_STATE_JSON_BYTES}
+	var txt: String = f.get_as_text()
+	f.close()
+	var parsed: Variant = JSON.parse_string(txt)
+	if not (parsed is Dictionary):
+		return {"ok": false, "error": "Invalid JSON object in state file: %s" % path}
+	return import_scene_state_dict(parsed as Dictionary, true, path.get_base_dir())
 
 
 func get_telemetry() -> Dictionary:

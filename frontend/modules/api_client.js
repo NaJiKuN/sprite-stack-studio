@@ -220,6 +220,10 @@ export function mapsExport2d(payload) {
   return postV2("/api/v2/maps/export-2d", payload);
 }
 
+export function mapsExportCanvas2d(payload) {
+  return postV2("/api/v2/maps/export-canvas2d", payload);
+}
+
 export function rosterBuild(payload) {
   return postV2("/api/v2/roster/build", payload);
 }
@@ -264,6 +268,7 @@ export const apiV2 = {
   mapsGenerate,
   mapsValidate,
   mapsExport2d,
+  mapsExportCanvas2d,
   rosterBuild,
   simProbe,
   exportSpritesheet,

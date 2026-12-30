@@ -2,7 +2,16 @@
  * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { mapsGenerate, mapsValidate, mapsExport2d, rosterBuild, simProbe, toPngDataUrl, safeAssetUrl } from "./api_client.js?v=277";
+import {
+  mapsGenerate,
+  mapsValidate,
+  mapsExport2d,
+  mapsExportCanvas2d,
+  rosterBuild,
+  simProbe,
+  toPngDataUrl,
+  safeAssetUrl
+} from "./api_client.js?v=278";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -76,6 +85,9 @@ export function initMapRosterTab(container, ctx = {}) {
 
   const notify = (msg, kind = "info") => ctx.showToast?.(msg, kind);
   let lastGeneratedMap = null;
+  let lastCanvas2dState = null;
+  let loadedTrackBCraters = [];
+  let loadedTrackBUnits = [];
 
   container.innerHTML = `
     <div class="v153-grid-2">
@@ -147,12 +159,39 @@ export function initMapRosterTab(container, ctx = {}) {
             <button id="v153-btn-map-exp2d" class="btn btn-sm" type="button">Export 2D TileMapLayer</button>
           </div>
 
+          <div class="v153-mini-lbl" style="border-top: 1px solid var(--border-subtle); padding-top: 8px; margin-top: 2px;">
+            Track B &middot; VoxelTerrainCanvas2D (vst2d/1)
+          </div>
+
+          <div class="v153-row v153-row-3">
+            <label class="v153-field">
+              <span>Yaw (&deg;)</span>
+              <input id="v153-trackb-yaw" class="cad-input" type="number" min="0" max="360" step="0.5" value="35.0" />
+            </label>
+            <label class="v153-field">
+              <span>Pitch (&deg;)</span>
+              <input id="v153-trackb-pitch" class="cad-input" type="number" min="15" max="80" step="0.1" value="42.8" />
+            </label>
+            <label class="v153-field">
+              <span>Pixel Scale (1&ndash;8)</span>
+              <input id="v153-trackb-pixel-scale" class="cad-input" type="number" min="1" max="8" step="0.5" value="2.0" />
+            </label>
+          </div>
+
+          <div class="v153-actions">
+            <button id="v153-btn-map-exp-canvas2d" class="btn btn-teal btn-sm" type="button">Export 2D Live Terrain (Track B)</button>
+            <button id="v153-btn-trackb-dl-state" class="btn btn-sm" type="button">Download vst2d/1 JSON</button>
+            <button id="v153-btn-trackb-load-state" class="btn btn-sm" type="button">Load vst2d/1 JSON</button>
+            <input id="v153-trackb-file-input" type="file" accept=".json,application/json" hidden />
+          </div>
+
           <div class="v153-map-preview-stage" id="v153-map-preview-wrap">
             <div class="v153-empty-hint">Generate a tournament-fair RTS map to inspect pixelated height &amp; biome preview</div>
           </div>
 
           <div id="v153-map-validation" class="v153-result-box" hidden></div>
           <div id="v153-map-exp2d-result" class="v153-result-box" hidden></div>
+          <div id="v153-map-canvas2d-result" class="v153-result-box" hidden></div>
         </section>
       </div>
 
@@ -423,6 +462,270 @@ export function initMapRosterTab(container, ctx = {}) {
     } finally {
       btnMapExp2d.disabled = false;
     }
+  });
+
+  // Track B: VoxelTerrainCanvas2D (vst2d/1) live terrain bundle export / download / load
+  const trackBYawInput = container.querySelector("#v153-trackb-yaw");
+  const trackBPitchInput = container.querySelector("#v153-trackb-pitch");
+  const trackBScaleInput = container.querySelector("#v153-trackb-pixel-scale");
+  const btnMapExpCanvas2d = container.querySelector("#v153-btn-map-exp-canvas2d");
+  const btnTrackBDlState = container.querySelector("#v153-btn-trackb-dl-state");
+  const btnTrackBLoadState = container.querySelector("#v153-btn-trackb-load-state");
+  const trackBFileInput = container.querySelector("#v153-trackb-file-input");
+  const mapCanvas2dBox = container.querySelector("#v153-map-canvas2d-result");
+
+  function isFiniteNum(v) {
+    return typeof v === "number" && Number.isFinite(v);
+  }
+
+  function readTrackBCamera() {
+    const yaw_deg = Number(trackBYawInput.value);
+    const pitch_deg = Number(trackBPitchInput.value);
+    const pixel_scale = Number(trackBScaleInput.value);
+    if (!Number.isFinite(yaw_deg) || yaw_deg < 0 || yaw_deg > 360) {
+      notify("Track B yaw_deg must be between 0° and 360°.", "warn");
+      return null;
+    }
+    if (!Number.isFinite(pitch_deg) || pitch_deg < 15 || pitch_deg > 80) {
+      notify("Track B pitch_deg must be between 15° and 80°.", "warn");
+      return null;
+    }
+    if (!Number.isFinite(pixel_scale) || pixel_scale < 1.0 || pixel_scale > 8.0) {
+      notify("Track B pixel_scale must be between 1.0 and 8.0.", "warn");
+      return null;
+    }
+    return { yaw_deg, pitch_deg, pixel_scale };
+  }
+
+  function cloneTrackBCraters(list) {
+    return list.map((c) => ({
+      ...c,
+      ...(Array.isArray(c.xy) ? { xy: [...c.xy] } : {})
+    }));
+  }
+
+  function cloneTrackBUnits(list) {
+    return list.map((u) => ({
+      ...u,
+      ...(Array.isArray(u.world_xy) ? { world_xy: [...u.world_xy] } : {})
+    }));
+  }
+
+  function buildTrackBStateOverride(cam) {
+    const base = lastCanvas2dState && typeof lastCanvas2dState === "object" ? lastCanvas2dState : {};
+    const state = {
+      ...(typeof base.biome === "string" && base.biome ? { biome: base.biome } : {}),
+      ...(base.voxel && typeof base.voxel === "object" ? { voxel: { ...base.voxel } } : {}),
+      ...(base.lighting && typeof base.lighting === "object" ? { lighting: { ...base.lighting } } : {}),
+      ...(base.occlusion && typeof base.occlusion === "object" ? { occlusion: { ...base.occlusion } } : {}),
+      camera: {
+        ...(base.camera && typeof base.camera === "object" ? { ...base.camera } : {}),
+        yaw_deg: cam.yaw_deg,
+        pitch_deg: cam.pitch_deg,
+        pixel_scale: cam.pixel_scale
+      }
+    };
+    if (lastCanvas2dState !== null || loadedTrackBCraters.length > 0) {
+      state.craters = cloneTrackBCraters(loadedTrackBCraters);
+    }
+    if (lastCanvas2dState !== null || loadedTrackBUnits.length > 0) {
+      state.units = cloneTrackBUnits(loadedTrackBUnits);
+    }
+    return state;
+  }
+
+  function currentTrackBMapStem() {
+    if (lastGeneratedMap?.name) return String(lastGeneratedMap.name).replace(/[^A-Za-z0-9_-]/g, "_") || "map";
+    const selectedMapId = container.querySelector("#v153-sim-map")?.value || "skirmish_valley.vsmap.json";
+    return selectedMapId.replace(/\.vsmap\.json$/i, "").replace(/[^A-Za-z0-9_-]/g, "_") || "map";
+  }
+
+  btnMapExpCanvas2d.addEventListener("click", async () => {
+    const cam = readTrackBCamera();
+    if (!cam) return;
+
+    const payload = {
+      state: buildTrackBStateOverride(cam),
+      bundle_scripts: true
+    };
+    let sourceLabel = "inline";
+    if (lastGeneratedMap) {
+      payload.map = lastGeneratedMap;
+    } else {
+      const selectedMapId = container.querySelector("#v153-sim-map")?.value || "skirmish_valley.vsmap.json";
+      payload.map_path = `adapters/godot/rts_template/maps/${selectedMapId}`;
+      sourceLabel = selectedMapId;
+    }
+
+    btnMapExpCanvas2d.disabled = true;
+    try {
+      const res = await mapsExportCanvas2d(payload);
+      const meta = res.metadata || {};
+      const zipUrl = safeAssetUrl(res.zip_url);
+      const previewSrc = toPngDataUrl(res.preview_png_b64);
+
+      if (res.state_json && typeof res.state_json === "object" && !Array.isArray(res.state_json)) {
+        lastCanvas2dState = res.state_json;
+        if (Array.isArray(res.state_json.craters)) {
+          loadedTrackBCraters = cloneTrackBCraters(res.state_json.craters);
+        }
+        if (Array.isArray(res.state_json.units)) {
+          loadedTrackBUnits = cloneTrackBUnits(res.state_json.units);
+        }
+      }
+
+      const craterCount = loadedTrackBCraters.length;
+      const unitCount = loadedTrackBUnits.length;
+
+      mapCanvas2dBox.hidden = false;
+      mapCanvas2dBox.innerHTML = `
+        <div class="v153-res-row">
+          ${badgeHtml(Boolean(res.ok), "TRACK B READY", "ERR")}
+          <strong>${esc(meta.map_name || sourceLabel)}</strong>
+          <span class="v153-mono">yaw=${fmtNum(cam.yaw_deg, 1)}&deg; &middot; pitch=${fmtNum(cam.pitch_deg, 1)}&deg; &middot; scale=${fmtNum(cam.pixel_scale, 1)}x &middot; craters=${esc(craterCount)} &middot; units=${esc(unitCount)}</span>
+          ${zipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(zipUrl)}" download>Download Track B (.zip)</a>` : ""}
+        </div>
+        ${
+          previewSrc
+            ? `<div class="v153-preview-row"><img class="v153-map-img" style="image-rendering: pixelated;" src="${esc(previewSrc)}" alt="Track B VoxelTerrainCanvas2D Preview" /></div>`
+            : ""
+        }
+      `;
+      notify(`Exported Track B bundle (${meta.map_name || sourceLabel}).`, "info");
+    } catch (err) {
+      mapCanvas2dBox.hidden = false;
+      mapCanvas2dBox.innerHTML = `<div class="v153-msg-err">Track B export failed: ${esc(err.message)}</div>`;
+      notify(`Track B export failed: ${err.message}`, "error");
+    } finally {
+      btnMapExpCanvas2d.disabled = false;
+    }
+  });
+
+  btnTrackBDlState.addEventListener("click", () => {
+    const cam = readTrackBCamera();
+    if (!cam) return;
+    const base = lastCanvas2dState && typeof lastCanvas2dState === "object" ? lastCanvas2dState : {};
+    const stem = currentTrackBMapStem();
+    const doc = {
+      schema: "vst2d/1",
+      map_path: typeof base.map_path === "string" && base.map_path ? base.map_path : `${stem}.vsmap.json`,
+      biome: typeof base.biome === "string" && base.biome ? base.biome : (container.querySelector("#v153-map-biome")?.value || "temperate"),
+      craters: [],
+      units: [],
+      ...buildTrackBStateOverride(cam)
+    };
+    if (!Array.isArray(doc.camera.center_vs)) {
+      doc.camera.center_vs = [0.0, 0.0];
+    }
+    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${stem}_state.vst2d.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify(`Downloaded ${a.download}.`, "info");
+  });
+
+  btnTrackBLoadState.addEventListener("click", () => {
+    trackBFileInput.value = "";
+    trackBFileInput.click();
+  });
+
+  trackBFileInput.addEventListener("change", async () => {
+    const file = trackBFileInput.files?.[0];
+    if (!file) return;
+    if (file.size > 262144) {
+      notify("vst2d/1 JSON exceeds 256 KB limit.", "error");
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch (err) {
+      notify(`Invalid vst2d/1 JSON: ${err.message}`, "error");
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== "vst2d/1") {
+      notify('Invalid vst2d/1 JSON: schema must be "vst2d/1".', "error");
+      return;
+    }
+
+    const cam = parsed.camera && typeof parsed.camera === "object" && !Array.isArray(parsed.camera)
+      ? parsed.camera
+      : null;
+    let nextYaw = null;
+    let nextPitch = null;
+    let nextScale = null;
+    if (cam) {
+      if (cam.yaw_deg !== undefined) {
+        if (!isFiniteNum(cam.yaw_deg)) {
+          notify("Invalid vst2d/1 camera.yaw_deg.", "error");
+          return;
+        }
+        nextYaw = ((cam.yaw_deg % 360) + 360) % 360;
+      }
+      if (cam.pitch_deg !== undefined) {
+        if (!isFiniteNum(cam.pitch_deg) || cam.pitch_deg < 15 || cam.pitch_deg > 80) {
+          notify("Invalid vst2d/1 camera.pitch_deg (must be 15..80).", "error");
+          return;
+        }
+        nextPitch = cam.pitch_deg;
+      }
+      if (cam.pixel_scale !== undefined) {
+        if (!isFiniteNum(cam.pixel_scale) || cam.pixel_scale < 1.0 || cam.pixel_scale > 8.0) {
+          notify("Invalid vst2d/1 camera.pixel_scale (must be 1.0..8.0).", "error");
+          return;
+        }
+        nextScale = cam.pixel_scale;
+      }
+    }
+
+    let nextCraters = [];
+    if (parsed.craters !== undefined) {
+      if (
+        !Array.isArray(parsed.craters) ||
+        parsed.craters.length > 64 ||
+        !parsed.craters.every((c) => c && typeof c === "object" && !Array.isArray(c))
+      ) {
+        notify("Invalid vst2d/1 craters[] (must be array of <= 64 objects).", "error");
+        return;
+      }
+      nextCraters = cloneTrackBCraters(parsed.craters);
+    }
+
+    let nextUnits = [];
+    if (parsed.units !== undefined) {
+      if (
+        !Array.isArray(parsed.units) ||
+        parsed.units.length > 128 ||
+        !parsed.units.every((u) => u && typeof u === "object" && !Array.isArray(u))
+      ) {
+        notify("Invalid vst2d/1 units[] (must be array of <= 128 objects).", "error");
+        return;
+      }
+      nextUnits = cloneTrackBUnits(parsed.units);
+    }
+
+    if (nextYaw !== null) trackBYawInput.value = String(nextYaw);
+    if (nextPitch !== null) trackBPitchInput.value = String(nextPitch);
+    if (nextScale !== null) trackBScaleInput.value = String(nextScale);
+
+    lastCanvas2dState = parsed;
+    loadedTrackBCraters = nextCraters;
+    loadedTrackBUnits = nextUnits;
+
+    mapCanvas2dBox.hidden = false;
+    mapCanvas2dBox.innerHTML = `
+      <div class="v153-res-row">
+        ${badgeHtml(true, "VST2D LOADED", "ERR")}
+        <strong>${esc(file.name)}</strong>
+        <span class="v153-mono">yaw=${esc(trackBYawInput.value)}&deg; &middot; pitch=${esc(trackBPitchInput.value)}&deg; &middot; scale=${esc(trackBScaleInput.value)}x &middot; craters=${esc(loadedTrackBCraters.length)} &middot; units=${esc(loadedTrackBUnits.length)}</span>
+      </div>
+    `;
+    notify(`Loaded vst2d/1 state (${loadedTrackBCraters.length} craters, ${loadedTrackBUnits.length} units).`, "info");
   });
 
   // Budget Gauge Updater — fills and colors against Steady SB (LRU peak shown as context)

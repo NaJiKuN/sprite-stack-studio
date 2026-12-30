@@ -26,6 +26,7 @@ from .security import (
     EXPORTS_DIR,
     STUDIO_ROOT,
     UPLOADS_DIR,
+    _reject_nonfinite_json,
     close_uploads,
     parse_bool_field,
     parse_float_field,
@@ -338,6 +339,142 @@ async def api_v2_maps_export_2d(request: Request) -> dict[str, Any]:
             "zip_url": f"/api/download-export/{quote(zip_name)}",
             "preview_png_b64": preview_png_b64,
             "layer_counts": layer_counts,
+            "metadata": meta,
+        }
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _check_no_nonfinite_or_bad_bool(obj: Any, path: str = "state") -> None:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise HTTPException(status_code=400, detail=f"Non-finite float in '{path}'")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _check_no_nonfinite_or_bad_bool(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _check_no_nonfinite_or_bad_bool(item, f"{path}[{idx}]")
+
+
+def _parse_canvas2d_state_field(raw_state: Any) -> dict[str, Any] | None:
+    if raw_state is None or (isinstance(raw_state, str) and not raw_state.strip()):
+        return None
+    max_bytes = engine_tileset.VST2D_MAX_STATE_BYTES
+    if isinstance(raw_state, str):
+        raw_bytes = raw_state.encode("utf-8")
+        if len(raw_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Field 'state' exceeds maximum size of {max_bytes} bytes",
+            )
+        try:
+            parsed = json.loads(raw_state, parse_constant=_reject_nonfinite_json)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON in 'state': {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="Field 'state' must be a JSON object")
+        _check_no_nonfinite_or_bad_bool(parsed, "state")
+        return parsed
+    if isinstance(raw_state, dict):
+        _check_no_nonfinite_or_bad_bool(raw_state, "state")
+        try:
+            encoded = json.dumps(raw_state, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid 'state' object: {exc}") from exc
+        if len(encoded) > max_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Field 'state' exceeds maximum size of {max_bytes} bytes",
+            )
+        return raw_state
+    raise HTTPException(status_code=400, detail="Field 'state' must be a JSON object or JSON string")
+
+
+def _parse_strict_bool_field(val: Any, name: str, *, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        if s == "":
+            return default
+    raise HTTPException(status_code=400, detail=f"Field '{name}' must be a boolean")
+
+
+@router.post("/maps/export-canvas2d")
+async def api_v2_maps_export_canvas2d(request: Request) -> dict[str, Any]:
+    fields, files = await parse_json_or_form(request)
+    try:
+        state_overrides = _parse_canvas2d_state_field(fields.get("state"))
+        bundle_scripts = _parse_strict_bool_field(
+            fields.get("bundle_scripts"), "bundle_scripts", default=True
+        )
+        godot_res_dir = _validate_godot_res_dir(fields.get("godot_res_dir"))
+        raw_scripts_res = fields.get("scripts_res_dir", "res://")
+        if raw_scripts_res is None:
+            scripts_res_dir = "res://"
+        elif isinstance(raw_scripts_res, str):
+            scripts_res_dir = raw_scripts_res
+        else:
+            raise HTTPException(status_code=400, detail="Field 'scripts_res_dir' must be a string or null")
+
+        map_source: dict[str, Any] | Path
+        if fields.get("map") is not None:
+            if not isinstance(fields["map"], dict):
+                raise HTTPException(status_code=400, detail="Field 'map' must be a JSON object")
+            map_source = fields["map"]
+        elif fields.get("map_path") is not None:
+            if not isinstance(fields["map_path"], str):
+                raise HTTPException(status_code=400, detail="Field 'map_path' must be a string")
+            raw_mp = fields["map_path"].strip()
+            if not raw_mp:
+                raise HTTPException(status_code=400, detail="Provide 'map' or non-empty 'map_path'")
+            map_source = safe_resolve_path(
+                raw_mp,
+                base_dirs=(STUDIO_ROOT, EXPORTS_DIR, UPLOADS_DIR),
+                must_exist=True,
+            )
+            if not map_source.is_file():
+                raise HTTPException(status_code=400, detail=f"Map path is not a file: {map_source.name}")
+        else:
+            raise HTTPException(status_code=400, detail="Provide 'map' (vsmap/1 object) or 'map_path'")
+    finally:
+        await close_uploads(files)
+
+    uid = uuid.uuid4().hex[:8]
+    work_dir = (EXPORTS_DIR / f"v2_canvas2d_{uid}").resolve()
+    out_dir = work_dir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        try:
+            res = engine_tileset.export_vsmap_to_canvas2d_bundle(
+                map_source,
+                out_dir,
+                state_overrides=state_overrides,
+                bundle_scripts=bundle_scripts,
+                godot_res_dir=godot_res_dir,
+                scripts_res_dir=scripts_res_dir,
+            )
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=f"Canvas2D export failed: {exc}") from exc
+
+        preview_png_b64 = png_bytes_to_data_url(Path(str(res["preview_path"])).read_bytes())
+        meta = dict(res["metadata"])
+        safe_map_name = sanitize_id(str(meta.get("map_name") or "map"), fallback="map")
+        zip_name = f"{safe_map_name}_canvas2d_{uid}.zip"
+        zip_directory(out_dir, EXPORTS_DIR / zip_name)
+
+        return {
+            "ok": True,
+            "zip_filename": zip_name,
+            "zip_url": f"/api/download-export/{quote(zip_name)}",
+            "preview_png_b64": preview_png_b64,
+            "state_json": res["state_json"],
             "metadata": meta,
         }
     finally:

@@ -369,7 +369,7 @@ func stamp_crater(world_xy: Vector2, radius: float, depth: float, rim_height: fl
 				_rg_cache[idx * 2] = heights[idx]
 			elif rim_height > 0.001:
 				var rim_u: float = (rn - 1.0) / 0.35
-				heights[idx] = minf(180.0, heights[idx] + rim_height * sin(PI * rim_u))
+				heights[idx] = minf(180.0, heights[idx] + rim_height * (4.0 * rim_u * (1.0 - rim_u)))
 				if heights_q10.size() == grid_w * grid_d:
 					heights_q10[idx] = int(round(heights[idx] * float(Q10_SCALE)))
 				_rg_cache[idx * 2] = heights[idx]

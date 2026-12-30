@@ -2005,6 +2005,109 @@ def _run_export_map_2d(argv: list[str]) -> int:
     return 0
 
 
+def _build_export_terrain_2d_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cli.py export-terrain-2d",
+        description="Export a vsmap/1 JSON map into a portable Godot 4.4 VoxelTerrainCanvas2D (Track B) bundle.",
+    )
+    p.add_argument("map_file", type=str, help="Path to input .vsmap.json file")
+    p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
+    p.add_argument("--yaw-deg", type=float, default=None, help="Override camera yaw_deg (only when explicitly passed)")
+    p.add_argument("--pitch-deg", type=float, default=None, help="Override camera pitch_deg in [15..80]")
+    p.add_argument("--pixel-scale", type=float, default=None, help="Override camera pixel_scale in [1..8]")
+    p.add_argument("--state-json", type=str, default=None, help="Optional vst2d/1 preset JSON file")
+    p.add_argument("--godot-res-dir", type=str, default=None, help="Optional Godot res:// directory prefix")
+    p.add_argument("--scripts-res-dir", type=str, default="res://", help="Godot res:// prefix for unbundled scripts (default: res://)")
+    p.add_argument("--no-bundle-scripts", action="store_true", help="Do not copy GDScript/shader files into scripts/")
+    return p
+
+
+def _run_export_terrain_2d(argv: list[str]) -> int:
+    import math
+    from engine import tileset_exporter as engine_tileset
+
+    parser = _build_export_terrain_2d_parser()
+    args = parser.parse_args(argv)
+    mp = Path(args.map_file).expanduser().resolve()
+    if not mp.is_file():
+        print(f"[error] map file not found: {mp}", file=sys.stderr)
+        return 1
+
+    def _reject_nonfinite(token: str) -> None:
+        raise ValueError(f"Non-finite JSON constant: {token}")
+
+    state_overrides: dict[str, Any] = {}
+    try:
+        if args.state_json:
+            sp = Path(args.state_json).expanduser().resolve()
+            if not sp.is_file():
+                print(f"[error] state JSON file not found: {sp}", file=sys.stderr)
+                return 1
+            if sp.stat().st_size > engine_tileset.VST2D_MAX_STATE_BYTES:
+                print(
+                    f"[error] state JSON exceeds {engine_tileset.VST2D_MAX_STATE_BYTES} bytes cap",
+                    file=sys.stderr,
+                )
+                return 1
+            loaded_state = json.loads(sp.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+            if not isinstance(loaded_state, dict):
+                print("[error] state JSON root must be an object", file=sys.stderr)
+                return 1
+            state_overrides = dict(loaded_state)
+
+        cam_raw = state_overrides.get("camera")
+        cam_override: dict[str, Any] = dict(cam_raw) if isinstance(cam_raw, dict) else {}
+        if cam_raw is not None and not isinstance(cam_raw, dict):
+            raise ValueError("state['camera'] must be a JSON object")
+        cam_touched = False
+        if args.yaw_deg is not None:
+            if not math.isfinite(float(args.yaw_deg)):
+                raise ValueError("--yaw-deg must be finite")
+            cam_override["yaw_deg"] = float(args.yaw_deg)
+            cam_touched = True
+        if args.pitch_deg is not None:
+            p_val = float(args.pitch_deg)
+            if not math.isfinite(p_val) or not (15.0 <= p_val <= 80.0):
+                raise ValueError(f"--pitch-deg must be finite in [15.0, 80.0] (got {args.pitch_deg})")
+            cam_override["pitch_deg"] = p_val
+            cam_touched = True
+        if args.pixel_scale is not None:
+            ps_val = float(args.pixel_scale)
+            if not math.isfinite(ps_val) or not (1.0 <= ps_val <= 8.0):
+                raise ValueError(f"--pixel-scale must be finite in [1.0, 8.0] (got {args.pixel_scale})")
+            cam_override["pixel_scale"] = ps_val
+            cam_touched = True
+        if cam_touched:
+            state_overrides["camera"] = cam_override
+
+        godot_res_dir = (
+            args.godot_res_dir.strip()
+            if isinstance(args.godot_res_dir, str) and args.godot_res_dir.strip()
+            else None
+        )
+        t0 = time.perf_counter()
+        res = engine_tileset.export_vsmap_to_canvas2d_bundle(
+            map_path_or_dict=mp,
+            out_dir=args.out,
+            state_overrides=state_overrides or None,
+            bundle_scripts=not bool(args.no_bundle_scripts),
+            godot_res_dir=godot_res_dir,
+            scripts_res_dir=str(args.scripts_res_dir),
+        )
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, KeyError, TypeError) as exc:
+        print(f"[error] export-terrain-2d failed for '{mp.name}': {exc}", file=sys.stderr)
+        return 1
+
+    ms = (time.perf_counter() - t0) * 1000.0
+    meta = res["metadata"]
+    print(
+        f"[export-terrain-2d] {mp.name} ({meta['biome']}, craters={meta['crater_count']}, "
+        f"units={meta['unit_count']}, bundle_scripts={meta['bundle_scripts']}) "
+        f"-> {res['scene_path']} ({ms:.1f} ms)"
+    )
+    return 0
+
+
 def _run_build_ply(argv: list[str]) -> int:
     from engine import ply_dsl as engine_ply
 
@@ -2513,6 +2616,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_export_tileset(raw_argv[1:])
     if raw_argv and raw_argv[0] == "export-map-2d":
         return _run_export_map_2d(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "export-terrain-2d":
+        return _run_export_terrain_2d(raw_argv[1:])
     if raw_argv and raw_argv[0] == "look-round":
         return _run_look_round(raw_argv[1:])
     if raw_argv and raw_argv[0] == "export-single-html":
@@ -2574,6 +2679,7 @@ def main(argv: list[str] | None = None) -> int:
         "  export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]\n"
         "  export-tileset --biome <biome> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--angles 1|4] [--maps normal,depth,ao] [--seed 42] [--godot-res-dir <res://...>]\n"
         "  export-map-2d <map.vsmap.json> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--seed 42] [--godot-res-dir <res://...>]\n"
+        "  export-terrain-2d <map.vsmap.json> --out <dir> [--yaw-deg DEG] [--pitch-deg DEG] [--pixel-scale SCALE] [--state-json <preset.vst2d.json>] [--godot-res-dir <res://...>] [--scripts-res-dir res://] [--no-bundle-scripts]\n"
         "  look-round  <in.vsvox|spec.json> --out <dir> [--yaw 45] [--elev 42.8]\n"
         "  export-single-html <in.vsvox> --out <out.html> [--title <title>]\n"
         "  doc-route   <topic|--list> [--schema-json]\n"

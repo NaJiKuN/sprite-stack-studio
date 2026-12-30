@@ -233,7 +233,7 @@ void vertex() {
 	float uv_min_x = fract(INSTANCE_CUSTOM.x);
 	int tilt12 = int(floor(INSTANCE_CUSTOM.y));
 	float uv_min_y = fract(INSTANCE_CUSTOM.y);
-	float d_yaw = (cns_k > 0) ? float(cns_k - 32) * (6.28318530718 / 1024.0) : 0.0;
+	float d_yaw = (cns_k > 0) ? float(cns_k - 64) * (6.28318530718 / 1024.0) : 0.0;
 	vec2 cd_sd = vec2(cos(d_yaw), sin(d_yaw));
 
 	float q_w = length(MODEL_MATRIX[0].xyz);

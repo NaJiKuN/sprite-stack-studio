@@ -20,6 +20,9 @@ const BAM_MOD := 4096
 const LCM_UNITS_PER_SEC := 7200
 const FIXED_TICK_UNITS := 120 # 60 Hz authoritative fixed tick
 const MAX_TILT_BAM := 88 # 88 / 4096 * 360 = 7.734 deg <= 7.8 deg < 8.0 deg OPRT-8!
+const MAX_TILT_BAM_SQ := MAX_TILT_BAM * MAX_TILT_BAM
+const MAX_TGT_TILT_BAM := 82
+const MAX_TGT_TILT_BAM_SQ := MAX_TGT_TILT_BAM * MAX_TGT_TILT_BAM
 const TTC_LOOK_Q10 := 410 # ~0.40 s predictive avoidance lookahead
 const MAX_UNITS := 512
 const MAX_PROJECTILES := 256
@@ -1905,7 +1908,7 @@ func _step_unit_kinematics_q10(ui: int, u: Dictionary) -> void:
 	u["anim_tick"] = int(u["anim_tick"]) + 1
 
 
-## 6-line pure int64 OPRT-8 tilt spring clamping COMBINED `(slope + spring_tilt)` strictly <= +-7.8 deg (`88` BAM)!
+## Pure int64 OPRT-8 tilt spring clamping COMBINED `(slope + spring_tilt)` radially <= 88 BAM (`7.734 deg <= 7.8 deg`).
 func _step_unit_oprt8_spring_q10(u: Dictionary) -> void:
 	if int(u["domain"]) == _RtsFlowField.DOMAIN_AIR:
 		u["tilt_pitch_bam"] = 0; u["tilt_roll_bam"] = 0
@@ -1913,15 +1916,38 @@ func _step_unit_oprt8_spring_q10(u: Dictionary) -> void:
 	var slp: Vector2i = Vector2i.ZERO
 	if int(u["layer_id"]) == 0:
 		slp = flow.sample_terrain_slope_q10(int(u["x_q10"]), int(u["y_q10"]))
-	# Convert rise/8vox to BAM (`atan(dh/8192) ~= dh * 652 / 8192 ~= dh >> 4`, capped <= 82 BAM)
-	var tgt_p: int = clampi(slp.y >> 4, -82, 82)
-	var tgt_r: int = clampi(-slp.x >> 4, -82, 82)
+	# Convert rise/8vox to BAM (`atan(dh/8192) ~= dh * 652 / 8192 ~= dh >> 4`), radially clamped <= 82 BAM via ceil isqrt
+	var tgt_p: int = clampi(slp.y >> 4, -4096, 4096)
+	var tgt_r: int = clampi(-slp.x >> 4, -4096, 4096)
+	var tmag_sq: int = tgt_p * tgt_p + tgt_r * tgt_r
+	if tmag_sq > MAX_TGT_TILT_BAM_SQ:
+		var tmag: int = _RtsFlowField.isqrt_i64(tmag_sq)
+		if tmag * tmag < tmag_sq:
+			tmag += 1
+		tgt_p = (tgt_p * MAX_TGT_TILT_BAM) / tmag
+		tgt_r = (tgt_r * MAX_TGT_TILT_BAM) / tmag
 	var p: int = int(u["tilt_pitch_bam"]); var r: int = int(u["tilt_roll_bam"])
 	var vp: int = int(u["tilt_vp_q10"]); var vr: int = int(u["tilt_vr_q10"])
 	vp = (vp * 840 + ((tgt_p - p) << 10) * 180) >> 10
 	vr = (vr * 840 + ((tgt_r - r) << 10) * 180) >> 10
-	p = clampi(p + (vp >> 10), -MAX_TILT_BAM, MAX_TILT_BAM)
-	r = clampi(r + (vr >> 10), -MAX_TILT_BAM, MAX_TILT_BAM)
+	var dp: int = vp / 1024
+	var dr: int = vr / 1024
+	if dp == 0 and absi(tgt_p - p) == 1 and (tgt_p - p) * vp > 0 and absi(vp) >= 512:
+		dp = tgt_p - p
+	if dr == 0 and absi(tgt_r - r) == 1 and (tgt_r - r) * vr > 0 and absi(vr) >= 512:
+		dr = tgt_r - r
+	p += dp; r += dr
+	var mag_sq: int = p * p + r * r
+	if mag_sq > MAX_TILT_BAM_SQ:
+		var mag: int = _RtsFlowField.isqrt_i64(mag_sq)
+		if mag * mag < mag_sq:
+			mag += 1
+		p = (p * MAX_TILT_BAM) / mag
+		r = (r * MAX_TILT_BAM) / mag
+	if p == tgt_p and absi(vp) < 256:
+		vp = 0
+	if r == tgt_r and absi(vr) < 256:
+		vr = 0
 	u["tilt_pitch_bam"] = p; u["tilt_roll_bam"] = r
 	u["tilt_vp_q10"] = vp; u["tilt_vr_q10"] = vr
 
@@ -2068,13 +2094,30 @@ func _step_projectiles_q10() -> void:
 				var dvz: int = (dzm * spd_m) / d_div
 				var blend: int = clampi(int(pr["turn_blend_q10"]), 64, 512)
 				var inv_b: int = 1024 - blend
-				var nvx: int = (int(pr["vx_q10"]) * inv_b + dvx * blend) >> 10
-				var nvy: int = (int(pr["vy_q10"]) * inv_b + dvy * blend) >> 10
-				var nvz: int = (int(pr["vz_q10"]) * inv_b + dvz * blend) >> 10
-				var nmag: int = maxi(1, _RtsFlowField.isqrt_i64(nvx * nvx + nvy * nvy + nvz * nvz))
-				nvx = (nvx * spd_m) / nmag
-				nvy = (nvy * spd_m) / nmag
-				nvz = (nvz * spd_m) / nmag
+				var vx_cur: int = int(pr["vx_q10"])
+				var vy_cur: int = int(pr["vy_q10"])
+				var vz_cur: int = int(pr["vz_q10"])
+				var bvx: int = vx_cur * inv_b + dvx * blend
+				var bvy: int = vy_cur * inv_b + dvy * blend
+				var bvz: int = vz_cur * inv_b + dvz * blend
+				var dot_vd: int = vx_cur * dvx + vy_cur * dvy + vz_cur * dvz
+				var cx_vd: int = vy_cur * dvz - vz_cur * dvy
+				var cy_vd: int = vz_cur * dvx - vx_cur * dvz
+				var cz_vd: int = vx_cur * dvy - vy_cur * dvx
+				if (bvx == 0 and bvy == 0 and bvz == 0) or (dot_vd < 0 and cx_vd == 0 and cy_vd == 0 and cz_vd == 0):
+					if dvx != 0 or dvy != 0:
+						bvx += (-dvy) * blend
+						bvy += dvx * blend
+					else:
+						bvx += spd_m * blend # orthogonal lateral turn on pure vertical reversal (dx=dy=0)
+				while absi(bvx) > 1048576 or absi(bvy) > 1048576 or absi(bvz) > 1048576:
+					bvx >>= 1
+					bvy >>= 1
+					bvz >>= 1
+				var nmag: int = maxi(1, _RtsFlowField.isqrt_i64(bvx * bvx + bvy * bvy + bvz * bvz))
+				var nvx: int = (bvx * spd_m) / nmag
+				var nvy: int = (bvy * spd_m) / nmag
+				var nvz: int = (bvz * spd_m) / nmag
 				var nxm: int = xm + nvx; var nym: int = ym + nvy; var nzm: int = zm + nvz
 				pr["vx_q10"] = nvx; pr["vy_q10"] = nvy; pr["vz_q10"] = nvz
 				pr["x_q10"] = nxm; pr["y_q10"] = nym; pr["z_q10"] = nzm
@@ -2572,7 +2615,13 @@ func compute_sim_lockstep_hash() -> int:
 		h = _RtsFlowField.fnv1a_step(h, int(u.get("order_type", 0)))
 		h = _RtsFlowField.fnv1a_step(h, 1 if bool(u.get("hold_fire", false)) else 0)
 		h = _RtsFlowField.fnv1a_step(h, int(u.get("build_progress_ticks", 0)))
-		h = _RtsFlowField.fnv1a_step(h, (u.get("build_queue", []) as Array).size())
+		var bq: Array = u.get("build_queue", []) as Array
+		h = _RtsFlowField.fnv1a_step(h, bq.size())
+		for bq_item in bq:
+			var bq_bytes: PackedByteArray = str(bq_item).to_utf8_buffer()
+			h = _RtsFlowField.fnv1a_step(h, bq_bytes.size())
+			for bi in range(bq_bytes.size()):
+				h = _RtsFlowField.fnv1a_step(h, int(bq_bytes[bi]))
 		h = _RtsFlowField.fnv1a_step(h, int(u.get("cargo_i64", 0)))
 		h = _RtsFlowField.fnv1a_step(h, int(u.get("harvest_target_id", -1)))
 		h = _RtsFlowField.fnv1a_step(h, int(u.get("ability_cd_ticks", 0)))
@@ -2650,10 +2699,20 @@ func _unit_to_batch_entity(u: Dictionary, is_fire_snapshot: bool = false) -> Dic
 	var is_ally: bool = fac == 0
 	var team_col: Color = faction_db.get_faction_color(get_faction_archetype(fac), fac)
 	var yaw_rad: float = float(int(u["yaw_bam"])) * (TAU / 4096.0)
-	var pitch_rad: float = float(int(u["tilt_pitch_bam"])) * (TAU / 4096.0)
-	var roll_rad: float = float(int(u["tilt_roll_bam"])) * (TAU / 4096.0)
+	var tp_bam: int = int(u["tilt_pitch_bam"])
+	var tr_bam: int = int(u["tilt_roll_bam"])
+	var t_sq_bam: int = tp_bam * tp_bam + tr_bam * tr_bam
+	if t_sq_bam > MAX_TILT_BAM_SQ:
+		var t_mag_bam: int = _RtsFlowField.isqrt_i64(t_sq_bam)
+		if t_mag_bam * t_mag_bam < t_sq_bam:
+			t_mag_bam += 1
+		tp_bam = (tp_bam * MAX_TILT_BAM) / t_mag_bam
+		tr_bam = (tr_bam * MAX_TILT_BAM) / t_mag_bam
+	var pitch_rad: float = float(tp_bam) * (TAU / 4096.0)
+	var roll_rad: float = float(tr_bam) * (TAU / 4096.0)
 	var q_yaw := Quaternion(Vector3(0.0, 0.0, 1.0), yaw_rad)
-	var q_tilt := Quaternion(Vector3(1.0, 0.0, 0.0), pitch_rad) * Quaternion(Vector3(0.0, 1.0, 0.0), roll_rad)
+	var tilt_mag: float = sqrt(pitch_rad * pitch_rad + roll_rad * roll_rad)
+	var q_tilt: Quaternion = Quaternion(Vector3(pitch_rad / tilt_mag, roll_rad / tilt_mag, 0.0), tilt_mag) if tilt_mag >= 1e-7 else Quaternion.IDENTITY
 	var q_world: Quaternion = (q_yaw * q_tilt).normalized()
 	var aid: String = str(u["asset_id"])
 	var ent := {
