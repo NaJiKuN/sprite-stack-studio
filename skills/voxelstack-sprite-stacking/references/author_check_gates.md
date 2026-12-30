@@ -1,12 +1,12 @@
 # Closed-Loop `author-check`, `look-round` & `validate-asset` Gates
 
-Sources of truth: `cli.py`, `engine/inverse_ref.py`, `engine/ply_dsl.py`, `engine/roster_builder.py`.
+Sources of truth: `cli.py`, `engine/inverse_ref.py`, `engine/motion_qa.py`, `engine/ply_dsl.py`, `engine/roster_builder.py`, `engine/spritesheet_exporter.py`.
 
 ## 1. CLI Commands & REST Endpoints
 
 ```bash
-python3 cli.py author-check <source> [--out <dir>] [--role infantry|vehicle|aircraft|building|any] [--yaw 45.0] [--elev <deg>] [--preset armor] [--asset-id <id>] [--drop-floating]
-python3 cli.py look-round <source> --out <dir> [--yaw 45.0] [--elev <deg>] [--asset-id <id>]
+python3 cli.py author-check <source> [--out <dir>] [--role infantry|vehicle|aircraft|building|any] [--yaw 45.0] [--elev <deg>] [--preset armor] [--asset-id <id>] [--drop-floating] [--arcs <clip>] [--focus <bone|part>] [--changes]
+python3 cli.py look-round <source> --out <dir> [--yaw 45.0] [--elev <deg>] [--asset-id <id>] [--arcs <clip>] [--focus <bone|part>] [--changes]
 python3 cli.py validate-asset <vsvox_file> [--role infantry|vehicle|aircraft|building|any] [--json]
 ```
 
@@ -102,5 +102,41 @@ python3 cli.py author-check <source> --out <dir> --role any --ref <ref.png> [--c
 - Reuses `engine.mesh_voxelizer.voxelize_mesh_to_grid()` for watertight 3-axis occupancy and `engine.spritesheet_exporter.export_vsvox_to_path_a()` for Path A export (no re-implemented ray-parity).
 - **Smallest-island color priority:** sorts mesh islands descending by AABB/surface size (largest first -> smallest last) so eyes, visors, badges, and headlights always overwrite overlapping hull voxels for `rgb`, `material_id`, `emissive`, and `team_mask`.
 - Pure Python/NumPy core (`bpy` import guarded with `try/except ImportError`) supports multi-part hierarchy (`parent_id`, `attach_xyz`, `pivot_xyz`), `socket_*` / `VS_SOCKET_*` empties, and `clips[]`; verified offline by `tests/test_v162_blender_bridge.py`.
+
+## 8. Infantry Craft & Motion QA (`Modeler -> Animator -> Critic`)
+
+### Role Separation Workflow
+1. **Modeler:** Start from `extends: "infantry_humanoid"` + modular Kits (`sculpted_head` non-spherical jaw/brow/visor, `combat_helmet`, `assault_rifle`, `shoulder_pauldron`, `tactical_cloak`, `field_backpack`). Keep limbs and barrels `>= 2x2` vox and inspect proportions with `--focus head` before animating.
+2. **Animator:** Author locomotion/combat clips with `2-Bone IK` and safe AST expressions. Enable `snap_voxel_bob: true` on `idle` to eliminate fractional pixel boil. Use inverted-pendulum negative `hip_bob_z` on stride peaks (e.g. `"-0.35 * abs(sin(p))"`) so stance feet remain planted. Inspect trajectories with `--arcs walk`.
+3. **Critic:** Run `author-check` with `--role infantry` and `--changes` to verify only modified angles against `<out>/.look_round_cache/`, confirm `review.keep` features stay readable across views, and resolve every `diag_codes[]` hint.
+
+### Motion QA Metrics (`engine/motion_qa.py`)
+
+Extended rig/QA metadata is persisted additively under `<asset>.vsvox.json["motion_meta"]` (keeping `engine/vsvox.py` unchanged).
+
+| Metric / Code | Rule / Threshold | Meaning & Repair |
+| --- | --- | --- |
+| `ground_speed` | `uneven <= 0.25` (`stride_samples >= 2`) | Horizontal grounded foot speed (`vox_per_s`, `px_per_s`, `px_per_s_iso_y`, `source`: `rig_ik` or `voxel_foot_fallback`). Warns `UNEVEN_GROUND_SPEED` on asymmetric or sliding strides. |
+| `boil` | `<= 0.03` (`idle`), `<= 0.08` (general) | Interior 3-frame A-B-A flicker ratio (color tol `4/255`, excludes `emissive > 0.15`). Warns `HIGH_BOIL`; fix with `snap_voxel_bob: true`. |
+| `KEEP_FEATURE_BELOW_MIN` | `visible_px >= min_px` | `review.keep` entry (`tag`/`part`/`bone`, `min_px`, `views`, `strict`) fell below minimum visible pixels. Thicken or reposition feature. |
+| `HIDDEN_CRITICAL_FEATURE` | `projected_px > 0 && visible_px == 0` | Critical feature is completely occluded behind another part (`occluded_by`). Shift outward or adjust pose. |
+
+`review.keep` / `hidden` violations emit warnings by default and fail `author-check` `ok` (`severity: "error"`) when `"strict": true` is set inside `review`.
+
+### Token-Efficient Iteration Flags
+- `--arcs <clip>` -> writes `motion_arcs_<clip>.png` (cool-to-warm ghosted 3/4 + side frames, socket/IK/head tracks, and labeled `events`).
+- `--focus <bone|part>` -> writes `focus_<target>.png` (`6x NEAREST` padded crops across `0°/45°/90°/180°` matching tag, part, or bone).
+- `--changes` -> diffs current renders against `<out>/.look_round_cache/` and writes `changes_strip.png` (`Before | After | Diff`) for changed angles only (`is_baseline: true` on first run).
+
+### Spritesheet Event & Duration Export
+
+```bash
+python3 cli.py export-spritesheet <vsvox_file> --out <dir> [--aseprite-json | --no-aseprite-json]
+```
+
+Auto-loads `<asset>.vsvox.json["motion_meta"]` and exports `events`, `durations_ms`, and `ground_speed` across:
+- `<aid>_aseprite.json` (enabled by default; `frames[].duration` in ms, `meta.frameTags[]`, `meta.events[]`, `meta.ground_speed`)
+- Godot `<aid>_frames.tres` (relative per-frame `duration` when durations vary)
+- `<aid>_sheet.json` (`clips`, `ground_speed`, `events`, `aseprite_json`)
 
 Return to [SKILL.md](../SKILL.md).

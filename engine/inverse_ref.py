@@ -2941,6 +2941,10 @@ def render_look_round_strip(
     asset_id: str | None = None,
     ref_image_path: str | Any = None,
     color_bands: list[dict[str, Any]] | None = None,
+    arcs_clip: str | None = None,
+    focus_target: str | None = None,
+    changes_only: bool = False,
+    compiled_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render 6-pass Look-Round strip (`Albedo | Normal | Depth | Emissive | AO-Light | Final`)
     with `1x` top row + `4x NEAREST` bottom row and compute all 5 automated audit metrics.
@@ -2953,15 +2957,24 @@ def render_look_round_strip(
     out_path = Path(out_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
+    mqa_bundle: dict[str, Any] | None = compiled_bundle if isinstance(compiled_bundle, dict) else None
+    mqa_meta: dict[str, Any] | None = None
+    mqa_vsvox_path: Path | None = None
+    has_vsvox_clips_or_meta = False
+
     if isinstance(source_path_or_spec, dict):
         spec = source_path_or_spec
         source_kind = str(spec.get("schema") or "vscsg/2")
         aid = str(asset_id or spec.get("asset_id") or "csg_asset")
-        if source_kind == "vsply/1":
+        if mqa_bundle is not None:
+            bundle = mqa_bundle
+        elif source_kind == "vsply/1":
             from .ply_dsl import compile_ply_spec
             bundle = compile_ply_spec(spec, strict=True)
+            mqa_bundle = bundle
         else:
             bundle = compile_csg_spec(spec, strict=True)
+            mqa_bundle = bundle
         parts = bundle["parts"]
         can_dz = float(bundle["canonical_dz"])
         eff_elev = float(elev_deg if elev_deg is not None else bundle.get("default_elev_deg", 42.8))
@@ -2986,6 +2999,10 @@ def render_look_round_strip(
                 asset_id=asset_id or src_p.stem,
                 ref_image_path=ref_image_path,
                 color_bands=color_bands,
+                arcs_clip=arcs_clip,
+                focus_target=focus_target,
+                changes_only=changes_only,
+                compiled_bundle=mqa_bundle,
             )
         dec = decode_vsvox(src_p.read_bytes())
         source_kind = "vsvox"
@@ -2993,6 +3010,10 @@ def render_look_round_strip(
         can_dz = float(dec.get("canonical_dz", 1.0))
         eff_elev = float(elev_deg if elev_deg is not None else dec.get("default_elev_deg", 42.8))
         parts, norms_by_part = vsvox_decoded_to_compiled_parts(dec, frame_idx=0)
+        mqa_vsvox_path = src_p
+        from . import motion_qa as engine_mqa
+        mqa_meta = engine_mqa.load_vsvox_motion_meta(src_p)
+        has_vsvox_clips_or_meta = bool(dec.get("clips")) or bool(mqa_meta)
 
     sun_v = np.asarray(sun_dir_w, dtype=np.float32)
     sun_unit = sun_v / max(1e-6, float(np.linalg.norm(sun_v)))
@@ -3186,6 +3207,36 @@ def render_look_round_strip(
         mc_json_path = out_path / "multi_cue_diff.json"
         mc_json_path.write_text(json.dumps(mc_diff, indent=2) + "\n", encoding="utf-8")
         audit_data["multi_cue_diff"] = mc_diff
+
+    want_motion_qa = bool(
+        arcs_clip
+        or focus_target
+        or changes_only
+        or (
+            isinstance(mqa_bundle, dict)
+            and (mqa_bundle.get("clips") or mqa_bundle.get("review") or mqa_bundle.get("motion_meta"))
+        )
+        or has_vsvox_clips_or_meta
+    )
+    if want_motion_qa:
+        from . import motion_qa as engine_mqa
+        mqa_target = mqa_bundle if isinstance(mqa_bundle, dict) else mqa_vsvox_path
+        mqa_res = engine_mqa.run_motion_qa_bundle(
+            mqa_target,
+            out_dir=out_path,
+            yaw_deg=yaw_deg,
+            elev_deg=eff_elev,
+            arcs_clip=arcs_clip,
+            focus_target=focus_target,
+            changes_only=bool(changes_only),
+            asset_id=aid,
+            motion_meta=mqa_meta,
+        )
+        audit_data["motion_qa"] = mqa_res
+        for mw in mqa_res.get("warnings") or []:
+            mw_s = str(mw)
+            if mw_s not in warnings:
+                warnings.append(mw_s)
 
     audit_path = out_path / "look_round_audit.json"
     audit_path.write_text(json.dumps(audit_data, indent=2) + "\n", encoding="utf-8")

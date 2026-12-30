@@ -1047,6 +1047,7 @@ def _build_build_csg_parser() -> argparse.ArgumentParser:
     p.add_argument("--art-scale", type=int, default=None, help="Explicit integer pixel-art upscale factor on --ref")
     p.add_argument("--target-size", type=str, default=None, help="Optional WxDxZ target voxel size for high-res concept art")
     p.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
+    p.add_argument("--kit-dir", type=str, default=None, help="Optional root directory for resolving extends/use relative JSON files")
     p.add_argument("--drop-floating", action="store_true", help="Automatically remove disconnected floating voxel dust")
     return p
 
@@ -1066,13 +1067,14 @@ def _run_build_csg(argv: list[str]) -> int:
         print(f"[error] CSG spec not found: {spec_path}", file=sys.stderr)
         return 1
 
+    base_dir = Path(args.kit_dir).expanduser().resolve() if args.kit_dir else spec_path.parent
     t0 = time.perf_counter()
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         if not isinstance(spec, dict):
             print(f"[error] Invalid CSG spec '{spec_path.name}': expected JSON object", file=sys.stderr)
             return 1
-        val = engine_csg.csg_validate(spec)
+        val = engine_csg.csg_validate(spec, base_dir=base_dir)
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] Failed to read CSG spec '{spec_path.name}': {exc}", file=sys.stderr)
         return 1
@@ -1093,7 +1095,12 @@ def _run_build_csg(argv: list[str]) -> int:
         return 2
 
     try:
-        bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+        bundle = engine_csg.compile_csg_spec(
+            spec,
+            drop_floating=bool(args.drop_floating),
+            strict=True,
+            base_dir=base_dir,
+        )
     except (ValueError, OSError, EOFError) as exc:
         print(f"[error] CSG compile failed: {exc}", file=sys.stderr)
         return 1
@@ -1212,6 +1219,9 @@ def _run_build_csg(argv: list[str]) -> int:
     )
     vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{asset_id}.vsvox", vsvox_bytes)
     man = engine_vsvox.write_vsvox_manifest(vs_path, vsvox_bytes)
+    if bundle.get("motion_meta") or bundle.get("review") or bundle.get("clips"):
+        from engine import motion_qa as engine_mqa
+        man = engine_mqa.enrich_vsvox_manifest_with_motion_meta(vs_path, bundle)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"[build-csg] {asset_id} -> {vs_path} ({len(vsvox_bytes) / 1024.0:.2f} KB, "
@@ -1820,6 +1830,12 @@ def _build_export_spritesheet_parser() -> argparse.ArgumentParser:
     p.add_argument("--maps", type=str, default="", help="Comma-separated companion maps (normal,emissive,depth)")
     p.add_argument("--godot-res-dir", type=str, default="", help="Optional Godot res:// directory prefix for .tres ext_resource paths")
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    p.add_argument(
+        "--aseprite-json",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit standard Aseprite JSON with frame durations, tags, events, and ground_speed (default: enabled)",
+    )
     return p
 
 
@@ -1844,6 +1860,7 @@ def _run_export_spritesheet(argv: list[str]) -> int:
             maps=maps_list,
             godot_res_dir=str(args.godot_res_dir or ""),
             asset_id=args.asset_id,
+            emit_aseprite_json=bool(args.aseprite_json),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-spritesheet failed for '{vp.name}': {exc}", file=sys.stderr)
@@ -2250,6 +2267,13 @@ def _run_author_check(argv: list[str]) -> int:
     parser.add_argument("--drop-floating", action="store_true")
     parser.add_argument("--ref", type=str, default=None, help="Optional reference RGBA PNG for G5 multi-cue visual diff")
     parser.add_argument("--color-bands", type=str, default=None, help="Optional path to JSON file or inline JSON list of HSV color bands")
+    parser.add_argument("--arcs", type=str, default=None, help="Render motion_arcs_<clip>.png for the named clip")
+    parser.add_argument("--focus", type=str, default=None, help="Render 6x zoomed focus_<target>.png on a bone, part, or tag")
+    parser.add_argument(
+        "--changes",
+        action="store_true",
+        help="Compare against cached renders in --out/.look_round_cache and write changes_strip.png for changed angles only",
+    )
     args = parser.parse_args(argv)
 
     src = Path(args.source).expanduser().resolve()
@@ -2288,6 +2312,7 @@ def _run_author_check(argv: list[str]) -> int:
     ao_strength = float(preset.get("ao_strength", 0.35))
     schema_tag = "vsvox"
     build_diags: list[dict[str, Any]] = []
+    ac_bundle: dict[str, Any] | None = None
 
     try:
         if src.suffix.lower() == ".json":
@@ -2309,16 +2334,25 @@ def _run_author_check(argv: list[str]) -> int:
                 vs_path = Path(built["vsvox_path"])
                 build_diags = list(built["diagnostics"])
             else:
-                val = engine_csg.csg_validate(spec)
+                val = engine_csg.csg_validate(spec, base_dir=src.parent)
                 if not val["ok"]:
                     print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
                     return 2
-                bundle = engine_csg.compile_csg_spec(spec, drop_floating=bool(args.drop_floating), strict=True)
+                bundle = engine_csg.compile_csg_spec(
+                    spec,
+                    drop_floating=bool(args.drop_floating),
+                    strict=True,
+                    base_dir=src.parent,
+                )
+                ac_bundle = bundle
                 vs_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
                     bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
                 )
                 vs_path = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vs_bytes)
                 engine_vsvox.write_vsvox_manifest(vs_path, vs_bytes)
+                if bundle.get("motion_meta") or bundle.get("review") or bundle.get("clips"):
+                    from engine import motion_qa as engine_mqa
+                    engine_mqa.enrich_vsvox_manifest_with_motion_meta(vs_path, bundle)
         else:
             aid = _sanitize_id(args.asset_id or src.stem)
             vs_path = src
@@ -2332,6 +2366,10 @@ def _run_author_check(argv: list[str]) -> int:
             asset_id=aid,
             ref_image_path=args.ref,
             color_bands=color_bands,
+            arcs_clip=args.arcs,
+            focus_target=args.focus,
+            changes_only=bool(args.changes),
+            compiled_bundle=ac_bundle,
         )
         vr = engine_roster.validate_vsvox_file(vs_path, role=args.role)
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
@@ -2339,9 +2377,11 @@ def _run_author_check(argv: list[str]) -> int:
         return 1
     aud = lr["audit"]
     ang = aud["angle_audit"]
+    mqa = aud.get("motion_qa") if isinstance(aud.get("motion_qa"), dict) else None
     all_errs = list(vr.get("errors") or [])
     all_warns = list(aud.get("warnings") or []) + list(vr.get("warnings") or [])
-    all_diags = engine_roster.attach_repair_hints(build_diags + list(vr.get("diagnostics") or []))
+    mqa_diags = list((mqa or {}).get("diagnostics") or [])
+    all_diags = engine_roster.attach_repair_hints(build_diags + list(vr.get("diagnostics") or []) + mqa_diags)
     diag_codes: list[str] = []
     repair_hints: list[str] = []
 
@@ -2352,6 +2392,10 @@ def _run_author_check(argv: list[str]) -> int:
         if h and h not in repair_hints:
             repair_hints.append(h)
 
+    # Surface error-severity diagnostics first so strict failures are never truncated by [:4]
+    for d in all_diags:
+        if d.get("code") and str(d.get("severity", "")).lower() == "error":
+            _add_code(str(d["code"]), str(d.get("repair_hint") or ""))
     if bool(aud["baked_shadow_audit"]["warning_flagged"]):
         _add_code("BAKED_SHADOW")
     if bool(aud.get("oklab_l_span_warning")):
@@ -2364,6 +2408,13 @@ def _run_author_check(argv: list[str]) -> int:
         if d.get("code"):
             _add_code(str(d["code"]), str(d.get("repair_hint") or ""))
     ok = bool(vr.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"])
+
+    keep_audit = mqa.get("keep_audit") if isinstance(mqa, dict) else None
+    if isinstance(keep_audit, dict) and bool(keep_audit.get("strict")) and not bool(keep_audit.get("keep_ok", True)):
+        ok = False
+        fail_msg = "review.keep strict check failed"
+        if fail_msg not in all_errs:
+            all_errs.append(fail_msg)
 
     summary: dict[str, Any] = {
         "ok": ok,
@@ -2387,6 +2438,43 @@ def _run_author_check(argv: list[str]) -> int:
         "diag_codes": diag_codes[:4],
         "repair_hints": repair_hints[:3],
     }
+    if isinstance(mqa, dict) and any(
+        mqa.get(k) for k in ("ground_speed", "boil", "keep_audit", "arcs", "focus", "changes")
+    ):
+        mq_sum: dict[str, Any] = {}
+        gs_map = mqa.get("ground_speed")
+        if isinstance(gs_map, dict) and gs_map:
+            gs_vox = {
+                str(ck): round(float(cv["vox_per_s"]), 4)
+                for ck, cv in gs_map.items()
+                if isinstance(cv, dict) and "vox_per_s" in cv
+            }
+            if gs_vox:
+                mq_sum["ground_speed_vox_s"] = gs_vox
+        boil_map = mqa.get("boil")
+        if isinstance(boil_map, dict) and boil_map:
+            boil_vals = [
+                float(bv["boil_max_frame_ratio"])
+                for bv in boil_map.values()
+                if isinstance(bv, dict) and "boil_max_frame_ratio" in bv
+            ]
+            if boil_vals:
+                mq_sum["boil_max"] = round(max(boil_vals), 4)
+        if isinstance(keep_audit, dict):
+            if "keep_ok" in keep_audit:
+                mq_sum["keep_ok"] = bool(keep_audit["keep_ok"])
+            mq_sum["hidden_count"] = len(keep_audit.get("hidden_findings") or [])
+        arcs_res = mqa.get("arcs")
+        if isinstance(arcs_res, dict) and arcs_res.get("path") is not None:
+            mq_sum["arcs"] = arcs_res["path"]
+        focus_res = mqa.get("focus")
+        if isinstance(focus_res, dict) and focus_res.get("path") is not None:
+            mq_sum["focus"] = focus_res["path"]
+        changes_res = mqa.get("changes")
+        if isinstance(changes_res, dict) and changes_res.get("strip_path") is not None:
+            mq_sum["changes_strip"] = changes_res["strip_path"]
+        if mq_sum:
+            summary["motion_qa_summary"] = mq_sum
     if args.ref and isinstance(aud.get("multi_cue_diff"), dict):
         mc = aud["multi_cue_diff"]
         summary["multi_cue_summary"] = {
@@ -2416,6 +2504,13 @@ def _build_look_round_parser() -> argparse.ArgumentParser:
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
     p.add_argument("--ref", type=str, default=None, help="Optional reference RGBA PNG for G5 multi-cue visual diff")
     p.add_argument("--color-bands", type=str, default=None, help="Optional path to JSON file or inline JSON list of HSV color bands")
+    p.add_argument("--arcs", type=str, default=None, help="Render motion_arcs_<clip>.png for the named clip")
+    p.add_argument("--focus", type=str, default=None, help="Render 6x zoomed focus_<target>.png on a bone, part, or tag")
+    p.add_argument(
+        "--changes",
+        action="store_true",
+        help="Compare against cached renders in --out/.look_round_cache and write changes_strip.png for changed angles only",
+    )
     return p
 
 
@@ -2454,14 +2549,38 @@ def _run_look_round(argv: list[str]) -> int:
             return 1
     t0 = time.perf_counter()
     try:
+        lr_source: Path | dict[str, Any] = src
+        lr_asset_id: str | None = args.asset_id
+        lr_bundle: dict[str, Any] | None = None
+        if src.suffix.lower() == ".json":
+            spec_raw = json.loads(src.read_text(encoding="utf-8"))
+            if isinstance(spec_raw, dict) and str(spec_raw.get("schema") or "") != "vsply/1":
+                from engine import csg_voxel as engine_csg
+                val = engine_csg.csg_validate(spec_raw, base_dir=src.parent)
+                if not val["ok"]:
+                    print(f"[error] Invalid CSG spec ({len(val['errors'])} errors):", file=sys.stderr)
+                    for e in val["errors"]:
+                        print(f"  - {e}", file=sys.stderr)
+                    return 2
+                lr_bundle = engine_csg.compile_csg_spec(spec_raw, strict=True, base_dir=src.parent)
+                lr_source = {
+                    "schema": str(spec_raw.get("schema") or "vscsg/2"),
+                    "asset_id": str(lr_bundle.get("asset_id") or src.stem),
+                }
+                if lr_asset_id is None:
+                    lr_asset_id = str(lr_bundle.get("asset_id") or src.stem)
         res = engine_inv.render_look_round_strip(
-            src,
+            lr_source,
             args.out,
             yaw_deg=float(args.yaw),
             elev_deg=args.elev,
-            asset_id=args.asset_id,
+            asset_id=lr_asset_id,
             ref_image_path=args.ref,
             color_bands=color_bands,
+            arcs_clip=args.arcs,
+            focus_target=args.focus,
+            changes_only=bool(args.changes),
+            compiled_bundle=lr_bundle,
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] look-round failed for '{src.name}': {exc}", file=sys.stderr)
