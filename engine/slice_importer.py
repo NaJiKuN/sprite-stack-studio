@@ -433,7 +433,11 @@ def _import_path_a_metadata_dir(
         piv_xy = p.get("pivot_xy", [sw * 0.5, sh * 0.5])
         piv_z = float(p.get("pivot_z_local", 0.0) or 0.0)
         att_xy = p.get("attach_offset_xy", [0.0, 0.0])
-        attach_z = world_pivot_z[i] - (world_pivot_z[parent_idx] if parent_idx >= 0 else 0.0)
+        attach_z = (
+            float(p["attach_z_phys"])
+            if p.get("attach_z_phys") is not None
+            else (world_pivot_z[i] - (world_pivot_z[parent_idx] if parent_idx >= 0 else 0.0))
+        )
         z_off_phys = float(p.get("z_offset", 0.0) or 0.0) * can_dz
 
         f0 = built_frames[0]

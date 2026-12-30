@@ -966,19 +966,20 @@ def _run_install_sdk(argv: list[str]) -> int:
                         shutil.copy2(mf, maps_dst / mf.name)
                         copied.append(f"../rts_template/maps/{mf.name}")
 
-        tpl2d_src = repo_godot_dir / "template_2d"
-        if tpl2d_src.is_dir():
-            tpl2d_dst = game_root / "template_2d"
-            if args.clean and tpl2d_dst.exists():
-                shutil.rmtree(tpl2d_dst)
-            tpl2d_dst.mkdir(parents=True, exist_ok=True)
-            for tf in sorted(tpl2d_src.rglob("*")):
-                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn", ".json", ".png"}:
-                    rel_t = tf.relative_to(tpl2d_src)
-                    dst_t = tpl2d_dst / rel_t
-                    dst_t.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(tf, dst_t)
-                    copied.append(f"../template_2d/{str(rel_t).replace(chr(92), '/')}")
+        if with_2d_template:
+            tpl2d_src = repo_godot_dir / "template_2d"
+            if tpl2d_src.is_dir():
+                tpl2d_dst = game_root / "template_2d"
+                if args.clean and tpl2d_dst.exists():
+                    shutil.rmtree(tpl2d_dst)
+                tpl2d_dst.mkdir(parents=True, exist_ok=True)
+                for tf in sorted(tpl2d_src.rglob("*")):
+                    if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn", ".json", ".png"}:
+                        rel_t = tf.relative_to(tpl2d_src)
+                        dst_t = tpl2d_dst / rel_t
+                        dst_t.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(tf, dst_t)
+                        copied.append(f"../template_2d/{str(rel_t).replace(chr(92), '/')}")
 
         proj_file = game_root / "project.godot"
         if not proj_file.exists():

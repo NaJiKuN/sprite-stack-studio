@@ -790,5 +790,128 @@ console.log("TRACK_B_EDITOR_PROBE_OK");
         self.assertIn("syncMapActive()", tab_click_m.group(0))
 
 
+class TestV160Pillar6Regressions(unittest.TestCase):
+    def test_01_path_a_roundtrip_preserves_fractional_attach_z_phys_and_look_round(self) -> None:
+        import numpy as np
+        from PIL import Image
+        from engine import inverse_ref, slice_importer, spritesheet_exporter, vsvox
+
+        src_vsvox = REPO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets" / "mech_walker.vsvox"
+        self.assertTrue(src_vsvox.is_file(), f"Missing fixture: {src_vsvox}")
+        orig_dec = vsvox.decode_vsvox(src_vsvox.read_bytes())
+        orig_az = {str(p["id"]): float((p.get("attach_xyz") or (0.0, 0.0, 0.0))[2]) for p in orig_dec["parts"]}
+        self.assertEqual(orig_az.get("mech-torso"), 12.5)
+        self.assertEqual(orig_az.get("mech-gun-0"), 5.0)
+
+        with tempfile.TemporaryDirectory(prefix="v160_p6_pa_") as tmp:
+            tmp_p = pathlib.Path(tmp)
+            pa_dir = tmp_p / "pa"
+            meta = spritesheet_exporter.export_vsvox_to_path_a(
+                src_vsvox,
+                pa_dir,
+                asset_id="mech_walker",
+                scale2x_sizes=[2.0],
+            )
+            pa_az = {str(p["id"]): p.get("attach_z_phys") for p in meta["parts"]}
+            self.assertEqual(pa_az.get("mech-torso"), 12.5)
+            self.assertEqual(pa_az.get("mech-gun-0"), 5.0)
+
+            s2_meta_path = pa_dir / "sizes" / "mech_walker@2x" / "metadata.json"
+            self.assertTrue(s2_meta_path.is_file())
+            s2_meta = json.loads(s2_meta_path.read_text(encoding="utf-8"))
+            s2_az = {str(p["id"]): p.get("attach_z_phys") for p in s2_meta["parts"]}
+            self.assertEqual(s2_az.get("mech-torso"), 12.5)
+            self.assertEqual(s2_az.get("mech-gun-0"), 5.0)
+
+            re_bytes, _re_info = slice_importer.import_slices_to_vsvox(pa_dir, asset_id="mech_walker")
+            re_vsvox = tmp_p / "mech_walker_re.vsvox"
+            re_vsvox.write_bytes(re_bytes)
+            re_dec = vsvox.decode_vsvox(re_bytes)
+            re_az = {str(p["id"]): float((p.get("attach_xyz") or (0.0, 0.0, 0.0))[2]) for p in re_dec["parts"]}
+            self.assertEqual(re_az, orig_az)
+
+            lr_orig_dir = tmp_p / "lr_orig"
+            lr_re_dir = tmp_p / "lr_re"
+            inverse_ref.render_look_round_strip(src_vsvox, lr_orig_dir, asset_id="mech_walker")
+            inverse_ref.render_look_round_strip(re_vsvox, lr_re_dir, asset_id="mech_walker")
+            arr_orig = np.asarray(Image.open(lr_orig_dir / "look_round_strip.png").convert("RGBA"), dtype=np.int16)
+            arr_re = np.asarray(Image.open(lr_re_dir / "look_round_strip.png").convert("RGBA"), dtype=np.int16)
+            self.assertEqual(arr_orig.shape, arr_re.shape)
+            max_diff = int(np.max(np.abs(arr_orig - arr_re)))
+            self.assertEqual(max_diff, 0, f"Look-round max pixel diff expected 0, got {max_diff}")
+
+    def test_02_install_sdk_with_template_clean_preserves_template_2d(self) -> None:
+        import cli
+
+        cli_src = (REPO_ROOT / "cli.py").read_text(encoding="utf-8")
+        dispatched = re.findall(r'if raw_argv and raw_argv\[0\] == "([^"]+)":', cli_src)
+        self.assertEqual(len(dispatched), 22, f"Expected 22 CLI subcommands, got {len(dispatched)}")
+
+        with tempfile.TemporaryDirectory(prefix="v160_p6_sdk_") as tmp:
+            game_root = pathlib.Path(tmp) / "game"
+            user_tpl2d = game_root / "template_2d"
+            user_tpl2d.mkdir(parents=True, exist_ok=True)
+            sentinel = user_tpl2d / "custom.txt"
+            sentinel.write_text("keep-me\n", encoding="utf-8")
+            sdk_out = game_root / "addons" / "voxel_path_b"
+
+            rc_rts = cli.main(["install-sdk", "--out", str(sdk_out), "--with-template", "--clean"])
+            self.assertEqual(rc_rts, 0)
+            self.assertTrue((game_root / "rts_template" / "RtsStarterScene.tscn").is_file())
+            self.assertTrue(sentinel.is_file(), "--with-template --clean must preserve user template_2d/custom.txt")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me\n")
+            self.assertFalse(
+                (user_tpl2d / "Game2DStarterScene.tscn").exists(),
+                "--with-template --clean must not install template_2d/ without --with-2d-template",
+            )
+
+            rc_both = cli.main(
+                ["install-sdk", "--out", str(sdk_out), "--with-template", "--with-2d-template", "--clean"]
+            )
+            self.assertEqual(rc_both, 0)
+            self.assertTrue((game_root / "rts_template" / "RtsStarterScene.tscn").is_file())
+            self.assertTrue((user_tpl2d / "Game2DStarterScene.tscn").is_file())
+            self.assertFalse(sentinel.exists(), "--with-2d-template --clean should replace template_2d/")
+
+    def test_03_tab_map_roster_imports_and_calls_vst2d_validators(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required for JS contract verification")
+        roster_js = FRONTEND_DIR / "modules" / "tab_map_roster.js"
+        self.assertTrue(roster_js.is_file())
+
+        chk = subprocess.run([str(node_bin), "--check", str(roster_js)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        src = roster_js.read_text(encoding="utf-8")
+        imp_m = re.search(
+            r'import\s*\{([\s\S]*?)\}\s*from\s*"\./track_b_editor_gl\.js\?v=279";',
+            src,
+        )
+        self.assertIsNotNone(imp_m, "Missing import from ./track_b_editor_gl.js?v=279")
+        imp_block = imp_m.group(1)
+        self.assertIn("validateUnitEntry", imp_block)
+        self.assertIn("validateCraterEntry", imp_block)
+        self.assertRegex(src, r"\bvalidateUnitEntry\s*\(")
+        self.assertRegex(src, r"\bvalidateCraterEntry\s*\(")
+
+        module_url = TRACK_B_EDITOR_JS.resolve().as_uri()
+        probe = f"""
+import assert from "node:assert/strict";
+const mod = await import({json.dumps(module_url)});
+assert.equal(mod.validateUnitEntry({{ name: "malformed_unit" }}).ok, false);
+assert.equal(mod.validateCraterEntry({{ name: "malformed_crater" }}).ok, false);
+console.log("ROSTER_VALIDATORS_OK");
+"""
+        proc = subprocess.run(
+            [str(node_bin), "--input-type=module", "-e", probe],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ROSTER_VALIDATORS_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
