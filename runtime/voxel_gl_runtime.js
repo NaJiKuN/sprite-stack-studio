@@ -29,6 +29,62 @@ import { buildOklabPaletteLut32, computeShadowThrowVector, evaluateRecoilCurve }
 export const HEIGHT_QUANT_STEP = 0.125;
 export const DEFAULT_Z_SHADOW_MAX = 256.0;
 export const MAX_SHADOW_OVERSCAN_PX = 128;
+const D24_MAX = 16777215.0;
+
+function _fnv1a32(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * Deterministic order-independent D24 depth-bucket slot in `[0, totalSlots - 1]`.
+ */
+export function computeStableDepthSlot(entityKey, partKey, totalSlots = 64) {
+  const slots = Math.max(1, Math.min(256, Math.round(Number(totalSlots) || 1)));
+  if (slots <= 1) return 0;
+  return _fnv1a32(`${String(entityKey ?? "")}|${String(partKey ?? "")}`) % slots;
+}
+
+/**
+ * Deterministic order-independent entityId in `[1, 254]` (255 reserved for selected).
+ */
+export function computeStableEntityId(entityKey) {
+  return (_fnv1a32(String(entityKey ?? "")) % 254) + 1;
+}
+
+/**
+ * Exact JS parity helper matching GLSL `applyDepthBucket(rawDepth, slot, totalSlots)`.
+ */
+export function computeD24BucketDepth(rawDepth, slot, totalSlots = 64) {
+  const d = Math.max(0, Math.min(1, Number(rawDepth) || 0));
+  const slots = Math.max(1, Math.min(256, Math.round(Number(totalSlots) || 1)));
+  if (slots <= 1) return d;
+  const k = Math.max(0, Math.min(slots - 1, Math.round(Number(slot) || 0)));
+  const bucketCount = Math.max(1, Math.floor(D24_MAX / slots));
+  const b = Math.floor(d * (bucketCount - 1) + 0.5);
+  return Math.max(0, Math.min(1, (b * slots + k) / D24_MAX));
+}
+
+/**
+ * Resolve view mode string or integer to shader uniform int `0..4`.
+ * `0=final, 1=sprite_stack, 2=normals, 3=volume_ao, 4=wipe`
+ */
+export function resolveViewModeInt(mode) {
+  if (typeof mode === "number" && Number.isFinite(mode)) {
+    const n = Math.round(mode);
+    return n >= 0 && n <= 4 ? n : 0;
+  }
+  const s = String(mode ?? "final").trim().toLowerCase().replace(/-/g, "_");
+  if (s === "sprite_stack" || s === "stack") return 1;
+  if (s === "normals" || s === "normal") return 2;
+  if (s === "volume_ao" || s === "ao") return 3;
+  if (s === "wipe" || s === "diagonal_wipe") return 4;
+  return 0;
+}
 
 // ---------------------------------------------------------------------------
 // 1. Pure 6-DOF Quaternion & Hierarchy Math (Gate 4.1 — Node-testable)
@@ -1574,7 +1630,12 @@ export class VoxelGLRenderer {
     const entities = scene.entities || [];
     const viewHalfW = artW * 0.5;
     const viewHalfH = artH * 0.5;
-    const forceRayMarch = Boolean(opts.forceRayMarch);
+    const viewModeInt = resolveViewModeInt(opts.viewMode);
+    const stackGap = Math.max(0, Math.min(0.75, Number(opts.stackGap ?? 0.38)));
+    const wipeOffset = Number.isFinite(Number(opts.wipeOffset)) ? Number(opts.wipeOffset) : 0.0;
+    const depthBuckets = Boolean(opts.depthBuckets);
+    const depthSlots = depthBuckets ? Math.max(2, Math.min(256, Math.round(Number(opts.depthSlots ?? 64)) || 64)) : 1;
+    const forceRayMarch = Boolean(opts.forceRayMarch) || viewModeInt !== 0;
 
     for (let ei = 0; ei < entities.length; ei++) {
       const ent = entities[ei];
@@ -1610,7 +1671,9 @@ export class VoxelGLRenderer {
 
       if (skipModels) continue;
 
-      const entityId = ent.selected ? 255 : ((ei % 254) + 1);
+      const entityId = ent.selected
+        ? 255
+        : (depthBuckets ? computeStableEntityId(ent.id ?? ent.assetId) : ((ei % 254) + 1));
       const hier = resolveHierarchy6DOF(upAsset.asset, ent);
       const useTeam = ent.useTeam ? 1.0 : 0.0;
       const cutawayZ = ent.cutawayZ != null ? Number(ent.cutawayZ) : -1;
@@ -1783,6 +1846,9 @@ export class VoxelGLRenderer {
         }
 
         const instKey = `${ent.id ?? ei}|${upPart.part.id}`;
+        const stableSlot = depthBuckets
+          ? computeStableDepthSlot(ent.id ?? ent.assetId, upPart.part.id, depthSlots)
+          : 0;
         const hb = this.handback.step(instKey, {
           dtSec,
           camTurning: forceRayMarch || camTurning,
@@ -1808,7 +1874,7 @@ export class VoxelGLRenderer {
             slot.x * invP, slot.y * invP, slot.cellW * invP, slot.cellH * invP,
             node.worldPos[0], node.worldPos[1], node.worldPos[2], slot.zMinPhys * sc,
             teamRgb[0], teamRgb[1], teamRgb[2], useTeam,
-            entityId, slot.centerOffsetX * sc, slot.centerOffsetY * sc, 0
+            entityId, slot.centerOffsetX * sc, slot.centerOffsetY * sc, stableSlot
           );
         } else {
           if (hb.mode === PART_MODE_HANDBACK_SLEW) tel.partsHandbackSlew += 1;
@@ -1823,7 +1889,7 @@ export class VoxelGLRenderer {
           bucket.insts.push(
             node.worldPos[0], node.worldPos[1], node.worldPos[2], sc,
             hb.renderQuat[0], hb.renderQuat[1], hb.renderQuat[2], hb.renderQuat[3],
-            entityId, cutawayActive ? cutawayZ : -1, restackSpacing, (pFrameIdx | 0) + Math.min(0.999, Math.max(0.0, hb.ease)),
+            entityId + stableSlot * 256.0, cutawayActive ? cutawayZ : -1, restackSpacing, (pFrameIdx | 0) + Math.min(0.999, Math.max(0.0, hb.ease)),
             teamRgb[0], teamRgb[1], teamRgb[2], useTeam
           );
         }
@@ -1928,6 +1994,7 @@ export class VoxelGLRenderer {
       gl.useProgram(ip);
       gl.uniform2f(gl.getUniformLocation(ip, "uArtHalfSize"), viewHalfW, viewHalfH);
       this._setSharedLightingUniforms(ip, frameLightState);
+      gl.uniform1i(gl.getUniformLocation(ip, "uDepthSlots"), depthSlots);
 
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this._shadowFbo.tex);
@@ -1962,6 +2029,10 @@ export class VoxelGLRenderer {
       gl.uniform2f(gl.getUniformLocation(rp, "uArtHalfSize"), viewHalfW, viewHalfH);
       gl.uniform2f(gl.getUniformLocation(rp, "uArtSize"), artW, artH);
       this._setSharedLightingUniforms(rp, frameLightState);
+      gl.uniform1i(gl.getUniformLocation(rp, "uDepthSlots"), depthSlots);
+      gl.uniform1i(gl.getUniformLocation(rp, "uViewMode"), viewModeInt);
+      gl.uniform1f(gl.getUniformLocation(rp, "uStackGap"), stackGap);
+      gl.uniform1f(gl.getUniformLocation(rp, "uWipeOffset"), wipeOffset);
 
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this._shadowFbo.tex);
@@ -2017,6 +2088,9 @@ export class VoxelGLRenderer {
       gl.uniform1i(gl.getUniformLocation(op, "uOutlineMode"), skipModels ? 0 : Number(opts.outlineMode ?? 1));
       gl.uniform4fv(gl.getUniformLocation(op, "uOutlineColor"), opts.outlineColor || [0.043, 0.055, 0.078, 0.92]);
       gl.uniform4fv(gl.getUniformLocation(op, "uSelectOutlineColor"), [0.18, 0.91, 0.42, 1.0]);
+      gl.uniform1i(gl.getUniformLocation(op, "uViewMode"), viewModeInt);
+      gl.uniform1f(gl.getUniformLocation(op, "uWipeOffset"), wipeOffset);
+      gl.uniform2f(gl.getUniformLocation(op, "uArtSize"), artW, artH);
       gl.bindVertexArray(this._vaos.empty);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       tel.drawCallsPost += 1;
@@ -2090,6 +2164,9 @@ export class VoxelGLRenderer {
       gl.uniform1i(gl.getUniformLocation(cp, "uEntityIdTex"), 4);
       gl.uniform1f(gl.getUniformLocation(cp, "uBloomStrength"), bloomStrength);
       gl.uniform1i(gl.getUniformLocation(cp, "uInspectMode"), Number(opts.inspectMode ?? 0));
+      gl.uniform1i(gl.getUniformLocation(cp, "uViewMode"), viewModeInt);
+      gl.uniform1f(gl.getUniformLocation(cp, "uWipeOffset"), wipeOffset);
+      gl.uniform2f(gl.getUniformLocation(cp, "uArtSize"), artW, artH);
       gl.bindVertexArray(this._vaos.empty);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.bindVertexArray(null);

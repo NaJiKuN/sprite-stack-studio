@@ -122,14 +122,25 @@ uniform usampler2D uEntityIdTex;
 uniform int uOutlineMode; // 0=off, 1=4n, 2=8n
 uniform vec4 uOutlineColor;
 uniform vec4 uSelectOutlineColor;
+uniform int uViewMode;
+uniform float uWipeOffset;
+uniform vec2 uArtSize;
 
 void main() {
     ivec2 sz = textureSize(uSceneColor, 0);
     ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), sz - ivec2(1));
     vec4 base = texelFetch(uSceneColor, px, 0);
-    if (uOutlineMode <= 0) {
+    if (uOutlineMode <= 0 || uViewMode == 1 || uViewMode == 2 || uViewMode == 3) {
         oColor = base;
         return;
+    }
+    if (uViewMode == 4) {
+        vec2 artUv = gl_FragCoord.xy / max(vec2(1.0), uArtSize);
+        float diag = fract(artUv.x * 0.75 + (1.0 - artUv.y) * 0.25 + uWipeOffset);
+        if (diag >= 0.25) {
+            oColor = base;
+            return;
+        }
     }
 
     uint myId = texelFetch(uEntityIdTex, px, 0).r;
@@ -209,6 +220,9 @@ uniform sampler2D uDepthTex;      // Debug inspector
 uniform usampler2D uEntityIdTex;  // Debug inspector
 uniform float uBloomStrength;
 uniform int uInspectMode; // 0=final, 1=shadow_rg, 2=depth, 3=entity_id
+uniform int uViewMode;
+uniform float uWipeOffset;
+uniform vec2 uArtSize;
 
 void main() {
     if (uInspectMode == 1) {
@@ -234,6 +248,27 @@ void main() {
     }
 
     vec3 art = texture(uArtColorTex, vUv).rgb;
-    vec3 bloom = texture(uBloomTex, vUv).rgb * uBloomStrength;
+    float effBloom = (uViewMode == 2 || uViewMode == 3) ? 0.0 : uBloomStrength;
+    if (uViewMode == 4) {
+        vec2 safeArt = max(vec2(1.0), uArtSize);
+        vec2 artPx = floor(vUv * safeArt);
+        vec2 artUv = (artPx + 0.5) / safeArt;
+        float diag = fract(artUv.x * 0.75 + (1.0 - artUv.y) * 0.25 + uWipeOffset);
+        if (diag >= 0.50) {
+            effBloom = 0.0;
+        }
+        vec2 artUvNextX = (artPx + vec2(1.5, 0.5)) / safeArt;
+        vec2 artUvNextY = (artPx + vec2(0.5, 1.5)) / safeArt;
+        float dX = fract(artUvNextX.x * 0.75 + (1.0 - artUvNextX.y) * 0.25 + uWipeOffset);
+        float dY = fract(artUvNextY.x * 0.75 + (1.0 - artUvNextY.y) * 0.25 + uWipeOffset);
+        int b0 = int(floor(diag * 4.0));
+        int bX = int(floor(dX * 4.0));
+        int bY = int(floor(dY * 4.0));
+        if (b0 != bX || b0 != bY) {
+            oColor = vec4(0.95, 0.97, 1.0, 1.0);
+            return;
+        }
+    }
+    vec3 bloom = texture(uBloomTex, vUv).rgb * effBloom;
     oColor = vec4(clamp(art + bloom, 0.0, 1.0), 1.0);
 }

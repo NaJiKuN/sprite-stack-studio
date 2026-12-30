@@ -2248,12 +2248,39 @@ def _run_author_check(argv: list[str]) -> int:
     parser.add_argument("--preset", type=str, default="armor")
     parser.add_argument("--asset-id", type=str, default=None)
     parser.add_argument("--drop-floating", action="store_true")
+    parser.add_argument("--ref", type=str, default=None, help="Optional reference RGBA PNG for G5 multi-cue visual diff")
+    parser.add_argument("--color-bands", type=str, default=None, help="Optional path to JSON file or inline JSON list of HSV color bands")
     args = parser.parse_args(argv)
 
     src = Path(args.source).expanduser().resolve()
     if not src.is_file():
         print(json.dumps({"ok": False, "error": f"Source not found: {src}"}, indent=2))
         return 1
+
+    color_bands: list[dict[str, Any]] | None = None
+    if args.color_bands is not None:
+        try:
+            cb_raw = str(args.color_bands).strip()
+            if not cb_raw:
+                raise ValueError("--color-bands cannot be empty")
+            if cb_raw.startswith("["):
+                parsed_cb = json.loads(cb_raw)
+            else:
+                cb_path = Path(cb_raw).expanduser()
+                try:
+                    is_cb_file = cb_path.is_file()
+                except OSError:
+                    is_cb_file = False
+                if is_cb_file:
+                    parsed_cb = json.loads(cb_path.read_text(encoding="utf-8"))
+                else:
+                    parsed_cb = json.loads(cb_raw)
+            if not isinstance(parsed_cb, list) or not all(isinstance(x, dict) for x in parsed_cb):
+                raise ValueError("--color-bands must be a JSON list of band objects")
+            color_bands = parsed_cb
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": f"Invalid --color-bands: {exc}"}, indent=2))
+            return 1
 
     out_dir = Path(args.out).expanduser().resolve() if args.out else Path(tempfile.mkdtemp(prefix="vs_author_check_"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2298,7 +2325,13 @@ def _run_author_check(argv: list[str]) -> int:
 
         # Pass built .vsvox path so look-round evaluates `vsvox_ndotl`
         lr = engine_inv.render_look_round_strip(
-            str(vs_path), out_dir, yaw_deg=float(args.yaw), elev_deg=args.elev, asset_id=aid,
+            str(vs_path),
+            out_dir,
+            yaw_deg=float(args.yaw),
+            elev_deg=args.elev,
+            asset_id=aid,
+            ref_image_path=args.ref,
+            color_bands=color_bands,
         )
         vr = engine_roster.validate_vsvox_file(vs_path, role=args.role)
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
@@ -2332,7 +2365,7 @@ def _run_author_check(argv: list[str]) -> int:
             _add_code(str(d["code"]), str(d.get("repair_hint") or ""))
     ok = bool(vr.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"])
 
-    summary = {
+    summary: dict[str, Any] = {
         "ok": ok,
         "asset_id": aid,
         "schema": schema_tag,
@@ -2354,7 +2387,20 @@ def _run_author_check(argv: list[str]) -> int:
         "diag_codes": diag_codes[:4],
         "repair_hints": repair_hints[:3],
     }
-    print(json.dumps(summary, indent=2))
+    if args.ref and isinstance(aud.get("multi_cue_diff"), dict):
+        mc = aud["multi_cue_diff"]
+        summary["multi_cue_summary"] = {
+            "silhouette_iou": mc["silhouette_iou"],
+            "internal_sobel_f1": mc["internal_sobel_f1"],
+            "baseline_f1": mc["baseline_f1"],
+            "hull_only_iou": mc["hull_only_iou"],
+            "max_hsv_shift": mc["max_hsv_centroid_shift"],
+            "panel_path": mc.get("panel_path"),
+        }
+    out_json = json.dumps(summary, indent=2)
+    if len(out_json.splitlines()) > 40:
+        out_json = json.dumps(summary)
+    print(out_json)
     return 0 if ok else 1
 
 
@@ -2368,6 +2414,8 @@ def _build_look_round_parser() -> argparse.ArgumentParser:
     p.add_argument("--yaw", type=float, default=45.0, help="Camera yaw degrees (default: 45.0)")
     p.add_argument("--elev", type=float, default=None, help="Camera elevation degrees (default: from asset or 42.8)")
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    p.add_argument("--ref", type=str, default=None, help="Optional reference RGBA PNG for G5 multi-cue visual diff")
+    p.add_argument("--color-bands", type=str, default=None, help="Optional path to JSON file or inline JSON list of HSV color bands")
     return p
 
 
@@ -2380,6 +2428,30 @@ def _run_look_round(argv: list[str]) -> int:
     if not src.is_file():
         print(f"[error] Source file not found: {src}", file=sys.stderr)
         return 1
+    color_bands: list[dict[str, Any]] | None = None
+    if args.color_bands is not None:
+        try:
+            cb_raw = str(args.color_bands).strip()
+            if not cb_raw:
+                raise ValueError("--color-bands cannot be empty")
+            if cb_raw.startswith("["):
+                parsed_cb = json.loads(cb_raw)
+            else:
+                cb_path = Path(cb_raw).expanduser()
+                try:
+                    is_cb_file = cb_path.is_file()
+                except OSError:
+                    is_cb_file = False
+                if is_cb_file:
+                    parsed_cb = json.loads(cb_path.read_text(encoding="utf-8"))
+                else:
+                    parsed_cb = json.loads(cb_raw)
+            if not isinstance(parsed_cb, list) or not all(isinstance(x, dict) for x in parsed_cb):
+                raise ValueError("--color-bands must be a JSON list of band objects")
+            color_bands = parsed_cb
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
+            print(f"[error] Invalid --color-bands: {exc}", file=sys.stderr)
+            return 1
     t0 = time.perf_counter()
     try:
         res = engine_inv.render_look_round_strip(
@@ -2388,6 +2460,8 @@ def _run_look_round(argv: list[str]) -> int:
             yaw_deg=float(args.yaw),
             elev_deg=args.elev,
             asset_id=args.asset_id,
+            ref_image_path=args.ref,
+            color_bands=color_bands,
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] look-round failed for '{src.name}': {exc}", file=sys.stderr)
@@ -2395,10 +2469,18 @@ def _run_look_round(argv: list[str]) -> int:
     ms = (time.perf_counter() - t0) * 1000.0
     aud = res["audit"]
     ang = aud["angle_audit"]
+    extra = ""
+    if isinstance(aud.get("multi_cue_diff"), dict):
+        mc = aud["multi_cue_diff"]
+        extra = (
+            f", iou={mc['silhouette_iou']:.3f}, sobel_f1={mc['internal_sobel_f1']:.3f}, "
+            f"base_f1={mc['baseline_f1']:.3f}, hull={mc['hull_only_iou']:.3f}, "
+            f"hsv_shift={mc['max_hsv_centroid_shift']:.3f}"
+        )
     print(
         f"[look-round] {res['asset_id']} -> {res['strip_path']} "
         f"(L_span={aud['oklab_l_span']:.3f}, flat={aud['flat_cutout_mass_ratio']:.3f}, "
-        f"gap28={ang['low_angle_gap_ratio_28deg']:.3f}, sub_draws={ang['recommended_sub_draws']}, {ms:.1f} ms)"
+        f"gap28={ang['low_angle_gap_ratio_28deg']:.3f}, sub_draws={ang['recommended_sub_draws']}{extra}, {ms:.1f} ms)"
     )
     return 0
 
@@ -2413,6 +2495,12 @@ def _build_export_single_html_parser() -> argparse.ArgumentParser:
     p.add_argument("--title", type=str, default=None, help="Optional viewer HTML title")
     p.add_argument("--mode", choices=["webgl2", "canvas2d"], default="webgl2", help="Viewer runtime mode (default: webgl2)")
     p.add_argument("--steps", type=int, default=48, help="Quantized turntable yaw steps for canvas2d mode (default: 48)")
+    p.add_argument(
+        "--view-mode",
+        choices=["final", "sprite_stack", "normals", "volume_ao", "wipe"],
+        default="final",
+        help="Initial view mode for standalone HTML viewer (default: final)",
+    )
     return p
 
 
@@ -2436,6 +2524,7 @@ def _run_export_single_html(argv: list[str]) -> int:
             title=args.title,
             mode=str(args.mode),
             turntable_steps=int(args.steps),
+            view_mode=str(args.view_mode),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-single-html failed for '{vp.name}': {exc}", file=sys.stderr)

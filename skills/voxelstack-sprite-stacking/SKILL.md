@@ -85,7 +85,7 @@ Core audit gates & structural rig diagnostics (`diagnostics[]`):
 
 - [vscsg2_reference.md](./references/vscsg2_reference.md) — `BODY_PLANS`, `ops[]`, `smooth_blend`, `kitbash_*` macros, `material_id 0..15`, `clips[]`, `bones`, `socket_deltas`.
 - [vsply1_reference.md](./references/vsply1_reference.md) — `vsply/1` schema, 7 slice ops, `anchor_pins`, `solid_interior`, bounds & safety guards.
-- [author_check_gates.md](./references/author_check_gates.md) — `author-check` JSON contract, `look-round` metrics, role budgets, diagnostic codes & repair hints.
+- [author_check_gates.md](./references/author_check_gates.md) — `author-check` JSON contract, `look-round` metrics, `G5 Multi-Cue Visual Diff` (`--ref`), convex-staircase `AO` guard, `3-View Turnaround` pitfalls, Blender bridge (`adapters/blender/export_vsvox_from_blender.py`), role budgets, diagnostic codes & repair hints.
 
 ## 6. Targeted Doc / Schema Router
 
