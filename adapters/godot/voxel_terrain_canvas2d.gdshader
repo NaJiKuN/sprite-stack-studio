@@ -37,6 +37,11 @@ uniform float hue_shift_strength = 0.34;
 uniform float time_sec = 0.0;
 uniform bool animate_water = true;
 
+// v1.6.0 U1: Unified Dynamic Point Lights (shared contract across terrain & units)
+uniform int u_point_light_count = 0; // 0..16
+uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
+uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
+
 // Biome palette
 uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);          // Primary ground
 uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);          // Secondary ground
@@ -118,6 +123,36 @@ float quantize_light_scalar(float v, int bands, float dither) {
 	}
 	float bf = float(bands);
 	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+vec3 eval_unified_point_lights(vec3 world_pos, vec3 n_world, int bands, float dither) {
+	int cnt = clamp(u_point_light_count, 0, 16);
+	if (cnt <= 0) {
+		return vec3(0.0);
+	}
+	vec3 acc = vec3(0.0);
+	for (int i = 0; i < 16; i++) {
+		if (i >= cnt) {
+			break;
+		}
+		vec4 pr = u_point_light_pos_rad[i];
+		vec4 ci = u_point_light_col_int[i];
+		float rad = max(1.0, pr.w);
+		vec3 to_l = pr.xyz - world_pos;
+		float dist = length(to_l);
+		if (dist >= rad || ci.a <= 0.001) {
+			continue;
+		}
+		vec3 l_dir = (dist > 1e-4) ? (to_l / dist) : vec3(0.0, 0.0, 1.0);
+		float t = 1.0 - (dist / rad);
+		float ndl = max(0.18, dot(n_world, l_dir));
+		float att_norm = t * t * ndl;
+		if (bands > 1) {
+			att_norm = floor(clamp(att_norm, 0.0, 1.0) * float(bands) + dither) / float(bands);
+		}
+		acc += ci.rgb * (att_norm * ci.a);
+	}
+	return acc;
 }
 
 float hash21(vec2 p) {
@@ -455,6 +490,13 @@ void fragment() {
 		ok.z += (eff_str * env) * (0.032 * hi_w - 0.036 * sh_w);
 		ok.yz *= (1.0 + 0.12 * eff_str * (4.0 * le * (1.0 - le)));
 		rgb = oklab_to_srgb(ok);
+	}
+
+	// v1.6.0 U1: Unified Dynamic Point Lights (after Oklab ΔL=0; NORMAL output below stays intact for PointLight2D)
+	if (u_point_light_count > 0) {
+		float pt_dither = (shading_bands > 1) ? bayer4x4(art_ipx) : 0.0;
+		vec3 pt_light = eval_unified_point_lights(vec3(hit_w, hit_z), n_w, shading_bands, pt_dither);
+		rgb += albedo * pt_light;
 	}
 
 	// Rotate world normal into camera-aligned Godot 4.4 canvas_item NORMAL space for PointLight2D.

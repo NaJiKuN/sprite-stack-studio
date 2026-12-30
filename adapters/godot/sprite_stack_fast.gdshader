@@ -89,6 +89,13 @@ uniform int palette_row_index = 0;
 uniform int palette_row_count = 0;
 uniform int palette_row_cols = 0;
 
+// v1.6.0 U1: Unified Dynamic Point Lights & world-space coordinates
+uniform vec3 unit_world_pos = vec3(0.0);
+uniform float unit_world_scale = 1.0;
+uniform int u_point_light_count = 0; // 0..16
+uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
+uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
+
 varying vec2 v_local_px;
 varying vec4 v_modulate;
 
@@ -158,6 +165,36 @@ float quantize_light_scalar(float v, int bands, float dither) {
 	}
 	float bf = float(bands);
 	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+vec3 eval_unified_point_lights(vec3 world_pos, vec3 n_world, int bands, float dither) {
+	int cnt = clamp(u_point_light_count, 0, 16);
+	if (cnt <= 0) {
+		return vec3(0.0);
+	}
+	vec3 acc = vec3(0.0);
+	for (int i = 0; i < 16; i++) {
+		if (i >= cnt) {
+			break;
+		}
+		vec4 pr = u_point_light_pos_rad[i];
+		vec4 ci = u_point_light_col_int[i];
+		float rad = max(1.0, pr.w);
+		vec3 to_l = pr.xyz - world_pos;
+		float dist = length(to_l);
+		if (dist >= rad || ci.a <= 0.001) {
+			continue;
+		}
+		vec3 l_dir = (dist > 1e-4) ? (to_l / dist) : vec3(0.0, 0.0, 1.0);
+		float t = 1.0 - (dist / rad);
+		float ndl = max(0.18, dot(n_world, l_dir));
+		float att_norm = t * t * ndl;
+		if (bands > 1) {
+			att_norm = floor(clamp(att_norm, 0.0, 1.0) * float(bands) + dither) / float(bands);
+		}
+		acc += ci.rgb * (att_norm * ci.a);
+	}
+	return acc;
 }
 
 ivec2 unpack_12b(float v) {
@@ -258,6 +295,10 @@ void fragment() {
 	float sa = sin(part_angle);
 	float cy = cos(view_yaw);
 	float sy = sin(view_yaw);
+	float safe_uws = max(0.05, unit_world_scale);
+	vec3 eff_unit_world = unit_world_pos;
+	float cy_t = cy;
+	float sy_t = sy;
 	int step_stride = max(1, z_stride);
 	bool static_ray = (wave_amp <= 0.001 && ripple_amp <= 0.001 && dot(slice_shear_xy, slice_shear_xy) <= 1e-8);
 
@@ -435,25 +476,39 @@ void fragment() {
 			rgb = mix(rgb, team_shaded, tm_alpha);
 		}
 
-		bool has_sun = (use_normal_sun && norm_s.a > 0.01);
-		float ndotl_eff = 0.5;
+		vec3 base_albedo = rgb;
 
-		// 2. Dynamic Normal-Map Sun Shading + 1-Tap/2-Tap Self-Shadow BEFORE shading_bands & Oklab ΔL=0
-		if (has_sun) {
+		// Decode local normal and rotate by +part_world_yaw into world space BEFORE sun & point lighting
+		float c_wy = cos(part_world_yaw);
+		float s_wy = sin(part_world_yaw);
+		vec3 n_unit = vec3(0.0, 0.0, 1.0);
+		if (norm_s.a > 0.01) {
 			vec3 n = norm_s.rgb * 2.0 - 1.0;
 			if (flip_normal_y) {
 				n.y = -n.y;
 			}
 			float n_len = length(n);
-			vec3 n_unit = (n_len > 1e-4) ? (n / n_len) : vec3(0.0, 0.0, 1.0);
+			if (n_len > 1e-4) {
+				n_unit = n / n_len;
+			}
+		}
+		vec3 n_world = vec3(
+			n_unit.x * c_wy - n_unit.y * s_wy,
+			n_unit.x * s_wy + n_unit.y * c_wy,
+			n_unit.z
+		);
+
+		bool has_sun = (use_normal_sun && norm_s.a > 0.01);
+		float ndotl_eff = 0.5;
+
+		// 2. Dynamic Normal-Map Sun Shading + 1-Tap/2-Tap Self-Shadow BEFORE shading_bands & Oklab ΔL=0
+		if (has_sun) {
 			float l_len = length(sun_dir);
 			vec3 l_unit = (l_len > 1e-4) ? (sun_dir / l_len) : vec3(0.4056, 0.4056, 0.8192);
-			float ndotl = max(0.0, dot(n_unit, l_unit));
+			float ndotl = max(0.0, dot(n_world, l_unit));
 
 			// 1-Tap/2-Tap Self-Shadow applied BEFORE shading_bands and Oklab ΔL=0 hue shift
 			if (self_shadow_strength > 0.001) {
-				float c_wy = cos(part_world_yaw);
-				float s_wy = sin(part_world_yaw);
 				vec2 l_local = vec2(
 					l_unit.x * c_wy + l_unit.y * s_wy,
 					-l_unit.x * s_wy + l_unit.y * c_wy
@@ -529,6 +584,18 @@ void fragment() {
 				}
 			}
 			rgb = best_rgb;
+		}
+
+		// 5. v1.6.0 U1: Unified Dynamic Point Lights (after Oklab ΔL=0 & Oklab Palette Lock, before clamp/X-Ray)
+		if (u_point_light_count > 0) {
+			float rx_hit = v_local_px.x * safe_uws;
+			float ry_hit = (v_local_px.y + float(hit_local_z + eff_z_offset) * native_eff_step) * safe_uws / safe_squash;
+			vec2 hit_world_xy = eff_unit_world.xy + vec2(rx_hit * cy_t + ry_hit * sy_t, -rx_hit * sy_t + ry_hit * cy_t);
+			float hit_world_z_abs = eff_unit_world.z + float(hit_local_z + eff_z_offset) * z_phys_step * safe_uws;
+			float pt_dither = (shading_bands > 1) ? bayer4x4(hit_local_px) : 0.0;
+			vec3 pt_light = eval_unified_point_lights(vec3(hit_world_xy, hit_world_z_abs), n_world, shading_bands, pt_dither);
+			rgb += base_albedo * pt_light * (1.0 - em_alpha);
+			rgb = clamp(rgb, 0.0, 1.0);
 		}
 
 		if (terrain_occluded) {

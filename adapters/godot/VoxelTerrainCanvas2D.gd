@@ -21,6 +21,10 @@ const MAX_WORLD_COORD: float = 8192.0
 const MAX_CRATER_RADIUS_VOX: float = 512.0
 const MAX_CRATER_DEPTH_VOX: float = 256.0
 const MAX_CRATER_RIM_VOX: float = 64.0
+const MAX_POINT_LIGHTS: int = 16
+const MAX_Z_COORD: float = 512.0
+const MAX_POINT_LIGHT_RADIUS_VOX: float = 512.0
+const MAX_POINT_LIGHT_INTENSITY: float = 4.0
 
 const BIOME_PRESETS: Dictionary = {
 	"temperate": {
@@ -181,6 +185,9 @@ var _base_z_max_vox: float = 64.0
 var _source_map_path: String = ""
 var _biome_colors: Dictionary = {}
 var _crater_log: Array[Dictionary] = []
+var _point_lights: Array = []
+var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
+var _point_light_col_int: PackedVector4Array = PackedVector4Array()
 
 var _height_wet_img: Image = null
 var _height_wet_tex: ImageTexture = null
@@ -199,6 +206,10 @@ var _time_sec: float = 0.0
 func _init() -> void:
 	z_index = -2
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	_point_light_pos_rad.resize(MAX_POINT_LIGHTS)
+	_point_light_pos_rad.fill(Vector4.ZERO)
+	_point_light_col_int.resize(MAX_POINT_LIGHTS)
+	_point_light_col_int.fill(Vector4.ZERO)
 	_ensure_material()
 
 
@@ -261,6 +272,7 @@ func _ensure_material() -> void:
 		if _shader != null:
 			_material.shader = _shader
 		material = _material
+		_push_point_lights_to_material()
 	elif material != _material:
 		material = _material
 
@@ -338,6 +350,164 @@ func _sync_camera_uniforms() -> void:
 	_material.set_shader_parameter("voxel_step_z", voxel_step_z)
 
 
+func _push_point_lights_to_material() -> void:
+	if _material == null:
+		return
+	if _point_light_pos_rad.size() != MAX_POINT_LIGHTS:
+		_point_light_pos_rad.resize(MAX_POINT_LIGHTS)
+		_point_light_pos_rad.fill(Vector4.ZERO)
+	if _point_light_col_int.size() != MAX_POINT_LIGHTS:
+		_point_light_col_int.resize(MAX_POINT_LIGHTS)
+		_point_light_col_int.fill(Vector4.ZERO)
+	_material.set_shader_parameter("u_point_light_count", mini(_point_lights.size(), MAX_POINT_LIGHTS))
+	_material.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+	_material.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+
+
+func _rebuild_point_light_packed() -> void:
+	_point_light_pos_rad.resize(MAX_POINT_LIGHTS)
+	_point_light_col_int.resize(MAX_POINT_LIGHTS)
+	var cnt: int = mini(_point_lights.size(), MAX_POINT_LIGHTS)
+	for i in range(MAX_POINT_LIGHTS):
+		if i < cnt:
+			var entry: Dictionary = _point_lights[i]
+			var p: Array = entry["pos_vs"]
+			var c: Array = entry["color"]
+			_point_light_pos_rad[i] = Vector4(float(p[0]), float(p[1]), float(p[2]), float(entry["radius_vox"]))
+			_point_light_col_int[i] = Vector4(float(c[0]), float(c[1]), float(c[2]), float(entry["intensity"]))
+		else:
+			_point_light_pos_rad[i] = Vector4.ZERO
+			_point_light_col_int[i] = Vector4.ZERO
+
+
+static func _validate_point_light_entry(raw: Variant, strict_json: bool = false) -> Dictionary:
+	if typeof(raw) != TYPE_DICTIONARY:
+		return {"ok": false, "error": "entry must be a dictionary"}
+	var d: Dictionary = raw as Dictionary
+	var pos_v: Variant = d.get("pos_vs", null)
+	var px: float = 0.0
+	var py: float = 0.0
+	var pz: float = 0.0
+	if not strict_json and pos_v is Vector3:
+		var pv: Vector3 = pos_v as Vector3
+		if not (is_finite(pv.x) and is_finite(pv.y) and is_finite(pv.z)):
+			return {"ok": false, "error": "pos_vs entries must be finite numbers"}
+		px = pv.x
+		py = pv.y
+		pz = pv.z
+	elif typeof(pos_v) == TYPE_ARRAY and (pos_v as Array).size() == 3:
+		var pa: Array = pos_v as Array
+		if not _is_finite_num(pa[0]) or not _is_finite_num(pa[1]) or not _is_finite_num(pa[2]):
+			return {"ok": false, "error": "pos_vs entries must be finite numbers"}
+		px = float(pa[0])
+		py = float(pa[1])
+		pz = float(pa[2])
+	else:
+		return {"ok": false, "error": "pos_vs must be a 3-element numeric array" if strict_json else "pos_vs must be a Vector3 or 3-element numeric array"}
+	if absf(px) > MAX_WORLD_COORD or absf(py) > MAX_WORLD_COORD:
+		return {"ok": false, "error": "pos_vs xy out of bounds [-8192..8192]"}
+	if absf(pz) > MAX_Z_COORD:
+		return {"ok": false, "error": "pos_vs z out of bounds [-512..512]"}
+
+	var rad_v: Variant = d.get("radius_vox", null)
+	if not _is_finite_num(rad_v):
+		return {"ok": false, "error": "radius_vox must be a finite number"}
+	var rad: float = float(rad_v)
+	if rad <= 0.0 or rad > MAX_POINT_LIGHT_RADIUS_VOX:
+		return {"ok": false, "error": "radius_vox out of range (0.0..512.0]"}
+
+	var col_v: Variant = d.get("color", null)
+	var cr: float = 1.0
+	var cg: float = 1.0
+	var cb: float = 1.0
+	if not strict_json and col_v is Color:
+		var cv: Color = col_v as Color
+		if not (is_finite(cv.r) and is_finite(cv.g) and is_finite(cv.b)):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = cv.r
+		cg = cv.g
+		cb = cv.b
+	elif typeof(col_v) == TYPE_ARRAY and (col_v as Array).size() == 3:
+		var ca: Array = col_v as Array
+		if not _is_finite_num(ca[0]) or not _is_finite_num(ca[1]) or not _is_finite_num(ca[2]):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = float(ca[0])
+		cg = float(ca[1])
+		cb = float(ca[2])
+	elif not strict_json and not d.has("color"):
+		cr = 1.0
+		cg = 1.0
+		cb = 1.0
+	else:
+		return {"ok": false, "error": "color must be a 3-element numeric array" if strict_json else "color must be a Color or 3-element numeric array"}
+	if cr < 0.0 or cr > 1.0 or cg < 0.0 or cg > 1.0 or cb < 0.0 or cb > 1.0:
+		return {"ok": false, "error": "color components out of range [0.0..1.0]"}
+
+	var inten: float = 1.0
+	if d.has("intensity"):
+		var int_v: Variant = d["intensity"]
+		if not _is_finite_num(int_v):
+			return {"ok": false, "error": "intensity must be a finite number"}
+		inten = float(int_v)
+		if inten < 0.0 or inten > MAX_POINT_LIGHT_INTENSITY:
+			return {"ok": false, "error": "intensity out of range [0.0..4.0]"}
+
+	return {
+		"ok": true,
+		"dict": {
+			"pos_vs": [px, py, pz],
+			"radius_vox": rad,
+			"color": [cr, cg, cb],
+			"intensity": inten,
+		},
+	}
+
+
+## Set up to 16 unified dynamic point lights shared between terrain and units.
+func set_point_lights(lights: Array) -> void:
+	var canonical: Array = []
+	for raw in lights:
+		if canonical.size() >= MAX_POINT_LIGHTS:
+			break
+		var check: Dictionary = _validate_point_light_entry(raw, false)
+		if bool(check["ok"]):
+			canonical.append(check["dict"])
+	_point_lights = canonical
+	_rebuild_point_light_packed()
+	_push_point_lights_to_material()
+	_request_redraw()
+
+
+func clear_point_lights() -> void:
+	_point_lights.clear()
+	_rebuild_point_light_packed()
+	_push_point_lights_to_material()
+	_request_redraw()
+
+
+func get_point_lights_packed() -> Dictionary:
+	return {
+		"count": _point_lights.size(),
+		"pos_rad": _point_light_pos_rad.duplicate(),
+		"col_int": _point_light_col_int.duplicate(),
+	}
+
+
+func sync_point_lights_to_batch(batch_or_units: Variant) -> void:
+	if batch_or_units == null:
+		return
+	var packed: Dictionary = get_point_lights_packed()
+	var cnt: int = int(packed["count"])
+	var pr: PackedVector4Array = packed["pos_rad"]
+	var ci: PackedVector4Array = packed["col_int"]
+	if batch_or_units is Object and is_instance_valid(batch_or_units) and (batch_or_units as Object).has_method("set_unified_point_lights"):
+		(batch_or_units as Object).call("set_unified_point_lights", cnt, pr, ci)
+	elif batch_or_units is Array:
+		for item in (batch_or_units as Array):
+			if item is Object and is_instance_valid(item) and (item as Object).has_method("set_unified_point_lights"):
+				(item as Object).call("set_unified_point_lights", cnt, pr, ci)
+
+
 func _sync_lighting_uniforms() -> void:
 	if _material == null:
 		return
@@ -347,6 +517,7 @@ func _sync_lighting_uniforms() -> void:
 	_material.set_shader_parameter("hue_shift_strength", hue_shift_strength)
 	_material.set_shader_parameter("animate_water", animate_water)
 	_material.set_shader_parameter("time_sec", _time_sec)
+	_push_point_lights_to_material()
 
 
 func _sync_biome_uniforms(bcols: Dictionary = {}) -> void:
@@ -515,6 +686,7 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	_crater_log.clear()
 	_crater_count = 0
 	_source_map_path = ""
+	clear_point_lights()
 
 	var hw_bytes: PackedByteArray = _height_wet_buf.to_byte_array()
 	var splat_bytes: PackedByteArray = raw_s.duplicate()
@@ -985,7 +1157,7 @@ func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
 			"unit_height_vox": u_h,
 		})
 
-	return {
+	var out: Dictionary = {
 		"schema": VST2D_SCHEMA,
 		"map_path": _source_map_path,
 		"biome": _biome,
@@ -1014,6 +1186,9 @@ func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
 		"craters": _crater_log.duplicate(true),
 		"units": norm_units,
 	}
+	if not _point_lights.is_empty():
+		out["point_lights"] = _point_lights.duplicate(true)
+	return out
 
 
 ## Atomically validate and apply a `vst2d/1` scene state Dictionary.
@@ -1299,6 +1474,20 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 				"unit_height_vox": uh,
 			})
 
+	var validated_point_lights: Array = []
+	if state.has("point_lights"):
+		var pl_v: Variant = state["point_lights"]
+		if typeof(pl_v) != TYPE_ARRAY:
+			return {"ok": false, "error": "point_lights must be an array"}
+		var pl_arr: Array = pl_v as Array
+		if pl_arr.size() > MAX_POINT_LIGHTS:
+			return {"ok": false, "error": "point_lights exceeds max count (%d)" % MAX_POINT_LIGHTS}
+		for i in range(pl_arr.size()):
+			var pl_check: Dictionary = _validate_point_light_entry(pl_arr[i], true)
+			if not bool(pl_check["ok"]):
+				return {"ok": false, "error": "point_lights[%d]: %s" % [i, str(pl_check["error"])]}
+			validated_point_lights.append(pl_check["dict"])
+
 	var resolved_map_path: String = ""
 	if not map_path_val.is_empty():
 		var is_abs: bool = (
@@ -1344,6 +1533,7 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		_z_max_vox = _base_z_max_vox
 		_crater_log.clear()
 		_crater_count = 0
+		clear_point_lights()
 		if _height_wet_img != null and _height_wet_tex != null:
 			_height_wet_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_RGF, _height_wet_buf.to_byte_array())
 			_height_wet_tex.update(_height_wet_img)
@@ -1388,6 +1578,11 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		unit_occlusion_enabled = occ_enabled_val
 	if has_occ_alpha:
 		unit_occlusion_alpha = occ_alpha_val
+
+	if not validated_point_lights.is_empty():
+		set_point_lights(validated_point_lights)
+	elif not reloaded_map:
+		clear_point_lights()
 
 	_sync_all_uniforms()
 	_request_redraw()

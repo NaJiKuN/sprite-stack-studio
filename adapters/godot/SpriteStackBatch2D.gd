@@ -70,6 +70,43 @@ var _eff_scale: float = 2.0
 var _last_snapped_origin: Vector2 = Vector2.ZERO
 var _bound_units: Dictionary = {}
 var _swarm_batches: Dictionary = {}
+var _point_light_count: int = 0
+var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
+var _point_light_col_int: PackedVector4Array = PackedVector4Array()
+
+
+func _init() -> void:
+	_point_light_pos_rad.resize(16)
+	_point_light_pos_rad.fill(Vector4.ZERO)
+	_point_light_col_int.resize(16)
+	_point_light_col_int.fill(Vector4.ZERO)
+
+
+func set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void:
+	_point_light_count = clampi(mini(count, mini(pos_rad.size(), col_int.size())), 0, 16)
+	if _point_light_pos_rad.size() != 16:
+		_point_light_pos_rad.resize(16)
+	if _point_light_col_int.size() != 16:
+		_point_light_col_int.resize(16)
+	for i in range(16):
+		if i < _point_light_count:
+			var pr: Vector4 = pos_rad[i]
+			var ci: Vector4 = col_int[i]
+			_point_light_pos_rad[i] = pr if (is_finite(pr.x) and is_finite(pr.y) and is_finite(pr.z) and is_finite(pr.w)) else Vector4.ZERO
+			_point_light_col_int[i] = ci if (is_finite(ci.x) and is_finite(ci.y) and is_finite(ci.z) and is_finite(ci.w)) else Vector4.ZERO
+		else:
+			_point_light_pos_rad[i] = Vector4.ZERO
+			_point_light_col_int[i] = Vector4.ZERO
+	for child in get_children(false):
+		if child is _SpriteStack2D:
+			child.call("set_unified_point_lights", _point_light_count, _point_light_pos_rad, _point_light_col_int)
+	for sk in _swarm_batches.keys():
+		var batch: Dictionary = _swarm_batches[sk]
+		var main_mat: ShaderMaterial = batch.get("main_material", null)
+		if main_mat != null:
+			main_mat.set_shader_parameter("u_point_light_count", _point_light_count)
+			main_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+			main_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 
 
 func _enter_tree() -> void:
@@ -261,7 +298,10 @@ func _compute_base_eff_scale() -> float:
 
 
 func _sync_child_batch_binding(node: Node) -> void:
-	if not (node is _SpriteStack2D) or _batch_vp_root == null or _batch_shadow_group == null:
+	if not (node is _SpriteStack2D):
+		return
+	node.call("set_unified_point_lights", _point_light_count, _point_light_pos_rad, _point_light_col_int)
+	if _batch_vp_root == null or _batch_shadow_group == null:
 		return
 	var unit := node as Node2D
 	var key: int = unit.get_instance_id()
@@ -500,6 +540,9 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 	main_mat.set_shader_parameter("shadow_only_pass", false)
 	main_mat.set_shader_parameter("encode_batch_id_alpha", enc_id)
 	main_mat.set_shader_parameter("unit_id_5b", 1 if enc_id else 0)
+	main_mat.set_shader_parameter("u_point_light_count", _point_light_count)
+	main_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+	main_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 	shadow_mat.set_shader_parameter("shadow_only_pass", true)
 	shadow_mat.set_shader_parameter("encode_batch_id_alpha", false)
 	shadow_mat.set_shader_parameter("unit_id_5b", 0)

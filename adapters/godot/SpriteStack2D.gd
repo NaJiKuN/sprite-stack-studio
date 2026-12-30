@@ -57,6 +57,8 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 35.0
+		if absf(yaw_deg - value) <= 1e-5:
+			return
 		yaw_deg = value
 		_mark_dirty()
 
@@ -64,14 +66,28 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 45.0
-		pitch_deg = clampf(value, 15.0, 80.0)
+		var nv: float = clampf(value, 15.0, 80.0)
+		if absf(pitch_deg - nv) <= 1e-5:
+			return
+		pitch_deg = nv
 		_mark_dirty()
 
 @export_range(1.0, 8.0, 1.0) var pixel_scale: float = 2.0:
 	set(value):
 		if not is_finite(value):
 			value = 2.0
-		pixel_scale = clampf(value, 1.0, 8.0)
+		var nv: float = clampf(value, 1.0, 8.0)
+		if absf(pixel_scale - nv) <= 1e-5:
+			return
+		pixel_scale = nv
+		var uws: float = _resolve_unit_world_scale()
+		for p in _parts:
+			var fast_mat: ShaderMaterial = p.get("fast_material", null)
+			if fast_mat != null:
+				fast_mat.set_shader_parameter("unit_world_scale", uws)
+			var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+			if fast_sh_mat != null:
+				fast_sh_mat.set_shader_parameter("unit_world_scale", uws)
 		_mark_dirty()
 
 @export_range(0.25, 3.0, 0.05) var z_scale: float = 1.0:
@@ -119,6 +135,8 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 45.0
+		if absf(sun_az_deg - value) <= 1e-5:
+			return
 		sun_az_deg = value
 		_update_part_shader_uniforms()
 		_mark_dirty()
@@ -127,7 +145,10 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 55.0
-		sun_elev_deg = clampf(value, 5.0, 89.0)
+		var nv: float = clampf(value, 5.0, 89.0)
+		if absf(sun_elev_deg - nv) <= 1e-5:
+			return
+		sun_elev_deg = nv
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
@@ -434,6 +455,13 @@ var _has_active_shadow: bool = false
 var _batch_encode_id_alpha: bool = false
 var _batch_unit_id_5b: int = 0
 
+# Persistent unified-terrain & point-light state (survives _clear_loaded_asset() / load_manifest())
+var _unit_world_pos: Vector3 = Vector3.ZERO
+var _terrain_pixel_scale: float = 0.0
+var _point_light_count: int = 0
+var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
+var _point_light_col_int: PackedVector4Array = PackedVector4Array()
+
 # Dirty-pose CPU sleep signature
 var _pose_sig_i64: int = 0
 var _has_pose_sig: bool = false
@@ -449,6 +477,10 @@ var _loading_manifest: bool = false
 
 func _init() -> void:
 	_fx_rng.seed = 15702
+	_point_light_pos_rad.resize(16)
+	_point_light_pos_rad.fill(Vector4.ZERO)
+	_point_light_col_int.resize(16)
+	_point_light_col_int.fill(Vector4.ZERO)
 
 
 func _ready() -> void:
@@ -536,6 +568,59 @@ func _process(delta: float) -> void:
 
 func set_render_mode(mode: int) -> void:
 	render_mode = mode
+
+
+func _resolve_unit_world_scale() -> float:
+	return (pixel_scale / _terrain_pixel_scale) if _terrain_pixel_scale > 0.001 else 1.0
+
+
+func set_unit_world_pos(wpos: Vector3) -> void:
+	if not (is_finite(wpos.x) and is_finite(wpos.y) and is_finite(wpos.z)):
+		return
+	_unit_world_pos = wpos
+	for p in _parts:
+		var fast_mat: ShaderMaterial = p.get("fast_material", null)
+		if fast_mat != null:
+			fast_mat.set_shader_parameter("unit_world_pos", _unit_world_pos)
+		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+		if fast_sh_mat != null:
+			fast_sh_mat.set_shader_parameter("unit_world_pos", _unit_world_pos)
+
+
+func set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void:
+	_point_light_count = clampi(mini(count, mini(pos_rad.size(), col_int.size())), 0, 16)
+	if _point_light_pos_rad.size() != 16:
+		_point_light_pos_rad.resize(16)
+	if _point_light_col_int.size() != 16:
+		_point_light_col_int.resize(16)
+	for i in range(16):
+		if i < _point_light_count:
+			var pr: Vector4 = pos_rad[i]
+			var ci: Vector4 = col_int[i]
+			_point_light_pos_rad[i] = pr if (is_finite(pr.x) and is_finite(pr.y) and is_finite(pr.z) and is_finite(pr.w)) else Vector4.ZERO
+			_point_light_col_int[i] = ci if (is_finite(ci.x) and is_finite(ci.y) and is_finite(ci.z) and is_finite(ci.w)) else Vector4.ZERO
+		else:
+			_point_light_pos_rad[i] = Vector4.ZERO
+			_point_light_col_int[i] = Vector4.ZERO
+	for p in _parts:
+		var fast_mat: ShaderMaterial = p.get("fast_material", null)
+		if fast_mat != null:
+			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
+			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+
+
+func get_root_part_id() -> String:
+	if _parts.is_empty():
+		return ""
+	var ids: Dictionary = {}
+	for p in _parts:
+		ids[str(p["id"])] = true
+	for p in _parts:
+		var par_id: String = str(p.get("parent_id", ""))
+		if par_id.is_empty() or not ids.has(par_id):
+			return str(p["id"])
+	return str(_parts[0]["id"])
 
 
 func set_batch_id_encoding(encode_alpha: bool, uid_5b: int) -> void:
@@ -1918,11 +2003,16 @@ func _update_part_shader_uniforms() -> void:
 			fm.set_shader_parameter("hue_shift_strength", hue_shift_strength)
 			fm.set_shader_parameter("shadow_rgb", sh_rgb)
 			fm.set_shader_parameter("z_stride", z_stride)
+			fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
+			fm.set_shader_parameter("unit_world_scale", _resolve_unit_world_scale())
 		if fast_mat != null:
 			# Unconditionally apply persistent batch-ID encoding state (survives load_manifest())
 			fast_mat.set_shader_parameter("shadow_only_pass", false)
 			fast_mat.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
 			fast_mat.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
+			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
+			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 			fast_mat.set_shader_parameter("ghost_opacity", ghost_opacity)
 			fast_mat.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 			fast_mat.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
@@ -2977,10 +3067,15 @@ func _sync_fast_part_uniforms(
 	fm.set_shader_parameter("ripple_duration", _ripple_duration)
 	fm.set_shader_parameter("shadow_k", Vector2(k_x, k_y))
 	fm.set_shader_parameter("shadow_rgb", sh_rgb_v)
+	fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
+	fm.set_shader_parameter("unit_world_scale", _resolve_unit_world_scale())
 	fm.set_shader_parameter("shadow_only_pass", is_shadow_pass)
 	if not is_shadow_pass:
 		fm.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
 		fm.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
+		fm.set_shader_parameter("u_point_light_count", _point_light_count)
+		fm.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+		fm.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 		fm.set_shader_parameter("ghost_opacity", ghost_opacity)
 		fm.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 		fm.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
