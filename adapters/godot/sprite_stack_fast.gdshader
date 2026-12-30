@@ -73,6 +73,8 @@ uniform int unit_id_5b = 0;
 
 // v1.5.5 Path A+ uniforms (all opt-in / neutral defaults)
 uniform float ghost_opacity = 1.0;
+uniform float terrain_occlude_z_vox = 0.0;
+uniform float terrain_occlusion_alpha = 0.28;
 uniform bool pusher_cutout_enabled = false;
 uniform vec2 pusher_local_xy = vec2(0.0);
 uniform vec2 pusher_body_half_xy = vec2(11.0, 20.0);
@@ -345,7 +347,17 @@ void fragment() {
 		discard;
 	}
 
+	float hit_world_z = float(hit_local_z + eff_z_offset) * z_phys_step;
+	bool terrain_occluded = (!shadow_only_pass && terrain_occlude_z_vox > 0.001 && hit_world_z < terrain_occlude_z_vox);
+
 	if (!shadow_only_pass) {
+		// Foreground cliff occlusion (zero cost/change when terrain_occlude_z_vox == 0.0)
+		if (terrain_occluded) {
+			if (terrain_occlusion_alpha <= 0.01 || bayer4x4(ivec2(floor(v_local_px))) >= clamp(terrain_occlusion_alpha, 0.0, 1.0)) {
+				discard;
+			}
+		}
+
 		// v1.5.5: Pusher BODY dithered cutout window (reads unit standing behind tall stacks)
 		if (pusher_cutout_enabled) {
 			float slice_lift = float(hit_local_z + eff_z_offset) * native_eff_step;
@@ -517,6 +529,10 @@ void fragment() {
 				}
 			}
 			rgb = best_rgb;
+		}
+
+		if (terrain_occluded) {
+			rgb *= vec3(0.55, 0.65, 0.78);
 		}
 
 		if (!is_multimesh_swarm) {

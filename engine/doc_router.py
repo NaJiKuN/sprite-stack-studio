@@ -14,6 +14,9 @@ DOC_ROUTE_DESCRIPTIONS: dict[str, str] = {
     "roster": "Asset role validation & vsroster/1 Dual-Atlas SB budget",
     "vfx": "VoxelVfxDirector 5-axis GPU particle recipes",
     "spritesheet": "Path A SpriteStack2D/Batch2D & 2D spritesheet .tres export",
+    "tileset": "Voxel-baked 2D tilesets (wang16/blob47), TileMapLayer export & VoxelTerrainCanvas2D",
+    "terrain2d": "Alias for 'tileset' (VoxelTerrainCanvas2D & TileMapLayer)",
+    "tilemap": "Alias for 'tileset' (export-tileset & export-map-2d)",
     "skill": "Official 2D Sprite-Stacking Craft SKILL.md",
     "stacking": "Alias for 'skill' (SKILL.md)",
 }
@@ -195,6 +198,25 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
             "path_a": "python3 cli.py export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]",
             "sheet": "python3 cli.py export-spritesheet <in.vsvox> --out <dir> --dirs 16",
         }
+    if t in ("tileset", "terrain2d", "tilemap"):
+        return {
+            "topic": "tileset",
+            "aliases": ["terrain2d", "tilemap"],
+            "biomes": ["temperate", "desert", "arctic", "archipelago", "urban_ruins"],
+            "modes": ["wang16", "blob47"],
+            "maps": ["normal", "depth", "ao"],
+            "export_tileset": "python3 cli.py export-tileset --biome <biome> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--angles 1|4] [--maps normal,depth,ao] [--seed 42] [--godot-res-dir res://...]",
+            "export_map_2d": "python3 cli.py export-map-2d <map.vsmap.json> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--seed 42] [--godot-res-dir res://...]",
+            "godot_runtime": {
+                "tilemap_nodes": ["WaterLayer", "GroundLayer", "RoadLayer", "CliffLayer1", "CliffLayer2"],
+                "canvas_texture": ["diffuse_texture", "normal_texture"],
+                "terrain_canvas_2d": "VoxelTerrainCanvas2D",
+                "shader": "voxel_terrain_canvas2d.gdshader",
+                "methods": ["carve_crater", "sync_sprite_stack_units"],
+                "draw_calls": 1,
+                "rotation": "360°",
+            },
+        }
     return {"topic": t, "description": DOC_ROUTE_DESCRIPTIONS[t]}
 
 
@@ -267,6 +289,31 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
     elif t == "vfx":
         source = "docs/AI_MODEL_BUILDER_CONTRACT.md"
         text = "\n".join(_extract_heading_section(builder_doc, "## 6. `VoxelVfxDirector`"))
+    elif t in ("tileset", "terrain2d", "tilemap"):
+        source = "dynamic:engine.tileset_exporter"
+        text = "\n".join([
+            "# Voxel-Baked 2D Tilesets, TileMapLayer Export & VoxelTerrainCanvas2D",
+            "Aliases: tileset, terrain2d, tilemap",
+            "",
+            "## CLI",
+            "- Tileset export:",
+            "  python3 cli.py export-tileset --biome <biome> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--angles 1|4] [--maps normal,depth,ao] [--seed 42] [--godot-res-dir res://...]",
+            "- vsmap/1 -> 2D TileMapLayer scene export:",
+            "  python3 cli.py export-map-2d <map.vsmap.json> --out <dir> [--mode wang16|blob47] [--tile-vox 16] [--floors 2] [--elev-deg 42.8] [--seed 42] [--godot-res-dir res://...]",
+            "- Biomes: temperate, desert, arctic, archipelago, urban_ruins",
+            "- Autotile modes: wang16 (16 cardinal masks + variations/ramps/bridges), blob47 (canonical 47-state MATCH_CORNERS_AND_SIDES)",
+            "",
+            "## Godot 4.4 TileMapLayer / CanvasTexture Contract",
+            "- Elevations: default 42.8 deg (16x11), plus 48.59 deg (16x12) and 90.0 deg (16x16); `(atlas_cell_h - tile_d_px)` is always even to prevent half-pixel seams.",
+            "- Outputs: `<name>_diffuse.png`, `<name>_normal.png` (+up Godot 4 canvas.glsl for PointLight2D), `<name>_depth.png`, `<name>_ao.png`, `<name>_tileset.tres`, `<name>_tileset.json`, `<name>_preview.png`.",
+            "- Standalone vs project `.tres`: omitting `--godot-res-dir` embeds `SubResource(\"Image\")` + `SubResource(\"ImageTexture\")` inside `CanvasTexture` so `ResourceLoader.load()` works without prior `.import`; setting `--godot-res-dir res://...` emits `ExtResource(\"Texture2D\")`.",
+            "- Layers in `<map>_2d.tscn`: stacked `TileMapLayer` nodes (`WaterLayer`, `GroundLayer`, `RoadLayer`, `CliffLayer1`, `CliffLayer2`, `y_sort_enabled = true`) + `SpriteStackBatch2D` for map props, `physics_layer_0`, `navigation_layer_0`, and `terrain_set_0` (`MATCH_CORNERS_AND_SIDES`).",
+            "",
+            "## Track B: VoxelTerrainCanvas2D (Live 2D Canvas Terrain)",
+            "- Files bundled in `addons/sprite_stack_2d/` (never inside `voxel_path_b/`): `VoxelTerrainCanvas2D.gd` + `voxel_terrain_canvas2d.gdshader`.",
+            "- Renders full-map 2.5D voxel terrain in **1 DC** with live **360°** rotation/elevation.",
+            "- Runtime API: `carve_crater(...)` for live terrain destruction/craters and `sync_sprite_stack_units(...)` to align/sort `SpriteStack2D` / `SpriteStackBatch2D` units against terrain elevation and yaw.",
+        ])
     else:  # spritesheet
         source = "adapters/godot/README_GODOT4.md"
         text = "\n".join(_extract_heading_section(godot_doc, "## 1. Path A & Path A+"))

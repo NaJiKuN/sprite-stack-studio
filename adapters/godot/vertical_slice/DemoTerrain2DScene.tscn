@@ -1,0 +1,76 @@
+[gd_scene load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://VoxelTerrainCanvas2D.gd" id="1_terrain"]
+[ext_resource type="Script" path="res://SpriteStackBatch2D.gd" id="2_batch"]
+[ext_resource type="Script" path="res://SpriteStack2D.gd" id="3_unit"]
+
+[sub_resource type="GDScript" id="GDScript_demo"]
+script/source = "extends Node2D
+
+@onready var terrain: Node2D = $TerrainCanvas
+@onready var units_batch: Node2D = $UnitsBatch
+@onready var hero_light: PointLight2D = $HeroPointLight
+@onready var cam: Camera2D = $Camera2D
+
+func _ready() -> void:
+	if terrain == null:
+		return
+	var res: Dictionary = terrain.call(\"load_vsmap\", \"res://rts_template/maps/skirmish_valley.vsmap.json\")
+	if not bool(res.get(\"ok\", false)):
+		push_warning(\"[DemoTerrain2DScene] Failed to load skirmish_valley.vsmap.json: %s\" % str(res.get(\"error\", \"\")))
+		return
+	var unit_specs: Array[Dictionary] = []
+	var spawns: Array[Vector2] = [Vector2(-120.0, 24.0), Vector2(0.0, -32.0), Vector2(128.0, -16.0)]
+	var idx: int = 0
+	for child in units_batch.get_children():
+		if child is Node2D:
+			var xy: Vector2 = spawns[idx % spawns.size()]
+			unit_specs.append({\"node\": child, \"world_xy\": xy, \"unit_height_vox\": 12.0})
+			idx += 1
+	if not unit_specs.is_empty():
+		terrain.call(\"sync_sprite_stack_units\", unit_specs)
+	if hero_light != null:
+		var hz: float = float(terrain.call(\"sample_height\", -48.0, -24.0))
+		hero_light.position = terrain.call(\"world_to_canvas_pos\", Vector3(-48.0, -24.0, hz + 18.0))
+	if cam != null:
+		cam.position = Vector2.ZERO
+"
+
+[sub_resource type="Gradient" id="Gradient_light"]
+colors = PackedColorArray(1, 0.94, 0.78, 1, 1, 0.85, 0.55, 0.35, 1, 0.8, 0.45, 0)
+offsets = PackedFloat32Array(0, 0.45, 1)
+
+[sub_resource type="GradientTexture2D" id="GradientTexture2D_light"]
+gradient = SubResource("Gradient_light")
+width = 256
+height = 256
+fill = 1
+fill_from = Vector2(0.5, 0.5)
+fill_to = Vector2(0.5, 0)
+
+[node name="DemoTerrain2DScene" type="Node2D"]
+script = SubResource("GDScript_demo")
+
+[node name="TerrainCanvas" type="Node2D" parent="."]
+z_index = -2
+script = ExtResource("1_terrain")
+
+[node name="UnitsBatch" type="Node2D" parent="."]
+script = ExtResource("2_batch")
+
+[node name="UnitAlpha" type="Node2D" parent="UnitsBatch"]
+script = ExtResource("3_unit")
+
+[node name="UnitBravo" type="Node2D" parent="UnitsBatch"]
+script = ExtResource("3_unit")
+
+[node name="PropTree" type="Node2D" parent="UnitsBatch"]
+script = ExtResource("3_unit")
+
+[node name="HeroPointLight" type="PointLight2D" parent="."]
+energy = 1.2
+texture = SubResource("GradientTexture2D_light")
+texture_scale = 3.5
+
+[node name="Camera2D" type="Camera2D" parent="."]
+enabled = true

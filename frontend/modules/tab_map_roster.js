@@ -2,7 +2,7 @@
  * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { mapsGenerate, mapsValidate, rosterBuild, simProbe, toPngDataUrl, safeAssetUrl } from "./api_client.js?v=275";
+import { mapsGenerate, mapsValidate, mapsExport2d, rosterBuild, simProbe, toPngDataUrl, safeAssetUrl } from "./api_client.js?v=276";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -123,9 +123,28 @@ export function initMapRosterTab(container, ctx = {}) {
             </label>
           </div>
 
+          <div class="v153-row v153-row-3">
+            <label class="v153-field">
+              <span>2D Tileset Mode</span>
+              <select id="v153-map2d-mode" class="cad-select">
+                <option value="wang16" selected>Wang 16</option>
+                <option value="blob47">Blob 47</option>
+              </select>
+            </label>
+            <label class="v153-field">
+              <span>2D Tile Vox (8–32)</span>
+              <input id="v153-map2d-tile-vox" class="cad-input" type="number" min="8" max="32" step="1" value="16" />
+            </label>
+            <label class="v153-field">
+              <span>2D Elev (°)</span>
+              <input id="v153-map2d-elev" class="cad-input" type="number" min="15" max="90" step="0.01" value="42.8" />
+            </label>
+          </div>
+
           <div class="v153-actions">
             <button id="v153-btn-map-gen" class="btn btn-primary btn-sm" type="button">Generate Map</button>
             <button id="v153-btn-map-val" class="btn btn-teal btn-sm" type="button">Validate Map</button>
+            <button id="v153-btn-map-exp2d" class="btn btn-sm" type="button">Export 2D TileMapLayer</button>
           </div>
 
           <div class="v153-map-preview-stage" id="v153-map-preview-wrap">
@@ -133,6 +152,7 @@ export function initMapRosterTab(container, ctx = {}) {
           </div>
 
           <div id="v153-map-validation" class="v153-result-box" hidden></div>
+          <div id="v153-map-exp2d-result" class="v153-result-box" hidden></div>
         </section>
       </div>
 
@@ -314,6 +334,94 @@ export function initMapRosterTab(container, ctx = {}) {
       notify(`Map validation failed: ${err.message}`, "error");
     } finally {
       btnMapVal.disabled = false;
+    }
+  });
+
+  // Export 2D TileMapLayer (Godot 4.4 .tscn + .tres ZIP)
+  const btnMapExp2d = container.querySelector("#v153-btn-map-exp2d");
+  const mapExp2dBox = container.querySelector("#v153-map-exp2d-result");
+
+  function formatLayerLabel(rawKey) {
+    if (rawKey === "WaterLayer") return "Water";
+    if (rawKey === "GroundLayer") return "Ground";
+    if (rawKey === "RoadLayer") return "Road";
+    const cliffMatch = /^CliffLayer(\d+)$/.exec(rawKey);
+    if (cliffMatch) return `Cliff${cliffMatch[1]}`;
+    return rawKey;
+  }
+
+  btnMapExp2d.addEventListener("click", async () => {
+    const mode = container.querySelector("#v153-map2d-mode").value || "wang16";
+    const tile_vox = Math.round(Number(container.querySelector("#v153-map2d-tile-vox").value));
+    const elev_deg = Number(container.querySelector("#v153-map2d-elev").value);
+    const seedRaw = container.querySelector("#v153-map-seed").value.trim();
+    const seedParsed = seedRaw === "" ? 42 : Math.trunc(Number(seedRaw));
+
+    if (!Number.isFinite(tile_vox) || tile_vox < 8 || tile_vox > 32) {
+      notify("2D Tile Vox must be between 8 and 32.", "warn");
+      return;
+    }
+    if (!Number.isFinite(elev_deg) || elev_deg < 15 || elev_deg > 90) {
+      notify("2D Elevation Angle must be between 15° and 90°.", "warn");
+      return;
+    }
+
+    const payload = {
+      mode,
+      tile_vox,
+      elev_deg,
+      seed: Number.isFinite(seedParsed) ? seedParsed : 42
+    };
+    let sourceLabel = "inline";
+    if (lastGeneratedMap) {
+      payload.map = lastGeneratedMap;
+    } else {
+      const selectedMapId = container.querySelector("#v153-sim-map")?.value || "skirmish_valley.vsmap.json";
+      payload.map_path = `adapters/godot/rts_template/maps/${selectedMapId}`;
+      sourceLabel = selectedMapId;
+    }
+
+    btnMapExp2d.disabled = true;
+    try {
+      const res = await mapsExport2d(payload);
+      const meta = res.metadata || {};
+      const zipUrl = safeAssetUrl(res.zip_url);
+      const previewSrc = toPngDataUrl(res.preview_png_b64);
+      const layerEntries = Object.entries(res.layer_counts || meta.used_cells || {});
+
+      mapExp2dBox.hidden = false;
+      mapExp2dBox.innerHTML = `
+        <div class="v153-res-row">
+          ${badgeHtml(Boolean(res.ok), "2D MAP READY", "ERR")}
+          <strong>${esc(meta.map_name || sourceLabel)}</strong>
+          <span class="v153-mono">${esc(meta.mode || mode)} · ${esc(sourceLabel)}</span>
+          ${zipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(zipUrl)}" download>Download Godot 4.4 .tscn + .tres (.zip)</a>` : ""}
+        </div>
+        ${
+          layerEntries.length
+            ? `<div class="v153-kv-grid">
+                ${layerEntries
+                  .map(
+                    ([k, count]) =>
+                      `<div><span>${esc(formatLayerLabel(k))}</span><strong>${esc(count ?? 0)} cells</strong></div>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+        ${
+          previewSrc
+            ? `<div class="v153-preview-row"><img class="v153-map-img" style="image-rendering: pixelated;" src="${esc(previewSrc)}" alt="Baked 2D TileMapLayer Preview" /></div>`
+            : ""
+        }
+      `;
+      notify(`Exported 2D TileMapLayer bundle (${meta.map_name || sourceLabel}).`, "info");
+    } catch (err) {
+      mapExp2dBox.hidden = false;
+      mapExp2dBox.innerHTML = `<div class="v153-msg-err">2D TileMapLayer export failed: ${esc(err.message)}</div>`;
+      notify(`2D TileMapLayer export failed: ${err.message}`, "error");
+    } finally {
+      btnMapExp2d.disabled = false;
     }
   });
 

@@ -7,30 +7,30 @@
  * Plus Unified Layer Assembly, Structural-Sharing Undo/Redo, and Sculta 3D GLB support.
  */
 
-import { getLang, setLang, t } from "./i18n.js?v=275";
-import { SpriteStackViewport } from "./viewer3d.js?v=275";
-import { FourViewInspector } from "./editor4view.js?v=275";
-import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=275";
+import { getLang, setLang, t } from "./i18n.js?v=276";
+import { SpriteStackViewport } from "./viewer3d.js?v=276";
+import { FourViewInspector } from "./editor4view.js?v=276";
+import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=276";
 import {
   renderLayerKitbashControls,
   fetchKitbashItems,
   renderKitbashList,
   stampKitbashItem
-} from "./kitbash_module.js?v=275";
+} from "./kitbash_module.js?v=276";
 import {
   fetchPalettesLibrary,
   initPaletteControls,
   syncPaletteControls
-} from "./palette_module.js?v=275";
-import { initDesktopUx } from "./desktop_ux_module.js?v=275";
-import { createAtlasInspectorController } from "./atlas_inspector.js?v=275";
-import { createSliceEditorController } from "./slice_editor.js?v=275";
-import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=275";
-import { MaterialBrushController } from "./material_module.js?v=275";
-import { safeAssetUrl } from "./modules/api_client.js?v=275";
-import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=275";
-import { initMapRosterTab } from "./modules/tab_map_roster.js?v=275";
-import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=275";
+} from "./palette_module.js?v=276";
+import { initDesktopUx } from "./desktop_ux_module.js?v=276";
+import { createAtlasInspectorController } from "./atlas_inspector.js?v=276";
+import { createSliceEditorController } from "./slice_editor.js?v=276";
+import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=276";
+import { MaterialBrushController } from "./material_module.js?v=276";
+import { safeAssetUrl } from "./modules/api_client.js?v=276";
+import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=276";
+import { initMapRosterTab } from "./modules/tab_map_roster.js?v=276";
+import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=276";
 
 let pathBViewport = null;
 let materialBrushCtrl = null;
