@@ -21,6 +21,15 @@ const MAX_WORLD_COORD: float = 8192.0
 const MAX_CRATER_RADIUS_VOX: float = 512.0
 const MAX_CRATER_DEPTH_VOX: float = 256.0
 const MAX_CRATER_RIM_VOX: float = 64.0
+const MAX_POINT_LIGHTS: int = 16
+const MAX_Z_COORD: float = 512.0
+const MAX_POINT_LIGHT_RADIUS_VOX: float = 512.0
+const MAX_POINT_LIGHT_INTENSITY: float = 4.0
+const MAX_TACTICAL_RINGS: int = 16
+const MAX_RING_WIDTH_VOX: float = 32.0
+const PYR_B1: int = 8
+const PYR_B2: int = 4 # 4 L1 blocks = 32 cells
+const PYR_MARGIN: float = 0.05
 
 const BIOME_PRESETS: Dictionary = {
 	"temperate": {
@@ -155,6 +164,12 @@ const BIOME_PRESETS: Dictionary = {
 @export var unit_occlusion_enabled: bool = true
 @export_range(0.0, 1.0, 0.01) var unit_occlusion_alpha: float = 0.28
 
+@export var use_height_pyramid: bool = true:
+	set(value):
+		use_height_pyramid = value
+		_sync_pyramid_uniforms()
+		_request_redraw()
+
 # Map state (CPU source of truth)
 var _loaded: bool = false
 var _biome: String = "temperate"
@@ -181,6 +196,24 @@ var _base_z_max_vox: float = 64.0
 var _source_map_path: String = ""
 var _biome_colors: Dictionary = {}
 var _crater_log: Array[Dictionary] = []
+var _point_lights: Array = []
+var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
+var _point_light_col_int: PackedVector4Array = PackedVector4Array()
+
+# v1.6.0 U3: Tactical Layer state (R8 FoW + 2-bit packed treads + vector rings)
+var _fow_enabled: bool = false
+var _tread_enabled: bool = true
+var _fow_buf: PackedByteArray = PackedByteArray()
+var _tread_w: int = 0
+var _tread_h: int = 0
+var _tread_packed_w: int = 0
+var _tread_buf: PackedByteArray = PackedByteArray()
+var _fow_dirty: bool = false
+var _tread_dirty: bool = false
+var _tactical_dirty: bool = false
+var _tactical_rings: Array = []
+var _ring_pos_rad_w: PackedVector4Array = PackedVector4Array()
+var _ring_col_style: PackedVector4Array = PackedVector4Array()
 
 var _height_wet_img: Image = null
 var _height_wet_tex: ImageTexture = null
@@ -188,6 +221,22 @@ var _splat_img: Image = null
 var _splat_tex: ImageTexture = null
 var _scorch_img: Image = null
 var _scorch_tex: ImageTexture = null
+var _fow_img: Image = null
+var _fow_tex: ImageTexture = null
+var _tread_img: Image = null
+var _tread_tex: ImageTexture = null
+
+# v1.6.0.2 P1: 2-level conservative max-height pyramid (L1=8x8, L2=32x32)
+var _pyr_l1_w: int = 0
+var _pyr_l1_h: int = 0
+var _pyr_l2_w: int = 0
+var _pyr_l2_h: int = 0
+var _pyr_l1_buf: PackedFloat32Array = PackedFloat32Array()
+var _pyr_l2_buf: PackedFloat32Array = PackedFloat32Array()
+var _pyr_l1_img: Image = null
+var _pyr_l1_tex: ImageTexture = null
+var _pyr_l2_img: Image = null
+var _pyr_l2_tex: ImageTexture = null
 
 var _shader: Shader = null
 var _material: ShaderMaterial = null
@@ -199,6 +248,14 @@ var _time_sec: float = 0.0
 func _init() -> void:
 	z_index = -2
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	_point_light_pos_rad.resize(MAX_POINT_LIGHTS)
+	_point_light_pos_rad.fill(Vector4.ZERO)
+	_point_light_col_int.resize(MAX_POINT_LIGHTS)
+	_point_light_col_int.fill(Vector4.ZERO)
+	_ring_pos_rad_w.resize(MAX_TACTICAL_RINGS)
+	_ring_pos_rad_w.fill(Vector4.ZERO)
+	_ring_col_style.resize(MAX_TACTICAL_RINGS)
+	_ring_col_style.fill(Vector4.ZERO)
 	_ensure_material()
 
 
@@ -220,6 +277,8 @@ func _process(delta: float) -> void:
 		_time_sec += delta
 		if _material != null:
 			_material.set_shader_parameter("time_sec", _time_sec)
+	if _tactical_dirty and _loaded:
+		flush_tactical_textures()
 	_update_draw_rect(false)
 
 
@@ -261,6 +320,8 @@ func _ensure_material() -> void:
 		if _shader != null:
 			_material.shader = _shader
 		material = _material
+		_push_point_lights_to_material()
+		_push_rings_to_material()
 	elif material != _material:
 		material = _material
 
@@ -338,6 +399,164 @@ func _sync_camera_uniforms() -> void:
 	_material.set_shader_parameter("voxel_step_z", voxel_step_z)
 
 
+func _push_point_lights_to_material() -> void:
+	if _material == null:
+		return
+	if _point_light_pos_rad.size() != MAX_POINT_LIGHTS:
+		_point_light_pos_rad.resize(MAX_POINT_LIGHTS)
+		_point_light_pos_rad.fill(Vector4.ZERO)
+	if _point_light_col_int.size() != MAX_POINT_LIGHTS:
+		_point_light_col_int.resize(MAX_POINT_LIGHTS)
+		_point_light_col_int.fill(Vector4.ZERO)
+	_material.set_shader_parameter("u_point_light_count", mini(_point_lights.size(), MAX_POINT_LIGHTS))
+	_material.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+	_material.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+
+
+func _rebuild_point_light_packed() -> void:
+	_point_light_pos_rad.resize(MAX_POINT_LIGHTS)
+	_point_light_col_int.resize(MAX_POINT_LIGHTS)
+	var cnt: int = mini(_point_lights.size(), MAX_POINT_LIGHTS)
+	for i in range(MAX_POINT_LIGHTS):
+		if i < cnt:
+			var entry: Dictionary = _point_lights[i]
+			var p: Array = entry["pos_vs"]
+			var c: Array = entry["color"]
+			_point_light_pos_rad[i] = Vector4(float(p[0]), float(p[1]), float(p[2]), float(entry["radius_vox"]))
+			_point_light_col_int[i] = Vector4(float(c[0]), float(c[1]), float(c[2]), float(entry["intensity"]))
+		else:
+			_point_light_pos_rad[i] = Vector4.ZERO
+			_point_light_col_int[i] = Vector4.ZERO
+
+
+static func _validate_point_light_entry(raw: Variant, strict_json: bool = false) -> Dictionary:
+	if typeof(raw) != TYPE_DICTIONARY:
+		return {"ok": false, "error": "entry must be a dictionary"}
+	var d: Dictionary = raw as Dictionary
+	var pos_v: Variant = d.get("pos_vs", null)
+	var px: float = 0.0
+	var py: float = 0.0
+	var pz: float = 0.0
+	if not strict_json and pos_v is Vector3:
+		var pv: Vector3 = pos_v as Vector3
+		if not (is_finite(pv.x) and is_finite(pv.y) and is_finite(pv.z)):
+			return {"ok": false, "error": "pos_vs entries must be finite numbers"}
+		px = pv.x
+		py = pv.y
+		pz = pv.z
+	elif typeof(pos_v) == TYPE_ARRAY and (pos_v as Array).size() == 3:
+		var pa: Array = pos_v as Array
+		if not _is_finite_num(pa[0]) or not _is_finite_num(pa[1]) or not _is_finite_num(pa[2]):
+			return {"ok": false, "error": "pos_vs entries must be finite numbers"}
+		px = float(pa[0])
+		py = float(pa[1])
+		pz = float(pa[2])
+	else:
+		return {"ok": false, "error": "pos_vs must be a 3-element numeric array" if strict_json else "pos_vs must be a Vector3 or 3-element numeric array"}
+	if absf(px) > MAX_WORLD_COORD or absf(py) > MAX_WORLD_COORD:
+		return {"ok": false, "error": "pos_vs xy out of bounds [-8192..8192]"}
+	if absf(pz) > MAX_Z_COORD:
+		return {"ok": false, "error": "pos_vs z out of bounds [-512..512]"}
+
+	var rad_v: Variant = d.get("radius_vox", null)
+	if not _is_finite_num(rad_v):
+		return {"ok": false, "error": "radius_vox must be a finite number"}
+	var rad: float = float(rad_v)
+	if rad <= 0.0 or rad > MAX_POINT_LIGHT_RADIUS_VOX:
+		return {"ok": false, "error": "radius_vox out of range (0.0..512.0]"}
+
+	var col_v: Variant = d.get("color", null)
+	var cr: float = 1.0
+	var cg: float = 1.0
+	var cb: float = 1.0
+	if not strict_json and col_v is Color:
+		var cv: Color = col_v as Color
+		if not (is_finite(cv.r) and is_finite(cv.g) and is_finite(cv.b)):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = cv.r
+		cg = cv.g
+		cb = cv.b
+	elif typeof(col_v) == TYPE_ARRAY and (col_v as Array).size() == 3:
+		var ca: Array = col_v as Array
+		if not _is_finite_num(ca[0]) or not _is_finite_num(ca[1]) or not _is_finite_num(ca[2]):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = float(ca[0])
+		cg = float(ca[1])
+		cb = float(ca[2])
+	elif not strict_json and not d.has("color"):
+		cr = 1.0
+		cg = 1.0
+		cb = 1.0
+	else:
+		return {"ok": false, "error": "color must be a 3-element numeric array" if strict_json else "color must be a Color or 3-element numeric array"}
+	if cr < 0.0 or cr > 1.0 or cg < 0.0 or cg > 1.0 or cb < 0.0 or cb > 1.0:
+		return {"ok": false, "error": "color components out of range [0.0..1.0]"}
+
+	var inten: float = 1.0
+	if d.has("intensity"):
+		var int_v: Variant = d["intensity"]
+		if not _is_finite_num(int_v):
+			return {"ok": false, "error": "intensity must be a finite number"}
+		inten = float(int_v)
+		if inten < 0.0 or inten > MAX_POINT_LIGHT_INTENSITY:
+			return {"ok": false, "error": "intensity out of range [0.0..4.0]"}
+
+	return {
+		"ok": true,
+		"dict": {
+			"pos_vs": [px, py, pz],
+			"radius_vox": rad,
+			"color": [cr, cg, cb],
+			"intensity": inten,
+		},
+	}
+
+
+## Set up to 16 unified dynamic point lights shared between terrain and units.
+func set_point_lights(lights: Array) -> void:
+	var canonical: Array = []
+	for raw in lights:
+		if canonical.size() >= MAX_POINT_LIGHTS:
+			break
+		var check: Dictionary = _validate_point_light_entry(raw, false)
+		if bool(check["ok"]):
+			canonical.append(check["dict"])
+	_point_lights = canonical
+	_rebuild_point_light_packed()
+	_push_point_lights_to_material()
+	_request_redraw()
+
+
+func clear_point_lights() -> void:
+	_point_lights.clear()
+	_rebuild_point_light_packed()
+	_push_point_lights_to_material()
+	_request_redraw()
+
+
+func get_point_lights_packed() -> Dictionary:
+	return {
+		"count": _point_lights.size(),
+		"pos_rad": _point_light_pos_rad.duplicate(),
+		"col_int": _point_light_col_int.duplicate(),
+	}
+
+
+func sync_point_lights_to_batch(batch_or_units: Variant) -> void:
+	if batch_or_units == null:
+		return
+	var packed: Dictionary = get_point_lights_packed()
+	var cnt: int = int(packed["count"])
+	var pr: PackedVector4Array = packed["pos_rad"]
+	var ci: PackedVector4Array = packed["col_int"]
+	if batch_or_units is Object and is_instance_valid(batch_or_units) and (batch_or_units as Object).has_method("set_unified_point_lights"):
+		(batch_or_units as Object).call("set_unified_point_lights", cnt, pr, ci)
+	elif batch_or_units is Array:
+		for item in (batch_or_units as Array):
+			if item is Object and is_instance_valid(item) and (item as Object).has_method("set_unified_point_lights"):
+				(item as Object).call("set_unified_point_lights", cnt, pr, ci)
+
+
 func _sync_lighting_uniforms() -> void:
 	if _material == null:
 		return
@@ -347,6 +566,7 @@ func _sync_lighting_uniforms() -> void:
 	_material.set_shader_parameter("hue_shift_strength", hue_shift_strength)
 	_material.set_shader_parameter("animate_water", animate_water)
 	_material.set_shader_parameter("time_sec", _time_sec)
+	_push_point_lights_to_material()
 
 
 func _sync_biome_uniforms(bcols: Dictionary = {}) -> void:
@@ -376,6 +596,512 @@ func _sync_grid_uniforms() -> void:
 	_material.set_shader_parameter("z_min_vox", _z_min_vox)
 	_material.set_shader_parameter("z_max_vox", _z_max_vox)
 	_material.set_shader_parameter("water_level_z", _water_level_z)
+	_sync_pyramid_uniforms()
+	_sync_tactical_uniforms()
+
+
+func _sync_pyramid_uniforms() -> void:
+	if _material == null:
+		return
+	var active: bool = use_height_pyramid and _loaded and _pyr_l1_tex != null and _pyr_l2_tex != null
+	_material.set_shader_parameter("use_height_pyramid", active)
+	if _pyr_l1_tex != null:
+		_material.set_shader_parameter("pyr_l1_tex", _pyr_l1_tex)
+	if _pyr_l2_tex != null:
+		_material.set_shader_parameter("pyr_l2_tex", _pyr_l2_tex)
+	_material.set_shader_parameter("pyr_l1_dims", Vector2(float(_pyr_l1_w), float(_pyr_l1_h)))
+	_material.set_shader_parameter("pyr_l2_dims", Vector2(float(_pyr_l2_w), float(_pyr_l2_h)))
+
+
+func _rebuild_pyramid_full() -> void:
+	if _grid_w < 2 or _grid_h < 2 or _heights.size() != _grid_w * _grid_h:
+		return
+	var lw: int = maxi(1, int(ceili(float(_grid_w - 1) / float(PYR_B1))))
+	var lh: int = maxi(1, int(ceili(float(_grid_h - 1) / float(PYR_B1))))
+	var cw: int = maxi(1, int(ceili(float(lw) / float(PYR_B2))))
+	var ch: int = maxi(1, int(ceili(float(lh) / float(PYR_B2))))
+	var same_pyr: bool = (
+		_pyr_l1_w == lw
+		and _pyr_l1_h == lh
+		and _pyr_l2_w == cw
+		and _pyr_l2_h == ch
+		and _pyr_l1_tex != null
+		and _pyr_l1_img != null
+		and _pyr_l2_tex != null
+		and _pyr_l2_img != null
+	)
+	_pyr_l1_w = lw
+	_pyr_l1_h = lh
+	_pyr_l2_w = cw
+	_pyr_l2_h = ch
+	_pyr_l1_buf.resize(lw * lh)
+	_pyr_l2_buf.resize(cw * ch)
+
+	var has_water: bool = _water_level_z > NO_WATER_Z
+	var gw_max: int = _grid_w - 1
+	var gh_max: int = _grid_h - 1
+	for by in range(lh):
+		var y0: int = by * PYR_B1
+		var y1: int = mini(gh_max, (by + 1) * PYR_B1)
+		var l1_row: int = by * lw
+		for bx in range(lw):
+			var x0: int = bx * PYR_B1
+			var x1: int = mini(gw_max, (bx + 1) * PYR_B1)
+			var m: float = -INF
+			for iy in range(y0, y1 + 1):
+				var h_row: int = iy * _grid_w
+				for ix in range(x0, x1 + 1):
+					var idx: int = h_row + ix
+					var hv: float = _heights[idx]
+					if hv > m:
+						m = hv
+					if has_water and _wet_mask[idx] != 0 and _water_level_z > m:
+						m = _water_level_z
+			_pyr_l1_buf[l1_row + bx] = m + PYR_MARGIN
+
+	for cy in range(ch):
+		var by0: int = cy * PYR_B2
+		var by1: int = mini(lh - 1, (cy + 1) * PYR_B2 - 1)
+		var l2_row: int = cy * cw
+		for cx in range(cw):
+			var bx0: int = cx * PYR_B2
+			var bx1: int = mini(lw - 1, (cx + 1) * PYR_B2 - 1)
+			var m2: float = -INF
+			for by in range(by0, by1 + 1):
+				var l1_row: int = by * lw
+				for bx in range(bx0, bx1 + 1):
+					var v: float = _pyr_l1_buf[l1_row + bx]
+					if v > m2:
+						m2 = v
+			_pyr_l2_buf[l2_row + cx] = m2
+
+	var l1_bytes: PackedByteArray = _pyr_l1_buf.to_byte_array()
+	var l2_bytes: PackedByteArray = _pyr_l2_buf.to_byte_array()
+	if same_pyr:
+		_pyr_l1_img.set_data(lw, lh, false, Image.FORMAT_RF, l1_bytes)
+		_pyr_l1_tex.update(_pyr_l1_img)
+		_pyr_l2_img.set_data(cw, ch, false, Image.FORMAT_RF, l2_bytes)
+		_pyr_l2_tex.update(_pyr_l2_img)
+	else:
+		_pyr_l1_img = Image.create_from_data(lw, lh, false, Image.FORMAT_RF, l1_bytes)
+		_pyr_l1_tex = ImageTexture.create_from_image(_pyr_l1_img)
+		_pyr_l2_img = Image.create_from_data(cw, ch, false, Image.FORMAT_RF, l2_bytes)
+		_pyr_l2_tex = ImageTexture.create_from_image(_pyr_l2_img)
+
+
+func _rebuild_pyramid_region(px0: int, py0: int, px1: int, py1: int) -> void:
+	if _pyr_l1_w <= 0 or _pyr_l1_h <= 0 or _pyr_l2_w <= 0 or _pyr_l2_h <= 0:
+		return
+	if _pyr_l1_img == null or _pyr_l1_tex == null or _pyr_l2_img == null or _pyr_l2_tex == null:
+		return
+	var cpx0: int = clampi(px0, 0, _grid_w - 1)
+	var cpy0: int = clampi(py0, 0, _grid_h - 1)
+	var cpx1: int = clampi(px1, cpx0, _grid_w - 1)
+	var cpy1: int = clampi(py1, cpy0, _grid_h - 1)
+
+	# Cover shared ×8 boundaries; maxi(0, ...) avoids GDScript constant-folded (-1) >> 3 parse error
+	var bx0: int = clampi(maxi(0, cpx0 - 1) >> 3, 0, _pyr_l1_w - 1)
+	var bx1: int = clampi(cpx1 >> 3, 0, _pyr_l1_w - 1)
+	var by0: int = clampi(maxi(0, cpy0 - 1) >> 3, 0, _pyr_l1_h - 1)
+	var by1: int = clampi(cpy1 >> 3, 0, _pyr_l1_h - 1)
+
+	var has_water: bool = _water_level_z > NO_WATER_Z
+	var gw_max: int = _grid_w - 1
+	var gh_max: int = _grid_h - 1
+	for by in range(by0, by1 + 1):
+		var y0: int = by * PYR_B1
+		var y1: int = mini(gh_max, (by + 1) * PYR_B1)
+		var l1_row: int = by * _pyr_l1_w
+		for bx in range(bx0, bx1 + 1):
+			var x0: int = bx * PYR_B1
+			var x1: int = mini(gw_max, (bx + 1) * PYR_B1)
+			var m: float = -INF
+			for iy in range(y0, y1 + 1):
+				var h_row: int = iy * _grid_w
+				for ix in range(x0, x1 + 1):
+					var idx: int = h_row + ix
+					var hv: float = _heights[idx]
+					if hv > m:
+						m = hv
+					if has_water and _wet_mask[idx] != 0 and _water_level_z > m:
+						m = _water_level_z
+			_pyr_l1_buf[l1_row + bx] = m + PYR_MARGIN
+
+	var cx0: int = clampi(bx0 >> 2, 0, _pyr_l2_w - 1)
+	var cx1: int = clampi(bx1 >> 2, 0, _pyr_l2_w - 1)
+	var cy0: int = clampi(by0 >> 2, 0, _pyr_l2_h - 1)
+	var cy1: int = clampi(by1 >> 2, 0, _pyr_l2_h - 1)
+	for cy in range(cy0, cy1 + 1):
+		var rby0: int = cy * PYR_B2
+		var rby1: int = mini(_pyr_l1_h - 1, (cy + 1) * PYR_B2 - 1)
+		var l2_row: int = cy * _pyr_l2_w
+		for cx in range(cx0, cx1 + 1):
+			var rbx0: int = cx * PYR_B2
+			var rbx1: int = mini(_pyr_l1_w - 1, (cx + 1) * PYR_B2 - 1)
+			var m2: float = -INF
+			for by in range(rby0, rby1 + 1):
+				var l1_row: int = by * _pyr_l1_w
+				for bx in range(rbx0, rbx1 + 1):
+					var v: float = _pyr_l1_buf[l1_row + bx]
+					if v > m2:
+						m2 = v
+			_pyr_l2_buf[l2_row + cx] = m2
+
+	_pyr_l1_img.set_data(_pyr_l1_w, _pyr_l1_h, false, Image.FORMAT_RF, _pyr_l1_buf.to_byte_array())
+	_pyr_l1_tex.update(_pyr_l1_img)
+	_pyr_l2_img.set_data(_pyr_l2_w, _pyr_l2_h, false, Image.FORMAT_RF, _pyr_l2_buf.to_byte_array())
+	_pyr_l2_tex.update(_pyr_l2_img)
+
+
+## Return conservative 2-level height pyramid dimensions and VRAM overhead.
+func get_pyramid_stats() -> Dictionary:
+	var l1_bytes: int = _pyr_l1_buf.size() * 4
+	var l2_bytes: int = _pyr_l2_buf.size() * 4
+	return {
+		"enabled": use_height_pyramid,
+		"b1": PYR_B1,
+		"b2": PYR_B2,
+		"margin": PYR_MARGIN,
+		"l1_dims": Vector2i(_pyr_l1_w, _pyr_l1_h),
+		"l2_dims": Vector2i(_pyr_l2_w, _pyr_l2_h),
+		"l1_bytes": l1_bytes,
+		"l2_bytes": l2_bytes,
+		"total_bytes": l1_bytes + l2_bytes,
+	}
+
+
+func _sync_tactical_uniforms() -> void:
+	if _material == null:
+		return
+	if _fow_tex != null:
+		_material.set_shader_parameter("fow_tex", _fow_tex)
+	if _tread_tex != null:
+		_material.set_shader_parameter("tread_tex", _tread_tex)
+	_material.set_shader_parameter("fow_enabled", _fow_enabled)
+	_material.set_shader_parameter("tread_enabled", _tread_enabled)
+	_push_rings_to_material()
+
+
+func _push_rings_to_material() -> void:
+	if _material == null:
+		return
+	if _ring_pos_rad_w.size() != MAX_TACTICAL_RINGS:
+		_ring_pos_rad_w.resize(MAX_TACTICAL_RINGS)
+		_ring_pos_rad_w.fill(Vector4.ZERO)
+	if _ring_col_style.size() != MAX_TACTICAL_RINGS:
+		_ring_col_style.resize(MAX_TACTICAL_RINGS)
+		_ring_col_style.fill(Vector4.ZERO)
+	_material.set_shader_parameter("u_ring_count", mini(_tactical_rings.size(), MAX_TACTICAL_RINGS))
+	_material.set_shader_parameter("u_ring_pos_rad_w", _ring_pos_rad_w)
+	_material.set_shader_parameter("u_ring_col_style", _ring_col_style)
+
+
+func _rebuild_ring_packed() -> void:
+	_ring_pos_rad_w.resize(MAX_TACTICAL_RINGS)
+	_ring_col_style.resize(MAX_TACTICAL_RINGS)
+	var cnt: int = mini(_tactical_rings.size(), MAX_TACTICAL_RINGS)
+	for i in range(MAX_TACTICAL_RINGS):
+		if i < cnt:
+			var entry: Dictionary = _tactical_rings[i]
+			var p: Array = entry["pos_xy"]
+			var c: Array = entry["color"]
+			var alpha: float = absf(float(c[3])) if c.size() >= 4 else 1.0
+			var dashed: bool = bool(entry.get("dashed", false))
+			_ring_pos_rad_w[i] = Vector4(float(p[0]), float(p[1]), float(entry["radius_vox"]), float(entry["width_vox"]))
+			_ring_col_style[i] = Vector4(float(c[0]), float(c[1]), float(c[2]), -alpha if dashed else alpha)
+		else:
+			_ring_pos_rad_w[i] = Vector4.ZERO
+			_ring_col_style[i] = Vector4.ZERO
+
+
+static func _validate_tactical_ring_entry(raw: Variant, strict_json: bool = false) -> Dictionary:
+	if typeof(raw) != TYPE_DICTIONARY:
+		return {"ok": false, "error": "ring entry must be a dictionary"}
+	var d: Dictionary = raw as Dictionary
+	var pos_v: Variant = d.get("pos_xy", null)
+	var px: float = 0.0
+	var py: float = 0.0
+	if not strict_json and pos_v is Vector2:
+		var pv: Vector2 = pos_v as Vector2
+		if not (is_finite(pv.x) and is_finite(pv.y)):
+			return {"ok": false, "error": "pos_xy entries must be finite numbers"}
+		px = pv.x
+		py = pv.y
+	elif typeof(pos_v) == TYPE_ARRAY and (pos_v as Array).size() == 2:
+		var pa: Array = pos_v as Array
+		if not _is_finite_num(pa[0]) or not _is_finite_num(pa[1]):
+			return {"ok": false, "error": "pos_xy entries must be finite numbers"}
+		px = float(pa[0])
+		py = float(pa[1])
+	else:
+		return {"ok": false, "error": "pos_xy must be a 2-element numeric array" if strict_json else "pos_xy must be a Vector2 or 2-element numeric array"}
+	if absf(px) > MAX_WORLD_COORD or absf(py) > MAX_WORLD_COORD:
+		return {"ok": false, "error": "pos_xy out of bounds [-8192..8192]"}
+
+	var rad_v: Variant = d.get("radius_vox", null)
+	if not _is_finite_num(rad_v):
+		return {"ok": false, "error": "radius_vox must be a finite number"}
+	var rad: float = float(rad_v)
+	if rad <= 0.0 or rad > MAX_CRATER_RADIUS_VOX:
+		return {"ok": false, "error": "radius_vox out of range (0.0..512.0]"}
+
+	var w_vox: float = 1.5
+	if d.has("width_vox"):
+		var w_v: Variant = d["width_vox"]
+		if not _is_finite_num(w_v):
+			return {"ok": false, "error": "width_vox must be a finite number"}
+		w_vox = float(w_v)
+		if w_vox <= 0.0 or w_vox > MAX_RING_WIDTH_VOX:
+			return {"ok": false, "error": "width_vox out of range (0.0..32.0]"}
+
+	var col_v: Variant = d.get("color", null)
+	var cr: float = 0.25
+	var cg: float = 0.92
+	var cb: float = 0.45
+	var ca: float = 0.85
+	var has_alpha: bool = false
+	if not strict_json and col_v is Color:
+		var cv: Color = col_v as Color
+		if not (is_finite(cv.r) and is_finite(cv.g) and is_finite(cv.b) and is_finite(cv.a)):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = cv.r
+		cg = cv.g
+		cb = cv.b
+		ca = absf(cv.a)
+		has_alpha = true
+	elif typeof(col_v) == TYPE_ARRAY and ((col_v as Array).size() == 3 or (col_v as Array).size() == 4):
+		var ca_arr: Array = col_v as Array
+		if not _is_finite_num(ca_arr[0]) or not _is_finite_num(ca_arr[1]) or not _is_finite_num(ca_arr[2]):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = float(ca_arr[0])
+		cg = float(ca_arr[1])
+		cb = float(ca_arr[2])
+		if ca_arr.size() == 4:
+			if not _is_finite_num(ca_arr[3]):
+				return {"ok": false, "error": "color alpha must be a finite number"}
+			ca = float(ca_arr[3])
+			has_alpha = true
+	elif not strict_json and not d.has("color"):
+		pass
+	else:
+		return {"ok": false, "error": "color must be a 3- or 4-element numeric array" if strict_json else "color must be a Color or 3/4-element numeric array"}
+	if cr < 0.0 or cr > 1.0 or cg < 0.0 or cg > 1.0 or cb < 0.0 or cb > 1.0 or ca < 0.0 or ca > 1.0:
+		return {"ok": false, "error": "color components out of range [0.0..1.0]"}
+
+	var dashed: bool = false
+	if d.has("dashed"):
+		if typeof(d["dashed"]) != TYPE_BOOL:
+			return {"ok": false, "error": "dashed must be a boolean"}
+		dashed = d["dashed"] as bool
+
+	var out_col: Array = [cr, cg, cb, ca] if has_alpha else [cr, cg, cb]
+	return {
+		"ok": true,
+		"dict": {
+			"pos_xy": [px, py],
+			"radius_vox": rad,
+			"width_vox": w_vox,
+			"color": out_col,
+			"dashed": dashed,
+		},
+	}
+
+
+func set_fow_enabled(enabled: bool) -> void:
+	_fow_enabled = enabled
+	if _material != null:
+		_material.set_shader_parameter("fow_enabled", _fow_enabled)
+	_request_redraw()
+
+
+func is_fow_enabled() -> bool:
+	return _fow_enabled
+
+
+func clear_fow(initial_byte: int = 0) -> void:
+	if not _loaded or _fow_buf.is_empty():
+		return
+	_fow_buf.fill(clampi(initial_byte, 0, 255))
+	_fow_dirty = true
+	_tactical_dirty = true
+	_request_redraw()
+
+
+func reveal_fow_circle(world_xy: Vector2, radius_vox: float, visible_val: int = 255) -> void:
+	if not _loaded or _fow_buf.is_empty():
+		return
+	if not is_finite(world_xy.x) or not is_finite(world_xy.y) or not is_finite(radius_vox) or radius_vox <= 0.0:
+		return
+	var val: int = clampi(visible_val, 0, 255)
+	var ix0: int = clampi(int(floor((world_xy.x - radius_vox + _world_half_w) / _cell_size)), 0, _grid_w - 1)
+	var ix1: int = clampi(int(ceil((world_xy.x + radius_vox + _world_half_w) / _cell_size)), 0, _grid_w - 1)
+	var iy0: int = clampi(int(floor((world_xy.y - radius_vox + _world_half_d) / _cell_size)), 0, _grid_h - 1)
+	var iy1: int = clampi(int(ceil((world_xy.y + radius_vox + _world_half_d) / _cell_size)), 0, _grid_h - 1)
+	var r2: float = radius_vox * radius_vox
+	var changed: bool = false
+	for iy in range(iy0, iy1 + 1):
+		var wy: float = float(iy) * _cell_size - _world_half_d
+		var dy: float = wy - world_xy.y
+		var dy2: float = dy * dy
+		var row_off: int = iy * _grid_w
+		for ix in range(ix0, ix1 + 1):
+			var wx: float = float(ix) * _cell_size - _world_half_w
+			var dx: float = wx - world_xy.x
+			if dx * dx + dy2 <= r2:
+				var idx: int = row_off + ix
+				if val > _fow_buf[idx]:
+					_fow_buf[idx] = val
+					changed = true
+	if changed:
+		_fow_dirty = true
+		_tactical_dirty = true
+		_request_redraw()
+
+
+func decay_fow_visible_to_explored(explored_val: int = 128) -> void:
+	if not _loaded or _fow_buf.is_empty():
+		return
+	var exp_v: int = clampi(explored_val, 1, 254)
+	var changed: bool = false
+	for i in range(_fow_buf.size()):
+		if _fow_buf[i] > exp_v:
+			_fow_buf[i] = exp_v
+			changed = true
+	if changed:
+		_fow_dirty = true
+		_tactical_dirty = true
+		_request_redraw()
+
+
+## Return FoW state at world_xy: 0 = SHROUD, 1 = EXPLORED, 2 = VISIBLE.
+func get_fow_state(world_xy: Vector2) -> int:
+	if not _loaded or _fow_buf.is_empty():
+		return 2
+	if not is_finite(world_xy.x) or not is_finite(world_xy.y):
+		return 0
+	var ix: int = clampi(int(round((world_xy.x + _world_half_w) / _cell_size)), 0, _grid_w - 1)
+	var iy: int = clampi(int(round((world_xy.y + _world_half_d) / _cell_size)), 0, _grid_h - 1)
+	var v: int = _fow_buf[iy * _grid_w + ix]
+	if v >= 192:
+		return 2
+	elif v >= 64:
+		return 1
+	return 0
+
+
+func _tread_cell_sizes() -> Vector2:
+	var map_w: float = float(maxi(1, _grid_w - 1)) * _cell_size
+	var map_d: float = float(maxi(1, _grid_h - 1)) * _cell_size
+	return Vector2(map_w / float(maxi(1, _tread_w)), map_d / float(maxi(1, _tread_h)))
+
+
+func _set_tread_cell_max(tx: int, ty: int, lvl: int) -> bool:
+	var shift: int = (tx & 3) * 2
+	var b_idx: int = ty * _tread_packed_w + (tx >> 2)
+	var cur_b: int = _tread_buf[b_idx]
+	var old_lvl: int = (cur_b >> shift) & 3
+	var new_lvl: int = maxi(old_lvl, lvl)
+	if new_lvl == old_lvl:
+		return false
+	_tread_buf[b_idx] = (cur_b & ~(3 << shift)) | (new_lvl << shift)
+	return true
+
+
+func stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void:
+	if not _loaded or _tread_buf.is_empty() or _tread_w <= 0 or _tread_h <= 0 or _tread_packed_w <= 0:
+		return
+	if not is_finite(world_xy.x) or not is_finite(world_xy.y) or not is_finite(radius_vox) or not is_finite(strength):
+		return
+	if radius_vox <= 0.0 or strength <= 0.0:
+		return
+	var lvl: int = clampi(int(round(clampf(strength, 0.0, 1.0) * 3.0)), 0, 3)
+	if lvl <= 0:
+		return
+	var cs: Vector2 = _tread_cell_sizes()
+	var tcx: float = maxf(1e-4, cs.x)
+	var tcy: float = maxf(1e-4, cs.y)
+	var changed: bool = false
+	if _is_world_in_bounds(world_xy):
+		var ctx: int = clampi(int(floor((world_xy.x + _world_half_w) / tcx)), 0, _tread_w - 1)
+		var cty: int = clampi(int(floor((world_xy.y + _world_half_d) / tcy)), 0, _tread_h - 1)
+		if _set_tread_cell_max(ctx, cty, lvl):
+			changed = true
+	var r2: float = radius_vox * radius_vox
+	var tx0: int = clampi(int(floor((world_xy.x - radius_vox + _world_half_w) / tcx)), 0, _tread_w - 1)
+	var tx1: int = clampi(int(floor((world_xy.x + radius_vox + _world_half_w) / tcx)), 0, _tread_w - 1)
+	var ty0: int = clampi(int(floor((world_xy.y - radius_vox + _world_half_d) / tcy)), 0, _tread_h - 1)
+	var ty1: int = clampi(int(floor((world_xy.y + radius_vox + _world_half_d) / tcy)), 0, _tread_h - 1)
+	for ty in range(ty0, ty1 + 1):
+		var cwy: float = -_world_half_d + (float(ty) + 0.5) * tcy
+		var dy: float = cwy - world_xy.y
+		var dy2: float = dy * dy
+		for tx in range(tx0, tx1 + 1):
+			var cwx: float = -_world_half_w + (float(tx) + 0.5) * tcx
+			var dx: float = cwx - world_xy.x
+			if dx * dx + dy2 <= r2:
+				if _set_tread_cell_max(tx, ty, lvl):
+					changed = true
+	if changed:
+		_tread_dirty = true
+		_tactical_dirty = true
+		_request_redraw()
+
+
+func stamp_tread_segment(from_xy: Vector2, to_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void:
+	if not _loaded or _tread_buf.is_empty() or _tread_w <= 0 or _tread_h <= 0:
+		return
+	if not is_finite(from_xy.x) or not is_finite(from_xy.y) or not is_finite(to_xy.x) or not is_finite(to_xy.y):
+		return
+	if not is_finite(radius_vox) or not is_finite(strength) or radius_vox <= 0.0 or strength <= 0.0:
+		return
+	var cs: Vector2 = _tread_cell_sizes()
+	var step_d: float = maxf(0.1, 0.5 * minf(cs.x, cs.y))
+	var dist: float = (to_xy - from_xy).length()
+	var steps: int = clampi(int(ceil(dist / step_d)), 1, 4096)
+	for i in range(steps + 1):
+		stamp_tread_mark(from_xy.lerp(to_xy, float(i) / float(steps)), radius_vox, strength)
+
+
+func clear_tread_marks() -> void:
+	if not _loaded or _tread_buf.is_empty():
+		return
+	_tread_buf.fill(0)
+	_tread_dirty = true
+	_tactical_dirty = true
+	_request_redraw()
+
+
+func flush_tactical_textures() -> void:
+	if _fow_dirty and _fow_img != null and _fow_tex != null:
+		_fow_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _fow_buf)
+		_fow_tex.update(_fow_img)
+		_fow_dirty = false
+	if _tread_dirty and _tread_img != null and _tread_tex != null:
+		_tread_img.set_data(_tread_packed_w, _tread_h, false, Image.FORMAT_R8, _tread_buf)
+		_tread_tex.update(_tread_img)
+		_tread_dirty = false
+	_tactical_dirty = _fow_dirty or _tread_dirty
+
+
+func set_tactical_rings(rings: Array) -> void:
+	var canonical: Array = []
+	for raw in rings:
+		if canonical.size() >= MAX_TACTICAL_RINGS:
+			break
+		var check: Dictionary = _validate_tactical_ring_entry(raw, false)
+		if bool(check["ok"]):
+			canonical.append(check["dict"])
+	_tactical_rings = canonical
+	_rebuild_ring_packed()
+	_push_rings_to_material()
+	_request_redraw()
+
+
+func clear_tactical_rings() -> void:
+	_tactical_rings.clear()
+	_rebuild_ring_packed()
+	_push_rings_to_material()
+	_request_redraw()
 
 
 func _sync_all_uniforms() -> void:
@@ -383,6 +1109,9 @@ func _sync_all_uniforms() -> void:
 	_sync_lighting_uniforms()
 	if _loaded:
 		_sync_grid_uniforms()
+	else:
+		_sync_pyramid_uniforms()
+		_sync_tactical_uniforms()
 
 
 ## Load a `vsmap/1` JSON file with strict RFC-1950 validation.
@@ -491,7 +1220,19 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	new_scorch.resize(n)
 	new_scorch.fill(0)
 
-	var same_grid: bool = (_loaded and _grid_w == gw and _grid_h == gd and _height_wet_tex != null and _scorch_tex != null)
+	var new_fow := PackedByteArray()
+	new_fow.resize(n)
+	new_fow.fill(0)
+
+	var new_tread_w: int = clampi(((gw - 1) * 2 + 3) & ~3, 16, 256)
+	var new_tread_h: int = clampi((gd - 1) * 2, 16, 256)
+	var new_tread_packed_w: int = new_tread_w >> 2
+	var new_tread := PackedByteArray()
+	new_tread.resize(new_tread_packed_w * new_tread_h)
+	new_tread.fill(0)
+
+	var same_grid: bool = (_loaded and _grid_w == gw and _grid_h == gd and _height_wet_tex != null and _scorch_tex != null and _fow_tex != null)
+	var same_tread: bool = (_loaded and _tread_w == new_tread_w and _tread_h == new_tread_h and _tread_packed_w == new_tread_packed_w and _tread_tex != null and _tread_img != null)
 	var same_splat: bool = (_loaded and _splat_size == s_sz and _splat_tex != null)
 
 	_biome = biome_key
@@ -508,6 +1249,14 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	_wet_mask = new_wet
 	_height_wet_buf = new_hw
 	_scorch_buf = new_scorch
+	_fow_buf = new_fow
+	_tread_w = new_tread_w
+	_tread_h = new_tread_h
+	_tread_packed_w = new_tread_packed_w
+	_tread_buf = new_tread
+	_fow_dirty = false
+	_tread_dirty = false
+	_tactical_dirty = false
 	_base_heights = new_heights.duplicate()
 	_base_wet_mask = new_wet.duplicate()
 	_base_z_min_vox = _z_min_vox
@@ -515,6 +1264,9 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	_crater_log.clear()
 	_crater_count = 0
 	_source_map_path = ""
+	clear_point_lights()
+	set_fow_enabled(false)
+	clear_tactical_rings()
 
 	var hw_bytes: PackedByteArray = _height_wet_buf.to_byte_array()
 	var splat_bytes: PackedByteArray = raw_s.duplicate()
@@ -523,11 +1275,22 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 		_height_wet_tex.update(_height_wet_img)
 		_scorch_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
 		_scorch_tex.update(_scorch_img)
+		_fow_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _fow_buf)
+		_fow_tex.update(_fow_img)
 	else:
 		_height_wet_img = Image.create_from_data(_grid_w, _grid_h, false, Image.FORMAT_RGF, hw_bytes)
 		_height_wet_tex = ImageTexture.create_from_image(_height_wet_img)
 		_scorch_img = Image.create_from_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
 		_scorch_tex = ImageTexture.create_from_image(_scorch_img)
+		_fow_img = Image.create_from_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _fow_buf)
+		_fow_tex = ImageTexture.create_from_image(_fow_img)
+
+	if same_tread:
+		_tread_img.set_data(_tread_packed_w, _tread_h, false, Image.FORMAT_R8, _tread_buf)
+		_tread_tex.update(_tread_img)
+	else:
+		_tread_img = Image.create_from_data(_tread_packed_w, _tread_h, false, Image.FORMAT_R8, _tread_buf)
+		_tread_tex = ImageTexture.create_from_image(_tread_img)
 
 	if same_splat:
 		_splat_img.set_data(_splat_size, _splat_size, false, Image.FORMAT_RGBA8, splat_bytes)
@@ -536,7 +1299,8 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 		_splat_img = Image.create_from_data(_splat_size, _splat_size, false, Image.FORMAT_RGBA8, splat_bytes)
 		_splat_tex = ImageTexture.create_from_image(_splat_img)
 
-	_vram_bytes = hw_bytes.size() + splat_bytes.size() + _scorch_buf.size()
+	_rebuild_pyramid_full()
+	_vram_bytes = hw_bytes.size() + splat_bytes.size() + _scorch_buf.size() + _fow_buf.size() + _tread_buf.size() + (_pyr_l1_buf.size() * 4) + (_pyr_l2_buf.size() * 4)
 
 	var lighting_raw: Variant = data.get("lighting", {})
 	if lighting_raw is Dictionary:
@@ -659,17 +1423,23 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 			touched += 1
 			if rn < 1.0:
 				var bowl: float = pow(1.0 - rn * rn, 1.5)
-				var nh: float = maxf(-56.0, _heights[idx] - depth_vox * bowl)
+				var nh: float = minf(_heights[idx], maxf(-56.0, _heights[idx] - depth_vox * bowl))
 				_heights[idx] = nh
 				_height_wet_buf[idx * 2] = nh
 				if nh - 4.0 < _z_min_vox:
 					_z_min_vox = nh - 4.0
 					z_min_changed = true
+				if nh + 4.0 > _z_max_vox:
+					_z_max_vox = nh + 4.0
+					z_max_changed = true
 			elif rim_vox > 0.001:
 				var rim_u: float = (rn - 1.0) / 0.35
-				var nh: float = minf(180.0, _heights[idx] + rim_vox * sin(PI * rim_u))
+				var nh: float = maxf(_heights[idx], minf(180.0, _heights[idx] + rim_vox * (4.0 * rim_u * (1.0 - rim_u))))
 				_heights[idx] = nh
 				_height_wet_buf[idx * 2] = nh
+				if nh - 4.0 < _z_min_vox:
+					_z_min_vox = nh - 4.0
+					z_min_changed = true
 				if nh + 4.0 > _z_max_vox:
 					_z_max_vox = nh + 4.0
 					z_max_changed = true
@@ -692,6 +1462,10 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 		}
 
 	# Local topological BFS flood propagation from existing neighboring wet cells only.
+	var px0: int = ix0
+	var px1: int = ix1
+	var py0: int = iy0
+	var py1: int = iy1
 	var breached_water: bool = false
 	var flooded_cells: int = 0
 	if has_water:
@@ -720,15 +1494,57 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 				if _wet_mask[nidx] == 0 and _heights[nidx] < _water_level_z:
 					_wet_mask[nidx] = 1
 					_height_wet_buf[nidx * 2 + 1] = 1.0
+					if nx < px0:
+						px0 = nx
+					if nx > px1:
+						px1 = nx
+					if ny < py0:
+						py0 = ny
+					if ny > py1:
+						py1 = ny
 					breached_water = true
 					flooded_cells += 1
 					queue.append(Vector2i(nx, ny))
 
+	# Clear 2-bit tread marks strictly inside the crater bowl (world_xy ± radius_vox)
+	var tread_changed: bool = false
+	if _tread_w > 0 and _tread_h > 0 and _tread_packed_w > 0 and not _tread_buf.is_empty():
+		var cs_t: Vector2 = _tread_cell_sizes()
+		var tcx: float = maxf(1e-4, cs_t.x)
+		var tcy: float = maxf(1e-4, cs_t.y)
+		var tr2: float = radius_vox * radius_vox
+		var tx0: int = clampi(int(floor((world_xy.x - radius_vox + _world_half_w) / tcx)), 0, _tread_w - 1)
+		var tx1: int = clampi(int(floor((world_xy.x + radius_vox + _world_half_w) / tcx)), 0, _tread_w - 1)
+		var ty0: int = clampi(int(floor((world_xy.y - radius_vox + _world_half_d) / tcy)), 0, _tread_h - 1)
+		var ty1: int = clampi(int(floor((world_xy.y + radius_vox + _world_half_d) / tcy)), 0, _tread_h - 1)
+		for ty in range(ty0, ty1 + 1):
+			var cwy: float = -_world_half_d + (float(ty) + 0.5) * tcy
+			var tdy: float = cwy - world_xy.y
+			var tdy2: float = tdy * tdy
+			var trow: int = ty * _tread_packed_w
+			for tx in range(tx0, tx1 + 1):
+				var cwx: float = -_world_half_w + (float(tx) + 0.5) * tcx
+				var tdx: float = cwx - world_xy.x
+				if tdx * tdx + tdy2 < tr2:
+					var b_idx: int = trow + (tx >> 2)
+					var mask: int = ~(3 << ((tx & 3) * 2))
+					var old_b: int = _tread_buf[b_idx]
+					var new_b: int = old_b & mask
+					if new_b != old_b:
+						_tread_buf[b_idx] = new_b
+						tread_changed = true
+
 	var t0: int = Time.get_ticks_usec()
+	_rebuild_pyramid_region(px0, py0, px1, py1)
 	_height_wet_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_RGF, _height_wet_buf.to_byte_array())
 	_height_wet_tex.update(_height_wet_img)
 	_scorch_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
 	_scorch_tex.update(_scorch_img)
+	if tread_changed and _tread_img != null and _tread_tex != null:
+		_tread_img.set_data(_tread_packed_w, _tread_h, false, Image.FORMAT_R8, _tread_buf)
+		_tread_tex.update(_tread_img)
+		_tread_dirty = false
+		_tactical_dirty = _fow_dirty
 	if z_min_changed and _material != null:
 		_material.set_shader_parameter("z_min_vox", _z_min_vox)
 	if z_max_changed and _material != null:
@@ -790,10 +1606,13 @@ func canvas_to_world_pos(canvas_pos: Vector2) -> Vector3:
 		var w0: Vector2 = _art_px_to_world_xy_at_z(art_px, 0.0, cos_y, sin_y, squash_y, cos_p)
 		return Vector3(w0.x, w0.y, 0.0)
 
-	var z_hi: float = _z_max_vox
-	var z_lo: float = _z_min_vox
-	var steps: int = 160
-	var dz: float = (z_hi - z_lo) / float(steps)
+	var z_hi: float = maxf(_z_max_vox, _z_min_vox + 1.0)
+	var z_lo: float = minf(_z_min_vox, z_hi - 1.0)
+	var z_span: float = z_hi - z_lo
+	var max_dz_xy: float = 0.5 * maxf(1.0, _cell_size) * maxf(0.15, squash_y) / maxf(0.1, cos_p)
+	var eff_step_z: float = minf(maxf(0.5, voxel_step_z), max_dz_xy)
+	var steps: int = clampi(int(ceil(z_span / eff_step_z)), 8, 511)
+	var dz: float = z_span / float(steps)
 	var z_prev: float = z_hi
 
 	for i in range(steps + 1):
@@ -867,12 +1686,38 @@ func compute_unit_occlusion(world_vs: Vector3, unit_height_vox: float = 12.0) ->
 	}
 
 
+## Return zero-VRAM shader binding dictionary shared with `SpriteStack2D` & `SpriteStackBatch2D`.
+func get_terrain_shader_binding() -> Dictionary:
+	var t_scale: float = get_global_transform().x.length() if is_inside_tree() else absf(scale.x)
+	var t_ps: float = maxf(0.001, pixel_scale * maxf(0.001, t_scale))
+	return {
+		"enabled": _loaded and _height_wet_tex != null,
+		"heights_wet_tex": _height_wet_tex,
+		"fow_tex": _fow_tex,
+		"fow_enabled": _fow_enabled,
+		"map_min_xy": Vector2(-_world_half_w, -_world_half_d),
+		"map_size_xy": Vector2(float(maxi(1, _grid_w - 1)) * _cell_size, float(maxi(1, _grid_h - 1)) * _cell_size),
+		"grid_dims": Vector2(float(_grid_w), float(_grid_h)),
+		"cell_size_vox": _cell_size,
+		"z_min_vox": _z_min_vox,
+		"z_max_vox": _z_max_vox,
+		"voxel_step_z": voxel_step_z,
+		"water_level_z": _water_level_z,
+		"cam_yaw_rad": deg_to_rad(camera_yaw_deg),
+		"xray_enabled": unit_occlusion_enabled,
+		"xray_color": Color(0.35, 0.78, 1.0, 1.0),
+		"conforming_shadows": true,
+		"terrain_pixel_scale": t_ps,
+	}
+
+
 ## Project, align, and apply foreground cliff occlusion to a list of `SpriteStack2D` units.
 ## Each entry expects `{"node": Node2D, "world_pos": Vector3}` (or `"world_xy": Vector2`)
 ## with optional `"unit_height_vox": float`.
-func sync_sprite_stack_units(units: Array[Dictionary]) -> Array[Dictionary]:
+func sync_sprite_stack_units(units: Array[Dictionary], per_pixel_terrain_binding: bool = true) -> Array[Dictionary]:
 	var results: Array[Dictionary] = []
 	var terrain_xform: Transform2D = get_global_transform() if is_inside_tree() else Transform2D.IDENTITY
+	var binding: Dictionary = get_terrain_shader_binding() if per_pixel_terrain_binding else {}
 	for entry in units:
 		var node_v: Variant = entry.get("node", null)
 		if node_v == null or not (node_v is Node2D):
@@ -911,6 +1756,11 @@ func sync_sprite_stack_units(units: Array[Dictionary]) -> Array[Dictionary]:
 		}
 		node.set("terrain_occlusion_alpha", unit_occlusion_alpha)
 		node.set("terrain_occlude_z_vox", float(occ["occluded_z_vox"]))
+		if per_pixel_terrain_binding:
+			if node.has_method("set_terrain_binding"):
+				node.call("set_terrain_binding", binding)
+			if node.has_method("set_unit_world_pos"):
+				node.call("set_unit_world_pos", wpos)
 
 		results.append({
 			"node": node,
@@ -922,6 +1772,101 @@ func sync_sprite_stack_units(units: Array[Dictionary]) -> Array[Dictionary]:
 			"blocker_height_vox": float(occ["blocker_height_vox"]),
 		})
 	return results
+
+
+## Broadcast terrain binding, unified point lights, camera/sun state, unit sync,
+## and `MultiMesh` swarm instance updates to a `SpriteStackBatch2D` node.
+func sync_batch_2d(batch: Node2D, units: Array = [], swarm_specs: Dictionary = {}) -> Dictionary:
+	if batch == null or not is_instance_valid(batch):
+		return {"ok": false, "error": "invalid batch", "units": []}
+	var binding: Dictionary = get_terrain_shader_binding()
+	var terrain_xform: Transform2D = get_global_transform() if is_inside_tree() else Transform2D.IDENTITY
+
+	if batch.has_method("set_terrain_binding"):
+		batch.call("set_terrain_binding", binding)
+	sync_point_lights_to_batch(batch)
+	if batch.has_method("update_swarm_camera_and_sun"):
+		batch.call(
+			"update_swarm_camera_and_sun",
+			camera_yaw_deg,
+			pitch_deg,
+			sun_az_deg,
+			sun_elev_deg,
+			pixel_scale,
+			_z_min_vox,
+			_z_max_vox
+		)
+
+	var typed_units: Array[Dictionary] = []
+	for u in units:
+		if u is Dictionary:
+			typed_units.append(u as Dictionary)
+	var unit_results: Array[Dictionary] = sync_sprite_stack_units(typed_units, true)
+	var fow_on: bool = bool(binding.get("fow_enabled", false))
+	for ur in unit_results:
+		var unode: Node2D = ur.get("node", null) as Node2D
+		if unode == null or not is_instance_valid(unode):
+			continue
+		if not fow_on:
+			unode.visible = true
+		else:
+			var is_static: bool = bool(unode.get("fow_visible_in_explored"))
+			var wpos: Vector3 = ur["world_pos"]
+			var fstate: int = get_fow_state(Vector2(wpos.x, wpos.y))
+			unode.visible = fstate >= (1 if is_static else 2)
+
+	var swarm_counts: Dictionary = {}
+	if batch.has_method("set_swarm_instances"):
+		for sk_v in swarm_specs.keys():
+			var sk: String = str(sk_v)
+			var raw_list: Variant = swarm_specs[sk_v]
+			if not (raw_list is Array):
+				continue
+			var inst_out: Array = []
+			for raw_item in (raw_list as Array):
+				var wpos := Vector3.ZERO
+				var item_dict: Dictionary = {}
+				var flags: int = 0
+				if raw_item is Vector3:
+					wpos = raw_item as Vector3
+				elif raw_item is Vector2:
+					var wxy: Vector2 = raw_item as Vector2
+					var wz: float = sample_height(wxy.x, wxy.y)
+					if _water_level_z > NO_WATER_Z and is_flooded(wxy.x, wxy.y):
+						wz = _water_level_z
+					wpos = Vector3(wxy.x, wxy.y, wz)
+				elif raw_item is Dictionary:
+					var d: Dictionary = raw_item as Dictionary
+					item_dict = d.duplicate()
+					if d.has("world_pos") and d["world_pos"] is Vector3:
+						wpos = d["world_pos"] as Vector3
+					elif d.has("world_xy") and d["world_xy"] is Vector2:
+						var wxy: Vector2 = d["world_xy"] as Vector2
+						var wz: float = sample_height(wxy.x, wxy.y)
+						if _water_level_z > NO_WATER_Z and is_flooded(wxy.x, wxy.y):
+							wz = _water_level_z
+						wpos = Vector3(wxy.x, wxy.y, wz)
+					flags = int(d.get("flags", 0))
+					if d.has("xray_enabled"):
+						flags = (flags | 1) if bool(d["xray_enabled"]) else (flags & ~1)
+					if d.has("fow_visible_in_explored"):
+						flags = (flags | 2) if bool(d["fow_visible_in_explored"]) else (flags & ~2)
+				else:
+					continue
+				var cpos: Vector2 = terrain_xform * world_to_canvas_pos(wpos)
+				item_dict["pos"] = cpos
+				if not item_dict.has("pixel_scale"):
+					item_dict["pixel_scale"] = pixel_scale
+				item_dict["custom_data"] = Color(wpos.x, wpos.y, wpos.z, float(flags))
+				inst_out.append(item_dict)
+			batch.call("set_swarm_instances", sk, inst_out)
+			swarm_counts[sk] = inst_out.size()
+
+	return {
+		"ok": true,
+		"units": unit_results,
+		"swarm_counts": swarm_counts,
+	}
 
 
 static func _is_finite_num(v: Variant) -> bool:
@@ -985,7 +1930,7 @@ func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
 			"unit_height_vox": u_h,
 		})
 
-	return {
+	var out: Dictionary = {
 		"schema": VST2D_SCHEMA,
 		"map_path": _source_map_path,
 		"biome": _biome,
@@ -1014,6 +1959,14 @@ func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
 		"craters": _crater_log.duplicate(true),
 		"units": norm_units,
 	}
+	if not _point_lights.is_empty():
+		out["point_lights"] = _point_lights.duplicate(true)
+	if _fow_enabled or not _tactical_rings.is_empty():
+		out["tactical"] = {
+			"fow_enabled": _fow_enabled,
+			"rings": _tactical_rings.duplicate(true),
+		}
+	return out
 
 
 ## Atomically validate and apply a `vst2d/1` scene state Dictionary.
@@ -1299,6 +2252,46 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 				"unit_height_vox": uh,
 			})
 
+	var validated_point_lights: Array = []
+	if state.has("point_lights"):
+		var pl_v: Variant = state["point_lights"]
+		if typeof(pl_v) != TYPE_ARRAY:
+			return {"ok": false, "error": "point_lights must be an array"}
+		var pl_arr: Array = pl_v as Array
+		if pl_arr.size() > MAX_POINT_LIGHTS:
+			return {"ok": false, "error": "point_lights exceeds max count (%d)" % MAX_POINT_LIGHTS}
+		for i in range(pl_arr.size()):
+			var pl_check: Dictionary = _validate_point_light_entry(pl_arr[i], true)
+			if not bool(pl_check["ok"]):
+				return {"ok": false, "error": "point_lights[%d]: %s" % [i, str(pl_check["error"])]}
+			validated_point_lights.append(pl_check["dict"])
+
+	var has_tactical: bool = false
+	var tact_fow_val: bool = false
+	var validated_rings: Array = []
+	if state.has("tactical"):
+		var tact_v: Variant = state["tactical"]
+		if typeof(tact_v) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "tactical must be a dictionary"}
+		var td: Dictionary = tact_v as Dictionary
+		if td.has("fow_enabled"):
+			if typeof(td["fow_enabled"]) != TYPE_BOOL:
+				return {"ok": false, "error": "tactical.fow_enabled must be a boolean"}
+			tact_fow_val = td["fow_enabled"] as bool
+		if td.has("rings"):
+			var rg_v: Variant = td["rings"]
+			if typeof(rg_v) != TYPE_ARRAY:
+				return {"ok": false, "error": "tactical.rings must be an array"}
+			var rg_arr: Array = rg_v as Array
+			if rg_arr.size() > MAX_TACTICAL_RINGS:
+				return {"ok": false, "error": "tactical.rings exceeds max count (%d)" % MAX_TACTICAL_RINGS}
+			for i in range(rg_arr.size()):
+				var rg_check: Dictionary = _validate_tactical_ring_entry(rg_arr[i], true)
+				if not bool(rg_check["ok"]):
+					return {"ok": false, "error": "tactical.rings[%d]: %s" % [i, str(rg_check["error"])]}
+				validated_rings.append(rg_check["dict"])
+		has_tactical = true
+
 	var resolved_map_path: String = ""
 	if not map_path_val.is_empty():
 		var is_abs: bool = (
@@ -1344,12 +2337,31 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		_z_max_vox = _base_z_max_vox
 		_crater_log.clear()
 		_crater_count = 0
+		clear_point_lights()
+		set_fow_enabled(false)
+		clear_tactical_rings()
+		if _fow_buf.size() != n:
+			_fow_buf.resize(n)
+		_fow_buf.fill(0)
+		if _tread_buf.size() != _tread_packed_w * _tread_h:
+			_tread_buf.resize(_tread_packed_w * _tread_h)
+		_tread_buf.fill(0)
+		_fow_dirty = false
+		_tread_dirty = false
+		_tactical_dirty = false
 		if _height_wet_img != null and _height_wet_tex != null:
 			_height_wet_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_RGF, _height_wet_buf.to_byte_array())
 			_height_wet_tex.update(_height_wet_img)
 		if _scorch_img != null and _scorch_tex != null:
 			_scorch_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
 			_scorch_tex.update(_scorch_img)
+		if _fow_img != null and _fow_tex != null:
+			_fow_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _fow_buf)
+			_fow_tex.update(_fow_img)
+		if _tread_img != null and _tread_tex != null and _tread_packed_w > 0 and _tread_h > 0:
+			_tread_img.set_data(_tread_packed_w, _tread_h, false, Image.FORMAT_R8, _tread_buf)
+			_tread_tex.update(_tread_img)
+		_rebuild_pyramid_full()
 		if _material != null:
 			_material.set_shader_parameter("z_min_vox", _z_min_vox)
 			_material.set_shader_parameter("z_max_vox", _z_max_vox)
@@ -1388,6 +2400,18 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		unit_occlusion_enabled = occ_enabled_val
 	if has_occ_alpha:
 		unit_occlusion_alpha = occ_alpha_val
+
+	if not validated_point_lights.is_empty():
+		set_point_lights(validated_point_lights)
+	elif not reloaded_map:
+		clear_point_lights()
+
+	if has_tactical:
+		set_fow_enabled(tact_fow_val)
+		set_tactical_rings(validated_rings)
+	elif not reloaded_map:
+		set_fow_enabled(false)
+		clear_tactical_rings()
 
 	_sync_all_uniforms()
 	_request_redraw()

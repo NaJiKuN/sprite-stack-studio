@@ -57,6 +57,8 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 35.0
+		if absf(yaw_deg - value) <= 1e-5:
+			return
 		yaw_deg = value
 		_mark_dirty()
 
@@ -64,14 +66,28 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 45.0
-		pitch_deg = clampf(value, 15.0, 80.0)
+		var nv: float = clampf(value, 15.0, 80.0)
+		if absf(pitch_deg - nv) <= 1e-5:
+			return
+		pitch_deg = nv
 		_mark_dirty()
 
 @export_range(1.0, 8.0, 1.0) var pixel_scale: float = 2.0:
 	set(value):
 		if not is_finite(value):
 			value = 2.0
-		pixel_scale = clampf(value, 1.0, 8.0)
+		var nv: float = clampf(value, 1.0, 8.0)
+		if absf(pixel_scale - nv) <= 1e-5:
+			return
+		pixel_scale = nv
+		var uws: float = _resolve_unit_world_scale()
+		for p in _parts:
+			var fast_mat: ShaderMaterial = p.get("fast_material", null)
+			if fast_mat != null:
+				fast_mat.set_shader_parameter("unit_world_scale", uws)
+			var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+			if fast_sh_mat != null:
+				fast_sh_mat.set_shader_parameter("unit_world_scale", uws)
 		_mark_dirty()
 
 @export_range(0.25, 3.0, 0.05) var z_scale: float = 1.0:
@@ -119,6 +135,8 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 45.0
+		if absf(sun_az_deg - value) <= 1e-5:
+			return
 		sun_az_deg = value
 		_update_part_shader_uniforms()
 		_mark_dirty()
@@ -127,7 +145,10 @@ enum RenderMode {
 	set(value):
 		if not is_finite(value):
 			value = 55.0
-		sun_elev_deg = clampf(value, 5.0, 89.0)
+		var nv: float = clampf(value, 5.0, 89.0)
+		if absf(sun_elev_deg - nv) <= 1e-5:
+			return
+		sun_elev_deg = nv
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
@@ -332,6 +353,8 @@ enum RenderMode {
 		if absf(terrain_occlude_z_vox - nv) <= 1e-5:
 			return
 		terrain_occlude_z_vox = nv
+		if render_mode == RenderMode.SINGLE_QUAD_FAST and _terrain_binding_enabled:
+			return
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
@@ -345,6 +368,19 @@ enum RenderMode {
 		terrain_occlusion_alpha = nv
 		_update_part_shader_uniforms()
 		_mark_dirty()
+
+@export var fow_visible_in_explored: bool = false:
+	set(value):
+		if fow_visible_in_explored == value:
+			return
+		fow_visible_in_explored = value
+		for p in _parts:
+			var fast_mat: ShaderMaterial = p.get("fast_material", null)
+			if fast_mat != null:
+				fast_mat.set_shader_parameter("fow_visible_in_explored", fow_visible_in_explored)
+			var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+			if fast_sh_mat != null:
+				fast_sh_mat.set_shader_parameter("fow_visible_in_explored", fow_visible_in_explored)
 
 @export var enable_muzzle_flash_fx: bool = true
 @export var enable_dust_fx: bool = true
@@ -434,6 +470,29 @@ var _has_active_shadow: bool = false
 var _batch_encode_id_alpha: bool = false
 var _batch_unit_id_5b: int = 0
 
+# Persistent unified-terrain & point-light state (survives _clear_loaded_asset() / load_manifest())
+var _unit_world_pos: Vector3 = Vector3.ZERO
+var _terrain_pixel_scale: float = 0.0
+var _terrain_binding_enabled: bool = false
+var _terrain_heights_wet_tex: Texture2D = null
+var _terrain_fow_tex: Texture2D = null
+var _terrain_fow_enabled: bool = false
+var _terrain_map_min_xy: Vector2 = Vector2(-512.0, -512.0)
+var _terrain_map_size_xy: Vector2 = Vector2(1024.0, 1024.0)
+var _terrain_grid_dims: Vector2 = Vector2(129.0, 129.0)
+var _terrain_cell_size_vox: float = 8.0
+var _terrain_z_min_vox: float = -32.0
+var _terrain_z_max_vox: float = 64.0
+var _terrain_voxel_step_z: float = 1.5
+var _terrain_water_level_z: float = 0.0
+var _terrain_cam_yaw_rad: float = 0.0
+var _terrain_xray_enabled: bool = true
+var _terrain_xray_color: Color = Color(0.35, 0.78, 1.0, 1.0)
+var _terrain_conforming_shadows: bool = true
+var _point_light_count: int = 0
+var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
+var _point_light_col_int: PackedVector4Array = PackedVector4Array()
+
 # Dirty-pose CPU sleep signature
 var _pose_sig_i64: int = 0
 var _has_pose_sig: bool = false
@@ -449,6 +508,10 @@ var _loading_manifest: bool = false
 
 func _init() -> void:
 	_fx_rng.seed = 15702
+	_point_light_pos_rad.resize(16)
+	_point_light_pos_rad.fill(Vector4.ZERO)
+	_point_light_col_int.resize(16)
+	_point_light_col_int.fill(Vector4.ZERO)
 
 
 func _ready() -> void:
@@ -538,6 +601,163 @@ func set_render_mode(mode: int) -> void:
 	render_mode = mode
 
 
+static func _safe_finite_float(val: Variant, fallback: float) -> float:
+	var t: int = typeof(val)
+	if t != TYPE_INT and t != TYPE_FLOAT:
+		return fallback
+	var f: float = float(val)
+	return f if is_finite(f) else fallback
+
+
+static func _safe_finite_vec2(val: Variant, fallback: Vector2) -> Vector2:
+	if val is Vector2:
+		var v: Vector2 = val as Vector2
+		if is_finite(v.x) and is_finite(v.y):
+			return v
+	return fallback
+
+
+static func _safe_finite_color(val: Variant, fallback: Color) -> Color:
+	if val is Color:
+		var c: Color = val as Color
+		if is_finite(c.r) and is_finite(c.g) and is_finite(c.b) and is_finite(c.a):
+			return c
+	return fallback
+
+
+func _resolve_unit_world_scale() -> float:
+	return (pixel_scale / _terrain_pixel_scale) if (_terrain_binding_enabled and _terrain_pixel_scale > 0.001) else 1.0
+
+
+func _push_terrain_uniforms_to_material(fm: ShaderMaterial, include_textures: bool = true) -> void:
+	if fm == null:
+		return
+	fm.set_shader_parameter("terrain_binding_enabled", _terrain_binding_enabled)
+	if include_textures:
+		fm.set_shader_parameter("terrain_heights_wet_tex", _terrain_heights_wet_tex if _terrain_heights_wet_tex != null else _empty_tex)
+		fm.set_shader_parameter("terrain_fow_tex", _terrain_fow_tex if _terrain_fow_tex != null else _empty_tex)
+	fm.set_shader_parameter("terrain_fow_enabled", _terrain_fow_enabled)
+	fm.set_shader_parameter("fow_visible_in_explored", fow_visible_in_explored)
+	fm.set_shader_parameter("terrain_map_min_xy", _terrain_map_min_xy)
+	fm.set_shader_parameter("terrain_map_size_xy", _terrain_map_size_xy)
+	fm.set_shader_parameter("terrain_grid_dims", _terrain_grid_dims)
+	fm.set_shader_parameter("terrain_cell_size_vox", _terrain_cell_size_vox)
+	fm.set_shader_parameter("terrain_z_min_vox", _terrain_z_min_vox)
+	fm.set_shader_parameter("terrain_z_max_vox", _terrain_z_max_vox)
+	fm.set_shader_parameter("terrain_voxel_step_z", _terrain_voxel_step_z)
+	fm.set_shader_parameter("terrain_water_level_z", _terrain_water_level_z)
+	fm.set_shader_parameter("terrain_cam_yaw_rad", _terrain_cam_yaw_rad)
+	fm.set_shader_parameter("terrain_xray_enabled", _terrain_xray_enabled)
+	fm.set_shader_parameter("terrain_xray_color", Vector3(_terrain_xray_color.r, _terrain_xray_color.g, _terrain_xray_color.b))
+	fm.set_shader_parameter("terrain_conforming_shadows", _terrain_conforming_shadows)
+	fm.set_shader_parameter("unit_world_scale", _resolve_unit_world_scale())
+
+
+func set_terrain_binding(binding: Dictionary) -> void:
+	var old_enabled: bool = _terrain_binding_enabled
+	var old_conforming: bool = _terrain_conforming_shadows
+	var old_z_min: float = _terrain_z_min_vox
+	var old_z_max: float = _terrain_z_max_vox
+	var old_tps: float = _terrain_pixel_scale
+
+	var new_enabled: bool = bool(binding.get("enabled", false))
+	_terrain_binding_enabled = new_enabled
+	if not new_enabled:
+		_terrain_pixel_scale = 0.0
+		_terrain_heights_wet_tex = null
+		_terrain_fow_tex = null
+		_terrain_fow_enabled = false
+	else:
+		var hw_v: Variant = binding.get("heights_wet_tex", _terrain_heights_wet_tex)
+		_terrain_heights_wet_tex = (hw_v as Texture2D) if (hw_v is Texture2D) else null
+		var ft_v: Variant = binding.get("fow_tex", null)
+		_terrain_fow_tex = (ft_v as Texture2D) if (ft_v is Texture2D) else null
+		_terrain_fow_enabled = bool(binding.get("fow_enabled", false))
+		_terrain_map_min_xy = _safe_finite_vec2(binding.get("map_min_xy", _terrain_map_min_xy), Vector2(-512.0, -512.0))
+		var msz: Vector2 = _safe_finite_vec2(binding.get("map_size_xy", _terrain_map_size_xy), Vector2(1024.0, 1024.0))
+		_terrain_map_size_xy = Vector2(maxf(1.0, msz.x), maxf(1.0, msz.y))
+		var gds: Vector2 = _safe_finite_vec2(binding.get("grid_dims", _terrain_grid_dims), Vector2(129.0, 129.0))
+		_terrain_grid_dims = Vector2(maxf(2.0, gds.x), maxf(2.0, gds.y))
+		_terrain_cell_size_vox = maxf(0.1, _safe_finite_float(binding.get("cell_size_vox", _terrain_cell_size_vox), 8.0))
+		_terrain_z_min_vox = _safe_finite_float(binding.get("z_min_vox", _terrain_z_min_vox), -32.0)
+		_terrain_z_max_vox = _safe_finite_float(binding.get("z_max_vox", _terrain_z_max_vox), 64.0)
+		_terrain_voxel_step_z = maxf(0.5, _safe_finite_float(binding.get("voxel_step_z", _terrain_voxel_step_z), 1.5))
+		_terrain_water_level_z = _safe_finite_float(binding.get("water_level_z", _terrain_water_level_z), 0.0)
+		_terrain_cam_yaw_rad = _safe_finite_float(binding.get("cam_yaw_rad", _terrain_cam_yaw_rad), 0.0)
+		_terrain_xray_enabled = bool(binding.get("xray_enabled", _terrain_xray_enabled))
+		_terrain_xray_color = _safe_finite_color(binding.get("xray_color", _terrain_xray_color), Color(0.35, 0.78, 1.0, 1.0))
+		_terrain_conforming_shadows = bool(binding.get("conforming_shadows", _terrain_conforming_shadows))
+		var tps_in: float = _safe_finite_float(binding.get("terrain_pixel_scale", _terrain_pixel_scale), 0.0)
+		_terrain_pixel_scale = tps_in if tps_in > 0.001 else 0.0
+
+	for p in _parts:
+		_push_terrain_uniforms_to_material(p.get("fast_material", null), true)
+		_push_terrain_uniforms_to_material(p.get("fast_shadow_material", null), true)
+
+	var bounds_dirty: bool = (
+		old_enabled != _terrain_binding_enabled
+		or old_conforming != _terrain_conforming_shadows
+		or absf(old_z_min - _terrain_z_min_vox) > 1e-4
+		or absf(old_z_max - _terrain_z_max_vox) > 1e-4
+		or absf(old_tps - _terrain_pixel_scale) > 1e-4
+	)
+	if bounds_dirty:
+		_has_pose_sig = false
+		_mark_dirty()
+
+
+func set_unit_world_pos(wpos: Vector3) -> void:
+	if not (is_finite(wpos.x) and is_finite(wpos.y) and is_finite(wpos.z)):
+		return
+	var old_z: float = _unit_world_pos.z
+	_unit_world_pos = wpos
+	for p in _parts:
+		var fast_mat: ShaderMaterial = p.get("fast_material", null)
+		if fast_mat != null:
+			fast_mat.set_shader_parameter("unit_world_pos", _unit_world_pos)
+		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+		if fast_sh_mat != null:
+			fast_sh_mat.set_shader_parameter("unit_world_pos", _unit_world_pos)
+	if _terrain_binding_enabled and _terrain_conforming_shadows and roundi(wpos.z) != roundi(old_z):
+		_mark_dirty()
+
+
+func set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void:
+	_point_light_count = clampi(mini(count, mini(pos_rad.size(), col_int.size())), 0, 16)
+	if _point_light_pos_rad.size() != 16:
+		_point_light_pos_rad.resize(16)
+	if _point_light_col_int.size() != 16:
+		_point_light_col_int.resize(16)
+	for i in range(16):
+		if i < _point_light_count:
+			var pr: Vector4 = pos_rad[i]
+			var ci: Vector4 = col_int[i]
+			_point_light_pos_rad[i] = pr if (is_finite(pr.x) and is_finite(pr.y) and is_finite(pr.z) and is_finite(pr.w)) else Vector4.ZERO
+			_point_light_col_int[i] = ci if (is_finite(ci.x) and is_finite(ci.y) and is_finite(ci.z) and is_finite(ci.w)) else Vector4.ZERO
+		else:
+			_point_light_pos_rad[i] = Vector4.ZERO
+			_point_light_col_int[i] = Vector4.ZERO
+	for p in _parts:
+		var fast_mat: ShaderMaterial = p.get("fast_material", null)
+		if fast_mat != null:
+			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
+			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+
+
+func get_root_part_id() -> String:
+	if _parts.is_empty():
+		return ""
+	var ids: Dictionary = {}
+	for p in _parts:
+		ids[str(p["id"])] = true
+	for p in _parts:
+		var par_id: String = str(p.get("parent_id", ""))
+		if par_id.is_empty() or not ids.has(par_id):
+			return str(p["id"])
+	return str(_parts[0]["id"])
+
+
 func set_batch_id_encoding(encode_alpha: bool, uid_5b: int) -> void:
 	var clamped_uid: int = clampi(uid_5b, 0, 30)
 	if _batch_encode_id_alpha == encode_alpha and _batch_unit_id_5b == clamped_uid:
@@ -618,6 +838,15 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 	_external_shadow_parent_rid = RID()
 	_external_eff_scale = 1.0
 	_has_pose_sig = false
+
+	var enc_xray_detach: bool = outline_mode > 0
+	for p in _parts:
+		var fast_mat: ShaderMaterial = p.get("fast_material", null)
+		if fast_mat != null:
+			fast_mat.set_shader_parameter("encode_xray_alpha_tag", enc_xray_detach)
+		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
+		if fast_sh_mat != null:
+			fast_sh_mat.set_shader_parameter("encode_xray_alpha_tag", false)
 
 	if rebuild_standalone and is_inside_tree() and not is_queued_for_deletion():
 		_ensure_render_scaffolding()
@@ -871,7 +1100,10 @@ static func compute_quad_bounds_for_part(
 	k_y: float,
 	kin_pad_x: float = 0.0,
 	kin_pad_y: float = 0.0,
-	margin: float = 2.0
+	margin: float = 2.0,
+	sh_pad_x: float = 0.0,
+	sh_pad_y_up: float = 0.0,
+	sh_pad_y_down: float = 0.0
 ) -> Dictionary:
 	var corner_r: float = Vector2(maxf(piv.x, float(sw) - piv.x), maxf(piv.y, float(sh) - piv.y)).length() * sr_eff
 	var part_r: float = world_pos.length() + corner_r
@@ -883,10 +1115,10 @@ static func compute_quad_bounds_for_part(
 	var sh_pad: float = max_z_phys * sqrt(k_x * k_x + k_y * k_y)
 	var main_rect := Rect2(-half_w, -up_h, 2.0 * half_w, up_h + down_h)
 	var sh_rect := Rect2(
-		-(half_w + sh_pad),
-		-(down_h + sh_pad * squash_y),
-		2.0 * (half_w + sh_pad),
-		2.0 * (down_h + sh_pad * squash_y)
+		-(half_w + sh_pad + sh_pad_x),
+		-(down_h + sh_pad * squash_y + sh_pad_y_up),
+		2.0 * (half_w + sh_pad + sh_pad_x),
+		2.0 * (down_h + sh_pad * squash_y) + sh_pad_y_up + sh_pad_y_down
 	)
 	return {
 		"half_w": half_w,
@@ -1268,6 +1500,7 @@ func load_manifest(path: String) -> Error:
 					fast_mat.set_shader_parameter("shadow_only_pass", false)
 					fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
 					fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
+					fast_sh_mat.set_shader_parameter("encode_xray_alpha_tag", false)
 					fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
 
 			var part_entry: Dictionary = {
@@ -1918,11 +2151,19 @@ func _update_part_shader_uniforms() -> void:
 			fm.set_shader_parameter("hue_shift_strength", hue_shift_strength)
 			fm.set_shader_parameter("shadow_rgb", sh_rgb)
 			fm.set_shader_parameter("z_stride", z_stride)
+			fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
+			fm.set_shader_parameter("unit_world_scale", _resolve_unit_world_scale())
+			_push_terrain_uniforms_to_material(fm, true)
+		var enc_xray: bool = _external_outline_parent_rid.is_valid() or outline_mode > 0
 		if fast_mat != null:
 			# Unconditionally apply persistent batch-ID encoding state (survives load_manifest())
 			fast_mat.set_shader_parameter("shadow_only_pass", false)
 			fast_mat.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
+			fast_mat.set_shader_parameter("encode_xray_alpha_tag", enc_xray)
 			fast_mat.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
+			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
+			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 			fast_mat.set_shader_parameter("ghost_opacity", ghost_opacity)
 			fast_mat.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 			fast_mat.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
@@ -1942,6 +2183,7 @@ func _update_part_shader_uniforms() -> void:
 		if fast_sh_mat != null:
 			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
 			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
+			fast_sh_mat.set_shader_parameter("encode_xray_alpha_tag", false)
 			fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
 			fast_sh_mat.set_shader_parameter("ghost_opacity", 1.0)
 			fast_sh_mat.set_shader_parameter("terrain_occlude_z_vox", 0.0)
@@ -2385,6 +2627,7 @@ func _ensure_outline_pipeline(buf_w: int, buf_h: int, buf_cx: int, buf_cy: int) 
 		_outline_material.set_shader_parameter("cell_uv_bounds", Vector4(0.0, 0.0, 1.0, 1.0))
 		_outline_material.set_shader_parameter("shading_bands", 0)
 		_outline_material.set_shader_parameter("hue_shift_strength", 0.0)
+		_outline_material.set_shader_parameter("decode_xray_alpha_tag", true)
 
 		_outline_sprite = Sprite2D.new()
 		_outline_sprite.name = "_OutlineSprite"
@@ -2489,6 +2732,9 @@ func _compute_pose_sig() -> int:
 		emissive_blink_period, emissive_blink_duty, emissive_blink_phase, _blink_time,
 		palette_row_enabled, palette_row_index, _palette_row_count,
 		terrain_occlude_z_vox, terrain_occlusion_alpha,
+		_terrain_binding_enabled, _terrain_conforming_shadows,
+		_terrain_z_min_vox, _terrain_z_max_vox, _terrain_pixel_scale,
+		roundi(_unit_world_pos.z),
 		_external_eff_scale, _external_outline_parent_rid.get_id(),
 		_external_shadow_parent_rid.get_id(), _batch_encode_id_alpha, _batch_unit_id_5b,
 	]
@@ -2603,7 +2849,8 @@ func _render_stack() -> void:
 
 	# 1. Ground Shadow Pass (Projected via CanvasGroup or Shared Batch ShadowGroup, Oval, or Off)
 	var used_shadows: int = 0
-	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001 and terrain_occlude_z_vox <= 0.5)
+	var per_pixel_sh_clip: bool = use_fast_quad and shadow_mode == 0 and _terrain_binding_enabled and _terrain_conforming_shadows
+	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001 and (per_pixel_sh_clip or terrain_occlude_z_vox <= 0.5))
 	var throw_v: Dictionary = compute_shadow_throw_vector()
 	var k_x: float = float(throw_v["kX"])
 	var k_y: float = float(throw_v["kY"])
@@ -2669,6 +2916,19 @@ func _render_stack() -> void:
 				if z1_e <= z0_e:
 					continue
 				var sr_eff: float = float(entry["scale_ratio"]) * sq_xy_mul
+				var sh_pad_x: float = 0.0
+				var sh_pad_y_up: float = 0.0
+				var sh_pad_y_down: float = 0.0
+				if _terrain_binding_enabled and _terrain_conforming_shadows:
+					var safe_uws: float = maxf(0.05, _resolve_unit_world_scale())
+					var max_z_abs_p: float = maxf(absf(float(z0_e)), float(maxi(0, z1_e - 1)))
+					var max_z_phys_p: float = max_z_abs_p * world_dz_per_slice * restack_mul
+					var max_drop: float = clampf(_unit_world_pos.z - _terrain_z_min_vox + 1.0, 0.0, 256.0)
+					var max_rise: float = minf(maxf(0.0, _terrain_z_max_vox - _unit_world_pos.z + 1.0), max_z_phys_p * safe_uws + 1.5)
+					var k_len: float = sqrt(k_x * k_x + k_y * k_y)
+					sh_pad_x = (max_drop * k_len) / safe_uws
+					sh_pad_y_up = maxf(max_rise * cos_p, max_drop * maxf(0.0, k_len * squash_y - cos_p)) / safe_uws
+					sh_pad_y_down = (max_drop * (k_len * squash_y + cos_p)) / safe_uws
 				var bounds: Dictionary = compute_quad_bounds_for_part(
 					int(p["slice_w"]),
 					int(p["slice_h"]),
@@ -2684,7 +2944,11 @@ func _render_stack() -> void:
 					k_x,
 					k_y,
 					kin_pad_x,
-					kin_pad_y
+					kin_pad_y,
+					2.0,
+					sh_pad_x,
+					sh_pad_y_up,
+					sh_pad_y_down
 				)
 				var sh_rect: Rect2 = bounds["shadow_rect"]
 				_sync_fast_part_uniforms(
@@ -2977,10 +3241,20 @@ func _sync_fast_part_uniforms(
 	fm.set_shader_parameter("ripple_duration", _ripple_duration)
 	fm.set_shader_parameter("shadow_k", Vector2(k_x, k_y))
 	fm.set_shader_parameter("shadow_rgb", sh_rgb_v)
+	fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
+	fm.set_shader_parameter("unit_world_scale", _resolve_unit_world_scale())
+	_push_terrain_uniforms_to_material(fm, false)
 	fm.set_shader_parameter("shadow_only_pass", is_shadow_pass)
-	if not is_shadow_pass:
+	if is_shadow_pass:
+		fm.set_shader_parameter("encode_xray_alpha_tag", false)
+	else:
+		var enc_xray: bool = _external_outline_parent_rid.is_valid() or outline_mode > 0
 		fm.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)
+		fm.set_shader_parameter("encode_xray_alpha_tag", enc_xray)
 		fm.set_shader_parameter("unit_id_5b", _batch_unit_id_5b)
+		fm.set_shader_parameter("u_point_light_count", _point_light_count)
+		fm.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
+		fm.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 		fm.set_shader_parameter("ghost_opacity", ghost_opacity)
 		fm.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 		fm.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)

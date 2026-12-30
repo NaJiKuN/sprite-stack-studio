@@ -167,6 +167,205 @@ async def api_v2_maps_validate(request: Request) -> dict[str, Any]:
 
 
 _MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+_MAX_MAP_LOAD_BYTES = 16 * 1024 * 1024
+_SAFE_PROP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TEMPLATE_2D_ASSETS_DIR = (STUDIO_ROOT / "adapters" / "godot" / "template_2d" / "assets").resolve()
+_VS_ASSETS_DIR = (STUDIO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets").resolve()
+
+
+def _finite_pos_float(val: Any, fallback: float) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return fallback
+    f = float(val)
+    if not math.isfinite(f) or f <= 0.0:
+        return fallback
+    return f
+
+
+def _compute_path_a_unit_height_vox(meta: dict[str, Any]) -> float:
+    dz = _finite_pos_float(meta.get("canonical_dz", 1.0), 1.0)
+    max_h = 0.0
+    for part in meta.get("parts") or []:
+        if not isinstance(part, dict):
+            continue
+        raw_spf = part.get("slices_per_frame")
+        if not isinstance(raw_spf, bool) and isinstance(raw_spf, (int, float)) and int(raw_spf) > 0:
+            spf = int(raw_spf)
+        else:
+            raw_sc = part.get("slice_count", 0)
+            raw_fc = part.get("frame_count", 1)
+            sc = int(raw_sc) if (not isinstance(raw_sc, bool) and isinstance(raw_sc, (int, float))) else 0
+            fc = int(raw_fc) if (not isinstance(raw_fc, bool) and isinstance(raw_fc, (int, float))) else 1
+            spf = sc // max(1, fc)
+        raw_zo = part.get("z_offset", 0.0)
+        zo = float(raw_zo) if (not isinstance(raw_zo, bool) and isinstance(raw_zo, (int, float)) and math.isfinite(float(raw_zo))) else 0.0
+        h = (zo + float(spf)) * dz
+        if math.isfinite(h) and h > max_h:
+            max_h = h
+    if max_h <= 0.0:
+        return 12.0
+    return round(max(1.0, min(256.0, max_h)), 3)
+
+
+def _compute_vsvox_sidecar_height_vox(meta: dict[str, Any]) -> float:
+    dz = _finite_pos_float(meta.get("canonical_dz", 1.0), 1.0)
+    max_h = 0.0
+    for part in meta.get("parts") or []:
+        if not isinstance(part, dict):
+            continue
+        att = part.get("attach_xyz")
+        gs = part.get("grid_size")
+        az = (
+            float(att[2])
+            if isinstance(att, list) and len(att) >= 3 and not isinstance(att[2], bool) and isinstance(att[2], (int, float)) and math.isfinite(float(att[2]))
+            else 0.0
+        )
+        gz = (
+            float(gs[2])
+            if isinstance(gs, list) and len(gs) >= 3 and not isinstance(gs[2], bool) and isinstance(gs[2], (int, float)) and math.isfinite(float(gs[2]))
+            else 0.0
+        )
+        if gz <= 0.0:
+            continue
+        h = (az + gz) * dz
+        if math.isfinite(h) and h > max_h:
+            max_h = h
+    if max_h <= 0.0:
+        return 12.0
+    return round(max(1.0, min(256.0, max_h)), 3)
+
+
+def _validate_loaded_vsmap_dict(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Map JSON root must be an object")
+    if data.get("schema") != engine_map.VSMAP_SCHEMA:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Expected schema '{engine_map.VSMAP_SCHEMA}', got {data.get('schema')!r}",
+        )
+    try:
+        gw = engine_tileset._req_int_range(data.get("grid_w"), "grid_w", min_val=2, max_val=513)
+        gd = engine_tileset._req_int_range(data.get("grid_d"), "grid_d", min_val=2, max_val=513)
+        splat_sz = engine_tileset._req_int_range(data.get("splat_size"), "splat_size", min_val=16, max_val=512)
+        if "cell_size_q10" in data and data["cell_size_q10"] is not None:
+            engine_tileset._req_int_range(data["cell_size_q10"], "cell_size_q10", min_val=1, max_val=1048576)
+        if "water_level_q10" in data and data["water_level_q10"] is not None:
+            wq = data["water_level_q10"]
+            if isinstance(wq, bool) or not isinstance(wq, int):
+                raise ValueError("Field 'water_level_q10' must be an integer")
+        expected_h = gw * gd * 4
+        expected_s = splat_sz * splat_sz * 4
+        if "heights_q10_bytes" in data and data["heights_q10_bytes"] is not None:
+            hb = data["heights_q10_bytes"]
+            if isinstance(hb, bool) or not isinstance(hb, int) or hb != expected_h:
+                raise ValueError(f"heights_q10_bytes={hb!r} != expected {expected_h}")
+        if "splat_rgba8_bytes" in data and data["splat_rgba8_bytes"] is not None:
+            sb = data["splat_rgba8_bytes"]
+            if isinstance(sb, bool) or not isinstance(sb, int) or sb != expected_s:
+                raise ValueError(f"splat_rgba8_bytes={sb!r} != expected {expected_s}")
+        h_b64 = data.get("heights_q10_i32_zlib_b64")
+        s_b64 = data.get("splat_rgba8_zlib_b64")
+        if not isinstance(h_b64, str) or not h_b64:
+            raise ValueError("Missing or invalid 'heights_q10_i32_zlib_b64'")
+        if not isinstance(s_b64, str) or not s_b64:
+            raise ValueError("Missing or invalid 'splat_rgba8_zlib_b64'")
+        engine_map.decode_heights_q10_b64(h_b64, expected_h)
+        engine_map.decode_splat_rgba8_b64(s_b64, expected_s)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid vsmap/1 payload: {exc}") from exc
+    return data
+
+
+@router.get("/maps/load")
+async def api_v2_maps_load(map_path: str = "") -> dict[str, Any]:
+    raw_mp = (map_path or "").strip()
+    if not raw_mp:
+        raise HTTPException(status_code=400, detail="Query parameter 'map_path' is required")
+    mp = safe_resolve_path(
+        raw_mp,
+        base_dirs=(STUDIO_ROOT, EXPORTS_DIR, UPLOADS_DIR),
+        must_exist=True,
+    )
+    if not mp.is_file():
+        raise HTTPException(status_code=400, detail=f"Map path is not a file: {mp.name}")
+    if mp.suffix.lower() != ".json":
+        raise HTTPException(status_code=400, detail="Map file must have a .json extension")
+    st = mp.stat()
+    if st.st_size > _MAX_MAP_LOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Map file exceeds maximum allowed size ({_MAX_MAP_LOAD_BYTES // (1024 * 1024)} MiB)",
+        )
+    try:
+        raw_text = mp.read_text(encoding="utf-8")
+        data = json.loads(raw_text, parse_constant=_reject_nonfinite_json)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON map file: {exc}") from exc
+    validated = _validate_loaded_vsmap_dict(data)
+    return {
+        "ok": True,
+        "map_path": safe_rel_path(mp),
+        "vsmap": validated,
+    }
+
+
+@router.get("/maps/props")
+async def api_v2_maps_props() -> dict[str, Any]:
+    props: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    if _TEMPLATE_2D_ASSETS_DIR.is_dir():
+        for meta_path in sorted(_TEMPLATE_2D_ASSETS_DIR.glob("*/metadata.json")):
+            if not meta_path.is_file():
+                continue
+            prop_id = meta_path.parent.name
+            if not _SAFE_PROP_ID_RE.fullmatch(prop_id) or prop_id in seen:
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            seen.add(prop_id)
+            props.append(
+                {
+                    "id": prop_id,
+                    "label": prop_id.replace("_", " ").title(),
+                    "source": "template_2d",
+                    "unit_height_vox": _compute_path_a_unit_height_vox(meta),
+                    "has_path_a": True,
+                }
+            )
+
+    if _VS_ASSETS_DIR.is_dir():
+        for vsvox_path in sorted(_VS_ASSETS_DIR.glob("*.vsvox")):
+            if not vsvox_path.is_file():
+                continue
+            prop_id = vsvox_path.stem
+            if not _SAFE_PROP_ID_RE.fullmatch(prop_id) or prop_id in seen:
+                continue
+            unit_h = 12.0
+            sidecar = vsvox_path.with_name(f"{vsvox_path.name}.json")
+            if sidecar.is_file():
+                try:
+                    sc_meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                    if isinstance(sc_meta, dict):
+                        unit_h = _compute_vsvox_sidecar_height_vox(sc_meta)
+                except Exception:
+                    unit_h = 12.0
+            seen.add(prop_id)
+            props.append(
+                {
+                    "id": prop_id,
+                    "label": prop_id.replace("_", " ").title(),
+                    "source": "vertical_slice",
+                    "unit_height_vox": unit_h,
+                    "has_path_a": False,
+                }
+            )
+
+    return {"ok": True, "props": props}
 
 
 async def _read_upload_capped(up: Any, max_bytes: int = _MAX_UPLOAD_BYTES) -> bytes:
@@ -356,6 +555,16 @@ def _check_no_nonfinite_or_bad_bool(obj: Any, path: str = "state") -> None:
             _check_no_nonfinite_or_bad_bool(item, f"{path}[{idx}]")
 
 
+def _validate_vst2d_optional_sections(obj: dict[str, Any]) -> None:
+    try:
+        if "point_lights" in obj and obj["point_lights"] is not None:
+            engine_tileset.validate_vst2d_point_lights(obj["point_lights"])
+        if "tactical" in obj and obj["tactical"] is not None:
+            engine_tileset.validate_vst2d_tactical(obj["tactical"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _parse_canvas2d_state_field(raw_state: Any) -> dict[str, Any] | None:
     if raw_state is None or (isinstance(raw_state, str) and not raw_state.strip()):
         return None
@@ -374,9 +583,11 @@ def _parse_canvas2d_state_field(raw_state: Any) -> dict[str, Any] | None:
         if not isinstance(parsed, dict):
             raise HTTPException(status_code=400, detail="Field 'state' must be a JSON object")
         _check_no_nonfinite_or_bad_bool(parsed, "state")
+        _validate_vst2d_optional_sections(parsed)
         return parsed
     if isinstance(raw_state, dict):
         _check_no_nonfinite_or_bad_bool(raw_state, "state")
+        _validate_vst2d_optional_sections(raw_state)
         try:
             encoded = json.dumps(raw_state, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError) as exc:

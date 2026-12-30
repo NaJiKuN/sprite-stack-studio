@@ -1660,8 +1660,19 @@ def export_vsmap_to_godot_2d(
 
     expected_h = gw * gd * 4
     expected_s = splat_sz * splat_sz * 4
+    if "heights_q10_bytes" in map_data and map_data["heights_q10_bytes"] is not None:
+        hb = map_data["heights_q10_bytes"]
+        if isinstance(hb, bool) or not isinstance(hb, int) or hb != expected_h:
+            raise ValueError(f"heights_q10_bytes={hb!r} != expected {expected_h}")
+    if "splat_rgba8_bytes" in map_data and map_data["splat_rgba8_bytes"] is not None:
+        sb = map_data["splat_rgba8_bytes"]
+        if isinstance(sb, bool) or not isinstance(sb, int) or sb != expected_s:
+            raise ValueError(f"splat_rgba8_bytes={sb!r} != expected {expected_s}")
     heights_q10 = decode_heights_q10_b64(str(map_data["heights_q10_i32_zlib_b64"]), expected_h).reshape((gd, gw))
     splat = decode_splat_rgba8_b64(str(map_data["splat_rgba8_zlib_b64"]), expected_s).reshape((splat_sz, splat_sz, 4))
+    map_data_out = dict(map_data)
+    map_data_out["heights_q10_bytes"] = expected_h
+    map_data_out["splat_rgba8_bytes"] = expected_s
 
     cw = gw - 1
     cd = gd - 1
@@ -1895,7 +1906,14 @@ VST2D_SCHEMA = "vst2d/1"
 VST2D_MAX_STATE_BYTES = 262144
 VST2D_MAX_CRATERS = 64
 VST2D_MAX_UNITS = 128
+VST2D_MAX_POINT_LIGHTS = 16
+VST2D_MAX_TACTICAL_RINGS = 16
 VST2D_MAX_WORLD_XY = 8192.0
+VST2D_MAX_WORLD_Z = 512.0
+VST2D_MAX_LIGHT_RADIUS = 512.0
+VST2D_MAX_LIGHT_INTENSITY = 4.0
+VST2D_MAX_RING_RADIUS = 512.0
+VST2D_MAX_RING_WIDTH = 32.0
 
 _CANVAS2D_BIOMES: frozenset[str] = frozenset(
     {"temperate", "desert", "arctic", "archipelago", "urban_ruins"}
@@ -1998,6 +2016,138 @@ def _req_xy(val: Any, name: str, *, max_abs: float | None = None) -> list[float]
     if max_abs is not None and (abs(x) > max_abs or abs(y) > max_abs):
         raise ValueError(f"Field '{name}' coordinates must satisfy |xy| <= {max_abs}")
     return [x, y]
+
+
+def _req_json_vec(
+    val: Any,
+    name: str,
+    *,
+    lengths: tuple[int, ...],
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> list[float]:
+    if not isinstance(val, list) or len(val) not in lengths:
+        exp = "/".join(str(n) for n in lengths)
+        raise ValueError(f"Field '{name}' must be a list of length {exp}")
+    out: list[float] = []
+    for idx, item in enumerate(val):
+        out.append(
+            _req_finite_float(item, f"{name}[{idx}]", min_val=min_val, max_val=max_val)
+        )
+    return out
+
+
+def validate_vst2d_point_lights(raw_lights: Any) -> list[dict[str, Any]]:
+    """Validate optional `vst2d/1` `point_lights` array (strict JSON parity with VoxelTerrainCanvas2D.gd)."""
+    if not isinstance(raw_lights, list):
+        raise ValueError("state['point_lights'] must be a list")
+    if len(raw_lights) > VST2D_MAX_POINT_LIGHTS:
+        raise ValueError(f"state['point_lights'] exceeds max count ({VST2D_MAX_POINT_LIGHTS})")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_lights):
+        if not isinstance(item, dict):
+            raise ValueError(f"point_lights[{idx}] must be a dict")
+        if "pos_vs" not in item:
+            raise ValueError(f"point_lights[{idx}].pos_vs is required")
+        pos = _req_json_vec(item["pos_vs"], f"point_lights[{idx}].pos_vs", lengths=(3,))
+        if abs(pos[0]) > VST2D_MAX_WORLD_XY or abs(pos[1]) > VST2D_MAX_WORLD_XY:
+            raise ValueError(f"point_lights[{idx}].pos_vs xy must satisfy |xy| <= {VST2D_MAX_WORLD_XY}")
+        if abs(pos[2]) > VST2D_MAX_WORLD_Z:
+            raise ValueError(f"point_lights[{idx}].pos_vs z must satisfy |z| <= {VST2D_MAX_WORLD_Z}")
+        if "radius_vox" not in item:
+            raise ValueError(f"point_lights[{idx}].radius_vox is required")
+        rad = _req_finite_float(
+            item["radius_vox"],
+            f"point_lights[{idx}].radius_vox",
+            min_val=0.0,
+            max_val=VST2D_MAX_LIGHT_RADIUS,
+            exclusive_min=True,
+        )
+        if "color" not in item:
+            raise ValueError(f"point_lights[{idx}].color is required")
+        col = _req_json_vec(item["color"], f"point_lights[{idx}].color", lengths=(3,), min_val=0.0, max_val=1.0)
+        inten = (
+            _req_finite_float(
+                item["intensity"],
+                f"point_lights[{idx}].intensity",
+                min_val=0.0,
+                max_val=VST2D_MAX_LIGHT_INTENSITY,
+            )
+            if "intensity" in item
+            else 1.0
+        )
+        out.append({"pos_vs": pos, "radius_vox": rad, "color": col, "intensity": inten})
+    return out
+
+
+def validate_vst2d_tactical(raw_tactical: Any) -> dict[str, Any]:
+    """Validate optional `vst2d/1` `tactical` object (strict JSON parity with VoxelTerrainCanvas2D.gd)."""
+    if not isinstance(raw_tactical, dict):
+        raise ValueError("state['tactical'] must be a dict")
+    fow_enabled = (
+        _req_bool(raw_tactical["fow_enabled"], "tactical.fow_enabled")
+        if "fow_enabled" in raw_tactical
+        else False
+    )
+    validated_rings: list[dict[str, Any]] = []
+    if "rings" in raw_tactical:
+        raw_rings = raw_tactical["rings"]
+        if not isinstance(raw_rings, list):
+            raise ValueError("tactical.rings must be a list")
+        if len(raw_rings) > VST2D_MAX_TACTICAL_RINGS:
+            raise ValueError(f"tactical.rings exceeds max count ({VST2D_MAX_TACTICAL_RINGS})")
+        for idx, item in enumerate(raw_rings):
+            if not isinstance(item, dict):
+                raise ValueError(f"tactical.rings[{idx}] must be a dict")
+            if "pos_xy" not in item:
+                raise ValueError(f"tactical.rings[{idx}].pos_xy is required")
+            pos_xy = _req_json_vec(item["pos_xy"], f"tactical.rings[{idx}].pos_xy", lengths=(2,))
+            if abs(pos_xy[0]) > VST2D_MAX_WORLD_XY or abs(pos_xy[1]) > VST2D_MAX_WORLD_XY:
+                raise ValueError(f"tactical.rings[{idx}].pos_xy must satisfy |xy| <= {VST2D_MAX_WORLD_XY}")
+            if "radius_vox" not in item:
+                raise ValueError(f"tactical.rings[{idx}].radius_vox is required")
+            rad = _req_finite_float(
+                item["radius_vox"],
+                f"tactical.rings[{idx}].radius_vox",
+                min_val=0.0,
+                max_val=VST2D_MAX_RING_RADIUS,
+                exclusive_min=True,
+            )
+            width_vox = (
+                _req_finite_float(
+                    item["width_vox"],
+                    f"tactical.rings[{idx}].width_vox",
+                    min_val=0.0,
+                    max_val=VST2D_MAX_RING_WIDTH,
+                    exclusive_min=True,
+                )
+                if "width_vox" in item
+                else 1.5
+            )
+            if "color" not in item:
+                raise ValueError(f"tactical.rings[{idx}].color is required")
+            col = _req_json_vec(
+                item["color"],
+                f"tactical.rings[{idx}].color",
+                lengths=(3, 4),
+                min_val=0.0,
+                max_val=1.0,
+            )
+            dashed = (
+                _req_bool(item["dashed"], f"tactical.rings[{idx}].dashed")
+                if "dashed" in item
+                else False
+            )
+            validated_rings.append(
+                {
+                    "pos_xy": pos_xy,
+                    "radius_vox": rad,
+                    "width_vox": width_vox,
+                    "color": col,
+                    "dashed": dashed,
+                }
+            )
+    return {"fow_enabled": fow_enabled, "rings": validated_rings}
 
 
 def _default_units_from_props(map_data: dict[str, Any], cell_q10: int) -> list[dict[str, Any]]:
@@ -2214,6 +2364,16 @@ def _build_validated_vst2d_state(
             validated_units.append({"name": uname, "world_xy": wxy, "unit_height_vox": uh})
         state["units"] = validated_units
 
+    if "point_lights" in state_overrides and state_overrides["point_lights"] is not None:
+        validated_lights = validate_vst2d_point_lights(state_overrides["point_lights"])
+        if validated_lights:
+            state["point_lights"] = validated_lights
+
+    if "tactical" in state_overrides and state_overrides["tactical"] is not None:
+        validated_tactical = validate_vst2d_tactical(state_overrides["tactical"])
+        if validated_tactical["fow_enabled"] or validated_tactical["rings"]:
+            state["tactical"] = validated_tactical
+
     return state
 
 
@@ -2361,8 +2521,11 @@ def _build_canvas2d_tscn(
             '\t\t\t"world_xy": wxy,',
             '\t\t\t"unit_height_vox": float(u.get("unit_height_vox", 12.0)),',
             "\t\t})",
-            "\tif not specs.is_empty():",
-            '\t\tterrain.call("sync_sprite_stack_units", specs)',
+            '\tif terrain.has_method("sync_batch_2d"):',
+            '\t\tterrain.call("sync_batch_2d", batch, specs)',
+            "\telse:",
+            "\t\tif not specs.is_empty():",
+            '\t\t\tterrain.call("sync_sprite_stack_units", specs)',
             "",
         ]
     )
@@ -2470,8 +2633,19 @@ def export_vsmap_to_canvas2d_bundle(
 
     expected_h = gw * gd * 4
     expected_s = splat_sz * splat_sz * 4
+    if "heights_q10_bytes" in map_data and map_data["heights_q10_bytes"] is not None:
+        hb = map_data["heights_q10_bytes"]
+        if isinstance(hb, bool) or not isinstance(hb, int) or hb != expected_h:
+            raise ValueError(f"heights_q10_bytes={hb!r} != expected {expected_h}")
+    if "splat_rgba8_bytes" in map_data and map_data["splat_rgba8_bytes"] is not None:
+        sb = map_data["splat_rgba8_bytes"]
+        if isinstance(sb, bool) or not isinstance(sb, int) or sb != expected_s:
+            raise ValueError(f"splat_rgba8_bytes={sb!r} != expected {expected_s}")
     heights_q10 = decode_heights_q10_b64(str(map_data["heights_q10_i32_zlib_b64"]), expected_h).reshape((gd, gw))
     splat = decode_splat_rgba8_b64(str(map_data["splat_rgba8_zlib_b64"]), expected_s).reshape((splat_sz, splat_sz, 4))
+    map_data_out = dict(map_data)
+    map_data_out["heights_q10_bytes"] = expected_h
+    map_data_out["splat_rgba8_bytes"] = expected_s
 
     map_fn = f"{map_name}.vsmap.json"
     state_fn = f"{map_name}_state.vst2d.json"
@@ -2509,8 +2683,8 @@ def export_vsmap_to_canvas2d_bundle(
     preview_out = out_path / preview_fn
     manifest_out = out_path / manifest_fn
 
-    # 1. Clean portable map copy
-    map_out.write_text(json.dumps(map_data, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+    # 1. Clean portable map copy (with canonical byte counts enforced)
+    map_out.write_text(json.dumps(map_data_out, separators=(",", ":"), allow_nan=False), encoding="utf-8")
 
     # 2. vst2d/1 state JSON
     state_text = json.dumps(state_dict, indent=2, allow_nan=False) + "\n"

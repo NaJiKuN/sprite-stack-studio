@@ -37,6 +37,27 @@ uniform float hue_shift_strength = 0.34;
 uniform float time_sec = 0.0;
 uniform bool animate_water = true;
 
+// v1.6.0 U1: Unified Dynamic Point Lights (shared contract across terrain & units)
+uniform int u_point_light_count = 0; // 0..16
+uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
+uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
+
+// v1.6.0.2 P1: 2-level conservative max-height pyramid accelerator
+uniform bool use_height_pyramid = false;
+uniform sampler2D pyr_l1_tex : filter_nearest, repeat_disable;
+uniform sampler2D pyr_l2_tex : filter_nearest, repeat_disable;
+uniform vec2 pyr_l1_dims = vec2(16.0, 16.0);
+uniform vec2 pyr_l2_dims = vec2(4.0, 4.0);
+
+// v1.6.0 U3: Tactical layer (R8 FoW + 2-bit packed treads + vector rings)
+uniform sampler2D fow_tex : filter_nearest, repeat_disable;
+uniform sampler2D tread_tex : filter_nearest, repeat_disable;
+uniform bool fow_enabled = false;
+uniform bool tread_enabled = true;
+uniform int u_ring_count = 0;
+uniform vec4 u_ring_pos_rad_w[16]; // xy=world_xy, z=radius_vox, w=line_width_vox
+uniform vec4 u_ring_col_style[16]; // rgb=sRGB, a=alpha (negative for dashed, positive for solid)
+
 // Biome palette
 uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);          // Primary ground
 uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);          // Secondary ground
@@ -49,7 +70,7 @@ uniform vec3 strata_dark_rgb = vec3(0.24, 0.21, 0.19);
 
 varying vec2 v_canvas_px;
 
-const int MAX_MARCH_STEPS = 256;
+const int MAX_MARCH_STEPS = 512;
 const int SHADOW_MARCH_STEPS = 10;
 
 // ---- Color space helpers (matching sprite_stack_fast.gdshader) ----
@@ -118,6 +139,36 @@ float quantize_light_scalar(float v, int bands, float dither) {
 	}
 	float bf = float(bands);
 	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+vec3 eval_unified_point_lights(vec3 world_pos, vec3 n_world, int bands, float dither) {
+	int cnt = clamp(u_point_light_count, 0, 16);
+	if (cnt <= 0) {
+		return vec3(0.0);
+	}
+	vec3 acc = vec3(0.0);
+	for (int i = 0; i < 16; i++) {
+		if (i >= cnt) {
+			break;
+		}
+		vec4 pr = u_point_light_pos_rad[i];
+		vec4 ci = u_point_light_col_int[i];
+		float rad = max(1.0, pr.w);
+		vec3 to_l = pr.xyz - world_pos;
+		float dist = length(to_l);
+		if (dist >= rad || ci.a <= 0.001) {
+			continue;
+		}
+		vec3 l_dir = (dist > 1e-4) ? (to_l / dist) : vec3(0.0, 0.0, 1.0);
+		float t = 1.0 - (dist / rad);
+		float ndl = max(0.18, dot(n_world, l_dir));
+		float att_norm = t * t * ndl;
+		if (bands > 1) {
+			att_norm = floor(clamp(att_norm, 0.0, 1.0) * float(bands) + dither) / float(bands);
+		}
+		acc += ci.rgb * (att_norm * ci.a);
+	}
+	return acc;
 }
 
 float hash21(vec2 p) {
@@ -197,6 +248,47 @@ float sample_scorch_at(vec2 w) {
 	return texelFetch(scorch_tex, ic, 0).r;
 }
 
+// v1.6.0 U3: 4-tap pre-split FoW sample (prevents false EXPLORED halo on 255 <-> 0 borders)
+vec2 sample_fow_presplit(vec2 w) {
+	vec2 uv = clamp((w - map_min_xy) / max(vec2(1.0), map_size_xy), vec2(0.0), vec2(1.0));
+	ivec2 fdim = max(ivec2(1), textureSize(fow_tex, 0));
+	ivec2 fmax = fdim - ivec2(1);
+	vec2 gf = uv * vec2(fmax);
+	ivec2 i0 = clamp(ivec2(floor(gf)), ivec2(0), fmax);
+	ivec2 i1 = clamp(i0 + ivec2(1, 1), ivec2(0), fmax);
+	vec2 fr = clamp(gf - vec2(i0), vec2(0.0), vec2(1.0));
+
+	float r00 = texelFetch(fow_tex, ivec2(i0.x, i0.y), 0).r;
+	float r10 = texelFetch(fow_tex, ivec2(i1.x, i0.y), 0).r;
+	float r01 = texelFetch(fow_tex, ivec2(i0.x, i1.y), 0).r;
+	float r11 = texelFetch(fow_tex, ivec2(i1.x, i1.y), 0).r;
+
+	float exp00 = step(0.25, r00);
+	float exp10 = step(0.25, r10);
+	float exp01 = step(0.25, r01);
+	float exp11 = step(0.25, r11);
+	float vis00 = step(0.75, r00);
+	float vis10 = step(0.75, r10);
+	float vis01 = step(0.75, r01);
+	float vis11 = step(0.75, r11);
+
+	float exp_f = mix(mix(exp00, exp10, fr.x), mix(exp01, exp11, fr.x), fr.y);
+	float vis_f = mix(mix(vis00, vis10, fr.x), mix(vis01, vis11, fr.x), fr.y);
+	return vec2(exp_f, vis_f);
+}
+
+// v1.6.0 U3: Cell-centered, edge-clamped 2-bit packed tread unpack
+float sample_tread_at(vec2 w) {
+	vec2 uv = clamp((w - map_min_xy) / max(vec2(1.0), map_size_xy), vec2(0.0), vec2(1.0));
+	ivec2 tdim = textureSize(tread_tex, 0);
+	int tw = max(4, tdim.x * 4);
+	int th = max(1, tdim.y);
+	int tx = clamp(int(floor(uv.x * float(tw))), 0, tw - 1);
+	int ty = clamp(int(floor(uv.y * float(th))), 0, th - 1);
+	int b = int(round(texelFetch(tread_tex, ivec2(tx >> 2, ty), 0).r * 255.0));
+	return float((b >> ((tx & 3) * 2)) & 3) / 3.0;
+}
+
 void vertex() {
 	v_canvas_px = VERTEX;
 }
@@ -220,6 +312,53 @@ void fragment() {
 	int step_count = clamp(int(ceil(z_span / eff_step_z)), 8, MAX_MARCH_STEPS - 1);
 	float step_dz = z_span / float(step_count);
 
+	int i_start = 0;
+	int i_end = step_count;
+	bool use_pyr = use_height_pyramid && (pyr_l1_dims.x >= 1.0 && pyr_l1_dims.y >= 1.0 && pyr_l2_dims.x >= 1.0 && pyr_l2_dims.y >= 1.0);
+	vec2 gmax = max(vec2(1.0), grid_dims - vec2(1.0));
+	vec2 inv_map_to_gf = gmax / max(vec2(1.0), map_size_xy);
+	vec2 ray_dgf_per_dz = vec2(-sin_y, -cos_y) * (cos_p / max(0.15, squash_y)) * inv_map_to_gf;
+	ivec2 l1_idims = ivec2(int(pyr_l1_dims.x + 0.5), int(pyr_l1_dims.y + 0.5));
+	ivec2 l2_idims = ivec2(int(pyr_l2_dims.x + 0.5), int(pyr_l2_dims.y + 0.5));
+
+	if (use_pyr) {
+		vec2 w_start = canvas_to_world_at_z(art_px, z_hi, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+		vec2 gf0 = (w_start - map_min_xy) * inv_map_to_gf;
+		vec2 bmin = vec2(-1e-3);
+		vec2 bmax = gmax + vec2(1e-3);
+		float t_enter = 0.0;
+		float t_exit = z_span;
+		bool miss = false;
+		if (abs(ray_dgf_per_dz.x) < 1e-7) {
+			if (gf0.x < bmin.x || gf0.x > bmax.x) {
+				miss = true;
+			}
+		} else {
+			float tx1 = (bmin.x - gf0.x) / ray_dgf_per_dz.x;
+			float tx2 = (bmax.x - gf0.x) / ray_dgf_per_dz.x;
+			t_enter = max(t_enter, min(tx1, tx2));
+			t_exit = min(t_exit, max(tx1, tx2));
+		}
+		if (!miss) {
+			if (abs(ray_dgf_per_dz.y) < 1e-7) {
+				if (gf0.y < bmin.y || gf0.y > bmax.y) {
+					miss = true;
+				}
+			} else {
+				float ty1 = (bmin.y - gf0.y) / ray_dgf_per_dz.y;
+				float ty2 = (bmax.y - gf0.y) / ray_dgf_per_dz.y;
+				t_enter = max(t_enter, min(ty1, ty2));
+				t_exit = min(t_exit, max(ty1, ty2));
+			}
+		}
+		if (miss || t_enter > t_exit) {
+			COLOR = vec4(0.0);
+			discard;
+		}
+		i_start = max(0, int(floor(t_enter / step_dz)) - 1);
+		i_end = min(step_count, int(ceil(t_exit / step_dz)) + 1);
+	}
+
 	bool hit = false;
 	float hit_z = z_lo;
 	float hit_wet = 0.0;
@@ -229,12 +368,67 @@ void fragment() {
 	bool prev_valid = false;
 
 	// Continuous bilinear raymarch (NO snap_xy/snap_z in march -> eliminates staircase ledges & striping)
-	for (int i = 0; i < MAX_MARCH_STEPS; i++) {
-		if (i > step_count) {
+	// With optional 2-level conservative max-height pyramid (FixAABB + Analytical 2D Grid DDA).
+	int step_idx = i_start;
+	for (int iter = 0; iter < MAX_MARCH_STEPS; iter++) {
+		if (step_idx > i_end) {
 			break;
 		}
-		float z_curr = z_hi - float(i) * step_dz;
+		float z_curr = z_hi - float(step_idx) * step_dz;
 		vec2 w_curr = canvas_to_world_at_z(art_px, z_curr, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+
+		if (use_pyr) {
+			vec2 uv_c = world_to_uv(w_curr);
+			if (uv_in_bounds(uv_c)) {
+				vec2 gf = uv_c * gmax;
+				int k_skip = 0;
+
+				// L2 coarse block (B = 32.0 cells)
+				const float B2 = 32.0;
+				int b2x = (ray_dgf_per_dz.x < -1e-7) ? (int(ceil(gf.x / B2)) - 1) : int(floor(gf.x / B2));
+				int b2y = (ray_dgf_per_dz.y < -1e-7) ? (int(ceil(gf.y / B2)) - 1) : int(floor(gf.y / B2));
+				if (b2x >= 0 && b2x < l2_idims.x && b2y >= 0 && b2y < l2_idims.y) {
+					float blk_max2 = texelFetch(pyr_l2_tex, ivec2(b2x, b2y), 0).r;
+					if (z_curr > blk_max2) {
+						float dx_edge = (ray_dgf_per_dz.x > 1e-7) ? ((float(b2x + 1) * B2 - gf.x - 1e-3) / ray_dgf_per_dz.x)
+							: ((ray_dgf_per_dz.x < -1e-7) ? ((float(b2x) * B2 - gf.x + 1e-3) / ray_dgf_per_dz.x) : 1e9);
+						float dy_edge = (ray_dgf_per_dz.y > 1e-7) ? ((float(b2y + 1) * B2 - gf.y - 1e-3) / ray_dgf_per_dz.y)
+							: ((ray_dgf_per_dz.y < -1e-7) ? ((float(b2y) * B2 - gf.y + 1e-3) / ray_dgf_per_dz.y) : 1e9);
+						float dz_exit = max(0.0, min(dx_edge, dy_edge));
+						float dz_vert = max(0.0, z_curr - blk_max2 - 1e-3);
+						float dz_safe = min(dz_exit, dz_vert);
+						k_skip = int(floor(max(0.0, dz_safe) / step_dz));
+					}
+				}
+
+				// L1 fine block (B = 8.0 cells) — only if L2 did not skip
+				if (k_skip == 0) {
+					const float B1 = 8.0;
+					int b1x = (ray_dgf_per_dz.x < -1e-7) ? (int(ceil(gf.x / B1)) - 1) : int(floor(gf.x / B1));
+					int b1y = (ray_dgf_per_dz.y < -1e-7) ? (int(ceil(gf.y / B1)) - 1) : int(floor(gf.y / B1));
+					if (b1x >= 0 && b1x < l1_idims.x && b1y >= 0 && b1y < l1_idims.y) {
+						float blk_max1 = texelFetch(pyr_l1_tex, ivec2(b1x, b1y), 0).r;
+						if (z_curr > blk_max1) {
+							float dx_edge = (ray_dgf_per_dz.x > 1e-7) ? ((float(b1x + 1) * B1 - gf.x - 1e-3) / ray_dgf_per_dz.x)
+								: ((ray_dgf_per_dz.x < -1e-7) ? ((float(b1x) * B1 - gf.x + 1e-3) / ray_dgf_per_dz.x) : 1e9);
+							float dy_edge = (ray_dgf_per_dz.y > 1e-7) ? ((float(b1y + 1) * B1 - gf.y - 1e-3) / ray_dgf_per_dz.y)
+								: ((ray_dgf_per_dz.y < -1e-7) ? ((float(b1y) * B1 - gf.y + 1e-3) / ray_dgf_per_dz.y) : 1e9);
+							float dz_exit = max(0.0, min(dx_edge, dy_edge));
+							float dz_vert = max(0.0, z_curr - blk_max1 - 1e-3);
+							float dz_safe = min(dz_exit, dz_vert);
+							k_skip = int(floor(max(0.0, dz_safe) / step_dz));
+						}
+					}
+				}
+
+				if (k_skip >= 1) {
+					step_idx += k_skip;
+					prev_valid = false;
+					continue;
+				}
+			}
+		}
+
 		vec2 hw = sample_height_wet_raw(w_curr);
 
 		if (hw.x > -1e4) {
@@ -243,7 +437,7 @@ void fragment() {
 				hit = true;
 				hit_wet = hw.y;
 
-				if (i > 0 && prev_valid) {
+				if (step_idx > 0 && prev_valid) {
 					// 1-step binary bisection + linear crossing refinement on continuous heightfield
 					float z_hi_b = z_prev;
 					float h_hi_b = h_prev;
@@ -284,6 +478,7 @@ void fragment() {
 			prev_valid = false;
 		}
 		z_prev = z_curr;
+		step_idx += 1;
 	}
 
 	if (!hit) {
@@ -399,6 +594,15 @@ void fragment() {
 			}
 		}
 
+		// v1.6.0 U3: 2-bit packed vehicle/unit tread marks on soil/snow/sand only (skip water, cliffs & roads)
+		if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
+			float tread = sample_tread_at(hit_w);
+			if (tread > 0.01) {
+				vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
+				albedo = mix(albedo, tread_col, clamp(tread * 0.72, 0.0, 0.72));
+			}
+		}
+
 		// Scorch / crater darkening from scorch_tex
 		float scorch = sample_scorch_at(hit_w);
 		if (scorch > 0.01) {
@@ -455,6 +659,63 @@ void fragment() {
 		ok.z += (eff_str * env) * (0.032 * hi_w - 0.036 * sh_w);
 		ok.yz *= (1.0 + 0.12 * eff_str * (4.0 * le * (1.0 - le)));
 		rgb = oklab_to_srgb(ok);
+	}
+
+	// v1.6.0 U3: Evaluate FoW before point lights so SHROUD/EXPLORED zero out dynamic light contribution
+	bool fow_is_vis = true;
+	bool fow_is_exp = true;
+	if (fow_enabled) {
+		vec2 fv = sample_fow_presplit(hit_w);
+		float d_fow = bayer4x4(art_ipx);
+		fow_is_vis = fv.y >= d_fow;
+		fow_is_exp = fv.x >= d_fow;
+	}
+
+	// v1.6.0 U1: Unified Dynamic Point Lights (after Oklab ΔL=0; NORMAL output below stays intact for PointLight2D)
+	if (u_point_light_count > 0 && fow_is_vis) {
+		float pt_dither = (shading_bands > 1) ? bayer4x4(art_ipx) : 0.0;
+		vec3 pt_light = eval_unified_point_lights(vec3(hit_w, hit_z), n_w, shading_bands, pt_dither);
+		rgb += albedo * pt_light;
+	}
+
+	// v1.6.0 U3: FoW tint applied AFTER lighting & Oklab (SHROUD ~0.14x cool dark; EXPLORED ~0.52x cool blue-tinted)
+	if (fow_enabled) {
+		if (!fow_is_exp) {
+			rgb = rgb * vec3(0.11, 0.135, 0.175);
+		} else if (!fow_is_vis) {
+			rgb = rgb * vec3(0.44, 0.51, 0.61);
+		}
+	}
+
+	// v1.6.0 U3: Tactical vector rings at hit_w (0 B VRAM, +0 DC; hidden in SHROUD)
+	if (u_ring_count > 0 && fow_is_exp) {
+		int rcnt = clamp(u_ring_count, 0, 16);
+		for (int ri = 0; ri < 16; ri++) {
+			if (ri >= rcnt) {
+				break;
+			}
+			vec4 rpr = u_ring_pos_rad_w[ri];
+			vec4 rci = u_ring_col_style[ri];
+			float rad = rpr.z;
+			float lw = max(0.25, rpr.w);
+			float r_alpha = abs(rci.a);
+			if (rad <= 0.01 || r_alpha <= 0.001) {
+				continue;
+			}
+			vec2 rd = hit_w - rpr.xy;
+			float rdist = length(rd);
+			if (abs(rdist - rad) <= lw * 0.5) {
+				bool draw_px = true;
+				if (rci.a < 0.0) {
+					float ang = atan(rd.y, rd.x);
+					float segs = max(8.0, round(rad * 0.35));
+					draw_px = fract((ang / 6.2831853 + 0.5) * segs) < 0.55;
+				}
+				if (draw_px) {
+					rgb = mix(rgb, rci.rgb, clamp(r_alpha, 0.0, 1.0));
+				}
+			}
+		}
 	}
 
 	// Rotate world normal into camera-aligned Godot 4.4 canvas_item NORMAL space for PointLight2D.

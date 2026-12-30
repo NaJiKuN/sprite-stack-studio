@@ -89,8 +89,36 @@ uniform int palette_row_index = 0;
 uniform int palette_row_count = 0;
 uniform int palette_row_cols = 0;
 
+// v1.6.0 U1: Unified Dynamic Point Lights & world-space coordinates
+uniform vec3 unit_world_pos = vec3(0.0);
+uniform float unit_world_scale = 1.0;
+uniform int u_point_light_count = 0; // 0..16
+uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
+uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
+
+// v1.6.0 U2: Per-pixel terrain binding, cliff occlusion/X-Ray, and conforming terrain shadows
+uniform bool terrain_binding_enabled = false;
+uniform sampler2D terrain_heights_wet_tex : filter_nearest, repeat_disable;
+uniform sampler2D terrain_fow_tex : filter_nearest, repeat_disable;
+uniform bool terrain_fow_enabled = false;
+uniform bool fow_visible_in_explored = false;
+uniform vec2 terrain_map_min_xy = vec2(-512.0, -512.0);
+uniform vec2 terrain_map_size_xy = vec2(1024.0, 1024.0);
+uniform vec2 terrain_grid_dims = vec2(129.0, 129.0);
+uniform float terrain_cell_size_vox = 8.0;
+uniform float terrain_z_min_vox = -32.0;
+uniform float terrain_z_max_vox = 64.0;
+uniform float terrain_voxel_step_z = 1.5;
+uniform float terrain_water_level_z = 0.0;
+uniform float terrain_cam_yaw_rad = 0.0;
+uniform vec3 terrain_xray_color = vec3(0.35, 0.78, 1.0);
+uniform bool terrain_xray_enabled = true;
+uniform bool terrain_conforming_shadows = true;
+uniform bool encode_xray_alpha_tag = false;
+
 varying vec2 v_local_px;
 varying vec4 v_modulate;
+varying vec4 v_inst_world;
 
 const float TWO_PI = 6.28318530718;
 
@@ -158,6 +186,36 @@ float quantize_light_scalar(float v, int bands, float dither) {
 	}
 	float bf = float(bands);
 	return clamp(floor(clamp(v, 0.0, 1.5) * bf + (dither - 0.5) * 0.45) / bf, 0.0, 1.5);
+}
+
+vec3 eval_unified_point_lights(vec3 world_pos, vec3 n_world, int bands, float dither) {
+	int cnt = clamp(u_point_light_count, 0, 16);
+	if (cnt <= 0) {
+		return vec3(0.0);
+	}
+	vec3 acc = vec3(0.0);
+	for (int i = 0; i < 16; i++) {
+		if (i >= cnt) {
+			break;
+		}
+		vec4 pr = u_point_light_pos_rad[i];
+		vec4 ci = u_point_light_col_int[i];
+		float rad = max(1.0, pr.w);
+		vec3 to_l = pr.xyz - world_pos;
+		float dist = length(to_l);
+		if (dist >= rad || ci.a <= 0.001) {
+			continue;
+		}
+		vec3 l_dir = (dist > 1e-4) ? (to_l / dist) : vec3(0.0, 0.0, 1.0);
+		float t = 1.0 - (dist / rad);
+		float ndl = max(0.18, dot(n_world, l_dir));
+		float att_norm = t * t * ndl;
+		if (bands > 1) {
+			att_norm = floor(clamp(att_norm, 0.0, 1.0) * float(bands) + dither) / float(bands);
+		}
+		acc += ci.rgb * (att_norm * ci.a);
+	}
+	return acc;
 }
 
 ivec2 unpack_12b(float v) {
@@ -239,9 +297,67 @@ bool sample_slice_hit_alpha(int local_z, ivec2 ip) {
 	return texelFetch(color_tex, src_xy + ip, 0).a >= 0.5;
 }
 
+// Exact 4-tap bilinear height + nearest wet_mask matching voxel_terrain_canvas2d.gdshader
+vec2 sample_terrain_hw(vec2 w) {
+	vec2 uv = (w - terrain_map_min_xy) / max(vec2(1.0), terrain_map_size_xy);
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+		return vec2(-1e5, 0.0);
+	}
+	vec2 gmax = max(vec2(1.0), terrain_grid_dims - vec2(1.0));
+	ivec2 imax = ivec2(int(gmax.x + 0.5), int(gmax.y + 0.5));
+	vec2 gf = uv * gmax;
+	ivec2 i0 = clamp(ivec2(floor(gf)), ivec2(0), imax);
+	ivec2 i1 = clamp(i0 + ivec2(1, 1), ivec2(0), imax);
+	vec2 fr = clamp(gf - vec2(i0), vec2(0.0), vec2(1.0));
+
+	float h00 = texelFetch(terrain_heights_wet_tex, ivec2(i0.x, i0.y), 0).r;
+	float h10 = texelFetch(terrain_heights_wet_tex, ivec2(i1.x, i0.y), 0).r;
+	float h01 = texelFetch(terrain_heights_wet_tex, ivec2(i0.x, i1.y), 0).r;
+	float h11 = texelFetch(terrain_heights_wet_tex, ivec2(i1.x, i1.y), 0).r;
+	float h = mix(mix(h00, h10, fr.x), mix(h01, h11, fr.x), fr.y);
+
+	ivec2 inear = clamp(ivec2(floor(gf + 0.5)), ivec2(0), imax);
+	float wet = texelFetch(terrain_heights_wet_tex, inear, 0).g;
+	return vec2(h, wet);
+}
+
+// v1.6.0 U3: 4-tap pre-split FoW sample (matching voxel_terrain_canvas2d.gdshader)
+vec2 sample_terrain_fow_presplit(vec2 w) {
+	vec2 uv = clamp((w - terrain_map_min_xy) / max(vec2(1.0), terrain_map_size_xy), vec2(0.0), vec2(1.0));
+	ivec2 fdim = max(ivec2(1), textureSize(terrain_fow_tex, 0));
+	ivec2 fmax = fdim - ivec2(1);
+	vec2 gf = uv * vec2(fmax);
+	ivec2 i0 = clamp(ivec2(floor(gf)), ivec2(0), fmax);
+	ivec2 i1 = clamp(i0 + ivec2(1, 1), ivec2(0), fmax);
+	vec2 fr = clamp(gf - vec2(i0), vec2(0.0), vec2(1.0));
+
+	float r00 = texelFetch(terrain_fow_tex, ivec2(i0.x, i0.y), 0).r;
+	float r10 = texelFetch(terrain_fow_tex, ivec2(i1.x, i0.y), 0).r;
+	float r01 = texelFetch(terrain_fow_tex, ivec2(i0.x, i1.y), 0).r;
+	float r11 = texelFetch(terrain_fow_tex, ivec2(i1.x, i1.y), 0).r;
+
+	float exp00 = step(0.25, r00);
+	float exp10 = step(0.25, r10);
+	float exp01 = step(0.25, r01);
+	float exp11 = step(0.25, r11);
+	float vis00 = step(0.75, r00);
+	float vis10 = step(0.75, r10);
+	float vis01 = step(0.75, r01);
+	float vis11 = step(0.75, r11);
+
+	float exp_f = mix(mix(exp00, exp10, fr.x), mix(exp01, exp11, fr.x), fr.y);
+	float vis_f = mix(mix(vis00, vis10, fr.x), mix(vis01, vis11, fr.x), fr.y);
+	return vec2(exp_f, vis_f);
+}
+
 void vertex() {
 	v_local_px = VERTEX;
 	v_modulate = COLOR;
+	if (is_multimesh_swarm) {
+		v_inst_world = INSTANCE_CUSTOM;
+	} else {
+		v_inst_world = vec4(unit_world_pos, 0.0);
+	}
 }
 
 void fragment() {
@@ -258,16 +374,24 @@ void fragment() {
 	float sa = sin(part_angle);
 	float cy = cos(view_yaw);
 	float sy = sin(view_yaw);
+	float safe_uws = max(0.05, unit_world_scale);
+	vec3 eff_unit_world = is_multimesh_swarm ? v_inst_world.xyz : unit_world_pos;
+	int flags_packed = is_multimesh_swarm ? int(floor(v_inst_world.w + 0.5)) : 0;
+	bool eff_xray = is_multimesh_swarm ? ((flags_packed & 1) != 0) : terrain_xray_enabled;
+	bool eff_fow_exp = is_multimesh_swarm ? ((flags_packed & 2) != 0) : fow_visible_in_explored;
+	float cy_t = terrain_binding_enabled ? cos(terrain_cam_yaw_rad) : cy;
+	float sy_t = terrain_binding_enabled ? sin(terrain_cam_yaw_rad) : sy;
 	int step_stride = max(1, z_stride);
 	bool static_ray = (wave_amp <= 0.001 && ripple_amp <= 0.001 && dot(slice_shear_xy, slice_shear_xy) <= 1e-8);
+	bool use_conforming_shadow = (shadow_only_pass && terrain_binding_enabled && terrain_conforming_shadows);
 
 	// Per -1 Z step delta in slice-local pixel space for safe tight-box ray-AABB skipping
 	vec2 d_screen_per_down_z = vec2(0.0, native_eff_step);
 	if (shadow_only_pass) {
 		float sh_wx_d = -z_phys_step * shadow_k.x;
 		float sh_wy_d = -z_phys_step * shadow_k.y;
-		float sh_rx_d = sh_wx_d * cy - sh_wy_d * sy;
-		float sh_ry_d = sh_wx_d * sy + sh_wy_d * cy;
+		float sh_rx_d = sh_wx_d * cy_t - sh_wy_d * sy_t;
+		float sh_ry_d = sh_wx_d * sy_t + sh_wy_d * cy_t;
 		d_screen_per_down_z = vec2(sh_rx_d, sh_ry_d * safe_squash);
 	}
 	vec2 d_rel = vec2(d_screen_per_down_z.x, d_screen_per_down_z.y / safe_squash);
@@ -279,80 +403,383 @@ void fragment() {
 	ivec2 hit_local_px = ivec2(0);
 	int hit_local_z = 0;
 
-	int z = z_hi;
-	int guard = 0;
-	while (z >= z_lo && guard < 512) {
-		guard += 1;
-		int local_z = z - eff_z_offset;
-		int aidx = clamp(frame_idx * slices_per_frame + local_z, 0, lut_count - 1);
-		vec4 lut = texelFetch(slice_lut_tex, ivec2(aidx, 0), 0);
-		ivec2 src_xy = unpack_12b(lut.r);
-		ivec2 tr_xy = unpack_12b(lut.g);
-		ivec2 tr_wh = unpack_12b(lut.b);
-		ivec2 run_meta = unpack_12b(lut.a);
-		int run_len = max(1, run_meta.x);
-		bool is_empty = (run_meta.y != 0) || (tr_wh.x <= 0) || (tr_wh.y <= 0);
-
-		// Safe Z-Run Skip on empty slices unconditionally
-		if (is_empty) {
-			z -= run_len;
-			continue;
-		}
-
-		vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z);
-		float draw_x;
-		float draw_y;
-		if (shadow_only_pass) {
-			float z_phys = float(z) * z_phys_step;
-			float sh_wx = part_world_xy.x + z_phys * shadow_k.x;
-			float sh_wy = part_world_xy.y + z_phys * shadow_k.y;
-			float sh_rx = sh_wx * cy - sh_wy * sy + kin.x;
-			float sh_ry = sh_wx * sy + sh_wy * cy + kin.y / max(0.1, safe_squash);
-			draw_x = sh_rx;
-			draw_y = sh_ry * safe_squash;
-		} else {
-			float z_y = float(z) * native_eff_step;
-			draw_x = part_rx_ry.x + kin.x;
-			draw_y = part_rx_ry.y * safe_squash + kin.y - z_y;
-		}
-
-		vec2 rel = vec2(v_local_px.x - draw_x, (v_local_px.y - draw_y) / safe_squash);
-		vec2 p_local = vec2(ca * rel.x + sa * rel.y, -sa * rel.x + ca * rel.y) * inv_sr;
-		vec2 uv_px = p_local + pivot_xy;
-		ivec2 ip = ivec2(floor(uv_px));
-
-		if (ip.x >= tr_xy.x && ip.y >= tr_xy.y && ip.x < tr_xy.x + tr_wh.x && ip.y < tr_xy.y + tr_wh.y) {
-			ivec2 ap = src_xy + ip;
-			if (texelFetch(color_tex, ap, 0).a >= 0.5) {
-				hit = true;
-				hit_atlas_px = ap;
-				hit_local_px = ip;
-				hit_local_z = local_z;
-				break;
-			}
-			z -= step_stride;
-		} else if (static_ray && run_len > 1) {
-			// Safe tight-box ray-AABB skip: slices in run share identical tight rect
-			vec2 bmin = vec2(tr_xy) - vec2(0.5);
-			vec2 bmax = vec2(tr_xy + tr_wh) + vec2(0.5);
-			float t_enter = ray_aabb_enter_steps(uv_px, d_local, bmin, bmax);
-			int safe_skip = (t_enter < 0.0) ? run_len : max(1, min(run_len, int(floor(t_enter))));
-			z -= safe_skip;
-		} else {
-			z -= step_stride;
+	// v1.6.0 U3: Early-out shadow pass when caster itself is hidden by FoW
+	if (shadow_only_pass && terrain_binding_enabled && terrain_fow_enabled) {
+		vec2 caster_fv = sample_terrain_fow_presplit(eff_unit_world.xy);
+		if (eff_fow_exp ? (caster_fv.x < 0.5) : (caster_fv.y < 0.5)) {
+			discard;
 		}
 	}
 
-	if (!hit) {
-		discard;
+	if (use_conforming_shadow) {
+		float cos_p = sqrt(max(0.0, 1.0 - min(0.999, safe_squash * safe_squash)));
+		vec2 sh_k_rot = vec2(shadow_k.x * cy_t - shadow_k.y * sy_t, shadow_k.x * sy_t + shadow_k.y * cy_t);
+
+		// Pre-march 6-FLOP 2D screen-space shadow-strip slab early discard
+		if (safe_squash >= 0.15) {
+			float kin_pad = static_ray ? 0.0 : (length(slice_shear_xy) + wave_amp * 1.1 + ripple_amp);
+			float rad_px = length(max(pivot_xy, slice_size - pivot_xy)) * safe_sr + 2.0 + kin_pad;
+			vec2 v_drop = vec2(sh_k_rot.x, sh_k_rot.y * safe_squash + cos_p);
+			vec2 v_slice = vec2(sh_k_rot.x, sh_k_rot.y * safe_squash);
+			float z_max_eff = max(max(terrain_z_max_vox, terrain_z_min_vox), terrain_water_level_z);
+			float z_min_eff = min(terrain_z_min_vox, terrain_z_max_vox);
+			float u_min = (eff_unit_world.z - z_max_eff - 0.5) / safe_uws;
+			float u_max = (eff_unit_world.z - z_min_eff + 0.5) / safe_uws;
+			float s_min = float(z_lo) * z_phys_step;
+			float s_max = float(z_hi) * z_phys_step;
+			vec2 p_scr = v_local_px - vec2(part_rx_ry.x, part_rx_ry.y * safe_squash);
+
+			float len_d = length(v_drop);
+			if (len_d > 1e-4) {
+				vec2 n_drop = vec2(-v_drop.y, v_drop.x) / len_d;
+				float pd = dot(p_scr, n_drop);
+				float cs = dot(v_slice, n_drop);
+				if (pd < min(s_min * cs, s_max * cs) - rad_px || pd > max(s_min * cs, s_max * cs) + rad_px) {
+					discard;
+				}
+			}
+			float len_s = length(v_slice);
+			if (len_s > 1e-4) {
+				vec2 n_slice = vec2(-v_slice.y, v_slice.x) / len_s;
+				float ps = dot(p_scr, n_slice);
+				float cd = dot(v_drop, n_slice);
+				if (ps < min(u_min * cd, u_max * cd) - rad_px || ps > max(u_min * cd, u_max * cd) + rad_px) {
+					discard;
+				}
+			}
+			if (len_d > 1e-4) {
+				vec2 t_drop = v_drop / len_d;
+				float pt = dot(p_scr, t_drop);
+				float ct = dot(v_slice, t_drop);
+				if (pt < u_min * len_d + min(s_min * ct, s_max * ct) - rad_px || pt > u_max * len_d + max(s_min * ct, s_max * ct) + rad_px) {
+					discard;
+				}
+			}
+		}
+
+		// Adaptive top-down terrain march + 1-step bisection + linear interpolation
+		float tz_hi = max(terrain_z_max_vox, terrain_z_min_vox + 1.0);
+		float tz_lo = min(terrain_z_min_vox, tz_hi - 1.0);
+		float tz_span = tz_hi - tz_lo;
+		float max_dz_xy = 0.5 * max(1.0, terrain_cell_size_vox) * max(0.15, safe_squash) / max(0.1, cos_p);
+		float eff_step_z = min(max(0.5, terrain_voxel_step_z), max_dz_xy);
+		int step_count = clamp(int(ceil(tz_span / eff_step_z)), 8, 511);
+		float step_dz = tz_span / float(step_count);
+		float inv_sq_g = 1.0 / max(0.15, safe_squash);
+		float rx_rel = v_local_px.x * safe_uws;
+
+		bool ground_hit = false;
+		float h_g = tz_lo;
+		float g_wet = 0.0;
+		vec2 g_w = eff_unit_world.xy;
+		float z_prev_g = tz_hi + step_dz;
+		float h_prev_g = tz_lo;
+		bool prev_valid_g = false;
+
+		for (int i = 0; i < 512; i++) {
+			if (i > step_count) {
+				break;
+			}
+			float z_curr = tz_hi - float(i) * step_dz;
+			float dz_rel = z_curr - eff_unit_world.z;
+			float ry_rel = (v_local_px.y * safe_uws + dz_rel * cos_p) * inv_sq_g;
+			vec2 w_at_z = eff_unit_world.xy + vec2(rx_rel * cy_t + ry_rel * sy_t, -rx_rel * sy_t + ry_rel * cy_t);
+			vec2 hw = sample_terrain_hw(w_at_z);
+			if (hw.x > -1e4) {
+				if (hw.x >= z_curr) {
+					ground_hit = true;
+					g_wet = hw.y;
+					if (i > 0 && prev_valid_g) {
+						float z_hi_b = z_prev_g;
+						float h_hi_b = h_prev_g;
+						float z_lo_b = z_curr;
+						float h_lo_b = hw.x;
+						float z_mid = 0.5 * (z_hi_b + z_lo_b);
+						float ry_mid = (v_local_px.y * safe_uws + (z_mid - eff_unit_world.z) * cos_p) * inv_sq_g;
+						vec2 w_mid = eff_unit_world.xy + vec2(rx_rel * cy_t + ry_mid * sy_t, -rx_rel * sy_t + ry_mid * cy_t);
+						vec2 hw_mid = sample_terrain_hw(w_mid);
+						if (hw_mid.x > -1e4) {
+							if (hw_mid.x >= z_mid) {
+								z_lo_b = z_mid;
+								h_lo_b = hw_mid.x;
+								g_wet = hw_mid.y;
+							} else {
+								z_hi_b = z_mid;
+								h_hi_b = hw_mid.x;
+							}
+						}
+						float f_hi = h_hi_b - z_hi_b;
+						float f_lo = h_lo_b - z_lo_b;
+						float t_cross = clamp(-f_hi / max(0.001, f_lo - f_hi), 0.0, 1.0);
+						h_g = mix(z_hi_b, z_lo_b, t_cross);
+						float ry_hit = (v_local_px.y * safe_uws + (h_g - eff_unit_world.z) * cos_p) * inv_sq_g;
+						g_w = eff_unit_world.xy + vec2(rx_rel * cy_t + ry_hit * sy_t, -rx_rel * sy_t + ry_hit * cy_t);
+						vec2 hw_hit = sample_terrain_hw(g_w);
+						if (hw_hit.x > -1e4) {
+							g_wet = hw_hit.y;
+						}
+					} else {
+						h_g = hw.x;
+						g_w = w_at_z;
+					}
+					break;
+				}
+				prev_valid_g = true;
+				h_prev_g = hw.x;
+			} else {
+				prev_valid_g = false;
+			}
+			z_prev_g = z_curr;
+		}
+		if (!ground_hit) {
+			discard;
+		}
+
+		// Water refraction + pixel wave-break
+		if (g_wet >= 0.5 && h_g < terrain_water_level_z) {
+			float ry_water = (v_local_px.y * safe_uws + (terrain_water_level_z - eff_unit_world.z) * cos_p) * inv_sq_g;
+			vec2 w_water = eff_unit_world.xy + vec2(rx_rel * cy_t + ry_water * sy_t, -rx_rel * sy_t + ry_water * cy_t);
+			vec2 hw_w = sample_terrain_hw(w_water);
+			if (hw_w.x > -1e4 && hw_w.y >= 0.5 && hw_w.x < terrain_water_level_z) {
+				g_w = w_water;
+			}
+			h_g = terrain_water_level_z;
+			if (bayer4x4(ivec2(floor(v_local_px))) >= 0.45) {
+				discard;
+			}
+		}
+
+		// v1.6.0 U3: Discard conforming shadow landing inside SHROUD
+		if (terrain_fow_enabled && sample_terrain_fow_presplit(g_w).x < 0.5) {
+			discard;
+		}
+
+		// Exact slice inverse projection matching d_local & yaw_snap_steps
+		vec2 dg = (g_w - eff_unit_world.xy) / safe_uws;
+		vec2 g_rot = vec2(dg.x * cy_t - dg.y * sy_t, dg.x * sy_t + dg.y * cy_t);
+		float hit_dz_above_g = 0.0;
+
+		int z = z_hi;
+		int guard = 0;
+		while (z >= z_lo && guard < 512) {
+			guard += 1;
+			int local_z = z - eff_z_offset;
+			int aidx = clamp(frame_idx * slices_per_frame + local_z, 0, lut_count - 1);
+			vec4 lut = texelFetch(slice_lut_tex, ivec2(aidx, 0), 0);
+			ivec2 src_xy = unpack_12b(lut.r);
+			ivec2 tr_xy = unpack_12b(lut.g);
+			ivec2 tr_wh = unpack_12b(lut.b);
+			ivec2 run_meta = unpack_12b(lut.a);
+			int run_len = max(1, run_meta.x);
+			bool is_empty = (run_meta.y != 0) || (tr_wh.x <= 0) || (tr_wh.y <= 0);
+
+			if (is_empty) {
+				z -= run_len;
+				continue;
+			}
+
+			float z_phys = float(z) * z_phys_step;
+			float dz_above_g = (eff_unit_world.z + z_phys * safe_uws) - h_g;
+			if (dz_above_g < -0.5) {
+				break;
+			}
+
+			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z);
+			vec2 sh_w = shadow_k * (dz_above_g / safe_uws);
+			vec2 sh_rot = vec2(sh_w.x * cy_t - sh_w.y * sy_t, sh_w.x * sy_t + sh_w.y * cy_t);
+			vec2 d_rot = g_rot - part_rx_ry - sh_rot - vec2(kin.x, kin.y / max(0.1, safe_squash));
+			vec2 p_local = vec2(ca * d_rot.x + sa * d_rot.y, -sa * d_rot.x + ca * d_rot.y) * inv_sr;
+			vec2 uv_px = p_local + pivot_xy;
+			ivec2 ip = ivec2(floor(uv_px));
+
+			if (ip.x >= tr_xy.x && ip.y >= tr_xy.y && ip.x < tr_xy.x + tr_wh.x && ip.y < tr_xy.y + tr_wh.y) {
+				ivec2 ap = src_xy + ip;
+				if (texelFetch(color_tex, ap, 0).a >= 0.5) {
+					hit = true;
+					hit_atlas_px = ap;
+					hit_local_px = ip;
+					hit_local_z = local_z;
+					hit_dz_above_g = dz_above_g;
+					break;
+				}
+				z -= step_stride;
+			} else if (static_ray && run_len > 1) {
+				vec2 bmin = vec2(tr_xy) - vec2(0.5);
+				vec2 bmax = vec2(tr_xy + tr_wh) + vec2(0.5);
+				float t_enter = ray_aabb_enter_steps(uv_px, d_local, bmin, bmax);
+				int safe_skip = (t_enter < 0.0) ? run_len : max(1, min(run_len, int(floor(t_enter))));
+				z -= safe_skip;
+			} else {
+				z -= step_stride;
+			}
+		}
+
+		if (!hit) {
+			discard;
+		}
+
+		// Post-hit adaptive sun-segment occlusion check (5..48 taps including t = 1.0)
+		vec2 hit_slice_w = g_w - hit_dz_above_g * shadow_k;
+		float hit_slice_z = h_g + hit_dz_above_g;
+		int sun_taps = clamp(int(ceil(length(hit_slice_w - g_w) / max(2.0, terrain_cell_size_vox * 0.25))), 5, 48);
+		for (int ti = 1; ti <= 48; ti++) {
+			if (ti > sun_taps) {
+				break;
+			}
+			float t = float(ti) / float(sun_taps);
+			vec2 w_t = mix(g_w, hit_slice_w, t);
+			float z_t = mix(h_g + 0.5, hit_slice_z, t);
+			vec2 hw_t = sample_terrain_hw(w_t);
+			if (hw_t.x > -1e4 && hw_t.x > z_t + 0.5) {
+				discard;
+			}
+		}
+	} else {
+		int z = z_hi;
+		int guard = 0;
+		while (z >= z_lo && guard < 512) {
+			guard += 1;
+			int local_z = z - eff_z_offset;
+			int aidx = clamp(frame_idx * slices_per_frame + local_z, 0, lut_count - 1);
+			vec4 lut = texelFetch(slice_lut_tex, ivec2(aidx, 0), 0);
+			ivec2 src_xy = unpack_12b(lut.r);
+			ivec2 tr_xy = unpack_12b(lut.g);
+			ivec2 tr_wh = unpack_12b(lut.b);
+			ivec2 run_meta = unpack_12b(lut.a);
+			int run_len = max(1, run_meta.x);
+			bool is_empty = (run_meta.y != 0) || (tr_wh.x <= 0) || (tr_wh.y <= 0);
+
+			// Safe Z-Run Skip on empty slices unconditionally
+			if (is_empty) {
+				z -= run_len;
+				continue;
+			}
+
+			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z);
+			float draw_x;
+			float draw_y;
+			if (shadow_only_pass) {
+				float z_phys = float(z) * z_phys_step;
+				float sh_wx = part_world_xy.x + z_phys * shadow_k.x;
+				float sh_wy = part_world_xy.y + z_phys * shadow_k.y;
+				float sh_rx = sh_wx * cy_t - sh_wy * sy_t + kin.x;
+				float sh_ry = sh_wx * sy_t + sh_wy * cy_t + kin.y / max(0.1, safe_squash);
+				draw_x = sh_rx;
+				draw_y = sh_ry * safe_squash;
+			} else {
+				float z_y = float(z) * native_eff_step;
+				draw_x = part_rx_ry.x + kin.x;
+				draw_y = part_rx_ry.y * safe_squash + kin.y - z_y;
+			}
+
+			vec2 rel = vec2(v_local_px.x - draw_x, (v_local_px.y - draw_y) / safe_squash);
+			vec2 p_local = vec2(ca * rel.x + sa * rel.y, -sa * rel.x + ca * rel.y) * inv_sr;
+			vec2 uv_px = p_local + pivot_xy;
+			ivec2 ip = ivec2(floor(uv_px));
+
+			if (ip.x >= tr_xy.x && ip.y >= tr_xy.y && ip.x < tr_xy.x + tr_wh.x && ip.y < tr_xy.y + tr_wh.y) {
+				ivec2 ap = src_xy + ip;
+				if (texelFetch(color_tex, ap, 0).a >= 0.5) {
+					hit = true;
+					hit_atlas_px = ap;
+					hit_local_px = ip;
+					hit_local_z = local_z;
+					break;
+				}
+				z -= step_stride;
+			} else if (static_ray && run_len > 1) {
+				// Safe tight-box ray-AABB skip: slices in run share identical tight rect
+				vec2 bmin = vec2(tr_xy) - vec2(0.5);
+				vec2 bmax = vec2(tr_xy + tr_wh) + vec2(0.5);
+				float t_enter = ray_aabb_enter_steps(uv_px, d_local, bmin, bmax);
+				int safe_skip = (t_enter < 0.0) ? run_len : max(1, min(run_len, int(floor(t_enter))));
+				z -= safe_skip;
+			} else {
+				z -= step_stride;
+			}
+		}
+
+		if (!hit) {
+			discard;
+		}
 	}
 
 	float hit_world_z = float(hit_local_z + eff_z_offset) * z_phys_step;
-	bool terrain_occluded = (!shadow_only_pass && terrain_occlude_z_vox > 0.001 && hit_world_z < terrain_occlude_z_vox);
+	vec2 hit_world_xy = eff_unit_world.xy;
+	float hit_world_z_abs = eff_unit_world.z + hit_world_z * safe_uws;
+	if (!shadow_only_pass && (terrain_binding_enabled || u_point_light_count > 0)) {
+		float rx_hit = v_local_px.x * safe_uws;
+		float ry_hit = (v_local_px.y + float(hit_local_z + eff_z_offset) * native_eff_step) * safe_uws / safe_squash;
+		hit_world_xy = eff_unit_world.xy + vec2(rx_hit * cy_t + ry_hit * sy_t, -rx_hit * sy_t + ry_hit * cy_t);
+	}
+
+	bool terrain_occluded = (!shadow_only_pass && !terrain_binding_enabled && terrain_occlude_z_vox > 0.001 && hit_world_z < terrain_occlude_z_vox);
+	bool per_pixel_occluded = false;
+	// v1.6.0 U3: Hoist FoW state strictly BEFORE cliffs, X-Ray, and lighting
+	float exp_f = 1.0;
+	float vis_f = 1.0;
+	bool fow_is_vis = true;
+
+	if (shadow_only_pass && terrain_binding_enabled && terrain_fow_enabled && !use_conforming_shadow) {
+		float rx_rel = v_local_px.x * safe_uws;
+		float ry_rel = (v_local_px.y * safe_uws) / max(0.15, safe_squash);
+		vec2 g_w = eff_unit_world.xy + vec2(rx_rel * cy_t + ry_rel * sy_t, -rx_rel * sy_t + ry_rel * cy_t);
+		if (sample_terrain_fow_presplit(g_w).x < 0.5) {
+			discard;
+		}
+	}
 
 	if (!shadow_only_pass) {
-		// Foreground cliff occlusion (zero cost/change when terrain_occlude_z_vox == 0.0)
-		if (terrain_occluded) {
+		// v1.6.0 U3: Coherent FoW cutoff (no Bayer discard!) strictly before cliffs, X-Ray & lighting
+		if (terrain_binding_enabled && terrain_fow_enabled) {
+			vec2 fv = sample_terrain_fow_presplit(hit_world_xy);
+			exp_f = fv.x;
+			vis_f = fv.y;
+			if (eff_fow_exp ? (exp_f < 0.5) : (vis_f < 0.5)) {
+				discard;
+			}
+			fow_is_vis = eff_fow_exp ? (vis_f >= bayer4x4(ivec2(floor(v_local_px)))) : true;
+		}
+
+		// v1.6.0 U2: Per-pixel cliff occlusion + X-Ray via heights_wet_tex
+		if (terrain_binding_enabled) {
+			vec2 hw_hit = sample_terrain_hw(hit_world_xy);
+			if (hw_hit.x > -1e4 && hw_hit.x > hit_world_z_abs + 0.45) {
+				per_pixel_occluded = true;
+			} else {
+				float cos_p = sqrt(max(0.0, 1.0 - min(0.999, safe_squash * safe_squash)));
+				vec2 dir_xy = vec2(sy_t, cy_t) * cos_p;
+				float dir_z = safe_squash;
+				float ds = max(2.0, terrain_cell_size_vox * 0.5);
+				for (int s = 1; s <= 48; s++) {
+					float dist = float(s) * ds;
+					float ray_z = hit_world_z_abs + dir_z * dist;
+					if (ray_z > terrain_z_max_vox) {
+						break;
+					}
+					vec2 ray_xy = hit_world_xy + dir_xy * dist;
+					vec2 hw_r = sample_terrain_hw(ray_xy);
+					if (hw_r.x < -1e4) {
+						break;
+					}
+					if (hw_r.x > ray_z + 0.45) {
+						per_pixel_occluded = true;
+						break;
+					}
+				}
+			}
+			if (per_pixel_occluded) {
+				bool allow_xray = eff_xray && (!terrain_fow_enabled || vis_f >= 0.5);
+				if (allow_xray && terrain_occlusion_alpha > 0.01) {
+					if (bayer4x4(ivec2(floor(v_local_px))) >= clamp(terrain_occlusion_alpha, 0.0, 1.0)) {
+						discard;
+					}
+				} else {
+					discard;
+				}
+			}
+		} else if (terrain_occluded) {
+			// Legacy foreground cliff occlusion (zero cost/change when terrain_occlude_z_vox == 0.0)
 			if (terrain_occlusion_alpha <= 0.01 || bayer4x4(ivec2(floor(v_local_px))) >= clamp(terrain_occlusion_alpha, 0.0, 1.0)) {
 				discard;
 			}
@@ -435,25 +862,39 @@ void fragment() {
 			rgb = mix(rgb, team_shaded, tm_alpha);
 		}
 
-		bool has_sun = (use_normal_sun && norm_s.a > 0.01);
-		float ndotl_eff = 0.5;
+		vec3 base_albedo = rgb;
 
-		// 2. Dynamic Normal-Map Sun Shading + 1-Tap/2-Tap Self-Shadow BEFORE shading_bands & Oklab ΔL=0
-		if (has_sun) {
+		// Decode local normal and rotate by +part_world_yaw into world space BEFORE sun & point lighting
+		float c_wy = cos(part_world_yaw);
+		float s_wy = sin(part_world_yaw);
+		vec3 n_unit = vec3(0.0, 0.0, 1.0);
+		if (norm_s.a > 0.01) {
 			vec3 n = norm_s.rgb * 2.0 - 1.0;
 			if (flip_normal_y) {
 				n.y = -n.y;
 			}
 			float n_len = length(n);
-			vec3 n_unit = (n_len > 1e-4) ? (n / n_len) : vec3(0.0, 0.0, 1.0);
+			if (n_len > 1e-4) {
+				n_unit = n / n_len;
+			}
+		}
+		vec3 n_world = vec3(
+			n_unit.x * c_wy - n_unit.y * s_wy,
+			n_unit.x * s_wy + n_unit.y * c_wy,
+			n_unit.z
+		);
+
+		bool has_sun = (use_normal_sun && norm_s.a > 0.01);
+		float ndotl_eff = 0.5;
+
+		// 2. Dynamic Normal-Map Sun Shading + 1-Tap/2-Tap Self-Shadow BEFORE shading_bands & Oklab ΔL=0
+		if (has_sun) {
 			float l_len = length(sun_dir);
 			vec3 l_unit = (l_len > 1e-4) ? (sun_dir / l_len) : vec3(0.4056, 0.4056, 0.8192);
-			float ndotl = max(0.0, dot(n_unit, l_unit));
+			float ndotl = max(0.0, dot(n_world, l_unit));
 
 			// 1-Tap/2-Tap Self-Shadow applied BEFORE shading_bands and Oklab ΔL=0 hue shift
 			if (self_shadow_strength > 0.001) {
-				float c_wy = cos(part_world_yaw);
-				float s_wy = sin(part_world_yaw);
 				vec2 l_local = vec2(
 					l_unit.x * c_wy + l_unit.y * s_wy,
 					-l_unit.x * s_wy + l_unit.y * c_wy
@@ -531,8 +972,24 @@ void fragment() {
 			rgb = best_rgb;
 		}
 
-		if (terrain_occluded) {
+		// 5. v1.6.0 U1: Unified Dynamic Point Lights (after Oklab ΔL=0 & Oklab Palette Lock, before clamp/X-Ray)
+		//    v1.6.0 U3: Zero dynamic point lights in EXPLORED static props (!fow_is_vis)
+		if (u_point_light_count > 0 && !(terrain_binding_enabled && terrain_fow_enabled && !fow_is_vis)) {
+			float pt_dither = (shading_bands > 1) ? bayer4x4(hit_local_px) : 0.0;
+			vec3 pt_light = eval_unified_point_lights(vec3(hit_world_xy, hit_world_z_abs), n_world, shading_bands, pt_dither);
+			rgb += base_albedo * pt_light * (1.0 - em_alpha);
+			rgb = clamp(rgb, 0.0, 1.0);
+		}
+
+		if (per_pixel_occluded) {
+			rgb = mix(rgb * 0.55, terrain_xray_color, 0.55);
+		} else if (terrain_occluded) {
 			rgb *= vec3(0.55, 0.65, 0.78);
+		}
+
+		// v1.6.0 U3: EXPLORED cool tint (0.52x matching terrain, no discard) for static props
+		if (terrain_binding_enabled && terrain_fow_enabled && eff_fow_exp && !fow_is_vis) {
+			rgb = rgb * vec3(0.44, 0.51, 0.61);
 		}
 
 		if (!is_multimesh_swarm) {
@@ -540,7 +997,9 @@ void fragment() {
 		}
 
 		float out_a = 1.0;
-		if (encode_batch_id_alpha) {
+		if (encode_xray_alpha_tag && (per_pixel_occluded || terrain_occluded || ghost_opacity < 0.999)) {
+			out_a = 4.0 / 255.0;
+		} else if (encode_batch_id_alpha) {
 			int uid = clamp(unit_id_5b, 1, 30);
 			out_a = float(uid * 8) / 255.0; // [8..240] within [8..247]; 255 reserved for LegacyPerSlice
 		}

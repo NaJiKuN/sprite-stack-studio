@@ -1,0 +1,961 @@
+extends Node2D
+
+## 2D Voxel-Like Playable Starter Template Controller (`Game2DStarterScene.tscn`).
+##
+## Clean-room contract:
+## - ZERO SDK `class_name` type annotations (`VoxelTerrainCanvas2D`, `SpriteStack2D`,
+##   `SpriteStackBatch2D`). All SDK nodes are loaded dynamically via `_resolve_sdk_2d_dir()`
+##   and typed strictly as built-in `Node2D` / `Node`.
+## - Forces `render_mode = SINGLE_QUAD_FAST (1)` and `use_shared_outline_batch = true`
+##   on every unit so per-pixel occlusion, X-Ray tag-4, Y-sort batching, and unified
+##   point lights work identically across repo and clean-room SDK installs.
+
+const _CameraRigScript := preload("Game2DCameraRig.gd")
+const _HudScript := preload("Game2DHud.gd")
+
+const MAP_NAMES: PackedStringArray = [
+	"skirmish_valley",
+	"urban_ruins",
+	"arctic_ridge",
+	"archipelago_straits",
+	"desert_canyon",
+]
+const DEFAULT_MAP_NAME: String = "skirmish_valley"
+const SWARM_KEY_TREES: String = "pine_tree"
+const TREE_COUNT: int = 24
+const TREE_SWARM_FLAGS: int = 2 # bit 0 = 0 (no X-Ray), bit 1 = 1 (fow_visible_in_explored = true)
+const RENDER_MODE_SINGLE_QUAD_FAST: int = 1
+const TANK_MOVE_SPEED: float = 42.0
+const TROOPER_MOVE_SPEED: float = 28.0
+const TANK_FOW_RADIUS: float = 160.0
+const TROOPER_FOW_RADIUS: float = 115.0
+const TANK_RANGE_VOX: float = 140.0
+const TROOPER_RANGE_VOX: float = 82.0
+const MAX_TRANSIENT_LIGHTS: int = 16
+const MUZZLE_FLASH_SEC: float = 0.16
+const EXPLOSION_FLASH_SEC: float = 0.55
+
+@export var initial_map_name: String = DEFAULT_MAP_NAME
+@export var quicksave_path: String = "user://game2d_quicksave.vst2d.json"
+@export var start_with_fow: bool = true
+@export var start_with_xray: bool = true
+
+var _sdk_2d_dir: String = ""
+var _terrain_script: Script = null
+var _batch_script: Script = null
+var _stack_script: Script = null
+
+var _terrain: Node2D = null
+var _batch: Node2D = null
+var _camera_rig: Camera2D = null
+var _hud: CanvasLayer = null
+
+var _current_map_name: String = DEFAULT_MAP_NAME
+var _fow_enabled: bool = true
+var _xray_enabled: bool = true
+var _crater_tool_active: bool = false
+var _initialized: bool = false
+
+var _units: Array[Dictionary] = []
+var _selected_ids: Array[String] = []
+var _trees: Array[Dictionary] = []
+var _transient_lights: Array[Dictionary] = []
+var _last_cursor_world_xy: Vector2 = Vector2.ZERO
+var _has_cursor_world: bool = false
+var _last_shot_count: int = 0
+var _hud_refresh_accum: float = 0.0
+var _tactical_dirty: bool = false
+
+
+static func _resolve_sdk_2d_dir() -> String:
+	for cand in ["res://addons/sprite_stack_2d", "res://sprite_stack_2d", "res://"]:
+		var probe: String = cand.path_join("VoxelTerrainCanvas2D.gd")
+		if ResourceLoader.exists(probe) or FileAccess.file_exists(probe):
+			return cand
+	return "res://"
+
+
+func _resolve_asset_manifest(asset_name: String) -> String:
+	var script_obj: Script = get_script() as Script
+	if script_obj != null and not script_obj.resource_path.is_empty():
+		var local_p: String = script_obj.resource_path.get_base_dir().path_join("assets/%s/metadata.json" % asset_name)
+		if FileAccess.file_exists(local_p):
+			return local_p
+	var fallback_p: String = "res://template_2d/assets/%s/metadata.json" % asset_name
+	return fallback_p
+
+
+func _resolve_map_path(map_name: String) -> String:
+	var safe_name: String = map_name.strip_edges()
+	if safe_name.is_empty() or not MAP_NAMES.has(safe_name):
+		safe_name = DEFAULT_MAP_NAME
+	for cand in [
+		"res://rts_template/maps/%s.vsmap.json" % safe_name,
+		"res://template_2d/maps/%s.vsmap.json" % safe_name,
+	]:
+		if FileAccess.file_exists(cand):
+			return cand
+	return "res://rts_template/maps/%s.vsmap.json" % safe_name
+
+
+func _ready() -> void:
+	_sdk_2d_dir = _resolve_sdk_2d_dir()
+	_terrain_script = load(_sdk_2d_dir.path_join("VoxelTerrainCanvas2D.gd")) as Script
+	_batch_script = load(_sdk_2d_dir.path_join("SpriteStackBatch2D.gd")) as Script
+	_stack_script = load(_sdk_2d_dir.path_join("SpriteStack2D.gd")) as Script
+	if _terrain_script == null or _batch_script == null or _stack_script == null:
+		push_error("[Game2DController] Failed to load 2D SDK scripts from: %s" % _sdk_2d_dir)
+		return
+
+	_fow_enabled = start_with_fow
+	_xray_enabled = start_with_xray
+
+	_terrain = _terrain_script.new() as Node2D
+	_terrain.name = "TerrainCanvas2D"
+	_terrain.z_index = -2
+	add_child(_terrain)
+
+	_batch = _batch_script.new() as Node2D
+	_batch.name = "UnitsBatch2D"
+	_batch.set("y_band_height", 48)
+	_batch.set("outline_mode", 1)
+	_batch.z_index = 0
+	add_child(_batch)
+
+	_camera_rig = _CameraRigScript.new() as Camera2D
+	_camera_rig.name = "Game2DCameraRig"
+	add_child(_camera_rig)
+	_camera_rig.call("setup", _terrain)
+	_camera_rig.connect("camera_changed", _on_camera_changed)
+
+	_hud = _HudScript.new() as CanvasLayer
+	_hud.name = "Game2DHud"
+	add_child(_hud)
+	_hud.call("setup_maps", MAP_NAMES, initial_map_name)
+	_hud.call("sync_fow_button", _fow_enabled)
+	_hud.call("sync_xray_button", _xray_enabled)
+	_hud.call("sync_crater_tool_button", _crater_tool_active)
+	_hud.connect("fow_toggled", set_fow_enabled)
+	_hud.connect("xray_toggled", set_xray_enabled)
+	_hud.connect("crater_tool_toggled", set_crater_tool_active)
+	_hud.connect("map_selected", _on_hud_map_selected)
+	_hud.connect("fire_requested", func() -> void: _fire_default_artillery())
+	_hud.connect("quicksave_requested", func() -> void: quicksave())
+	_hud.connect("quickload_requested", func() -> void: quickload())
+
+	_initialized = true
+	load_map(initial_map_name)
+	set_process(true)
+	set_process_unhandled_input(true)
+
+
+func _exit_tree() -> void:
+	set_process(false)
+	set_process_unhandled_input(false)
+	_transient_lights.clear()
+	if _terrain != null and is_instance_valid(_terrain):
+		if _terrain.has_method("clear_point_lights"):
+			_terrain.call("clear_point_lights")
+		if _terrain.has_method("clear_tactical_rings"):
+			_terrain.call("clear_tactical_rings")
+	_clear_units()
+	_trees.clear()
+	if _batch != null and is_instance_valid(_batch):
+		if _batch.has_method("clear_swarm_batch"):
+			_batch.call("clear_swarm_batch")
+	_selected_ids.clear()
+	_initialized = false
+
+
+func _process(delta: float) -> void:
+	if not _initialized:
+		return
+	step_simulation(delta)
+
+
+func _on_camera_changed(_center_vs: Vector2, _yaw_deg: float, _pitch_deg: float, _pixel_scale: float) -> void:
+	if not _initialized:
+		return
+	_sync_scene()
+	_update_hud_status()
+
+
+func _on_hud_map_selected(map_name: String) -> void:
+	load_map(map_name)
+
+
+func _clear_units() -> void:
+	for u in _units:
+		var node: Node2D = u.get("node", null) as Node2D
+		if node != null and is_instance_valid(node):
+			var p: Node = node.get_parent()
+			if p != null:
+				p.remove_child(node)
+			node.free()
+	_units.clear()
+	_selected_ids.clear()
+
+
+func _get_terrain_bounds() -> Vector2:
+	var half_w: float = 512.0
+	var half_d: float = 512.0
+	if _terrain != null and is_instance_valid(_terrain):
+		var gw_v: Variant = _terrain.get("_grid_w")
+		var gh_v: Variant = _terrain.get("_grid_h")
+		var cs_v: Variant = _terrain.get("_cell_size")
+		if gw_v != null and gh_v != null and cs_v != null:
+			var cs: float = maxf(0.1, float(cs_v))
+			half_w = maxf(16.0, float(int(gw_v) - 1) * cs * 0.5)
+			half_d = maxf(16.0, float(int(gh_v) - 1) * cs * 0.5)
+	return Vector2(half_w, half_d)
+
+
+func _is_cell_dry(xy: Vector2) -> bool:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return true
+	var bounds: Vector2 = _get_terrain_bounds()
+	if absf(xy.x) > bounds.x - 16.0 or absf(xy.y) > bounds.y - 16.0:
+		return false
+	if _terrain.has_method("is_flooded") and bool(_terrain.call("is_flooded", xy.x, xy.y)):
+		return false
+	var wl_v: Variant = _terrain.get("_water_level_z")
+	var wl: float = float(wl_v) if wl_v != null else -900.0
+	if wl > -900.0 and _terrain.has_method("sample_height"):
+		var hz: float = float(_terrain.call("sample_height", xy.x, xy.y))
+		if hz < wl + 0.5:
+			return false
+	return true
+
+
+func _find_dry_spawn_xy(
+	preferred_xy: Vector2,
+	min_spacing: float,
+	existing_xy: Array[Vector2],
+	search_radius: float = 360.0
+) -> Vector2:
+	if _is_cell_dry(preferred_xy) and _has_clear_spacing(preferred_xy, min_spacing, existing_xy):
+		return preferred_xy
+	var step_r: float = 16.0
+	var ring_count: int = maxi(1, int(ceil(search_radius / step_r)))
+	for ri in range(1, ring_count + 1):
+		var r: float = float(ri) * step_r
+		var samples: int = 16 if ri <= 4 else 24
+		for ai in range(samples):
+			var ang: float = TAU * float(ai) / float(samples)
+			var cand := preferred_xy + Vector2(cos(ang), sin(ang)) * r
+			if _is_cell_dry(cand) and _has_clear_spacing(cand, min_spacing, existing_xy):
+				return cand
+	# Wide map fallback sweep so units never spawn in water even on island maps
+	var bounds: Vector2 = _get_terrain_bounds()
+	var wy: float = -bounds.y + 32.0
+	while wy <= bounds.y - 32.0:
+		var wx: float = -bounds.x + 32.0
+		while wx <= bounds.x - 32.0:
+			var cand := Vector2(wx, wy)
+			if _is_cell_dry(cand) and _has_clear_spacing(cand, min_spacing * 0.5, existing_xy):
+				return cand
+			wx += 24.0
+		wy += 24.0
+	return preferred_xy
+
+
+static func _has_clear_spacing(cand: Vector2, min_spacing: float, existing_xy: Array[Vector2]) -> bool:
+	if min_spacing <= 0.0:
+		return true
+	var min_sq: float = min_spacing * min_spacing
+	for ex in existing_xy:
+		if cand.distance_squared_to(ex) < min_sq:
+			return false
+	return true
+
+
+func _sample_ground_z(xy: Vector2) -> float:
+	if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("sample_height"):
+		return float(_terrain.call("sample_height", xy.x, xy.y))
+	return 0.0
+
+
+func load_map(map_name: String) -> bool:
+	if not _initialized or _terrain == null:
+		return false
+	var target_name: String = map_name if MAP_NAMES.has(map_name) else DEFAULT_MAP_NAME
+	var mp: String = _resolve_map_path(target_name)
+	var load_res: Dictionary = _terrain.call("load_vsmap", mp) as Dictionary
+	if not bool(load_res.get("ok", false)):
+		push_error("[Game2DController] Failed to load map %s: %s" % [mp, str(load_res.get("error", "unknown"))])
+		if _hud != null:
+			_hud.call("set_status_message", "Failed to load map: %s" % target_name)
+		return false
+
+	_current_map_name = target_name
+	_transient_lights.clear()
+	_last_shot_count = 0
+	if _terrain.has_method("clear_point_lights"):
+		_terrain.call("clear_point_lights")
+	if _terrain.has_method("clear_tread_marks"):
+		_terrain.call("clear_tread_marks")
+	if _terrain.has_method("clear_tactical_rings"):
+		_terrain.call("clear_tactical_rings")
+
+	_terrain.set("unit_occlusion_enabled", _xray_enabled)
+	if _terrain.has_method("set_fow_enabled"):
+		_terrain.call("set_fow_enabled", _fow_enabled)
+	if _terrain.has_method("clear_fow"):
+		_terrain.call("clear_fow", 0)
+
+	_spawn_initial_units()
+	_spawn_trees()
+
+	# Center camera on tank_0 (dry cell — never blindly on flooded (0, 0)!)
+	if _units.size() > 0 and _camera_rig != null:
+		var anchor_xy: Vector2 = _units[0]["world_xy"] as Vector2
+		_camera_rig.call(
+			"set_camera_state",
+			anchor_xy,
+			float(_camera_rig.get("orbit_deg")),
+			float(_camera_rig.get("pitch_deg")),
+			float(_camera_rig.get("pixel_scale"))
+		)
+
+	_reveal_all_friendly_fow(true)
+	_rebuild_tactical_rings()
+	_sync_scene()
+	if _hud != null:
+		_hud.call("sync_map_selector", _current_map_name)
+		_hud.call("sync_fow_button", _fow_enabled)
+		_hud.call("sync_xray_button", _xray_enabled)
+		_hud.call("set_status_message", "Loaded %s" % _current_map_name)
+	_update_hud_status()
+	return true
+
+
+func _spawn_initial_units() -> void:
+	_clear_units()
+	var tank_manifest: String = _resolve_asset_manifest("grizzly_v2")
+	var trooper_manifest: String = _resolve_asset_manifest("trooper")
+	var placed_xy: Array[Vector2] = []
+
+	var specs: Array[Dictionary] = [
+		{"id": "tank_0", "kind": "tank", "manifest": tank_manifest, "pref": Vector2(-96.0, -48.0), "heading": 25.0, "height": 27.0, "speed": TANK_MOVE_SPEED, "fow_r": TANK_FOW_RADIUS, "range_r": TANK_RANGE_VOX, "sel_r": 18.0, "tread_r": 3.5, "tread_s": 0.85},
+		{"id": "tank_1", "kind": "tank", "manifest": tank_manifest, "pref": Vector2(-144.0, -16.0), "heading": 15.0, "height": 27.0, "speed": TANK_MOVE_SPEED, "fow_r": TANK_FOW_RADIUS, "range_r": TANK_RANGE_VOX, "sel_r": 18.0, "tread_r": 3.5, "tread_s": 0.85},
+		{"id": "trooper_0", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-72.0, -8.0), "heading": 35.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4},
+		{"id": "trooper_1", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-56.0, -32.0), "heading": 35.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4},
+		{"id": "trooper_2", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-88.0, 20.0), "heading": 20.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4},
+	]
+
+	for sp in specs:
+		var spawn_xy: Vector2 = _find_dry_spawn_xy(sp["pref"] as Vector2, 26.0, placed_xy)
+		placed_xy.append(spawn_xy)
+		var unit_node: Node2D = _stack_script.new() as Node2D
+		unit_node.name = str(sp["id"])
+		# Explicit Path A fast-quad & shared outline batch flags (Round-3 required).
+		unit_node.set("render_mode", RENDER_MODE_SINGLE_QUAD_FAST)
+		unit_node.set("use_shared_outline_batch", true)
+		unit_node.set("fow_visible_in_explored", false)
+		unit_node.set("auto_animate", false)
+		unit_node.set("pixel_scale", float(_camera_rig.get("pixel_scale")) if _camera_rig != null else 2.0)
+		unit_node.set("yaw_deg", float(_camera_rig.get("orbit_deg")) if _camera_rig != null else 0.0)
+		unit_node.set("pitch_deg", float(_camera_rig.get("pitch_deg")) if _camera_rig != null else 42.8)
+		var manifest_path: String = str(sp["manifest"])
+		_batch.add_child(unit_node)
+		var err: int = int(unit_node.call("load_manifest", manifest_path))
+		if err != OK:
+			push_error("[Game2DController] Failed to load manifest %s (err=%d)" % [manifest_path, err])
+		var root_part_id: String = str(unit_node.call("get_root_part_id")) if unit_node.has_method("get_root_part_id") else ""
+		var heading_deg: float = float(sp["heading"])
+		if not root_part_id.is_empty() and unit_node.has_method("set_part_angle_deg"):
+			unit_node.call("set_part_angle_deg", root_part_id, heading_deg)
+		var wz: float = _sample_ground_z(spawn_xy)
+		_units.append({
+			"id": str(sp["id"]),
+			"kind": str(sp["kind"]),
+			"node": unit_node,
+			"root_part_id": root_part_id,
+			"world_xy": spawn_xy,
+			"world_z": wz,
+			"heading_deg": heading_deg,
+			"unit_height_vox": float(sp["height"]),
+			"speed": float(sp["speed"]),
+			"fow_radius": float(sp["fow_r"]),
+			"range_radius": float(sp["range_r"]),
+			"sel_radius": float(sp["sel_r"]),
+			"tread_radius": float(sp["tread_r"]),
+			"tread_strength": float(sp["tread_s"]),
+			"has_target": false,
+			"move_target": spawn_xy,
+		})
+
+	if _units.size() > 0:
+		_selected_ids = [str(_units[0]["id"])]
+
+
+func _spawn_trees() -> void:
+	_trees.clear()
+	if _batch == null or not _batch.has_method("register_swarm_asset"):
+		return
+	var pine_manifest: String = _resolve_asset_manifest("pine_tree")
+	var cam_ps: float = float(_camera_rig.get("pixel_scale")) if _camera_rig != null else 2.0
+	var cam_yaw: float = float(_camera_rig.get("orbit_deg")) if _camera_rig != null else 0.0
+	var cam_pitch: float = float(_camera_rig.get("pitch_deg")) if _camera_rig != null else 42.8
+	var sun_az: float = float(_terrain.get("sun_az_deg")) if _terrain != null else 315.0
+	var sun_el: float = float(_terrain.get("sun_elev_deg")) if _terrain != null else 56.5
+	var err: int = int(_batch.call("register_swarm_asset", SWARM_KEY_TREES, pine_manifest, {
+		"pixel_scale": cam_ps,
+		"yaw_deg": cam_yaw,
+		"pitch_deg": cam_pitch,
+		"sun_az_deg": sun_az,
+		"sun_elev_deg": sun_el,
+		"cast_shadow": true,
+	}))
+	if err != OK:
+		push_error("[Game2DController] Failed to register pine_tree swarm (err=%d)" % err)
+		return
+
+	var placed_xy: Array[Vector2] = []
+	for u in _units:
+		placed_xy.append(u["world_xy"] as Vector2)
+
+	var anchor: Vector2 = (_units[0]["world_xy"] as Vector2) if _units.size() > 0 else Vector2(-96.0, -48.0)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 1602026
+	for i in range(TREE_COUNT):
+		var angle: float = TAU * float(i) / float(TREE_COUNT) + rng.randf_range(-0.18, 0.18)
+		var dist: float = rng.randf_range(76.0, 260.0)
+		var pref := anchor + Vector2(cos(angle), sin(angle)) * dist
+		var tree_xy: Vector2 = _find_dry_spawn_xy(pref, 24.0, placed_xy, 380.0)
+		placed_xy.append(tree_xy)
+		var tz: float = _sample_ground_z(tree_xy)
+		_trees.append({
+			"world_pos": Vector3(tree_xy.x, tree_xy.y, tz),
+			"world_xy": tree_xy,
+			"flags": TREE_SWARM_FLAGS, # bit 0 = 0 (no X-Ray), bit 1 = 1 (fow_visible_in_explored)
+		})
+
+
+func _reveal_all_friendly_fow(flush: bool = true) -> void:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return
+	if not _terrain.has_method("reveal_fow_circle"):
+		return
+	for u in _units:
+		var uxy: Vector2 = u["world_xy"] as Vector2
+		var fr: float = float(u["fow_radius"])
+		_terrain.call("reveal_fow_circle", uxy, fr, 255)
+	if flush and _terrain.has_method("flush_tactical_textures"):
+		_terrain.call("flush_tactical_textures")
+	_tactical_dirty = false
+
+
+func _rebuild_tactical_rings() -> void:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return
+	if not _terrain.has_method("set_tactical_rings"):
+		return
+	var rings: Array[Dictionary] = []
+	for u in _units:
+		var uid: String = str(u["id"])
+		if not _selected_ids.has(uid):
+			continue
+		var uxy: Vector2 = u["world_xy"] as Vector2
+		if rings.size() < 16:
+			rings.append({
+				"pos_xy": [uxy.x, uxy.y],
+				"radius_vox": float(u["sel_radius"]),
+				"width_vox": 1.8,
+				"color": [0.25, 0.95, 0.45, 0.95],
+				"dashed": false,
+			})
+		if rings.size() < 16:
+			rings.append({
+				"pos_xy": [uxy.x, uxy.y],
+				"radius_vox": float(u["range_radius"]),
+				"width_vox": 1.2,
+				"color": [1.0, 0.78, 0.28, 0.55],
+				"dashed": true,
+			})
+		if bool(u["has_target"]) and rings.size() < 16:
+			var txy: Vector2 = u["move_target"] as Vector2
+			rings.append({
+				"pos_xy": [txy.x, txy.y],
+				"radius_vox": 8.0,
+				"width_vox": 1.4,
+				"color": [0.35, 0.85, 1.0, 0.80],
+				"dashed": true,
+			})
+	if rings.is_empty():
+		if _terrain.has_method("clear_tactical_rings"):
+			_terrain.call("clear_tactical_rings")
+	else:
+		_terrain.call("set_tactical_rings", rings)
+
+
+func _push_transient_lights() -> void:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return
+	if not _terrain.has_method("set_point_lights"):
+		return
+	if _transient_lights.is_empty():
+		if _terrain.has_method("clear_point_lights"):
+			_terrain.call("clear_point_lights")
+		return
+	var packed: Array[Dictionary] = []
+	for entry in _transient_lights:
+		if packed.size() >= MAX_TRANSIENT_LIGHTS:
+			break
+		var ttl: float = float(entry["ttl"])
+		var max_ttl: float = maxf(0.001, float(entry["max_ttl"]))
+		var fade: float = clampf(ttl / max_ttl, 0.0, 1.0)
+		var pos_v: Vector3 = entry["pos_vs"] as Vector3
+		var col_a: Array = entry["color"] as Array
+		packed.append({
+			"pos_vs": [pos_v.x, pos_v.y, pos_v.z],
+			"radius_vox": float(entry["radius_vox"]),
+			"color": [float(col_a[0]), float(col_a[1]), float(col_a[2])],
+			"intensity": float(entry["intensity"]) * fade,
+		})
+	_terrain.call("set_point_lights", packed)
+
+
+func _sync_scene() -> void:
+	if _terrain == null or _batch == null:
+		return
+	var unit_specs: Array[Dictionary] = []
+	for u in _units:
+		var uxy: Vector2 = u["world_xy"] as Vector2
+		var wz: float = _sample_ground_z(uxy)
+		u["world_z"] = wz
+		unit_specs.append({
+			"node": u["node"],
+			"world_pos": Vector3(uxy.x, uxy.y, wz),
+			"unit_height_vox": float(u["unit_height_vox"]),
+		})
+	var swarm_specs: Dictionary = {}
+	if not _trees.is_empty():
+		var tree_list: Array = []
+		for t in _trees:
+			var txy: Vector2 = t["world_xy"] as Vector2
+			var tz: float = _sample_ground_z(txy)
+			tree_list.append({
+				"world_pos": Vector3(txy.x, txy.y, tz),
+				"flags": int(t["flags"]),
+			})
+		swarm_specs[SWARM_KEY_TREES] = tree_list
+	if _terrain.has_method("sync_batch_2d"):
+		_terrain.call("sync_batch_2d", _batch, unit_specs, swarm_specs)
+
+
+func _update_hud_status() -> void:
+	if _hud == null or _camera_rig == null:
+		return
+	var crater_cnt: int = 0
+	if _terrain != null and _terrain.has_method("get_telemetry"):
+		var tel: Dictionary = _terrain.call("get_telemetry") as Dictionary
+		crater_cnt = int(tel.get("crater_count", 0))
+	_hud.call(
+		"update_status",
+		float(_camera_rig.get("orbit_deg")),
+		float(_camera_rig.get("pitch_deg")),
+		float(_camera_rig.get("pixel_scale")),
+		_units.size(),
+		_trees.size(),
+		crater_cnt,
+		_selected_ids.size()
+	)
+
+
+func step_simulation(dt: float) -> void:
+	if not _initialized:
+		return
+	var step_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+	var any_moved: bool = false
+	var bounds: Vector2 = _get_terrain_bounds()
+
+	for u in _units:
+		if not bool(u["has_target"]):
+			continue
+		var cur_xy: Vector2 = u["world_xy"] as Vector2
+		var tgt_xy: Vector2 = u["move_target"] as Vector2
+		var delta_xy: Vector2 = tgt_xy - cur_xy
+		var dist: float = delta_xy.length()
+		if dist <= 1.5:
+			u["has_target"] = false
+			_tactical_dirty = true
+			continue
+		var dir: Vector2 = delta_xy / dist
+		var move_dist: float = minf(dist, float(u["speed"]) * step_dt)
+		var next_xy: Vector2 = cur_xy + dir * move_dist
+		next_xy.x = clampf(next_xy.x, -bounds.x + 16.0, bounds.x - 16.0)
+		next_xy.y = clampf(next_xy.y, -bounds.y + 16.0, bounds.y - 16.0)
+
+		# Avoid walking into deep/flooded water by steering around shallow obstacles.
+		if not _is_cell_dry(next_xy):
+			var steered: bool = false
+			for ang_deg in [35.0, -35.0, 70.0, -70.0]:
+				var sdir: Vector2 = dir.rotated(deg_to_rad(ang_deg))
+				var cand: Vector2 = cur_xy + sdir * move_dist
+				if _is_cell_dry(cand):
+					next_xy = cand
+					dir = sdir
+					steered = true
+					break
+			if not steered:
+				u["has_target"] = false
+				_tactical_dirty = true
+				continue
+
+		u["world_xy"] = next_xy
+		u["world_z"] = _sample_ground_z(next_xy)
+		var heading_deg: float = fposmod(rad_to_deg(atan2(dir.y, dir.x)), 360.0)
+		u["heading_deg"] = heading_deg
+		var unode: Node2D = u["node"] as Node2D
+		var root_pid: String = str(u["root_part_id"])
+		if unode != null and is_instance_valid(unode) and not root_pid.is_empty() and unode.has_method("set_part_angle_deg"):
+			unode.call("set_part_angle_deg", root_pid, heading_deg)
+		if _terrain != null and _terrain.has_method("stamp_tread_segment"):
+			_terrain.call("stamp_tread_segment", cur_xy, next_xy, float(u["tread_radius"]), float(u["tread_strength"]))
+		any_moved = true
+
+	if any_moved:
+		if _fow_enabled and _terrain != null and _terrain.has_method("decay_fow_visible_to_explored"):
+			_terrain.call("decay_fow_visible_to_explored", 128)
+		_reveal_all_friendly_fow(true)
+		_rebuild_tactical_rings()
+	elif _tactical_dirty:
+		_rebuild_tactical_rings()
+		if _terrain != null and _terrain.has_method("flush_tactical_textures"):
+			_terrain.call("flush_tactical_textures")
+		_tactical_dirty = false
+
+	# Update transient unified point lights (muzzle flash & explosion decay).
+	if not _transient_lights.is_empty():
+		var remaining: Array[Dictionary] = []
+		for l_entry in _transient_lights:
+			var nttl: float = float(l_entry["ttl"]) - step_dt
+			if nttl > 0.0:
+				l_entry["ttl"] = nttl
+				remaining.append(l_entry)
+		_transient_lights = remaining
+		_push_transient_lights()
+
+	_sync_scene()
+	_hud_refresh_accum += step_dt
+	if any_moved or _hud_refresh_accum >= 0.15:
+		_hud_refresh_accum = 0.0
+		_update_hud_status()
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not _initialized or _camera_rig == null:
+		return
+	if event is InputEventMouseMotion:
+		var mm: InputEventMouseMotion = event as InputEventMouseMotion
+		var wp: Vector3 = _camera_rig.call("pick_world_pos", mm.position) as Vector3
+		_last_cursor_world_xy = Vector2(wp.x, wp.y)
+		_has_cursor_world = true
+	elif event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event as InputEventMouseButton
+		if not mb.pressed:
+			return
+		var wp: Vector3 = _camera_rig.call("pick_world_pos", mb.position) as Vector3
+		var wxy := Vector2(wp.x, wp.y)
+		_last_cursor_world_xy = wxy
+		_has_cursor_world = true
+		if mb.button_index == MOUSE_BUTTON_LEFT:
+			if _crater_tool_active:
+				fire_artillery_at(wxy)
+			else:
+				_handle_left_click_select(wxy, mb.shift_pressed)
+		elif mb.button_index == MOUSE_BUTTON_RIGHT:
+			if mb.shift_pressed:
+				fire_artillery_at(wxy)
+			else:
+				issue_move_order(wxy)
+	elif event is InputEventKey:
+		var ke: InputEventKey = event as InputEventKey
+		if not ke.pressed or ke.echo:
+			return
+		if ke.keycode == KEY_F:
+			_fire_default_artillery()
+		elif ke.keycode == KEY_F5:
+			quicksave()
+		elif ke.keycode == KEY_F9:
+			quickload()
+
+
+func _handle_left_click_select(world_xy: Vector2, additive: bool) -> void:
+	var best_id: String = ""
+	var best_d: float = 1e9
+	for u in _units:
+		var uxy: Vector2 = u["world_xy"] as Vector2
+		var pick_r: float = float(u["sel_radius"]) + 14.0
+		var d: float = uxy.distance_to(world_xy)
+		if d <= pick_r and d < best_d:
+			best_d = d
+			best_id = str(u["id"])
+	if best_id.is_empty():
+		if not additive:
+			_selected_ids.clear()
+	else:
+		select_unit_by_id(best_id, additive)
+	_rebuild_tactical_rings()
+	_update_hud_status()
+
+
+func select_unit_by_id(unit_id: String, additive: bool = false) -> bool:
+	var found: bool = false
+	for u in _units:
+		if str(u["id"]) == unit_id:
+			found = true
+			break
+	if not found:
+		return false
+	if not additive:
+		_selected_ids.clear()
+	if not _selected_ids.has(unit_id):
+		_selected_ids.append(unit_id)
+	_rebuild_tactical_rings()
+	_update_hud_status()
+	return true
+
+
+func select_all_units() -> void:
+	_selected_ids.clear()
+	for u in _units:
+		_selected_ids.append(str(u["id"]))
+	_rebuild_tactical_rings()
+	_update_hud_status()
+
+
+func issue_move_order(target_xy: Vector2) -> int:
+	if _selected_ids.is_empty():
+		return 0
+	var count: int = 0
+	var sel_n: int = _selected_ids.size()
+	var idx: int = 0
+	for u in _units:
+		if not _selected_ids.has(str(u["id"])):
+			continue
+		var offset := Vector2.ZERO
+		if sel_n > 1:
+			var ang: float = TAU * float(idx) / float(sel_n)
+			offset = Vector2(cos(ang), sin(ang)) * 18.0
+		var goal: Vector2 = target_xy + offset
+		u["move_target"] = goal
+		u["has_target"] = true
+		idx += 1
+		count += 1
+	_tactical_dirty = true
+	_rebuild_tactical_rings()
+	if _hud != null and count > 0:
+		_hud.call("set_status_message", "Move order -> (%.0f, %.0f) for %d unit(s)" % [target_xy.x, target_xy.y, count])
+	return count
+
+
+func _fire_default_artillery() -> Dictionary:
+	if _has_cursor_world:
+		return fire_artillery_at(_last_cursor_world_xy)
+	var shooter: Dictionary = _get_primary_shooter()
+	if shooter.is_empty():
+		return {"ok": false}
+	var sxy: Vector2 = shooter["world_xy"] as Vector2
+	var hrad: float = deg_to_rad(float(shooter["heading_deg"]))
+	var target_xy: Vector2 = sxy + Vector2(cos(hrad), sin(hrad)) * 56.0
+	return fire_artillery_at(target_xy)
+
+
+func _get_primary_shooter() -> Dictionary:
+	for u in _units:
+		if _selected_ids.has(str(u["id"])) and str(u["kind"]) == "tank":
+			return u
+	for u in _units:
+		if _selected_ids.has(str(u["id"])):
+			return u
+	return _units[0] if _units.size() > 0 else {}
+
+
+func fire_artillery_at(target_xy: Vector2) -> Dictionary:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return {"ok": false, "error": "terrain missing"}
+	var shooter: Dictionary = _get_primary_shooter()
+	if not shooter.is_empty():
+		var sxy: Vector2 = shooter["world_xy"] as Vector2
+		var aim: Vector2 = target_xy - sxy
+		if aim.length_squared() > 1e-4:
+			var heading_deg: float = fposmod(rad_to_deg(atan2(aim.y, aim.x)), 360.0)
+			shooter["heading_deg"] = heading_deg
+			var snode: Node2D = shooter["node"] as Node2D
+			var root_pid: String = str(shooter["root_part_id"])
+			if snode != null and is_instance_valid(snode) and not root_pid.is_empty() and snode.has_method("set_part_angle_deg"):
+				snode.call("set_part_angle_deg", root_pid, heading_deg)
+		var sz: float = _sample_ground_z(sxy)
+		_transient_lights.append({
+			"pos_vs": Vector3(sxy.x, sxy.y, sz + 10.0),
+			"radius_vox": 68.0,
+			"color": [1.0, 0.74, 0.28],
+			"intensity": 2.6,
+			"ttl": MUZZLE_FLASH_SEC,
+			"max_ttl": MUZZLE_FLASH_SEC,
+		})
+
+	var tz: float = _sample_ground_z(target_xy)
+	_transient_lights.append({
+		"pos_vs": Vector3(target_xy.x, target_xy.y, tz + 12.0),
+		"radius_vox": 96.0,
+		"color": [1.0, 0.48, 0.14],
+		"intensity": 3.4,
+		"ttl": EXPLOSION_FLASH_SEC,
+		"max_ttl": EXPLOSION_FLASH_SEC,
+	})
+	while _transient_lights.size() > MAX_TRANSIENT_LIGHTS:
+		_transient_lights.pop_front()
+	_push_transient_lights()
+
+	var crater_res: Dictionary = _terrain.call("carve_crater", target_xy, 18.0, 10.0, 2.0) as Dictionary
+	_last_shot_count += 1
+	_sync_scene()
+	_update_hud_status()
+	if _hud != null:
+		var breach_txt: String = " (flooded!)" if bool(crater_res.get("breached_water", false)) else ""
+		_hud.call("set_status_message", "Artillery #%d -> (%.0f, %.0f)%s" % [_last_shot_count, target_xy.x, target_xy.y, breach_txt])
+	return {
+		"ok": bool(crater_res.get("ok", false)),
+		"crater": crater_res,
+		"active_lights": _transient_lights.size(),
+	}
+
+
+func set_fow_enabled(enabled: bool) -> void:
+	_fow_enabled = enabled
+	if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("set_fow_enabled"):
+		_terrain.call("set_fow_enabled", _fow_enabled)
+	if _hud != null:
+		_hud.call("sync_fow_button", _fow_enabled)
+	if _fow_enabled:
+		_reveal_all_friendly_fow(true)
+	_sync_scene()
+	_update_hud_status()
+
+
+func set_xray_enabled(enabled: bool) -> void:
+	_xray_enabled = enabled
+	if _terrain != null and is_instance_valid(_terrain):
+		_terrain.set("unit_occlusion_enabled", _xray_enabled)
+	if _hud != null:
+		_hud.call("sync_xray_button", _xray_enabled)
+	_sync_scene()
+	_update_hud_status()
+
+
+func set_crater_tool_active(active: bool) -> void:
+	_crater_tool_active = active
+	if _hud != null:
+		_hud.call("sync_crater_tool_button", _crater_tool_active)
+		_hud.call("set_status_message", "Crater tool ON (LMB to fire)" if _crater_tool_active else "Crater tool OFF")
+
+
+func quicksave(path: String = "") -> Dictionary:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return {"ok": false, "error": "terrain missing"}
+	var target_path: String = quicksave_path if path.is_empty() else path
+	var units_meta: Array[Dictionary] = []
+	for u in _units:
+		var uxy: Vector2 = u["world_xy"] as Vector2
+		units_meta.append({
+			"name": str(u["id"]),
+			"world_xy": [uxy.x, uxy.y],
+			"unit_height_vox": float(u["unit_height_vox"]),
+		})
+	var res: Dictionary = _terrain.call("save_state_json", target_path, units_meta) as Dictionary
+	if _hud != null:
+		_hud.call("set_status_message", ("Saved %s" % target_path) if bool(res.get("ok", false)) else ("Save failed: %s" % str(res.get("error", ""))))
+	return res
+
+
+func quickload(path: String = "") -> Dictionary:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return {"ok": false, "error": "terrain missing"}
+	var target_path: String = quicksave_path if path.is_empty() else path
+	var res: Dictionary = _terrain.call("load_state_json", target_path) as Dictionary
+	if not bool(res.get("ok", false)):
+		if _hud != null:
+			_hud.call("set_status_message", "Load failed: %s" % str(res.get("error", "")))
+		return res
+
+	# Sync camera, FoW, X-Ray, and unit positions immediately after F9 restore.
+	if _camera_rig != null:
+		_camera_rig.call("sync_from_terrain")
+	if _terrain.has_method("is_fow_enabled"):
+		_fow_enabled = bool(_terrain.call("is_fow_enabled"))
+	var occ_v: Variant = _terrain.get("unit_occlusion_enabled")
+	if occ_v != null:
+		_xray_enabled = bool(occ_v)
+	if _hud != null:
+		_hud.call("sync_fow_button", _fow_enabled)
+		_hud.call("sync_xray_button", _xray_enabled)
+
+	var restored_units: Variant = res.get("units", [])
+	if restored_units is Array:
+		var by_name: Dictionary = {}
+		for ru in (restored_units as Array):
+			if ru is Dictionary:
+				var rd: Dictionary = ru as Dictionary
+				by_name[str(rd.get("name", ""))] = rd
+		for u in _units:
+			var uid: String = str(u["id"])
+			if by_name.has(uid):
+				var wxy_v: Variant = (by_name[uid] as Dictionary).get("world_xy", null)
+				if wxy_v is Array and (wxy_v as Array).size() >= 2:
+					var wa: Array = wxy_v as Array
+					var nxy := Vector2(float(wa[0]), float(wa[1]))
+					u["world_xy"] = nxy
+					u["world_z"] = _sample_ground_z(nxy)
+					u["has_target"] = false
+
+	_transient_lights.clear()
+	_reveal_all_friendly_fow(true)
+	_rebuild_tactical_rings()
+	_sync_scene()
+	_update_hud_status()
+	if _hud != null:
+		_hud.call("set_status_message", "Loaded %s" % target_path)
+	return res
+
+
+func get_state_summary() -> Dictionary:
+	var unit_list: Array[Dictionary] = []
+	for u in _units:
+		var unode: Node2D = u["node"] as Node2D
+		var uxy: Vector2 = u["world_xy"] as Vector2
+		unit_list.append({
+			"id": str(u["id"]),
+			"kind": str(u["kind"]),
+			"world_xy": uxy,
+			"world_z": float(u["world_z"]),
+			"heading_deg": float(u["heading_deg"]),
+			"flooded": _terrain.call("is_flooded", uxy.x, uxy.y) if (_terrain != null and _terrain.has_method("is_flooded")) else false,
+			"render_mode": int(unode.get("render_mode")) if (unode != null and is_instance_valid(unode)) else -1,
+			"use_shared_outline_batch": bool(unode.get("use_shared_outline_batch")) if (unode != null and is_instance_valid(unode)) else false,
+		})
+	var flooded_trees: int = 0
+	for t in _trees:
+		var txy: Vector2 = t["world_xy"] as Vector2
+		if _terrain != null and _terrain.has_method("is_flooded") and bool(_terrain.call("is_flooded", txy.x, txy.y)):
+			flooded_trees += 1
+	var crater_cnt: int = 0
+	if _terrain != null and _terrain.has_method("get_telemetry"):
+		crater_cnt = int((_terrain.call("get_telemetry") as Dictionary).get("crater_count", 0))
+	return {
+		"sdk_2d_dir": _sdk_2d_dir,
+		"map_name": _current_map_name,
+		"unit_count": _units.size(),
+		"tree_count": _trees.size(),
+		"flooded_trees": flooded_trees,
+		"selected_ids": _selected_ids.duplicate(),
+		"crater_count": crater_cnt,
+		"fow_enabled": _fow_enabled,
+		"xray_enabled": _xray_enabled,
+		"active_lights": _transient_lights.size(),
+		"y_band_height": int(_batch.get("y_band_height")) if (_batch != null and is_instance_valid(_batch)) else 0,
+		"quicksave_path": quicksave_path,
+		"units": unit_list,
+	}
