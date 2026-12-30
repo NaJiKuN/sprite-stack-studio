@@ -42,6 +42,13 @@ uniform int u_point_light_count = 0; // 0..16
 uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
 uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
 
+// v1.6.0.2 P1: 2-level conservative max-height pyramid accelerator
+uniform bool use_height_pyramid = false;
+uniform sampler2D pyr_l1_tex : filter_nearest, repeat_disable;
+uniform sampler2D pyr_l2_tex : filter_nearest, repeat_disable;
+uniform vec2 pyr_l1_dims = vec2(16.0, 16.0);
+uniform vec2 pyr_l2_dims = vec2(4.0, 4.0);
+
 // v1.6.0 U3: Tactical layer (R8 FoW + 2-bit packed treads + vector rings)
 uniform sampler2D fow_tex : filter_nearest, repeat_disable;
 uniform sampler2D tread_tex : filter_nearest, repeat_disable;
@@ -63,7 +70,7 @@ uniform vec3 strata_dark_rgb = vec3(0.24, 0.21, 0.19);
 
 varying vec2 v_canvas_px;
 
-const int MAX_MARCH_STEPS = 256;
+const int MAX_MARCH_STEPS = 512;
 const int SHADOW_MARCH_STEPS = 10;
 
 // ---- Color space helpers (matching sprite_stack_fast.gdshader) ----
@@ -305,6 +312,53 @@ void fragment() {
 	int step_count = clamp(int(ceil(z_span / eff_step_z)), 8, MAX_MARCH_STEPS - 1);
 	float step_dz = z_span / float(step_count);
 
+	int i_start = 0;
+	int i_end = step_count;
+	bool use_pyr = use_height_pyramid && (pyr_l1_dims.x >= 1.0 && pyr_l1_dims.y >= 1.0 && pyr_l2_dims.x >= 1.0 && pyr_l2_dims.y >= 1.0);
+	vec2 gmax = max(vec2(1.0), grid_dims - vec2(1.0));
+	vec2 inv_map_to_gf = gmax / max(vec2(1.0), map_size_xy);
+	vec2 ray_dgf_per_dz = vec2(-sin_y, -cos_y) * (cos_p / max(0.15, squash_y)) * inv_map_to_gf;
+	ivec2 l1_idims = ivec2(int(pyr_l1_dims.x + 0.5), int(pyr_l1_dims.y + 0.5));
+	ivec2 l2_idims = ivec2(int(pyr_l2_dims.x + 0.5), int(pyr_l2_dims.y + 0.5));
+
+	if (use_pyr) {
+		vec2 w_start = canvas_to_world_at_z(art_px, z_hi, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+		vec2 gf0 = (w_start - map_min_xy) * inv_map_to_gf;
+		vec2 bmin = vec2(-1e-3);
+		vec2 bmax = gmax + vec2(1e-3);
+		float t_enter = 0.0;
+		float t_exit = z_span;
+		bool miss = false;
+		if (abs(ray_dgf_per_dz.x) < 1e-7) {
+			if (gf0.x < bmin.x || gf0.x > bmax.x) {
+				miss = true;
+			}
+		} else {
+			float tx1 = (bmin.x - gf0.x) / ray_dgf_per_dz.x;
+			float tx2 = (bmax.x - gf0.x) / ray_dgf_per_dz.x;
+			t_enter = max(t_enter, min(tx1, tx2));
+			t_exit = min(t_exit, max(tx1, tx2));
+		}
+		if (!miss) {
+			if (abs(ray_dgf_per_dz.y) < 1e-7) {
+				if (gf0.y < bmin.y || gf0.y > bmax.y) {
+					miss = true;
+				}
+			} else {
+				float ty1 = (bmin.y - gf0.y) / ray_dgf_per_dz.y;
+				float ty2 = (bmax.y - gf0.y) / ray_dgf_per_dz.y;
+				t_enter = max(t_enter, min(ty1, ty2));
+				t_exit = min(t_exit, max(ty1, ty2));
+			}
+		}
+		if (miss || t_enter > t_exit) {
+			COLOR = vec4(0.0);
+			discard;
+		}
+		i_start = max(0, int(floor(t_enter / step_dz)) - 1);
+		i_end = min(step_count, int(ceil(t_exit / step_dz)) + 1);
+	}
+
 	bool hit = false;
 	float hit_z = z_lo;
 	float hit_wet = 0.0;
@@ -314,12 +368,67 @@ void fragment() {
 	bool prev_valid = false;
 
 	// Continuous bilinear raymarch (NO snap_xy/snap_z in march -> eliminates staircase ledges & striping)
-	for (int i = 0; i < MAX_MARCH_STEPS; i++) {
-		if (i > step_count) {
+	// With optional 2-level conservative max-height pyramid (FixAABB + Analytical 2D Grid DDA).
+	int step_idx = i_start;
+	for (int iter = 0; iter < MAX_MARCH_STEPS; iter++) {
+		if (step_idx > i_end) {
 			break;
 		}
-		float z_curr = z_hi - float(i) * step_dz;
+		float z_curr = z_hi - float(step_idx) * step_dz;
 		vec2 w_curr = canvas_to_world_at_z(art_px, z_curr, cam_center_xy, cos_y, sin_y, squash_y, cos_p);
+
+		if (use_pyr) {
+			vec2 uv_c = world_to_uv(w_curr);
+			if (uv_in_bounds(uv_c)) {
+				vec2 gf = uv_c * gmax;
+				int k_skip = 0;
+
+				// L2 coarse block (B = 32.0 cells)
+				const float B2 = 32.0;
+				int b2x = (ray_dgf_per_dz.x < -1e-7) ? (int(ceil(gf.x / B2)) - 1) : int(floor(gf.x / B2));
+				int b2y = (ray_dgf_per_dz.y < -1e-7) ? (int(ceil(gf.y / B2)) - 1) : int(floor(gf.y / B2));
+				if (b2x >= 0 && b2x < l2_idims.x && b2y >= 0 && b2y < l2_idims.y) {
+					float blk_max2 = texelFetch(pyr_l2_tex, ivec2(b2x, b2y), 0).r;
+					if (z_curr > blk_max2) {
+						float dx_edge = (ray_dgf_per_dz.x > 1e-7) ? ((float(b2x + 1) * B2 - gf.x - 1e-3) / ray_dgf_per_dz.x)
+							: ((ray_dgf_per_dz.x < -1e-7) ? ((float(b2x) * B2 - gf.x + 1e-3) / ray_dgf_per_dz.x) : 1e9);
+						float dy_edge = (ray_dgf_per_dz.y > 1e-7) ? ((float(b2y + 1) * B2 - gf.y - 1e-3) / ray_dgf_per_dz.y)
+							: ((ray_dgf_per_dz.y < -1e-7) ? ((float(b2y) * B2 - gf.y + 1e-3) / ray_dgf_per_dz.y) : 1e9);
+						float dz_exit = max(0.0, min(dx_edge, dy_edge));
+						float dz_vert = max(0.0, z_curr - blk_max2 - 1e-3);
+						float dz_safe = min(dz_exit, dz_vert);
+						k_skip = int(floor(max(0.0, dz_safe) / step_dz));
+					}
+				}
+
+				// L1 fine block (B = 8.0 cells) — only if L2 did not skip
+				if (k_skip == 0) {
+					const float B1 = 8.0;
+					int b1x = (ray_dgf_per_dz.x < -1e-7) ? (int(ceil(gf.x / B1)) - 1) : int(floor(gf.x / B1));
+					int b1y = (ray_dgf_per_dz.y < -1e-7) ? (int(ceil(gf.y / B1)) - 1) : int(floor(gf.y / B1));
+					if (b1x >= 0 && b1x < l1_idims.x && b1y >= 0 && b1y < l1_idims.y) {
+						float blk_max1 = texelFetch(pyr_l1_tex, ivec2(b1x, b1y), 0).r;
+						if (z_curr > blk_max1) {
+							float dx_edge = (ray_dgf_per_dz.x > 1e-7) ? ((float(b1x + 1) * B1 - gf.x - 1e-3) / ray_dgf_per_dz.x)
+								: ((ray_dgf_per_dz.x < -1e-7) ? ((float(b1x) * B1 - gf.x + 1e-3) / ray_dgf_per_dz.x) : 1e9);
+							float dy_edge = (ray_dgf_per_dz.y > 1e-7) ? ((float(b1y + 1) * B1 - gf.y - 1e-3) / ray_dgf_per_dz.y)
+								: ((ray_dgf_per_dz.y < -1e-7) ? ((float(b1y) * B1 - gf.y + 1e-3) / ray_dgf_per_dz.y) : 1e9);
+							float dz_exit = max(0.0, min(dx_edge, dy_edge));
+							float dz_vert = max(0.0, z_curr - blk_max1 - 1e-3);
+							float dz_safe = min(dz_exit, dz_vert);
+							k_skip = int(floor(max(0.0, dz_safe) / step_dz));
+						}
+					}
+				}
+
+				if (k_skip >= 1) {
+					step_idx += k_skip;
+					prev_valid = false;
+					continue;
+				}
+			}
+		}
+
 		vec2 hw = sample_height_wet_raw(w_curr);
 
 		if (hw.x > -1e4) {
@@ -328,7 +437,7 @@ void fragment() {
 				hit = true;
 				hit_wet = hw.y;
 
-				if (i > 0 && prev_valid) {
+				if (step_idx > 0 && prev_valid) {
 					// 1-step binary bisection + linear crossing refinement on continuous heightfield
 					float z_hi_b = z_prev;
 					float h_hi_b = h_prev;
@@ -369,6 +478,7 @@ void fragment() {
 			prev_valid = false;
 		}
 		z_prev = z_curr;
+		step_idx += 1;
 	}
 
 	if (!hit) {

@@ -613,7 +613,10 @@ func _test_g27_m2_regressions() -> void:
 
 	# M2-01: Dynamic march budget & tall thin-wall CPU parity at low pitch
 	var sh_code: String = FileAccess.get_file_as_string("res://voxel_terrain_canvas2d.gdshader")
-	_assert_true(sh_code.contains("const int MAX_MARCH_STEPS = 256;"), "G27-M2-01 shader MAX_MARCH_STEPS must be 256")
+	var mms_re := RegEx.new()
+	mms_re.compile("const\\s+int\\s+MAX_MARCH_STEPS\\s*=\\s*(\\d+)\\s*;")
+	var mms_match: RegExMatch = mms_re.search(sh_code)
+	_assert_true(mms_match != null and int(mms_match.get_string(1)) >= 256, "G27-M2-01 shader MAX_MARCH_STEPS must be >= 256")
 	_assert_true(sh_code.contains("max_dz_xy") and sh_code.contains("eff_step_z"), "G27-M2-01 shader must compute horizontal-safe dynamic step_count")
 	var terr := _VoxelTerrainCanvas2D.new()
 	terr.pitch_deg = 15.0

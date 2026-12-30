@@ -463,7 +463,7 @@ void fragment() {
 		float tz_span = tz_hi - tz_lo;
 		float max_dz_xy = 0.5 * max(1.0, terrain_cell_size_vox) * max(0.15, safe_squash) / max(0.1, cos_p);
 		float eff_step_z = min(max(0.5, terrain_voxel_step_z), max_dz_xy);
-		int step_count = clamp(int(ceil(tz_span / eff_step_z)), 8, 255);
+		int step_count = clamp(int(ceil(tz_span / eff_step_z)), 8, 511);
 		float step_dz = tz_span / float(step_count);
 		float inv_sq_g = 1.0 / max(0.15, safe_squash);
 		float rx_rel = v_local_px.x * safe_uws;
@@ -476,7 +476,7 @@ void fragment() {
 		float h_prev_g = tz_lo;
 		bool prev_valid_g = false;
 
-		for (int i = 0; i < 256; i++) {
+		for (int i = 0; i < 512; i++) {
 			if (i > step_count) {
 				break;
 			}

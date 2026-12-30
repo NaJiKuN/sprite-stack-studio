@@ -27,6 +27,9 @@ const MAX_POINT_LIGHT_RADIUS_VOX: float = 512.0
 const MAX_POINT_LIGHT_INTENSITY: float = 4.0
 const MAX_TACTICAL_RINGS: int = 16
 const MAX_RING_WIDTH_VOX: float = 32.0
+const PYR_B1: int = 8
+const PYR_B2: int = 4 # 4 L1 blocks = 32 cells
+const PYR_MARGIN: float = 0.05
 
 const BIOME_PRESETS: Dictionary = {
 	"temperate": {
@@ -161,6 +164,12 @@ const BIOME_PRESETS: Dictionary = {
 @export var unit_occlusion_enabled: bool = true
 @export_range(0.0, 1.0, 0.01) var unit_occlusion_alpha: float = 0.28
 
+@export var use_height_pyramid: bool = true:
+	set(value):
+		use_height_pyramid = value
+		_sync_pyramid_uniforms()
+		_request_redraw()
+
 # Map state (CPU source of truth)
 var _loaded: bool = false
 var _biome: String = "temperate"
@@ -216,6 +225,18 @@ var _fow_img: Image = null
 var _fow_tex: ImageTexture = null
 var _tread_img: Image = null
 var _tread_tex: ImageTexture = null
+
+# v1.6.0.2 P1: 2-level conservative max-height pyramid (L1=8x8, L2=32x32)
+var _pyr_l1_w: int = 0
+var _pyr_l1_h: int = 0
+var _pyr_l2_w: int = 0
+var _pyr_l2_h: int = 0
+var _pyr_l1_buf: PackedFloat32Array = PackedFloat32Array()
+var _pyr_l2_buf: PackedFloat32Array = PackedFloat32Array()
+var _pyr_l1_img: Image = null
+var _pyr_l1_tex: ImageTexture = null
+var _pyr_l2_img: Image = null
+var _pyr_l2_tex: ImageTexture = null
 
 var _shader: Shader = null
 var _material: ShaderMaterial = null
@@ -575,7 +596,178 @@ func _sync_grid_uniforms() -> void:
 	_material.set_shader_parameter("z_min_vox", _z_min_vox)
 	_material.set_shader_parameter("z_max_vox", _z_max_vox)
 	_material.set_shader_parameter("water_level_z", _water_level_z)
+	_sync_pyramid_uniforms()
 	_sync_tactical_uniforms()
+
+
+func _sync_pyramid_uniforms() -> void:
+	if _material == null:
+		return
+	var active: bool = use_height_pyramid and _loaded and _pyr_l1_tex != null and _pyr_l2_tex != null
+	_material.set_shader_parameter("use_height_pyramid", active)
+	if _pyr_l1_tex != null:
+		_material.set_shader_parameter("pyr_l1_tex", _pyr_l1_tex)
+	if _pyr_l2_tex != null:
+		_material.set_shader_parameter("pyr_l2_tex", _pyr_l2_tex)
+	_material.set_shader_parameter("pyr_l1_dims", Vector2(float(_pyr_l1_w), float(_pyr_l1_h)))
+	_material.set_shader_parameter("pyr_l2_dims", Vector2(float(_pyr_l2_w), float(_pyr_l2_h)))
+
+
+func _rebuild_pyramid_full() -> void:
+	if _grid_w < 2 or _grid_h < 2 or _heights.size() != _grid_w * _grid_h:
+		return
+	var lw: int = maxi(1, int(ceili(float(_grid_w - 1) / float(PYR_B1))))
+	var lh: int = maxi(1, int(ceili(float(_grid_h - 1) / float(PYR_B1))))
+	var cw: int = maxi(1, int(ceili(float(lw) / float(PYR_B2))))
+	var ch: int = maxi(1, int(ceili(float(lh) / float(PYR_B2))))
+	var same_pyr: bool = (
+		_pyr_l1_w == lw
+		and _pyr_l1_h == lh
+		and _pyr_l2_w == cw
+		and _pyr_l2_h == ch
+		and _pyr_l1_tex != null
+		and _pyr_l1_img != null
+		and _pyr_l2_tex != null
+		and _pyr_l2_img != null
+	)
+	_pyr_l1_w = lw
+	_pyr_l1_h = lh
+	_pyr_l2_w = cw
+	_pyr_l2_h = ch
+	_pyr_l1_buf.resize(lw * lh)
+	_pyr_l2_buf.resize(cw * ch)
+
+	var has_water: bool = _water_level_z > NO_WATER_Z
+	var gw_max: int = _grid_w - 1
+	var gh_max: int = _grid_h - 1
+	for by in range(lh):
+		var y0: int = by * PYR_B1
+		var y1: int = mini(gh_max, (by + 1) * PYR_B1)
+		var l1_row: int = by * lw
+		for bx in range(lw):
+			var x0: int = bx * PYR_B1
+			var x1: int = mini(gw_max, (bx + 1) * PYR_B1)
+			var m: float = -INF
+			for iy in range(y0, y1 + 1):
+				var h_row: int = iy * _grid_w
+				for ix in range(x0, x1 + 1):
+					var idx: int = h_row + ix
+					var hv: float = _heights[idx]
+					if hv > m:
+						m = hv
+					if has_water and _wet_mask[idx] != 0 and _water_level_z > m:
+						m = _water_level_z
+			_pyr_l1_buf[l1_row + bx] = m + PYR_MARGIN
+
+	for cy in range(ch):
+		var by0: int = cy * PYR_B2
+		var by1: int = mini(lh - 1, (cy + 1) * PYR_B2 - 1)
+		var l2_row: int = cy * cw
+		for cx in range(cw):
+			var bx0: int = cx * PYR_B2
+			var bx1: int = mini(lw - 1, (cx + 1) * PYR_B2 - 1)
+			var m2: float = -INF
+			for by in range(by0, by1 + 1):
+				var l1_row: int = by * lw
+				for bx in range(bx0, bx1 + 1):
+					var v: float = _pyr_l1_buf[l1_row + bx]
+					if v > m2:
+						m2 = v
+			_pyr_l2_buf[l2_row + cx] = m2
+
+	var l1_bytes: PackedByteArray = _pyr_l1_buf.to_byte_array()
+	var l2_bytes: PackedByteArray = _pyr_l2_buf.to_byte_array()
+	if same_pyr:
+		_pyr_l1_img.set_data(lw, lh, false, Image.FORMAT_RF, l1_bytes)
+		_pyr_l1_tex.update(_pyr_l1_img)
+		_pyr_l2_img.set_data(cw, ch, false, Image.FORMAT_RF, l2_bytes)
+		_pyr_l2_tex.update(_pyr_l2_img)
+	else:
+		_pyr_l1_img = Image.create_from_data(lw, lh, false, Image.FORMAT_RF, l1_bytes)
+		_pyr_l1_tex = ImageTexture.create_from_image(_pyr_l1_img)
+		_pyr_l2_img = Image.create_from_data(cw, ch, false, Image.FORMAT_RF, l2_bytes)
+		_pyr_l2_tex = ImageTexture.create_from_image(_pyr_l2_img)
+
+
+func _rebuild_pyramid_region(px0: int, py0: int, px1: int, py1: int) -> void:
+	if _pyr_l1_w <= 0 or _pyr_l1_h <= 0 or _pyr_l2_w <= 0 or _pyr_l2_h <= 0:
+		return
+	if _pyr_l1_img == null or _pyr_l1_tex == null or _pyr_l2_img == null or _pyr_l2_tex == null:
+		return
+	var cpx0: int = clampi(px0, 0, _grid_w - 1)
+	var cpy0: int = clampi(py0, 0, _grid_h - 1)
+	var cpx1: int = clampi(px1, cpx0, _grid_w - 1)
+	var cpy1: int = clampi(py1, cpy0, _grid_h - 1)
+
+	# Cover shared ×8 boundaries; maxi(0, ...) avoids GDScript constant-folded (-1) >> 3 parse error
+	var bx0: int = clampi(maxi(0, cpx0 - 1) >> 3, 0, _pyr_l1_w - 1)
+	var bx1: int = clampi(cpx1 >> 3, 0, _pyr_l1_w - 1)
+	var by0: int = clampi(maxi(0, cpy0 - 1) >> 3, 0, _pyr_l1_h - 1)
+	var by1: int = clampi(cpy1 >> 3, 0, _pyr_l1_h - 1)
+
+	var has_water: bool = _water_level_z > NO_WATER_Z
+	var gw_max: int = _grid_w - 1
+	var gh_max: int = _grid_h - 1
+	for by in range(by0, by1 + 1):
+		var y0: int = by * PYR_B1
+		var y1: int = mini(gh_max, (by + 1) * PYR_B1)
+		var l1_row: int = by * _pyr_l1_w
+		for bx in range(bx0, bx1 + 1):
+			var x0: int = bx * PYR_B1
+			var x1: int = mini(gw_max, (bx + 1) * PYR_B1)
+			var m: float = -INF
+			for iy in range(y0, y1 + 1):
+				var h_row: int = iy * _grid_w
+				for ix in range(x0, x1 + 1):
+					var idx: int = h_row + ix
+					var hv: float = _heights[idx]
+					if hv > m:
+						m = hv
+					if has_water and _wet_mask[idx] != 0 and _water_level_z > m:
+						m = _water_level_z
+			_pyr_l1_buf[l1_row + bx] = m + PYR_MARGIN
+
+	var cx0: int = clampi(bx0 >> 2, 0, _pyr_l2_w - 1)
+	var cx1: int = clampi(bx1 >> 2, 0, _pyr_l2_w - 1)
+	var cy0: int = clampi(by0 >> 2, 0, _pyr_l2_h - 1)
+	var cy1: int = clampi(by1 >> 2, 0, _pyr_l2_h - 1)
+	for cy in range(cy0, cy1 + 1):
+		var rby0: int = cy * PYR_B2
+		var rby1: int = mini(_pyr_l1_h - 1, (cy + 1) * PYR_B2 - 1)
+		var l2_row: int = cy * _pyr_l2_w
+		for cx in range(cx0, cx1 + 1):
+			var rbx0: int = cx * PYR_B2
+			var rbx1: int = mini(_pyr_l1_w - 1, (cx + 1) * PYR_B2 - 1)
+			var m2: float = -INF
+			for by in range(rby0, rby1 + 1):
+				var l1_row: int = by * _pyr_l1_w
+				for bx in range(rbx0, rbx1 + 1):
+					var v: float = _pyr_l1_buf[l1_row + bx]
+					if v > m2:
+						m2 = v
+			_pyr_l2_buf[l2_row + cx] = m2
+
+	_pyr_l1_img.set_data(_pyr_l1_w, _pyr_l1_h, false, Image.FORMAT_RF, _pyr_l1_buf.to_byte_array())
+	_pyr_l1_tex.update(_pyr_l1_img)
+	_pyr_l2_img.set_data(_pyr_l2_w, _pyr_l2_h, false, Image.FORMAT_RF, _pyr_l2_buf.to_byte_array())
+	_pyr_l2_tex.update(_pyr_l2_img)
+
+
+## Return conservative 2-level height pyramid dimensions and VRAM overhead.
+func get_pyramid_stats() -> Dictionary:
+	var l1_bytes: int = _pyr_l1_buf.size() * 4
+	var l2_bytes: int = _pyr_l2_buf.size() * 4
+	return {
+		"enabled": use_height_pyramid,
+		"b1": PYR_B1,
+		"b2": PYR_B2,
+		"margin": PYR_MARGIN,
+		"l1_dims": Vector2i(_pyr_l1_w, _pyr_l1_h),
+		"l2_dims": Vector2i(_pyr_l2_w, _pyr_l2_h),
+		"l1_bytes": l1_bytes,
+		"l2_bytes": l2_bytes,
+		"total_bytes": l1_bytes + l2_bytes,
+	}
 
 
 func _sync_tactical_uniforms() -> void:
@@ -918,6 +1110,7 @@ func _sync_all_uniforms() -> void:
 	if _loaded:
 		_sync_grid_uniforms()
 	else:
+		_sync_pyramid_uniforms()
 		_sync_tactical_uniforms()
 
 
@@ -1106,7 +1299,8 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 		_splat_img = Image.create_from_data(_splat_size, _splat_size, false, Image.FORMAT_RGBA8, splat_bytes)
 		_splat_tex = ImageTexture.create_from_image(_splat_img)
 
-	_vram_bytes = hw_bytes.size() + splat_bytes.size() + _scorch_buf.size() + _fow_buf.size() + _tread_buf.size()
+	_rebuild_pyramid_full()
+	_vram_bytes = hw_bytes.size() + splat_bytes.size() + _scorch_buf.size() + _fow_buf.size() + _tread_buf.size() + (_pyr_l1_buf.size() * 4) + (_pyr_l2_buf.size() * 4)
 
 	var lighting_raw: Variant = data.get("lighting", {})
 	if lighting_raw is Dictionary:
@@ -1268,6 +1462,10 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 		}
 
 	# Local topological BFS flood propagation from existing neighboring wet cells only.
+	var px0: int = ix0
+	var px1: int = ix1
+	var py0: int = iy0
+	var py1: int = iy1
 	var breached_water: bool = false
 	var flooded_cells: int = 0
 	if has_water:
@@ -1296,6 +1494,14 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 				if _wet_mask[nidx] == 0 and _heights[nidx] < _water_level_z:
 					_wet_mask[nidx] = 1
 					_height_wet_buf[nidx * 2 + 1] = 1.0
+					if nx < px0:
+						px0 = nx
+					if nx > px1:
+						px1 = nx
+					if ny < py0:
+						py0 = ny
+					if ny > py1:
+						py1 = ny
 					breached_water = true
 					flooded_cells += 1
 					queue.append(Vector2i(nx, ny))
@@ -1329,6 +1535,7 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 						tread_changed = true
 
 	var t0: int = Time.get_ticks_usec()
+	_rebuild_pyramid_region(px0, py0, px1, py1)
 	_height_wet_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_RGF, _height_wet_buf.to_byte_array())
 	_height_wet_tex.update(_height_wet_img)
 	_scorch_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
@@ -1399,10 +1606,13 @@ func canvas_to_world_pos(canvas_pos: Vector2) -> Vector3:
 		var w0: Vector2 = _art_px_to_world_xy_at_z(art_px, 0.0, cos_y, sin_y, squash_y, cos_p)
 		return Vector3(w0.x, w0.y, 0.0)
 
-	var z_hi: float = _z_max_vox
-	var z_lo: float = _z_min_vox
-	var steps: int = 160
-	var dz: float = (z_hi - z_lo) / float(steps)
+	var z_hi: float = maxf(_z_max_vox, _z_min_vox + 1.0)
+	var z_lo: float = minf(_z_min_vox, z_hi - 1.0)
+	var z_span: float = z_hi - z_lo
+	var max_dz_xy: float = 0.5 * maxf(1.0, _cell_size) * maxf(0.15, squash_y) / maxf(0.1, cos_p)
+	var eff_step_z: float = minf(maxf(0.5, voxel_step_z), max_dz_xy)
+	var steps: int = clampi(int(ceil(z_span / eff_step_z)), 8, 511)
+	var dz: float = z_span / float(steps)
 	var z_prev: float = z_hi
 
 	for i in range(steps + 1):
@@ -2151,6 +2361,7 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		if _tread_img != null and _tread_tex != null and _tread_packed_w > 0 and _tread_h > 0:
 			_tread_img.set_data(_tread_packed_w, _tread_h, false, Image.FORMAT_R8, _tread_buf)
 			_tread_tex.update(_tread_img)
+		_rebuild_pyramid_full()
 		if _material != null:
 			_material.set_shader_parameter("z_min_vox", _z_min_vox)
 			_material.set_shader_parameter("z_max_vox", _z_max_vox)
