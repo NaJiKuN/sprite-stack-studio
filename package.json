@@ -1,0 +1,40 @@
+{
+  "name": "voxelstack-skills",
+  "version": "1.6.0",
+  "description": "Official AI Agent Skills suite and zero-dependency npx installer for VoxelStack Studio (2D Sprite-Stacking, Unified 2D Engine, Godot 4 Path B 3D/RTS, Maps, Rosters & WebGL2 API).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "voxelstack-skills": "./bin/voxelstack-skills.mjs"
+  },
+  "files": [
+    "bin/",
+    "skills/",
+    "README.md",
+    "LICENSE",
+    "VERSION"
+  ],
+  "keywords": [
+    "voxelstack",
+    "agent-skills",
+    "ai-skills",
+    "sprite-stacking",
+    "voxel",
+    "godot",
+    "2d-engine",
+    "rts",
+    "antigravity",
+    "claude-code"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NaJiKuN/sprite-stack-studio.git"
+  },
+  "scripts": {
+    "test:skills": "node --test tests/test_voxelstack_skills_cli.mjs",
+    "test:math": "node --test tests/test_runtime_gl_math.mjs"
+  }
+}
