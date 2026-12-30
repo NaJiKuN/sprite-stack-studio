@@ -1,6 +1,6 @@
 {
   "name": "voxelstack-skills",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Official AI Agent Skills suite and zero-dependency npx installer for VoxelStack Studio (2D Sprite-Stacking, Unified 2D Engine, Godot 4 Path B 3D/RTS, Maps, Rosters & WebGL2 API).",
   "type": "module",
   "license": "MIT",
