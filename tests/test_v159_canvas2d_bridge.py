@@ -1,4 +1,4 @@
-"""Batch H3 (`v1.5.9-s3`) VoxelTerrainCanvas2D (`Track B`) Bridge, CLI, API & v278 Contract Tests.
+"""Batch H3 (`v1.5.9-s3`) VoxelTerrainCanvas2D (`Track B`) Bridge, CLI, API & v279 Contract Tests.
 
 Covers:
 1. `engine.tileset_exporter.export_vsmap_to_canvas2d_bundle()` unit contracts:
@@ -17,11 +17,11 @@ Covers:
    - Security & validation rejections (path traversal, outside-repo `/tmp`, `NaN`/`Infinity`,
      `state > 256 KB`, `> 64` craters, `radius_vox=1e6`, `pixel_scale=0.5`, `pitch_deg=5`,
      malicious `godot_res_dir`, `state["map_path"]` traversal, bool-as-number).
-4. Web Studio & `voxelstack-shell-v278` contract tests:
-   - `31/31` `SHELL_URLS` return HTTP 200 via ASGI.
-   - `0` matches for `(v277|v=277)` in `frontend/`.
+4. Web Studio & `voxelstack-shell-v279` contract tests:
+   - `32/32` `SHELL_URLS` return HTTP 200 via ASGI.
+   - `0` matches for `(v278|v=278)` in `frontend/`.
    - Oklab constant `0.7827717662` preserved in `frontend/editor4view.js`.
-   - `21/21` JS files pass `node --check`.
+   - `22/22` JS files pass `node --check`.
    - `api_client.js` & `tab_map_roster.js` expose Track B & `vst2d/1` controls.
 
 Uses pure Python stdlib + `unittest` + raw ASGI scope (zero `httpx`, zero `pytest`).
@@ -61,7 +61,7 @@ PNG_SIG = b"\x89PNG\r\n\x1a\n"
 DATA_URL_PREFIX = "data:image/png;base64,"
 SHELL_URLS_RE = re.compile(r"const\s+(?:SHELL_URLS|PRECACHE_ASSETS)\s*=\s*(\[[\s\S]*?\]);")
 CLASS_NAME_RE = re.compile(r"^class_name\s+\w+\s*$", re.MULTILINE)
-STALE_V277_RE = re.compile(r"(v277|v=277)")
+STALE_V278_RE = re.compile(r"(v278|v=278)")
 
 
 async def _asgi_call(
@@ -703,17 +703,17 @@ class TestV159Canvas2DApi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(st, 400, f"{label} expected 400, got {st}")
 
 
-class TestV159WebStudioV278Contracts(unittest.IsolatedAsyncioTestCase):
-    async def test_01_sw_v278_and_all_31_shell_urls_http_200(self) -> None:
+class TestV159WebStudioV279Contracts(unittest.IsolatedAsyncioTestCase):
+    async def test_01_sw_v279_and_all_32_shell_urls_http_200(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v278";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v279";', sw_text)
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")
         shell_urls = json.loads(m.group(1))
         self.assertIsInstance(shell_urls, list)
-        self.assertEqual(len(shell_urls), 31, f"Expected 31 SHELL_URLS, got {len(shell_urls)}")
+        self.assertEqual(len(shell_urls), 32, f"Expected 32 SHELL_URLS, got {len(shell_urls)}")
 
         for url in shell_urls:
             with self.subTest(url=url):
@@ -721,15 +721,15 @@ class TestV159WebStudioV278Contracts(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(st, 200, f"SW asset failed HTTP 200: {url} (got {st})")
                 self.assertGreater(len(body), 0, f"SW asset empty body: {url}")
 
-    def test_02_zero_stale_v277_and_oklab_constant_preserved(self) -> None:
+    def test_02_zero_stale_v278_and_oklab_constant_preserved(self) -> None:
         stale_hits: list[str] = []
         for path in sorted(FRONTEND_DIR.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in {".js", ".mjs", ".html", ".css", ".json", ".webmanifest"}:
                 continue
             text = path.read_text(encoding="utf-8")
-            if STALE_V277_RE.search(text):
+            if STALE_V278_RE.search(text):
                 stale_hits.append(str(path.relative_to(REPO_ROOT)))
-        self.assertEqual(stale_hits, [], f"Found stale (v277|v=277) matches in frontend/: {stale_hits}")
+        self.assertEqual(stale_hits, [], f"Found stale (v278|v=278) matches in frontend/: {stale_hits}")
 
         editor_text = (FRONTEND_DIR / "editor4view.js").read_text(encoding="utf-8")
         self.assertEqual(
@@ -738,7 +738,7 @@ class TestV159WebStudioV278Contracts(unittest.IsolatedAsyncioTestCase):
             "Oklab constant 0.7827717662 in frontend/editor4view.js must remain intact (2 occurrences)",
         )
 
-    def test_03_node_check_all_21_js_files(self) -> None:
+    def test_03_node_check_all_22_js_files(self) -> None:
         node_bin = shutil.which("node")
         self.assertIsNotNone(node_bin, "node is required for JS syntax verification")
         js_files = (
@@ -746,7 +746,7 @@ class TestV159WebStudioV278Contracts(unittest.IsolatedAsyncioTestCase):
             + sorted((FRONTEND_DIR / "modules").glob("*.js"))
             + sorted(RUNTIME_DIR.glob("*.js"))
         )
-        self.assertEqual(len(js_files), 21, f"Expected 21 JS files, got {len(js_files)}")
+        self.assertEqual(len(js_files), 22, f"Expected 22 JS files, got {len(js_files)}")
         for js_path in js_files:
             with self.subTest(js=str(js_path.relative_to(REPO_ROOT))):
                 proc = subprocess.run(

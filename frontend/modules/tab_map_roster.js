@@ -7,11 +7,19 @@ import {
   mapsValidate,
   mapsExport2d,
   mapsExportCanvas2d,
+  mapsLoad,
+  mapsProps,
   rosterBuild,
   simProbe,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=278";
+} from "./api_client.js?v=279";
+import {
+  TrackBEditorGL,
+  normalizeTrackBBiome,
+  validatePointLights,
+  validateTactical
+} from "./track_b_editor_gl.js?v=279";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -88,6 +96,15 @@ export function initMapRosterTab(container, ctx = {}) {
   let lastCanvas2dState = null;
   let loadedTrackBCraters = [];
   let loadedTrackBUnits = [];
+  let loadedTrackBPointLights = [];
+  let loadedTrackBTactical = null;
+  let editor = null;
+  let propsLoaded = false;
+  let availableProps = [
+    { id: "grizzly_v2", label: "Grizzly Tank (grizzly_v2)", unit_height_vox: 27.0 },
+    { id: "trooper", label: "Trooper (trooper)", unit_height_vox: 16.0 },
+    { id: "pine_tree", label: "Pine Tree (pine_tree)", unit_height_vox: 32.0 }
+  ];
 
   container.innerHTML = `
     <div class="v153-grid-2">
@@ -255,6 +272,64 @@ export function initMapRosterTab(container, ctx = {}) {
         </section>
       </div>
 
+      <!-- FULL WIDTH: Interactive Track B Live WebGL2 Canvas Editor -->
+      <section class="v153-card v153-span-full" id="v153-trackb-editor-card">
+        <header class="v153-card-head">
+          <span class="v153-card-title">Interactive Track B Live WebGL2 Canvas</span>
+          <span class="v153-mono" id="v153-trackb-readout">No map loaded · yaw=35.0° pitch=42.8° scale=2.0×</span>
+        </header>
+
+        <div class="v153-actions" style="flex-wrap:wrap;gap:6px;align-items:center;">
+          <button id="v153-trackb-load-map-btn" class="btn btn-teal btn-sm" type="button">Load Map into WebGL2</button>
+          <span class="v153-mono" style="opacity:0.55;">|</span>
+          <div class="seg-group" id="v153-trackb-tools" role="group" aria-label="Track B Editor Tool">
+            <button class="seg-btn active" type="button" data-tb-tool="orbit">Orbit</button>
+            <button class="seg-btn" type="button" data-tb-tool="raise">Raise</button>
+            <button class="seg-btn" type="button" data-tb-tool="lower">Lower</button>
+            <button class="seg-btn" type="button" data-tb-tool="smooth">Smooth</button>
+            <button class="seg-btn" type="button" data-tb-tool="flatten">Flatten</button>
+            <button class="seg-btn" type="button" data-tb-tool="road">Paint Road</button>
+            <button class="seg-btn" type="button" data-tb-tool="crater">Crater</button>
+            <button class="seg-btn" type="button" data-tb-tool="prop">Place Prop</button>
+            <button class="seg-btn" type="button" data-tb-tool="light">Place Light</button>
+          </div>
+        </div>
+
+        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;">
+          <label class="v153-field" style="min-width:150px;">
+            <span>Prop Asset</span>
+            <select id="v153-trackb-prop-select" class="cad-select">
+              ${availableProps.map((p) => `<option value="${esc(p.id)}" data-h="${esc(p.unit_height_vox)}">${esc(p.label)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="v153-field" style="width:92px;">
+            <span>Radius (vox)</span>
+            <input id="v153-trackb-brush-rad" class="cad-input" type="number" min="2" max="128" step="1" value="22" />
+          </label>
+          <label class="v153-field" style="width:92px;">
+            <span>Strength / Depth</span>
+            <input id="v153-trackb-brush-str" class="cad-input" type="number" min="0.5" max="48" step="0.5" value="3.0" />
+          </label>
+          <label class="v153-check v153-check-align">
+            <input id="v153-trackb-pyr-toggle" class="cad-check" type="checkbox" checked />
+            <span>Pyramid P1</span>
+          </label>
+          <label class="v153-check v153-check-align">
+            <input id="v153-trackb-fow-toggle" class="cad-check" type="checkbox" />
+            <span>FoW</span>
+          </label>
+          <button id="v153-trackb-undo" class="btn btn-sm" type="button" disabled>Undo (0)</button>
+          <button id="v153-trackb-redo" class="btn btn-sm" type="button" disabled>Redo (0)</button>
+          <button id="v153-trackb-del-sel" class="btn btn-sm" type="button">Delete Selected</button>
+          <button id="v153-trackb-export-sculpted" class="btn btn-primary btn-sm" type="button">Export Sculpted Track B Godot Bundle</button>
+        </div>
+
+        <div id="v153-trackb-gl-wrap" style="width:100%;height:380px;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:#0e1116;overflow:hidden;"></div>
+        <div class="v153-mono" style="font-size:10.5px;color:var(--ink-muted);">
+          Drag: Orbit / Sculpt &middot; Right-Drag: Orbit &middot; Middle / Shift+Drag: Pan &middot; Wheel: Scale (1&ndash;8&times;) &middot; Alt+Click: Delete Prop/Light
+        </div>
+      </section>
+
       <!-- FULL WIDTH: Headless Sim-Probe -->
       <section class="v153-card v153-span-full">
         <header class="v153-card-head">
@@ -341,7 +416,16 @@ export function initMapRosterTab(container, ctx = {}) {
         grid_d: grid,
         cell_size
       });
-      lastGeneratedMap = res.map || null;
+      lastGeneratedMap = res.map ? { ...res.map, biome: normalizeTrackBBiome(res.map.biome || biome) } : null;
+      resetTrackBState();
+      if (lastGeneratedMap && editor) {
+        try {
+          await editor.loadVsmap(lastGeneratedMap, res.map_rel_path || res.map_path || "");
+          syncEditorControlsFromState();
+        } catch (glErr) {
+          notify(`WebGL2 preview load warning: ${glErr.message}`, "warn");
+        }
+      }
       const previewSrc = toPngDataUrl(res.preview_png_b64);
       if (previewSrc) {
         mapPreviewWrap.innerHTML = `
@@ -474,9 +558,229 @@ export function initMapRosterTab(container, ctx = {}) {
   const trackBFileInput = container.querySelector("#v153-trackb-file-input");
   const mapCanvas2dBox = container.querySelector("#v153-map-canvas2d-result");
 
+  const trackBReadout = container.querySelector("#v153-trackb-readout");
+  const trackBGlWrap = container.querySelector("#v153-trackb-gl-wrap");
+  const btnTrackBLoadMap = container.querySelector("#v153-trackb-load-map-btn");
+  const trackBToolBtns = container.querySelectorAll("#v153-trackb-tools [data-tb-tool]");
+  const trackBPropSelect = container.querySelector("#v153-trackb-prop-select");
+  const trackBBrushRad = container.querySelector("#v153-trackb-brush-rad");
+  const trackBBrushStr = container.querySelector("#v153-trackb-brush-str");
+  const trackBPyrToggle = container.querySelector("#v153-trackb-pyr-toggle");
+  const trackBFowToggle = container.querySelector("#v153-trackb-fow-toggle");
+  const btnTrackBUndo = container.querySelector("#v153-trackb-undo");
+  const btnTrackBRedo = container.querySelector("#v153-trackb-redo");
+  const btnTrackBDelSel = container.querySelector("#v153-trackb-del-sel");
+  const btnTrackBExportSculpted = container.querySelector("#v153-trackb-export-sculpted");
+
   function isFiniteNum(v) {
     return typeof v === "number" && Number.isFinite(v);
   }
+
+  function updateTrackBReadout() {
+    if (!trackBReadout) return;
+    if (!editor || !editor.hasLoadedMap()) {
+      trackBReadout.textContent = `No map loaded · yaw=${fmtNum(trackBYawInput.value, 1)}° pitch=${fmtNum(trackBPitchInput.value, 1)}° scale=${fmtNum(trackBScaleInput.value, 1)}×`;
+      if (btnTrackBUndo) { btnTrackBUndo.disabled = true; btnTrackBUndo.textContent = "Undo (0)"; }
+      if (btnTrackBRedo) { btnTrackBRedo.disabled = true; btnTrackBRedo.textContent = "Redo (0)"; }
+      return;
+    }
+    const st = editor.state;
+    const vramKb = (st.getVramStats().totalBytes / 1024).toFixed(1);
+    const dirtyTag = st.sculptDirty ? " · sculpted" : "";
+    trackBReadout.textContent = `${st.biome} ${st.gw}×${st.gd} · yaw=${fmtNum(st.yawDeg, 1)}° pitch=${fmtNum(st.pitchDeg, 1)}° scale=${fmtNum(st.pixelScale, 1)}× · props=${st.props.length} lights=${st.pointLights.length} · ${vramKb} KB${dirtyTag}`;
+    if (btnTrackBUndo) {
+      btnTrackBUndo.disabled = st.undoStack.length === 0;
+      btnTrackBUndo.textContent = `Undo (${st.undoStack.length})`;
+    }
+    if (btnTrackBRedo) {
+      btnTrackBRedo.disabled = st.redoStack.length === 0;
+      btnTrackBRedo.textContent = `Redo (${st.redoStack.length})`;
+    }
+  }
+
+  function syncEditorControlsFromState() {
+    if (!editor) return;
+    const st = editor.state;
+    trackBYawInput.value = String(Number(st.yawDeg.toFixed(1)));
+    trackBPitchInput.value = String(Number(st.pitchDeg.toFixed(1)));
+    trackBScaleInput.value = String(Number(st.pixelScale.toFixed(1)));
+    if (trackBPyrToggle) trackBPyrToggle.checked = Boolean(st.useHeightPyramid);
+    if (trackBFowToggle) trackBFowToggle.checked = Boolean(st.fowEnabled);
+    updateTrackBReadout();
+  }
+
+  function syncEntitiesFromEditor() {
+    if (!editor || !editor.hasLoadedMap()) return;
+    const st = editor.state;
+    loadedTrackBUnits = cloneTrackBUnits(st.props);
+    loadedTrackBPointLights = st.pointLights.map((l) => ({ ...l, pos_vs: [...l.pos_vs], color: [...l.color] }));
+    const rings = st.rings.map((r) => ({ ...r, pos_xy: [...r.pos_xy], color: [...r.color] }));
+    loadedTrackBTactical = (st.fowEnabled || rings.length > 0)
+      ? { fow_enabled: Boolean(st.fowEnabled), rings }
+      : null;
+  }
+
+  function resetTrackBState() {
+    lastCanvas2dState = null;
+    loadedTrackBCraters = [];
+    loadedTrackBUnits = [];
+    loadedTrackBPointLights = [];
+    loadedTrackBTactical = null;
+    if (trackBFowToggle) trackBFowToggle.checked = false;
+    updateTrackBReadout();
+  }
+
+  async function ensurePropsCatalogLoaded() {
+    if (propsLoaded) return;
+    propsLoaded = true;
+    try {
+      const res = await mapsProps();
+      const list = Array.isArray(res) ? res : (Array.isArray(res?.props) ? res.props : []);
+      if (list.length > 0) {
+        availableProps = list
+          .filter((p) => p && typeof p.id === "string" && p.id)
+          .map((p) => ({
+            id: p.id,
+            label: p.label || p.id,
+            unit_height_vox: isFiniteNum(p.unit_height_vox) ? p.unit_height_vox : 12.0
+          }));
+        if (availableProps.length > 0 && trackBPropSelect) {
+          trackBPropSelect.innerHTML = availableProps
+            .map((p) => `<option value="${esc(p.id)}" data-h="${esc(p.unit_height_vox)}">${esc(p.label)} (${esc(fmtNum(p.unit_height_vox, 0))}v)</option>`)
+            .join("");
+          editor?.setSelectedProp(availableProps[0].id, availableProps[0].unit_height_vox);
+        }
+      }
+    } catch (_) {
+      // Keep built-in fallback prop catalog
+    }
+  }
+
+  editor = new TrackBEditorGL(trackBGlWrap, {
+    onCameraChange(cam) {
+      if (isFiniteNum(cam.yaw_deg)) trackBYawInput.value = String(Number(cam.yaw_deg.toFixed(1)));
+      if (isFiniteNum(cam.pitch_deg)) trackBPitchInput.value = String(Number(cam.pitch_deg.toFixed(1)));
+      if (isFiniteNum(cam.pixel_scale)) trackBScaleInput.value = String(Number(cam.pixel_scale.toFixed(1)));
+      updateTrackBReadout();
+    },
+    onStateChange(kind) {
+      if (kind === "props_changed" || kind === "lights_changed" || kind === "undo" || kind === "redo") {
+        syncEntitiesFromEditor();
+      }
+      updateTrackBReadout();
+    },
+    onError(msg) {
+      notify(msg, "error");
+    }
+  });
+  editor.setCamera({
+    yaw_deg: Number(trackBYawInput.value) || 35.0,
+    pitch_deg: Number(trackBPitchInput.value) || 42.8,
+    pixel_scale: Number(trackBScaleInput.value) || 2.0
+  });
+
+  function pushCameraInputsToEditor() {
+    if (!editor) return;
+    const yaw_deg = Number(trackBYawInput.value);
+    const pitch_deg = Number(trackBPitchInput.value);
+    const pixel_scale = Number(trackBScaleInput.value);
+    editor.setCamera({
+      ...(Number.isFinite(yaw_deg) ? { yaw_deg } : {}),
+      ...(Number.isFinite(pitch_deg) ? { pitch_deg } : {}),
+      ...(Number.isFinite(pixel_scale) ? { pixel_scale } : {})
+    });
+    updateTrackBReadout();
+  }
+  trackBYawInput.addEventListener("change", pushCameraInputsToEditor);
+  trackBPitchInput.addEventListener("change", pushCameraInputsToEditor);
+  trackBScaleInput.addEventListener("change", pushCameraInputsToEditor);
+
+  trackBToolBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tool = btn.dataset.tbTool || "orbit";
+      trackBToolBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      editor?.setTool(tool);
+    });
+  });
+
+  trackBPropSelect?.addEventListener("change", () => {
+    const opt = trackBPropSelect.selectedOptions?.[0];
+    const h = Number(opt?.dataset?.h) || 12.0;
+    editor?.setSelectedProp(trackBPropSelect.value, h);
+  });
+
+  trackBBrushRad?.addEventListener("input", () => {
+    const v = Number(trackBBrushRad.value);
+    if (editor && Number.isFinite(v)) editor.state.brushRadius = Math.max(2, Math.min(128, v));
+  });
+  trackBBrushStr?.addEventListener("input", () => {
+    const v = Number(trackBBrushStr.value);
+    if (editor && Number.isFinite(v)) {
+      const c = Math.max(0.5, Math.min(48, v));
+      editor.state.brushStrength = c;
+      editor.state.craterDepth = c;
+    }
+  });
+  trackBPyrToggle?.addEventListener("change", () => {
+    if (!editor) return;
+    editor.state.useHeightPyramid = Boolean(trackBPyrToggle.checked);
+    editor.requestRender();
+  });
+  trackBFowToggle?.addEventListener("change", () => {
+    if (!editor) return;
+    editor.state.setFowEnabled(Boolean(trackBFowToggle.checked));
+    syncEntitiesFromEditor();
+    editor.requestRender();
+    updateTrackBReadout();
+  });
+
+  btnTrackBUndo?.addEventListener("click", () => editor?.undo());
+  btnTrackBRedo?.addEventListener("click", () => editor?.redo());
+  btnTrackBDelSel?.addEventListener("click", () => {
+    if (!editor || !editor.hasLoadedMap()) return;
+    const st = editor.state;
+    if (st.selectedPropIndex >= 0 && st.selectedPropIndex < st.props.length) {
+      st.pushUndo();
+      st.props.splice(st.selectedPropIndex, 1);
+      st.selectedPropIndex = -1;
+      syncEntitiesFromEditor();
+      editor.requestRender();
+      updateTrackBReadout();
+    } else if (st.selectedLightIndex >= 0 && st.selectedLightIndex < st.pointLights.length) {
+      st.pushUndo();
+      st.pointLights.splice(st.selectedLightIndex, 1);
+      st.selectedLightIndex = -1;
+      syncEntitiesFromEditor();
+      editor.requestRender();
+      updateTrackBReadout();
+    } else {
+      notify("Select a prop or light first (or Alt+Click one).", "warn");
+    }
+  });
+
+  btnTrackBLoadMap?.addEventListener("click", async () => {
+    const selectedMapId = container.querySelector("#v153-sim-map")?.value || "skirmish_valley.vsmap.json";
+    const mapPath = `adapters/godot/rts_template/maps/${selectedMapId}`;
+    btnTrackBLoadMap.disabled = true;
+    try {
+      await ensurePropsCatalogLoaded();
+      const res = await mapsLoad(mapPath);
+      const mapObj = (res && typeof res.vsmap === "object" && res.vsmap) || (res && typeof res.map === "object" && res.map) || res;
+      if (!mapObj || mapObj.schema !== "vsmap/1") {
+        throw new Error("Server returned invalid vsmap/1 payload.");
+      }
+      mapObj.biome = normalizeTrackBBiome(mapObj.biome);
+      lastGeneratedMap = mapObj;
+      resetTrackBState();
+      await editor.loadVsmap(mapObj, res?.map_path || mapPath);
+      syncEditorControlsFromState();
+      notify(`Loaded ${selectedMapId} into live WebGL2 editor.`, "info");
+    } catch (err) {
+      notify(`Failed to load map into WebGL2 editor: ${err.message}`, "error");
+    } finally {
+      btnTrackBLoadMap.disabled = false;
+    }
+  });
 
   function readTrackBCamera() {
     const yaw_deg = Number(trackBYawInput.value);
@@ -511,25 +815,41 @@ export function initMapRosterTab(container, ctx = {}) {
     }));
   }
 
-  function buildTrackBStateOverride(cam) {
+  function buildTrackBStateOverride(cam, { clearCratersForBakedHeights = false } = {}) {
+    syncEntitiesFromEditor();
     const base = lastCanvas2dState && typeof lastCanvas2dState === "object" ? lastCanvas2dState : {};
+    const hasEditorMap = Boolean(editor && editor.hasLoadedMap());
+    const rawBiome = hasEditorMap
+      ? editor.state.biome
+      : (typeof base.biome === "string" && base.biome ? base.biome : undefined);
     const state = {
-      ...(typeof base.biome === "string" && base.biome ? { biome: base.biome } : {}),
+      ...(rawBiome ? { biome: normalizeTrackBBiome(rawBiome) } : {}),
       ...(base.voxel && typeof base.voxel === "object" ? { voxel: { ...base.voxel } } : {}),
       ...(base.lighting && typeof base.lighting === "object" ? { lighting: { ...base.lighting } } : {}),
       ...(base.occlusion && typeof base.occlusion === "object" ? { occlusion: { ...base.occlusion } } : {}),
       camera: {
         ...(base.camera && typeof base.camera === "object" ? { ...base.camera } : {}),
+        ...(hasEditorMap ? { center_vs: [editor.state.centerX, editor.state.centerY] } : {}),
         yaw_deg: cam.yaw_deg,
         pitch_deg: cam.pitch_deg,
         pixel_scale: cam.pixel_scale
       }
     };
-    if (lastCanvas2dState !== null || loadedTrackBCraters.length > 0) {
+    if (clearCratersForBakedHeights) {
+      state.craters = [];
+    } else if (lastCanvas2dState !== null || loadedTrackBCraters.length > 0) {
       state.craters = cloneTrackBCraters(loadedTrackBCraters);
     }
-    if (lastCanvas2dState !== null || loadedTrackBUnits.length > 0) {
+    if (hasEditorMap || lastCanvas2dState !== null || loadedTrackBUnits.length > 0) {
       state.units = cloneTrackBUnits(loadedTrackBUnits);
+    }
+    const plCheck = validatePointLights(loadedTrackBPointLights);
+    if (plCheck.ok && plCheck.value.length > 0) {
+      state.point_lights = plCheck.value;
+    }
+    const tacCheck = validateTactical(loadedTrackBTactical);
+    if (tacCheck.ok && tacCheck.value) {
+      state.tactical = tacCheck.value;
     }
     return state;
   }
@@ -540,38 +860,55 @@ export function initMapRosterTab(container, ctx = {}) {
     return selectedMapId.replace(/\.vsmap\.json$/i, "").replace(/[^A-Za-z0-9_-]/g, "_") || "map";
   }
 
-  btnMapExpCanvas2d.addEventListener("click", async () => {
+  async function runTrackBExport(forceBakedHeights = false) {
     const cam = readTrackBCamera();
     if (!cam) return;
-
-    const payload = {
-      state: buildTrackBStateOverride(cam),
-      bundle_scripts: true
-    };
-    let sourceLabel = "inline";
-    if (lastGeneratedMap) {
-      payload.map = lastGeneratedMap;
-    } else {
-      const selectedMapId = container.querySelector("#v153-sim-map")?.value || "skirmish_valley.vsmap.json";
-      payload.map_path = `adapters/godot/rts_template/maps/${selectedMapId}`;
-      sourceLabel = selectedMapId;
+    const hasEditorMap = Boolean(editor && editor.hasLoadedMap());
+    const bakeSculpted = hasEditorMap && (forceBakedHeights || editor.state.sculptDirty);
+    if (forceBakedHeights && !hasEditorMap) {
+      notify("Load a map into the live WebGL2 canvas first.", "warn");
+      return;
     }
 
-    btnMapExpCanvas2d.disabled = true;
+    const activeBtn = forceBakedHeights ? btnTrackBExportSculpted : btnMapExpCanvas2d;
+    activeBtn.disabled = true;
     try {
+      const payload = {
+        state: buildTrackBStateOverride(cam, { clearCratersForBakedHeights: bakeSculpted }),
+        bundle_scripts: true
+      };
+      let sourceLabel = "inline";
+      if (bakeSculpted) {
+        payload.map = await editor.exportVsmap();
+        sourceLabel = `${payload.map.name || currentTrackBMapStem()} (sculpted)`;
+      } else if (lastGeneratedMap) {
+        payload.map = lastGeneratedMap;
+      } else {
+        const selectedMapId = container.querySelector("#v153-sim-map")?.value || "skirmish_valley.vsmap.json";
+        payload.map_path = `adapters/godot/rts_template/maps/${selectedMapId}`;
+        sourceLabel = selectedMapId;
+      }
+
       const res = await mapsExportCanvas2d(payload);
       const meta = res.metadata || {};
       const zipUrl = safeAssetUrl(res.zip_url);
       const previewSrc = toPngDataUrl(res.preview_png_b64);
 
       if (res.state_json && typeof res.state_json === "object" && !Array.isArray(res.state_json)) {
-        lastCanvas2dState = res.state_json;
+        lastCanvas2dState = {
+          ...res.state_json,
+          ...(typeof res.state_json.biome === "string" ? { biome: normalizeTrackBBiome(res.state_json.biome) } : {})
+        };
         if (Array.isArray(res.state_json.craters)) {
           loadedTrackBCraters = cloneTrackBCraters(res.state_json.craters);
         }
         if (Array.isArray(res.state_json.units)) {
           loadedTrackBUnits = cloneTrackBUnits(res.state_json.units);
         }
+        const plCheck = validatePointLights(res.state_json.point_lights);
+        if (plCheck.ok) loadedTrackBPointLights = plCheck.value;
+        const tacCheck = validateTactical(res.state_json.tactical);
+        if (tacCheck.ok) loadedTrackBTactical = tacCheck.value;
       }
 
       const craterCount = loadedTrackBCraters.length;
@@ -582,7 +919,7 @@ export function initMapRosterTab(container, ctx = {}) {
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "TRACK B READY", "ERR")}
           <strong>${esc(meta.map_name || sourceLabel)}</strong>
-          <span class="v153-mono">yaw=${fmtNum(cam.yaw_deg, 1)}&deg; &middot; pitch=${fmtNum(cam.pitch_deg, 1)}&deg; &middot; scale=${fmtNum(cam.pixel_scale, 1)}x &middot; craters=${esc(craterCount)} &middot; units=${esc(unitCount)}</span>
+          <span class="v153-mono">yaw=${fmtNum(cam.yaw_deg, 1)}&deg; &middot; pitch=${fmtNum(cam.pitch_deg, 1)}&deg; &middot; scale=${fmtNum(cam.pixel_scale, 1)}x &middot; craters=${esc(craterCount)} &middot; units=${esc(unitCount)} &middot; lights=${esc(loadedTrackBPointLights.length)}</span>
           ${zipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(zipUrl)}" download>Download Track B (.zip)</a>` : ""}
         </div>
         ${
@@ -597,22 +934,29 @@ export function initMapRosterTab(container, ctx = {}) {
       mapCanvas2dBox.innerHTML = `<div class="v153-msg-err">Track B export failed: ${esc(err.message)}</div>`;
       notify(`Track B export failed: ${err.message}`, "error");
     } finally {
-      btnMapExpCanvas2d.disabled = false;
+      activeBtn.disabled = false;
     }
-  });
+  }
+
+  btnMapExpCanvas2d.addEventListener("click", () => runTrackBExport(false));
+  btnTrackBExportSculpted?.addEventListener("click", () => runTrackBExport(true));
 
   btnTrackBDlState.addEventListener("click", () => {
     const cam = readTrackBCamera();
     if (!cam) return;
     const base = lastCanvas2dState && typeof lastCanvas2dState === "object" ? lastCanvas2dState : {};
     const stem = currentTrackBMapStem();
+    const rawBiome = (editor && editor.hasLoadedMap())
+      ? editor.state.biome
+      : (typeof base.biome === "string" && base.biome ? base.biome : (container.querySelector("#v153-map-biome")?.value || "temperate"));
+    const override = buildTrackBStateOverride(cam);
     const doc = {
       schema: "vst2d/1",
       map_path: typeof base.map_path === "string" && base.map_path ? base.map_path : `${stem}.vsmap.json`,
-      biome: typeof base.biome === "string" && base.biome ? base.biome : (container.querySelector("#v153-map-biome")?.value || "temperate"),
+      biome: normalizeTrackBBiome(rawBiome),
       craters: [],
       units: [],
-      ...buildTrackBStateOverride(cam)
+      ...override
     };
     if (!Array.isArray(doc.camera.center_vs)) {
       doc.camera.center_vs = [0.0, 0.0];
@@ -653,12 +997,26 @@ export function initMapRosterTab(container, ctx = {}) {
       return;
     }
 
+    let nextBiome = null;
+    if (parsed.biome !== undefined) {
+      if (typeof parsed.biome !== "string" || !parsed.biome.trim()) {
+        notify("Invalid vst2d/1 biome.", "error");
+        return;
+      }
+      nextBiome = normalizeTrackBBiome(parsed.biome, "");
+      if (!nextBiome) {
+        notify(`Unknown vst2d/1 biome: ${parsed.biome}`, "error");
+        return;
+      }
+    }
+
     const cam = parsed.camera && typeof parsed.camera === "object" && !Array.isArray(parsed.camera)
       ? parsed.camera
       : null;
     let nextYaw = null;
     let nextPitch = null;
     let nextScale = null;
+    let nextCenter = null;
     if (cam) {
       if (cam.yaw_deg !== undefined) {
         if (!isFiniteNum(cam.yaw_deg)) {
@@ -680,6 +1038,13 @@ export function initMapRosterTab(container, ctx = {}) {
           return;
         }
         nextScale = cam.pixel_scale;
+      }
+      if (cam.center_vs !== undefined) {
+        if (!Array.isArray(cam.center_vs) || cam.center_vs.length !== 2 || !cam.center_vs.every(isFiniteNum)) {
+          notify("Invalid vst2d/1 camera.center_vs.", "error");
+          return;
+        }
+        nextCenter = [...cam.center_vs];
       }
     }
 
@@ -709,23 +1074,57 @@ export function initMapRosterTab(container, ctx = {}) {
       nextUnits = cloneTrackBUnits(parsed.units);
     }
 
+    const plCheck = validatePointLights(parsed.point_lights);
+    if (!plCheck.ok) {
+      notify(`Invalid vst2d/1 point_lights: ${plCheck.error}`, "error");
+      return;
+    }
+    const tacCheck = validateTactical(parsed.tactical);
+    if (!tacCheck.ok) {
+      notify(`Invalid vst2d/1 tactical: ${tacCheck.error}`, "error");
+      return;
+    }
+
     if (nextYaw !== null) trackBYawInput.value = String(nextYaw);
     if (nextPitch !== null) trackBPitchInput.value = String(nextPitch);
     if (nextScale !== null) trackBScaleInput.value = String(nextScale);
 
-    lastCanvas2dState = parsed;
+    lastCanvas2dState = { ...parsed, ...(nextBiome ? { biome: nextBiome } : {}) };
     loadedTrackBCraters = nextCraters;
     loadedTrackBUnits = nextUnits;
+    loadedTrackBPointLights = plCheck.value;
+    loadedTrackBTactical = tacCheck.value;
+
+    if (editor && editor.hasLoadedMap()) {
+      if (nextBiome) editor.state.setBiome(nextBiome);
+      editor.setCamera({
+        ...(nextYaw !== null ? { yaw_deg: nextYaw } : {}),
+        ...(nextPitch !== null ? { pitch_deg: nextPitch } : {}),
+        ...(nextScale !== null ? { pixel_scale: nextScale } : {}),
+        ...(nextCenter !== null ? { center_vs: nextCenter } : {})
+      });
+      editor.setEntities({
+        props: loadedTrackBUnits,
+        pointLights: loadedTrackBPointLights,
+        rings: loadedTrackBTactical?.rings || [],
+        fowEnabled: Boolean(loadedTrackBTactical?.fow_enabled)
+      });
+      // Reset WebGL2 heights to clean base and replay parsed.craters[] into live heightfield
+      editor.replayCraters(nextCraters);
+      syncEditorControlsFromState();
+    } else if (trackBFowToggle) {
+      trackBFowToggle.checked = Boolean(loadedTrackBTactical?.fow_enabled);
+    }
 
     mapCanvas2dBox.hidden = false;
     mapCanvas2dBox.innerHTML = `
       <div class="v153-res-row">
         ${badgeHtml(true, "VST2D LOADED", "ERR")}
         <strong>${esc(file.name)}</strong>
-        <span class="v153-mono">yaw=${esc(trackBYawInput.value)}&deg; &middot; pitch=${esc(trackBPitchInput.value)}&deg; &middot; scale=${esc(trackBScaleInput.value)}x &middot; craters=${esc(loadedTrackBCraters.length)} &middot; units=${esc(loadedTrackBUnits.length)}</span>
+        <span class="v153-mono">yaw=${esc(trackBYawInput.value)}&deg; &middot; pitch=${esc(trackBPitchInput.value)}&deg; &middot; scale=${esc(trackBScaleInput.value)}x &middot; craters=${esc(loadedTrackBCraters.length)} &middot; units=${esc(loadedTrackBUnits.length)} &middot; lights=${esc(loadedTrackBPointLights.length)}</span>
       </div>
     `;
-    notify(`Loaded vst2d/1 state (${loadedTrackBCraters.length} craters, ${loadedTrackBUnits.length} units).`, "info");
+    notify(`Loaded vst2d/1 state (${loadedTrackBCraters.length} craters, ${loadedTrackBUnits.length} units, ${loadedTrackBPointLights.length} lights).`, "info");
   });
 
   // Budget Gauge Updater — fills and colors against Steady SB (LRU peak shown as context)
@@ -925,5 +1324,18 @@ export function initMapRosterTab(container, ctx = {}) {
     }
   });
 
-  return {};
+  return {
+    setActive(flag) {
+      const active = Boolean(flag);
+      editor?.setActive(active);
+      if (active) {
+        ensurePropsCatalogLoaded();
+        updateTrackBReadout();
+      }
+    },
+    dispose() {
+      editor?.dispose();
+      editor = null;
+    }
+  };
 }

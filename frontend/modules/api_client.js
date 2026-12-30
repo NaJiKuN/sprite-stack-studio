@@ -224,6 +224,14 @@ export function mapsExportCanvas2d(payload) {
   return postV2("/api/v2/maps/export-canvas2d", payload);
 }
 
+export function mapsLoad(mapPath) {
+  return getV2(`/api/v2/maps/load?map_path=${encodeURIComponent(String(mapPath || ""))}`);
+}
+
+export function mapsProps() {
+  return getV2("/api/v2/maps/props");
+}
+
 export function rosterBuild(payload) {
   return postV2("/api/v2/roster/build", payload);
 }
@@ -269,6 +277,8 @@ export const apiV2 = {
   mapsValidate,
   mapsExport2d,
   mapsExportCanvas2d,
+  mapsLoad,
+  mapsProps,
   rosterBuild,
   simProbe,
   exportSpritesheet,

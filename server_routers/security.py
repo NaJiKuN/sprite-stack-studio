@@ -15,6 +15,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import parse_qsl
 
 from fastapi import HTTPException, Request, UploadFile
 from PIL import Image
@@ -123,26 +124,97 @@ def _reject_nonfinite_json(token: str) -> None:
     raise ValueError(f"Non-finite JSON constant: {token}")
 
 
+_MAX_JSON_OR_FORM_BYTES = 16 * 1024 * 1024
+_MAX_FORM_FIELDS = 64
+_MAX_FORM_FILES = 16
+
+
+async def _read_stream_capped(request: Request, max_bytes: int = _MAX_JSON_OR_FORM_BYTES) -> bytes:
+    """Read request body via streaming with pre-check and immediate HTTP 413 abort."""
+    cl_hdr = request.headers.get("content-length")
+    if cl_hdr is not None:
+        try:
+            cl_val = int(str(cl_hdr).strip(), 10)
+        except ValueError:
+            cl_val = -1
+        if cl_val > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Request body exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MiB)",
+            )
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Request body exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MiB)",
+            )
+    return bytes(buf)
+
+
 async def parse_json_or_form(request: Request) -> tuple[dict[str, Any], dict[str, UploadFile]]:
-    """Parse either `application/json` or `multipart/form-data` cleanly without third-party extras."""
+    """Parse either `application/json` or `multipart/form-data` / `urlencoded` with strict size caps."""
     ctype = str(request.headers.get("content-type", "")).lower()
-    if "multipart/form-data" in ctype or "application/x-www-form-urlencoded" in ctype:
-        form = await request.form()
-        fields: dict[str, Any] = {}
+    if "application/x-www-form-urlencoded" in ctype:
+        raw = await _read_stream_capped(request, _MAX_JSON_OR_FORM_BYTES)
+        if not raw:
+            return {}, {}
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid UTF-8 form body: {exc}") from exc
+        pairs = parse_qsl(decoded, keep_blank_values=True)
+        if len(pairs) > _MAX_FORM_FIELDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Form exceeds maximum allowed field count ({_MAX_FORM_FIELDS})",
+            )
+        fields = {k: v for k, v in pairs}
+        return fields, {}
+    if "multipart/form-data" in ctype:
+        form = await request.form(
+            max_fields=_MAX_FORM_FIELDS,
+            max_files=_MAX_FORM_FILES,
+            max_part_size=_MAX_JSON_OR_FORM_BYTES,
+        )
+        fields = {}
         files: dict[str, UploadFile] = {}
-        for k, v in form.multi_items():
-            if hasattr(v, "read") and hasattr(v, "filename"):
-                prev = files.get(k)
-                if prev is not None:
+        text_bytes = 0
+        try:
+            for k, v in form.multi_items():
+                if hasattr(v, "read") and hasattr(v, "filename"):
+                    prev = files.get(k)
+                    if prev is not None:
+                        try:
+                            await prev.close()
+                        except Exception:
+                            pass
+                    files[k] = v  # type: ignore[assignment]
+                else:
+                    text_bytes += len(str(v).encode("utf-8"))
+                    if text_bytes > _MAX_JSON_OR_FORM_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=(
+                                f"Cumulative form field size exceeds maximum allowed size "
+                                f"({_MAX_JSON_OR_FORM_BYTES // (1024 * 1024)} MiB)"
+                            ),
+                        )
+                    fields[k] = v
+        except BaseException:
+            # Close every UploadFile opened by Starlette so no ResourceWarning leaks
+            for _fk, fv in form.multi_items():
+                if hasattr(fv, "read") and hasattr(fv, "filename"):
                     try:
-                        await prev.close()
+                        await fv.close()
                     except Exception:
                         pass
-                files[k] = v  # type: ignore[assignment]
-            else:
-                fields[k] = v
+            raise
         return fields, files
-    raw = await request.body()
+    raw = await _read_stream_capped(request, _MAX_JSON_OR_FORM_BYTES)
     if not raw.strip():
         return {}, {}
     try:
