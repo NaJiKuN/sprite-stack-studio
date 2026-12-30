@@ -51,6 +51,14 @@ const _SpriteStack2D := preload("SpriteStack2D.gd")
 		if _batch_shadow_group != null:
 			_batch_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_alpha)
 
+@export_range(0.0, 1.0, 0.01) var reflection_alpha: float = 0.48:
+	set(value):
+		if not is_finite(value):
+			value = 0.48
+		reflection_alpha = clampf(value, 0.0, 1.0)
+		if _batch_reflection_group != null:
+			_batch_reflection_group.self_modulate = Color(1.0, 1.0, 1.0, reflection_alpha)
+
 @export_range(256, 4096, 64) var max_viewport_dim: int = 2048
 @export var enable_frustum_culling: bool = true
 @export_range(0.0, 512.0, 8.0) var cull_margin_px: float = 128.0
@@ -61,6 +69,7 @@ var _batch_viewport: SubViewport = null
 var _batch_vp_root: Node2D = null
 var _batch_sprite: Sprite2D = null
 var _batch_shadow_group: CanvasGroup = null
+var _batch_reflection_group: CanvasGroup = null
 var _outline_shader: Shader = null
 var _fast_shader: Shader = null
 var _outline_material: ShaderMaterial = null
@@ -139,6 +148,18 @@ func _push_terrain_binding_to_material(fm: ShaderMaterial, binding: Dictionary, 
 	fm.set_shader_parameter("terrain_xray_color", Vector3(xray_col.r, xray_col.g, xray_col.b))
 	fm.set_shader_parameter("terrain_conforming_shadows", bool(binding.get("conforming_shadows", true)))
 	fm.set_shader_parameter("unit_world_scale", uws)
+	if binding.has("water_time_sec"):
+		fm.set_shader_parameter("water_time_sec", _safe_finite_float(binding.get("water_time_sec", 0.0), 0.0))
+	if binding.has("water_shallow_rgb"):
+		var ws_v: Variant = binding.get("water_shallow_rgb", null)
+		if ws_v is Vector3:
+			var ws3: Vector3 = ws_v as Vector3
+			if is_finite(ws3.x) and is_finite(ws3.y) and is_finite(ws3.z):
+				fm.set_shader_parameter("water_reflection_tint", ws3)
+		elif ws_v is Color:
+			var wsc: Color = ws_v as Color
+			if is_finite(wsc.r) and is_finite(wsc.g) and is_finite(wsc.b):
+				fm.set_shader_parameter("water_reflection_tint", Vector3(wsc.r, wsc.g, wsc.b))
 
 
 func _resolve_swarm_uws(batch: Dictionary) -> float:
@@ -391,7 +412,7 @@ func _exit_tree() -> void:
 		_batch_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	for child in get_children(false):
 		if child is _SpriteStack2D:
-			child.set_external_batch_targets(RID(), RID(), 1.0, false)
+			child.set_external_batch_targets(RID(), RID(), 1.0, false, RID())
 			child.set_batch_id_encoding(false, 0)
 	_bound_units.clear()
 	_clear_all_swarm_batches(true)
@@ -409,6 +430,7 @@ func _notification(what: int) -> void:
 		_batch_vp_root = null
 		_batch_viewport = null
 		_batch_shadow_group = null
+		_batch_reflection_group = null
 
 
 func _load_fast_shader() -> Shader:
@@ -559,6 +581,19 @@ func _compute_base_eff_scale() -> float:
 	return chosen if chosen > 0.0 else default_pixel_scale
 
 
+func ensure_reflection_group() -> RID:
+	if _batch_reflection_group == null and is_inside_tree():
+		_batch_reflection_group = CanvasGroup.new()
+		_batch_reflection_group.name = "_BatchReflectionGroup"
+		_batch_reflection_group.z_index = -1
+		_batch_reflection_group.z_as_relative = true
+		_batch_reflection_group.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		_batch_reflection_group.self_modulate = Color(1.0, 1.0, 1.0, reflection_alpha)
+		add_child(_batch_reflection_group, false, Node.INTERNAL_MODE_FRONT)
+		move_child(_batch_reflection_group, 0)
+	return _batch_reflection_group.get_canvas_item() if _batch_reflection_group != null else RID()
+
+
 func _sync_child_batch_binding(node: Node) -> void:
 	if not (node is _SpriteStack2D):
 		return
@@ -574,17 +609,23 @@ func _sync_child_batch_binding(node: Node) -> void:
 		_bound_units[key] = unit
 		var enc: bool = _should_encode_batch_id()
 		var uid: int = _assign_spatial_unit_id_5b(unit.global_position) if enc else 0
+		var refl_rid: RID = RID()
+		if bool(unit.get("water_reflection_enabled")):
+			refl_rid = ensure_reflection_group()
+		elif _batch_reflection_group != null:
+			refl_rid = _batch_reflection_group.get_canvas_item()
 		unit.call("set_batch_id_encoding", enc, uid)
 		unit.set_external_batch_targets(
 			_batch_vp_root.get_canvas_item(),
 			_batch_shadow_group.get_canvas_item(),
 			_eff_scale,
-			true
+			true,
+			refl_rid
 		)
 	elif _bound_units.has(key):
 		_bound_units.erase(key)
 		unit.call("set_batch_id_encoding", false, 0)
-		unit.set_external_batch_targets(RID(), RID(), 1.0, true)
+		unit.set_external_batch_targets(RID(), RID(), 1.0, true, RID())
 
 
 func _on_child_entered_tree(node: Node) -> void:
@@ -595,7 +636,7 @@ func _on_child_exiting_tree(node: Node) -> void:
 	if node is _SpriteStack2D:
 		_bound_units.erase(node.get_instance_id())
 		node.call("set_batch_id_encoding", false, 0)
-		node.set_external_batch_targets(RID(), RID(), 1.0, false)
+		node.set_external_batch_targets(RID(), RID(), 1.0, false, RID())
 
 
 func _process(_delta: float) -> void:
@@ -645,6 +686,12 @@ func _process(_delta: float) -> void:
 	_batch_shadow_group.self_modulate = Color(1.0, 1.0, 1.0, shadow_alpha)
 	_batch_shadow_group.global_rotation = 0.0
 	_batch_shadow_group.global_scale = Vector2.ONE
+	var refl_group_gpos: Vector2 = Vector2.ZERO
+	if _batch_reflection_group != null:
+		_batch_reflection_group.self_modulate = Color(1.0, 1.0, 1.0, reflection_alpha)
+		_batch_reflection_group.global_rotation = 0.0
+		_batch_reflection_group.global_scale = Vector2.ONE
+		refl_group_gpos = _batch_reflection_group.global_position
 
 	var view_rect := Rect2(min_pt, max_pt - min_pt).grow(cull_margin_px)
 	var cam_zoom: float = vp.get_canvas_transform().get_scale().x if vp != null else 1.0
@@ -701,6 +748,23 @@ func _process(_delta: float) -> void:
 				sh_rid,
 				Transform2D(0.0, unit.global_position - sh_group_gpos)
 			)
+		if bool(unit.get("water_reflection_enabled")) and _batch_reflection_group == null:
+			var new_rrid: RID = ensure_reflection_group()
+			if new_rrid.is_valid():
+				_batch_reflection_group.self_modulate = Color(1.0, 1.0, 1.0, reflection_alpha)
+				_batch_reflection_group.global_rotation = 0.0
+				_batch_reflection_group.global_scale = Vector2.ONE
+				refl_group_gpos = _batch_reflection_group.global_position
+				unit.set("_external_reflection_parent_rid", new_rrid)
+				unit.call("_mark_dirty")
+		if _batch_reflection_group != null:
+			var refl_root_rid: RID = unit.get("_reflection_root_rid")
+			if refl_root_rid.is_valid():
+				RenderingServer.canvas_item_set_visible(refl_root_rid, vis and bool(unit.get("_has_active_reflection")))
+				RenderingServer.canvas_item_set_transform(
+					refl_root_rid,
+					Transform2D(0.0, unit.global_position - refl_group_gpos)
+				)
 
 	_update_swarm_band_transforms(snapped_origin, sh_group_gpos, eff_scale, adaptive_stride)
 
