@@ -11,6 +11,17 @@ precision highp int;
 precision highp sampler3D;
 
 const float HEIGHT_QUANT_STEP = 0.125; // 1/8 voxel -> 511.75 physical voxels in 12-bit H12
+const float D24_MAX = 16777215.0;
+
+float applyDepthBucket(float rawDepth, int slot, int totalSlots) {
+    float d = clamp(rawDepth, 0.0, 1.0);
+    if (totalSlots <= 1) return d;
+    float s = float(totalSlots);
+    float k = float(clamp(slot, 0, totalSlots - 1));
+    float bucketCount = max(1.0, floor(D24_MAX / s));
+    float b = floor(d * (bucketCount - 1.0) + 0.5);
+    return clamp((b * s + k) / D24_MAX, 0.0, 1.0);
+}
 
 vec2 encodeOctahedral(vec3 n) {
     float len = length(n);
@@ -254,6 +265,228 @@ VoxelHit traceVoxelGrid(
     return res;
 }
 
+// Hardened 6-DOF Sprite-Stack Card Ray-Marcher (handles dG.z >= 0, |dG.z| < 1e-5, cell.x == 0 interior cutaway,
+// and 1-voxel detail rescue at slice midplane so thin barrels/antennas never drop out between air gaps).
+VoxelHit marchStack(
+    sampler3D gridTex,
+    int gridMode,
+    ivec3 gridDims,
+    int cutawayZ,
+    vec3 oG,
+    vec3 dG,
+    int frameZOffset,
+    float stackGap
+) {
+    VoxelHit res;
+    res.hit = false;
+    res.isInterior = false;
+    res.skinIdx = -1;
+    res.voxel = ivec3(-1);
+    res.tIndex = 0.0;
+    res.posG = vec3(0.0);
+    res.faceNormalG = vec3(0.0, 0.0, 1.0);
+
+    int zLim = clamp(cutawayZ, 0, gridDims.z);
+    if (gridDims.x <= 0 || gridDims.y <= 0 || zLim <= 0) return res;
+    ivec3 dims = ivec3(gridDims.x, gridDims.y, zLim);
+
+    vec3 d = normalize(dG);
+    vec3 invD = vec3(
+        abs(d.x) > 1e-7 ? 1.0 / d.x : 1e20,
+        abs(d.y) > 1e-7 ? 1.0 / d.y : 1e20,
+        abs(d.z) > 1e-7 ? 1.0 / d.z : 1e20
+    );
+
+    vec3 bMax = vec3(dims);
+    float tEnter = -1e20;
+    float tExit = 1e20;
+    int enterAxis = -1;
+    for (int a = 0; a < 3; a++) {
+        float da = (a == 0) ? d.x : ((a == 1) ? d.y : d.z);
+        float oa = (a == 0) ? oG.x : ((a == 1) ? oG.y : oG.z);
+        float bm = (a == 0) ? bMax.x : ((a == 1) ? bMax.y : bMax.z);
+        float id = (a == 0) ? invD.x : ((a == 1) ? invD.y : invD.z);
+        if (abs(da) <= 1e-7) {
+            if (oa < 0.0 || oa >= bm) return res;
+        } else {
+            float t0 = (0.0 - oa) * id;
+            float t1 = (bm - oa) * id;
+            if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+            if (t0 > tEnter) { tEnter = t0; enterAxis = a; }
+            if (t1 < tExit) { tExit = t1; }
+        }
+    }
+    float tStart = max(0.0, tEnter);
+    if (tExit < tStart) return res;
+
+    float halfGap = clamp(stackGap, 0.0, 0.75) * 0.5;
+
+    // Near-horizontal rays: test single slice Z if within card thickness [halfGap, 1 - halfGap] via 2D DDA
+    if (abs(d.z) < 1e-5) {
+        float zAtStart = oG.z + tStart * d.z;
+        int z = clamp(int(floor(zAtStart)), 0, dims.z - 1);
+        float fz = fract(zAtStart);
+        if (fz < halfGap || fz > 1.0 - halfGap) return res;
+
+        float t = tStart;
+        ivec2 stepDir = ivec2(d.x >= 0.0 ? 1 : -1, d.y >= 0.0 ? 1 : -1);
+        vec3 pStart = oG + t * d;
+        ivec2 c = clamp(ivec2(floor(pStart.xy)), ivec2(0), dims.xy - ivec2(1));
+        vec3 faceN = vec3(0.0, 0.0, 1.0);
+        if (tEnter > 0.0) {
+            if (enterAxis == 0) {
+                c.x = (stepDir.x > 0) ? 0 : (dims.x - 1);
+                faceN = vec3(-float(stepDir.x), 0.0, 0.0);
+            } else if (enterAxis == 1) {
+                c.y = (stepDir.y > 0) ? 0 : (dims.y - 1);
+                faceN = vec3(0.0, -float(stepDir.y), 0.0);
+            }
+        }
+        vec2 nextB = vec2(
+            stepDir.x > 0 ? float(c.x + 1) : float(c.x),
+            stepDir.y > 0 ? float(c.y + 1) : float(c.y)
+        );
+        vec2 tMax = vec2(
+            abs(d.x) > 1e-7 ? (nextB.x - oG.x) * invD.x : 1e20,
+            abs(d.y) > 1e-7 ? (nextB.y - oG.y) * invD.y : 1e20
+        );
+        vec2 tDelta = vec2(
+            abs(d.x) > 1e-7 ? abs(invD.x) : 1e20,
+            abs(d.y) > 1e-7 ? abs(invD.y) : 1e20
+        );
+        for (int iter = 0; iter < 256; iter++) {
+            if (c.x < 0 || c.x >= dims.x || c.y < 0 || c.y >= dims.y || t > tExit) return res;
+            ivec2 cell = decodeGridCell(gridTex, gridMode, ivec3(c.x, c.y, z), frameZOffset);
+            if (cell.x == 2 || cell.x == 0) {
+                res.hit = true;
+                res.isInterior = (cell.x == 0);
+                res.skinIdx = (cell.x == 2) ? cell.y : -1;
+                res.voxel = ivec3(c.x, c.y, z);
+                res.tIndex = t;
+                res.posG = oG + t * d;
+                res.faceNormalG = faceN;
+                return res;
+            }
+            if (tMax.x <= tMax.y) {
+                t = max(t, tMax.x);
+                c.x += stepDir.x;
+                tMax.x += tDelta.x;
+                faceN = vec3(-float(stepDir.x), 0.0, 0.0);
+            } else {
+                t = max(t, tMax.y);
+                c.y += stepDir.y;
+                tMax.y += tDelta.y;
+                faceN = vec3(0.0, -float(stepDir.y), 0.0);
+            }
+        }
+        return res;
+    }
+
+    // Tilted / vertical rays (handles both d.z < 0 and d.z > 0 for 6-DOF inverted rigs)
+    int zStep = (d.z < 0.0) ? -1 : 1;
+    int zStart = clamp(int(floor(oG.z + tStart * d.z)), 0, dims.z - 1);
+    int zEnd = clamp(int(floor(oG.z + tExit * d.z)), 0, dims.z - 1);
+    vec3 cardNormal = vec3(0.0, 0.0, (d.z < 0.0) ? 1.0 : -1.0);
+
+    for (int iter = 0; iter < 256; iter++) {
+        int z = zStart + iter * zStep;
+        if ((zStep > 0 && z > zEnd) || (zStep < 0 && z < zEnd)) break;
+
+        float tzA = (float(z) + halfGap - oG.z) * invD.z;
+        float tzB = (float(z) + 1.0 - halfGap - oG.z) * invD.z;
+        float tCard0 = min(tzA, tzB);
+        float tCard1 = max(tzA, tzB);
+        float tEntry = max(tStart, tCard0);
+        float tLeave = min(tExit, tCard1);
+
+        if (tEntry <= tLeave) {
+            vec3 p = oG + tEntry * d;
+            int vx = int(floor(p.x));
+            int vy = int(floor(p.y));
+            if (tEntry == tStart && tEnter > 0.0) {
+                vx = clamp(vx, 0, dims.x - 1);
+                vy = clamp(vy, 0, dims.y - 1);
+                if (enterAxis == 0) vx = (d.x >= 0.0) ? 0 : (dims.x - 1);
+                else if (enterAxis == 1) vy = (d.y >= 0.0) ? 0 : (dims.y - 1);
+            }
+            if (vx >= 0 && vx < dims.x && vy >= 0 && vy < dims.y) {
+                ivec2 cell = decodeGridCell(gridTex, gridMode, ivec3(vx, vy, z), frameZOffset);
+                if (cell.x == 2 || cell.x == 0) {
+                    vec3 fn = cardNormal;
+                    if (tEntry == tStart && tEnter > 0.0) {
+                        if (enterAxis == 0) fn = vec3(d.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
+                        else if (enterAxis == 1) fn = vec3(0.0, d.y >= 0.0 ? -1.0 : 1.0, 0.0);
+                    }
+                    res.hit = true;
+                    res.isInterior = (cell.x == 0);
+                    res.skinIdx = (cell.x == 2) ? cell.y : -1;
+                    res.voxel = ivec3(vx, vy, z);
+                    res.tIndex = tEntry;
+                    res.posG = p;
+                    res.faceNormalG = fn;
+                    return res;
+                }
+            }
+        }
+
+        // 1-voxel detail rescue at slice midplane (z + 0.5)
+        float tMid = (float(z) + 0.5 - oG.z) * invD.z;
+        if (tMid >= tStart && tMid <= tExit) {
+            vec3 pm = oG + tMid * d;
+            int mx = int(floor(pm.x));
+            int my = int(floor(pm.y));
+            if (mx >= 0 && mx < dims.x && my >= 0 && my < dims.y) {
+                ivec2 mcell = decodeGridCell(gridTex, gridMode, ivec3(mx, my, z), frameZOffset);
+                if (mcell.x == 2 || mcell.x == 0) {
+                    res.hit = true;
+                    res.isInterior = (mcell.x == 0);
+                    res.skinIdx = (mcell.x == 2) ? mcell.y : -1;
+                    res.voxel = ivec3(mx, my, z);
+                    res.tIndex = tMid;
+                    res.posG = pm;
+                    res.faceNormalG = cardNormal;
+                    return res;
+                }
+            }
+        }
+    }
+    return res;
+}
+
+// Live 18-neighbor Volume AO with tangent-plane guard (dot(offset, nLoc) > 0.75)
+float evalVolumeAoGrid(
+    sampler3D gridTex,
+    int gridMode,
+    ivec3 dims,
+    ivec3 c,
+    vec3 nLoc,
+    int frameZOffset
+) {
+    float occSum = 0.0;
+    float wSum = 0.0;
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                int manh = abs(dx) + abs(dy) + abs(dz);
+                if (manh != 1 && manh != 2) continue;
+                vec3 off = vec3(float(dx), float(dy), float(dz));
+                if (dot(off, nLoc) <= 0.75) continue;
+                float w = (manh == 1) ? 1.0 : 0.70710678;
+                wSum += w;
+                ivec3 nc = c + ivec3(dx, dy, dz);
+                if (nc.x >= 0 && nc.x < dims.x && nc.y >= 0 && nc.y < dims.y && nc.z >= 0 && nc.z < dims.z) {
+                    ivec2 cell = decodeGridCell(gridTex, gridMode, nc, frameZOffset);
+                    if (cell.x == 0 || cell.x == 2) {
+                        occSum += w;
+                    }
+                }
+            }
+        }
+    }
+    if (wSum <= 0.0) return 1.0;
+    return clamp(1.0 - (occSum / wSum) * 0.85, 0.15, 1.0);
+}
+
 // @STAGE: BAKE_IMPOSTOR_VERT
 layout(location = 0) in vec2 aQuadPos; // [0..1]^2
 out vec2 vCellPx;
@@ -463,6 +696,10 @@ uniform vec4 uPointLightColInt[32]; // rgb = color, w = intensity
 uniform bool uUseOklabLut;
 uniform int uDebugTintMode; // 0 = off, 1 = Tiberian Worlds tint (Cyan RM / Yellow Slew / Amber Impostor)
 uniform float uHueShiftStrength;
+uniform int uDepthSlots;
+uniform int uViewMode;     // 0=final, 1=sprite_stack, 2=normals, 3=volume_ao, 4=wipe
+uniform float uStackGap;   // default 0.38
+uniform float uWipeOffset; // default 0.0
 
 vec3 srgbToLinearIec(vec3 c) {
     vec3 cl = clamp(c, 0.0, 1.0);
@@ -533,14 +770,34 @@ void main() {
     int cutZ = (vMeta.y > 0.0) ? int(round(vMeta.y)) : uGridDims.z;
     int frameIdx = max(0, int(floor(vMeta.w)));
     float hbEase = fract(vMeta.w);
-    VoxelHit h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, cutZ, oG, dG, true, frameIdx * uGridDims.z);
+    int mx = int(floor(vMeta.x + 0.5));
+    int entId = mx & 255;
+    int instSlot = (mx >> 8) & 255;
+
+    int effMode = uViewMode;
+    if (uViewMode == 4) {
+        vec2 artUv = gl_FragCoord.xy / max(vec2(1.0), uArtSize);
+        float diag = fract(artUv.x * 0.75 + (1.0 - artUv.y) * 0.25 + uWipeOffset);
+        if (diag < 0.25) effMode = 0;
+        else if (diag < 0.50) effMode = 1;
+        else if (diag < 0.75) effMode = 2;
+        else effMode = 3;
+    }
+
+    VoxelHit h;
+    if (effMode == 1) {
+        h = marchStack(uGrid3D, uGridMode, uGridDims, cutZ, oG, dG, frameIdx * uGridDims.z, uStackGap);
+    } else {
+        h = traceVoxelGrid(uGrid3D, uGridMode, uGridDims, cutZ, oG, dG, true, frameIdx * uGridDims.z);
+    }
     if (!h.hit) discard;
 
-    // Reconstruct exact 3D world hit position and exact gl_FragDepth (Gate 3.1/3.2)
+    // Reconstruct exact 3D world hit position and exact gl_FragDepth (Gate 3.1/3.2 + optional D24 Depth-Bucket)
     vec3 hitLocPhys = vec3(h.posG.x - uPivotGrid.x, h.posG.y - uPivotGrid.y, (h.posG.z - uPivotGrid.z) * effDz);
     vec3 hitWorld = vPosScale.xyz + quatRotate(vQuat, hitLocPhys * vPosScale.w);
     float dCam = dot(hitWorld - uCamCenter, uCamToCam);
-    gl_FragDepth = clamp((uDepthRange.y - dCam) / max(1e-4, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+    float rawDepth = clamp((uDepthRange.y - dCam) / max(1e-4, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+    gl_FragDepth = applyDepthBucket(rawDepth, instSlot, uDepthSlots);
 
     vec3 albedo;
     vec3 nLoc;
@@ -570,6 +827,21 @@ void main() {
     float cCam = cos(uCamYawRad);
     float sCam = sin(uCamYawRad);
     vec3 nVR = normalize(vec3(cCam * nWorld.x - sCam * nWorld.y, sCam * nWorld.x + cCam * nWorld.y, nWorld.z));
+
+    if (effMode == 2) {
+        oColor = vec4(nVR * 0.5 + 0.5, 1.0);
+        oEmissive = vec4(0.0);
+        oEntityId = uint(clamp(entId, 0, 255));
+        return;
+    }
+    if (effMode == 3) {
+        ivec3 aoDims = ivec3(uGridDims.x, uGridDims.y, clamp(cutZ, 0, uGridDims.z));
+        float ao = evalVolumeAoGrid(uGrid3D, uGridMode, aoDims, h.voxel, nLoc, frameIdx * uGridDims.z);
+        oColor = vec4(vec3(ao), 1.0);
+        oEmissive = vec4(0.0);
+        oEntityId = uint(clamp(entId, 0, 255));
+        return;
+    }
 
     // 2. Team Color Swap
     vec3 rgb = albedo;
@@ -664,5 +936,5 @@ void main() {
 
     oColor = vec4(finalRgb, 1.0);
     oEmissive = vec4(rgb * emW, emW);
-    oEntityId = uint(clamp(int(round(vMeta.x)), 0, 255));
+    oEntityId = uint(clamp(entId, 0, 255));
 }

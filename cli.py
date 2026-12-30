@@ -2413,6 +2413,12 @@ def _build_export_single_html_parser() -> argparse.ArgumentParser:
     p.add_argument("--title", type=str, default=None, help="Optional viewer HTML title")
     p.add_argument("--mode", choices=["webgl2", "canvas2d"], default="webgl2", help="Viewer runtime mode (default: webgl2)")
     p.add_argument("--steps", type=int, default=48, help="Quantized turntable yaw steps for canvas2d mode (default: 48)")
+    p.add_argument(
+        "--view-mode",
+        choices=["final", "sprite_stack", "normals", "volume_ao", "wipe"],
+        default="final",
+        help="Initial view mode for standalone HTML viewer (default: final)",
+    )
     return p
 
 
@@ -2436,6 +2442,7 @@ def _run_export_single_html(argv: list[str]) -> int:
             title=args.title,
             mode=str(args.mode),
             turntable_steps=int(args.steps),
+            view_mode=str(args.view_mode),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-single-html failed for '{vp.name}': {exc}", file=sys.stderr)

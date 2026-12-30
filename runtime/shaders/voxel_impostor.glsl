@@ -48,6 +48,17 @@ precision highp int;
 precision highp sampler3D;
 
 const float HEIGHT_QUANT_STEP = 0.125;
+const float D24_MAX = 16777215.0;
+
+float applyDepthBucket(float rawDepth, int slot, int totalSlots) {
+    float d = clamp(rawDepth, 0.0, 1.0);
+    if (totalSlots <= 1) return d;
+    float s = float(totalSlots);
+    float k = float(clamp(slot, 0, totalSlots - 1));
+    float bucketCount = max(1.0, floor(D24_MAX / s));
+    float b = floor(d * (bucketCount - 1.0) + 0.5);
+    return clamp((b * s + k) / D24_MAX, 0.0, 1.0);
+}
 
 in vec2 vUv;
 in vec2 vDeltaScreen;
@@ -86,6 +97,7 @@ uniform vec4 uPointLightColInt[32];
 uniform bool uUseOklabLut;
 uniform int uDebugTintMode;
 uniform float uHueShiftStrength;
+uniform int uDepthSlots;
 
 vec3 srgbToLinearIec(vec3 c) {
     vec3 cl = clamp(c, 0.0, 1.0);
@@ -165,7 +177,9 @@ void main() {
     float deltaYCam = (localZ * cosE - vDeltaScreen.y) / sinE;
     float deltaDCam = (localZ - vDeltaScreen.y * cosE) / sinE;
     float dCam = vPivotDepth + deltaDCam;
-    gl_FragDepth = clamp((uDepthRange.y - dCam) / max(1e-4, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+    float rawDepth = clamp((uDepthRange.y - dCam) / max(1e-4, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+    int instSlot = int(floor(vMeta.w + 0.5));
+    gl_FragDepth = applyDepthBucket(rawDepth, instSlot, uDepthSlots);
 
     // Exact 3D world position for Socket Point Lights & +Z_w * k_throw Shadow Lookup
     vec2 camHorizF = vec2(sin(uCamYawRad), cos(uCamYawRad));

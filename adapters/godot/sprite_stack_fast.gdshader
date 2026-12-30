@@ -116,6 +116,20 @@ uniform bool terrain_xray_enabled = true;
 uniform bool terrain_conforming_shadows = true;
 uniform bool encode_xray_alpha_tag = false;
 
+// v1.6.2 M1: Opt-in closed-form inverse analytical slice deformation (neutral defaults)
+uniform vec2 deform_shear_xy = vec2(0.0);
+uniform float deform_twist_z = 0.0;
+uniform float deform_squash_z = 1.0;
+uniform vec2 deform_wave_amp_xy = vec2(0.0);
+uniform float deform_wave_freq = 1.0;
+uniform float deform_wave_phase = 0.0;
+uniform float deform_wave_anchor_z = 0.0;
+
+// v1.6.2 M1: Opt-in 2D surface aesthetics (default false -> 0 px diff)
+uniform bool curved_soft_ink = false;
+uniform float curved_soft_ink_strength = 0.55;
+uniform bool form_preserving_emissive = false;
+
 varying vec2 v_local_px;
 varying vec4 v_modulate;
 varying vec4 v_inst_world;
@@ -243,6 +257,16 @@ vec2 compute_kinetic_off(int z) {
 		off += ripple_dir * (ripple_amp * env_r * trv);
 	}
 	return off;
+}
+
+vec2 undeform_unit_xy(vec2 unit_xy, float u) {
+	float aw = max(0.0, u - deform_wave_anchor_z) / max(1e-4, 1.0 - deform_wave_anchor_z);
+	vec2 wave_off = deform_wave_amp_xy * (aw * sin(TWO_PI * (deform_wave_freq * u - deform_wave_phase)));
+	vec2 q = unit_xy - deform_shear_xy * u - wave_off;
+	float th = -deform_twist_z * u;
+	float ct = cos(th);
+	float st = sin(th);
+	return vec2(ct * q.x - st * q.y, st * q.x + ct * q.y);
 }
 
 // Compute forward ray-AABB entry distance in Z steps for constant-direction step d_local.
@@ -382,7 +406,20 @@ void fragment() {
 	float cy_t = terrain_binding_enabled ? cos(terrain_cam_yaw_rad) : cy;
 	float sy_t = terrain_binding_enabled ? sin(terrain_cam_yaw_rad) : sy;
 	int step_stride = max(1, z_stride);
-	bool static_ray = (wave_amp <= 0.001 && ripple_amp <= 0.001 && dot(slice_shear_xy, slice_shear_xy) <= 1e-8);
+	bool has_deform = (
+		abs(deform_squash_z - 1.0) > 1e-4
+		|| dot(deform_shear_xy, deform_shear_xy) > 1e-8
+		|| abs(deform_twist_z) > 1e-5
+		|| dot(deform_wave_amp_xy, deform_wave_amp_xy) > 1e-8
+	);
+	float safe_dsz = max(0.05, deform_squash_z);
+	int z_base = min_z;
+	int loop_lo = has_deform ? (z_base + int(floor(float(z_lo - z_base) * safe_dsz))) : z_lo;
+	int loop_hi = has_deform ? min(loop_lo + 511, z_base + int(ceil(float(z_hi - z_base) * safe_dsz))) : z_hi;
+	if (loop_hi < loop_lo) {
+		discard;
+	}
+	bool static_ray = (!has_deform && wave_amp <= 0.001 && ripple_amp <= 0.001 && dot(slice_shear_xy, slice_shear_xy) <= 1e-8);
 	bool use_conforming_shadow = (shadow_only_pass && terrain_binding_enabled && terrain_conforming_shadows);
 
 	// Per -1 Z step delta in slice-local pixel space for safe tight-box ray-AABB skipping
@@ -402,6 +439,7 @@ void fragment() {
 	ivec2 hit_atlas_px = ivec2(0);
 	ivec2 hit_local_px = ivec2(0);
 	int hit_local_z = 0;
+	int hit_z_out = 0;
 
 	// v1.6.0 U3: Early-out shadow pass when caster itself is hidden by FoW
 	if (shadow_only_pass && terrain_binding_enabled && terrain_fow_enabled) {
@@ -416,7 +454,7 @@ void fragment() {
 		vec2 sh_k_rot = vec2(shadow_k.x * cy_t - shadow_k.y * sy_t, shadow_k.x * sy_t + shadow_k.y * cy_t);
 
 		// Pre-march 6-FLOP 2D screen-space shadow-strip slab early discard
-		if (safe_squash >= 0.15) {
+		if (!has_deform && safe_squash >= 0.15) {
 			float kin_pad = static_ray ? 0.0 : (length(slice_shear_xy) + wave_amp * 1.1 + ripple_amp);
 			float rad_px = length(max(pivot_xy, slice_size - pivot_xy)) * safe_sr + 2.0 + kin_pad;
 			vec2 v_drop = vec2(sh_k_rot.x, sh_k_rot.y * safe_squash + cos_p);
@@ -559,11 +597,21 @@ void fragment() {
 		vec2 g_rot = vec2(dg.x * cy_t - dg.y * sy_t, dg.x * sy_t + dg.y * cy_t);
 		float hit_dz_above_g = 0.0;
 
-		int z = z_hi;
+		int z_out = loop_hi;
 		int guard = 0;
-		while (z >= z_lo && guard < 512) {
+		while (z_out >= loop_lo && guard < 512) {
 			guard += 1;
-			int local_z = z - eff_z_offset;
+			int z_src = z_out;
+			float z_src_f = float(z_out);
+			if (has_deform) {
+				z_src_f = float(z_base) + float(z_out - z_base) / safe_dsz;
+				z_src = int(floor(z_src_f + 0.5));
+				if (z_src < z_lo || z_src > z_hi) {
+					z_out -= 1;
+					continue;
+				}
+			}
+			int local_z = z_src - eff_z_offset;
 			int aidx = clamp(frame_idx * slices_per_frame + local_z, 0, lut_count - 1);
 			vec4 lut = texelFetch(slice_lut_tex, ivec2(aidx, 0), 0);
 			ivec2 src_xy = unpack_12b(lut.r);
@@ -574,20 +622,27 @@ void fragment() {
 			bool is_empty = (run_meta.y != 0) || (tr_wh.x <= 0) || (tr_wh.y <= 0);
 
 			if (is_empty) {
-				z -= run_len;
+				z_out -= has_deform ? 1 : run_len;
 				continue;
 			}
 
-			float z_phys = float(z) * z_phys_step;
+			float z_phys = float(z_out) * z_phys_step;
 			float dz_above_g = (eff_unit_world.z + z_phys * safe_uws) - h_g;
 			if (dz_above_g < -0.5) {
 				break;
 			}
 
-			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z);
+			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z_src);
 			vec2 sh_w = shadow_k * (dz_above_g / safe_uws);
 			vec2 sh_rot = vec2(sh_w.x * cy_t - sh_w.y * sy_t, sh_w.x * sy_t + sh_w.y * cy_t);
-			vec2 d_rot = g_rot - part_rx_ry - sh_rot - vec2(kin.x, kin.y / max(0.1, safe_squash));
+			vec2 d_rot;
+			if (has_deform) {
+				float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
+				vec2 unit_xy = g_rot - sh_rot - vec2(kin.x, kin.y / max(0.1, safe_squash));
+				d_rot = undeform_unit_xy(unit_xy, u_def) - part_rx_ry;
+			} else {
+				d_rot = g_rot - part_rx_ry - sh_rot - vec2(kin.x, kin.y / max(0.1, safe_squash));
+			}
 			vec2 p_local = vec2(ca * d_rot.x + sa * d_rot.y, -sa * d_rot.x + ca * d_rot.y) * inv_sr;
 			vec2 uv_px = p_local + pivot_xy;
 			ivec2 ip = ivec2(floor(uv_px));
@@ -599,18 +654,19 @@ void fragment() {
 					hit_atlas_px = ap;
 					hit_local_px = ip;
 					hit_local_z = local_z;
+					hit_z_out = z_out;
 					hit_dz_above_g = dz_above_g;
 					break;
 				}
-				z -= step_stride;
+				z_out -= step_stride;
 			} else if (static_ray && run_len > 1) {
 				vec2 bmin = vec2(tr_xy) - vec2(0.5);
 				vec2 bmax = vec2(tr_xy + tr_wh) + vec2(0.5);
 				float t_enter = ray_aabb_enter_steps(uv_px, d_local, bmin, bmax);
 				int safe_skip = (t_enter < 0.0) ? run_len : max(1, min(run_len, int(floor(t_enter))));
-				z -= safe_skip;
+				z_out -= safe_skip;
 			} else {
-				z -= step_stride;
+				z_out -= step_stride;
 			}
 		}
 
@@ -635,11 +691,21 @@ void fragment() {
 			}
 		}
 	} else {
-		int z = z_hi;
+		int z_out = loop_hi;
 		int guard = 0;
-		while (z >= z_lo && guard < 512) {
+		while (z_out >= loop_lo && guard < 512) {
 			guard += 1;
-			int local_z = z - eff_z_offset;
+			int z_src = z_out;
+			float z_src_f = float(z_out);
+			if (has_deform) {
+				z_src_f = float(z_base) + float(z_out - z_base) / safe_dsz;
+				z_src = int(floor(z_src_f + 0.5));
+				if (z_src < z_lo || z_src > z_hi) {
+					z_out -= 1;
+					continue;
+				}
+			}
+			int local_z = z_src - eff_z_offset;
 			int aidx = clamp(frame_idx * slices_per_frame + local_z, 0, lut_count - 1);
 			vec4 lut = texelFetch(slice_lut_tex, ivec2(aidx, 0), 0);
 			ivec2 src_xy = unpack_12b(lut.r);
@@ -649,30 +715,49 @@ void fragment() {
 			int run_len = max(1, run_meta.x);
 			bool is_empty = (run_meta.y != 0) || (tr_wh.x <= 0) || (tr_wh.y <= 0);
 
-			// Safe Z-Run Skip on empty slices unconditionally
+			// Safe Z-Run Skip on empty slices unconditionally (when undeformed)
 			if (is_empty) {
-				z -= run_len;
+				z_out -= has_deform ? 1 : run_len;
 				continue;
 			}
 
-			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z);
-			float draw_x;
-			float draw_y;
+			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z_src);
+			vec2 rel;
 			if (shadow_only_pass) {
-				float z_phys = float(z) * z_phys_step;
-				float sh_wx = part_world_xy.x + z_phys * shadow_k.x;
-				float sh_wy = part_world_xy.y + z_phys * shadow_k.y;
-				float sh_rx = sh_wx * cy_t - sh_wy * sy_t + kin.x;
-				float sh_ry = sh_wx * sy_t + sh_wy * cy_t + kin.y / max(0.1, safe_squash);
-				draw_x = sh_rx;
-				draw_y = sh_ry * safe_squash;
+				float z_phys = float(z_out) * z_phys_step;
+				if (has_deform) {
+					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
+					float sh_zx = z_phys * shadow_k.x;
+					float sh_zy = z_phys * shadow_k.y;
+					float sh_zrx = sh_zx * cy_t - sh_zy * sy_t;
+					float sh_zry = sh_zx * sy_t + sh_zy * cy_t;
+					vec2 unit_xy = vec2(
+						v_local_px.x - sh_zrx - kin.x,
+						(v_local_px.y - kin.y) / safe_squash - sh_zry
+					);
+					rel = undeform_unit_xy(unit_xy, u_def) - part_rx_ry;
+				} else {
+					float sh_wx = part_world_xy.x + z_phys * shadow_k.x;
+					float sh_wy = part_world_xy.y + z_phys * shadow_k.y;
+					float sh_rx = sh_wx * cy_t - sh_wy * sy_t + kin.x;
+					float sh_ry = sh_wx * sy_t + sh_wy * cy_t + kin.y / max(0.1, safe_squash);
+					float draw_x = sh_rx;
+					float draw_y = sh_ry * safe_squash;
+					rel = vec2(v_local_px.x - draw_x, (v_local_px.y - draw_y) / safe_squash);
+				}
 			} else {
-				float z_y = float(z) * native_eff_step;
-				draw_x = part_rx_ry.x + kin.x;
-				draw_y = part_rx_ry.y * safe_squash + kin.y - z_y;
+				float z_y = float(z_out) * native_eff_step;
+				if (has_deform) {
+					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
+					vec2 unit_xy = vec2(v_local_px.x - kin.x, (v_local_px.y - kin.y + z_y) / safe_squash);
+					rel = undeform_unit_xy(unit_xy, u_def) - part_rx_ry;
+				} else {
+					float draw_x = part_rx_ry.x + kin.x;
+					float draw_y = part_rx_ry.y * safe_squash + kin.y - z_y;
+					rel = vec2(v_local_px.x - draw_x, (v_local_px.y - draw_y) / safe_squash);
+				}
 			}
 
-			vec2 rel = vec2(v_local_px.x - draw_x, (v_local_px.y - draw_y) / safe_squash);
 			vec2 p_local = vec2(ca * rel.x + sa * rel.y, -sa * rel.x + ca * rel.y) * inv_sr;
 			vec2 uv_px = p_local + pivot_xy;
 			ivec2 ip = ivec2(floor(uv_px));
@@ -684,18 +769,19 @@ void fragment() {
 					hit_atlas_px = ap;
 					hit_local_px = ip;
 					hit_local_z = local_z;
+					hit_z_out = z_out;
 					break;
 				}
-				z -= step_stride;
+				z_out -= step_stride;
 			} else if (static_ray && run_len > 1) {
 				// Safe tight-box ray-AABB skip: slices in run share identical tight rect
 				vec2 bmin = vec2(tr_xy) - vec2(0.5);
 				vec2 bmax = vec2(tr_xy + tr_wh) + vec2(0.5);
 				float t_enter = ray_aabb_enter_steps(uv_px, d_local, bmin, bmax);
 				int safe_skip = (t_enter < 0.0) ? run_len : max(1, min(run_len, int(floor(t_enter))));
-				z -= safe_skip;
+				z_out -= safe_skip;
 			} else {
-				z -= step_stride;
+				z_out -= step_stride;
 			}
 		}
 
@@ -704,12 +790,12 @@ void fragment() {
 		}
 	}
 
-	float hit_world_z = float(hit_local_z + eff_z_offset) * z_phys_step;
+	float hit_world_z = float(hit_z_out) * z_phys_step;
 	vec2 hit_world_xy = eff_unit_world.xy;
 	float hit_world_z_abs = eff_unit_world.z + hit_world_z * safe_uws;
 	if (!shadow_only_pass && (terrain_binding_enabled || u_point_light_count > 0)) {
 		float rx_hit = v_local_px.x * safe_uws;
-		float ry_hit = (v_local_px.y + float(hit_local_z + eff_z_offset) * native_eff_step) * safe_uws / safe_squash;
+		float ry_hit = (v_local_px.y + float(hit_z_out) * native_eff_step) * safe_uws / safe_squash;
 		hit_world_xy = eff_unit_world.xy + vec2(rx_hit * cy_t + ry_hit * sy_t, -rx_hit * sy_t + ry_hit * cy_t);
 	}
 
@@ -916,6 +1002,25 @@ void fragment() {
 				}
 			}
 
+			// v1.6.2 M1: Opt-in curved soft ink (AFTER self-shadow, BEFORE shading_bands / Oklab / palette lock)
+			float soft_w = 0.0;
+			if (curved_soft_ink) {
+				float axis_align = max(abs(n_unit.x), max(abs(n_unit.y), abs(n_unit.z)));
+				float curve_w = 1.0 - smoothstep(0.84, 0.96, axis_align);
+				if (curve_w > 0.001) {
+					float ink_w = (
+						sample_slice_hit_alpha(hit_local_z, hit_local_px + ivec2(1, 0))
+						&& sample_slice_hit_alpha(hit_local_z, hit_local_px + ivec2(-1, 0))
+						&& sample_slice_hit_alpha(hit_local_z, hit_local_px + ivec2(0, 1))
+						&& sample_slice_hit_alpha(hit_local_z, hit_local_px + ivec2(0, -1))
+					) ? 1.0 : 0.0;
+					soft_w = curve_w * ink_w * clamp(curved_soft_ink_strength, 0.0, 1.0);
+					if (soft_w > 0.0) {
+						ndotl = mix(ndotl, smoothstep(0.0, 1.0, ndotl) * 0.82 + 0.14, soft_w * 0.45);
+					}
+				}
+			}
+
 			if (hue_shift_strength > 0.001 || shading_bands > 1) {
 				if (shading_bands > 1) {
 					float dither_px = bayer4x4(hit_local_px);
@@ -925,7 +1030,12 @@ void fragment() {
 			ndotl_eff = ndotl;
 			float rim = max(0.0, 1.0 - abs(n_unit.z)) * 0.08;
 			float sun_mul = 0.68 + 0.56 * ndotl + rim;
-			float final_mul = sun_mul * (1.0 - em_alpha) + em_alpha;
+			if (soft_w > 0.0) {
+				sun_mul = mix(sun_mul, 0.76 + 0.46 * ndotl + rim, soft_w * 0.50);
+			}
+			float final_mul = form_preserving_emissive
+				? mix(sun_mul, 0.72 + 0.36 * ndotl + 0.14 * rim, em_alpha)
+				: (sun_mul * (1.0 - em_alpha) + em_alpha);
 			rgb *= final_mul;
 		}
 
@@ -948,7 +1058,15 @@ void fragment() {
 
 		// 3. Emissive Glow Boost
 		if (use_emissive && em_alpha > 0.04) {
-			rgb += em_s.rgb * emissive_boost * em_alpha;
+			if (form_preserving_emissive) {
+				rgb += em_s.rgb * (emissive_boost * (0.65 + 0.45 * ndotl_eff)) * em_alpha;
+				float peak = max(rgb.r, max(rgb.g, rgb.b));
+				if (peak > 1.0) {
+					rgb *= (1.0 - exp(-peak * 1.35)) / peak;
+				}
+			} else {
+				rgb += em_s.rgb * emissive_boost * em_alpha;
+			}
 		}
 		rgb = clamp(rgb, 0.0, 1.0);
 

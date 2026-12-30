@@ -385,6 +385,139 @@ enum RenderMode {
 @export var enable_muzzle_flash_fx: bool = true
 @export var enable_dust_fx: bool = true
 
+# v1.6.2 M1: Opt-in closed-form inverse analytical slice deformation (neutral defaults)
+@export var deform_shear_xy: Vector2 = Vector2.ZERO:
+	set(value):
+		var nv := Vector2(value.x if is_finite(value.x) else 0.0, value.y if is_finite(value.y) else 0.0)
+		if deform_shear_xy.is_equal_approx(nv):
+			return
+		deform_shear_xy = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(-3.14159, 3.14159, 0.01) var deform_twist_z: float = 0.0:
+	set(value):
+		if not is_finite(value):
+			value = 0.0
+		var nv: float = clampf(value, -3.14159, 3.14159)
+		if absf(deform_twist_z - nv) <= 1e-6:
+			return
+		deform_twist_z = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.05, 3.0, 0.01) var deform_squash_z: float = 1.0:
+	set(value):
+		if not is_finite(value):
+			value = 1.0
+		var nv: float = clampf(value, 0.05, 3.0)
+		if absf(deform_squash_z - nv) <= 1e-6:
+			return
+		deform_squash_z = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export var deform_wave_amp_xy: Vector2 = Vector2.ZERO:
+	set(value):
+		var nv := Vector2(value.x if is_finite(value.x) else 0.0, value.y if is_finite(value.y) else 0.0)
+		if deform_wave_amp_xy.is_equal_approx(nv):
+			return
+		deform_wave_amp_xy = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 16.0, 0.05) var deform_wave_freq: float = 1.0:
+	set(value):
+		if not is_finite(value):
+			value = 1.0
+		var nv: float = clampf(value, 0.0, 16.0)
+		if absf(deform_wave_freq - nv) <= 1e-6:
+			return
+		deform_wave_freq = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export var deform_wave_phase: float = 0.0:
+	set(value):
+		if not is_finite(value):
+			value = 0.0
+		if absf(deform_wave_phase - value) <= 1e-6:
+			return
+		deform_wave_phase = value
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 0.99, 0.01) var deform_wave_anchor_z: float = 0.0:
+	set(value):
+		if not is_finite(value):
+			value = 0.0
+		var nv: float = clampf(value, 0.0, 0.99)
+		if absf(deform_wave_anchor_z - nv) <= 1e-6:
+			return
+		deform_wave_anchor_z = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+# v1.6.2 M1: Opt-in 2D surface aesthetics (default false -> 0 px diff)
+@export var curved_soft_ink: bool = false:
+	set(value):
+		if curved_soft_ink == value:
+			return
+		curved_soft_ink = value
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export_range(0.0, 1.0, 0.05) var curved_soft_ink_strength: float = 0.55:
+	set(value):
+		if not is_finite(value):
+			value = 0.55
+		var nv: float = clampf(value, 0.0, 1.0)
+		if absf(curved_soft_ink_strength - nv) <= 1e-5:
+			return
+		curved_soft_ink_strength = nv
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+@export var form_preserving_emissive: bool = false:
+	set(value):
+		if form_preserving_emissive == value:
+			return
+		form_preserving_emissive = value
+		_update_part_shader_uniforms()
+		_mark_dirty()
+
+
+class SpringVec3:
+	var pos: Vector3 = Vector3.ZERO
+	var vel: Vector3 = Vector3.ZERO
+	var target: Vector3 = Vector3.ZERO
+	var stiffness: float = 180.0
+	var damping: float = 14.0
+
+	func step(dt: float) -> Vector3:
+		var clamped_dt: float = clampf(dt, 0.0, 0.25)
+		if clamped_dt <= 0.0:
+			return pos
+		var steps: int = maxi(1, int(ceilf(clamped_dt * 240.0)))
+		var h: float = clamped_dt / float(steps)
+		for _i in range(steps):
+			var acc: Vector3 = (target - pos) * stiffness - vel * damping
+			vel += acc * h
+			pos += vel * h
+		return pos
+
+	func impulse(dv: Vector3) -> void:
+		if is_finite(dv.x) and is_finite(dv.y) and is_finite(dv.z):
+			vel += dv
+
+	func reset(p: Vector3 = Vector3.ZERO) -> void:
+		pos = p
+		vel = Vector3.ZERO
+		target = p
+
+	func is_settled(eps: float = 1e-4) -> bool:
+		return pos.distance_to(target) <= eps and vel.length() <= eps
+
 const MAX_FX_SPECKS: int = 32
 
 # Loaded manifest metadata
@@ -436,6 +569,8 @@ var _build_duration: float = 0.85
 var _build_drop_px: float = 42.0
 var _build_twist_rad: float = 0.65
 var _blink_time: float = 0.0
+var _deform_spring: SpringVec3 = SpringVec3.new()
+var _deform_spring_active: bool = false
 var _palette_rows_tex: Texture2D = null
 var _palette_row_count: int = 0
 var _palette_row_cols: int = 0
@@ -539,7 +674,7 @@ func _is_phase_lag_active() -> bool:
 
 func _sync_process() -> void:
 	var fx_active: bool = (not _fx_specks.is_empty()) or (_dust_fx_cooldown > 0.0)
-	var active: bool = fx_active or (
+	var active: bool = fx_active or _deform_spring_active or (
 		not _parts.is_empty() and (
 			auto_animate
 			or not _recoil_by_part.is_empty()
@@ -558,10 +693,20 @@ func _process(delta: float) -> void:
 		_dust_fx_cooldown = maxf(0.0, _dust_fx_cooldown - delta)
 	if not _fx_specks.is_empty():
 		_step_fx_specks(delta)
+	var needs_update: bool = _dirty
+	if _deform_spring_active:
+		var sp_pos: Vector3 = _deform_spring.step(delta)
+		if _deform_spring.is_settled():
+			_deform_spring.pos = _deform_spring.target
+			_deform_spring.vel = Vector3.ZERO
+			sp_pos = _deform_spring.target
+			_deform_spring_active = false
+		deform_shear_xy = Vector2(sp_pos.x, sp_pos.y)
+		deform_squash_z = clampf(1.0 + sp_pos.z, 0.05, 3.0)
+		needs_update = true
 	if _parts.is_empty():
 		_sync_process()
 		return
-	var needs_update: bool = _dirty
 	if auto_animate:
 		_anim_time += delta
 		_clip_time += delta
@@ -1084,6 +1229,113 @@ static func _build_slice_lut_tex(
 	return ImageTexture.create_from_image(img)
 
 
+static func _extract_deform_params(params: Dictionary) -> Dictionary:
+	var shear_v: Vector2 = Vector2.ZERO
+	if params.has("shear_xy") and params["shear_xy"] is Vector2:
+		shear_v = params["shear_xy"] as Vector2
+	else:
+		shear_v = Vector2(
+			_safe_finite_float(params.get("shear_x", 0.0), 0.0),
+			_safe_finite_float(params.get("shear_y", 0.0), 0.0)
+		)
+	var wave_amp: Vector2 = Vector2.ZERO
+	if params.has("wave_amp_xy") and params["wave_amp_xy"] is Vector2:
+		wave_amp = params["wave_amp_xy"] as Vector2
+	else:
+		wave_amp = Vector2(
+			_safe_finite_float(params.get("wave_amp_x", 0.0), 0.0),
+			_safe_finite_float(params.get("wave_amp_y", 0.0), 0.0)
+		)
+	return {
+		"shear_xy": shear_v,
+		"twist_z": _safe_finite_float(params.get("twist_z", 0.0), 0.0),
+		"squash_z": maxf(0.05, _safe_finite_float(params.get("squash_z", 1.0), 1.0)),
+		"wave_amp_xy": wave_amp,
+		"wave_freq": _safe_finite_float(params.get("wave_freq", 1.0), 1.0),
+		"wave_phase": _safe_finite_float(params.get("wave_phase", 0.0), 0.0),
+		"wave_anchor_z": clampf(_safe_finite_float(params.get("wave_anchor_z", 0.0), 0.0), 0.0, 0.99),
+		"z_base": _safe_finite_float(params.get("z_base", 0.0), 0.0),
+		"z_span": maxf(1.0, _safe_finite_float(params.get("z_span", 1.0), 1.0)),
+	}
+
+
+static func deform_point_3d(p: Vector3, params: Dictionary) -> Vector3:
+	var dp: Dictionary = _extract_deform_params(params)
+	var z_base: float = dp["z_base"]
+	var z_span: float = dp["z_span"]
+	var safe_dsz: float = dp["squash_z"]
+	var anchor: float = dp["wave_anchor_z"]
+	var u: float = clampf((p.z - z_base) / z_span, 0.0, 1.0)
+	var th: float = float(dp["twist_z"]) * u
+	var ct: float = cos(th)
+	var st: float = sin(th)
+	var rx: float = ct * p.x - st * p.y
+	var ry: float = st * p.x + ct * p.y
+	var aw: float = maxf(0.0, u - anchor) / maxf(1e-4, 1.0 - anchor)
+	var wave_s: float = aw * sin(TAU * (float(dp["wave_freq"]) * u - float(dp["wave_phase"])))
+	var shear_xy: Vector2 = dp["shear_xy"]
+	var wave_amp_xy: Vector2 = dp["wave_amp_xy"]
+	return Vector3(
+		rx + shear_xy.x * u + wave_amp_xy.x * wave_s,
+		ry + shear_xy.y * u + wave_amp_xy.y * wave_s,
+		z_base + (p.z - z_base) * safe_dsz
+	)
+
+
+static func undeform_point_3d(p: Vector3, params: Dictionary) -> Vector3:
+	var dp: Dictionary = _extract_deform_params(params)
+	var z_base: float = dp["z_base"]
+	var z_span: float = dp["z_span"]
+	var safe_dsz: float = dp["squash_z"]
+	var anchor: float = dp["wave_anchor_z"]
+	var z_src: float = z_base + (p.z - z_base) / safe_dsz
+	var u: float = clampf((z_src - z_base) / z_span, 0.0, 1.0)
+	var aw: float = maxf(0.0, u - anchor) / maxf(1e-4, 1.0 - anchor)
+	var wave_s: float = aw * sin(TAU * (float(dp["wave_freq"]) * u - float(dp["wave_phase"])))
+	var shear_xy: Vector2 = dp["shear_xy"]
+	var wave_amp_xy: Vector2 = dp["wave_amp_xy"]
+	var qx: float = p.x - shear_xy.x * u - wave_amp_xy.x * wave_s
+	var qy: float = p.y - shear_xy.y * u - wave_amp_xy.y * wave_s
+	var th: float = -float(dp["twist_z"]) * u
+	var ct: float = cos(th)
+	var st: float = sin(th)
+	return Vector3(
+		ct * qx - st * qy,
+		st * qx + ct * qy,
+		z_src
+	)
+
+
+func configure_deform_spring(stiffness: float, damping: float) -> void:
+	if is_finite(stiffness):
+		_deform_spring.stiffness = maxf(0.0, stiffness)
+	if is_finite(damping):
+		_deform_spring.damping = maxf(0.0, damping)
+
+
+func trigger_deform_spring_impulse(dv: Vector3) -> void:
+	_deform_spring.impulse(dv)
+	_deform_spring_active = not _deform_spring.is_settled()
+	_sync_process()
+
+
+func set_deform_spring_target(t: Vector3) -> void:
+	if not (is_finite(t.x) and is_finite(t.y) and is_finite(t.z)):
+		return
+	_deform_spring.target = t
+	_deform_spring_active = not _deform_spring.is_settled()
+	_sync_process()
+
+
+func reset_deform_spring() -> void:
+	_deform_spring.reset(Vector3.ZERO)
+	_deform_spring_active = false
+	deform_shear_xy = Vector2.ZERO
+	deform_squash_z = 1.0
+	_sync_process()
+	_mark_dirty()
+
+
 static func compute_quad_bounds_for_part(
 	sw: int,
 	sh: int,
@@ -1103,14 +1355,16 @@ static func compute_quad_bounds_for_part(
 	margin: float = 2.0,
 	sh_pad_x: float = 0.0,
 	sh_pad_y_up: float = 0.0,
-	sh_pad_y_down: float = 0.0
+	sh_pad_y_down: float = 0.0,
+	deform_squash_z_val: float = 1.0
 ) -> Dictionary:
+	var dsz_up: float = maxf(1.0, deform_squash_z_val)
 	var corner_r: float = Vector2(maxf(piv.x, float(sw) - piv.x), maxf(piv.y, float(sh) - piv.y)).length() * sr_eff
 	var part_r: float = world_pos.length() + corner_r
 	var half_w: float = ceilf(part_r + kin_pad_x) + margin
-	var down_h: float = ceilf(part_r * squash_y + maxf(0.0, float(-z0_e)) * native_eff_step + kin_pad_y) + margin
-	var up_h: float = ceilf(part_r * squash_y + maxf(0.0, float(maxi(0, z1_e - 1))) * native_eff_step + kin_pad_y) + margin
-	var max_z_abs: float = maxf(absf(float(z0_e)), float(maxi(0, z1_e - 1)))
+	var down_h: float = ceilf(part_r * squash_y + maxf(0.0, float(-z0_e)) * native_eff_step * dsz_up + kin_pad_y) + margin
+	var up_h: float = ceilf(part_r * squash_y + maxf(0.0, float(maxi(0, z1_e - 1))) * native_eff_step * dsz_up + kin_pad_y) + margin
+	var max_z_abs: float = maxf(absf(float(z0_e)), float(maxi(0, z1_e - 1))) * dsz_up
 	var max_z_phys: float = max_z_abs * world_dz_per_slice * restack_mul
 	var sh_pad: float = max_z_phys * sqrt(k_x * k_x + k_y * k_y)
 	var main_rect := Rect2(-half_w, -up_h, 2.0 * half_w, up_h + down_h)
@@ -2153,6 +2407,13 @@ func _update_part_shader_uniforms() -> void:
 			fm.set_shader_parameter("z_stride", z_stride)
 			fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
 			fm.set_shader_parameter("unit_world_scale", _resolve_unit_world_scale())
+			fm.set_shader_parameter("deform_shear_xy", deform_shear_xy)
+			fm.set_shader_parameter("deform_twist_z", deform_twist_z)
+			fm.set_shader_parameter("deform_squash_z", maxf(0.05, deform_squash_z))
+			fm.set_shader_parameter("deform_wave_amp_xy", deform_wave_amp_xy)
+			fm.set_shader_parameter("deform_wave_freq", deform_wave_freq)
+			fm.set_shader_parameter("deform_wave_phase", deform_wave_phase)
+			fm.set_shader_parameter("deform_wave_anchor_z", deform_wave_anchor_z)
 			_push_terrain_uniforms_to_material(fm, true)
 		var enc_xray: bool = _external_outline_parent_rid.is_valid() or outline_mode > 0
 		if fast_mat != null:
@@ -2180,6 +2441,9 @@ func _update_part_shader_uniforms() -> void:
 			fast_mat.set_shader_parameter("palette_row_index", palette_row_index)
 			fast_mat.set_shader_parameter("palette_row_count", _palette_row_count)
 			fast_mat.set_shader_parameter("palette_row_cols", _palette_row_cols)
+			fast_mat.set_shader_parameter("curved_soft_ink", curved_soft_ink)
+			fast_mat.set_shader_parameter("curved_soft_ink_strength", curved_soft_ink_strength)
+			fast_mat.set_shader_parameter("form_preserving_emissive", form_preserving_emissive)
 		if fast_sh_mat != null:
 			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
 			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
@@ -2724,6 +2988,9 @@ func _compute_pose_sig() -> int:
 		sun_az_deg, sun_elev_deg, dynamic_sun, use_team_color, team_color,
 		turret_angle_deg, outline_mode, outline_color, yaw_snap_steps,
 		slice_shear_xy, squash_stretch, phase_lag_wave, phase_lag_amp, phase_lag_freq,
+		deform_shear_xy, deform_twist_z, deform_squash_z,
+		deform_wave_amp_xy, deform_wave_freq, deform_wave_phase, deform_wave_anchor_z,
+		curved_soft_ink, curved_soft_ink_strength, form_preserving_emissive,
 		current_clip, shading_bands, hue_shift_strength, palette_lock_override,
 		self_shadow_strength, _anim_time, _clip_time, _wave_time,
 		_ripple_active, _ripple_elapsed, _scatter_active, _scatter_time,
@@ -2857,8 +3124,9 @@ func _render_stack() -> void:
 	var sh_rgb_v := Vector3(shadow_color.r, shadow_color.g, shadow_color.b)
 	var restack_mul: float = restack_spacing * slice_spread * sq_s
 	var z_phys_step: float = world_dz_per_slice * restack_mul
-	var kin_pad_x: float = absf(slice_shear_xy.x) + wave_amp + (_ripple_amp if _ripple_active else 0.0)
-	var kin_pad_y: float = absf(slice_shear_xy.y) + wave_amp * 0.4 + (_ripple_amp if _ripple_active else 0.0)
+	var dsz_up: float = maxf(1.0, deform_squash_z)
+	var kin_pad_x: float = absf(slice_shear_xy.x) + wave_amp + (_ripple_amp if _ripple_active else 0.0) + absf(deform_shear_xy.x) + absf(deform_wave_amp_xy.x)
+	var kin_pad_y: float = absf(slice_shear_xy.y) + wave_amp * 0.4 + (_ripple_amp if _ripple_active else 0.0) + absf(deform_shear_xy.y) + absf(deform_wave_amp_xy.y)
 
 	if _shadow_group != null or _external_shadow_parent_rid.is_valid():
 		var batched_sh: bool = _external_shadow_parent_rid.is_valid()
@@ -2921,7 +3189,7 @@ func _render_stack() -> void:
 				var sh_pad_y_down: float = 0.0
 				if _terrain_binding_enabled and _terrain_conforming_shadows:
 					var safe_uws: float = maxf(0.05, _resolve_unit_world_scale())
-					var max_z_abs_p: float = maxf(absf(float(z0_e)), float(maxi(0, z1_e - 1)))
+					var max_z_abs_p: float = maxf(absf(float(z0_e)), float(maxi(0, z1_e - 1))) * dsz_up
 					var max_z_phys_p: float = max_z_abs_p * world_dz_per_slice * restack_mul
 					var max_drop: float = clampf(_unit_world_pos.z - _terrain_z_min_vox + 1.0, 0.0, 256.0)
 					var max_rise: float = minf(maxf(0.0, _terrain_z_max_vox - _unit_world_pos.z + 1.0), max_z_phys_p * safe_uws + 1.5)
@@ -2948,7 +3216,8 @@ func _render_stack() -> void:
 					2.0,
 					sh_pad_x,
 					sh_pad_y_up,
-					sh_pad_y_down
+					sh_pad_y_down,
+					deform_squash_z
 				)
 				var sh_rect: Rect2 = bounds["shadow_rect"]
 				_sync_fast_part_uniforms(
@@ -3054,8 +3323,8 @@ func _render_stack() -> void:
 		var xy_pad_mul: float = maxf(1.0, sq_xy_mul)
 		var margin: int = 6
 		var half_w: int = int(ceilf(max_r * xy_pad_mul + out_kin_pad_x)) + margin
-		var down_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + maxf(0.0, float(-min_z)) * native_eff_step + out_kin_pad_y)) + margin
-		var stack_span: float = maxf(0.0, float(draw_max_z - 1) * native_eff_step) * maxf(1.0, sq_s) + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
+		var down_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + maxf(0.0, float(-min_z)) * native_eff_step * dsz_up + out_kin_pad_y)) + margin
+		var stack_span: float = maxf(0.0, float(draw_max_z - 1) * native_eff_step) * maxf(1.0, sq_s) * dsz_up + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
 		var up_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + stack_span + out_kin_pad_y)) + margin
 		_ensure_outline_pipeline(half_w * 2, up_h + down_h, half_w, up_h)
 		draw_scale = 1.0
@@ -3100,7 +3369,12 @@ func _render_stack() -> void:
 				k_x,
 				k_y,
 				kin_pad_x,
-				kin_pad_y
+				kin_pad_y,
+				2.0,
+				0.0,
+				0.0,
+				0.0,
+				deform_squash_z
 			)
 			var main_rect: Rect2 = bounds["main_rect"]
 			_sync_fast_part_uniforms(
@@ -3239,6 +3513,13 @@ func _sync_fast_part_uniforms(
 	fm.set_shader_parameter("ripple_freq", _ripple_freq)
 	fm.set_shader_parameter("ripple_elapsed", _ripple_elapsed)
 	fm.set_shader_parameter("ripple_duration", _ripple_duration)
+	fm.set_shader_parameter("deform_shear_xy", deform_shear_xy)
+	fm.set_shader_parameter("deform_twist_z", deform_twist_z)
+	fm.set_shader_parameter("deform_squash_z", maxf(0.05, deform_squash_z))
+	fm.set_shader_parameter("deform_wave_amp_xy", deform_wave_amp_xy)
+	fm.set_shader_parameter("deform_wave_freq", deform_wave_freq)
+	fm.set_shader_parameter("deform_wave_phase", deform_wave_phase)
+	fm.set_shader_parameter("deform_wave_anchor_z", deform_wave_anchor_z)
 	fm.set_shader_parameter("shadow_k", Vector2(k_x, k_y))
 	fm.set_shader_parameter("shadow_rgb", sh_rgb_v)
 	fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
@@ -3270,6 +3551,9 @@ func _sync_fast_part_uniforms(
 		fm.set_shader_parameter("palette_row_index", palette_row_index)
 		fm.set_shader_parameter("palette_row_count", _palette_row_count)
 		fm.set_shader_parameter("palette_row_cols", _palette_row_cols)
+		fm.set_shader_parameter("curved_soft_ink", curved_soft_ink)
+		fm.set_shader_parameter("curved_soft_ink_strength", curved_soft_ink_strength)
+		fm.set_shader_parameter("form_preserving_emissive", form_preserving_emissive)
 
 
 func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -> Dictionary:

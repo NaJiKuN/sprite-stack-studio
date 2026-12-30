@@ -76,6 +76,16 @@
         </select>
       </div>
       <div class="row">
+        <span>View Mode</span>
+        <select id="sel-view">
+          <option value="final" selected>Final</option>
+          <option value="sprite_stack">Sprite Stack</option>
+          <option value="normals">Normals</option>
+          <option value="volume_ao">Volume AO</option>
+          <option value="wipe">Diagonal Wipe</option>
+        </select>
+      </div>
+      <div class="row">
         <span>Pixel Scale</span>
         <select id="sel-scale">
           <option value="1">1× Native</option>
@@ -159,7 +169,7 @@
     const st = {
       camYaw: 0.35, elev: (42.8 * Math.PI) / 180, pixelScale: 2,
       dragging: false, autoOrbit: false, debugTint: true, slopeWave: false,
-      outlineMode: 1, oklab: false, inspectMode: 0, tod: "noon", volleyT: 0,
+      outlineMode: 1, oklab: false, inspectMode: 0, viewMode: "final", tod: "noon", volleyT: 0,
     };
 
     let lx = 0, ly = 0;
@@ -174,6 +184,7 @@
 
     document.getElementById("sel-tod").onchange = (e) => st.tod = e.target.value;
     document.getElementById("sel-inspect").onchange = (e) => st.inspectMode = Number(e.target.value);
+    document.getElementById("sel-view").onchange = (e) => st.viewMode = e.target.value;
     document.getElementById("sel-scale").onchange = (e) => st.pixelScale = Number(e.target.value);
     document.getElementById("btn-orbit").onclick = (e) => { st.autoOrbit = !st.autoOrbit; e.target.classList.toggle("on", st.autoOrbit); };
     document.getElementById("btn-tint").onclick = (e) => { st.debugTint = !st.debugTint; e.target.classList.toggle("on", st.debugTint); e.target.textContent = st.debugTint ? "Debug Tint: ON" : "Debug Tint: OFF"; };
@@ -233,6 +244,9 @@
           debugTint: st.debugTint,
           paletteLock: st.oklab,
           inspectMode: st.inspectMode,
+          viewMode: st.viewMode,
+          wipeOffset: st.viewMode === "wipe" ? ((simT * 0.08) % 1.0) : 0.0,
+          depthBuckets: true,
         },
         dtSec: dt,
       });

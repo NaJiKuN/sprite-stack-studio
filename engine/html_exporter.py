@@ -157,6 +157,19 @@ def _escape_script_close(js_src: str) -> str:
     return js_src.replace("</", "<\\/")
 
 
+def _normalize_view_mode(mode: str | None) -> str:
+    s = str(mode or "final").strip().lower().replace("-", "_")
+    if s in ("sprite_stack", "stack"):
+        return "sprite_stack"
+    if s in ("normals", "normal"):
+        return "normals"
+    if s in ("volume_ao", "ao"):
+        return "volume_ao"
+    if s in ("wipe", "diagonal_wipe"):
+        return "wipe"
+    return "final"
+
+
 def _encode_vsvox_canvas2d_payload(dec: dict[str, Any]) -> dict[str, Any]:
     """Composite a decoded `.vsvox` into compact palette-indexed Span-RLE frames for zero-WebGL Canvas2D."""
     raw_parts = list(dec.get("parts") or [])
@@ -335,9 +348,11 @@ def _export_vsvox_single_html_canvas2d(
     asset_id: str,
     viewer_title: str,
     turntable_steps: int = 48,
+    view_mode: str = "final",
 ) -> dict[str, Any]:
     """Generate an ultra-light, zero-GPU standalone `file://` HTML viewer using Canvas2D Span-RLE turntable caching."""
     steps = max(8, min(144, int(turntable_steps)))
+    init_view_mode = "sprite_stack" if _normalize_view_mode(view_mode) == "sprite_stack" else "final"
     payload = _encode_vsvox_canvas2d_payload(dec)
     safe_title = _html.escape(viewer_title, quote=True)
 
@@ -345,6 +360,7 @@ def _export_vsvox_single_html_canvas2d(
 const __VS_ASSET_ID = {json.dumps(asset_id)};
 const __VS_DATA = {json.dumps(payload, separators=(",", ":"))};
 const __VS_TURNTABLE_STEPS = {steps};
+const __VS_INITIAL_VIEW_MODE = {json.dumps(init_view_mode)};
 
 const MOODS = {{
   studio: {{ bg: "#151820", tint: [1.02, 1.01, 0.99], amb: [0.24, 0.25, 0.29], rim: [0.98, 0.96, 0.92], shadowAlpha: 0.34 }},
@@ -578,6 +594,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     clipTime: 0,
     paused: false,
     mood: "noon",
+    viewMode: __VS_INITIAL_VIEW_MODE,
     camYawRad: 0.785398,
     elevRad: (__VS_DATA.defaultElevDeg * Math.PI) / 180,
     pixelScale: 4,
@@ -694,6 +711,12 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
       renderOnce();
       return state.mood;
     }},
+    setViewMode(mode) {{
+      const s = String(mode || "final").trim().toLowerCase().replace(/-/g, "_");
+      state.viewMode = (s === "sprite_stack" || s === "stack") ? "sprite_stack" : "final";
+      renderOnce();
+      return state.viewMode;
+    }},
     setCursorLight(enabled, x, y, color, intensity) {{
       state.cursorLight = Boolean(enabled);
       if (Number.isFinite(x) && Number.isFinite(y)) {{
@@ -737,6 +760,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
         activeClip: state.activeClip,
         clipTime: Number(state.clipTime.toFixed(4)),
         mood: state.mood,
+        viewMode: state.viewMode,
         partCount: state.partCount,
         fps: Math.round(state.fps),
         cursorLight: state.cursorLight,
@@ -755,6 +779,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     if (msg.action === "setClip") window.VoxelViewer.setClip(msg.value);
     else if (msg.action === "seek") window.VoxelViewer.seek(msg.value);
     else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
+    else if (msg.action === "setViewMode") window.VoxelViewer.setViewMode(msg.value);
     else if (msg.action === "setCursorLight") window.VoxelViewer.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
@@ -892,11 +917,14 @@ def export_vsvox_single_html(
     *,
     mode: str = "webgl2",
     turntable_steps: int = 48,
+    view_mode: str = "final",
+    depth_buckets: bool = True,
 ) -> dict[str, Any]:
     """Bundle a `.vsvox` asset into one standalone `file://` HTML viewer (`webgl2` or zero-GPU `canvas2d`)."""
     mode_l = str(mode or "webgl2").strip().lower()
     if mode_l not in ("webgl2", "canvas2d"):
         raise ValueError(f"Unsupported HTML export mode '{mode}'. Expected 'webgl2' or 'canvas2d'.")
+    norm_view_mode = _normalize_view_mode(view_mode)
     vp = Path(vsvox_path).expanduser().resolve()
     if not vp.is_file():
         raise FileNotFoundError(f".vsvox file not found: {vp}")
@@ -915,6 +943,7 @@ def export_vsvox_single_html(
             asset_id=asset_id,
             viewer_title=viewer_title,
             turntable_steps=turntable_steps,
+            view_mode=norm_view_mode,
         )
 
     # 1. Extract the 10 required symbols from sprite_stack_runtime.js & strip `export ` on every chunk
@@ -949,6 +978,8 @@ const __VS_VSVOX_B64 = {json.dumps(vsvox_b64)};
 const __VS_SHADERS = {json.dumps(shader_map)};
 const __VS_DEFAULT_ELEV_DEG = {default_elev_deg:.4f};
 const __VS_CURSOR_LIGHT_Z = {light_z:.3f};
+const __VS_INITIAL_VIEW_MODE = {json.dumps(norm_view_mode)};
+const __VS_DEPTH_BUCKETS = {json.dumps(bool(depth_buckets))};
 
 const MOODS = {{
   studio: {{ sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, hueShiftStrength: 0.18, bloomStrength: 0.35, groundTheme: 0 }},
@@ -969,6 +1000,7 @@ function _decodeB64ToBytes(b64) {{
   const canvas = document.getElementById("vx-canvas");
   const clipSel = document.getElementById("vx-clip");
   const moodSel = document.getElementById("vx-mood");
+  const viewSel = document.getElementById("vx-view");
   const playBtn = document.getElementById("vx-play");
   const frameScrub = document.getElementById("vx-frame");
   const frameValEl = document.getElementById("vx-frame-v");
@@ -989,6 +1021,10 @@ function _decodeB64ToBytes(b64) {{
     dustPreview: false,
     dustPhase: 0,
     mood: "noon",
+    viewMode: __VS_INITIAL_VIEW_MODE,
+    stackGap: 0.38,
+    wipeOffset: 0.0,
+    depthBuckets: __VS_DEPTH_BUCKETS,
     camYawRad: 0.785398,
     elevRad: (__VS_DEFAULT_ELEV_DEG * Math.PI) / 180,
     pixelScale: 2,
@@ -1062,6 +1098,7 @@ function _decodeB64ToBytes(b64) {{
     clipSel.appendChild(opt);
   }}
   clipSel.value = state.activeClip;
+  if (viewSel) viewSel.value = state.viewMode;
   frameScrub.min = "0";
   frameScrub.max = String(Math.max(0, state.maxFrameCount - 1));
   frameScrub.value = "0";
@@ -1145,6 +1182,9 @@ function _decodeB64ToBytes(b64) {{
     const curFrame = computeActiveFrameIdx();
     frameScrub.value = String(curFrame);
     frameValEl.textContent = `${{curFrame}}/${{state.maxFrameCount}}`;
+    if (state.viewMode === "wipe" && !state.paused) {{
+      state.wipeOffset = (state.wipeOffset + stepDt * 0.08) % 1.0;
+    }}
 
     const pointLights = [];
     if (state.cursorLight) {{
@@ -1208,6 +1248,10 @@ function _decodeB64ToBytes(b64) {{
         outlineMode: 1,
         groundTheme: moodCfg.groundTheme,
         bloomStrength: moodCfg.bloomStrength,
+        viewMode: state.viewMode,
+        stackGap: state.stackGap,
+        wipeOffset: state.wipeOffset,
+        depthBuckets: state.depthBuckets,
       }},
       dtSec: stepDt,
     }});
@@ -1264,6 +1308,26 @@ function _decodeB64ToBytes(b64) {{
       renderOnce(0.016);
       return state.mood;
     }},
+    setViewMode(mode, opts) {{
+      const s = String(mode || "final").trim().toLowerCase().replace(/-/g, "_");
+      let norm = "final";
+      if (s === "sprite_stack" || s === "stack") norm = "sprite_stack";
+      else if (s === "normals" || s === "normal") norm = "normals";
+      else if (s === "volume_ao" || s === "ao") norm = "volume_ao";
+      else if (s === "wipe" || s === "diagonal_wipe") norm = "wipe";
+      state.viewMode = norm;
+      if (opts && typeof opts === "object") {{
+        if (Number.isFinite(Number(opts.stackGap))) {{
+          state.stackGap = Math.max(0, Math.min(0.75, Number(opts.stackGap)));
+        }}
+        if (Number.isFinite(Number(opts.wipeOffset))) {{
+          state.wipeOffset = Number(opts.wipeOffset);
+        }}
+      }}
+      if (viewSel) viewSel.value = state.viewMode;
+      renderOnce(0.016);
+      return state.viewMode;
+    }},
     setCursorLight(enabled, x, y, color, intensity) {{
       state.cursorLight = Boolean(enabled);
       if (Number.isFinite(x) && Number.isFinite(y)) {{
@@ -1291,6 +1355,7 @@ function _decodeB64ToBytes(b64) {{
       window.removeEventListener("message", onMessage);
       clipSel.removeEventListener("change", onClipChange);
       moodSel.removeEventListener("change", onMoodChange);
+      if (viewSel) viewSel.removeEventListener("change", onViewChange);
       playBtn.removeEventListener("click", onPlayClick);
       frameScrub.removeEventListener("input", onFrameInput);
       fireBtn.removeEventListener("click", onFireClick);
@@ -1314,6 +1379,7 @@ function _decodeB64ToBytes(b64) {{
         clipTime: Number(state.clipTime.toFixed(4)),
         paused: state.paused,
         mood: state.mood,
+        viewMode: state.viewMode,
         partCount: state.partCount,
         fps: Math.round(state.fps),
         cursorLight: state.cursorLight,
@@ -1332,6 +1398,7 @@ function _decodeB64ToBytes(b64) {{
     else if (msg.action === "triggerFire") window.VoxelViewer.triggerFire();
     else if (msg.action === "setDustPreview") window.VoxelViewer.setDustPreview(msg.value);
     else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
+    else if (msg.action === "setViewMode") window.VoxelViewer.setViewMode(msg.value, msg.opts);
     else if (msg.action === "setCursorLight") window.VoxelViewer.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
@@ -1339,6 +1406,7 @@ function _decodeB64ToBytes(b64) {{
   }};
   const onClipChange = (e) => window.VoxelViewer.setClip(e.target.value);
   const onMoodChange = (e) => window.VoxelViewer.setMood(e.target.value);
+  const onViewChange = (e) => window.VoxelViewer.setViewMode(e.target.value);
   const onPlayClick = () => window.VoxelViewer.setPlaying(state.paused);
   const onFrameInput = (e) => {{
     const fv = Math.max(0, Math.min(state.maxFrameCount - 1, Math.round(Number(e.target.value) || 0)));
@@ -1422,6 +1490,7 @@ function _decodeB64ToBytes(b64) {{
   window.addEventListener("message", onMessage);
   clipSel.addEventListener("change", onClipChange);
   moodSel.addEventListener("change", onMoodChange);
+  if (viewSel) viewSel.addEventListener("change", onViewChange);
   playBtn.addEventListener("click", onPlayClick);
   frameScrub.addEventListener("input", onFrameInput);
   fireBtn.addEventListener("click", onFireClick);
@@ -1504,6 +1573,13 @@ function _decodeB64ToBytes(b64) {{
       <button id="vx-play">Pause</button>
       <label>Clip <select id="vx-clip"></select></label>
       <label>Frame <input id="vx-frame" type="range" min="0" max="0" step="1" value="0" /> <span id="vx-frame-v">0/1</span></label>
+      <label>View <select id="vx-view">
+        <option value="final"{" selected" if norm_view_mode == "final" else ""}>Final</option>
+        <option value="sprite_stack"{" selected" if norm_view_mode == "sprite_stack" else ""}>Sprite Stack</option>
+        <option value="normals"{" selected" if norm_view_mode == "normals" else ""}>Normals</option>
+        <option value="volume_ao"{" selected" if norm_view_mode == "volume_ao" else ""}>Volume AO</option>
+        <option value="wipe"{" selected" if norm_view_mode == "wipe" else ""}>Diagonal Wipe</option>
+      </select></label>
       <label>Mood <select id="vx-mood">
         <option value="studio">Studio</option>
         <option value="noon" selected>Noon</option>
