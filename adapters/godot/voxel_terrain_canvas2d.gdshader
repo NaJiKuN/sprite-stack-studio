@@ -42,6 +42,15 @@ uniform int u_point_light_count = 0; // 0..16
 uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
 uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
 
+// v1.6.0 U3: Tactical layer (R8 FoW + 2-bit packed treads + vector rings)
+uniform sampler2D fow_tex : filter_nearest, repeat_disable;
+uniform sampler2D tread_tex : filter_nearest, repeat_disable;
+uniform bool fow_enabled = false;
+uniform bool tread_enabled = true;
+uniform int u_ring_count = 0;
+uniform vec4 u_ring_pos_rad_w[16]; // xy=world_xy, z=radius_vox, w=line_width_vox
+uniform vec4 u_ring_col_style[16]; // rgb=sRGB, a=alpha (negative for dashed, positive for solid)
+
 // Biome palette
 uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);          // Primary ground
 uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);          // Secondary ground
@@ -230,6 +239,47 @@ float sample_scorch_at(vec2 w) {
 	vec2 cmax = max(vec2(1.0), vec2(cdim - ivec2(1)));
 	ivec2 ic = clamp(ivec2(floor(uv * cmax + 0.5)), ivec2(0), max(ivec2(0), cdim - ivec2(1)));
 	return texelFetch(scorch_tex, ic, 0).r;
+}
+
+// v1.6.0 U3: 4-tap pre-split FoW sample (prevents false EXPLORED halo on 255 <-> 0 borders)
+vec2 sample_fow_presplit(vec2 w) {
+	vec2 uv = clamp((w - map_min_xy) / max(vec2(1.0), map_size_xy), vec2(0.0), vec2(1.0));
+	ivec2 fdim = max(ivec2(1), textureSize(fow_tex, 0));
+	ivec2 fmax = fdim - ivec2(1);
+	vec2 gf = uv * vec2(fmax);
+	ivec2 i0 = clamp(ivec2(floor(gf)), ivec2(0), fmax);
+	ivec2 i1 = clamp(i0 + ivec2(1, 1), ivec2(0), fmax);
+	vec2 fr = clamp(gf - vec2(i0), vec2(0.0), vec2(1.0));
+
+	float r00 = texelFetch(fow_tex, ivec2(i0.x, i0.y), 0).r;
+	float r10 = texelFetch(fow_tex, ivec2(i1.x, i0.y), 0).r;
+	float r01 = texelFetch(fow_tex, ivec2(i0.x, i1.y), 0).r;
+	float r11 = texelFetch(fow_tex, ivec2(i1.x, i1.y), 0).r;
+
+	float exp00 = step(0.25, r00);
+	float exp10 = step(0.25, r10);
+	float exp01 = step(0.25, r01);
+	float exp11 = step(0.25, r11);
+	float vis00 = step(0.75, r00);
+	float vis10 = step(0.75, r10);
+	float vis01 = step(0.75, r01);
+	float vis11 = step(0.75, r11);
+
+	float exp_f = mix(mix(exp00, exp10, fr.x), mix(exp01, exp11, fr.x), fr.y);
+	float vis_f = mix(mix(vis00, vis10, fr.x), mix(vis01, vis11, fr.x), fr.y);
+	return vec2(exp_f, vis_f);
+}
+
+// v1.6.0 U3: Cell-centered, edge-clamped 2-bit packed tread unpack
+float sample_tread_at(vec2 w) {
+	vec2 uv = clamp((w - map_min_xy) / max(vec2(1.0), map_size_xy), vec2(0.0), vec2(1.0));
+	ivec2 tdim = textureSize(tread_tex, 0);
+	int tw = max(4, tdim.x * 4);
+	int th = max(1, tdim.y);
+	int tx = clamp(int(floor(uv.x * float(tw))), 0, tw - 1);
+	int ty = clamp(int(floor(uv.y * float(th))), 0, th - 1);
+	int b = int(round(texelFetch(tread_tex, ivec2(tx >> 2, ty), 0).r * 255.0));
+	return float((b >> ((tx & 3) * 2)) & 3) / 3.0;
 }
 
 void vertex() {
@@ -434,6 +484,15 @@ void fragment() {
 			}
 		}
 
+		// v1.6.0 U3: 2-bit packed vehicle/unit tread marks on soil/snow/sand only (skip water, cliffs & roads)
+		if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
+			float tread = sample_tread_at(hit_w);
+			if (tread > 0.01) {
+				vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
+				albedo = mix(albedo, tread_col, clamp(tread * 0.72, 0.0, 0.72));
+			}
+		}
+
 		// Scorch / crater darkening from scorch_tex
 		float scorch = sample_scorch_at(hit_w);
 		if (scorch > 0.01) {
@@ -492,11 +551,61 @@ void fragment() {
 		rgb = oklab_to_srgb(ok);
 	}
 
+	// v1.6.0 U3: Evaluate FoW before point lights so SHROUD/EXPLORED zero out dynamic light contribution
+	bool fow_is_vis = true;
+	bool fow_is_exp = true;
+	if (fow_enabled) {
+		vec2 fv = sample_fow_presplit(hit_w);
+		float d_fow = bayer4x4(art_ipx);
+		fow_is_vis = fv.y >= d_fow;
+		fow_is_exp = fv.x >= d_fow;
+	}
+
 	// v1.6.0 U1: Unified Dynamic Point Lights (after Oklab ΔL=0; NORMAL output below stays intact for PointLight2D)
-	if (u_point_light_count > 0) {
+	if (u_point_light_count > 0 && fow_is_vis) {
 		float pt_dither = (shading_bands > 1) ? bayer4x4(art_ipx) : 0.0;
 		vec3 pt_light = eval_unified_point_lights(vec3(hit_w, hit_z), n_w, shading_bands, pt_dither);
 		rgb += albedo * pt_light;
+	}
+
+	// v1.6.0 U3: FoW tint applied AFTER lighting & Oklab (SHROUD ~0.14x cool dark; EXPLORED ~0.52x cool blue-tinted)
+	if (fow_enabled) {
+		if (!fow_is_exp) {
+			rgb = rgb * vec3(0.11, 0.135, 0.175);
+		} else if (!fow_is_vis) {
+			rgb = rgb * vec3(0.44, 0.51, 0.61);
+		}
+	}
+
+	// v1.6.0 U3: Tactical vector rings at hit_w (0 B VRAM, +0 DC; hidden in SHROUD)
+	if (u_ring_count > 0 && fow_is_exp) {
+		int rcnt = clamp(u_ring_count, 0, 16);
+		for (int ri = 0; ri < 16; ri++) {
+			if (ri >= rcnt) {
+				break;
+			}
+			vec4 rpr = u_ring_pos_rad_w[ri];
+			vec4 rci = u_ring_col_style[ri];
+			float rad = rpr.z;
+			float lw = max(0.25, rpr.w);
+			float r_alpha = abs(rci.a);
+			if (rad <= 0.01 || r_alpha <= 0.001) {
+				continue;
+			}
+			vec2 rd = hit_w - rpr.xy;
+			float rdist = length(rd);
+			if (abs(rdist - rad) <= lw * 0.5) {
+				bool draw_px = true;
+				if (rci.a < 0.0) {
+					float ang = atan(rd.y, rd.x);
+					float segs = max(8.0, round(rad * 0.35));
+					draw_px = fract((ang / 6.2831853 + 0.5) * segs) < 0.55;
+				}
+				if (draw_px) {
+					rgb = mix(rgb, rci.rgb, clamp(r_alpha, 0.0, 1.0));
+				}
+			}
+		}
 	}
 
 	// Rotate world normal into camera-aligned Godot 4.4 canvas_item NORMAL space for PointLight2D.

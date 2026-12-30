@@ -845,6 +845,11 @@ def _build_install_sdk_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also install the cloneable RTS starter template (rts_template/ + starter .vsvox assets + project.godot if missing) into the parent game project root",
     )
+    p.add_argument(
+        "--with-2d-template",
+        action="store_true",
+        help="Also install the playable 2D-native starter template (template_2d/ + prebuilt Path A assets + rts_template/maps/*.vsmap.json + project.godot if missing) into the parent game project root",
+    )
     return p
 
 
@@ -912,46 +917,82 @@ def _run_install_sdk(argv: list[str]) -> int:
                 shutil.copy2(src_pa, path_a_dst_dir / fname)
                 copied.append(f"../sprite_stack_2d/{fname}")
 
-    if bool(getattr(args, "with_template", False)):
+    with_template = bool(getattr(args, "with_template", False))
+    with_2d_template = bool(getattr(args, "with_2d_template", False))
+    if with_template or with_2d_template:
         game_root = out_dir.parent.parent if out_dir.parent.name == "addons" else out_dir.parent
-        tpl_src = STUDIO_ROOT / "adapters" / "godot" / "rts_template"
-        tpl_dst = game_root / "rts_template"
-        if tpl_src.is_dir():
-            tpl_dst.mkdir(parents=True, exist_ok=True)
-            for tf in sorted(tpl_src.rglob("*")):
-                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn", ".json"}:
-                    rel_t = tf.relative_to(tpl_src)
-                    dst_t = tpl_dst / rel_t
+        repo_godot_dir = STUDIO_ROOT / "adapters" / "godot"
+        if with_template:
+            tpl_src = repo_godot_dir / "rts_template"
+            tpl_dst = game_root / "rts_template"
+            if tpl_src.is_dir():
+                tpl_dst.mkdir(parents=True, exist_ok=True)
+                for tf in sorted(tpl_src.rglob("*")):
+                    if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn", ".json"}:
+                        rel_t = tf.relative_to(tpl_src)
+                        dst_t = tpl_dst / rel_t
+                        dst_t.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(tf, dst_t)
+                        copied.append(f"../rts_template/{str(rel_t).replace(chr(92), '/')}")
+            assets_src = repo_godot_dir / "vertical_slice" / "assets"
+            assets_dst = game_root / "assets"
+            if assets_src.is_dir():
+                assets_dst.mkdir(parents=True, exist_ok=True)
+                for af in sorted(assets_src.iterdir()):
+                    if af.is_file() and (af.name.endswith(".vsvox") or af.name.endswith(".vsvox.json")):
+                        dst_a = assets_dst / af.name
+                        if args.clean or not dst_a.exists():
+                            shutil.copy2(af, dst_a)
+                            copied.append(f"../assets/{af.name}")
+                mm_src = assets_src / "match_manifests"
+                if mm_src.is_dir():
+                    mm_dst = assets_dst / "match_manifests"
+                    mm_dst.mkdir(parents=True, exist_ok=True)
+                    for mf in sorted(mm_src.glob("*.json")):
+                        if mf.is_file():
+                            dst_m = mm_dst / mf.name
+                            if args.clean or not dst_m.exists():
+                                shutil.copy2(mf, dst_m)
+                                copied.append(f"../assets/match_manifests/{mf.name}")
+        else:
+            maps_src = repo_godot_dir / "rts_template" / "maps"
+            if maps_src.is_dir():
+                maps_dst = game_root / "rts_template" / "maps"
+                if args.clean and maps_dst.exists():
+                    shutil.rmtree(maps_dst)
+                maps_dst.mkdir(parents=True, exist_ok=True)
+                for mf in sorted(maps_src.glob("*.vsmap.json")):
+                    if mf.is_file():
+                        shutil.copy2(mf, maps_dst / mf.name)
+                        copied.append(f"../rts_template/maps/{mf.name}")
+
+        tpl2d_src = repo_godot_dir / "template_2d"
+        if tpl2d_src.is_dir():
+            tpl2d_dst = game_root / "template_2d"
+            if args.clean and tpl2d_dst.exists():
+                shutil.rmtree(tpl2d_dst)
+            tpl2d_dst.mkdir(parents=True, exist_ok=True)
+            for tf in sorted(tpl2d_src.rglob("*")):
+                if tf.is_file() and tf.suffix.lower() in {".gd", ".tscn", ".json", ".png"}:
+                    rel_t = tf.relative_to(tpl2d_src)
+                    dst_t = tpl2d_dst / rel_t
                     dst_t.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(tf, dst_t)
-                    copied.append(f"../rts_template/{str(rel_t).replace(chr(92), '/')}")
-        assets_src = STUDIO_ROOT / "adapters" / "godot" / "vertical_slice" / "assets"
-        assets_dst = game_root / "assets"
-        if assets_src.is_dir():
-            assets_dst.mkdir(parents=True, exist_ok=True)
-            for af in sorted(assets_src.iterdir()):
-                if af.is_file() and (af.name.endswith(".vsvox") or af.name.endswith(".vsvox.json")):
-                    dst_a = assets_dst / af.name
-                    if args.clean or not dst_a.exists():
-                        shutil.copy2(af, dst_a)
-                        copied.append(f"../assets/{af.name}")
-            mm_src = assets_src / "match_manifests"
-            if mm_src.is_dir():
-                mm_dst = assets_dst / "match_manifests"
-                mm_dst.mkdir(parents=True, exist_ok=True)
-                for mf in sorted(mm_src.glob("*.json")):
-                    if mf.is_file():
-                        dst_m = mm_dst / mf.name
-                        if args.clean or not dst_m.exists():
-                            shutil.copy2(mf, dst_m)
-                            copied.append(f"../assets/match_manifests/{mf.name}")
+                    copied.append(f"../template_2d/{str(rel_t).replace(chr(92), '/')}")
+
         proj_file = game_root / "project.godot"
         if not proj_file.exists():
+            cfg_name = "VoxelStackRTS" if with_template else "VoxelStack2D"
+            main_scene = (
+                "res://rts_template/RtsStarterScene.tscn"
+                if with_template
+                else "res://template_2d/Game2DStarterScene.tscn"
+            )
             proj_file.write_text(
                 'config_version=5\n\n'
                 '[application]\n'
-                'config/name="VoxelStackRTS"\n'
-                'run/main_scene="res://rts_template/RtsStarterScene.tscn"\n\n'
+                f'config/name="{cfg_name}"\n'
+                f'run/main_scene="{main_scene}"\n\n'
                 '[rendering]\n'
                 'renderer/rendering_method="forward_plus"\n'
                 'textures/canvas_textures/default_texture_filter=0\n'
@@ -2685,7 +2726,7 @@ def main(argv: list[str] | None = None) -> int:
         "  doc-route   <topic|--list> [--schema-json]\n"
         "  import-vox  <file.vox|dir> --out <dir> [--preset armor] [--format vsvox|dual]\n"
         "  import-3d   <bundle_dir>   --out <dir> [--preset armor] [--slices 36]\n"
-        "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template]\n"
+        "  install-sdk --out <game_dir>/addons/voxel_path_b [--clean] [--with-template] [--with-2d-template]\n"
         "  generate-map --biome <biome> --players <2..8> --out <file.vsmap.json>\n"
         "  validate-map <file.vsmap.json>\n"
         "  build-roster <manifest.json> [--out <dir>] [--force] [--json]\n"
