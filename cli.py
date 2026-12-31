@@ -1893,6 +1893,9 @@ def _build_export_spritesheet_parser() -> argparse.ArgumentParser:
     p.add_argument("--maps", type=str, default="", help="Comma-separated companion maps (normal,emissive,depth)")
     p.add_argument("--godot-res-dir", type=str, default="", help="Optional Godot res:// directory prefix for .tres ext_resource paths")
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    p.add_argument("--fps", type=int, default=12, help="Frames per second for vsvfx/1 VFX spritesheets (default: 12)")
+    p.add_argument("--cell-size", type=int, default=64, help="Square frame cell size in px for vsvfx/1 VFX spritesheets (default: 64)")
+    p.add_argument("--frames", type=int, default=0, help="Explicit frame count override for vsvfx/1 VFX spritesheets (0 = auto from fps)")
     p.add_argument(
         "--aseprite-json",
         action=argparse.BooleanOptionalAction,
@@ -1914,6 +1917,34 @@ def _run_export_spritesheet(argv: list[str]) -> int:
     maps_list = [m.strip().lower() for m in str(args.maps or "").split(",") if m.strip()]
     t0 = time.perf_counter()
     try:
+        if vp.suffix.lower() == ".json":
+            from engine import vfx_tree as engine_vfx
+
+            spec = json.loads(vp.read_text(encoding="utf-8"))
+            if not isinstance(spec, dict) or spec.get("schema") != engine_vfx.VFX_SCHEMA:
+                raise ValueError(
+                    f"JSON input must be a {engine_vfx.VFX_SCHEMA!r} spec object"
+                )
+            compiled_vfx, vfx_rep = engine_vfx.compile_vfx_tree(spec)
+            if not vfx_rep.get("ok", False) or compiled_vfx is None:
+                err_txt = "; ".join(vfx_rep.get("errors") or ["invalid vsvfx/1 spec"])
+                raise ValueError(err_txt)
+            meta = engine_vfx.export_vfx_spritesheet(
+                compiled_vfx,
+                args.out,
+                asset_id=args.asset_id,
+                fps=int(args.fps),
+                cell_px=int(args.cell_size),
+                num_frames=int(args.frames),
+                emit_aseprite_json=bool(args.aseprite_json),
+            )
+            ms = (time.perf_counter() - t0) * 1000.0
+            n_fr = len(meta["animations"]["default"]["frames"])
+            print(
+                f"[export-spritesheet] {vp.name} -> {Path(args.out).resolve() / meta['sheet_file']} "
+                f"({meta['sheet_size'][0]}x{meta['sheet_size'][1]}, {n_fr} frames, {ms:.1f} ms)"
+            )
+            return 0
         meta = engine_sheet.export_vsvox_spritesheet(
             vp,
             args.out,
@@ -2345,6 +2376,8 @@ def _run_author_check(argv: list[str]) -> int:
         action="store_true",
         help="Compare against cached renders in --out/.look_round_cache and write changes_strip.png for changed angles only",
     )
+    parser.add_argument("--vfx-frames", type=int, default=4, help="Number of frames in vsvfx/1 contact strip (4..16, default: 4)")
+    parser.add_argument("--gif", action="store_true", help="Also render animated pure-Pillow GIF preview for vsvfx/1 specs")
     args = parser.parse_args(argv)
 
     src = Path(args.source).expanduser().resolve()
@@ -2413,13 +2446,31 @@ def _run_author_check(argv: list[str]) -> int:
                     compiled_path = out_dir / f"{aid}.vsvfx.compiled.json"
                     report_path = out_dir / f"{aid}_vfx_report.json"
                     strip_path = out_dir / f"{aid}_vfx_strip.png"
+                    vqa = engine_vfx.audit_vfx_visual_qa(compiled_vfx)
+                    vfx_rep_out = dict(vfx_rep)
+                    vfx_rep_out["visual_qa"] = vqa
                     compiled_path.write_text(json.dumps(compiled_vfx, indent=2), encoding="utf-8")
-                    report_path.write_text(json.dumps(vfx_rep, indent=2), encoding="utf-8")
-                    strip_res = engine_vfx.render_vfx_contact_strip(compiled_vfx, strip_path)
+                    report_path.write_text(json.dumps(vfx_rep_out, indent=2), encoding="utf-8")
+                    n_strip = max(4, min(16, int(args.vfx_frames)))
+                    strip_res = engine_vfx.render_vfx_contact_strip(
+                        compiled_vfx, strip_path, num_frames=n_strip
+                    )
                     budget = vfx_rep.get("budget") or compiled_vfx.get("budget") or {}
                     vfx_out["compiled"] = str(compiled_path)
                     vfx_out["report"] = str(report_path)
                     vfx_out["strip"] = str(strip_res.get("strip_path") or strip_path)
+                    vfx_out["visual_qa"] = {
+                        "ok": bool(vqa.get("ok", False)),
+                        "clip_ok": bool(vqa.get("clip_ok", False)),
+                        "climax_nonempty_ok": bool(vqa.get("climax_nonempty_ok", False)),
+                        "end_empty_ok": vqa.get("end_empty_ok"),
+                        "loop_seam_ok": vqa.get("loop_seam_ok"),
+                        "loop_seam_ratio": float(vqa.get("loop_seam_ratio", 0.0)),
+                    }
+                    if bool(args.gif):
+                        gif_path = out_dir / f"{aid}_vfx.gif"
+                        gif_res = engine_vfx.render_vfx_gif(compiled_vfx, gif_path)
+                        vfx_out["gif"] = str(gif_res.get("gif_path") or gif_path)
                     vfx_out["vram_bytes"] = int(budget.get("vram_bytes", 0))
                     vfx_out["extra_dc"] = int(budget.get("extra_dc", 0))
                 _emit_author_check_json(vfx_out)

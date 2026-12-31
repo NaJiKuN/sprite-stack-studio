@@ -47,7 +47,7 @@ EXPECTED_MOODS: dict[str, dict[str, int | float]] = {
     "cyber-night": {"hueShiftStrength": 0.42, "bloomStrength": 0.85, "groundTheme": 3},
 }
 
-EXPECTED_V283_FILES: tuple[str, ...] = (
+EXPECTED_V284_FILES: tuple[str, ...] = (
     "sw.js",
     "index.html",
     "app.js",
@@ -657,8 +657,8 @@ export class VoxelGLRenderer {
             )
 
             rewritten = (
-                src.replace('"/runtime/vsvox_loader.js?v=283"', '"./vsvox_loader_stub.mjs"')
-                .replace('"/runtime/voxel_gl_runtime.js?v=283"', '"./voxel_gl_runtime_stub.mjs"')
+                src.replace('"/runtime/vsvox_loader.js?v=284"', '"./vsvox_loader_stub.mjs"')
+                .replace('"/runtime/voxel_gl_runtime.js?v=284"', '"./voxel_gl_runtime_stub.mjs"')
             )
             self.assertIn("./vsvox_loader_stub.mjs", rewritten)
             self.assertIn("./voxel_gl_runtime_stub.mjs", rewritten)
@@ -888,7 +888,7 @@ console.log("VIEWER3D_GL_OK");
     def test_frontend_sw_v282_atomic_cache_consistency_and_asgi_200(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v283";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v284";', sw_text)
 
         frontend_dir = ROOT / "frontend"
         stale_hits: list[str] = []
@@ -900,10 +900,10 @@ console.log("VIEWER3D_GL_OK");
                 stale_hits.append(str(path.relative_to(ROOT)))
         self.assertEqual(stale_hits, [], f"Found stale v278 references in: {stale_hits}")
 
-        for rel in EXPECTED_V283_FILES:
+        for rel in EXPECTED_V284_FILES:
             fpath = frontend_dir / rel
             self.assertTrue(fpath.is_file(), f"Missing expected frontend file: {fpath}")
-            self.assertIn("?v=283", fpath.read_text(encoding="utf-8"), f"Expected ?v=283 in frontend/{rel}")
+            self.assertIn("?v=284", fpath.read_text(encoding="utf-8"), f"Expected ?v=284 in frontend/{rel}")
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")

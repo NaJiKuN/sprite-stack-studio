@@ -1187,6 +1187,11 @@ var _shadow_root_rid: RID
 var _reflection_root_rid: RID
 var _fx_rid: RID = RID()
 var _fx_under_rid: RID = RID()
+var _fx_glow_rid: RID = RID()
+var _fx_under_glow_rid: RID = RID()
+var _fx_glow_mat: CanvasItemMaterial = null
+var _next_vfx_instance_id: int = 1
+const MAX_BAYER_RECTS_PER_UNIT: int = 2048
 var _oval_shadow_rid: RID
 var _slice_rids: Array[RID] = []
 var _shadow_rids: Array[RID] = []
@@ -1268,6 +1273,15 @@ func _ready() -> void:
 
 func _exit_tree() -> void:
 	_unregister_rotor_terrain_sources()
+	if _fx_glow_rid.is_valid():
+		RenderingServer.canvas_item_set_material(_fx_glow_rid, RID())
+		RenderingServer.free_rid(_fx_glow_rid)
+		_fx_glow_rid = RID()
+	if _fx_under_glow_rid.is_valid():
+		RenderingServer.canvas_item_set_material(_fx_under_glow_rid, RID())
+		RenderingServer.free_rid(_fx_under_glow_rid)
+		_fx_under_glow_rid = RID()
+	_fx_glow_mat = null
 	if _fx_rid.is_valid():
 		RenderingServer.free_rid(_fx_rid)
 		_fx_rid = RID()
@@ -1320,7 +1334,10 @@ func _sync_process() -> void:
 func _process(delta: float) -> void:
 	var in_hitstop: bool = _hitstop_timer > 0.0
 	step_fx_and_hit_state(delta)
-	if in_hitstop:
+	var hitstop_started: bool = (not in_hitstop) and (_hitstop_timer > 0.0)
+	if hitstop_started:
+		_hitstop_timer = maxf(0.0, _hitstop_timer - maxf(0.0, _safe_finite_float(delta, 0.0)))
+	if in_hitstop or hitstop_started:
 		if _dirty and not _parts.is_empty():
 			_render_stack()
 		_sync_process()
@@ -1823,12 +1840,11 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 			elif is_inside_tree():
 				RenderingServer.canvas_item_set_parent(_reflection_root_rid, get_canvas_item())
 			RenderingServer.canvas_item_set_transform(_reflection_root_rid, Transform2D.IDENTITY)
-		if _fx_rid.is_valid() and is_inside_tree():
-			RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
-			RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
-			RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
+		_configure_fx_over_rids()
 		if _fx_under_rid.is_valid() and is_inside_tree():
 			_configure_fx_under_rid()
+		if _fx_under_glow_rid.is_valid() and is_inside_tree():
+			_configure_fx_under_glow_rid()
 		_mark_dirty()
 		return
 
@@ -1849,18 +1865,16 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 		RenderingServer.canvas_item_set_parent(_stack_root_rid, get_canvas_item())
 		RenderingServer.canvas_item_set_transform(_stack_root_rid, Transform2D.IDENTITY)
 		RenderingServer.canvas_item_set_visible(_stack_root_rid, true)
-	if _fx_rid.is_valid() and is_inside_tree():
-		RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
-		RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
-		RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
-
 	_external_outline_parent_rid = RID()
 	_external_shadow_parent_rid = RID()
 	_external_reflection_parent_rid = RID()
 	_external_eff_scale = 1.0
 	_has_pose_sig = false
+	_configure_fx_over_rids()
 	if _fx_under_rid.is_valid() and is_inside_tree():
 		_configure_fx_under_rid()
+	if _fx_under_glow_rid.is_valid() and is_inside_tree():
+		_configure_fx_under_glow_rid()
 
 	var enc_xray_detach: bool = outline_mode > 0
 	for p in _parts:
@@ -1901,6 +1915,15 @@ func _free_render_rids() -> void:
 	if _stack_root_rid.is_valid():
 		RenderingServer.free_rid(_stack_root_rid)
 		_stack_root_rid = RID()
+	if _fx_glow_rid.is_valid():
+		RenderingServer.canvas_item_set_material(_fx_glow_rid, RID())
+		RenderingServer.free_rid(_fx_glow_rid)
+		_fx_glow_rid = RID()
+	if _fx_under_glow_rid.is_valid():
+		RenderingServer.canvas_item_set_material(_fx_under_glow_rid, RID())
+		RenderingServer.free_rid(_fx_under_glow_rid)
+		_fx_under_glow_rid = RID()
+	_fx_glow_mat = null
 	if _fx_rid.is_valid():
 		RenderingServer.free_rid(_fx_rid)
 		_fx_rid = RID()
@@ -2988,6 +3011,29 @@ func apply_velocity_tilt(
 		_sync_process()
 
 
+func _ensure_fx_glow_mat() -> CanvasItemMaterial:
+	if _fx_glow_mat == null:
+		_fx_glow_mat = CanvasItemMaterial.new()
+		_fx_glow_mat.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+	return _fx_glow_mat
+
+
+func _configure_fx_over_rids() -> void:
+	if not is_inside_tree():
+		return
+	var over_z: int = (1 - z_index) if _external_outline_parent_rid.is_valid() else 1
+	if _fx_rid.is_valid():
+		RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
+		RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
+		RenderingServer.canvas_item_set_z_index(_fx_rid, over_z)
+		RenderingServer.canvas_item_set_draw_index(_fx_rid, 0)
+	if _fx_glow_rid.is_valid():
+		RenderingServer.canvas_item_set_parent(_fx_glow_rid, get_canvas_item())
+		RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_glow_rid, true)
+		RenderingServer.canvas_item_set_z_index(_fx_glow_rid, over_z)
+		RenderingServer.canvas_item_set_draw_index(_fx_glow_rid, -10)
+
+
 func _configure_fx_under_rid() -> void:
 	if not _fx_under_rid.is_valid() or not is_inside_tree():
 		return
@@ -2996,6 +3042,16 @@ func _configure_fx_under_rid() -> void:
 	RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_under_rid, true)
 	RenderingServer.canvas_item_set_z_index(_fx_under_rid, under_z)
 	RenderingServer.canvas_item_set_draw_index(_fx_under_rid, 100)
+
+
+func _configure_fx_under_glow_rid() -> void:
+	if not _fx_under_glow_rid.is_valid() or not is_inside_tree():
+		return
+	var under_z: int = (-1 - z_index) if _external_outline_parent_rid.is_valid() else -1
+	RenderingServer.canvas_item_set_parent(_fx_under_glow_rid, get_canvas_item())
+	RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_under_glow_rid, true)
+	RenderingServer.canvas_item_set_z_index(_fx_under_glow_rid, under_z)
+	RenderingServer.canvas_item_set_draw_index(_fx_under_glow_rid, 90)
 
 
 func _ensure_fx_under_rid() -> void:
@@ -3010,6 +3066,32 @@ func _ensure_fx_under_rid() -> void:
 	_configure_fx_under_rid()
 
 
+func _ensure_fx_under_glow_rid() -> void:
+	if not is_inside_tree():
+		return
+	if not _fx_under_glow_rid.is_valid():
+		_fx_under_glow_rid = RenderingServer.canvas_item_create()
+		RenderingServer.canvas_item_set_default_texture_filter(
+			_fx_under_glow_rid,
+			RenderingServer.CANVAS_ITEM_TEXTURE_FILTER_NEAREST
+		)
+		RenderingServer.canvas_item_set_material(_fx_under_glow_rid, _ensure_fx_glow_mat().get_rid())
+	_configure_fx_under_glow_rid()
+
+
+func _ensure_fx_glow_rid() -> void:
+	if not is_inside_tree():
+		return
+	if not _fx_glow_rid.is_valid():
+		_fx_glow_rid = RenderingServer.canvas_item_create()
+		RenderingServer.canvas_item_set_default_texture_filter(
+			_fx_glow_rid,
+			RenderingServer.CANVAS_ITEM_TEXTURE_FILTER_NEAREST
+		)
+		RenderingServer.canvas_item_set_material(_fx_glow_rid, _ensure_fx_glow_mat().get_rid())
+	_configure_fx_over_rids()
+
+
 func _ensure_fx_rid() -> void:
 	if not is_inside_tree():
 		return
@@ -3021,12 +3103,12 @@ func _ensure_fx_rid() -> void:
 		)
 	# Always parent directly to get_canvas_item() (never _external_outline_parent_rid /
 	# _external_shadow_parent_rid) so FX never pollute [8..255] alpha unit-ID encoding,
-	# and z_index=1 keeps FX strictly above SpriteStackBatch2D._BatchOutlineSprite.
-	RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
-	RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
-	RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
+	# and over_z keeps FX strictly above SpriteStackBatch2D._BatchOutlineSprite.
+	_configure_fx_over_rids()
 	if _fx_under_rid.is_valid():
 		_configure_fx_under_rid()
+	if _fx_under_glow_rid.is_valid():
+		_configure_fx_under_glow_rid()
 
 
 func emit_dust_puff(
@@ -3247,8 +3329,13 @@ func trigger_hit_flash(duration_sec: float = 0.08, color: Color = Color(1.0, 0.9
 		_mark_dirty()
 		_sync_process()
 		return
-	_hit_flash_duration = maxf(0.001, dur)
-	_hit_flash_timer = _hit_flash_duration
+	if _hit_flash_timer > 0.0:
+		var eff_dur: float = maxf(_hit_flash_timer, dur)
+		_hit_flash_duration = maxf(_hit_flash_duration, eff_dur)
+		_hit_flash_timer = eff_dur
+	else:
+		_hit_flash_duration = maxf(0.001, dur)
+		_hit_flash_timer = _hit_flash_duration
 	_hit_flash_amount = 1.0
 	_hit_flash_rgb = Vector3(
 		clampf(_safe_finite_float(color.r, 1.0), 0.0, 1.0),
@@ -3289,6 +3376,12 @@ func clear_fx() -> void:
 	_vfx_instances.clear()
 	_dust_fx_cooldown = 0.0
 	_rotor_blur_alpha = 0.0
+	if _fx_glow_rid.is_valid():
+		RenderingServer.canvas_item_clear(_fx_glow_rid)
+		RenderingServer.canvas_item_set_visible(_fx_glow_rid, false)
+	if _fx_under_glow_rid.is_valid():
+		RenderingServer.canvas_item_clear(_fx_under_glow_rid)
+		RenderingServer.canvas_item_set_visible(_fx_under_glow_rid, false)
 	if _fx_rid.is_valid():
 		RenderingServer.canvas_item_clear(_fx_rid)
 		RenderingServer.canvas_item_set_visible(_fx_rid, false)
@@ -3439,21 +3532,22 @@ func _dispatch_vfx_events(events: Array, entry: Dictionary) -> void:
 					_safe_finite_float(ev.get("intensity", 1.65), 1.65),
 					_safe_finite_float(ev.get("duration_s", 0.2), 0.2)
 				)
-		elif kind == "game_feel":
-			if apply_self:
-				var fl_s: float = _safe_finite_float(ev.get("hit_flash_s", 0.0), 0.0)
-				if fl_s > 0.0:
-					var fl_col: Color = ev.get("hit_flash_color", Color(1.0, 0.97, 0.90, 1.0)) as Color if ev.get("hit_flash_color") is Color else Color(1.0, 0.97, 0.90, 1.0)
-					trigger_hit_flash(fl_s, fl_col)
-				var hs_s: float = _safe_finite_float(ev.get("hitstop_s", 0.0), 0.0)
-				if hs_s > 0.0:
-					trigger_hitstop(hs_s)
-			var kick_px: float = _safe_finite_float(ev.get("camera_kick_px", 0.0), 0.0)
-			if cam != null and is_instance_valid(cam) and cam.has_method("add_trauma_kick") and kick_px > 0.0:
-				var kick_dir := Vector2(cos(yaw_r), sin(yaw_r))
-				if kick_dir.length_squared() <= 1e-6:
-					kick_dir = Vector2.RIGHT
-				cam.call("add_trauma_kick", kick_dir, kick_px, _safe_finite_float(ev.get("camera_kick_s", 0.16), 0.16))
+		elif kind == "game_feel" or kind == "act_hit":
+			if not fow_blocked:
+				if apply_self:
+					var fl_s: float = _safe_finite_float(ev.get("hit_flash_s", 0.0), 0.0)
+					if fl_s > 0.0:
+						var fl_col: Color = ev.get("hit_flash_color", Color(1.0, 0.97, 0.90, 1.0)) as Color if ev.get("hit_flash_color") is Color else Color(1.0, 0.97, 0.90, 1.0)
+						trigger_hit_flash(fl_s, fl_col)
+					var hs_s: float = _safe_finite_float(ev.get("hitstop_s", 0.0), 0.0)
+					if hs_s > 0.0:
+						trigger_hitstop(hs_s)
+				var kick_px: float = _safe_finite_float(ev.get("camera_kick_px", 0.0), 0.0)
+				if cam != null and is_instance_valid(cam) and cam.has_method("add_trauma_kick") and kick_px > 0.0:
+					var kick_dir := Vector2(cos(yaw_r), sin(yaw_r))
+					if kick_dir.length_squared() <= 1e-6:
+						kick_dir = Vector2.RIGHT
+					cam.call("add_trauma_kick", kick_dir, kick_px, _safe_finite_float(ev.get("camera_kick_s", 0.16), 0.16))
 
 
 func play_vfx_tree(
@@ -3535,7 +3629,10 @@ func play_vfx_tree(
 		safe_yaw,
 		origin_ground_art
 	)
+	var inst_id: int = _next_vfx_instance_id
+	_next_vfx_instance_id += 1
 	var entry: Dictionary = {
+		"id": inst_id,
 		"inst": inst,
 		"fx_world_xy": fx_world_xy,
 		"light_z": light_z,
@@ -3563,36 +3660,226 @@ func play_vfx_tree(
 		"events_fired": evs.size(),
 		"origin_over_art": origin_over_art,
 		"origin_ground_art": origin_ground_art,
+		"instance_id": inst_id,
+		"loop": bool(inst.call("is_looping")),
 	}
 
 
-func _draw_vfx_primitive(rid: RID, prim: Dictionary, ps: float) -> void:
+func stop_vfx_tree(instance_id: int = -1, fade_out_s: float = -1.0) -> int:
+	var stopped: int = 0
+	for i in range(_vfx_instances.size() - 1, -1, -1):
+		var entry: Dictionary = _vfx_instances[i]
+		var eid: int = int(entry.get("id", -1))
+		if instance_id >= 0 and eid != instance_id:
+			continue
+		var inst: RefCounted = entry.get("inst", null) as RefCounted
+		if inst == null:
+			_vfx_instances.remove_at(i)
+			continue
+		inst.call("stop", fade_out_s)
+		stopped += 1
+		if bool(inst.call("is_finished")):
+			_vfx_instances.remove_at(i)
+	_render_fx_specks()
+	_sync_process()
+	return stopped
+
+
+func _draw_bayer_rect_cells(
+	rid: RID,
+	x0: int,
+	y0: int,
+	w: int,
+	h: int,
+	alpha: float,
+	col: Color,
+	ps: float,
+	bayer_budget_ref: Array[int]
+) -> void:
+	if w <= 0 or h <= 0:
+		return
+	var rem: int = MAX_BAYER_RECTS_PER_UNIT - bayer_budget_ref[0]
+	if rem <= 0:
+		if _VfxLib.bayer4_keep(x0, y0, alpha):
+			RenderingServer.canvas_item_add_rect(rid, Rect2(float(x0) * ps, float(y0) * ps, float(w) * ps, float(h) * ps), col)
+			bayer_budget_ref[0] += 1
+		return
+	var step: int = 1
+	if w * h > rem:
+		step = 2
+		if ((w + 1) / 2) * ((h + 1) / 2) > rem:
+			step = 4
+	var y_end: int = y0 + h
+	var x_end: int = x0 + w
+	var y: int = y0
+	while y < y_end:
+		var ch: int = mini(step, y_end - y)
+		var x: int = x0
+		while x < x_end:
+			var cw: int = mini(step, x_end - x)
+			if _VfxLib.bayer4_keep(x, y, alpha):
+				RenderingServer.canvas_item_add_rect(rid, Rect2(float(x) * ps, float(y) * ps, float(cw) * ps, float(ch) * ps), col)
+				bayer_budget_ref[0] += 1
+			x += step
+		y += step
+
+
+func _draw_bayer_rect_outline(
+	rid: RID,
+	x0: int,
+	y0: int,
+	w: int,
+	h: int,
+	alpha: float,
+	out_c: Color,
+	ps: float,
+	bayer_budget_ref: Array[int]
+) -> void:
+	# Strictly exterior 1-art-px border around [x0..x0+w-1] x [y0..y0+h-1] (4 outer edges)
+	# gated by Bayer4 so interior checkerboard holes remain 100% transparent.
+	if w <= 0 or h <= 0:
+		return
+	_draw_bayer_rect_cells(rid, x0 - 1, y0 - 1, w + 2, 1, alpha, out_c, ps, bayer_budget_ref)
+	_draw_bayer_rect_cells(rid, x0 - 1, y0 + h, w + 2, 1, alpha, out_c, ps, bayer_budget_ref)
+	_draw_bayer_rect_cells(rid, x0 - 1, y0, 1, h, alpha, out_c, ps, bayer_budget_ref)
+	_draw_bayer_rect_cells(rid, x0 + w, y0, 1, h, alpha, out_c, ps, bayer_budget_ref)
+
+
+func _draw_solid_rect_outline(rid: RID, x0: int, y0: int, w: int, h: int, out_c: Color, ps: float) -> void:
+	if w <= 0 or h <= 0:
+		return
+	RenderingServer.canvas_item_add_rect(rid, Rect2(float(x0 - 1) * ps, float(y0 - 1) * ps, float(w + 2) * ps, ps), out_c)
+	RenderingServer.canvas_item_add_rect(rid, Rect2(float(x0 - 1) * ps, float(y0 + h) * ps, float(w + 2) * ps, ps), out_c)
+	RenderingServer.canvas_item_add_rect(rid, Rect2(float(x0 - 1) * ps, float(y0) * ps, ps, float(h) * ps), out_c)
+	RenderingServer.canvas_item_add_rect(rid, Rect2(float(x0 + w) * ps, float(y0) * ps, ps, float(h) * ps), out_c)
+
+
+func _draw_vfx_glow_primitive(rid: RID, prim: Dictionary, ps: float) -> void:
+	var glow_k: float = clampf(float(prim.get("glow_k", 0.0)), 0.0, 1.5)
+	if glow_k <= 0.001:
+		return
+	var alpha: float = clampf(float(prim.get("alpha", 1.0)), 0.0, 1.0)
+	var g_alpha: float = clampf(glow_k * alpha, 0.0, 1.0)
+	if g_alpha <= 0.01:
+		return
 	var kind: String = str(prim.get("kind", "burst"))
+	var sz_i: int = maxi(1, int(prim.get("size", 1)))
+	var fade_mode: String = str(prim.get("fade_mode", "alpha"))
+	if fade_mode == "bayer4":
+		if alpha <= 0.5 / 16.0:
+			return
+		if sz_i == 1 and kind != "flash" and kind != "ring" and kind != "shockwave" and kind != "arc" and alpha < 15.5 / 16.0:
+			var pi: int = int(prim.get("speck_index", 0))
+			if not _VfxLib.bayer4_keep(pi & 3, (pi >> 2) & 3, alpha):
+				return
 	var cx: float = float(int(prim.get("x", 0)))
 	var cy: float = float(int(prim.get("y", 0)))
-	var sz: float = maxf(1.0, float(int(prim.get("size", 1))))
-	var rad: float = maxf(1.0, float(int(prim.get("radius", int(sz)))))
-	var alpha: float = clampf(float(prim.get("alpha", 1.0)), 0.0, 1.0)
-	if alpha <= 0.01:
-		return
+	var sz: float = float(sz_i)
+	var rad: float = maxf(1.0, float(int(prim.get("radius", sz_i))))
 	var base_c: Color = prim.get("color", Color.WHITE) as Color if prim.get("color") is Color else Color.WHITE
-	var col := Color(base_c.r, base_c.g, base_c.b, base_c.a * alpha)
-	var out_raw: Color = prim.get("outline", Color(0.0, 0.0, 0.0, 0.0)) as Color if prim.get("outline") is Color else Color(0.0, 0.0, 0.0, 0.0)
-	var has_out: bool = out_raw.a > 0.01
-	var out_c := Color(out_raw.r, out_raw.g, out_raw.b, clampf(out_raw.a * alpha, 0.0, 1.0))
-
+	var gc := Color(base_c.r, base_c.g, base_c.b, g_alpha)
 	if kind == "flash":
 		var r_art: float = maxf(1.0, roundf(rad))
 		var s_out: float = maxf(2.0, roundf(r_art * 1.15))
+		var pad: float = 3.0
+		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - r_art - pad) * ps, (cy - 2.0) * ps, (r_art * 2.0 + pad * 2.0) * ps, 4.0 * ps), gc)
+		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - 2.0) * ps, (cy - r_art - pad) * ps, 4.0 * ps, (r_art * 2.0 + pad * 2.0) * ps), gc)
+		var g_sz: float = s_out + 6.0
+		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - floorf(g_sz * 0.5)) * ps, (cy - floorf(g_sz * 0.5)) * ps, g_sz * ps, g_sz * ps), gc)
+	elif kind == "ring" or kind == "shockwave":
+		var r_sw: float = maxf(2.0, roundf(rad))
+		var segs: int = clampi(int(ceilf(r_sw * 1.8)), 16, 48)
+		var pad_r: float = 2.0
+		var g_sz_r: float = sz + pad_r * 2.0
+		for si in range(segs):
+			var sa: float = (TAU * float(si)) / float(segs)
+			var sx: float = cx + roundf(cos(sa) * r_sw)
+			var sy: float = cy + roundf(sin(sa) * r_sw * 0.70)
+			RenderingServer.canvas_item_add_rect(rid, Rect2((sx - pad_r) * ps, (sy - pad_r) * ps, g_sz_r * ps, g_sz_r * ps), gc)
+	elif kind == "arc":
+		var dir_a: float = float(prim.get("angle", 0.0))
+		var raw_sp: float = float(prim.get("spread", 1.05))
+		var sp_abs: float = maxf(0.15, absf(raw_sp))
+		var sp_sign: float = -1.0 if raw_sp < 0.0 else 1.0
+		var segs_a: int = clampi(int(ceilf(rad * sp_abs * 0.9)), 4, 18)
+		var pad_a: float = 2.0
+		var g_sz_a: float = sz + pad_a * 2.0
+		for si in range(segs_a):
+			var frac_a: float = (float(si) / maxf(1.0, float(segs_a - 1))) - 0.5
+			var aa: float = dir_a + frac_a * sp_abs * sp_sign
+			var ax: float = cx + roundf(cos(aa) * rad * 0.5)
+			var ay: float = cy + roundf(sin(aa) * rad * 0.35)
+			RenderingServer.canvas_item_add_rect(rid, Rect2((ax - pad_a) * ps, (ay - pad_a) * ps, g_sz_a * ps, g_sz_a * ps), gc)
+	else:
+		var pad_d: float = 2.0
+		var ox: float = cx - floorf(sz * 0.5) - pad_d
+		var oy: float = cy - floorf(sz * 0.5) - pad_d
+		RenderingServer.canvas_item_add_rect(rid, Rect2(ox * ps, oy * ps, (sz + pad_d * 2.0) * ps, (sz + pad_d * 2.0) * ps), gc)
+
+
+func _draw_vfx_primitive(rid: RID, prim: Dictionary, ps: float, bayer_budget_ref: Array[int]) -> void:
+	var kind: String = str(prim.get("kind", "burst"))
+	var cx: float = float(int(prim.get("x", 0)))
+	var cy: float = float(int(prim.get("y", 0)))
+	var sz_i: int = maxi(1, int(prim.get("size", 1)))
+	var sz: float = float(sz_i)
+	var rad: float = maxf(1.0, float(int(prim.get("radius", sz_i))))
+	var alpha: float = clampf(float(prim.get("alpha", 1.0)), 0.0, 1.0)
+	var fade_mode: String = str(prim.get("fade_mode", "alpha"))
+	var use_bayer: bool = false
+	var eff_alpha: float = alpha
+	if fade_mode == "bayer4":
+		if alpha <= 0.5 / 16.0:
+			return
+		if alpha >= 15.5 / 16.0:
+			eff_alpha = 1.0
+		else:
+			use_bayer = true
+			eff_alpha = 1.0
+	elif alpha <= 0.01:
+		return
+	var base_c: Color = prim.get("color", Color.WHITE) as Color if prim.get("color") is Color else Color.WHITE
+	var col := Color(base_c.r, base_c.g, base_c.b, base_c.a * eff_alpha)
+	var out_raw: Color = prim.get("outline", Color(0.0, 0.0, 0.0, 0.0)) as Color if prim.get("outline") is Color else Color(0.0, 0.0, 0.0, 0.0)
+	var has_out: bool = out_raw.a > 0.01
+	var out_c := Color(out_raw.r, out_raw.g, out_raw.b, clampf(out_raw.a * eff_alpha, 0.0, 1.0))
+
+	if kind == "flash":
+		var r_art: float = maxf(1.0, roundf(rad))
+		if use_bayer:
+			r_art = minf(r_art, 24.0)
+		var s_out: float = maxf(2.0, roundf(r_art * 1.15))
 		var s_in: float = maxf(1.0, roundf(r_art * 0.55))
-		if has_out:
-			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - r_art - 1.0) * ps, (cy - 1.5) * ps, (r_art * 2.0 + 2.0) * ps, 3.0 * ps), out_c)
-			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - 1.5) * ps, (cy - r_art - 1.0) * ps, 3.0 * ps, (r_art * 2.0 + 2.0) * ps), out_c)
-		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - r_art) * ps, (cy - 0.5) * ps, (r_art * 2.0) * ps, ps), col)
-		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - 0.5) * ps, (cy - r_art) * ps, ps, (r_art * 2.0) * ps), col)
-		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - floorf(s_out * 0.5)) * ps, (cy - floorf(s_out * 0.5)) * ps, s_out * ps, s_out * ps), col)
-		var core_c := Color(1.0, 0.99, 0.92, clampf(alpha * 1.2, 0.0, 1.0))
-		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - floorf(s_in * 0.5)) * ps, (cy - floorf(s_in * 0.5)) * ps, s_in * ps, s_in * ps), core_c)
+		var core_c := Color(1.0, 0.99, 0.92, clampf(eff_alpha * 1.2, 0.0, 1.0))
+		if use_bayer:
+			var h_x0: int = int(roundf(cx - r_art))
+			var h_y0: int = int(roundf(cy))
+			var h_w: int = int(r_art * 2.0)
+			var v_x0: int = int(roundf(cx))
+			var v_y0: int = int(roundf(cy - r_art))
+			var v_h: int = int(r_art * 2.0)
+			var so_x: int = int(cx - floorf(s_out * 0.5))
+			var so_y: int = int(cy - floorf(s_out * 0.5))
+			var so_sz: int = int(s_out)
+			var si_x: int = int(cx - floorf(s_in * 0.5))
+			var si_y: int = int(cy - floorf(s_in * 0.5))
+			var si_sz: int = int(s_in)
+			if has_out:
+				_draw_bayer_rect_outline(rid, h_x0, h_y0, h_w, 1, alpha, out_c, ps, bayer_budget_ref)
+				_draw_bayer_rect_outline(rid, v_x0, v_y0, 1, v_h, alpha, out_c, ps, bayer_budget_ref)
+				_draw_bayer_rect_outline(rid, so_x, so_y, so_sz, so_sz, alpha, out_c, ps, bayer_budget_ref)
+			_draw_bayer_rect_cells(rid, h_x0, h_y0, h_w, 1, alpha, col, ps, bayer_budget_ref)
+			_draw_bayer_rect_cells(rid, v_x0, v_y0, 1, v_h, alpha, col, ps, bayer_budget_ref)
+			_draw_bayer_rect_cells(rid, so_x, so_y, so_sz, so_sz, alpha, col, ps, bayer_budget_ref)
+			_draw_bayer_rect_cells(rid, si_x, si_y, si_sz, si_sz, alpha, core_c, ps, bayer_budget_ref)
+		else:
+			if has_out:
+				RenderingServer.canvas_item_add_rect(rid, Rect2((cx - r_art - 1.0) * ps, (cy - 1.5) * ps, (r_art * 2.0 + 2.0) * ps, 3.0 * ps), out_c)
+				RenderingServer.canvas_item_add_rect(rid, Rect2((cx - 1.5) * ps, (cy - r_art - 1.0) * ps, 3.0 * ps, (r_art * 2.0 + 2.0) * ps), out_c)
+			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - r_art) * ps, (cy - 0.5) * ps, (r_art * 2.0) * ps, ps), col)
+			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - 0.5) * ps, (cy - r_art) * ps, ps, (r_art * 2.0) * ps), col)
+			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - floorf(s_out * 0.5)) * ps, (cy - floorf(s_out * 0.5)) * ps, s_out * ps, s_out * ps), col)
+			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - floorf(s_in * 0.5)) * ps, (cy - floorf(s_in * 0.5)) * ps, s_in * ps, s_in * ps), core_c)
 	elif kind == "ring" or kind == "shockwave":
 		var r_sw: float = maxf(2.0, roundf(rad))
 		var segs: int = clampi(int(ceilf(r_sw * 1.8)), 16, 48)
@@ -3601,35 +3888,65 @@ func _draw_vfx_primitive(rid: RID, prim: Dictionary, ps: float) -> void:
 				var sa: float = (TAU * float(si)) / float(segs)
 				var sx: float = cx + roundf(cos(sa) * r_sw)
 				var sy: float = cy + roundf(sin(sa) * r_sw * 0.70)
-				RenderingServer.canvas_item_add_rect(rid, Rect2((sx - 1.0) * ps, (sy - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
+				if use_bayer:
+					_draw_bayer_rect_outline(rid, int(sx), int(sy), sz_i, sz_i, alpha, out_c, ps, bayer_budget_ref)
+				else:
+					RenderingServer.canvas_item_add_rect(rid, Rect2((sx - 1.0) * ps, (sy - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
 		for si in range(segs):
 			var sa2: float = (TAU * float(si)) / float(segs)
 			var sx2: float = cx + roundf(cos(sa2) * r_sw)
 			var sy2: float = cy + roundf(sin(sa2) * r_sw * 0.70)
-			RenderingServer.canvas_item_add_rect(rid, Rect2(sx2 * ps, sy2 * ps, sz * ps, sz * ps), col)
+			if use_bayer:
+				_draw_bayer_rect_cells(rid, int(sx2), int(sy2), sz_i, sz_i, alpha, col, ps, bayer_budget_ref)
+			else:
+				RenderingServer.canvas_item_add_rect(rid, Rect2(sx2 * ps, sy2 * ps, sz * ps, sz * ps), col)
 	elif kind == "arc":
 		var dir_a: float = float(prim.get("angle", 0.0))
-		var spread: float = maxf(0.15, float(prim.get("spread", 1.05)))
-		var segs_a: int = clampi(int(ceilf(rad * spread * 0.9)), 4, 18)
+		var raw_sp: float = float(prim.get("spread", 1.05))
+		var sp_abs: float = maxf(0.15, absf(raw_sp))
+		var sp_sign: float = -1.0 if raw_sp < 0.0 else 1.0
+		var segs_a: int = clampi(int(ceilf(rad * sp_abs * 0.9)), 4, 18)
 		for si in range(segs_a):
 			var frac_a: float = (float(si) / maxf(1.0, float(segs_a - 1))) - 0.5
-			var aa: float = dir_a + frac_a * spread
+			var aa: float = dir_a + frac_a * sp_abs * sp_sign
 			var ax: float = cx + roundf(cos(aa) * rad * 0.5)
 			var ay: float = cy + roundf(sin(aa) * rad * 0.35)
-			if has_out:
-				RenderingServer.canvas_item_add_rect(rid, Rect2((ax - 1.0) * ps, (ay - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
-			RenderingServer.canvas_item_add_rect(rid, Rect2(ax * ps, ay * ps, sz * ps, sz * ps), col)
+			if use_bayer:
+				if has_out:
+					_draw_bayer_rect_outline(rid, int(ax), int(ay), sz_i, sz_i, alpha, out_c, ps, bayer_budget_ref)
+				_draw_bayer_rect_cells(rid, int(ax), int(ay), sz_i, sz_i, alpha, col, ps, bayer_budget_ref)
+			else:
+				if has_out:
+					RenderingServer.canvas_item_add_rect(rid, Rect2((ax - 1.0) * ps, (ay - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
+				RenderingServer.canvas_item_add_rect(rid, Rect2(ax * ps, ay * ps, sz * ps, sz * ps), col)
 	else:
 		var ox: float = cx - floorf(sz * 0.5)
 		var oy: float = cy - floorf(sz * 0.5)
-		if has_out:
-			RenderingServer.canvas_item_add_rect(rid, Rect2((ox - 1.0) * ps, (oy - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
-		RenderingServer.canvas_item_add_rect(rid, Rect2(ox * ps, oy * ps, sz * ps, sz * ps), col)
+		var ox_i: int = int(ox)
+		var oy_i: int = int(oy)
+		if use_bayer:
+			if sz_i == 1:
+				var pi: int = int(prim.get("speck_index", 0))
+				if not _VfxLib.bayer4_keep(pi & 3, (pi >> 2) & 3, alpha):
+					return
+				if has_out:
+					_draw_solid_rect_outline(rid, ox_i, oy_i, 1, 1, out_c, ps)
+				RenderingServer.canvas_item_add_rect(rid, Rect2(ox * ps, oy * ps, ps, ps), col)
+			else:
+				if has_out:
+					_draw_bayer_rect_outline(rid, ox_i, oy_i, sz_i, sz_i, alpha, out_c, ps, bayer_budget_ref)
+				_draw_bayer_rect_cells(rid, ox_i, oy_i, sz_i, sz_i, alpha, col, ps, bayer_budget_ref)
+		else:
+			if has_out:
+				RenderingServer.canvas_item_add_rect(rid, Rect2((ox - 1.0) * ps, (oy - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
+			RenderingServer.canvas_item_add_rect(rid, Rect2(ox * ps, oy * ps, sz * ps, sz * ps), col)
 
 
 func _render_fx_specks() -> void:
 	var ground_prims: Array[Dictionary] = []
+	var ground_glow_prims: Array[Dictionary] = []
 	var over_prims: Array[Dictionary] = []
+	var over_glow_prims: Array[Dictionary] = []
 	if not _vfx_instances.is_empty():
 		for entry in _vfx_instances:
 			var tn_wr: WeakRef = entry.get("terrain_wr", null) as WeakRef
@@ -3644,16 +3961,30 @@ func _render_fx_specks() -> void:
 			if gp_v is Array:
 				for p_d in (gp_v as Array):
 					if p_d is Dictionary:
-						ground_prims.append(p_d as Dictionary)
+						var gd: Dictionary = p_d as Dictionary
+						ground_prims.append(gd)
+						if float(gd.get("glow_k", 0.0)) > 0.001:
+							ground_glow_prims.append(gd)
 			var op_v: Variant = inst.call("get_draw_primitives", "over")
 			if op_v is Array:
 				for p_d in (op_v as Array):
 					if p_d is Dictionary:
-						over_prims.append(p_d as Dictionary)
+						var od: Dictionary = p_d as Dictionary
+						over_prims.append(od)
+						if float(od.get("glow_k", 0.0)) > 0.001:
+							over_glow_prims.append(od)
 
 	var has_over: bool = (not _fx_specks.is_empty()) or (_rotor_blur_alpha > 0.001) or (not over_prims.is_empty())
+	var has_over_glow: bool = not over_glow_prims.is_empty()
 	var has_ground: bool = not ground_prims.is_empty()
-	if not has_over and not has_ground:
+	var has_ground_glow: bool = not ground_glow_prims.is_empty()
+	if not has_over and not has_over_glow and not has_ground and not has_ground_glow:
+		if _fx_glow_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_glow_rid)
+			RenderingServer.canvas_item_set_visible(_fx_glow_rid, false)
+		if _fx_under_glow_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_under_glow_rid)
+			RenderingServer.canvas_item_set_visible(_fx_under_glow_rid, false)
 		if _fx_rid.is_valid():
 			RenderingServer.canvas_item_clear(_fx_rid)
 			RenderingServer.canvas_item_set_visible(_fx_rid, false)
@@ -3664,16 +3995,39 @@ func _render_fx_specks() -> void:
 	if not is_inside_tree():
 		return
 	var ps: float = maxf(1.0, pixel_scale)
+	var bayer_budget_ref: Array[int] = [0]
 	if has_ground:
 		_ensure_fx_under_rid()
 		if _fx_under_rid.is_valid():
 			RenderingServer.canvas_item_clear(_fx_under_rid)
 			RenderingServer.canvas_item_set_visible(_fx_under_rid, true)
 			for g_prim in ground_prims:
-				_draw_vfx_primitive(_fx_under_rid, g_prim, ps)
+				_draw_vfx_primitive(_fx_under_rid, g_prim, ps, bayer_budget_ref)
 	elif _fx_under_rid.is_valid():
 		RenderingServer.canvas_item_clear(_fx_under_rid)
 		RenderingServer.canvas_item_set_visible(_fx_under_rid, false)
+
+	if has_ground_glow:
+		_ensure_fx_under_glow_rid()
+		if _fx_under_glow_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_under_glow_rid)
+			RenderingServer.canvas_item_set_visible(_fx_under_glow_rid, true)
+			for gg_prim in ground_glow_prims:
+				_draw_vfx_glow_primitive(_fx_under_glow_rid, gg_prim, ps)
+	elif _fx_under_glow_rid.is_valid():
+		RenderingServer.canvas_item_clear(_fx_under_glow_rid)
+		RenderingServer.canvas_item_set_visible(_fx_under_glow_rid, false)
+
+	if has_over_glow:
+		_ensure_fx_glow_rid()
+		if _fx_glow_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_glow_rid)
+			RenderingServer.canvas_item_set_visible(_fx_glow_rid, true)
+			for og_prim in over_glow_prims:
+				_draw_vfx_glow_primitive(_fx_glow_rid, og_prim, ps)
+	elif _fx_glow_rid.is_valid():
+		RenderingServer.canvas_item_clear(_fx_glow_rid)
+		RenderingServer.canvas_item_set_visible(_fx_glow_rid, false)
 
 	if not has_over:
 		if _fx_rid.is_valid():
@@ -3686,7 +4040,7 @@ func _render_fx_specks() -> void:
 	RenderingServer.canvas_item_clear(_fx_rid)
 	RenderingServer.canvas_item_set_visible(_fx_rid, true)
 	for o_prim in over_prims:
-		_draw_vfx_primitive(_fx_rid, o_prim, ps)
+		_draw_vfx_primitive(_fx_rid, o_prim, ps, bayer_budget_ref)
 	if _rotor_blur_alpha > 0.001:
 		var pitch_rad_rb: float = deg_to_rad(clampf(pitch_deg, 15.0, 80.0))
 		var sq_y_rb: float = sin(pitch_rad_rb)
@@ -6801,19 +7155,17 @@ static func load_spritesheet_as_spriteframes(sheet_json_path: String) -> SpriteF
 		return sf
 	var diffuse_tex := ImageTexture.create_from_image(diffuse_img)
 
-	var atlas_base_tex: Texture2D = diffuse_tex
+	var canvas_tex := CanvasTexture.new()
+	canvas_tex.diffuse_texture = diffuse_tex
+	canvas_tex.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	var normal_rel: Variant = maps_dict.get("normal", null)
 	if normal_rel != null and not str(normal_rel).is_empty():
 		var norm_path: String = base_dir.path_join(str(normal_rel))
 		if FileAccess.file_exists(norm_path):
 			var norm_img := Image.load_from_file(norm_path)
 			if norm_img != null and not norm_img.is_empty():
-				var norm_tex := ImageTexture.create_from_image(norm_img)
-				var canvas_tex := CanvasTexture.new()
-				canvas_tex.diffuse_texture = diffuse_tex
-				canvas_tex.normal_texture = norm_tex
-				canvas_tex.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-				atlas_base_tex = canvas_tex
+				canvas_tex.normal_texture = ImageTexture.create_from_image(norm_img)
+	var atlas_base_tex: Texture2D = canvas_tex
 
 	var animations: Variant = meta.get("animations", {})
 	if typeof(animations) != TYPE_DICTIONARY:

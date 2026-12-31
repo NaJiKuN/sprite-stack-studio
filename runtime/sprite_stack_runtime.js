@@ -5663,13 +5663,22 @@ export function drawSignalArc2D(
 }
 
 // ---------------------------------------------------------------------------
-// v1.6.7 — Declarative Pixel-Art VFX (`vsvfx/1`), Bit-Exact `mulberry32`,
-// Embedded 6 Studio Palettes (144 hex stops) & Oklab Ramp Lock
+// v1.6.7 / v1.6.8 — Declarative Pixel-Art VFX (`vsvfx/1`), Bit-Exact
+// `mulberry32`, Embedded 6 Studio Palettes (144 hex stops), Oklab Ramp Lock,
+// 25 VFX_RAMPS, 24 Presets (6 Core + 18 Extended), Bayer 4x4, Loops & Act
+//
+// Clean-room architecture inspired by:
+//   - `OpenDCAI/GameFactory-3A` (Apache-2.0): declarative effect-tree schema
+//     and 5-stage monotonic temporal envelope.
+//   - `patch-gg/pixelfx` (MIT): pixel-art ramp fitting, Bayer 4x4 screen-door
+//     fading, behind-ink additive glow halos, easing curves, seamless anti-blink
+//     loops, and performance choreography (`act`).
+// Zero code was copied from either project.
 // ---------------------------------------------------------------------------
 
 const VFX_SCHEMA = "vsvfx/1";
 
-const VFX_ROLES = Object.freeze([
+export const VFX_ROLES = Object.freeze([
   "muzzle_flash",
   "explosion",
   "hit_spark",
@@ -5681,7 +5690,58 @@ const VFX_ROLES = Object.freeze([
   "smoke_plume",
   "water_splash",
   "debris_burst",
+  "melee_slash",
+  "magic_burst",
+  "loop_ambient",
+  "weather",
+  "ui_feedback",
 ]);
+
+export const VFX_FADE_MODES = Object.freeze(["alpha", "bayer4", "shrink"]);
+
+export const VFX_EASE_MODES = Object.freeze([
+  "linear",
+  "outQuad",
+  "outQuart",
+  "outExpo",
+  "inBack",
+  "outBounce",
+]);
+
+export const BAYER4 = Object.freeze([
+  0, 8, 2, 10,
+  12, 4, 14, 6,
+  3, 11, 1, 9,
+  15, 7, 13, 5,
+]);
+
+export const VFX_RAMPS = Object.freeze({
+  fire: Object.freeze(["#fff7d6", "#fee761", "#f77622", "#be4a2f", "#5e1c1c"]),
+  ember: Object.freeze(["#fee761", "#feae34", "#f77622", "#be4a2f", "#3e2731"]),
+  lava: Object.freeze(["#fff1a8", "#feae34", "#e43b44", "#a22633", "#3e2731"]),
+  smoke: Object.freeze(["#ead4aa", "#c0cbdc", "#8b9bb4", "#5a6988", "#262b44"]),
+  dust: Object.freeze(["#f7e5c8", "#d9b88c", "#afa07d", "#8e7e60", "#4f4534"]),
+  ice: Object.freeze(["#ffffff", "#c7f2ff", "#2ce8f5", "#0099db", "#124e89"]),
+  water: Object.freeze(["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db", "#124e89"]),
+  electric: Object.freeze(["#ffffff", "#c7dbff", "#94c4db", "#7a95cc", "#364570"]),
+  volt: Object.freeze(["#ffffff", "#fee761", "#feae34", "#2ce8f5", "#124e89"]),
+  poison: Object.freeze(["#d8ff8a", "#63c74d", "#3e8948", "#265c42", "#193c3e"]),
+  holy: Object.freeze(["#ffffff", "#fff7d6", "#fee761", "#feae34", "#d77643"]),
+  heal: Object.freeze(["#ffffff", "#c6ffb3", "#63c74d", "#3e8948", "#265c42"]),
+  arcane: Object.freeze(["#f2dcff", "#c7dbff", "#9183cf", "#7264ad", "#3d3466"]),
+  shadow: Object.freeze(["#b55088", "#68386c", "#3a4466", "#262b44", "#181425"]),
+  blood: Object.freeze(["#f6757a", "#e43b44", "#a22633", "#733e39", "#3e2731"]),
+  earth: Object.freeze(["#ead4aa", "#e4a672", "#b86f50", "#733e39", "#3e2731"]),
+  stone: Object.freeze(["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988", "#3a4466"]),
+  gold: Object.freeze(["#ffffff", "#fee761", "#feae34", "#d77643", "#733e39"]),
+  leaf: Object.freeze(["#d8ff8a", "#63c74d", "#3e8948", "#265c42", "#193c3e"]),
+  neon: Object.freeze(["#ff77a8", "#ff0044", "#b55088", "#68386c", "#262b44"]),
+  cyber: Object.freeze(["#c7dbff", "#94c4db", "#719fb8", "#547c96", "#294052"]),
+  plasma: Object.freeze(["#ffffff", "#f6757a", "#b55088", "#68386c", "#262b44"]),
+  frost: Object.freeze(["#ffffff", "#c0cbdc", "#2ce8f5", "#5a6988", "#3a4466"]),
+  acid: Object.freeze(["#fee761", "#63c74d", "#3e8948", "#265c42", "#181425"]),
+  steam: Object.freeze(["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"]),
+});
 
 const VFX_NODE_KINDS = Object.freeze([
   "flash",
@@ -5705,6 +5765,8 @@ const VFX_GROUND_DEFAULT_KINDS = new Set([
   "water_splash",
 ]);
 
+const VFX_SPECK_KINDS = new Set(["burst", "smoke", "debris", "trail", "arc"]);
+
 const VFX_ENVELOPE_KEYS = Object.freeze([
   "start_s",
   "appear_s",
@@ -5714,6 +5776,8 @@ const VFX_ENVELOPE_KEYS = Object.freeze([
 ]);
 
 const VFX_ROLE_SET = new Set(VFX_ROLES);
+const VFX_FADE_MODE_SET = new Set(VFX_FADE_MODES);
+const VFX_EASE_MODE_SET = new Set(VFX_EASE_MODES);
 const VFX_KIND_SET = new Set(VFX_NODE_KINDS);
 const VFX_Z_LAYER_SET = new Set(VFX_Z_LAYERS);
 
@@ -5729,6 +5793,11 @@ const VFX_MAX_RADIUS_PX = 128.0;
 const VFX_MAX_PIXEL_SIZE = 8;
 const VFX_MAX_OUTLINE_PX = 2;
 const VFX_MAX_RAMP_STOPS = 12;
+const VFX_MAX_GLOW_K = 1.5;
+const VFX_MAX_ACT_HITS = 8;
+const VFX_MAX_FADE_OUT_S = 2.0;
+const VFX_MIN_LOOP_PERIOD_S = 0.05;
+const VFX_MAX_BAYER_RECTS_PER_UNIT = 2048;
 
 const VFX_DEFAULT_HIT_FLASH_COLOR = "#fff7e6";
 const VFX_DEFAULT_INK_OUTLINE_HEX = "#0b0f14";
@@ -5791,6 +5860,185 @@ export function mulberry32Step(state) {
   t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
   const u = (t ^ (t >>> 14)) >>> 0;
   return { state: a, u32: u, unit: u / 4294967296 };
+}
+
+/**
+ * Ordered Bayer 4x4 screen-door dither threshold test matching Python & Godot.
+ * @param {number} px
+ * @param {number} py
+ * @param {number} alpha
+ * @returns {boolean}
+ */
+export function bayer4Keep(px, py, alpha) {
+  const ix = Math.trunc(px) & 3;
+  const iy = Math.trunc(py) & 3;
+  const thr = (BAYER4[(iy << 2) | ix] + 0.5) / 16.0;
+  return Number(alpha) > thr;
+}
+
+/**
+ * Resample a color ramp to exactly `n` stops with pinned endpoints and pure
+ * integer half-up rounding matching Python `fit_ramp` and Godot `_Core.fit_ramp`.
+ * @param {readonly string[]} ramp
+ * @param {number} n
+ * @returns {string[]}
+ */
+export function fitRamp(ramp, n) {
+  const src = Array.isArray(ramp) ? ramp : [];
+  const L = src.length;
+  const nI = Math.trunc(n);
+  if (nI <= 0 || L === 0) return [];
+  if (nI === 1) return [src[0]];
+  if (L === 1) {
+    const filled = new Array(nI);
+    filled.fill(src[0]);
+    return filled;
+  }
+  const out = new Array(nI);
+  for (let i = 0; i < nI; i++) {
+    if (i === 0) {
+      out[i] = src[0];
+    } else if (i === nI - 1) {
+      out[i] = src[L - 1];
+    } else {
+      const idx = Math.floor((i * (L - 1) * 2 + (nI - 1)) / (2 * (nI - 1)));
+      out[i] = src[idx];
+    }
+  }
+  return out;
+}
+
+/**
+ * Evaluate one of 6 Penner easing curves with exact `0.0` / `1.0` clamps.
+ * @param {string} mode
+ * @param {number} t
+ * @returns {number}
+ */
+export function evalVfxEase(mode, t) {
+  const tf = Number(t);
+  if (Number.isNaN(tf) || tf <= 0.0) return 0.0;
+  if (tf >= 1.0) return 1.0;
+  if (mode === "outQuad") {
+    const u = 1.0 - tf;
+    return 1.0 - u * u;
+  }
+  if (mode === "outQuart") {
+    const u = 1.0 - tf;
+    return 1.0 - u * u * u * u;
+  }
+  if (mode === "outExpo") {
+    return 1.0 - Math.pow(2.0, -10.0 * tf);
+  }
+  if (mode === "inBack") {
+    const c1 = 1.70158;
+    const c3 = c1 + 1.0;
+    return c3 * tf * tf * tf - c1 * tf * tf;
+  }
+  if (mode === "outBounce") {
+    const n1 = 7.5625;
+    const d1 = 2.75;
+    if (tf < 1.0 / d1) {
+      return n1 * tf * tf;
+    }
+    if (tf < 2.0 / d1) {
+      const u = tf - 1.5 / d1;
+      return n1 * u * u + 0.75;
+    }
+    if (tf < 2.5 / d1) {
+      const u = tf - 2.25 / d1;
+      return n1 * u * u + 0.9375;
+    }
+    const u = tf - 2.625 / d1;
+    return n1 * u * u + 0.984375;
+  }
+  return tf;
+}
+
+/**
+ * Return periodic phase in `[0.0, 1.0)` using pure floor arithmetic.
+ * @param {number} t
+ * @param {number} periodS
+ * @returns {number}
+ */
+export function vfxCycle(t, periodS) {
+  if (!_vfxIsFiniteNum(t) || !_vfxIsFiniteNum(periodS) || periodS <= 1e-6) {
+    return 0.0;
+  }
+  const u = t / periodS;
+  const r = u - Math.floor(u);
+  if (r < 0.0 || r >= 1.0) return 0.0;
+  return r;
+}
+
+/**
+ * Closed-form 2-octave pure-float64 periodic loop noise in `[-1.0, 1.0]`.
+ * Matches Python `vfx_loop_noise` and Godot `_Core.loop_noise`.
+ * @param {number} px
+ * @param {number} py
+ * @param {number} phase
+ * @param {number} [seed=0]
+ * @returns {number}
+ */
+export function vfxLoopNoise(px, py, phase, seed = 0) {
+  let st = ((Math.trunc(Number(seed)) >>> 0) ^ 0x517CC1B7) >>> 0;
+  let step;
+  step = mulberry32Step(st); st = step.state; const v0 = step.unit;
+  step = mulberry32Step(st); st = step.state; const v1 = step.unit;
+  step = mulberry32Step(st); st = step.state; const v2 = step.unit;
+  step = mulberry32Step(st); st = step.state;
+  step = mulberry32Step(st); st = step.state; const v4 = step.unit;
+  step = mulberry32Step(st); st = step.state; const v5 = step.unit;
+  step = mulberry32Step(st); st = step.state; const v6 = step.unit;
+  step = mulberry32Step(st); st = step.state;
+  const ang = VFX_TAU * vfxCycle(phase, 1.0);
+  const cx = Math.cos(ang);
+  const sy = Math.sin(ang);
+  const pxF = Number(px);
+  const pyF = Number(py);
+  const o1 = Math.sin(
+    pxF * 0.37 + pyF * 0.29 + cx * (1.2 + v0) + sy * (1.2 + v1) + v2 * VFX_TAU
+  );
+  const o2 = Math.sin(
+    pxF * 0.73
+      - pyF * 0.61
+      + (2.0 * cx * cx - 1.0) * (1.5 + v4)
+      + (2.0 * cx * sy) * (1.5 + v5)
+      + v6 * VFX_TAU
+  );
+  return (2.0 * o1 + o2) / 3.0;
+}
+
+/**
+ * Canonical local transform: flip `(flipX, flipY)` then rotate by `angleRad`.
+ * @param {number} dx
+ * @param {number} dy
+ * @param {boolean} [flipX=false]
+ * @param {boolean} [flipY=false]
+ * @param {number} [angleRad=0.0]
+ * @returns {[number, number]}
+ */
+export function transformLocalXY(dx, dy, flipX = false, flipY = false, angleRad = 0.0) {
+  const fx = flipX ? -Number(dx) : Number(dx);
+  const fy = flipY ? -Number(dy) : Number(dy);
+  const a = Number(angleRad);
+  const ca = Math.cos(a);
+  const sa = Math.sin(a);
+  return [fx * ca - fy * sa, fx * sa + fy * ca];
+}
+
+/**
+ * Canonical local angle transform: reflect by `(flipX, flipY)` then add `angleRad`.
+ * @param {number} a
+ * @param {boolean} [flipX=false]
+ * @param {boolean} [flipY=false]
+ * @param {number} [angleRad=0.0]
+ * @returns {number}
+ */
+export function transformLocalAngle(a, flipX = false, flipY = false, angleRad = 0.0) {
+  const sx = flipX ? -1.0 : 1.0;
+  const sy = flipY ? -1.0 : 1.0;
+  const af = Number(a);
+  return Math.atan2(sy * Math.sin(af), sx * Math.cos(af)) + Number(angleRad);
 }
 
 function _vfxDeepFreeze(val) {
@@ -6343,16 +6591,775 @@ export const BUILTIN_VFX_PRESETS = _vfxDeepFreeze({
 });
 
 /**
- * Return a deep clone of a built-in `vsvfx/1` preset, or `null` if unknown.
+ * 18 extended `vsvfx/1` presets (9 seamless loops + 9 one-shots) verbatim from `engine/vfx_tree.py`.
+ */
+export const VFX_EXTENDED_PRESETS = _vfxDeepFreeze({
+  // --- 9 Seamless Looping Presets (loop: true, act omitted) ---
+  fire_torch: {
+    schema: VFX_SCHEMA,
+    id: "fire_torch",
+    role: "loop_ambient",
+    palette_id: "endesga32",
+    seed: 7001,
+    loop: true,
+    loop_period_s: 1.2,
+    fade_out_s: 0.25,
+    nodes: [
+      {
+        id: "torch_core",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 5.0,
+        pixel_size: 1,
+        outline_px: 1,
+        fade_mode: "bayer4",
+        glow_k: 0.45,
+        ramp: ["#ffffff", "#fee761", "#f77622", "#be4a2f"],
+        envelope: { start_s: 0.0, appear_s: 0.1, climax_s: 0.4, sustain_s: 0.8, dissipate_s: 1.2 },
+      },
+      {
+        id: "torch_flames",
+        kind: "smoke",
+        z_layer: "over",
+        count: 10,
+        radius_px: 6.0,
+        pixel_size: 2,
+        outline_px: 1,
+        rise_px_s: 22.0,
+        fade_mode: "bayer4",
+        glow_k: 0.35,
+        ramp: ["#fee761", "#feae34", "#f77622", "#be4a2f"],
+        envelope: { start_s: 0.0, appear_s: 0.1, climax_s: 0.4, sustain_s: 0.8, dissipate_s: 1.2 },
+      },
+      {
+        id: "torch_sparks",
+        kind: "burst",
+        z_layer: "over",
+        count: 6,
+        radius_px: 10.0,
+        pixel_size: 2,
+        outline_px: 0,
+        speed_px_s: 16.0,
+        gravity_px_s2: -18.0,
+        fade_mode: "bayer4",
+        ramp: ["#ffffff", "#fee761", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.1, climax_s: 0.45, sustain_s: 0.85, dissipate_s: 1.2 },
+      },
+    ],
+  },
+  poison_cloud: {
+    schema: VFX_SCHEMA,
+    id: "poison_cloud",
+    role: "smoke_plume",
+    palette_id: "endesga32",
+    seed: 7002,
+    loop: true,
+    loop_period_s: 1.6,
+    fade_out_s: 0.30,
+    nodes: [
+      {
+        id: "poison_pool",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 12.0,
+        pixel_size: 2,
+        outline_px: 1,
+        fade_mode: "bayer4",
+        ramp: ["#63c74d", "#3e8948", "#265c42", "#193c3e"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+      {
+        id: "poison_puffs",
+        kind: "smoke",
+        z_layer: "over",
+        count: 12,
+        radius_px: 10.0,
+        pixel_size: 2,
+        outline_px: 1,
+        rise_px_s: 12.0,
+        fade_mode: "bayer4",
+        ramp: ["#63c74d", "#3e8948", "#265c42", "#193c3e"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+    ],
+  },
+  heal_aura: {
+    schema: VFX_SCHEMA,
+    id: "heal_aura",
+    role: "heal_shimmer",
+    palette_id: "endesga32",
+    seed: 7003,
+    loop: true,
+    loop_period_s: 1.4,
+    fade_out_s: 0.25,
+    nodes: [
+      {
+        id: "heal_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 12.0,
+        pixel_size: 2,
+        outline_px: 1,
+        fade_mode: "bayer4",
+        glow_k: 0.40,
+        ramp: ["#ffffff", "#63c74d", "#3e8948", "#265c42"],
+        envelope: { start_s: 0.0, appear_s: 0.15, climax_s: 0.55, sustain_s: 1.0, dissipate_s: 1.4 },
+      },
+      {
+        id: "heal_motes",
+        kind: "smoke",
+        z_layer: "over",
+        count: 10,
+        radius_px: 10.0,
+        pixel_size: 2,
+        outline_px: 1,
+        rise_px_s: 18.0,
+        fade_mode: "bayer4",
+        glow_k: 0.35,
+        ramp: ["#ffffff", "#63c74d", "#3e8948"],
+        envelope: { start_s: 0.0, appear_s: 0.15, climax_s: 0.55, sustain_s: 1.0, dissipate_s: 1.4 },
+      },
+    ],
+  },
+  rain_splashes: {
+    schema: VFX_SCHEMA,
+    id: "rain_splashes",
+    role: "weather",
+    palette_id: "endesga32",
+    seed: 7004,
+    loop: true,
+    loop_period_s: 1.2,
+    fade_out_s: 0.20,
+    nodes: [
+      {
+        id: "rain_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 13.0,
+        pixel_size: 2,
+        outline_px: 0,
+        ramp: ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+        envelope: { start_s: 0.0, appear_s: 0.1, climax_s: 0.45, sustain_s: 0.85, dissipate_s: 1.2 },
+      },
+      {
+        id: "rain_drops",
+        kind: "burst",
+        z_layer: "over",
+        count: 8,
+        radius_px: 12.0,
+        pixel_size: 2,
+        outline_px: 0,
+        speed_px_s: 14.0,
+        gravity_px_s2: 32.0,
+        ramp: ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+        envelope: { start_s: 0.0, appear_s: 0.1, climax_s: 0.45, sustain_s: 0.85, dissipate_s: 1.2 },
+      },
+    ],
+  },
+  ember_drift: {
+    schema: VFX_SCHEMA,
+    id: "ember_drift",
+    role: "loop_ambient",
+    palette_id: "endesga32",
+    seed: 7005,
+    loop: true,
+    loop_period_s: 1.6,
+    fade_out_s: 0.30,
+    nodes: [
+      {
+        id: "ember_glow",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 4.0,
+        pixel_size: 1,
+        outline_px: 1,
+        fade_mode: "bayer4",
+        glow_k: 0.35,
+        ramp: ["#fee761", "#feae34", "#f77622", "#be4a2f"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+      {
+        id: "ember_motes",
+        kind: "smoke",
+        z_layer: "over",
+        count: 12,
+        radius_px: 10.0,
+        pixel_size: 2,
+        outline_px: 1,
+        rise_px_s: 14.0,
+        fade_mode: "bayer4",
+        glow_k: 0.35,
+        ramp: ["#fee761", "#feae34", "#f77622", "#be4a2f"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+    ],
+  },
+  lava_bubble: {
+    schema: VFX_SCHEMA,
+    id: "lava_bubble",
+    role: "loop_ambient",
+    palette_id: "endesga32",
+    seed: 7006,
+    loop: true,
+    loop_period_s: 1.4,
+    fade_out_s: 0.25,
+    nodes: [
+      {
+        id: "lava_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 12.0,
+        pixel_size: 2,
+        outline_px: 1,
+        glow_k: 0.40,
+        ramp: ["#feae34", "#f77622", "#e43b44", "#a22633"],
+        envelope: { start_s: 0.0, appear_s: 0.15, climax_s: 0.5, sustain_s: 1.0, dissipate_s: 1.4 },
+      },
+      {
+        id: "lava_core",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 5.0,
+        pixel_size: 1,
+        outline_px: 1,
+        glow_k: 0.40,
+        ramp: ["#fee761", "#feae34", "#e43b44", "#a22633"],
+        envelope: { start_s: 0.0, appear_s: 0.15, climax_s: 0.5, sustain_s: 1.0, dissipate_s: 1.4 },
+      },
+    ],
+  },
+  leaf_gust: {
+    schema: VFX_SCHEMA,
+    id: "leaf_gust",
+    role: "weather",
+    palette_id: "endesga32",
+    seed: 7007,
+    loop: true,
+    loop_period_s: 1.6,
+    fade_out_s: 0.30,
+    nodes: [
+      {
+        id: "gust_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 13.0,
+        pixel_size: 2,
+        outline_px: 0,
+        ramp: ["#ead4aa", "#c0cbdc", "#8b9bb4"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+      {
+        id: "leaves",
+        kind: "smoke",
+        z_layer: "over",
+        count: 10,
+        radius_px: 11.0,
+        pixel_size: 2,
+        outline_px: 1,
+        rise_px_s: 10.0,
+        ramp: ["#63c74d", "#3e8948", "#265c42", "#193c3e"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+    ],
+  },
+  steam_vent: {
+    schema: VFX_SCHEMA,
+    id: "steam_vent",
+    role: "smoke_plume",
+    palette_id: "endesga32",
+    seed: 7008,
+    loop: true,
+    loop_period_s: 1.6,
+    fade_out_s: 0.25,
+    nodes: [
+      {
+        id: "vent_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 12.0,
+        pixel_size: 2,
+        outline_px: 1,
+        fade_mode: "bayer4",
+        ramp: ["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"],
+        envelope: { start_s: 0.0, appear_s: 0.16, climax_s: 0.56, sustain_s: 1.12, dissipate_s: 1.6 },
+      },
+      {
+        id: "steam_puffs",
+        kind: "smoke",
+        z_layer: "over",
+        count: 12,
+        radius_px: 8.0,
+        pixel_size: 2,
+        outline_px: 1,
+        rise_px_s: 14.0,
+        fade_mode: "bayer4",
+        ramp: ["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"],
+        envelope: { start_s: 0.0, appear_s: 0.16, climax_s: 0.56, sustain_s: 1.12, dissipate_s: 1.6 },
+      },
+    ],
+  },
+  portal_vortex: {
+    schema: VFX_SCHEMA,
+    id: "portal_vortex",
+    role: "aura_ring",
+    palette_id: "cyber_neon",
+    seed: 7009,
+    loop: true,
+    loop_period_s: 1.6,
+    fade_out_s: 0.30,
+    nodes: [
+      {
+        id: "vortex_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 15.0,
+        pixel_size: 2,
+        outline_px: 1,
+        fade_mode: "bayer4",
+        glow_k: 0.50,
+        ramp: ["#c7dbff", "#9183cf", "#7264ad", "#3d3466"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+      {
+        id: "vortex_core",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 5.0,
+        pixel_size: 1,
+        outline_px: 1,
+        fade_mode: "bayer4",
+        glow_k: 0.50,
+        ramp: ["#c7dbff", "#9cb7e6", "#9183cf", "#564a8a"],
+        envelope: { start_s: 0.0, appear_s: 0.2, climax_s: 0.6, sustain_s: 1.1, dissipate_s: 1.6 },
+      },
+    ],
+  },
+  // --- 9 One-Shot Presets (loop: false) ---
+  frost_nova: {
+    schema: VFX_SCHEMA,
+    id: "frost_nova",
+    role: "magic_burst",
+    palette_id: "endesga32",
+    seed: 8001,
+    loop: false,
+    act: {
+      windup_s: 0.05,
+      release_s: 0.12,
+      recovery_s: 0.42,
+      hits: [
+        { t_s: 0.12, tag: "freeze_pulse", freeze_s: 0.04, flash_s: 0.08, flash_color: "#c0cbdc", kick_px: 2.5, kick_s: 0.16 },
+      ],
+    },
+    nodes: [
+      {
+        id: "frost_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 18.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "outExpo",
+        glow_k: 0.35,
+        ramp: ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db", "#124e89"],
+        envelope: { start_s: 0.0, appear_s: 0.04, climax_s: 0.14, sustain_s: 0.28, dissipate_s: 0.54 },
+      },
+      {
+        id: "frost_shards",
+        kind: "burst",
+        z_layer: "over",
+        count: 14,
+        radius_px: 14.0,
+        pixel_size: 2,
+        outline_px: 1,
+        speed_px_s: 72.0,
+        gravity_px_s2: 10.0,
+        ease: "outExpo",
+        glow_k: 0.35,
+        ramp: ["#ffffff", "#2ce8f5", "#0099db", "#124e89"],
+        envelope: { start_s: 0.02, appear_s: 0.06, climax_s: 0.16, sustain_s: 0.30, dissipate_s: 0.50 },
+      },
+    ],
+  },
+  melee_slash: {
+    schema: VFX_SCHEMA,
+    id: "melee_slash",
+    role: "melee_slash",
+    palette_id: "endesga32",
+    seed: 8002,
+    loop: false,
+    act: {
+      windup_s: 0.04,
+      release_s: 0.09,
+      recovery_s: 0.28,
+      hits: [
+        { t_s: 0.09, tag: "slash_hit", freeze_s: 0.05, flash_s: 0.08, flash_color: "#ffffff", kick_px: 3.0, kick_s: 0.14 },
+      ],
+    },
+    nodes: [
+      {
+        id: "slash_arcs",
+        kind: "arc",
+        z_layer: "over",
+        count: 6,
+        radius_px: 16.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "outExpo",
+        fade_mode: "bayer4",
+        ramp: ["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"],
+        envelope: { start_s: 0.0, appear_s: 0.03, climax_s: 0.09, sustain_s: 0.18, dissipate_s: 0.36 },
+      },
+      {
+        id: "slash_flash",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 6.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ease: "outExpo",
+        fade_mode: "bayer4",
+        ramp: ["#ffffff", "#fee761", "#f77622"],
+        envelope: { start_s: 0.02, appear_s: 0.04, climax_s: 0.09, sustain_s: 0.14, dissipate_s: 0.26 },
+      },
+    ],
+  },
+  coin_pickup: {
+    schema: VFX_SCHEMA,
+    id: "coin_pickup",
+    role: "ui_feedback",
+    palette_id: "endesga32",
+    seed: 8003,
+    loop: false,
+    nodes: [
+      {
+        id: "coin_flash",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 6.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ease: "outBounce",
+        glow_k: 0.50,
+        ramp: ["#ffffff", "#fee761", "#feae34", "#d77643"],
+        envelope: { start_s: 0.0, appear_s: 0.04, climax_s: 0.10, sustain_s: 0.20, dissipate_s: 0.38 },
+      },
+      {
+        id: "coin_sparkles",
+        kind: "burst",
+        z_layer: "over",
+        count: 10,
+        radius_px: 14.0,
+        pixel_size: 1,
+        outline_px: 1,
+        speed_px_s: 62.0,
+        gravity_px_s2: -25.0,
+        ease: "outBounce",
+        glow_k: 0.45,
+        ramp: ["#ffffff", "#fee761", "#feae34", "#d77643"],
+        envelope: { start_s: 0.0, appear_s: 0.04, climax_s: 0.12, sustain_s: 0.24, dissipate_s: 0.44 },
+      },
+    ],
+  },
+  level_up_burst: {
+    schema: VFX_SCHEMA,
+    id: "level_up_burst",
+    role: "ui_feedback",
+    palette_id: "endesga32",
+    seed: 8004,
+    loop: false,
+    act: {
+      windup_s: 0.04,
+      release_s: 0.14,
+      recovery_s: 0.48,
+      hits: [
+        { t_s: 0.14, tag: "chime_peak", freeze_s: 0.03, flash_s: 0.10, flash_color: "#fee761", kick_px: 2.0, kick_s: 0.16 },
+      ],
+    },
+    nodes: [
+      {
+        id: "lvl_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 17.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "outQuart",
+        glow_k: 0.55,
+        ramp: ["#ffffff", "#fee761", "#feae34", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.06, climax_s: 0.18, sustain_s: 0.36, dissipate_s: 0.62 },
+      },
+      {
+        id: "lvl_stars",
+        kind: "burst",
+        z_layer: "over",
+        count: 14,
+        radius_px: 14.0,
+        pixel_size: 2,
+        outline_px: 1,
+        speed_px_s: 54.0,
+        gravity_px_s2: -30.0,
+        ease: "outQuart",
+        glow_k: 0.50,
+        ramp: ["#ffffff", "#fee761", "#63c74d", "#2ce8f5"],
+        envelope: { start_s: 0.02, appear_s: 0.08, climax_s: 0.22, sustain_s: 0.40, dissipate_s: 0.60 },
+      },
+    ],
+  },
+  laser_beam: {
+    schema: VFX_SCHEMA,
+    id: "laser_beam",
+    role: "beam_pulse",
+    palette_id: "endesga32",
+    seed: 8005,
+    loop: false,
+    act: {
+      windup_s: 0.04,
+      release_s: 0.10,
+      recovery_s: 0.30,
+      hits: [
+        { t_s: 0.10, tag: "beam_impact", freeze_s: 0.04, flash_s: 0.09, flash_color: "#f6757a", kick_px: 3.5, kick_s: 0.16 },
+      ],
+    },
+    nodes: [
+      {
+        id: "beam_flash",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 8.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "outExpo",
+        glow_k: 0.70,
+        ramp: ["#ffffff", "#f6757a", "#e43b44", "#a22633"],
+        envelope: { start_s: 0.0, appear_s: 0.03, climax_s: 0.10, sustain_s: 0.20, dissipate_s: 0.36 },
+      },
+      {
+        id: "beam_trail",
+        kind: "trail",
+        z_layer: "over",
+        count: 12,
+        radius_px: 16.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "outExpo",
+        glow_k: 0.65,
+        ramp: ["#ffffff", "#f6757a", "#e43b44", "#ff0044"],
+        envelope: { start_s: 0.0, appear_s: 0.04, climax_s: 0.12, sustain_s: 0.24, dissipate_s: 0.40 },
+      },
+    ],
+  },
+  shield_break: {
+    schema: VFX_SCHEMA,
+    id: "shield_break",
+    role: "hit_spark",
+    palette_id: "endesga32",
+    seed: 8006,
+    loop: false,
+    act: {
+      windup_s: 0.03,
+      release_s: 0.08,
+      recovery_s: 0.42,
+      hits: [
+        { t_s: 0.08, tag: "shatter", freeze_s: 0.06, flash_s: 0.10, flash_color: "#2ce8f5", kick_px: 4.0, kick_s: 0.18 },
+      ],
+    },
+    nodes: [
+      {
+        id: "shield_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 16.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "outQuart",
+        glow_k: 0.45,
+        ramp: ["#ffffff", "#2ce8f5", "#0099db", "#124e89"],
+        envelope: { start_s: 0.0, appear_s: 0.03, climax_s: 0.10, sustain_s: 0.24, dissipate_s: 0.48 },
+      },
+      {
+        id: "shield_shards",
+        kind: "debris",
+        z_layer: "over",
+        count: 12,
+        radius_px: 16.0,
+        pixel_size: 2,
+        outline_px: 1,
+        speed_px_s: 70.0,
+        gravity_px_s2: 95.0,
+        ease: "outQuart",
+        glow_k: 0.40,
+        ramp: ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+        envelope: { start_s: 0.02, appear_s: 0.06, climax_s: 0.16, sustain_s: 0.30, dissipate_s: 0.50 },
+      },
+    ],
+  },
+  blood_splat: {
+    schema: VFX_SCHEMA,
+    id: "blood_splat",
+    role: "debris_burst",
+    palette_id: "endesga32",
+    seed: 8007,
+    loop: false,
+    nodes: [
+      {
+        id: "splat_drops",
+        kind: "debris",
+        z_layer: "over",
+        count: 14,
+        radius_px: 15.0,
+        pixel_size: 2,
+        outline_px: 1,
+        speed_px_s: 66.0,
+        gravity_px_s2: 120.0,
+        ease: "outQuad",
+        fade_mode: "shrink",
+        ramp: ["#f6757a", "#e43b44", "#a22633", "#733e39"],
+        envelope: { start_s: 0.0, appear_s: 0.03, climax_s: 0.12, sustain_s: 0.28, dissipate_s: 0.48 },
+      },
+      {
+        id: "splat_flash",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 5.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ease: "outQuad",
+        fade_mode: "shrink",
+        ramp: ["#f6757a", "#e43b44", "#a22633"],
+        envelope: { start_s: 0.0, appear_s: 0.02, climax_s: 0.06, sustain_s: 0.12, dissipate_s: 0.22 },
+      },
+    ],
+  },
+  chain_lightning: {
+    schema: VFX_SCHEMA,
+    id: "chain_lightning",
+    role: "magic_burst",
+    palette_id: "cyber_neon",
+    seed: 8008,
+    loop: false,
+    act: {
+      windup_s: 0.03,
+      release_s: 0.08,
+      recovery_s: 0.36,
+      hits: [
+        { t_s: 0.08, tag: "zap_1", freeze_s: 0.03, flash_s: 0.06, flash_color: "#c7dbff", kick_px: 2.0, kick_s: 0.12 },
+        { t_s: 0.22, tag: "zap_2", freeze_s: 0.03, flash_s: 0.06, flash_color: "#94c4db", kick_px: 2.5, kick_s: 0.14 },
+      ],
+    },
+    nodes: [
+      {
+        id: "zap_arcs",
+        kind: "arc",
+        z_layer: "over",
+        count: 8,
+        radius_px: 17.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ease: "outQuart",
+        glow_k: 0.65,
+        ramp: ["#c7dbff", "#9cb7e6", "#9183cf", "#7264ad"],
+        envelope: { start_s: 0.0, appear_s: 0.03, climax_s: 0.12, sustain_s: 0.26, dissipate_s: 0.44 },
+      },
+      {
+        id: "zap_sparks",
+        kind: "burst",
+        z_layer: "over",
+        count: 10,
+        radius_px: 14.0,
+        pixel_size: 1,
+        outline_px: 1,
+        speed_px_s: 60.0,
+        gravity_px_s2: 0.0,
+        ease: "outQuart",
+        glow_k: 0.60,
+        ramp: ["#c7dbff", "#94c4db", "#7a95cc"],
+        envelope: { start_s: 0.02, appear_s: 0.06, climax_s: 0.14, sustain_s: 0.28, dissipate_s: 0.42 },
+      },
+    ],
+  },
+  shadow_dash: {
+    schema: VFX_SCHEMA,
+    id: "shadow_dash",
+    role: "aura_ring",
+    palette_id: "cyber_neon",
+    seed: 8009,
+    loop: false,
+    nodes: [
+      {
+        id: "dash_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 15.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "inBack",
+        fade_mode: "bayer4",
+        ramp: ["#9183cf", "#7264ad", "#564a8a", "#282245"],
+        envelope: { start_s: 0.0, appear_s: 0.04, climax_s: 0.14, sustain_s: 0.26, dissipate_s: 0.42 },
+      },
+      {
+        id: "dash_trail",
+        kind: "trail",
+        z_layer: "over",
+        count: 10,
+        radius_px: 14.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ease: "inBack",
+        fade_mode: "bayer4",
+        ramp: ["#9183cf", "#7264ad", "#3d3466", "#171429"],
+        envelope: { start_s: 0.02, appear_s: 0.06, climax_s: 0.16, sustain_s: 0.28, dissipate_s: 0.44 },
+      },
+    ],
+  },
+});
+
+/**
+ * Combined frozen map of all 24 `vsvfx/1` presets (6 core + 18 extended).
+ */
+export const ALL_VFX_PRESETS = Object.freeze({
+  ...BUILTIN_VFX_PRESETS,
+  ...VFX_EXTENDED_PRESETS,
+});
+
+/**
+ * Return sorted names of all 24 built-in + extended `vsvfx/1` presets.
+ * @returns {string[]}
+ */
+export function getAllVfxPresetNames() {
+  return Object.keys(ALL_VFX_PRESETS).sort();
+}
+
+/**
+ * Return a deep clone of any `vsvfx/1` preset (core or extended), or `null` if unknown.
  * @param {string} name
  * @returns {object|null}
  */
 export function getVfxPreset(name) {
   const key = String(name ?? "").trim();
-  if (!Object.prototype.hasOwnProperty.call(BUILTIN_VFX_PRESETS, key)) {
+  if (!Object.prototype.hasOwnProperty.call(ALL_VFX_PRESETS, key)) {
     return null;
   }
-  return _vfxDeepClone(BUILTIN_VFX_PRESETS[key]);
+  return _vfxDeepClone(ALL_VFX_PRESETS[key]);
 }
 
 /**
@@ -6415,7 +7422,9 @@ function _vfxEmptyBudget() {
     max_specks_per_node: VFX_MAX_SPECKS_PER_NODE,
     total_peak_specks: 0,
     max_total_peak_specks: VFX_MAX_TOTAL_PEAK_SPECKS,
+    visual_duration_s: 0.0,
     duration_s: 0.0,
+    total_duration_s: 0.0,
     max_duration_s: VFX_MAX_DURATION_S,
     uses_light: false,
     uses_shockwave: false,
@@ -6429,14 +7438,14 @@ function _vfxResolveExtends(specObj) {
     return { ok: true, merged: _vfxDeepClone(specObj), error: null };
   }
   const parentName = specObj.extends;
-  if (typeof parentName !== "string" || !Object.prototype.hasOwnProperty.call(BUILTIN_VFX_PRESETS, parentName)) {
+  if (typeof parentName !== "string" || !Object.prototype.hasOwnProperty.call(ALL_VFX_PRESETS, parentName)) {
     return {
       ok: false,
       merged: null,
       error: `Unknown extends preset '${String(parentName)}'`,
     };
   }
-  const merged = _vfxDeepClone(BUILTIN_VFX_PRESETS[parentName]);
+  const merged = _vfxDeepClone(ALL_VFX_PRESETS[parentName]);
   const keys = Object.keys(specObj);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
@@ -6447,6 +7456,16 @@ function _vfxResolveExtends(specObj) {
     } else {
       merged[k] = _vfxDeepClone(val);
     }
+  }
+  // When child specifies extends + valid ramp_preset without explicit palette_id/palette_colors,
+  // clear inherited palette_id so the requested ramp_preset renders true-hue.
+  const rawChildRp = specObj.ramp_preset;
+  const hasChildRp = typeof rawChildRp === "string"
+    && Object.prototype.hasOwnProperty.call(VFX_RAMPS, rawChildRp.trim().toLowerCase());
+  const hasChildPalette = Object.prototype.hasOwnProperty.call(specObj, "palette_id")
+    || Object.prototype.hasOwnProperty.call(specObj, "palette_colors");
+  if (hasChildRp && !hasChildPalette) {
+    merged.palette_id = null;
   }
   merged.extends = parentName;
   return { ok: true, merged, error: null };
@@ -6516,6 +7535,10 @@ export function compileVfxTree(spec) {
     return fail();
   }
   const merged = ext.merged;
+  const inheritedNodes = Object.prototype.hasOwnProperty.call(rawSpec, "extends")
+    && rawSpec.extends !== null
+    && rawSpec.extends !== undefined
+    && !Object.prototype.hasOwnProperty.call(rawSpec, "nodes");
 
   const schema = merged.schema === undefined ? VFX_SCHEMA : merged.schema;
   if (schema !== VFX_SCHEMA) {
@@ -6579,6 +7602,111 @@ export function compileVfxTree(spec) {
       const note = `Unknown palette_id '${paletteId}' without palette_colors override; kept original ramp stops unlocked`;
       schemaNotes.push(note);
       warnings.push(note);
+    }
+  }
+
+  // Root-level v1.6.8 craft fields
+  let loopFlag = false;
+  if (merged.loop !== undefined && merged.loop !== null) {
+    if (typeof merged.loop !== "boolean") {
+      errors.push("loop must be a boolean");
+    } else {
+      loopFlag = merged.loop;
+    }
+  }
+
+  let fadeOutS = 0.25;
+  if (merged.fade_out_s !== undefined && merged.fade_out_s !== null) {
+    if (!_vfxIsFiniteNum(merged.fade_out_s)) {
+      errors.push("fade_out_s must be a finite number");
+    } else {
+      const fv = merged.fade_out_s;
+      if (fv < 0.0 || fv > VFX_MAX_FADE_OUT_S) {
+        fadeOutS = _vfxClamp(fv, 0.0, VFX_MAX_FADE_OUT_S);
+        degraded = true;
+        schemaNotes.push(`Clamped fade_out_s from ${fv} to ${fadeOutS} (range [0, ${VFX_MAX_FADE_OUT_S}])`);
+      } else {
+        fadeOutS = fv;
+      }
+    }
+  }
+
+  let rootRpKey = "";
+  if (merged.ramp_preset !== undefined && merged.ramp_preset !== null) {
+    if (typeof merged.ramp_preset !== "string") {
+      degraded = true;
+      schemaNotes.push(`Unknown ramp_preset '${String(merged.ramp_preset)}'; ignored`);
+    } else {
+      const cand = merged.ramp_preset.trim().toLowerCase();
+      if (cand && Object.prototype.hasOwnProperty.call(VFX_RAMPS, cand)) {
+        rootRpKey = cand;
+      } else if (cand) {
+        degraded = true;
+        schemaNotes.push(`Unknown ramp_preset '${String(merged.ramp_preset)}'; ignored`);
+      }
+    }
+  }
+
+  let rootFadeMode = "alpha";
+  if (merged.fade_mode !== undefined && merged.fade_mode !== null) {
+    if (typeof merged.fade_mode === "string" && VFX_FADE_MODE_SET.has(merged.fade_mode)) {
+      rootFadeMode = merged.fade_mode;
+    } else {
+      degraded = true;
+      schemaNotes.push(`Unknown fade_mode '${String(merged.fade_mode)}'; defaulted to 'alpha'`);
+    }
+  }
+
+  let rootEase = "linear";
+  if (merged.ease !== undefined && merged.ease !== null) {
+    if (typeof merged.ease === "string" && VFX_EASE_MODE_SET.has(merged.ease)) {
+      rootEase = merged.ease;
+    } else {
+      degraded = true;
+      schemaNotes.push(`Unknown ease '${String(merged.ease)}'; defaulted to 'linear'`);
+    }
+  }
+
+  let rootGlowK = 0.0;
+  if (merged.glow_k !== undefined && merged.glow_k !== null) {
+    if (!_vfxIsFiniteNum(merged.glow_k)) {
+      errors.push("glow_k must be a finite number");
+    } else {
+      const gv = merged.glow_k;
+      if (gv < 0.0 || gv > VFX_MAX_GLOW_K) {
+        rootGlowK = _vfxClamp(gv, 0.0, VFX_MAX_GLOW_K);
+        degraded = true;
+        schemaNotes.push(`Clamped glow_k from ${gv} to ${rootGlowK} (range [0, ${VFX_MAX_GLOW_K}])`);
+      } else {
+        rootGlowK = gv;
+      }
+    }
+  }
+
+  let rootFlipX = false;
+  if (merged.flip_x !== undefined && merged.flip_x !== null) {
+    if (typeof merged.flip_x !== "boolean") {
+      errors.push("flip_x must be a boolean");
+    } else {
+      rootFlipX = merged.flip_x;
+    }
+  }
+
+  let rootFlipY = false;
+  if (merged.flip_y !== undefined && merged.flip_y !== null) {
+    if (typeof merged.flip_y !== "boolean") {
+      errors.push("flip_y must be a boolean");
+    } else {
+      rootFlipY = merged.flip_y;
+    }
+  }
+
+  let rootAngleDeg = 0.0;
+  if (merged.angle_deg !== undefined && merged.angle_deg !== null) {
+    if (!_vfxIsFiniteNum(merged.angle_deg)) {
+      errors.push("angle_deg must be a finite number");
+    } else {
+      rootAngleDeg = merged.angle_deg;
     }
   }
 
@@ -6752,15 +7880,14 @@ export function compileVfxTree(spec) {
       }
     }
 
-    // Ramp validation + Oklab palette lock
-    let rampNorm = [];
-    if (node.ramp === undefined || node.ramp === null) {
-      rampNorm = ["#ffffff", "#c0cbdc"];
-      warnings.push(`${prefix}.ramp omitted; defaulted to ['#ffffff', '#c0cbdc']`);
-    } else if (!Array.isArray(node.ramp) || node.ramp.length === 0) {
-      errors.push(`${prefix}.ramp must be a non-empty array of hex colors`);
-      continue;
-    } else {
+    // Ramp validation + 5-level extends/ramp_preset precedence + Oklab palette lock
+    let existingRampNorm = null;
+    if (node.ramp !== undefined && node.ramp !== null) {
+      if (!Array.isArray(node.ramp) || node.ramp.length === 0) {
+        errors.push(`${prefix}.ramp must be a non-empty array of hex colors`);
+        continue;
+      }
+      const tmpNorm = [];
       let badHex = false;
       for (let ci = 0; ci < node.ramp.length; ci++) {
         const nc = _vfxNormalizeHex(node.ramp[ci]);
@@ -6769,20 +7896,124 @@ export function compileVfxTree(spec) {
           badHex = true;
           break;
         }
-        rampNorm.push(nc);
+        tmpNorm.push(nc);
       }
       if (badHex) continue;
-      if (rampNorm.length > VFX_MAX_RAMP_STOPS) {
+      existingRampNorm = tmpNorm;
+    }
+
+    let nodeRpKey = "";
+    if (node.ramp_preset !== undefined && node.ramp_preset !== null) {
+      if (typeof node.ramp_preset !== "string") {
         degraded = true;
-        schemaNotes.push(`Truncated ${prefix}.ramp from ${rampNorm.length} to ${VFX_MAX_RAMP_STOPS} stops`);
-        rampNorm = rampNorm.slice(0, VFX_MAX_RAMP_STOPS);
+        schemaNotes.push(`Unknown ${prefix}.ramp_preset '${String(node.ramp_preset)}'; ignored`);
+      } else {
+        const candNrp = node.ramp_preset.trim().toLowerCase();
+        if (candNrp && Object.prototype.hasOwnProperty.call(VFX_RAMPS, candNrp)) {
+          nodeRpKey = candNrp;
+        } else if (candNrp) {
+          degraded = true;
+          schemaNotes.push(`Unknown ${prefix}.ramp_preset '${String(node.ramp_preset)}'; ignored`);
+        }
       }
+    }
+
+    let rampNorm;
+    if (nodeRpKey) {
+      const srcRp = VFX_RAMPS[nodeRpKey];
+      const targetLen = existingRampNorm !== null
+        ? Math.max(2, Math.min(VFX_MAX_RAMP_STOPS, existingRampNorm.length))
+        : srcRp.length;
+      rampNorm = fitRamp(srcRp, targetLen);
+    } else if (!inheritedNodes && existingRampNorm !== null) {
+      rampNorm = existingRampNorm.slice();
+    } else if (rootRpKey) {
+      const srcRp = VFX_RAMPS[rootRpKey];
+      const targetLen = existingRampNorm !== null
+        ? Math.max(2, Math.min(VFX_MAX_RAMP_STOPS, existingRampNorm.length))
+        : srcRp.length;
+      rampNorm = fitRamp(srcRp, targetLen);
+    } else if (existingRampNorm !== null) {
+      rampNorm = existingRampNorm.slice();
+    } else {
+      rampNorm = ["#ffffff", "#c0cbdc"];
+      warnings.push(`${prefix}.ramp omitted; defaulted to ['#ffffff', '#c0cbdc']`);
+    }
+
+    if (rampNorm.length > VFX_MAX_RAMP_STOPS) {
+      degraded = true;
+      schemaNotes.push(`Truncated ${prefix}.ramp from ${rampNorm.length} to ${VFX_MAX_RAMP_STOPS} stops`);
+      rampNorm = rampNorm.slice(0, VFX_MAX_RAMP_STOPS);
     }
 
     const rampOriginal = rampNorm.slice();
     const rampLocked = paletteLocked && resolvedPaletteColors.length >= 2
       ? _vfxSnapRampOklab(rampNorm, resolvedPaletteColors)
       : rampNorm.slice();
+
+    // Node-level craft fields (inherit root defaults when omitted)
+    let nFadeMode = rootFadeMode;
+    if (node.fade_mode !== undefined && node.fade_mode !== null) {
+      if (typeof node.fade_mode === "string" && VFX_FADE_MODE_SET.has(node.fade_mode)) {
+        nFadeMode = node.fade_mode;
+      } else {
+        degraded = true;
+        schemaNotes.push(`Unknown ${prefix}.fade_mode '${String(node.fade_mode)}'; defaulted to '${rootFadeMode}'`);
+      }
+    }
+
+    let nEase = rootEase;
+    if (node.ease !== undefined && node.ease !== null) {
+      if (typeof node.ease === "string" && VFX_EASE_MODE_SET.has(node.ease)) {
+        nEase = node.ease;
+      } else {
+        degraded = true;
+        schemaNotes.push(`Unknown ${prefix}.ease '${String(node.ease)}'; defaulted to '${rootEase}'`);
+      }
+    }
+
+    let nGlowK = rootGlowK;
+    if (node.glow_k !== undefined && node.glow_k !== null) {
+      if (!_vfxIsFiniteNum(node.glow_k)) {
+        errors.push(`${prefix}.glow_k must be a finite number`);
+        continue;
+      }
+      const gv = node.glow_k;
+      if (gv < 0.0 || gv > VFX_MAX_GLOW_K) {
+        nGlowK = _vfxClamp(gv, 0.0, VFX_MAX_GLOW_K);
+        degraded = true;
+        schemaNotes.push(`Clamped ${prefix}.glow_k from ${gv} to ${nGlowK} (range [0, ${VFX_MAX_GLOW_K}])`);
+      } else {
+        nGlowK = gv;
+      }
+    }
+
+    let nFlipX = rootFlipX;
+    if (node.flip_x !== undefined && node.flip_x !== null) {
+      if (typeof node.flip_x !== "boolean") {
+        errors.push(`${prefix}.flip_x must be a boolean`);
+        continue;
+      }
+      nFlipX = node.flip_x;
+    }
+
+    let nFlipY = rootFlipY;
+    if (node.flip_y !== undefined && node.flip_y !== null) {
+      if (typeof node.flip_y !== "boolean") {
+        errors.push(`${prefix}.flip_y must be a boolean`);
+        continue;
+      }
+      nFlipY = node.flip_y;
+    }
+
+    let nAngleDeg = rootAngleDeg;
+    if (node.angle_deg !== undefined && node.angle_deg !== null) {
+      if (!_vfxIsFiniteNum(node.angle_deg)) {
+        errors.push(`${prefix}.angle_deg must be a finite number`);
+        continue;
+      }
+      nAngleDeg = node.angle_deg;
+    }
 
     // Geometry / motion numeric fields with soft bounds
     let radiusPx = 12.0;
@@ -6838,10 +8069,21 @@ export function compileVfxTree(spec) {
       radius_px: radiusPx,
       pixel_size: pixelSize,
       outline_px: outlinePx,
+      fade_mode: nFadeMode,
+      glow_k: Math.round(nGlowK * 1e6) / 1e6,
+      ease: nEase,
+      flip_x: nFlipX,
+      flip_y: nFlipY,
+      angle_deg: Math.round(nAngleDeg * 1e6) / 1e6,
       ramp: rampLocked,
       ramp_original: rampOriginal,
       envelope,
     };
+    if (nodeRpKey) {
+      nodeEntry.ramp_preset = nodeRpKey;
+    } else if (rootRpKey && (inheritedNodes || existingRampNorm === null)) {
+      nodeEntry.ramp_preset = rootRpKey;
+    }
 
     const optKeys = ["speed_px_s", "gravity_px_s2", "rise_px_s", "spread_deg"];
     for (let oi = 0; oi < optKeys.length; oi++) {
@@ -6929,14 +8171,182 @@ export function compileVfxTree(spec) {
     );
   }
 
-  const durationS = Math.round(_vfxComputeTotalDuration(compiledNodes) * 1e6) / 1e6;
+  const nodesDurationS = _vfxComputeTotalDuration(compiledNodes);
+
+  // Validate loop_period_s
+  let loopPeriodS = 0.0;
+  const lpRaw = merged.loop_period_s;
+  if (loopFlag) {
+    if (lpRaw !== undefined && lpRaw !== null) {
+      if (!_vfxIsFiniteNum(lpRaw) || lpRaw <= 0.0) {
+        errors.push(`loop_period_s must be a positive finite number (got ${String(lpRaw)})`);
+      } else if (lpRaw < VFX_MIN_LOOP_PERIOD_S) {
+        loopPeriodS = VFX_MIN_LOOP_PERIOD_S;
+        degraded = true;
+        schemaNotes.push(`Clamped loop_period_s from ${lpRaw}s to ${VFX_MIN_LOOP_PERIOD_S}s`);
+      } else if (lpRaw > VFX_MAX_DURATION_S) {
+        loopPeriodS = VFX_MAX_DURATION_S;
+        degraded = true;
+        schemaNotes.push(`Clamped loop_period_s from ${lpRaw}s to ${VFX_MAX_DURATION_S}s`);
+      } else {
+        loopPeriodS = lpRaw;
+      }
+    } else if (nodesDurationS <= 0.0) {
+      errors.push("loop: true requires loop_period_s > 0 or positive node duration");
+    } else if (nodesDurationS < VFX_MIN_LOOP_PERIOD_S) {
+      loopPeriodS = VFX_MIN_LOOP_PERIOD_S;
+      degraded = true;
+      schemaNotes.push(`Clamped loop_period_s from ${nodesDurationS}s to ${VFX_MIN_LOOP_PERIOD_S}s`);
+    } else if (nodesDurationS > VFX_MAX_DURATION_S) {
+      loopPeriodS = VFX_MAX_DURATION_S;
+      degraded = true;
+      schemaNotes.push(`Clamped loop_period_s from ${nodesDurationS}s to ${VFX_MAX_DURATION_S}s`);
+    } else {
+      loopPeriodS = nodesDurationS;
+    }
+  } else if (lpRaw !== undefined && lpRaw !== null && _vfxIsFiniteNum(lpRaw) && lpRaw > 0.0) {
+    loopPeriodS = _vfxClamp(lpRaw, VFX_MIN_LOOP_PERIOD_S, VFX_MAX_DURATION_S);
+  }
+
+  // Validate act choreography (hard-rejected with loop: true)
+  let compiledAct = null;
+  let maxHitT = 0.0;
+  const actRaw = merged.act;
+  if (actRaw !== undefined && actRaw !== null) {
+    if (loopFlag) {
+      errors.push("loop: true cannot be combined with non-null act");
+    } else if (!_vfxIsPlainObject(actRaw)) {
+      errors.push("act must be an object or null");
+    } else {
+      const phaseVals = { windup_s: 0.0, release_s: 0.0, recovery_s: 0.0 };
+      const phaseKeys = ["windup_s", "release_s", "recovery_s"];
+      for (let pi = 0; pi < phaseKeys.length; pi++) {
+        const pk = phaseKeys[pi];
+        const pv = actRaw[pk] === undefined ? 0.0 : actRaw[pk];
+        if (!_vfxIsFiniteNum(pv) || pv < 0.0) {
+          errors.push(`act.${pk} must be a non-negative finite number (got ${String(pv)})`);
+        } else {
+          phaseVals[pk] = pv;
+        }
+      }
+      if (phaseVals.release_s < phaseVals.windup_s) {
+        errors.push(`act.release_s (${phaseVals.release_s}) < act.windup_s (${phaseVals.windup_s})`);
+      }
+      if (phaseVals.release_s + phaseVals.recovery_s > VFX_MAX_DURATION_S) {
+        errors.push(`act.release_s + act.recovery_s (${phaseVals.release_s + phaseVals.recovery_s}s) exceeds max_duration_s=${VFX_MAX_DURATION_S}s`);
+      }
+
+      const hitsRaw = actRaw.hits === undefined ? [] : actRaw.hits;
+      const compiledHits = [];
+      if (!Array.isArray(hitsRaw)) {
+        errors.push("act.hits must be an array");
+      } else if (hitsRaw.length > VFX_MAX_ACT_HITS) {
+        errors.push(`act.hits count ${hitsRaw.length} exceeds MAX_ACT_HITS=${VFX_MAX_ACT_HITS}`);
+      } else {
+        for (let hi = 0; hi < hitsRaw.length; hi++) {
+          const hp = `act.hits[${hi}]`;
+          const hItem = hitsRaw[hi];
+          if (!_vfxIsPlainObject(hItem)) {
+            errors.push(`${hp} must be an object`);
+            continue;
+          }
+          const ht = hItem.t_s;
+          if (!_vfxIsFiniteNum(ht)) {
+            errors.push(`${hp}.t_s must be a finite number`);
+            continue;
+          }
+          if (ht < 0.0 || ht > VFX_MAX_DURATION_S) {
+            errors.push(`${hp}.t_s (${ht}) out of range [0, ${VFX_MAX_DURATION_S}]`);
+            continue;
+          }
+          const hTag = String(hItem.tag || `hit_${hi}`).trim() || `hit_${hi}`;
+          const hFeel = {
+            freeze_s: 0.0,
+            flash_s: 0.0,
+            flash_color: VFX_DEFAULT_HIT_FLASH_COLOR,
+            kick_px: 0.0,
+            kick_s: 0.0,
+          };
+          const fCaps = [
+            ["freeze_s", VFX_MAX_HITSTOP_S],
+            ["flash_s", VFX_MAX_HIT_FLASH_S],
+            ["kick_px", VFX_MAX_CAMERA_KICK_PX],
+            ["kick_s", VFX_MAX_CAMERA_KICK_S],
+          ];
+          for (let fi = 0; fi < fCaps.length; fi++) {
+            const [fk, fmax] = fCaps[fi];
+            if (hItem[fk] === undefined || hItem[fk] === null) continue;
+            const fv = hItem[fk];
+            if (!_vfxIsFiniteNum(fv)) {
+              errors.push(`${hp}.${fk} must be a finite number`);
+              continue;
+            }
+            if (fv < 0.0 || fv > fmax) {
+              const clampedFv = _vfxClamp(fv, 0.0, fmax);
+              hFeel[fk] = clampedFv;
+              degraded = true;
+              schemaNotes.push(`Clamped ${hp}.${fk} from ${fv} to ${clampedFv} (range [0, ${fmax}])`);
+            } else {
+              hFeel[fk] = fv;
+            }
+          }
+          if (hFeel.kick_px > 0.0 && (hItem.kick_s === undefined || hItem.kick_s === null)) {
+            hFeel.kick_s = 0.16;
+          }
+          if (hItem.flash_color !== undefined && hItem.flash_color !== null) {
+            const ncFc = _vfxNormalizeHex(hItem.flash_color);
+            if (!ncFc) {
+              errors.push(`Invalid ${hp}.flash_color '${String(hItem.flash_color)}'`);
+            } else {
+              hFeel.flash_color = ncFc;
+            }
+          }
+          compiledHits.push({
+            t_s: Math.round(ht * 1e6) / 1e6,
+            tag: hTag,
+            ...hFeel,
+          });
+          if (ht > maxHitT) maxHitT = ht;
+        }
+        // Stable sort ascending by t_s
+        compiledHits.sort((a, b) => a.t_s - b.t_s);
+      }
+
+      compiledAct = {
+        windup_s: Math.round(phaseVals.windup_s * 1e6) / 1e6,
+        release_s: Math.round(phaseVals.release_s * 1e6) / 1e6,
+        recovery_s: Math.round(phaseVals.recovery_s * 1e6) / 1e6,
+        hits: compiledHits,
+      };
+      if (
+        merged.game_feel !== undefined
+        && merged.game_feel !== null
+        && compiledHits.length > 0
+        && (gfOut.hit_flash_s > 0.0 || gfOut.hitstop_s > 0.0 || gfOut.camera_kick_px > 0.0)
+      ) {
+        warnings.push("Both root game_feel and non-empty act.hits are specified; act.hits supersedes root game_feel at runtime");
+      }
+      if (maxHitT > nodesDurationS) {
+        warnings.push(`act hit at ${maxHitT}s extends past visual duration ${nodesDurationS}s`);
+      }
+    }
+  }
+
+  if (errors.length > 0) return fail();
+
+  const visualDurationS = Math.round((loopFlag ? loopPeriodS : nodesDurationS) * 1e6) / 1e6;
+  const effectiveDurationS = Math.round(
+    (compiledAct !== null ? Math.max(nodesDurationS, maxHitT) : visualDurationS) * 1e6
+  ) / 1e6;
   const budget = {
     node_count: compiledNodes.length,
     max_nodes: VFX_MAX_NODES,
     max_specks_per_node: VFX_MAX_SPECKS_PER_NODE,
     total_peak_specks: peakSpecks,
     max_total_peak_specks: VFX_MAX_TOTAL_PEAK_SPECKS,
-    duration_s: durationS,
+    visual_duration_s: visualDurationS,
+    duration_s: effectiveDurationS,
+    total_duration_s: effectiveDurationS,
     max_duration_s: VFX_MAX_DURATION_S,
     uses_light: usesLight,
     uses_shockwave: usesShockwave,
@@ -6953,10 +8363,23 @@ export function compileVfxTree(spec) {
     palette_locked: paletteLocked,
     palette_source: paletteSource,
     palette_colors: resolvedPaletteColors.slice(),
+    loop: loopFlag,
+    loop_period_s: Math.round(loopPeriodS * 1e6) / 1e6,
+    fade_out_s: Math.round(fadeOutS * 1e6) / 1e6,
+    fade_mode: rootFadeMode,
+    glow_k: Math.round(rootGlowK * 1e6) / 1e6,
+    ease: rootEase,
+    flip_x: rootFlipX,
+    flip_y: rootFlipY,
+    angle_deg: Math.round(rootAngleDeg * 1e6) / 1e6,
     game_feel: gfOut,
+    act: compiledAct,
     nodes: compiledNodes,
     budget: { ...budget },
   };
+  if (rootRpKey) {
+    compiled.ramp_preset = rootRpKey;
+  }
   if (Object.prototype.hasOwnProperty.call(merged, "extends")) {
     compiled.extends = merged.extends;
   }
@@ -7010,10 +8433,26 @@ export class VfxTreePlayer2D {
     this._groundOriginY = _vfxIsFiniteNum(opts.groundOriginY) ? opts.groundOriginY : this._originY;
     this._yawRad = _vfxIsFiniteNum(opts.yawRad) ? opts.yawRad : 0.0;
     this._elapsed = 0.0;
-    const rawDur = this._compiled.budget?.duration_s ?? _vfxComputeTotalDuration(this._nodes);
+    const rawDur = this._compiled.budget?.total_duration_s
+      ?? this._compiled.budget?.duration_s
+      ?? _vfxComputeTotalDuration(this._nodes);
     this._duration = _vfxIsFiniteNum(rawDur) && rawDur >= 0.0 ? rawDur : 0.0;
+    this._loop = Boolean(this._compiled.loop);
+    const rawLp = this._compiled.loop_period_s;
+    this._loopPeriod = _vfxIsFiniteNum(rawLp) && rawLp > 1e-6
+      ? rawLp
+      : (this._loop ? Math.max(VFX_MIN_LOOP_PERIOD_S, this._duration) : 0.0);
+    const rawFo = this._compiled.fade_out_s;
+    this._fadeOutS = _vfxClamp(_vfxIsFiniteNum(rawFo) ? rawFo : 0.25, 0.0, VFX_MAX_FADE_OUT_S);
+    this._stopping = false;
+    this._stopElapsed = 0.0;
+    this._prevCycleIdx = 0;
+    this._act = _vfxIsPlainObject(this._compiled.act) ? this._compiled.act : null;
+    this._actHits = this._act && Array.isArray(this._act.hits) ? this._act.hits : [];
+    this._firedActHits = new Set();
     this._finished = false;
-    this._gameFeelFired = false;
+    // Non-empty act.hits strictly supersedes root game_feel
+    this._gameFeelFired = this._actHits.length > 0;
     this._firedNodes = new Set();
     this._particleSeeds = [];
     this._groundPrims = [];
@@ -7034,6 +8473,10 @@ export class VfxTreePlayer2D {
       const spreadDeg = hasSpread ? node.spread_deg : 360.0;
       const spreadRad = (_vfxClamp(spreadDeg, 1.0, 360.0) * Math.PI) / 180.0;
       const useCone = hasSpread && spreadDeg < 359.0;
+      const flipX = Boolean(node.flip_x);
+      const flipY = Boolean(node.flip_y);
+      const angleRad = (_vfxIsFiniteNum(node.angle_deg) ? node.angle_deg : 0.0) * (Math.PI / 180.0);
+      const det = (flipX ? -1.0 : 1.0) * (flipY ? -1.0 : 1.0);
       let st = (baseSeed ^ Math.imul((ni + 1) | 0, 0x9E3779B1)) >>> 0;
       const specs = new Array(count);
       for (let pi = 0; pi < count; pi++) {
@@ -7041,16 +8484,23 @@ export class VfxTreePlayer2D {
         const r1 = mulberry32Step(st); st = r1.state;
         const r2 = mulberry32Step(st); st = r2.state;
         const r3 = mulberry32Step(st); st = r3.state;
-        const ang = useCone
-          ? this._yawRad + (r0.unit - 0.5) * spreadRad
-          : r0.unit * VFX_TAU + this._yawRad;
+        let uP = 0.0;
+        if (this._loop) {
+          const r4 = mulberry32Step(st); st = r4.state;
+          uP = r4.unit;
+        }
+        const baseAng = useCone
+          ? (r0.unit - 0.5) * spreadRad
+          : r0.unit * VFX_TAU;
+        const ang = transformLocalAngle(baseAng, flipX, flipY, angleRad) + this._yawRad;
         specs[pi] = {
           ang,
           spdMul: kind === "smoke" ? 0.6 + 0.6 * r1.unit : 0.35 + 0.80 * r1.unit,
           colJit: r2.unit * 0.25,
           fadeRoll: r3.unit,
+          uP,
           radMul: r2.unit,
-          arcJit: (r2.unit - 0.5) * 5.0,
+          arcJit: (r2.unit - 0.5) * 5.0 * det,
         };
       }
       this._particleSeeds.push(specs);
@@ -7068,36 +8518,98 @@ export class VfxTreePlayer2D {
     this._overPrims = [];
     if (this._finished) return;
 
+    let stopAlpha = 1.0;
+    if (this._stopping) {
+      if (this._fadeOutS <= 0.0) return;
+      stopAlpha = _vfxClamp(1.0 - this._stopElapsed / this._fadeOutS, 0.0, 1.0);
+      if (stopAlpha <= 0.001) return;
+    }
+
+    const evalT = this._loop ? vfxCycle(this._elapsed, this._loopPeriod) * this._loopPeriod : this._elapsed;
+    const baseSeed = Number(this._compiled.seed ?? 0) >>> 0;
+
     for (let ni = 0; ni < this._nodes.length; ni++) {
       const node = this._nodes[ni];
-      const env = node.envelope;
-      const ev = evalVfxEnvelope(env, this._elapsed);
-      if (!ev.active || ev.alpha <= 0.01) continue;
-
       const kind = node.kind;
       if (kind === "light_pulse" || kind === "decal_scorch") continue;
+
+      const env = node.envelope;
+      const startS = env.start_s;
+      const dissipateS = env.dissipate_s;
+      const nodeSpan = Math.max(1e-6, dissipateS - startS);
+      const isParticle = VFX_SPECK_KINDS.has(kind);
+
+      let prog = 0.0;
+      let alpha = 1.0;
+      let sc = 1.0;
+      if (this._loop && isParticle) {
+        prog = 0.0;
+        alpha = stopAlpha;
+        sc = 1.0;
+      } else if (this._loop && !isParticle) {
+        const phase = vfxCycle(evalT, this._loopPeriod);
+        const sWave = Math.sin(VFX_TAU * phase);
+        const cWave = 0.5 - 0.5 * Math.cos(VFX_TAU * phase);
+        if (kind === "ring" || kind === "shockwave") {
+          alpha = (0.70 + 0.30 * cWave) * stopAlpha;
+          sc = 1.0;
+          prog = cWave;
+        } else {
+          alpha = (0.72 + 0.28 * sWave) * stopAlpha;
+          sc = 0.90 + 0.15 * sWave;
+          prog = cWave;
+        }
+        if (alpha <= 0.01) continue;
+      } else {
+        const ev = evalVfxEnvelope(env, evalT);
+        if (!ev.active || ev.alpha <= 0.01) continue;
+        prog = ev.progress;
+        alpha = _vfxClamp(ev.alpha * stopAlpha, 0.0, 1.0);
+        sc = ev.scale;
+        if (alpha <= 0.01) continue;
+      }
+
+      const fadeMode = typeof node.fade_mode === "string" && VFX_FADE_MODE_SET.has(node.fade_mode)
+        ? node.fade_mode
+        : "alpha";
+      const glowK = _vfxIsFiniteNum(node.glow_k) ? node.glow_k : 0.0;
+      const easeMode = typeof node.ease === "string" && VFX_EASE_MODE_SET.has(node.ease)
+        ? node.ease
+        : "linear";
+      const easeProg = evalVfxEase(easeMode, prog);
+      const flipX = Boolean(node.flip_x);
+      const flipY = Boolean(node.flip_y);
+      const angleRad = (_vfxIsFiniteNum(node.angle_deg) ? node.angle_deg : 0.0) * (Math.PI / 180.0);
+      const det = (flipX ? -1.0 : 1.0) * (flipY ? -1.0 : 1.0);
 
       const zLayer = node.z_layer === "ground" ? "ground" : "over";
       const target = zLayer === "ground" ? this._groundPrims : this._overPrims;
       const baseX = zLayer === "ground" ? this._groundOriginX : this._originX;
       const baseY = zLayer === "ground" ? this._groundOriginY : this._originY;
-      const offX = Array.isArray(node.offset_xy) ? node.offset_xy[0] : 0.0;
-      const offY = Array.isArray(node.offset_xy) ? node.offset_xy[1] : 0.0;
+      const rawOffX = Array.isArray(node.offset_xy) ? node.offset_xy[0] : 0.0;
+      const rawOffY = Array.isArray(node.offset_xy) ? node.offset_xy[1] : 0.0;
+      const [offX, offY] = transformLocalXY(rawOffX, rawOffY, flipX, flipY, angleRad);
       const ncx = baseX + offX;
       const ncy = baseY + offY;
       const radius = _vfxIsFiniteNum(node.radius_px) ? node.radius_px : 12.0;
       const ps = Math.max(1, Math.trunc(_vfxIsFiniteNum(node.pixel_size) ? node.pixel_size : 1));
       const outlinePx = Math.max(0, Math.trunc(_vfxIsFiniteNum(node.outline_px) ? node.outline_px : 0));
       const outline = outlinePx > 0 ? VFX_DEFAULT_INK_OUTLINE_HEX : null;
-      const prog = ev.progress;
-      const alpha = _vfxClamp(ev.alpha, 0.0, 1.0);
-      const sc = ev.scale;
       const col = this._sampleRamp(node, prog);
-      const dtLocal = Math.max(0.0, this._elapsed - env.start_s);
+      const dtLocal = Math.max(0.0, evalT - startS);
       const pspecs = this._particleSeeds[ni] || [];
 
       if (kind === "flash") {
-        const r = Math.max(1, Math.round(radius * sc * Math.max(0.25, alpha)));
+        let r;
+        let outA = alpha;
+        if (fadeMode === "shrink") {
+          const rF = radius * sc * alpha;
+          if (rF < 0.5) continue;
+          r = Math.max(1, Math.floor(rF + 0.5));
+          outA = 1.0;
+        } else {
+          r = Math.max(1, Math.round(radius * sc * Math.max(0.25, alpha)));
+        }
         target.push({
           kind: "flash",
           z_layer: zLayer,
@@ -7105,34 +8617,69 @@ export class VfxTreePlayer2D {
           y: Math.round(ncy),
           size: ps,
           radius: r,
-          angle: this._yawRad,
+          angle: this._yawRad + angleRad,
           spread: 0.0,
           color: col,
           coreColor: this._sampleRamp(node, 0.0),
           outline,
-          alpha,
+          alpha: outA,
+          fade_mode: fadeMode,
+          glow_k: glowK,
+          speck_index: 0,
         });
       } else if (kind === "ring" || kind === "shockwave") {
-        const curR = Math.max(2, Math.round(radius * (0.20 + 0.80 * prog)));
+        const curR = this._loop
+          ? Math.max(2, Math.round(radius * (0.75 + 0.25 * prog)))
+          : Math.max(2, Math.round(radius * Math.max(0.05, 0.20 + 0.80 * easeProg)));
+        let szR = ps;
+        let outAR = alpha;
+        if (fadeMode === "shrink") {
+          if (szR * alpha < 0.5) continue;
+          szR = Math.max(1, Math.floor(szR * alpha + 0.5));
+          outAR = 1.0;
+        }
         target.push({
           kind,
           z_layer: zLayer,
           x: Math.round(ncx),
           y: Math.round(ncy),
-          size: ps,
+          size: szR,
           radius: curR,
-          angle: this._yawRad,
+          angle: this._yawRad + angleRad,
           spread: 0.0,
           color: col,
           outline,
-          alpha,
+          alpha: outAR,
+          fade_mode: fadeMode,
+          glow_k: glowK,
+          speck_index: 0,
         });
       } else if (kind === "arc") {
-        const spreadRad = ((_vfxIsFiniteNum(node.spread_deg) ? node.spread_deg : 360.0) * Math.PI) / 180.0;
-        for (let pi = 0; pi < pspecs.length; pi++) {
+        const spreadRad = (((_vfxIsFiniteNum(node.spread_deg) ? node.spread_deg : 360.0) * Math.PI) / 180.0) * det;
+        const nArcs = pspecs.length;
+        for (let pi = 0; pi < nArcs; pi++) {
           const pd = pspecs[pi];
-          const segLen = radius * (0.35 + 0.65 * prog);
-          const acol = this._sampleRamp(node, _vfxClamp(prog * 0.4 + pd.colJit * 2.4, 0.0, 1.0));
+          let pAlpha = alpha;
+          let pProg = prog;
+          let pEase = easeProg;
+          if (this._loop) {
+            const phaseOff = (pi + pd.uP) / Math.max(1, nArcs);
+            const pPhase = vfxCycle(evalT / this._loopPeriod + phaseOff, 1.0);
+            const evP = evalVfxEnvelope(env, startS + pPhase * nodeSpan);
+            pAlpha = _vfxClamp(evP.alpha * stopAlpha, 0.0, 1.0);
+            if (pAlpha <= 0.01) continue;
+            pProg = pPhase;
+            pEase = evalVfxEase(easeMode, pProg);
+          }
+          let szA = ps;
+          let outAA = pAlpha;
+          if (fadeMode === "shrink") {
+            if (szA * pAlpha < 0.5) continue;
+            szA = Math.max(1, Math.floor(szA * pAlpha + 0.5));
+            outAA = 1.0;
+          }
+          const segLen = Math.max(2.0, radius * Math.max(0.05, 0.35 + 0.65 * pEase));
+          const acol = this._sampleRamp(node, _vfxClamp(pProg * 0.4 + pd.colJit * 2.4, 0.0, 1.0));
           target.push({
             kind: "arc",
             z_layer: zLayer,
@@ -7140,40 +8687,70 @@ export class VfxTreePlayer2D {
             y: Math.round(ncy + Math.sin(pd.ang) * segLen * 0.5),
             originX: Math.round(ncx),
             originY: Math.round(ncy),
-            size: ps,
+            size: szA,
             radius: Math.max(2, Math.round(segLen)),
             angle: pd.ang,
             spread: spreadRad,
             jitter: pd.arcJit,
             color: acol,
             outline,
-            alpha,
+            alpha: outAA,
+            fade_mode: fadeMode,
+            glow_k: glowK,
+            speck_index: pi,
           });
         }
       } else {
         const speed = (_vfxIsFiniteNum(node.speed_px_s) ? node.speed_px_s : 55.0) * 0.35;
         const grav = (_vfxIsFiniteNum(node.gravity_px_s2) ? node.gravity_px_s2 : (kind === "debris" ? 40.0 : 0.0)) * 0.25;
         const rise = (_vfxIsFiniteNum(node.rise_px_s) ? node.rise_px_s : (kind === "smoke" ? 22.0 : 0.0)) * 0.45;
-        const spreadRad = ((_vfxIsFiniteNum(node.spread_deg) ? node.spread_deg : 360.0) * Math.PI) / 180.0;
-        for (let pi = 0; pi < pspecs.length; pi++) {
+        const spreadRad = (((_vfxIsFiniteNum(node.spread_deg) ? node.spread_deg : 360.0) * Math.PI) / 180.0) * det;
+        const nPts = pspecs.length;
+        for (let pi = 0; pi < nPts; pi++) {
           const pd = pspecs[pi];
-          if (alpha < 0.30 && pd.fadeRoll > alpha * 2.5) continue;
+          let pAlpha = alpha;
+          let pSc = sc;
+          let pProg = prog;
+          let pEase = easeProg;
+          let dtP = dtLocal;
+          if (this._loop) {
+            const phaseOff = (pi + pd.uP) / Math.max(1, nPts);
+            const pPhase = vfxCycle(evalT / this._loopPeriod + phaseOff, 1.0);
+            const evP = evalVfxEnvelope(env, startS + pPhase * nodeSpan);
+            pAlpha = _vfxClamp(evP.alpha * stopAlpha, 0.0, 1.0);
+            if (pAlpha <= 0.01) continue;
+            pSc = evP.scale;
+            pProg = pPhase;
+            pEase = evalVfxEase(easeMode, pProg);
+            dtP = pPhase * nodeSpan;
+          }
+          if (fadeMode === "alpha" && pAlpha < 0.30 && pd.fadeRoll > pAlpha * 2.5) continue;
+          const dtTravel = pEase * nodeSpan;
           const spd = speed * pd.spdMul;
-          const pcol = this._sampleRamp(node, _vfxClamp(prog * 0.8 + pd.colJit, 0.0, 1.0));
+          const pcol = this._sampleRamp(node, _vfxClamp(pProg * 0.8 + pd.colJit, 0.0, 1.0));
           let px = ncx;
           let py = ncy;
           let sz = ps;
           if (kind === "smoke") {
             const rad0 = pd.radMul * Math.min(radius * 0.45, 9.0);
-            px = ncx + Math.cos(pd.ang) * (rad0 + prog * 5.0);
-            py = ncy + Math.sin(pd.ang) * (rad0 * 0.5) - dtLocal * rise * pd.spdMul;
-            sz = Math.max(1, Math.round(ps * (0.7 + 0.7 * sc)));
+            const noiseDx = this._loop
+              ? vfxLoopNoise(pi, ni, pProg, (baseSeed + pi) >>> 0) * 1.5
+              : 0.0;
+            px = ncx + Math.cos(pd.ang) * (rad0 + Math.max(0.0, pEase) * 5.0) + noiseDx;
+            py = ncy + Math.sin(pd.ang) * (rad0 * 0.5) - dtP * rise * pd.spdMul;
+            sz = Math.max(1, Math.round(ps * (0.7 + 0.7 * pSc)));
           } else if (kind === "trail") {
-            px = ncx + Math.cos(pd.ang) * Math.min(radius, 18.0) * prog;
-            py = ncy + Math.sin(pd.ang) * Math.min(radius, 18.0) * prog;
+            px = ncx + Math.cos(pd.ang) * Math.min(radius, 18.0) * pEase;
+            py = ncy + Math.sin(pd.ang) * Math.min(radius, 18.0) * pEase;
           } else {
-            px = ncx + Math.cos(pd.ang) * spd * dtLocal;
-            py = ncy + Math.sin(pd.ang) * spd * dtLocal + 0.5 * grav * dtLocal * dtLocal;
+            px = ncx + Math.cos(pd.ang) * spd * dtTravel;
+            py = ncy + Math.sin(pd.ang) * spd * dtTravel + 0.5 * grav * dtP * dtP;
+          }
+          let outAP = pAlpha;
+          if (fadeMode === "shrink") {
+            if (sz * pAlpha < 0.5) continue;
+            sz = Math.max(1, Math.floor(sz * pAlpha + 0.5));
+            outAP = 1.0;
           }
           target.push({
             kind,
@@ -7186,7 +8763,10 @@ export class VfxTreePlayer2D {
             spread: spreadRad,
             color: pcol,
             outline,
-            alpha,
+            alpha: outAP,
+            fade_mode: fadeMode,
+            glow_k: glowK,
+            speck_index: pi,
           });
         }
       }
@@ -7194,8 +8774,9 @@ export class VfxTreePlayer2D {
   }
 
   /**
-   * Drain due trigger events (`game_feel`, `shockwave`, `decal_scorch`, `light_pulse`).
+   * Drain due trigger events (`game_feel`, `act_hit`, `shockwave`, `decal_scorch`, `light_pulse`).
    * Nodes with `start_s === 0` fire synchronously at `tNow === 0`.
+   * Never short-circuits on `_finished` so terminal-step `act_hit` events drain cleanly.
    * @param {number} [tNow=-1]
    * @returns {object[]}
    */
@@ -7223,6 +8804,29 @@ export class VfxTreePlayer2D {
       }
     }
 
+    if (!this._loop && !this._stopping && this._actHits.length > 0) {
+      for (let hi = 0; hi < this._actHits.length; hi++) {
+        if (this._firedActHits.has(hi)) continue;
+        const h = this._actHits[hi];
+        const ht = _vfxIsFiniteNum(h.t_s) ? h.t_s : 0.0;
+        if (ht <= tCheck + 1e-6) {
+          this._firedActHits.add(hi);
+          out.push({
+            kind: "act_hit",
+            hit_index: hi,
+            tag: String(h.tag || `hit_${hi}`),
+            t: ht,
+            hit_flash_s: _vfxIsFiniteNum(h.flash_s) ? h.flash_s : 0.0,
+            hit_flash_color: h.flash_color || VFX_DEFAULT_HIT_FLASH_COLOR,
+            hitstop_s: _vfxIsFiniteNum(h.freeze_s) ? h.freeze_s : 0.0,
+            camera_kick_px: _vfxIsFiniteNum(h.kick_px) ? h.kick_px : 0.0,
+            camera_kick_s: _vfxIsFiniteNum(h.kick_s) ? h.kick_s : 0.0,
+          });
+        }
+      }
+    }
+
+    const tNodeCheck = this._loop ? vfxCycle(tCheck, this._loopPeriod) * this._loopPeriod : tCheck;
     for (let ni = 0; ni < this._nodes.length; ni++) {
       const node = this._nodes[ni];
       const nid = String(node.id || `node_${ni}`);
@@ -7230,7 +8834,7 @@ export class VfxTreePlayer2D {
       const kind = node.kind;
       if (kind !== "shockwave" && kind !== "decal_scorch" && kind !== "light_pulse") continue;
       const startS = node.envelope.start_s;
-      if (startS <= tCheck + 1e-6) {
+      if (startS <= tNodeCheck + 1e-6) {
         this._firedNodes.add(nid);
         const radiusPx = _vfxIsFiniteNum(node.radius_px) ? node.radius_px : 12.0;
         const col0 = this._sampleRamp(node, 0.0);
@@ -7278,6 +8882,31 @@ export class VfxTreePlayer2D {
   }
 
   /**
+   * Stop playback with an optional smooth fade-out duration in seconds.
+   * Passing `0` finishes immediately; passing `< 0` uses the compiled `fade_out_s`.
+   * @param {number} [fadeOutS=-1]
+   */
+  stop(fadeOutS = -1) {
+    if (this._finished) return;
+    const effFade = fadeOutS < 0 || !_vfxIsFiniteNum(fadeOutS)
+      ? this._fadeOutS
+      : _vfxClamp(fadeOutS, 0.0, VFX_MAX_FADE_OUT_S);
+    this._fadeOutS = effFade;
+    if (effFade <= 0.0) {
+      this._finished = true;
+      this._stopping = false;
+      this._groundPrims = [];
+      this._overPrims = [];
+      return;
+    }
+    if (!this._stopping) {
+      this._stopping = true;
+      this._stopElapsed = 0.0;
+    }
+    this._rebuildPrimitives();
+  }
+
+  /**
    * Advance the VFX playback timer by `dt` seconds (NaN/Inf/`dt<=0` safe).
    * @param {number} dt
    */
@@ -7285,6 +8914,29 @@ export class VfxTreePlayer2D {
     if (this._finished || !_vfxIsFiniteNum(dt) || dt <= 0.0) return;
     const safeDt = Math.min(dt, VFX_MAX_DURATION_S + 1.0);
     this._elapsed += safeDt;
+    if (this._stopping) {
+      this._stopElapsed += safeDt;
+      if (this._stopElapsed >= this._fadeOutS - 1e-9) {
+        this._finished = true;
+        this._groundPrims = [];
+        this._overPrims = [];
+        return;
+      }
+    }
+    if (this._loop) {
+      const cycIdx = Math.floor(this._elapsed / Math.max(1e-6, this._loopPeriod));
+      if (cycIdx > this._prevCycleIdx) {
+        this._prevCycleIdx = cycIdx;
+        for (let ni = 0; ni < this._nodes.length; ni++) {
+          const nd = this._nodes[ni];
+          if (nd.kind === "light_pulse") {
+            this._firedNodes.delete(String(nd.id || `node_${ni}`));
+          }
+        }
+      }
+      this._rebuildPrimitives();
+      return;
+    }
     if (this._elapsed > this._duration + 1e-6) {
       this._elapsed = this._duration;
       this._finished = true;
@@ -7310,6 +8962,14 @@ export class VfxTreePlayer2D {
     return this._finished;
   }
 
+  isLooping() {
+    return this._loop;
+  }
+
+  isStopping() {
+    return this._stopping;
+  }
+
   getActiveCount() {
     if (this._finished) return 0;
     return this._groundPrims.length + this._overPrims.length;
@@ -7318,7 +8978,9 @@ export class VfxTreePlayer2D {
 
 /**
  * Draw active `VfxTreePlayer2D` primitives onto a Canvas2D context using
- * integer art-pixel snapped `fillRect` calls + optional 1px dark ink outline.
+ * integer art-pixel snapped `fillRect` calls, optional pre-dither Bayer 4x4
+ * exterior outline, and isolated behind-ink `"lighter"` additive glow halos.
+ * When `glow_k == 0`, zero extra `save/restore` calls are emitted.
  * @param {CanvasRenderingContext2D|object} ctx
  * @param {VfxTreePlayer2D} player
  * @param {number} cx
@@ -7347,6 +9009,7 @@ export function drawVfxTree2D(ctx, player, cx, cy, pixelScale = 2, zFilter = "al
 
   const baseAlpha = _vfxIsFiniteNum(ctx.globalAlpha) ? ctx.globalAlpha : 1.0;
   let drawCount = 0;
+  let bayerBudget = 0;
 
   const snapRect = (ax, ay, aw, ah) => {
     const x = scx + Math.round(ax) * ps;
@@ -7357,7 +9020,7 @@ export function drawVfxTree2D(ctx, player, cx, cy, pixelScale = 2, zFilter = "al
     drawCount += 1;
   };
 
-  const collectPrimArtRects = (p) => {
+  const collectPrimArtRects = (p, capFlashForBayer = false) => {
     const rects = [];
     const kind = p.kind;
     const sz = Math.max(1, Math.round(_vfxIsFiniteNum(p.size) ? p.size : 1));
@@ -7365,7 +9028,8 @@ export function drawVfxTree2D(ctx, player, cx, cy, pixelScale = 2, zFilter = "al
     const py = Math.round(p.y);
 
     if (kind === "flash") {
-      const r = Math.max(1, Math.round(_vfxIsFiniteNum(p.radius) ? p.radius : 4));
+      let r = Math.max(1, Math.round(_vfxIsFiniteNum(p.radius) ? p.radius : 4));
+      if (capFlashForBayer) r = Math.min(r, 24);
       for (let dy = -r; dy <= r; dy++) {
         const hw = Math.floor(Math.sqrt(Math.max(0, r * r - dy * dy)));
         rects.push([px - hw, py + dy, hw * 2 + 1, 1, p.color]);
@@ -7417,14 +9081,220 @@ export function drawVfxTree2D(ctx, player, cx, cy, pixelScale = 2, zFilter = "al
     return rects;
   };
 
+  const drawGlowPrim = (p) => {
+    const glowK = _vfxClamp(_vfxIsFiniteNum(p.glow_k) ? p.glow_k : 0.0, 0.0, VFX_MAX_GLOW_K);
+    if (glowK <= 0.001) return;
+    const alpha = _vfxClamp(_vfxIsFiniteNum(p.alpha) ? p.alpha : 1.0, 0.0, 1.0);
+    const gAlpha = _vfxClamp(glowK * alpha, 0.0, 1.0);
+    if (gAlpha <= 0.01) return;
+    const kind = p.kind;
+    const sz = Math.max(1, Math.round(_vfxIsFiniteNum(p.size) ? p.size : 1));
+    const fadeMode = typeof p.fade_mode === "string" ? p.fade_mode : "alpha";
+    if (fadeMode === "bayer4") {
+      if (alpha <= 0.5 / 16.0) return;
+      if (
+        sz === 1
+        && kind !== "flash"
+        && kind !== "ring"
+        && kind !== "shockwave"
+        && kind !== "arc"
+        && alpha < 15.5 / 16.0
+      ) {
+        const spi = Math.trunc(_vfxIsFiniteNum(p.speck_index) ? p.speck_index : 0);
+        if (!bayer4Keep(spi & 3, (spi >> 2) & 3, alpha)) return;
+      }
+    }
+    const rects = collectPrimArtRects(p, fadeMode === "bayer4");
+    if (!rects.length) return;
+    ctx.globalAlpha = baseAlpha * gAlpha;
+    ctx.fillStyle = p.color;
+    const pad = kind === "flash" ? 3 : 2;
+    for (let ri = 0; ri < rects.length; ri++) {
+      const [ax, ay, aw, ah] = rects[ri];
+      snapRect(ax - pad, ay - pad, aw + pad * 2, ah + pad * 2);
+    }
+  };
+
+  const drawBayerRectCells = (x0, y0, w, h, alpha) => {
+    if (w <= 0 || h <= 0) return;
+    const rem = VFX_MAX_BAYER_RECTS_PER_UNIT - bayerBudget;
+    if (rem <= 0) {
+      if (bayer4Keep(x0, y0, alpha)) {
+        snapRect(x0, y0, w, h);
+        bayerBudget += 1;
+      }
+      return;
+    }
+    let step = 1;
+    if (w * h > rem) {
+      step = 2;
+      if (Math.ceil(w / 2) * Math.ceil(h / 2) > rem) step = 4;
+    }
+    const yEnd = y0 + h;
+    const xEnd = x0 + w;
+    for (let y = y0; y < yEnd; y += step) {
+      const ch = Math.min(step, yEnd - y);
+      for (let x = x0; x < xEnd; x += step) {
+        const cw = Math.min(step, xEnd - x);
+        if (bayer4Keep(x, y, alpha)) {
+          snapRect(x, y, cw, ch);
+          bayerBudget += 1;
+        }
+      }
+    }
+  };
+
+  const drawBayerPrim = (p) => {
+    const alpha = _vfxClamp(p.alpha, 0.0, 1.0);
+    if (alpha <= 0.5 / 16.0) return;
+    const kind = p.kind;
+    const sz = Math.max(1, Math.round(_vfxIsFiniteNum(p.size) ? p.size : 1));
+    const isSpeck1 = sz === 1
+      && kind !== "flash"
+      && kind !== "ring"
+      && kind !== "shockwave"
+      && kind !== "arc";
+
+    if (alpha >= 15.5 / 16.0) {
+      const rects = collectPrimArtRects(p, false);
+      if (!rects.length) return;
+      ctx.globalAlpha = baseAlpha;
+      if (p.outline) {
+        ctx.fillStyle = p.outline;
+        for (let ri = 0; ri < rects.length; ri++) {
+          const [ax, ay, aw, ah] = rects[ri];
+          snapRect(ax - 1, ay, aw + 2, ah);
+          snapRect(ax, ay - 1, aw, ah + 2);
+        }
+      }
+      for (let ri = 0; ri < rects.length; ri++) {
+        const [ax, ay, aw, ah, col] = rects[ri];
+        ctx.fillStyle = col;
+        snapRect(ax, ay, aw, ah);
+      }
+      return;
+    }
+
+    if (isSpeck1) {
+      const spi = Math.trunc(_vfxIsFiniteNum(p.speck_index) ? p.speck_index : 0);
+      if (!bayer4Keep(spi & 3, (spi >> 2) & 3, alpha)) return;
+      const px = Math.round(p.x);
+      const py = Math.round(p.y);
+      ctx.globalAlpha = baseAlpha;
+      if (p.outline) {
+        ctx.fillStyle = p.outline;
+        snapRect(px - 1, py, 1, 1);
+        snapRect(px + 1, py, 1, 1);
+        snapRect(px, py - 1, 1, 1);
+        snapRect(px, py + 1, 1, 1);
+      }
+      ctx.fillStyle = p.color;
+      snapRect(px, py, 1, 1);
+      return;
+    }
+
+    const rects = collectPrimArtRects(p, true);
+    if (!rects.length) return;
+    ctx.globalAlpha = baseAlpha;
+
+    // Fast path for single-rect particle: strictly exterior 4-edge outline + Bayer cells
+    if (rects.length === 1) {
+      const [ax, ay, aw, ah, col] = rects[0];
+      if (p.outline) {
+        ctx.fillStyle = p.outline;
+        drawBayerRectCells(ax - 1, ay - 1, aw + 2, 1, alpha);
+        drawBayerRectCells(ax - 1, ay + ah, aw + 2, 1, alpha);
+        drawBayerRectCells(ax - 1, ay, 1, ah, alpha);
+        drawBayerRectCells(ax + aw, ay, 1, ah, alpha);
+      }
+      ctx.fillStyle = col;
+      drawBayerRectCells(ax, ay, aw, ah, alpha);
+      return;
+    }
+
+    // Multi-rect primitive (flash/ring/shockwave/arc): build pre-dither solid mask
+    // so interior overlaps never plug checkerboard holes with #0b0f14 ink.
+    const solidCoords = new Set();
+    const fillMap = new Map();
+    for (let ri = 0; ri < rects.length; ri++) {
+      const [ax, ay, aw, ah, col] = rects[ri];
+      for (let yy = ay; yy < ay + ah; yy++) {
+        for (let xx = ax; xx < ax + aw; xx++) {
+          const key = `${xx},${yy}`;
+          solidCoords.add(key);
+          fillMap.set(key, [xx, yy, col]);
+        }
+      }
+    }
+    if (p.outline) {
+      const outSeen = new Set();
+      ctx.fillStyle = p.outline;
+      const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+      for (const [xx, yy] of fillMap.values()) {
+        for (let di = 0; di < 4; di++) {
+          const nx = xx + dirs[di][0];
+          const ny = yy + dirs[di][1];
+          const nkey = `${nx},${ny}`;
+          if (solidCoords.has(nkey) || outSeen.has(nkey)) continue;
+          outSeen.add(nkey);
+          if (bayer4Keep(nx, ny, alpha)) {
+            if (bayerBudget < VFX_MAX_BAYER_RECTS_PER_UNIT) {
+              snapRect(nx, ny, 1, 1);
+              bayerBudget += 1;
+            }
+          }
+        }
+      }
+    }
+    for (const [xx, yy, col] of fillMap.values()) {
+      if (bayer4Keep(xx, yy, alpha)) {
+        if (bayerBudget < VFX_MAX_BAYER_RECTS_PER_UNIT) {
+          ctx.fillStyle = col;
+          snapRect(xx, yy, 1, 1);
+          bayerBudget += 1;
+        }
+      }
+    }
+  };
+
   ctx.save?.();
   try {
     for (let li = 0; li < layers.length; li++) {
       const prims = player.getDrawPrimitives(layers[li]);
+      let hasGlow = false;
       for (let pi = 0; pi < prims.length; pi++) {
         const p = prims[pi];
         if (!p || p.alpha <= 0.01) continue;
-        const rects = collectPrimArtRects(p);
+        const gk = _vfxIsFiniteNum(p.glow_k) ? p.glow_k : 0.0;
+        if (gk > 0.001) {
+          hasGlow = true;
+          break;
+        }
+      }
+
+      // Isolated behind-ink additive glow pass ONLY when at least one prim has glow_k > 0
+      if (hasGlow) {
+        ctx.save?.();
+        try {
+          ctx.globalCompositeOperation = "lighter";
+          for (let pi = 0; pi < prims.length; pi++) {
+            const p = prims[pi];
+            if (!p || p.alpha <= 0.01) continue;
+            drawGlowPrim(p);
+          }
+        } finally {
+          ctx.restore?.();
+        }
+      }
+
+      for (let pi = 0; pi < prims.length; pi++) {
+        const p = prims[pi];
+        if (!p || p.alpha <= 0.01) continue;
+        if (p.fade_mode === "bayer4") {
+          drawBayerPrim(p);
+          continue;
+        }
+        const rects = collectPrimArtRects(p, false);
         if (!rects.length) continue;
 
         ctx.globalAlpha = baseAlpha * _vfxClamp(p.alpha, 0.0, 1.0);

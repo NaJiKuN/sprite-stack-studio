@@ -139,4 +139,48 @@ Auto-loads `<asset>.vsvox.json["motion_meta"]` and exports `events`, `durations_
 - Godot `<aid>_frames.tres` (relative per-frame `duration` when durations vary)
 - `<aid>_sheet.json` (`clips`, `ground_speed`, `events`, `aseprite_json`)
 
+## 9. Iterative AI Pixel VFX Craft Workflow & 15-Row Defect Critique Table (`v1.6.8`)
+
+Clean-room workflow and craft guidance for authoring `vsvfx/1` effects (MIT inspiration credit: `patch-gg/pixelfx` — zero copied code, zero external deps, zero `ffmpeg`).
+
+### Iterative Craft Loop
+
+1. **1-Line Art Direction:** State the gameplay beat, silhouette shape, dominant `VFX_RAMPS` key (e.g., `fire`, `frost`, `electric`, `poison`, `arcane`), `loop` vs one-shot, and target timing (`windup_s -> release_s -> hits[] -> recovery_s`).
+2. **Draft 3–5 Variants:** Author compact specs (e.g., `fire_torch.vsvfx.json` or `melee_slash.vsvfx.json`) using `extends`, `ramp_preset`, `fade_mode` (`alpha`/`bayer4`/`shrink`), `ease`, `glow_k`, and `act` choreography. Keep `palette_id` explicit when palette-locked output is required, or omit inherited `palette_id` when overriding via `ramp_preset`.
+3. **Render Contact Strip & GIF:** Run `cli.py author-check` with `--vfx-frames 8` and `--gif` to emit an 8-panel strip (`1x` + `4x NEAREST`) and an animated pure-Pillow preview (`effect_preview.gif`, quantized with `FASTOCTREE` + `Dither.NONE` at `1x` before `4x NEAREST` upscale).
+   ```bash
+   python3 cli.py author-check fire_torch.vsvfx.json --out ./out_vfx --vfx-frames 8 --gif
+   ```
+4. **Visual Critique via 15-Row Defect Table:** Inspect the strip and GIF against every row below and fix root causes rather than masking symptoms with higher particle counts.
+5. **Refine ×3:** Adjust envelopes, ramps, timing curves, bounds, and layering over up to 3 focused passes while re-rendering after each pass.
+6. **`author-check` Visual QA (`64 px`):** Verify the advisory `visual_qa` report (`cell_px = 64`, `clamp_radius = False`):
+   - `clip_ok`: zero edge-touching silhouette frames across sampled frames (excludes ambient `light_pulse`).
+   - `climax_nonempty_ok`: peak foreground pixel count `> 0`.
+   - `end_empty_ok` (one-shots only): terminal frame empty and no hard-cut tail (`0 ms` or `5 ms` before end).
+   - `loop_seam_ratio` (loops only): non-empty `t = 0`, exact periodicity at `t = period`, and `diff(period - 0.005, 0) / union_px <= 0.08`.
+7. **Live `vsvfx/1` or Transparent RGBA SpriteSheet Export:** Keep the verified JSON for live runtime rendering, or bake straight-alpha `melee_slash_sheet.png` + `_sheet.json` + `_aseprite.json` (with `meta.act`):
+   ```bash
+   python3 cli.py export-spritesheet melee_slash.vsvfx.json --out ./out_sheet --fps 12 --cell-size 64 --frames 0
+   ```
+
+### 15-Row Pixel VFX Defect Table
+
+| # | Symptom | Root Cause | Exact `vsvfx/1` Fix |
+| :-: | :--- | :--- | :--- |
+| 1 | Edge clipping | `ring`/`arc`/`flash` radius or ballistic reach exceeds `64 px` cell | Lower `radius_px` (`<= 18`), `flash` (`<= 11`), or travel speed so `visual_qa.clip_ok == true` |
+| 2 | Muddied semi-alpha | Soft linear opacity blends foreground colors into dirty midtones | Switch `fade_mode` to `"bayer4"` (screen-door dither) or `"shrink"` for crisp pixel edges |
+| 3 | Erased dark ink outline | Bayer dither applied before outline plugs interior holes with `#0b0f14` or drops silhouette | Use built-in pre-dither exterior outline (`fade_mode: "bayer4"`); keep `outline_px >= 1` |
+| 4 | Loop blink / seam pop | Loop nodes fade to zero at `t = period` or particles restart in unison | Set `loop: true` with valid `loop_period_s >= 0.05` (staggered phase + `vfx_loop_noise`); verify `loop_seam_ratio <= 0.08` |
+| 5 | Flat linear timing | Constant-velocity expansion feels mechanical and weightless | Set `ease` to `"outExpo"`/`"outQuart"` (burst/slash), `"inBack"` (dash), `"outBounce"` (pickup), or `"outQuad"` |
+| 6 | Unpaletted ramp banding | Ad-hoc hex stops collapse under Oklab snapping or shift luminance unevenly | Bind one of the `25` `VFX_RAMPS` via `ramp_preset` and match `palette_id` (or clear `palette_id: null` for true hue) |
+| 7 | Weak anticipation / windup | Effect jumps straight to full blast with no readable telegraph | Add `act` with non-zero `windup_s` before `release_s` (one-shots only; hard-rejected on `loop: true`) |
+| 8 | Zero impact punctuation | Climax frame lacks hit-flash, micro-freeze, or camera kick | Add `act.hits[]` (`t_s`, `hit_flash_s`, `hitstop_s`, `camera_kick_px`, `kick_s = 0.16`); note non-empty `act.hits` supersedes root `game_feel` |
+| 9 | Unreadable silhouette on mid-bg | Low value contrast or missing dark border against terrain | Use a bright-to-dark `ramp_preset` (high L-span), `outline_px: 1`, and modest behind-ink `glow_k` (`0.35–0.70`) |
+| 10 | Oversized 1px speck strobing | Tiny particles toggle position/Bayer pattern randomly every frame | Keep `fade_mode: "bayer4"` (uses stable `(pi & 3, (pi >> 2) & 3)` on `1×1` specks) and reduce erratic high-speed jitter |
+| 11 | Double-shrunk flash | Applying alpha shrink twice collapses flash core prematurely | Rely on single-pass `fade_mode: "shrink"` (do not stack extra tiny `scale` decay on short `flash` nodes) |
+| 12 | Dark alpha-halo fringe on transparent PNG | Premultiplied or naive RGB+alpha glow darkens semi-transparent pixels | Export via `export-spritesheet` (unpremultiplied straight-alpha glow) and load with `NEAREST` filtering |
+| 13 | GIF dithering speckle | Error-diffusion dithering or post-upscale quantization adds noise | Render via `author-check --gif` (quantizes `1x` with `FASTOCTREE` + `Dither.NONE` before `4x NEAREST`) |
+| 14 | Ground glow bleeding over units | Additive glow drawn in front of unit ink or ground outline pass | Assign ground kinds (`ring`, `shockwave`, `decal_scorch`, `light_pulse`) to `z_layer: "ground"`; runtimes render glow strictly behind ink |
+| 15 | Stale / stuck looping aura | Looping instance spawned without cleanup or `act` mixed with `loop: true` | Omit `act` (or pass `"act": null`) on loops; stop via handle (`stop_vfx_tree(instance_id, fade_out_s)` or `VfxInstance.stop()`) |
+
 Return to [SKILL.md](../SKILL.md).
