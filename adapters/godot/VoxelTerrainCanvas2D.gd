@@ -41,6 +41,15 @@ const DEFAULT_SHORE_FOAM_RINGS: float = 3.0
 const DEFAULT_BED_REFRACTION_STRENGTH: float = 0.45
 const DEFAULT_WATER_WAVE_AMP: float = 0.45
 const DEFAULT_WAKE_TRAIL_BUDGET: int = 64
+
+# v1.6.4 W3: Sailed-path turning wake manager constants
+const WAKE_MAX_ACTIVE: int = 8
+const WAKE_RESERVED_SLOTS: int = 2
+const WAKE_MAX_TRAIL_PTS: int = 128
+const WAKE_FADE_SEC: float = 0.25
+const WAKE_TRAIL_LIFETIME_SEC: float = 9.0
+const DEFAULT_WAKE_TRAIL_SPACING_VOX: float = 0.50
+const DEFAULT_WAKE_TRAIL_LIFETIME_SEC: float = 9.0
 const WATER_STATE_KEYS: PackedStringArray = [
 	"enhanced",
 	"layers_mask",
@@ -247,6 +256,18 @@ const BIOME_PRESETS: Dictionary = {
 		_sync_water_uniforms()
 		_request_redraw()
 
+@export_range(0.20, 1.0, 0.05) var wake_trail_spacing_vox: float = DEFAULT_WAKE_TRAIL_SPACING_VOX:
+	set(value):
+		wake_trail_spacing_vox = clampf(value if is_finite(value) else DEFAULT_WAKE_TRAIL_SPACING_VOX, 0.20, 1.0)
+		_wake_dirty = true
+		_request_redraw()
+
+@export_range(1.0, 20.0, 0.5) var wake_trail_lifetime_sec: float = DEFAULT_WAKE_TRAIL_LIFETIME_SEC:
+	set(value):
+		wake_trail_lifetime_sec = clampf(value if is_finite(value) else DEFAULT_WAKE_TRAIL_LIFETIME_SEC, 1.0, 20.0)
+		_wake_dirty = true
+		_request_redraw()
+
 @export_group("")
 
 # Map state (CPU source of truth)
@@ -317,6 +338,19 @@ var _pyr_l1_tex: ImageTexture = null
 var _pyr_l2_img: Image = null
 var _pyr_l2_tex: ImageTexture = null
 
+# v1.6.4 W3: Sailed-path turning wake state (lazy 128x8 FORMAT_RGBAH = 8,192 B)
+var _wake_sources: Dictionary = {}
+var _wake_ranked_ids: Array[String] = []
+var _wake_active_count: int = 0
+var _wake_active_trails_pts: int = 0
+var _wake_head_xy_dir: PackedVector4Array = PackedVector4Array()
+var _wake_params: PackedVector4Array = PackedVector4Array()
+var _wake_meta: PackedVector4Array = PackedVector4Array()
+var _wake_trail_img: Image = null
+var _wake_trail_tex: ImageTexture = null
+var _wake_vram_bytes: int = 0
+var _wake_dirty: bool = false
+
 var _shader: Shader = null
 var _material: ShaderMaterial = null
 var _draw_rect: Rect2 = Rect2(-640.0, -360.0, 1280.0, 720.0)
@@ -335,7 +369,17 @@ func _init() -> void:
 	_ring_pos_rad_w.fill(Vector4.ZERO)
 	_ring_col_style.resize(MAX_TACTICAL_RINGS)
 	_ring_col_style.fill(Vector4.ZERO)
+	_wake_head_xy_dir.resize(WAKE_MAX_ACTIVE)
+	_wake_head_xy_dir.fill(Vector4.ZERO)
+	_wake_params.resize(WAKE_MAX_ACTIVE)
+	_wake_params.fill(Vector4.ZERO)
+	_wake_meta.resize(WAKE_MAX_ACTIVE)
+	_wake_meta.fill(Vector4.ZERO)
 	_ensure_material()
+
+
+func _exit_tree() -> void:
+	clear_water_wakes(true)
 
 
 func _enter_tree() -> void:
@@ -358,6 +402,8 @@ func _process(delta: float) -> void:
 			_material.set_shader_parameter("time_sec", _time_sec)
 	if _tactical_dirty and _loaded:
 		flush_tactical_textures()
+	if not _wake_sources.is_empty():
+		step_water_wakes(delta)
 	_update_draw_rect(false)
 
 
@@ -401,6 +447,7 @@ func _ensure_material() -> void:
 		material = _material
 		_push_point_lights_to_material()
 		_push_rings_to_material()
+		_push_wakes_to_material()
 		_sync_water_uniforms()
 	elif material != _material:
 		material = _material
@@ -702,6 +749,315 @@ static func compute_water_wave_offset(world_xy: Vector2, time_sec: float, amp: f
 func sample_water_wave_z(world_xy: Vector2, time_sec: float = -1.0) -> float:
 	var t: float = (_time_sec if animate_water else 0.0) if time_sec < 0.0 else time_sec
 	return _water_level_z + compute_water_wave_offset(world_xy, t, water_wave_amp)
+
+
+# ---- v1.6.4 W3: Sailed-Path Turning Wake Manager ----
+
+## Deterministically rank wake sources independent of input permutation.
+static func rank_water_wake_sources(
+	sources: Array[Dictionary],
+	cam_center_xy: Vector2,
+	max_slots: int = WAKE_MAX_ACTIVE,
+	reserved_slots: int = WAKE_RESERVED_SLOTS
+) -> Array[Dictionary]:
+	if max_slots <= 0 or sources.is_empty():
+		return []
+	var cx: float = cam_center_xy.x if is_finite(cam_center_xy.x) else 0.0
+	var cy: float = cam_center_xy.y if is_finite(cam_center_xy.y) else 0.0
+	var cam_safe := Vector2(cx, cy)
+
+	var reserved_list: Array[Dictionary] = []
+	var normal_list: Array[Dictionary] = []
+	for s in sources:
+		var sid: String = str(s.get("id", ""))
+		if sid.is_empty():
+			continue
+		var wp_v: Variant = s.get("world_xy", Vector2.ZERO)
+		var wx: float = 0.0
+		var wy: float = 0.0
+		if wp_v is Vector2:
+			var wv: Vector2 = wp_v as Vector2
+			wx = wv.x if is_finite(wv.x) else 0.0
+			wy = wv.y if is_finite(wv.y) else 0.0
+		elif wp_v is Array and (wp_v as Array).size() >= 2:
+			var wa: Array = wp_v as Array
+			wx = float(wa[0]) if _is_finite_num(wa[0]) else 0.0
+			wy = float(wa[1]) if _is_finite_num(wa[1]) else 0.0
+		var spd_f: float = float(s.get("speed", 0.0)) if _is_finite_num(s.get("speed", 0.0)) else 0.0
+		var flx_f: float = float(s.get("flux", 0.0)) if _is_finite_num(s.get("flux", 0.0)) else 0.0
+		var dist: float = Vector2(wx, wy).distance_to(cam_safe)
+		if not is_finite(dist):
+			dist = 1e6
+		var score: float = maxf(0.0, spd_f) * 2.0 + maxf(0.0, flx_f) * 1.5 - dist * 0.015
+		if not is_finite(score):
+			score = -1e9
+		var item: Dictionary = {"score": score, "id": sid, "src": s}
+		if bool(s.get("reserved", false)):
+			reserved_list.append(item)
+		else:
+			normal_list.append(item)
+
+	var cmp := func(a: Dictionary, b: Dictionary) -> bool:
+		var sa: float = float(a["score"])
+		var sb: float = float(b["score"])
+		if sa != sb:
+			return sa > sb
+		return str(a["id"]) < str(b["id"])
+
+	reserved_list.sort_custom(cmp)
+	normal_list.sort_custom(cmp)
+
+	var take_res: int = mini(maxi(0, reserved_slots), mini(max_slots, reserved_list.size()))
+	var out: Array[Dictionary] = []
+	for i in range(take_res):
+		out.append(reserved_list[i]["src"] as Dictionary)
+
+	if out.size() < max_slots:
+		var remainder: Array[Dictionary] = []
+		for i in range(take_res, reserved_list.size()):
+			remainder.append(reserved_list[i])
+		for item in normal_list:
+			remainder.append(item)
+		remainder.sort_custom(cmp)
+		var rem_need: int = mini(max_slots - out.size(), remainder.size())
+		for i in range(rem_need):
+			out.append(remainder[i]["src"] as Dictionary)
+
+	return out
+
+
+func _push_wakes_to_material() -> void:
+	if _material == null:
+		return
+	if _wake_head_xy_dir.size() != WAKE_MAX_ACTIVE:
+		_wake_head_xy_dir.resize(WAKE_MAX_ACTIVE)
+		_wake_head_xy_dir.fill(Vector4.ZERO)
+	if _wake_params.size() != WAKE_MAX_ACTIVE:
+		_wake_params.resize(WAKE_MAX_ACTIVE)
+		_wake_params.fill(Vector4.ZERO)
+	if _wake_meta.size() != WAKE_MAX_ACTIVE:
+		_wake_meta.resize(WAKE_MAX_ACTIVE)
+		_wake_meta.fill(Vector4.ZERO)
+	_material.set_shader_parameter("u_wake_count", mini(_wake_active_count, WAKE_MAX_ACTIVE))
+	_material.set_shader_parameter("u_wake_head_xy_dir", _wake_head_xy_dir)
+	_material.set_shader_parameter("u_wake_params", _wake_params)
+	_material.set_shader_parameter("u_wake_meta", _wake_meta)
+	if _wake_trail_tex != null:
+		_material.set_shader_parameter("u_wake_trail_tex", _wake_trail_tex)
+	else:
+		_material.set_shader_parameter("u_wake_trail_tex", null)
+
+
+func _ensure_wake_gpu_texture() -> void:
+	if _wake_trail_img == null:
+		_wake_trail_img = Image.create(WAKE_MAX_TRAIL_PTS, WAKE_MAX_ACTIVE, false, Image.FORMAT_RGBAH)
+		_wake_trail_img.fill(Color(0.0, 0.0, 1.0, 0.0))
+	if _wake_trail_tex == null:
+		_wake_trail_tex = ImageTexture.create_from_image(_wake_trail_img)
+	_wake_vram_bytes = WAKE_MAX_TRAIL_PTS * WAKE_MAX_ACTIVE * 8
+
+
+## Register or update a water wake source. Returns false for empty id or non-finite world_xy.
+func register_water_wake_source(
+	id: String,
+	world_xy: Vector2,
+	dir_xy: Vector2,
+	speed: float,
+	half_len: float = 8.0,
+	half_w: float = 4.0,
+	reserved: bool = false
+) -> bool:
+	if id.is_empty() or not is_finite(world_xy.x) or not is_finite(world_xy.y):
+		return false
+	var d: Vector2 = dir_xy
+	if not is_finite(d.x) or not is_finite(d.y) or d.length_squared() <= 1e-8:
+		d = Vector2(1.0, 0.0)
+	else:
+		d = d.normalized()
+	var spd: float = maxf(0.0, speed) if is_finite(speed) else 0.0
+	var hlen: float = clampf(half_len if is_finite(half_len) else 8.0, 0.5, 128.0)
+	var hw: float = clampf(half_w if is_finite(half_w) else 4.0, 0.5, 64.0)
+
+	var flux: float = clampf(spd / 12.0, 0.0, 4.0)
+	if _wake_sources.has(id):
+		var entry: Dictionary = _wake_sources[id]
+		var prev_dir: Vector2 = entry["dir_xy"]
+		var dot_p: float = clampf(prev_dir.dot(d), -1.0, 1.0)
+		var turn_ang: float = acos(dot_p)
+		flux = clampf(spd / 12.0 + turn_ang * (spd * 0.12 + 0.5), 0.0, 4.0)
+		entry["world_xy"] = world_xy
+		entry["dir_xy"] = d
+		entry["speed"] = spd
+		entry["half_len"] = hlen
+		entry["half_w"] = hw
+		entry["flux"] = flux
+		entry["reserved"] = reserved
+		entry["alive"] = true
+		var trail: Array = entry["trail"]
+		if trail.is_empty():
+			trail.append({"xy": world_xy, "age": 0.0, "speed": spd})
+	else:
+		_wake_sources[id] = {
+			"id": id,
+			"world_xy": world_xy,
+			"dir_xy": d,
+			"speed": spd,
+			"half_len": hlen,
+			"half_w": hw,
+			"flux": flux,
+			"reserved": reserved,
+			"alive": true,
+			"fade_alpha": 0.0,
+			"trail": [{"xy": world_xy, "age": 0.0, "speed": spd}],
+		}
+	_wake_dirty = true
+	return true
+
+
+## Mark a wake source dead so it fades out smoothly over WAKE_FADE_SEC.
+func unregister_water_wake_source(id: String) -> void:
+	if _wake_sources.has(id):
+		var entry: Dictionary = _wake_sources[id]
+		entry["alive"] = false
+		_wake_dirty = true
+
+
+## Advance sailed-path wake trails, rank top slots, apply smooth fading, and lazily upload GPU trail texture.
+func step_water_wakes(delta: float) -> void:
+	if _wake_sources.is_empty() and not _wake_dirty:
+		return
+	var dt: float = clampf(delta if is_finite(delta) else 0.0, 0.0, 0.25)
+	var life: float = clampf(wake_trail_lifetime_sec, 1.0, 20.0)
+	var spacing: float = clampf(wake_trail_spacing_vox, 0.20, 1.0)
+	var budget: int = clampi(wake_trail_budget, 20, WAKE_MAX_TRAIL_PTS)
+	var fade_step: float = dt / WAKE_FADE_SEC
+
+	var all_sources: Array[Dictionary] = []
+	for id_k in _wake_sources.keys():
+		var entry: Dictionary = _wake_sources[id_k]
+		var trail: Array = entry["trail"]
+		var kept: Array = []
+		for pt_v in trail:
+			var pt: Dictionary = pt_v
+			var new_age: float = float(pt["age"]) + dt
+			if new_age <= life:
+				pt["age"] = new_age
+				kept.append(pt)
+		if bool(entry["alive"]):
+			var wxy: Vector2 = entry["world_xy"]
+			var spd: float = float(entry["speed"])
+			var need_head: bool = kept.is_empty()
+			if not need_head:
+				var last_xy: Vector2 = (kept[0] as Dictionary)["xy"]
+				need_head = wxy.distance_to(last_xy) >= spacing
+			if need_head:
+				kept.push_front({"xy": wxy, "age": 0.0, "speed": spd})
+			var base_flux: float = clampf(spd / 12.0, 0.0, 4.0)
+			entry["flux"] = maxf(base_flux, float(entry["flux"]) * maxf(0.0, 1.0 - dt * 2.0))
+		while kept.size() > budget:
+			kept.pop_back()
+		entry["trail"] = kept
+		all_sources.append(entry)
+
+	var ranked: Array[Dictionary] = rank_water_wake_sources(all_sources, camera_center_vs, WAKE_MAX_ACTIVE, WAKE_RESERVED_SLOTS)
+	var top_ids: Dictionary = {}
+	for r_entry in ranked:
+		top_ids[str(r_entry["id"])] = true
+
+	var remove_ids: Array[String] = []
+	for id_k in _wake_sources.keys():
+		var entry: Dictionary = _wake_sources[id_k]
+		var target: float = 1.0 if (top_ids.has(str(id_k)) and bool(entry["alive"])) else 0.0
+		var new_fade: float = move_toward(float(entry["fade_alpha"]), target, fade_step)
+		entry["fade_alpha"] = new_fade
+		if not bool(entry["alive"]) and new_fade <= 0.0:
+			remove_ids.append(str(id_k))
+	for rid in remove_ids:
+		_wake_sources.erase(rid)
+
+	var active_ranked: Array[Dictionary] = []
+	for r_entry in ranked:
+		if _wake_sources.has(str(r_entry["id"])):
+			active_ranked.append(r_entry)
+
+	_wake_active_count = mini(active_ranked.size(), WAKE_MAX_ACTIVE)
+	_wake_ranked_ids.clear()
+	var total_pts: int = 0
+	var inv_life: float = 1.0 / maxf(0.5, life)
+
+	if _wake_active_count > 0:
+		_ensure_wake_gpu_texture()
+
+	for s in range(WAKE_MAX_ACTIVE):
+		if s < _wake_active_count:
+			var entry: Dictionary = active_ranked[s]
+			var head: Vector2 = entry["world_xy"]
+			var d: Vector2 = entry["dir_xy"]
+			var spd: float = float(entry["speed"])
+			var hlen: float = float(entry["half_len"])
+			var hw: float = float(entry["half_w"])
+			var flux: float = float(entry["flux"])
+			var fade: float = clampf(float(entry["fade_alpha"]), 0.0, 1.0)
+			var trail: Array = entry["trail"]
+			var pt_cnt: int = mini(trail.size(), budget)
+			_wake_head_xy_dir[s] = Vector4(head.x, head.y, d.x, d.y)
+			_wake_params[s] = Vector4(spd, hlen, hw, flux)
+			_wake_meta[s] = Vector4(float(pt_cnt), fade, life, 0.0)
+			_wake_ranked_ids.append(str(entry["id"]))
+			total_pts += pt_cnt
+			if _wake_trail_img != null:
+				for k in range(pt_cnt):
+					var pt: Dictionary = trail[k]
+					var pxy: Vector2 = pt["xy"]
+					var age_n: float = clampf(float(pt["age"]) * inv_life, 0.0, 1.0)
+					var spd_n: float = clampf(float(pt["speed"]) / 24.0, 0.0, 1.0)
+					_wake_trail_img.set_pixel(k, s, Color(pxy.x - head.x, pxy.y - head.y, age_n, spd_n))
+		else:
+			_wake_head_xy_dir[s] = Vector4.ZERO
+			_wake_params[s] = Vector4.ZERO
+			_wake_meta[s] = Vector4.ZERO
+
+	_wake_active_trails_pts = total_pts
+	if _wake_active_count > 0 and _wake_trail_img != null and _wake_trail_tex != null:
+		_wake_trail_tex.update(_wake_trail_img)
+
+	_wake_dirty = false
+	_push_wakes_to_material()
+	if _wake_active_count > 0:
+		queue_redraw()
+
+
+## Clear all wake sources and optionally release the lazy GPU trail texture.
+func clear_water_wakes(release_gpu: bool = false) -> void:
+	_wake_sources.clear()
+	_wake_ranked_ids.clear()
+	_wake_active_count = 0
+	_wake_active_trails_pts = 0
+	_wake_dirty = false
+	_wake_head_xy_dir.resize(WAKE_MAX_ACTIVE)
+	_wake_head_xy_dir.fill(Vector4.ZERO)
+	_wake_params.resize(WAKE_MAX_ACTIVE)
+	_wake_params.fill(Vector4.ZERO)
+	_wake_meta.resize(WAKE_MAX_ACTIVE)
+	_wake_meta.fill(Vector4.ZERO)
+	if release_gpu:
+		_wake_trail_img = null
+		_wake_trail_tex = null
+		_wake_vram_bytes = 0
+	_push_wakes_to_material()
+	_request_redraw()
+
+
+## Return wake manager diagnostics including lazy GPU VRAM overhead.
+func get_water_wake_stats() -> Dictionary:
+	return {
+		"source_count": _wake_sources.size(),
+		"active_count": _wake_active_count,
+		"vram_bytes": _wake_vram_bytes,
+		"trail_budget": wake_trail_budget,
+		"ranked_ids": _wake_ranked_ids.duplicate(),
+		"active_trails_pts": _wake_active_trails_pts,
+	}
 
 
 func _sync_biome_uniforms(bcols: Dictionary = {}) -> void:
@@ -1403,6 +1759,7 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	clear_point_lights()
 	set_fow_enabled(false)
 	clear_tactical_rings()
+	clear_water_wakes(true)
 
 	var hw_bytes: PackedByteArray = _height_wet_buf.to_byte_array()
 	var splat_bytes: PackedByteArray = raw_s.duplicate()
@@ -1470,7 +1827,7 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 		"biome": _biome,
 		"grid_w": _grid_w,
 		"grid_h": _grid_h,
-		"vram_bytes": _vram_bytes,
+		"vram_bytes": _vram_bytes + _wake_vram_bytes,
 		"water_level_z": _water_level_z,
 	}
 
@@ -2582,6 +2939,7 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		clear_point_lights()
 		set_fow_enabled(false)
 		clear_tactical_rings()
+		clear_water_wakes(true)
 		if _fow_buf.size() != n:
 			_fow_buf.resize(n)
 		_fow_buf.fill(0)
@@ -2733,7 +3091,7 @@ func get_telemetry() -> Dictionary:
 	return {
 		"draw_calls": 1,
 		"child_count": get_child_count(),
-		"vram_bytes": _vram_bytes,
+		"vram_bytes": _vram_bytes + _wake_vram_bytes,
 		"crater_count": _crater_count,
 		"grid_w": _grid_w,
 		"grid_h": _grid_h,

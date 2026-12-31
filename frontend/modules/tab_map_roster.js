@@ -13,15 +13,17 @@ import {
   simProbe,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=279";
+} from "./api_client.js?v=280";
 import {
   TrackBEditorGL,
+  DEFAULT_WATER_STATE,
   normalizeTrackBBiome,
   validateCraterEntry,
   validatePointLights,
   validateTactical,
-  validateUnitEntry
-} from "./track_b_editor_gl.js?v=279";
+  validateUnitEntry,
+  validateWaterState
+} from "./track_b_editor_gl.js?v=280";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -100,6 +102,7 @@ export function initMapRosterTab(container, ctx = {}) {
   let loadedTrackBUnits = [];
   let loadedTrackBPointLights = [];
   let loadedTrackBTactical = null;
+  let loadedTrackBWater = null;
   let editor = null;
   let propsLoaded = false;
   let availableProps = [
@@ -324,6 +327,29 @@ export function initMapRosterTab(container, ctx = {}) {
           <button id="v153-trackb-redo" class="btn btn-sm" type="button" disabled>Redo (0)</button>
           <button id="v153-trackb-del-sel" class="btn btn-sm" type="button">Delete Selected</button>
           <button id="v153-trackb-export-sculpted" class="btn btn-primary btn-sm" type="button">Export Sculpted Track B Godot Bundle</button>
+        </div>
+
+        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
+          <label class="v153-check v153-check-align">
+            <input id="v153-trackb-water-enh" class="cad-check" type="checkbox" />
+            <span>Enhanced Water</span>
+          </label>
+          <label class="v153-field" style="width:128px;">
+            <span>Pixel Stepping (0&ndash;16)</span>
+            <input id="v153-trackb-water-quant" class="cad-input" type="range" min="0" max="16" step="1" value="8" />
+          </label>
+          <label class="v153-field" style="width:128px;">
+            <span>Trail Budget (20&ndash;128)</span>
+            <input id="v153-trackb-wake-budget" class="cad-input" type="range" min="20" max="128" step="1" value="64" />
+          </label>
+          <label class="v153-check v153-check-align">
+            <input id="v153-trackb-wake-demo" class="cad-check" type="checkbox" />
+            <span>Demo Turning Wake</span>
+          </label>
+          <label class="v153-field" style="width:128px;">
+            <span>Wipe A/B (0&ndash;100)</span>
+            <input id="v153-trackb-water-wipe" class="cad-input" type="range" min="0" max="100" step="1" value="0" />
+          </label>
         </div>
 
         <div id="v153-trackb-gl-wrap" style="width:100%;height:380px;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:#0e1116;overflow:hidden;"></div>
@@ -569,6 +595,11 @@ export function initMapRosterTab(container, ctx = {}) {
   const trackBBrushStr = container.querySelector("#v153-trackb-brush-str");
   const trackBPyrToggle = container.querySelector("#v153-trackb-pyr-toggle");
   const trackBFowToggle = container.querySelector("#v153-trackb-fow-toggle");
+  const trackBWaterEnh = container.querySelector("#v153-trackb-water-enh");
+  const trackBWaterQuant = container.querySelector("#v153-trackb-water-quant");
+  const trackBWakeBudget = container.querySelector("#v153-trackb-wake-budget");
+  const trackBWakeDemo = container.querySelector("#v153-trackb-wake-demo");
+  const trackBWaterWipe = container.querySelector("#v153-trackb-water-wipe");
   const btnTrackBUndo = container.querySelector("#v153-trackb-undo");
   const btnTrackBRedo = container.querySelector("#v153-trackb-redo");
   const btnTrackBDelSel = container.querySelector("#v153-trackb-del-sel");
@@ -608,7 +639,46 @@ export function initMapRosterTab(container, ctx = {}) {
     trackBScaleInput.value = String(Number(st.pixelScale.toFixed(1)));
     if (trackBPyrToggle) trackBPyrToggle.checked = Boolean(st.useHeightPyramid);
     if (trackBFowToggle) trackBFowToggle.checked = Boolean(st.fowEnabled);
+    if (trackBWaterEnh) trackBWaterEnh.checked = Boolean(st.waterEnhanced);
+    if (trackBWaterQuant) trackBWaterQuant.value = String(st.waterQuantizeLevels);
+    if (trackBWakeBudget) trackBWakeBudget.value = String(st.wakeTrailBudget);
+    if (trackBWakeDemo) trackBWakeDemo.checked = Boolean(st.demoWakeEnabled);
+    if (trackBWaterWipe) trackBWaterWipe.value = String(Math.round(st.waterWipeX * 100));
     updateTrackBReadout();
+  }
+
+  function syncWaterControlsFromDict(water) {
+    const w = water || DEFAULT_WATER_STATE;
+    if (trackBWaterEnh) trackBWaterEnh.checked = Boolean(w.enhanced);
+    if (trackBWaterQuant) trackBWaterQuant.value = String(w.quantize_levels);
+    if (trackBWakeBudget) trackBWakeBudget.value = String(w.trail_budget);
+  }
+
+  function readWaterStateFromControls() {
+    const base = loadedTrackBWater ? { ...DEFAULT_WATER_STATE, ...loadedTrackBWater } : { ...DEFAULT_WATER_STATE };
+    const enhanced = trackBWaterEnh ? Boolean(trackBWaterEnh.checked) : base.enhanced;
+    const qlRaw = trackBWaterQuant ? Number(trackBWaterQuant.value) : base.quantize_levels;
+    const tbRaw = trackBWakeBudget ? Math.round(Number(trackBWakeBudget.value)) : base.trail_budget;
+    return {
+      ...base,
+      enhanced,
+      quantize_levels: Number.isFinite(qlRaw) ? Math.max(0, Math.min(16, qlRaw)) : DEFAULT_WATER_STATE.quantize_levels,
+      trail_budget: Number.isFinite(tbRaw) ? Math.max(20, Math.min(128, tbRaw)) : DEFAULT_WATER_STATE.trail_budget
+    };
+  }
+
+  function isWaterDictDefault(w) {
+    return (
+      Boolean(w.enhanced) === DEFAULT_WATER_STATE.enhanced &&
+      w.layers_mask === DEFAULT_WATER_STATE.layers_mask &&
+      Math.abs(w.quantize_levels - DEFAULT_WATER_STATE.quantize_levels) < 1e-6 &&
+      Math.abs(w.caustics_strength - DEFAULT_WATER_STATE.caustics_strength) < 1e-6 &&
+      Math.abs(w.ripple_strength - DEFAULT_WATER_STATE.ripple_strength) < 1e-6 &&
+      Math.abs(w.shore_foam_rings - DEFAULT_WATER_STATE.shore_foam_rings) < 1e-6 &&
+      Math.abs(w.bed_refraction_strength - DEFAULT_WATER_STATE.bed_refraction_strength) < 1e-6 &&
+      Math.abs(w.wave_amp - DEFAULT_WATER_STATE.wave_amp) < 1e-6 &&
+      w.trail_budget === DEFAULT_WATER_STATE.trail_budget
+    );
   }
 
   function syncEntitiesFromEditor() {
@@ -628,7 +698,16 @@ export function initMapRosterTab(container, ctx = {}) {
     loadedTrackBUnits = [];
     loadedTrackBPointLights = [];
     loadedTrackBTactical = null;
+    loadedTrackBWater = null;
     if (trackBFowToggle) trackBFowToggle.checked = false;
+    syncWaterControlsFromDict(DEFAULT_WATER_STATE);
+    if (trackBWakeDemo) trackBWakeDemo.checked = false;
+    if (trackBWaterWipe) trackBWaterWipe.value = "0";
+    if (editor) {
+      editor.state.resetWaterDefaults();
+      editor.state.waterWipeX = 0.0;
+      editor.setDemoWakeEnabled(false);
+    }
     updateTrackBReadout();
   }
 
@@ -734,6 +813,47 @@ export function initMapRosterTab(container, ctx = {}) {
     syncEntitiesFromEditor();
     editor.requestRender();
     updateTrackBReadout();
+  });
+  trackBWaterEnh?.addEventListener("change", () => {
+    if (!editor) return;
+    editor.state.waterEnhanced = Boolean(trackBWaterEnh.checked);
+    loadedTrackBWater = editor.state.isWaterDefault() ? null : editor.state.getWaterStateDict();
+    editor.requestRender();
+    updateTrackBReadout();
+  });
+  trackBWaterQuant?.addEventListener("input", () => {
+    if (!editor) return;
+    const v = Number(trackBWaterQuant.value);
+    if (!Number.isFinite(v)) return;
+    editor.state.waterQuantizeLevels = Math.max(0, Math.min(16, v));
+    loadedTrackBWater = editor.state.isWaterDefault() ? null : editor.state.getWaterStateDict();
+    editor.requestRender();
+  });
+  trackBWakeBudget?.addEventListener("input", () => {
+    if (!editor) return;
+    const v = Math.round(Number(trackBWakeBudget.value));
+    if (!Number.isFinite(v)) return;
+    editor.state.wakeTrailBudget = Math.max(20, Math.min(128, v));
+    loadedTrackBWater = editor.state.isWaterDefault() ? null : editor.state.getWaterStateDict();
+    editor.requestRender();
+  });
+  trackBWakeDemo?.addEventListener("change", () => {
+    if (!editor) return;
+    const on = Boolean(trackBWakeDemo.checked);
+    if (on && !editor.state.waterEnhanced) {
+      editor.state.waterEnhanced = true;
+      if (trackBWaterEnh) trackBWaterEnh.checked = true;
+      loadedTrackBWater = editor.state.isWaterDefault() ? null : editor.state.getWaterStateDict();
+    }
+    editor.setDemoWakeEnabled(on);
+    updateTrackBReadout();
+  });
+  trackBWaterWipe?.addEventListener("input", () => {
+    if (!editor) return;
+    const v = Number(trackBWaterWipe.value);
+    if (!Number.isFinite(v)) return;
+    editor.state.waterWipeX = Math.max(0, Math.min(1, v / 100.0));
+    editor.requestRender();
   });
 
   btnTrackBUndo?.addEventListener("click", () => editor?.undo());
@@ -853,6 +973,11 @@ export function initMapRosterTab(container, ctx = {}) {
     if (tacCheck.ok && tacCheck.value) {
       state.tactical = tacCheck.value;
     }
+    const curWater = hasEditorMap ? editor.state.getWaterStateDict() : readWaterStateFromControls();
+    if (!isWaterDictDefault(curWater)) {
+      const wCheck = validateWaterState(curWater);
+      if (wCheck.ok) state.water = wCheck.value;
+    }
     return state;
   }
 
@@ -911,6 +1036,20 @@ export function initMapRosterTab(container, ctx = {}) {
         if (plCheck.ok) loadedTrackBPointLights = plCheck.value;
         const tacCheck = validateTactical(res.state_json.tactical);
         if (tacCheck.ok) loadedTrackBTactical = tacCheck.value;
+        if (res.state_json.water !== undefined && res.state_json.water !== null) {
+          const wCheck = validateWaterState(res.state_json.water);
+          if (wCheck.ok) {
+            loadedTrackBWater = wCheck.value;
+            editor?.state.applyWaterStateDict(wCheck.value);
+            syncWaterControlsFromDict(wCheck.value);
+            editor?.requestRender();
+          }
+        } else {
+          loadedTrackBWater = null;
+          editor?.state.resetWaterDefaults();
+          syncWaterControlsFromDict(DEFAULT_WATER_STATE);
+          editor?.requestRender();
+        }
       }
 
       const craterCount = loadedTrackBCraters.length;
@@ -1092,6 +1231,15 @@ export function initMapRosterTab(container, ctx = {}) {
       notify(`Invalid vst2d/1 tactical: ${tacCheck.error}`, "error");
       return;
     }
+    let nextWater = null;
+    if (parsed.water !== undefined && parsed.water !== null) {
+      const wCheck = validateWaterState(parsed.water);
+      if (!wCheck.ok) {
+        notify(`Invalid vst2d/1 water: ${wCheck.error}`, "error");
+        return;
+      }
+      nextWater = wCheck.value;
+    }
 
     if (nextYaw !== null) trackBYawInput.value = String(nextYaw);
     if (nextPitch !== null) trackBPitchInput.value = String(nextPitch);
@@ -1102,6 +1250,7 @@ export function initMapRosterTab(container, ctx = {}) {
     loadedTrackBUnits = nextUnits;
     loadedTrackBPointLights = plCheck.value;
     loadedTrackBTactical = tacCheck.value;
+    loadedTrackBWater = nextWater;
 
     if (editor && editor.hasLoadedMap()) {
       if (nextBiome) editor.state.setBiome(nextBiome);
@@ -1117,11 +1266,16 @@ export function initMapRosterTab(container, ctx = {}) {
         rings: loadedTrackBTactical?.rings || [],
         fowEnabled: Boolean(loadedTrackBTactical?.fow_enabled)
       });
+      if (nextWater) editor.state.applyWaterStateDict(nextWater);
+      else editor.state.resetWaterDefaults();
       // Reset WebGL2 heights to clean base and replay parsed.craters[] into live heightfield
       editor.replayCraters(nextCraters);
       syncEditorControlsFromState();
-    } else if (trackBFowToggle) {
-      trackBFowToggle.checked = Boolean(loadedTrackBTactical?.fow_enabled);
+    } else {
+      if (trackBFowToggle) {
+        trackBFowToggle.checked = Boolean(loadedTrackBTactical?.fow_enabled);
+      }
+      syncWaterControlsFromDict(nextWater || DEFAULT_WATER_STATE);
     }
 
     mapCanvas2dBox.hidden = false;

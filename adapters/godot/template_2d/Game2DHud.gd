@@ -5,6 +5,7 @@ extends CanvasLayer
 
 signal fow_toggled(enabled: bool)
 signal xray_toggled(enabled: bool)
+signal water_toggled(enabled: bool)
 signal crater_tool_toggled(enabled: bool)
 signal map_selected(map_name: String)
 signal fire_requested()
@@ -18,6 +19,7 @@ var _hint_label: Label = null
 var _status_label: Label = null
 var _fow_btn: Button = null
 var _xray_btn: Button = null
+var _water_btn: Button = null
 var _crater_btn: Button = null
 var _map_opt: OptionButton = null
 var _map_names: PackedStringArray = PackedStringArray()
@@ -96,6 +98,13 @@ func _build_ui() -> void:
 	_xray_btn.button_pressed = true
 	_xray_btn.toggled.connect(func(on: bool) -> void: xray_toggled.emit(on))
 	row1.add_child(_xray_btn)
+
+	_water_btn = Button.new()
+	_water_btn.text = "[V] Water FX"
+	_water_btn.toggle_mode = true
+	_water_btn.button_pressed = false
+	_water_btn.toggled.connect(func(on: bool) -> void: water_toggled.emit(on))
+	row1.add_child(_water_btn)
 
 	_crater_btn = Button.new()
 	_crater_btn.text = "Crater Tool"
@@ -182,6 +191,11 @@ func sync_fow_button(enabled: bool) -> void:
 func sync_xray_button(enabled: bool) -> void:
 	if _xray_btn != null:
 		_xray_btn.set_pressed_no_signal(enabled)
+
+
+func sync_water_button(enabled: bool) -> void:
+	if _water_btn != null:
+		_water_btn.set_pressed_no_signal(enabled)
 
 
 func sync_crater_tool_button(enabled: bool) -> void:

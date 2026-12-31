@@ -53,6 +53,7 @@ var _hud: CanvasLayer = null
 var _current_map_name: String = DEFAULT_MAP_NAME
 var _fow_enabled: bool = true
 var _xray_enabled: bool = true
+var _enhanced_water: bool = false
 var _crater_tool_active: bool = false
 var _initialized: bool = false
 
@@ -134,9 +135,11 @@ func _ready() -> void:
 	_hud.call("setup_maps", MAP_NAMES, initial_map_name)
 	_hud.call("sync_fow_button", _fow_enabled)
 	_hud.call("sync_xray_button", _xray_enabled)
+	_hud.call("sync_water_button", _enhanced_water)
 	_hud.call("sync_crater_tool_button", _crater_tool_active)
 	_hud.connect("fow_toggled", set_fow_enabled)
 	_hud.connect("xray_toggled", set_xray_enabled)
+	_hud.connect("water_toggled", set_enhanced_water)
 	_hud.connect("crater_tool_toggled", set_crater_tool_active)
 	_hud.connect("map_selected", _on_hud_map_selected)
 	_hud.connect("fire_requested", func() -> void: _fire_default_artillery())
@@ -154,6 +157,8 @@ func _exit_tree() -> void:
 	set_process_unhandled_input(false)
 	_transient_lights.clear()
 	if _terrain != null and is_instance_valid(_terrain):
+		if _terrain.has_method("clear_water_wakes"):
+			_terrain.call("clear_water_wakes", true)
 		if _terrain.has_method("clear_point_lights"):
 			_terrain.call("clear_point_lights")
 		if _terrain.has_method("clear_tactical_rings"):
@@ -170,7 +175,7 @@ func _exit_tree() -> void:
 func _process(delta: float) -> void:
 	if not _initialized:
 		return
-	step_simulation(delta)
+	step_simulation(delta, false)
 
 
 func _on_camera_changed(_center_vs: Vector2, _yaw_deg: float, _pitch_deg: float, _pixel_scale: float) -> void:
@@ -210,13 +215,42 @@ func _get_terrain_bounds() -> Vector2:
 	return Vector2(half_w, half_d)
 
 
+func _is_cell_in_bounds(xy: Vector2) -> bool:
+	var bounds: Vector2 = _get_terrain_bounds()
+	return absf(xy.x) <= bounds.x - 16.0 and absf(xy.y) <= bounds.y - 16.0
+
+
+func _is_cell_flooded(xy: Vector2) -> bool:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return false
+	if not _terrain.has_method("is_flooded"):
+		return false
+	return bool(_terrain.call("is_flooded", xy.x, xy.y))
+
+
+func _get_water_level_z() -> float:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return 0.0
+	var wl_v: Variant = _terrain.get("_water_level_z")
+	if wl_v != null and is_finite(float(wl_v)):
+		var wl: float = float(wl_v)
+		if wl > -900.0:
+			return wl
+	return 0.0
+
+
+func _get_water_depth_vox(xy: Vector2) -> float:
+	if not _is_cell_flooded(xy):
+		return 0.0
+	return maxf(0.0, _get_water_level_z() - _sample_ground_z(xy))
+
+
 func _is_cell_dry(xy: Vector2) -> bool:
 	if _terrain == null or not is_instance_valid(_terrain):
 		return true
-	var bounds: Vector2 = _get_terrain_bounds()
-	if absf(xy.x) > bounds.x - 16.0 or absf(xy.y) > bounds.y - 16.0:
+	if not _is_cell_in_bounds(xy):
 		return false
-	if _terrain.has_method("is_flooded") and bool(_terrain.call("is_flooded", xy.x, xy.y)):
+	if _is_cell_flooded(xy):
 		return false
 	var wl_v: Variant = _terrain.get("_water_level_z")
 	var wl: float = float(wl_v) if wl_v != null else -900.0
@@ -225,6 +259,44 @@ func _is_cell_dry(xy: Vector2) -> bool:
 		if hz < wl + 0.5:
 			return false
 	return true
+
+
+func _find_deep_water_spawn_xy(
+	preferred_xy: Vector2,
+	min_depth_vox: float,
+	min_spacing: float,
+	existing_xy: Array[Vector2],
+	search_radius: float = 420.0
+) -> Dictionary:
+	if _is_cell_in_bounds(preferred_xy) and _is_cell_flooded(preferred_xy):
+		var pd: float = _get_water_depth_vox(preferred_xy)
+		if pd >= min_depth_vox and _has_clear_spacing(preferred_xy, min_spacing, existing_xy):
+			return {"ok": true, "xy": preferred_xy, "depth_vox": pd}
+	var step_r: float = 16.0
+	var ring_count: int = maxi(1, int(ceil(search_radius / step_r)))
+	for ri in range(1, ring_count + 1):
+		var r: float = float(ri) * step_r
+		var samples: int = 16 if ri <= 4 else 24
+		for ai in range(samples):
+			var ang: float = TAU * float(ai) / float(samples)
+			var cand := preferred_xy + Vector2(cos(ang), sin(ang)) * r
+			if _is_cell_in_bounds(cand) and _is_cell_flooded(cand):
+				var d: float = _get_water_depth_vox(cand)
+				if d >= min_depth_vox and _has_clear_spacing(cand, min_spacing, existing_xy):
+					return {"ok": true, "xy": cand, "depth_vox": d}
+	var bounds: Vector2 = _get_terrain_bounds()
+	var wy: float = -bounds.y + 32.0
+	while wy <= bounds.y - 32.0:
+		var wx: float = -bounds.x + 32.0
+		while wx <= bounds.x - 32.0:
+			var cand := Vector2(wx, wy)
+			if _is_cell_in_bounds(cand) and _is_cell_flooded(cand):
+				var d: float = _get_water_depth_vox(cand)
+				if d >= min_depth_vox and _has_clear_spacing(cand, min_spacing * 0.5, existing_xy):
+					return {"ok": true, "xy": cand, "depth_vox": d}
+			wx += 24.0
+		wy += 24.0
+	return {"ok": false, "xy": preferred_xy, "depth_vox": 0.0}
 
 
 func _find_dry_spawn_xy(
@@ -275,6 +347,32 @@ func _sample_ground_z(xy: Vector2) -> float:
 	return 0.0
 
 
+func _sample_unit_surface_z(u: Dictionary, xy: Vector2) -> float:
+	if bool(u.get("amphibious", false)) and _is_cell_flooded(xy):
+		return _get_water_level_z() + float(u.get("buoyancy_heave_z", 0.0))
+	return _sample_ground_z(xy)
+
+
+func _reset_unit_water_state(u: Dictionary, unregister_wake: bool = true) -> void:
+	var unode: Node2D = u.get("node", null) as Node2D
+	if unode != null and is_instance_valid(unode):
+		if bool(unode.get("water_reflection_enabled")):
+			unode.set("water_reflection_enabled", false)
+		if bool(unode.get("buoyancy_enabled")):
+			unode.set("buoyancy_enabled", false)
+		unode.set("deform_shear_xy", Vector2.ZERO)
+		unode.set("deform_squash_z", 1.0)
+		if unode.has_method("get_buoyancy_body"):
+			var bb: Variant = unode.call("get_buoyancy_body")
+			if bb != null and bb is Object and (bb as Object).has_method("reset"):
+				(bb as Object).call("reset")
+	u["buoyancy_heave_z"] = 0.0
+	if bool(u.get("on_water", false)):
+		if unregister_wake and _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("unregister_water_wake_source"):
+			_terrain.call("unregister_water_wake_source", str(u["id"]))
+		u["on_water"] = false
+
+
 func load_map(map_name: String) -> bool:
 	if not _initialized or _terrain == null:
 		return false
@@ -290,6 +388,8 @@ func load_map(map_name: String) -> bool:
 	_current_map_name = target_name
 	_transient_lights.clear()
 	_last_shot_count = 0
+	if _terrain.has_method("clear_water_wakes"):
+		_terrain.call("clear_water_wakes", true)
 	if _terrain.has_method("clear_point_lights"):
 		_terrain.call("clear_point_lights")
 	if _terrain.has_method("clear_tread_marks"):
@@ -298,6 +398,7 @@ func load_map(map_name: String) -> bool:
 		_terrain.call("clear_tactical_rings")
 
 	_terrain.set("unit_occlusion_enabled", _xray_enabled)
+	_terrain.set("water_enhanced", _enhanced_water)
 	if _terrain.has_method("set_fow_enabled"):
 		_terrain.call("set_fow_enabled", _fow_enabled)
 	if _terrain.has_method("clear_fow"):
@@ -324,6 +425,7 @@ func load_map(map_name: String) -> bool:
 		_hud.call("sync_map_selector", _current_map_name)
 		_hud.call("sync_fow_button", _fow_enabled)
 		_hud.call("sync_xray_button", _xray_enabled)
+		_hud.call("sync_water_button", _enhanced_water)
 		_hud.call("set_status_message", "Loaded %s" % _current_map_name)
 	_update_hud_status()
 	return true
@@ -336,11 +438,11 @@ func _spawn_initial_units() -> void:
 	var placed_xy: Array[Vector2] = []
 
 	var specs: Array[Dictionary] = [
-		{"id": "tank_0", "kind": "tank", "manifest": tank_manifest, "pref": Vector2(-96.0, -48.0), "heading": 25.0, "height": 27.0, "speed": TANK_MOVE_SPEED, "fow_r": TANK_FOW_RADIUS, "range_r": TANK_RANGE_VOX, "sel_r": 18.0, "tread_r": 3.5, "tread_s": 0.85},
-		{"id": "tank_1", "kind": "tank", "manifest": tank_manifest, "pref": Vector2(-144.0, -16.0), "heading": 15.0, "height": 27.0, "speed": TANK_MOVE_SPEED, "fow_r": TANK_FOW_RADIUS, "range_r": TANK_RANGE_VOX, "sel_r": 18.0, "tread_r": 3.5, "tread_s": 0.85},
-		{"id": "trooper_0", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-72.0, -8.0), "heading": 35.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4},
-		{"id": "trooper_1", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-56.0, -32.0), "heading": 35.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4},
-		{"id": "trooper_2", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-88.0, 20.0), "heading": 20.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4},
+		{"id": "tank_0", "kind": "tank", "manifest": tank_manifest, "pref": Vector2(-96.0, -48.0), "heading": 25.0, "height": 27.0, "speed": TANK_MOVE_SPEED, "fow_r": TANK_FOW_RADIUS, "range_r": TANK_RANGE_VOX, "sel_r": 18.0, "tread_r": 3.5, "tread_s": 0.85, "amphibious": false},
+		{"id": "tank_1", "kind": "tank", "manifest": tank_manifest, "pref": Vector2(-144.0, -16.0), "heading": 15.0, "height": 27.0, "speed": TANK_MOVE_SPEED, "fow_r": TANK_FOW_RADIUS, "range_r": TANK_RANGE_VOX, "sel_r": 18.0, "tread_r": 3.5, "tread_s": 0.85, "amphibious": true},
+		{"id": "trooper_0", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-72.0, -8.0), "heading": 35.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4, "amphibious": false},
+		{"id": "trooper_1", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-56.0, -32.0), "heading": 35.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4, "amphibious": false},
+		{"id": "trooper_2", "kind": "trooper", "manifest": trooper_manifest, "pref": Vector2(-88.0, 20.0), "heading": 20.0, "height": 16.0, "speed": TROOPER_MOVE_SPEED, "fow_r": TROOPER_FOW_RADIUS, "range_r": TROOPER_RANGE_VOX, "sel_r": 11.0, "tread_r": 1.8, "tread_s": 0.4, "amphibious": false},
 	]
 
 	for sp in specs:
@@ -381,6 +483,9 @@ func _spawn_initial_units() -> void:
 			"sel_radius": float(sp["sel_r"]),
 			"tread_radius": float(sp["tread_r"]),
 			"tread_strength": float(sp["tread_s"]),
+			"amphibious": bool(sp.get("amphibious", false)),
+			"on_water": false,
+			"buoyancy_heave_z": 0.0,
 			"has_target": false,
 			"move_target": spawn_xy,
 		})
@@ -522,7 +627,7 @@ func _sync_scene() -> void:
 	var unit_specs: Array[Dictionary] = []
 	for u in _units:
 		var uxy: Vector2 = u["world_xy"] as Vector2
-		var wz: float = _sample_ground_z(uxy)
+		var wz: float = _sample_unit_surface_z(u, uxy)
 		u["world_z"] = wz
 		unit_specs.append({
 			"node": u["node"],
@@ -563,7 +668,7 @@ func _update_hud_status() -> void:
 	)
 
 
-func step_simulation(dt: float) -> void:
+func step_simulation(dt: float, step_wakes: bool = true) -> void:
 	if not _initialized:
 		return
 	var step_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
@@ -571,49 +676,91 @@ func step_simulation(dt: float) -> void:
 	var bounds: Vector2 = _get_terrain_bounds()
 
 	for u in _units:
-		if not bool(u["has_target"]):
-			continue
 		var cur_xy: Vector2 = u["world_xy"] as Vector2
-		var tgt_xy: Vector2 = u["move_target"] as Vector2
-		var delta_xy: Vector2 = tgt_xy - cur_xy
-		var dist: float = delta_xy.length()
-		if dist <= 1.5:
-			u["has_target"] = false
-			_tactical_dirty = true
-			continue
-		var dir: Vector2 = delta_xy / dist
-		var move_dist: float = minf(dist, float(u["speed"]) * step_dt)
-		var next_xy: Vector2 = cur_xy + dir * move_dist
-		next_xy.x = clampf(next_xy.x, -bounds.x + 16.0, bounds.x - 16.0)
-		next_xy.y = clampf(next_xy.y, -bounds.y + 16.0, bounds.y - 16.0)
+		var next_xy: Vector2 = cur_xy
+		var cur_speed: float = 0.0
+		var yaw_rate: float = 0.0
+		var moved_unit: bool = false
+		var is_amphib: bool = bool(u.get("amphibious", false))
 
-		# Avoid walking into deep/flooded water by steering around shallow obstacles.
-		if not _is_cell_dry(next_xy):
-			var steered: bool = false
-			for ang_deg in [35.0, -35.0, 70.0, -70.0]:
-				var sdir: Vector2 = dir.rotated(deg_to_rad(ang_deg))
-				var cand: Vector2 = cur_xy + sdir * move_dist
-				if _is_cell_dry(cand):
-					next_xy = cand
-					dir = sdir
-					steered = true
-					break
-			if not steered:
+		if bool(u["has_target"]):
+			var tgt_xy: Vector2 = u["move_target"] as Vector2
+			var delta_xy: Vector2 = tgt_xy - cur_xy
+			var dist: float = delta_xy.length()
+			if dist <= 1.5:
 				u["has_target"] = false
 				_tactical_dirty = true
-				continue
+			else:
+				var dir: Vector2 = delta_xy / dist
+				var move_dist: float = minf(dist, float(u["speed"]) * step_dt)
+				var cand_xy: Vector2 = cur_xy + dir * move_dist
+				cand_xy.x = clampf(cand_xy.x, -bounds.x + 16.0, bounds.x - 16.0)
+				cand_xy.y = clampf(cand_xy.y, -bounds.y + 16.0, bounds.y - 16.0)
 
-		u["world_xy"] = next_xy
-		u["world_z"] = _sample_ground_z(next_xy)
-		var heading_deg: float = fposmod(rad_to_deg(atan2(dir.y, dir.x)), 360.0)
-		u["heading_deg"] = heading_deg
-		var unode: Node2D = u["node"] as Node2D
-		var root_pid: String = str(u["root_part_id"])
-		if unode != null and is_instance_valid(unode) and not root_pid.is_empty() and unode.has_method("set_part_angle_deg"):
-			unode.call("set_part_angle_deg", root_pid, heading_deg)
-		if _terrain != null and _terrain.has_method("stamp_tread_segment"):
-			_terrain.call("stamp_tread_segment", cur_xy, next_xy, float(u["tread_radius"]), float(u["tread_strength"]))
-		any_moved = true
+				var can_move: bool = true
+				# Dry-only units steer around deep/flooded water; amphibious units cross freely.
+				if not is_amphib and not _is_cell_dry(cand_xy):
+					var steered: bool = false
+					for ang_deg in [35.0, -35.0, 70.0, -70.0]:
+						var sdir: Vector2 = dir.rotated(deg_to_rad(ang_deg))
+						var sc: Vector2 = cur_xy + sdir * move_dist
+						if _is_cell_dry(sc):
+							cand_xy = sc
+							dir = sdir
+							steered = true
+							break
+					if not steered:
+						u["has_target"] = false
+						_tactical_dirty = true
+						can_move = false
+
+				if can_move:
+					var old_heading_deg: float = float(u["heading_deg"])
+					var heading_deg: float = fposmod(rad_to_deg(atan2(dir.y, dir.x)), 360.0)
+					if step_dt > 1e-4:
+						yaw_rate = clampf(wrapf(deg_to_rad(heading_deg - old_heading_deg), -PI, PI) / step_dt, -4.0, 4.0)
+						cur_speed = cand_xy.distance_to(cur_xy) / step_dt
+					next_xy = cand_xy
+					u["world_xy"] = next_xy
+					u["heading_deg"] = heading_deg
+					var unode_m: Node2D = u["node"] as Node2D
+					var root_pid: String = str(u["root_part_id"])
+					if unode_m != null and is_instance_valid(unode_m) and not root_pid.is_empty() and unode_m.has_method("set_part_angle_deg"):
+						unode_m.call("set_part_angle_deg", root_pid, heading_deg)
+					moved_unit = true
+					any_moved = true
+
+		var now_on_water: bool = is_amphib and _is_cell_flooded(next_xy)
+		if moved_unit and not now_on_water:
+			if _terrain != null and _terrain.has_method("stamp_tread_segment"):
+				_terrain.call("stamp_tread_segment", cur_xy, next_xy, float(u["tread_radius"]), float(u["tread_strength"]))
+
+		if now_on_water:
+			u["on_water"] = true
+			var unode_w: Node2D = u["node"] as Node2D
+			var heading_rad: float = deg_to_rad(float(u["heading_deg"]))
+			var speed_norm: float = clampf(cur_speed / maxf(1.0, float(u["speed"])), 0.0, 1.0)
+			if unode_w != null and is_instance_valid(unode_w):
+				if not bool(unode_w.get("water_reflection_enabled")):
+					unode_w.set("water_reflection_enabled", true)
+				if not bool(unode_w.get("buoyancy_enabled")):
+					unode_w.set("buoyancy_enabled", true)
+				if unode_w.has_method("step_buoyancy"):
+					unode_w.call("step_buoyancy", step_dt, next_xy, heading_rad, _terrain, speed_norm, yaw_rate)
+				if unode_w.has_method("get_buoyancy_heave_z"):
+					u["buoyancy_heave_z"] = float(unode_w.call("get_buoyancy_heave_z"))
+			u["world_z"] = _get_water_level_z() + float(u["buoyancy_heave_z"])
+			if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("register_water_wake_source"):
+				var dir_xy := Vector2(cos(heading_rad), sin(heading_rad))
+				_terrain.call("register_water_wake_source", str(u["id"]), next_xy, dir_xy, cur_speed, 10.0, 5.5, true)
+		else:
+			if bool(u.get("on_water", false)):
+				_reset_unit_water_state(u, true)
+			if moved_unit:
+				u["world_z"] = _sample_ground_z(next_xy)
+
+	if step_wakes and _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("step_water_wakes"):
+		_terrain.call("step_water_wakes", step_dt)
 
 	if any_moved:
 		if _fow_enabled and _terrain != null and _terrain.has_method("decay_fow_visible_to_explored"):
@@ -676,6 +823,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 		if ke.keycode == KEY_F:
 			_fire_default_artillery()
+		elif ke.keycode == KEY_V:
+			set_enhanced_water(not _enhanced_water)
 		elif ke.keycode == KEY_F5:
 			quicksave()
 		elif ke.keycode == KEY_F9:
@@ -846,6 +995,108 @@ func set_xray_enabled(enabled: bool) -> void:
 	_update_hud_status()
 
 
+func set_enhanced_water(enabled: bool) -> void:
+	_enhanced_water = enabled
+	if _terrain != null and is_instance_valid(_terrain):
+		_terrain.set("water_enhanced", _enhanced_water)
+	if _hud != null:
+		_hud.call("sync_water_button", _enhanced_water)
+	_sync_scene()
+	_update_hud_status()
+
+
+func spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary:
+	if not _initialized or _terrain == null or _batch == null or _stack_script == null:
+		return {"ok": false, "error": "controller not initialized"}
+
+	var existing_xy: Array[Vector2] = []
+	for i in range(_units.size() - 1, -1, -1):
+		var u: Dictionary = _units[i]
+		if str(u["id"]) == "patrol_0":
+			_reset_unit_water_state(u, true)
+			var old_node: Node2D = u.get("node", null) as Node2D
+			if old_node != null and is_instance_valid(old_node):
+				var p: Node = old_node.get_parent()
+				if p != null:
+					p.remove_child(old_node)
+				old_node.free()
+			_units.remove_at(i)
+			_selected_ids.erase("patrol_0")
+		else:
+			existing_xy.append(u["world_xy"] as Vector2)
+
+	var found: Dictionary = _find_deep_water_spawn_xy(preferred_xy, 2.0, 26.0, existing_xy)
+	if not bool(found.get("ok", false)):
+		return {"ok": false, "error": "no deep flooded water cell (depth >= 2.0 vox) found on %s" % _current_map_name}
+
+	var spawn_xy: Vector2 = found["xy"] as Vector2
+	var depth_vox: float = float(found["depth_vox"])
+	var tank_manifest: String = _resolve_asset_manifest("grizzly_v2")
+	var unit_node: Node2D = _stack_script.new() as Node2D
+	unit_node.name = "patrol_0"
+	unit_node.set("render_mode", RENDER_MODE_SINGLE_QUAD_FAST)
+	unit_node.set("use_shared_outline_batch", true)
+	unit_node.set("fow_visible_in_explored", false)
+	unit_node.set("auto_animate", false)
+	unit_node.set("use_team_color", true)
+	unit_node.set("team_color", Color(0.12, 0.86, 0.82, 1.0))
+	unit_node.set("water_reflection_enabled", true)
+	unit_node.set("buoyancy_enabled", true)
+	unit_node.set("pixel_scale", float(_camera_rig.get("pixel_scale")) if _camera_rig != null else 2.0)
+	unit_node.set("yaw_deg", float(_camera_rig.get("orbit_deg")) if _camera_rig != null else 0.0)
+	unit_node.set("pitch_deg", float(_camera_rig.get("pitch_deg")) if _camera_rig != null else 42.8)
+	_batch.add_child(unit_node)
+	var err: int = int(unit_node.call("load_manifest", tank_manifest))
+	if err != OK:
+		if unit_node.get_parent() != null:
+			unit_node.get_parent().remove_child(unit_node)
+		unit_node.free()
+		return {"ok": false, "error": "failed to load patrol craft manifest (err=%d)" % err}
+
+	var root_part_id: String = str(unit_node.call("get_root_part_id")) if unit_node.has_method("get_root_part_id") else ""
+	var heading_deg: float = 0.0
+	if not root_part_id.is_empty() and unit_node.has_method("set_part_angle_deg"):
+		unit_node.call("set_part_angle_deg", root_part_id, heading_deg)
+	var wl: float = _get_water_level_z()
+	var unit_entry: Dictionary = {
+		"id": "patrol_0",
+		"kind": "tank",
+		"node": unit_node,
+		"root_part_id": root_part_id,
+		"world_xy": spawn_xy,
+		"world_z": wl,
+		"heading_deg": heading_deg,
+		"unit_height_vox": 27.0,
+		"speed": TANK_MOVE_SPEED,
+		"fow_radius": TANK_FOW_RADIUS,
+		"range_radius": TANK_RANGE_VOX,
+		"sel_radius": 18.0,
+		"tread_radius": 3.5,
+		"tread_strength": 0.85,
+		"amphibious": true,
+		"on_water": true,
+		"buoyancy_heave_z": 0.0,
+		"has_target": false,
+		"move_target": spawn_xy,
+	}
+	_units.append(unit_entry)
+	if _terrain.has_method("register_water_wake_source"):
+		_terrain.call("register_water_wake_source", "patrol_0", spawn_xy, Vector2(1.0, 0.0), 0.0, 10.0, 5.5, true)
+	_reveal_all_friendly_fow(true)
+	_rebuild_tactical_rings()
+	_sync_scene()
+	_update_hud_status()
+	if _hud != null:
+		_hud.call("set_status_message", "Spawned patrol_0 at (%.0f, %.0f) depth=%.1f" % [spawn_xy.x, spawn_xy.y, depth_vox])
+	return {
+		"ok": true,
+		"id": "patrol_0",
+		"world_xy": spawn_xy,
+		"depth_vox": depth_vox,
+		"water_level_z": wl,
+	}
+
+
 func set_crater_tool_active(active: bool) -> void:
 	_crater_tool_active = active
 	if _hud != null:
@@ -889,9 +1140,13 @@ func quickload(path: String = "") -> Dictionary:
 	var occ_v: Variant = _terrain.get("unit_occlusion_enabled")
 	if occ_v != null:
 		_xray_enabled = bool(occ_v)
+	var we_v: Variant = _terrain.get("water_enhanced")
+	if we_v != null:
+		_enhanced_water = bool(we_v)
 	if _hud != null:
 		_hud.call("sync_fow_button", _fow_enabled)
 		_hud.call("sync_xray_button", _xray_enabled)
+		_hud.call("sync_water_button", _enhanced_water)
 
 	var restored_units: Variant = res.get("units", [])
 	if restored_units is Array:
@@ -908,10 +1163,16 @@ func quickload(path: String = "") -> Dictionary:
 					var wa: Array = wxy_v as Array
 					var nxy := Vector2(float(wa[0]), float(wa[1]))
 					u["world_xy"] = nxy
-					u["world_z"] = _sample_ground_z(nxy)
 					u["has_target"] = false
+					if bool(u.get("amphibious", false)) and _is_cell_flooded(nxy):
+						u["world_z"] = _get_water_level_z() + float(u.get("buoyancy_heave_z", 0.0))
+					else:
+						_reset_unit_water_state(u, true)
+						u["world_z"] = _sample_ground_z(nxy)
 
 	if bool(res.get("reloaded_map", false)):
+		if _terrain.has_method("clear_water_wakes"):
+			_terrain.call("clear_water_wakes", true)
 		var loaded_name: String = str(res.get("map_path", "")).get_file().trim_suffix(".vsmap.json")
 		if MAP_NAMES.has(loaded_name):
 			_current_map_name = loaded_name
@@ -941,6 +1202,7 @@ func get_state_summary() -> Dictionary:
 			"world_z": float(u["world_z"]),
 			"heading_deg": float(u["heading_deg"]),
 			"flooded": _terrain.call("is_flooded", uxy.x, uxy.y) if (_terrain != null and _terrain.has_method("is_flooded")) else false,
+			"amphibious": bool(u.get("amphibious", false)),
 			"render_mode": int(unode.get("render_mode")) if (unode != null and is_instance_valid(unode)) else -1,
 			"use_shared_outline_batch": bool(unode.get("use_shared_outline_batch")) if (unode != null and is_instance_valid(unode)) else false,
 		})
@@ -962,6 +1224,7 @@ func get_state_summary() -> Dictionary:
 		"crater_count": crater_cnt,
 		"fow_enabled": _fow_enabled,
 		"xray_enabled": _xray_enabled,
+		"enhanced_water": _enhanced_water,
 		"active_lights": _transient_lights.size(),
 		"y_band_height": int(_batch.get("y_band_height")) if (_batch != null and is_instance_valid(_batch)) else 0,
 		"quicksave_path": quicksave_path,

@@ -68,6 +68,13 @@ uniform float shore_foam_rings = 3.0;
 uniform float bed_refraction_strength = 0.45;
 uniform float water_wave_amp = 0.45;
 
+// v1.6.4 W3: Layer 6 Sailed-Path Turning Wake (lazy 128x8 RGBAH; 0 fetches when u_wake_count == 0)
+uniform int u_wake_count = 0;
+uniform vec4 u_wake_head_xy_dir[8]; // xy = head_world_xy, zw = unit forward dir_xy
+uniform vec4 u_wake_params[8];      // x = speed, y = half_len, z = half_w, w = flux
+uniform vec4 u_wake_meta[8];        // x = pt_count, y = fade_alpha, z = lifetime_sec, w = reserved
+uniform sampler2D u_wake_trail_tex : filter_nearest, repeat_disable;
+
 // Biome palette
 uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);          // Primary ground
 uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);          // Secondary ground
@@ -239,6 +246,117 @@ float warped_voronoi_caustics(vec2 wp_s, float t_w) {
 	float edge = sqrt(d2) - sqrt(d1);
 	float ca = smoothstep(0.32, 0.02, edge);
 	return crush(ca, max(2.0, water_quantize_levels));
+}
+
+// v1.6.4 W3: Layer 6 Sailed-Path Turning Wake & Hull Collar
+// Returns vec4(arm_foam, stern_wash, collar_foam, local_flux).
+// Uses max() reduction across all segments (NEVER +=) to prevent Voronoi/overlap crease seams in tight turns.
+vec4 eval_water_wake(vec2 hit_w, vec2 wp_s, float t_w) {
+	int wcnt = clamp(u_wake_count, 0, 8);
+	if (wcnt <= 0) {
+		return vec4(0.0);
+	}
+	float arm_foam = 0.0;
+	float stern_wash = 0.0;
+	float collar_foam = 0.0;
+	float local_flux = 0.0;
+
+	for (int s = 0; s < 8; s++) {
+		if (s >= wcnt) {
+			break;
+		}
+		vec4 wm = u_wake_meta[s];
+		float fade = wm.y;
+		if (fade <= 0.001) {
+			continue;
+		}
+		vec4 whd = u_wake_head_xy_dir[s];
+		vec4 wp = u_wake_params[s];
+		vec2 head = whd.xy;
+		vec2 dir = whd.zw;
+		float d_len = length(dir);
+		dir = (d_len > 1e-4) ? (dir / d_len) : vec2(1.0, 0.0);
+		vec2 perp = vec2(-dir.y, dir.x);
+		float spd = max(0.0, wp.x);
+		float hlen = max(1.0, wp.y);
+		float hw = max(1.0, wp.z);
+		float flux = max(0.0, wp.w);
+		int pt_cnt = clamp(int(wm.x + 0.5), 0, 128);
+		float life = max(0.5, wm.z);
+
+		vec2 rel_head = hit_w - head;
+		float max_reach = max(96.0, max(spd * life, float(pt_cnt) * 1.5) + hlen + 48.0);
+		if (dot(rel_head, rel_head) > max_reach * max_reach) {
+			continue;
+		}
+
+		// Hull collar rings (crisp pixel-quantized concentric ripples even at idle/low speed)
+		float along = dot(rel_head, dir);
+		float across = dot(rel_head, perp);
+		float ed = length(vec2(along / hlen, across / hw));
+		if (ed >= 0.85 && ed <= 2.6) {
+			float ring_env = smoothstep(2.6, 1.0, ed) * smoothstep(0.85, 0.98, ed);
+			float c_phase = ed * 5.2 - t_w * (2.6 + spd * 0.15);
+			float c_wave = smoothstep(0.35, 0.90, sin(c_phase * 3.1415926));
+			float inner_ring = smoothstep(1.22, 0.88, ed);
+			float seg_collar = max(c_wave * ring_env * 0.85, inner_ring * 0.92) * fade;
+			collar_foam = max(collar_foam, seg_collar);
+			local_flux = max(local_flux, ring_env * (0.35 + flux * 0.25) * fade);
+		}
+
+		// Curved sailed-path double-arm Kelvin foam wake & central stern wash
+		if (pt_cnt >= 2) {
+			vec4 t0 = texelFetch(u_wake_trail_tex, ivec2(0, s), 0);
+			vec2 p0 = head + t0.xy;
+			for (int k = 0; k < 127; k++) {
+				if (k >= pt_cnt - 1) {
+					break;
+				}
+				vec4 t1 = texelFetch(u_wake_trail_tex, ivec2(k + 1, s), 0);
+				vec2 p1 = head + t1.xy;
+
+				float age_max = max(t0.z, t1.z);
+				float max_arm = hw * 0.85 + age_max * life * (1.8 + 0.14 * spd) + 3.5;
+				vec2 bmin = min(p0, p1) - vec2(max_arm);
+				vec2 bmax = max(p0, p1) + vec2(max_arm);
+				if (hit_w.x >= bmin.x && hit_w.x <= bmax.x && hit_w.y >= bmin.y && hit_w.y <= bmax.y) {
+					vec2 seg = p1 - p0;
+					float seg_l2 = dot(seg, seg);
+					float u = (seg_l2 > 1e-6) ? clamp(dot(hit_w - p0, seg) / seg_l2, 0.0, 1.0) : 0.0;
+					vec2 q = p0 + seg * u;
+					float lat_d = length(hit_w - q);
+					float age_n = mix(t0.z, t1.z, u);
+					float spd_n = mix(t0.w, t1.w, u);
+
+					float arm_w = hw * 0.85 + age_n * life * (1.8 + 0.14 * spd);
+					float att = (1.0 - age_n) * smoothstep(0.0, 0.06, age_n + 0.04) * clamp(spd_n * 1.4 + 0.15, 0.0, 1.0);
+
+					float arm_band = 1.6 + age_n * 2.2;
+					float arm_d = abs(lat_d - arm_w);
+					if (arm_d < arm_band) {
+						float seg_arm = smoothstep(arm_band, 0.0, arm_d) * att * fade;
+						arm_foam = max(arm_foam, seg_arm);
+						local_flux = max(local_flux, seg_arm * (0.65 + flux * 0.30));
+					}
+
+					float stern_lim = arm_w * 0.72;
+					if (lat_d < stern_lim) {
+						float s_env = smoothstep(stern_lim, stern_lim * 0.15, lat_d);
+						float churn = hash21(wp_s * 0.5 + vec2(floor(t_w * 3.0), floor(age_n * 14.0)));
+						float streak = smoothstep(0.28, 0.78, churn * 0.75 + 0.35 * sin(lat_d * 0.85 - t_w * 4.2));
+						float seg_stern = s_env * streak * att * 0.82 * fade;
+						stern_wash = max(stern_wash, seg_stern);
+						local_flux = max(local_flux, s_env * att * (0.45 + flux * 0.25) * fade);
+					}
+				}
+
+				t0 = t1;
+				p0 = p1;
+			}
+		}
+	}
+
+	return vec4(arm_foam, stern_wash, collar_foam, local_flux);
 }
 
 // ---- Coordinate & map sampling helpers ----
@@ -662,11 +780,18 @@ void fragment() {
 				albedo = mix(albedo, ca_col, clamp(ca_val * ca_mask * caustics_strength, 0.0, 0.85));
 			}
 
+			// L6 (bit 5) pre-pass: evaluate wake contribution so wake_flux can boost Layer 3 wavelets (0 fetches when off/idle)
+			vec4 wake_val = vec4(0.0);
+			if ((water_layers_mask & 32) != 0 && u_wake_count > 0) {
+				wake_val = eval_water_wake(hit_w, wp_s, t_w);
+			}
+
 			// L3 (bit 2): Quantized Pixel Wavelets
 			bool has_wavelets = (water_layers_mask & 4) != 0 && ripple_strength > 0.001;
 			float wavelet_h = 0.5;
 			vec2 wavelet_grad = vec2(0.0);
 			if (has_wavelets) {
+				float eff_ripple = clamp(ripple_strength * (1.0 + wake_val.w * 0.85), 0.0, 1.5);
 				float w_a = sin(wp_s.x * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50;
 				float w_b = sin(-wp_s.x * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32;
 				float w_c = cos(wp_s.x * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
@@ -684,8 +809,8 @@ void fragment() {
 
 				float crest = smoothstep(0.62, 0.92, wavelet_h);
 				float trough = smoothstep(0.38, 0.08, wavelet_h);
-				albedo = mix(albedo, clamp(water_shallow_rgb * 1.24, 0.0, 1.0), crest * ripple_strength * 0.48);
-				albedo = mix(albedo, albedo * 0.84, trough * ripple_strength * 0.42);
+				albedo = mix(albedo, clamp(water_shallow_rgb * 1.24, 0.0, 1.0), clamp(crest * eff_ripple * 0.48, 0.0, 0.85));
+				albedo = mix(albedo, albedo * 0.84, clamp(trough * eff_ripple * 0.42, 0.0, 0.72));
 			}
 
 			// L4 (bit 3): Concentric Shore Lapping Rings
@@ -720,6 +845,13 @@ void fragment() {
 				float crest_gate = smoothstep(0.60, 0.86, crest_src);
 				float glint_mask = step(0.82, sparkle_cell) * step(0.45, pulse) * crest_gate * smoothstep(0.35, 0.90, sun_align);
 				albedo = mix(albedo, mix(foam_rgb, vec3(1.0, 0.98, 0.92), 0.65), glint_mask * (0.45 + 0.50 * pulse));
+			}
+
+			// L6 (bit 5): Blend quantized sailed-path wake & hull collar foam
+			float wake_foam_raw = max(max(wake_val.x, wake_val.y * 0.78), wake_val.z * 0.90);
+			if (wake_foam_raw > 0.01) {
+				float wf_q = crush(clamp(wake_foam_raw, 0.0, 1.0), max(2.0, ql));
+				albedo = mix(albedo, foam_rgb, clamp(wf_q * 0.88, 0.0, 0.92));
 			}
 
 			// Subtle water surface normal tilt (<= 0.18 slope) from quantized wavelet gradient

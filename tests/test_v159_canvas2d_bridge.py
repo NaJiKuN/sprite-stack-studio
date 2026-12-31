@@ -1,4 +1,4 @@
-"""Batch H3 (`v1.5.9-s3`) VoxelTerrainCanvas2D (`Track B`) Bridge, CLI, API & v279 Contract Tests.
+"""Batch H3 (`v1.5.9-s3`) VoxelTerrainCanvas2D (`Track B`) Bridge, CLI, API & v280 Contract Tests.
 
 Covers:
 1. `engine.tileset_exporter.export_vsmap_to_canvas2d_bundle()` unit contracts:
@@ -17,7 +17,7 @@ Covers:
    - Security & validation rejections (path traversal, outside-repo `/tmp`, `NaN`/`Infinity`,
      `state > 256 KB`, `> 64` craters, `radius_vox=1e6`, `pixel_scale=0.5`, `pitch_deg=5`,
      malicious `godot_res_dir`, `state["map_path"]` traversal, bool-as-number).
-4. Web Studio & `voxelstack-shell-v279` contract tests:
+4. Web Studio & `voxelstack-shell-v280` contract tests:
    - `32/32` `SHELL_URLS` return HTTP 200 via ASGI.
    - `0` matches for `(v278|v=278)` in `frontend/`.
    - Oklab constant `0.7827717662` preserved in `frontend/editor4view.js`.
@@ -703,11 +703,11 @@ class TestV159Canvas2DApi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(st, 400, f"{label} expected 400, got {st}")
 
 
-class TestV159WebStudioV279Contracts(unittest.IsolatedAsyncioTestCase):
-    async def test_01_sw_v279_and_all_32_shell_urls_http_200(self) -> None:
+class TestV159WebStudioV280Contracts(unittest.IsolatedAsyncioTestCase):
+    async def test_01_sw_v280_and_all_32_shell_urls_http_200(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v279";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v280";', sw_text)
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")
