@@ -64,7 +64,14 @@ Implemented in `frontend/modules/track_b_editor_gl.js` (ES module, Node-importab
 - **Undo/Redo**: `MAX_UNDO_STEPS = 20` with full pyramid rebuild and `u_z_min`/`u_z_max` refresh.
 - **RFC-1950 Transport**: `zlibCompressRfc1950` / `zlibDecompressRfc1950` use concurrent write/read draining (Web Streams `CompressionStream("deflate")` in browser, `node:zlib` in Node) to avoid deadlocks above 64 KB; `bytesToBase64Chunked` uses `BASE64_CHUNK_BYTES = 16384`.
 - **`tab_map_roster.js`**: connects left map/2D/`vst2d/1` panel (enforcing 256 KB limit on imported `vst2d/1` JSON, `yaw_deg`, `pitch_deg` in `15..80`, `pixel_scale` in `1.0..8.0`) and right Dual-Atlas SB gauge + roster builder + `sim/probe` panel.
-- **Service Worker (`frontend/sw.js`)**: `CACHE_NAME = "voxelstack-shell-v279"`, `32` `SHELL_URLS`, network-first, bypasses non-`GET`, cross-origin, and `/api/`.
+- **Service Worker (`frontend/sw.js`)**: `CACHE_NAME = "voxelstack-shell-v280"`, `32` `SHELL_URLS`, network-first, bypasses non-`GET`, cross-origin, and `/api/`.
+
+### `v1.6.4` Water Lab, Turning Wake Parity & `vst2d/1` Validator
+- **`track_b_editor_gl.js` water parity**: mirrors `VoxelTerrainCanvas2D`'s 6-layer pixel water (`water_layers_mask` bitfield `0..63`, `water_quantize_levels` `0..16`, `wake_trail_budget` `20..128`) and curved sailed-path wakes via `validateWaterState(raw)`, `computeWaterWaveOffset(wx, wy, timeSec, amp)`, `rankWaterWakeSources(sources, camCenterXY, maxSlots, reservedSlots)`, `registerWaterWakeSource(id, worldXY, dirXY, speed, halfLen, halfW, reserved)`, `unregisterWaterWakeSource(id)`, `stepWaterWakes(dt)`, and `demoWakeEnabled`.
+- **Lazy WebGL2 wake LUT & A/B wipe**: allocates a WebGL2 core `128×8 RGBA16F` (`8,192 B`) wake trail texture only when wake sources are active (`0 B` idle); `u_water_wipe_x` drives the live split-screen A/B comparison preview.
+- **`tab_map_roster.js` Water Lab controls**: `Enhanced Water`, `Pixel Stepping (0–16)`, `Trail Budget (20–128)`, `Demo Turning Wake`, and `Wipe A/B (0–100)`.
+- **Python `vst2d/1` validator parity**: `engine/tileset_exporter.py` exposes `validate_vst2d_water(raw_water)` matching `validateWaterState` and `VoxelTerrainCanvas2D`'s `WATER_STATE_KEYS`.
+- **MIT attribution**: `v1.6.4` water layering, wave buoyancy, and sailed-path wake mechanics are cleanly reimplemented in pure JS/GLSL/Python with inspiration from `dominonotesexpert/pixel-summer-harbor` (MIT) and `Cozywater 0.3.3` (`floater.ts`, `wakeState.ts`, MIT).
 
 ## 4. Bidirectional `.aseprite` Bridge
 

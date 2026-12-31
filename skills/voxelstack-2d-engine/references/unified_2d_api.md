@@ -53,6 +53,17 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
 | `unit_occlusion_enabled` | `bool` | `true` |
 | `unit_occlusion_alpha` | `float` (`0.0..1.0`, step `0.01`) | `0.28` |
 | `use_height_pyramid` | `bool` | `true` |
+| `water_enhanced` | `bool` | `false` (`v1.6.4` opt-in 6-layer water) |
+| `water_layers_mask` | `int` (`0..63`) | `63` (bit0 bed, bit1 caustics, bit2 wavelets, bit3 shore rings, bit4 sun glint, bit5 wakes) |
+| `water_quantize_levels` | `float` (`0.0..16.0`, step `1.0`) | `8.0` |
+| `caustics_strength` | `float` (`0.0..1.0`, step `0.02`) | `0.32` |
+| `ripple_strength` | `float` (`0.0..1.0`, step `0.02`) | `0.55` |
+| `shore_foam_rings` | `float` (`0.0..6.0`, step `0.5`) | `3.0` |
+| `bed_refraction_strength` | `float` (`0.0..1.0`, step `0.02`) | `0.45` |
+| `water_wave_amp` | `float` (`0.0..3.0`, step `0.05`) | `0.45` |
+| `wake_trail_budget` | `int` (`20..128`) | `64` |
+| `wake_trail_spacing_vox` | `float` (`0.20..1.0`, step `0.05`) | `0.50` |
+| `wake_trail_lifetime_sec` | `float` (`1.0..20.0`, step `0.5`) | `9.0` |
 
 ### Public Methods
 
@@ -91,6 +102,17 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
 - `flush_tactical_textures() -> void` — uploads dirty `fow_tex` and `tread_tex` buffers to the GPU.
 - `set_tactical_rings(rings: Array) -> void` — entries: `{pos_xy: Vector2|[x,y], radius_vox: float, width_vox: float = 1.5, color: Color|[r,g,b(,a)], dashed: bool = false}` (capped at `16`).
 - `clear_tactical_rings() -> void`
+
+**`v1.6.4` 6-Layer Pixel Water & Lazy Sailed-Path Turning Wakes**
+- Wave sampler (3-harmonic, matches shader `eval_water_wave_z` verbatim): `static compute_water_wave_offset(world_xy: Vector2, time_sec: float, amp: float) -> float` and `sample_water_wave_z(world_xy: Vector2, time_sec: float = -1.0) -> float`.
+- Lazy wake LUT: allocates a `128×8 RGBA16F` (`Image.FORMAT_RGBAH`) texture (`8,192 B` active / `0 B` idle when no wake sources are registered, keeping Track B `<= 262,144 B`). Constants: `WAKE_MAX_ACTIVE = 8`, `WAKE_RESERVED_SLOTS = 2`, `WAKE_MAX_TRAIL_PTS = 128`, `WAKE_FADE_SEC = 0.25`.
+- Wake API:
+  - `register_water_wake_source(id: String, world_xy: Vector2, dir_xy: Vector2, speed: float, half_len: float = 8.0, half_w: float = 4.0, reserved: bool = false) -> bool`
+  - `unregister_water_wake_source(id: String) -> void` — fades out over `WAKE_FADE_SEC`.
+  - `step_water_wakes(delta: float) -> void` — advances curved sailed-path trails, applies turn-flux boost, ranks top slots, and lazily uploads the GPU LUT.
+  - `clear_water_wakes(release_gpu: bool = false) -> void` — clears sources; `release_gpu = true` frees the `8,192 B` texture back to `0 B`.
+  - `static rank_water_wake_sources(sources: Array[Dictionary], cam_center_xy: Vector2, max_slots: int = 8, reserved_slots: int = 2) -> Array[Dictionary]` — permutation-invariant ranking.
+- Optional `vst2d/1` `"water"` section: serialized when non-default; validated keys are `enhanced`, `layers_mask`, `quantize_levels`, `caustics_strength`, `ripple_strength`, `shore_foam_rings`, `bed_refraction_strength`, `wave_amp`, `trail_budget` (`WATER_STATE_KEYS`). Defaults omit `"water"` for byte-identical legacy `vst2d/1` exports.
 
 ---
 
@@ -137,6 +159,10 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 | `deform_wave_amp_xy` / `deform_wave_freq` / `deform_wave_phase` / `deform_wave_anchor_z` | `ZERO` / `1.0` / `0.0` / `0.0` | Analytical wave sway (`freq` `0..16`, `anchor_z` `0..0.99`) |
 | `curved_soft_ink` / `curved_soft_ink_strength` | `false` / `0.55` | Softens shading jumps on curved interiors (`0 px` change on axis-aligned cubes; preserves `1 px` outer silhouette) |
 | `form_preserving_emissive` | `false` | Keeps `ndotl`/rim 3D shading under emissive boost with soft `max-channel` clamp |
+| `buoyancy_enabled` / `buoyancy_radius` / `buoyancy_tilt` / `buoyancy_ease` | `false` / `8.0` / `1.0` / `6.0` | `v1.6.4` 4-point `BuoyancyBody2D` wave heave/pitch/roll |
+| `buoyancy_bank_gain` / `buoyancy_bow_rise_gain` / `buoyancy_wave_amp` | `0.25` / `0.12` / `0.45` | Turn bank, bow rise & local fallback wave amplitude |
+| `water_reflection_enabled` / `water_reflection_alpha` / `water_reflection_ripple_px` | `false` / `0.48` / `1.8` | `v1.6.4` wet-clipped inverted `mirror_z` reflection pass |
+| `water_level_z` / `water_hull_occlude_strength` | `0.0` / `0.40` | Standalone reflection plane Z & hull occlusion dimming (`0.0..0.85`) |
 
 ### Public Methods
 
@@ -168,6 +194,11 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 - `static deform_point_3d(p: Vector3, params: Dictionary) -> Vector3` / `static undeform_point_3d(p: Vector3, params: Dictionary) -> Vector3`
 - `static compute_quad_bounds_for_part(...)`
 - `static load_spritesheet_as_spriteframes(sheet_json_path: String) -> SpriteFrames`
+- **`v1.6.4` Buoyancy & Wet-Clipped `mirror_z` Reflections:**
+  - `step_buoyancy(dt: float, world_xy: Vector2, heading_rad: float, terrain_node: Node = null, forward_speed_norm: float = 0.0, yaw_rate_rad: float = 0.0, time_sec: float = -1.0) -> Dictionary` — inner class `BuoyancyBody2D` samples bow/rear/left/right heights (falling back to `sample_default_water_wave_z`), eases heave/pitch/roll, and drives analytical `deform_shear_xy` + `deform_squash_z` (`+0 DC`, clamped `0.65..1.0`).
+  - `get_buoyancy_body() -> BuoyancyBody2D` / `get_buoyancy_heave_z() -> float`
+  - Reflections render an inverted `mirror_z` pass (higher Z drawn first so the hull sits cleanly on top) clipped strictly to wet pixels (`0` dry-land leak), inside a lazy `_ReflectionGroup` (standalone) or `_BatchReflectionGroup` (`SpriteStackBatch2D`) placed at `z_index = -1` strictly behind shadows and units.
+  - `set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: float, rebuild_standalone: bool = true, reflection_rid: RID = RID()) -> void`
 
 ### `v1.6.2` Pitfalls & Negative Controls (`G1–G3`)
 
@@ -238,6 +269,14 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
   - `issue_move_order(target_xy: Vector2) -> int`
   - `fire_artillery_at(target_xy: Vector2) -> Dictionary`
   - `set_fow_enabled(enabled: bool) -> void` / `set_xray_enabled(enabled: bool) -> void` / `set_crater_tool_active(active: bool) -> void`
+  - `set_enhanced_water(enabled: bool) -> void` — toggles 6-layer pixel water (`[V] Water FX` / `KEY_V`).
+  - `spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` — spawns/respawns `patrol_0` on water with buoyancy, reflections, and turning wakes; `tank_1` is flagged `"amphibious": true`.
   - `quicksave(path: String = "") -> Dictionary`
   - `quickload(path: String = "") -> Dictionary` — updates active map name, syncs HUD selector, and respawns trees on dry cells when `reloaded_map` is `true`.
   - `get_state_summary() -> Dictionary`
+
+---
+
+## 6. `v1.6.4` Attribution
+
+The `v1.6.4` Unified 2D pixel water layering, 4-point `BuoyancyBody2D`, and sailed-path turning wake algorithms are cleanly reimplemented in pure GDScript/GLSL with inspiration from `dominonotesexpert/pixel-summer-harbor` (MIT) and `Cozywater 0.3.3` (`floater.ts`, `wakeState.ts`, MIT).

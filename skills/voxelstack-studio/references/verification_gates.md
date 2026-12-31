@@ -26,12 +26,12 @@ Pass expectations:
 - `validate-map`: exit `0`, JSON `"ok": true`.
 - `sim-probe`: exit `0`, JSON `"ok": true`, deterministic `lockstep_hash` across repeated runs with identical seed/ticks.
 
-## 2. Godot Vertical Slice Gates (`G1-G29`)
+## 2. Godot Vertical Slice Gates (`G1-G30`)
 
 Orchestrator: `adapters/godot/vertical_slice/tests/verify_vertical_slice.gd`
 
 ```bash
-# Headless (fast CPU/logic/contract check, all gates G1-G29)
+# Headless (fast CPU/logic/contract check, all gates G1-G30)
 env GODOT_SILENCE_ROOT_WARNING=1 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
 # Headless targeted gate filter (comma-separated tags supported)
@@ -59,6 +59,7 @@ Registered `--gate=` tags in `verify_vertical_slice.gd`:
 | `verify_g27_v158.gd` | `G27`, `G27-V158`, `G27-TERRAIN2D` |
 | `verify_g28_v159.gd` | `G28`, `G28-V159` |
 | `verify_g29_v160.gd` | `G29`, `G29-V160`, `G29-UNIFIED-2D` |
+| `verify_g30_v164.gd` | `G30`, `G30-V164`, `G30-WATER` (6-layer water, 4-point buoyancy stability/180° flip, zero-land-leak `mirror_z` reflections, deterministic curved turning wakes & lazy `8 KB` VRAM guard) |
 
 Pass expectations: `0` failures, `Leaked RIDs: 0`, `orphans_delta=0`, `CombatDC <= 18`, `9/9 DC <= 4`, `lockstep_hash = 3592460399058673855` (for RTS baseline), and `vram=249418 <= 262144` / `dc=1` on `G29` `129x129` terrain.
 

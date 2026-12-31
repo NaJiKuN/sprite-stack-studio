@@ -498,6 +498,10 @@ enum RenderMode {
 		if buoyancy_enabled == value:
 			return
 		buoyancy_enabled = value
+		if not buoyancy_enabled:
+			_buoyancy_heave_z = 0.0
+			if _buoyancy_body != null:
+				_buoyancy_body.reset()
 		_sync_process()
 
 @export_range(0.5, 64.0, 0.5) var buoyancy_radius: float = 8.0
@@ -1155,7 +1159,7 @@ func get_buoyancy_body() -> BuoyancyBody2D:
 
 
 func get_buoyancy_heave_z() -> float:
-	return _buoyancy_heave_z
+	return _buoyancy_body.heave_z if _buoyancy_body != null else _buoyancy_heave_z
 
 
 func step_buoyancy(
