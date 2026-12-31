@@ -1,10 +1,15 @@
 """Declarative pixel-art VFX effect tree (`vsvfx/1`), bit-exact `mulberry32` PRNG, and Oklab ramp lock.
 
-Clean-room architecture inspired by `OpenDCAI/GameFactory-3A` (Apache-2.0):
-  - declarative effect-tree schema with explicit role/node vocabularies,
-  - 5-stage monotonic temporal envelope (`start_s -> appear_s -> climax_s -> sustain_s -> dissipate_s`),
-  - explicit `degraded` / `schema_notes` verification reporting alongside closed budgets.
-Zero code was copied; pure Python stdlib + NumPy + Pillow only (zero new dependencies).
+Clean-room architecture inspired by:
+  - `OpenDCAI/GameFactory-3A` (Apache-2.0): declarative effect-tree schema with explicit
+    role/node vocabularies, 5-stage monotonic temporal envelope
+    (`start_s -> appear_s -> climax_s -> sustain_s -> dissipate_s`), and `degraded` /
+    `schema_notes` verification reporting alongside closed budgets.
+  - `patch-gg/pixelfx` (MIT): pixel-art ramp fitting, Bayer 4x4 screen-door fading,
+    behind-ink additive glow halos, easing curves, seamless anti-blink loops, and
+    performance choreography (`act`).
+Zero code was copied from either project; pure Python stdlib + NumPy + Pillow only
+(zero new dependencies, zero `ffmpeg`).
 """
 
 from __future__ import annotations
@@ -36,7 +41,58 @@ VFX_ROLES: tuple[str, ...] = (
     "smoke_plume",
     "water_splash",
     "debris_burst",
+    "melee_slash",
+    "magic_burst",
+    "loop_ambient",
+    "weather",
+    "ui_feedback",
 )
+
+VFX_FADE_MODES: tuple[str, ...] = ("alpha", "bayer4", "shrink")
+
+VFX_EASE_MODES: tuple[str, ...] = (
+    "linear",
+    "outQuad",
+    "outQuart",
+    "outExpo",
+    "inBack",
+    "outBounce",
+)
+
+BAYER4: tuple[int, ...] = (
+    0, 8, 2, 10,
+    12, 4, 14, 6,
+    3, 11, 1, 9,
+    15, 7, 13, 5,
+)
+
+VFX_RAMPS: dict[str, tuple[str, ...]] = {
+    "fire": ("#fff7d6", "#fee761", "#f77622", "#be4a2f", "#5e1c1c"),
+    "ember": ("#fee761", "#feae34", "#f77622", "#be4a2f", "#3e2731"),
+    "lava": ("#fff1a8", "#feae34", "#e43b44", "#a22633", "#3e2731"),
+    "smoke": ("#ead4aa", "#c0cbdc", "#8b9bb4", "#5a6988", "#262b44"),
+    "dust": ("#f7e5c8", "#d9b88c", "#afa07d", "#8e7e60", "#4f4534"),
+    "ice": ("#ffffff", "#c7f2ff", "#2ce8f5", "#0099db", "#124e89"),
+    "water": ("#ffffff", "#c0cbdc", "#2ce8f5", "#0099db", "#124e89"),
+    "electric": ("#ffffff", "#c7dbff", "#94c4db", "#7a95cc", "#364570"),
+    "volt": ("#ffffff", "#fee761", "#feae34", "#2ce8f5", "#124e89"),
+    "poison": ("#d8ff8a", "#63c74d", "#3e8948", "#265c42", "#193c3e"),
+    "holy": ("#ffffff", "#fff7d6", "#fee761", "#feae34", "#d77643"),
+    "heal": ("#ffffff", "#c6ffb3", "#63c74d", "#3e8948", "#265c42"),
+    "arcane": ("#f2dcff", "#c7dbff", "#9183cf", "#7264ad", "#3d3466"),
+    "shadow": ("#b55088", "#68386c", "#3a4466", "#262b44", "#181425"),
+    "blood": ("#f6757a", "#e43b44", "#a22633", "#733e39", "#3e2731"),
+    "earth": ("#ead4aa", "#e4a672", "#b86f50", "#733e39", "#3e2731"),
+    "stone": ("#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988", "#3a4466"),
+    "gold": ("#ffffff", "#fee761", "#feae34", "#d77643", "#733e39"),
+    "leaf": ("#d8ff8a", "#63c74d", "#3e8948", "#265c42", "#193c3e"),
+    "neon": ("#ff77a8", "#ff0044", "#b55088", "#68386c", "#262b44"),
+    "cyber": ("#c7dbff", "#94c4db", "#719fb8", "#547c96", "#294052"),
+    "plasma": ("#ffffff", "#f6757a", "#b55088", "#68386c", "#262b44"),
+    "frost": ("#ffffff", "#c0cbdc", "#2ce8f5", "#5a6988", "#3a4466"),
+    "acid": ("#fee761", "#63c74d", "#3e8948", "#265c42", "#181425"),
+    "steam": ("#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"),
+}
 
 VFX_NODE_KINDS: tuple[str, ...] = (
     "flash",
@@ -74,6 +130,10 @@ MAX_RADIUS_PX = 128.0
 MAX_PIXEL_SIZE = 8
 MAX_OUTLINE_PX = 2
 MAX_RAMP_STOPS = 12
+MAX_GLOW_K = 1.5
+MAX_ACT_HITS = 8
+MAX_FADE_OUT_S = 2.0
+MIN_LOOP_PERIOD_S = 0.05
 
 _HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _ENVELOPE_KEYS: tuple[str, ...] = (
@@ -173,6 +233,151 @@ def _is_finite_number(value: Any) -> bool:
 
 def _clamp(value: float, lo: float, hi: float) -> float:
     return lo if value < lo else (hi if value > hi else value)
+
+
+def bayer4_keep(px: int, py: int, alpha: float) -> bool:
+    """Return True if pixel `(px, py)` survives ordered Bayer 4x4 screen-door dithering."""
+    thr = (BAYER4[((int(py) & 3) << 2) | (int(px) & 3)] + 0.5) / 16.0
+    return float(alpha) > thr
+
+
+def fit_ramp(ramp: list[str] | tuple[str, ...], n: int) -> list[str]:
+    """Resample a color ramp to exactly `n` stops with pinned endpoints and integer half-up rounding.
+
+    Matches GDScript `_Core.fit_ramp` and JS `fitRamp` bit-for-bit across all `(L, n)` pairs.
+    """
+    src = list(ramp)
+    L = len(src)
+    n_i = int(n)
+    if n_i <= 0 or L == 0:
+        return []
+    if n_i == 1:
+        return [src[0]]
+    if L == 1:
+        return [src[0]] * n_i
+    out: list[str] = []
+    for i in range(n_i):
+        if i == 0:
+            out.append(src[0])
+        elif i == n_i - 1:
+            out.append(src[-1])
+        else:
+            idx = (i * (L - 1) * 2 + (n_i - 1)) // (2 * (n_i - 1))
+            out.append(src[idx])
+    return out
+
+
+def eval_vfx_ease(mode: str, t: float) -> float:
+    """Evaluate one of 6 Penner easing curves with exact `0.0` / `1.0` boundary clamps."""
+    try:
+        tf = float(t)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(tf) or tf <= 0.0:
+        return 0.0
+    if tf >= 1.0:
+        return 1.0
+    if mode == "outQuad":
+        u = 1.0 - tf
+        return 1.0 - u * u
+    if mode == "outQuart":
+        u = 1.0 - tf
+        return 1.0 - u * u * u * u
+    if mode == "outExpo":
+        return 1.0 - math.pow(2.0, -10.0 * tf)
+    if mode == "inBack":
+        c1 = 1.70158
+        c3 = c1 + 1.0
+        return c3 * tf * tf * tf - c1 * tf * tf
+    if mode == "outBounce":
+        n1 = 7.5625
+        d1 = 2.75
+        if tf < 1.0 / d1:
+            return n1 * tf * tf
+        if tf < 2.0 / d1:
+            u = tf - 1.5 / d1
+            return n1 * u * u + 0.75
+        if tf < 2.5 / d1:
+            u = tf - 2.25 / d1
+            return n1 * u * u + 0.9375
+        u = tf - 2.625 / d1
+        return n1 * u * u + 0.984375
+    return tf
+
+
+def vfx_cycle(t: float, period_s: float) -> float:
+    """Return periodic phase in `[0.0, 1.0)` using pure floor arithmetic."""
+    if not _is_finite_number(t) or not _is_finite_number(period_s):
+        return 0.0
+    p = float(period_s)
+    if p <= 1e-6:
+        return 0.0
+    u = float(t) / p
+    r = u - math.floor(u)
+    if r < 0.0 or r >= 1.0:
+        return 0.0
+    return r
+
+
+def vfx_loop_noise(px: float, py: float, phase: float, seed: int = 0) -> float:
+    """Closed-form 2-octave pure-float64 periodic loop noise in `[-1.0, 1.0]`.
+
+    Matches GDScript `_Core.loop_noise` and JS `vfxLoopNoise` without float32 intermediates.
+    """
+    st = (int(seed) ^ 0x517CC1B7) & 0xFFFFFFFF
+    st, _, v0 = mulberry32_step(st)
+    st, _, v1 = mulberry32_step(st)
+    st, _, v2 = mulberry32_step(st)
+    st, _, _v3 = mulberry32_step(st)
+    st, _, v4 = mulberry32_step(st)
+    st, _, v5 = mulberry32_step(st)
+    st, _, v6 = mulberry32_step(st)
+    _st, _, _v7 = mulberry32_step(st)
+    ang = math.tau * vfx_cycle(phase, 1.0)
+    cx = math.cos(ang)
+    sy = math.sin(ang)
+    px_f = float(px)
+    py_f = float(py)
+    o1 = math.sin(
+        px_f * 0.37 + py_f * 0.29 + cx * (1.2 + v0) + sy * (1.2 + v1) + v2 * math.tau
+    )
+    o2 = math.sin(
+        px_f * 0.73
+        - py_f * 0.61
+        + (2.0 * cx * cx - 1.0) * (1.5 + v4)
+        + (2.0 * cx * sy) * (1.5 + v5)
+        + v6 * math.tau
+    )
+    return (2.0 * o1 + o2) / 3.0
+
+
+def transform_local_xy(
+    dx: float,
+    dy: float,
+    flip_x: bool = False,
+    flip_y: bool = False,
+    angle_rad: float = 0.0,
+) -> tuple[float, float]:
+    """Canonical local transform: flip `(flip_x, flip_y)` then rotate by `angle_rad`."""
+    fx = -float(dx) if flip_x else float(dx)
+    fy = -float(dy) if flip_y else float(dy)
+    a = float(angle_rad)
+    ca = math.cos(a)
+    sa = math.sin(a)
+    return (fx * ca - fy * sa, fx * sa + fy * ca)
+
+
+def transform_local_angle(
+    a: float,
+    flip_x: bool = False,
+    flip_y: bool = False,
+    angle_rad: float = 0.0,
+) -> float:
+    """Canonical local angle transform: reflect by `(flip_x, flip_y)` then add `angle_rad`."""
+    sx = -1.0 if flip_x else 1.0
+    sy = -1.0 if flip_y else 1.0
+    af = float(a)
+    return math.atan2(sy * math.sin(af), sx * math.cos(af)) + float(angle_rad)
 
 
 def _snap_ramp_oklab(ramp: list[str], palette_colors: list[str]) -> list[str]:
@@ -880,14 +1085,762 @@ BUILTIN_VFX_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+VFX_EXTENDED_PRESETS: dict[str, dict[str, Any]] = {
+    # --- 9 Seamless Looping Presets (loop: true, act omitted) ---
+    "fire_torch": {
+        "schema": VFX_SCHEMA,
+        "id": "fire_torch",
+        "role": "loop_ambient",
+        "palette_id": "endesga32",
+        "seed": 7001,
+        "loop": True,
+        "loop_period_s": 1.2,
+        "fade_out_s": 0.25,
+        "nodes": [
+            {
+                "id": "torch_core",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 5.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "fade_mode": "bayer4",
+                "glow_k": 0.45,
+                "ramp": ["#ffffff", "#fee761", "#f77622", "#be4a2f"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.1, "climax_s": 0.4, "sustain_s": 0.8, "dissipate_s": 1.2},
+            },
+            {
+                "id": "torch_flames",
+                "kind": "smoke",
+                "z_layer": "over",
+                "count": 10,
+                "radius_px": 6.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "rise_px_s": 22.0,
+                "fade_mode": "bayer4",
+                "glow_k": 0.35,
+                "ramp": ["#fee761", "#feae34", "#f77622", "#be4a2f"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.1, "climax_s": 0.4, "sustain_s": 0.8, "dissipate_s": 1.2},
+            },
+            {
+                "id": "torch_sparks",
+                "kind": "burst",
+                "z_layer": "over",
+                "count": 6,
+                "radius_px": 10.0,
+                "pixel_size": 2,
+                "outline_px": 0,
+                "speed_px_s": 16.0,
+                "gravity_px_s2": -18.0,
+                "fade_mode": "bayer4",
+                "ramp": ["#ffffff", "#fee761", "#f77622"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.1, "climax_s": 0.45, "sustain_s": 0.85, "dissipate_s": 1.2},
+            },
+        ],
+    },
+    "poison_cloud": {
+        "schema": VFX_SCHEMA,
+        "id": "poison_cloud",
+        "role": "smoke_plume",
+        "palette_id": "endesga32",
+        "seed": 7002,
+        "loop": True,
+        "loop_period_s": 1.6,
+        "fade_out_s": 0.30,
+        "nodes": [
+            {
+                "id": "poison_pool",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 12.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "fade_mode": "bayer4",
+                "ramp": ["#63c74d", "#3e8948", "#265c42", "#193c3e"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+            {
+                "id": "poison_puffs",
+                "kind": "smoke",
+                "z_layer": "over",
+                "count": 12,
+                "radius_px": 10.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "rise_px_s": 12.0,
+                "fade_mode": "bayer4",
+                "ramp": ["#63c74d", "#3e8948", "#265c42", "#193c3e"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+        ],
+    },
+    "heal_aura": {
+        "schema": VFX_SCHEMA,
+        "id": "heal_aura",
+        "role": "heal_shimmer",
+        "palette_id": "endesga32",
+        "seed": 7003,
+        "loop": True,
+        "loop_period_s": 1.4,
+        "fade_out_s": 0.25,
+        "nodes": [
+            {
+                "id": "heal_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 12.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "fade_mode": "bayer4",
+                "glow_k": 0.40,
+                "ramp": ["#ffffff", "#63c74d", "#3e8948", "#265c42"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.15, "climax_s": 0.55, "sustain_s": 1.0, "dissipate_s": 1.4},
+            },
+            {
+                "id": "heal_motes",
+                "kind": "smoke",
+                "z_layer": "over",
+                "count": 10,
+                "radius_px": 10.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "rise_px_s": 18.0,
+                "fade_mode": "bayer4",
+                "glow_k": 0.35,
+                "ramp": ["#ffffff", "#63c74d", "#3e8948"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.15, "climax_s": 0.55, "sustain_s": 1.0, "dissipate_s": 1.4},
+            },
+        ],
+    },
+    "rain_splashes": {
+        "schema": VFX_SCHEMA,
+        "id": "rain_splashes",
+        "role": "weather",
+        "palette_id": "endesga32",
+        "seed": 7004,
+        "loop": True,
+        "loop_period_s": 1.2,
+        "fade_out_s": 0.20,
+        "nodes": [
+            {
+                "id": "rain_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 13.0,
+                "pixel_size": 2,
+                "outline_px": 0,
+                "ramp": ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.1, "climax_s": 0.45, "sustain_s": 0.85, "dissipate_s": 1.2},
+            },
+            {
+                "id": "rain_drops",
+                "kind": "burst",
+                "z_layer": "over",
+                "count": 8,
+                "radius_px": 12.0,
+                "pixel_size": 2,
+                "outline_px": 0,
+                "speed_px_s": 14.0,
+                "gravity_px_s2": 32.0,
+                "ramp": ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.1, "climax_s": 0.45, "sustain_s": 0.85, "dissipate_s": 1.2},
+            },
+        ],
+    },
+    "ember_drift": {
+        "schema": VFX_SCHEMA,
+        "id": "ember_drift",
+        "role": "loop_ambient",
+        "palette_id": "endesga32",
+        "seed": 7005,
+        "loop": True,
+        "loop_period_s": 1.6,
+        "fade_out_s": 0.30,
+        "nodes": [
+            {
+                "id": "ember_glow",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 4.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "fade_mode": "bayer4",
+                "glow_k": 0.35,
+                "ramp": ["#fee761", "#feae34", "#f77622", "#be4a2f"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+            {
+                "id": "ember_motes",
+                "kind": "smoke",
+                "z_layer": "over",
+                "count": 12,
+                "radius_px": 10.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "rise_px_s": 14.0,
+                "fade_mode": "bayer4",
+                "glow_k": 0.35,
+                "ramp": ["#fee761", "#feae34", "#f77622", "#be4a2f"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+        ],
+    },
+    "lava_bubble": {
+        "schema": VFX_SCHEMA,
+        "id": "lava_bubble",
+        "role": "loop_ambient",
+        "palette_id": "endesga32",
+        "seed": 7006,
+        "loop": True,
+        "loop_period_s": 1.4,
+        "fade_out_s": 0.25,
+        "nodes": [
+            {
+                "id": "lava_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 12.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "glow_k": 0.40,
+                "ramp": ["#feae34", "#f77622", "#e43b44", "#a22633"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.15, "climax_s": 0.5, "sustain_s": 1.0, "dissipate_s": 1.4},
+            },
+            {
+                "id": "lava_core",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 5.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "glow_k": 0.40,
+                "ramp": ["#fee761", "#feae34", "#e43b44", "#a22633"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.15, "climax_s": 0.5, "sustain_s": 1.0, "dissipate_s": 1.4},
+            },
+        ],
+    },
+    "leaf_gust": {
+        "schema": VFX_SCHEMA,
+        "id": "leaf_gust",
+        "role": "weather",
+        "palette_id": "endesga32",
+        "seed": 7007,
+        "loop": True,
+        "loop_period_s": 1.6,
+        "fade_out_s": 0.30,
+        "nodes": [
+            {
+                "id": "gust_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 13.0,
+                "pixel_size": 2,
+                "outline_px": 0,
+                "ramp": ["#ead4aa", "#c0cbdc", "#8b9bb4"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+            {
+                "id": "leaves",
+                "kind": "smoke",
+                "z_layer": "over",
+                "count": 10,
+                "radius_px": 11.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "rise_px_s": 10.0,
+                "ramp": ["#63c74d", "#3e8948", "#265c42", "#193c3e"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+        ],
+    },
+    "steam_vent": {
+        "schema": VFX_SCHEMA,
+        "id": "steam_vent",
+        "role": "smoke_plume",
+        "palette_id": "endesga32",
+        "seed": 7008,
+        "loop": True,
+        "loop_period_s": 1.6,
+        "fade_out_s": 0.25,
+        "nodes": [
+            {
+                "id": "vent_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 12.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "fade_mode": "bayer4",
+                "ramp": ["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.16, "climax_s": 0.56, "sustain_s": 1.12, "dissipate_s": 1.6},
+            },
+            {
+                "id": "steam_puffs",
+                "kind": "smoke",
+                "z_layer": "over",
+                "count": 12,
+                "radius_px": 8.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "rise_px_s": 14.0,
+                "fade_mode": "bayer4",
+                "ramp": ["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.16, "climax_s": 0.56, "sustain_s": 1.12, "dissipate_s": 1.6},
+            },
+        ],
+    },
+    "portal_vortex": {
+        "schema": VFX_SCHEMA,
+        "id": "portal_vortex",
+        "role": "aura_ring",
+        "palette_id": "cyber_neon",
+        "seed": 7009,
+        "loop": True,
+        "loop_period_s": 1.6,
+        "fade_out_s": 0.30,
+        "nodes": [
+            {
+                "id": "vortex_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 15.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "fade_mode": "bayer4",
+                "glow_k": 0.50,
+                "ramp": ["#c7dbff", "#9183cf", "#7264ad", "#3d3466"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+            {
+                "id": "vortex_core",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 5.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "fade_mode": "bayer4",
+                "glow_k": 0.50,
+                "ramp": ["#c7dbff", "#9cb7e6", "#9183cf", "#564a8a"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.2, "climax_s": 0.6, "sustain_s": 1.1, "dissipate_s": 1.6},
+            },
+        ],
+    },
+    # --- 9 One-Shot Presets (loop: false) ---
+    "frost_nova": {
+        "schema": VFX_SCHEMA,
+        "id": "frost_nova",
+        "role": "magic_burst",
+        "palette_id": "endesga32",
+        "seed": 8001,
+        "loop": False,
+        "act": {
+            "windup_s": 0.05,
+            "release_s": 0.12,
+            "recovery_s": 0.42,
+            "hits": [
+                {"t_s": 0.12, "tag": "freeze_pulse", "freeze_s": 0.04, "flash_s": 0.08, "flash_color": "#c0cbdc", "kick_px": 2.5, "kick_s": 0.16},
+            ],
+        },
+        "nodes": [
+            {
+                "id": "frost_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 18.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "outExpo",
+                "glow_k": 0.35,
+                "ramp": ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db", "#124e89"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.04, "climax_s": 0.14, "sustain_s": 0.28, "dissipate_s": 0.54},
+            },
+            {
+                "id": "frost_shards",
+                "kind": "burst",
+                "z_layer": "over",
+                "count": 14,
+                "radius_px": 14.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "speed_px_s": 72.0,
+                "gravity_px_s2": 10.0,
+                "ease": "outExpo",
+                "glow_k": 0.35,
+                "ramp": ["#ffffff", "#2ce8f5", "#0099db", "#124e89"],
+                "envelope": {"start_s": 0.02, "appear_s": 0.06, "climax_s": 0.16, "sustain_s": 0.30, "dissipate_s": 0.50},
+            },
+        ],
+    },
+    "melee_slash": {
+        "schema": VFX_SCHEMA,
+        "id": "melee_slash",
+        "role": "melee_slash",
+        "palette_id": "endesga32",
+        "seed": 8002,
+        "loop": False,
+        "act": {
+            "windup_s": 0.04,
+            "release_s": 0.09,
+            "recovery_s": 0.28,
+            "hits": [
+                {"t_s": 0.09, "tag": "slash_hit", "freeze_s": 0.05, "flash_s": 0.08, "flash_color": "#ffffff", "kick_px": 3.0, "kick_s": 0.14},
+            ],
+        },
+        "nodes": [
+            {
+                "id": "slash_arcs",
+                "kind": "arc",
+                "z_layer": "over",
+                "count": 6,
+                "radius_px": 16.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "outExpo",
+                "fade_mode": "bayer4",
+                "ramp": ["#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.03, "climax_s": 0.09, "sustain_s": 0.18, "dissipate_s": 0.36},
+            },
+            {
+                "id": "slash_flash",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 6.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "ease": "outExpo",
+                "fade_mode": "bayer4",
+                "ramp": ["#ffffff", "#fee761", "#f77622"],
+                "envelope": {"start_s": 0.02, "appear_s": 0.04, "climax_s": 0.09, "sustain_s": 0.14, "dissipate_s": 0.26},
+            },
+        ],
+    },
+    "coin_pickup": {
+        "schema": VFX_SCHEMA,
+        "id": "coin_pickup",
+        "role": "ui_feedback",
+        "palette_id": "endesga32",
+        "seed": 8003,
+        "loop": False,
+        "nodes": [
+            {
+                "id": "coin_flash",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 6.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "ease": "outBounce",
+                "glow_k": 0.50,
+                "ramp": ["#ffffff", "#fee761", "#feae34", "#d77643"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.04, "climax_s": 0.10, "sustain_s": 0.20, "dissipate_s": 0.38},
+            },
+            {
+                "id": "coin_sparkles",
+                "kind": "burst",
+                "z_layer": "over",
+                "count": 10,
+                "radius_px": 14.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "speed_px_s": 62.0,
+                "gravity_px_s2": -25.0,
+                "ease": "outBounce",
+                "glow_k": 0.45,
+                "ramp": ["#ffffff", "#fee761", "#feae34", "#d77643"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.04, "climax_s": 0.12, "sustain_s": 0.24, "dissipate_s": 0.44},
+            },
+        ],
+    },
+    "level_up_burst": {
+        "schema": VFX_SCHEMA,
+        "id": "level_up_burst",
+        "role": "ui_feedback",
+        "palette_id": "endesga32",
+        "seed": 8004,
+        "loop": False,
+        "act": {
+            "windup_s": 0.04,
+            "release_s": 0.14,
+            "recovery_s": 0.48,
+            "hits": [
+                {"t_s": 0.14, "tag": "chime_peak", "freeze_s": 0.03, "flash_s": 0.10, "flash_color": "#fee761", "kick_px": 2.0, "kick_s": 0.16},
+            ],
+        },
+        "nodes": [
+            {
+                "id": "lvl_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 17.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "outQuart",
+                "glow_k": 0.55,
+                "ramp": ["#ffffff", "#fee761", "#feae34", "#f77622"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.06, "climax_s": 0.18, "sustain_s": 0.36, "dissipate_s": 0.62},
+            },
+            {
+                "id": "lvl_stars",
+                "kind": "burst",
+                "z_layer": "over",
+                "count": 14,
+                "radius_px": 14.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "speed_px_s": 54.0,
+                "gravity_px_s2": -30.0,
+                "ease": "outQuart",
+                "glow_k": 0.50,
+                "ramp": ["#ffffff", "#fee761", "#63c74d", "#2ce8f5"],
+                "envelope": {"start_s": 0.02, "appear_s": 0.08, "climax_s": 0.22, "sustain_s": 0.40, "dissipate_s": 0.60},
+            },
+        ],
+    },
+    "laser_beam": {
+        "schema": VFX_SCHEMA,
+        "id": "laser_beam",
+        "role": "beam_pulse",
+        "palette_id": "endesga32",
+        "seed": 8005,
+        "loop": False,
+        "act": {
+            "windup_s": 0.04,
+            "release_s": 0.10,
+            "recovery_s": 0.30,
+            "hits": [
+                {"t_s": 0.10, "tag": "beam_impact", "freeze_s": 0.04, "flash_s": 0.09, "flash_color": "#f6757a", "kick_px": 3.5, "kick_s": 0.16},
+            ],
+        },
+        "nodes": [
+            {
+                "id": "beam_flash",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 8.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "outExpo",
+                "glow_k": 0.70,
+                "ramp": ["#ffffff", "#f6757a", "#e43b44", "#a22633"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.03, "climax_s": 0.10, "sustain_s": 0.20, "dissipate_s": 0.36},
+            },
+            {
+                "id": "beam_trail",
+                "kind": "trail",
+                "z_layer": "over",
+                "count": 12,
+                "radius_px": 16.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "outExpo",
+                "glow_k": 0.65,
+                "ramp": ["#ffffff", "#f6757a", "#e43b44", "#ff0044"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.04, "climax_s": 0.12, "sustain_s": 0.24, "dissipate_s": 0.40},
+            },
+        ],
+    },
+    "shield_break": {
+        "schema": VFX_SCHEMA,
+        "id": "shield_break",
+        "role": "hit_spark",
+        "palette_id": "endesga32",
+        "seed": 8006,
+        "loop": False,
+        "act": {
+            "windup_s": 0.03,
+            "release_s": 0.08,
+            "recovery_s": 0.42,
+            "hits": [
+                {"t_s": 0.08, "tag": "shatter", "freeze_s": 0.06, "flash_s": 0.10, "flash_color": "#2ce8f5", "kick_px": 4.0, "kick_s": 0.18},
+            ],
+        },
+        "nodes": [
+            {
+                "id": "shield_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 16.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "outQuart",
+                "glow_k": 0.45,
+                "ramp": ["#ffffff", "#2ce8f5", "#0099db", "#124e89"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.03, "climax_s": 0.10, "sustain_s": 0.24, "dissipate_s": 0.48},
+            },
+            {
+                "id": "shield_shards",
+                "kind": "debris",
+                "z_layer": "over",
+                "count": 12,
+                "radius_px": 16.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "speed_px_s": 70.0,
+                "gravity_px_s2": 95.0,
+                "ease": "outQuart",
+                "glow_k": 0.40,
+                "ramp": ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+                "envelope": {"start_s": 0.02, "appear_s": 0.06, "climax_s": 0.16, "sustain_s": 0.30, "dissipate_s": 0.50},
+            },
+        ],
+    },
+    "blood_splat": {
+        "schema": VFX_SCHEMA,
+        "id": "blood_splat",
+        "role": "debris_burst",
+        "palette_id": "endesga32",
+        "seed": 8007,
+        "loop": False,
+        "nodes": [
+            {
+                "id": "splat_drops",
+                "kind": "debris",
+                "z_layer": "over",
+                "count": 14,
+                "radius_px": 15.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "speed_px_s": 66.0,
+                "gravity_px_s2": 120.0,
+                "ease": "outQuad",
+                "fade_mode": "shrink",
+                "ramp": ["#f6757a", "#e43b44", "#a22633", "#733e39"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.03, "climax_s": 0.12, "sustain_s": 0.28, "dissipate_s": 0.48},
+            },
+            {
+                "id": "splat_flash",
+                "kind": "flash",
+                "z_layer": "over",
+                "count": 1,
+                "radius_px": 5.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "ease": "outQuad",
+                "fade_mode": "shrink",
+                "ramp": ["#f6757a", "#e43b44", "#a22633"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.02, "climax_s": 0.06, "sustain_s": 0.12, "dissipate_s": 0.22},
+            },
+        ],
+    },
+    "chain_lightning": {
+        "schema": VFX_SCHEMA,
+        "id": "chain_lightning",
+        "role": "magic_burst",
+        "palette_id": "cyber_neon",
+        "seed": 8008,
+        "loop": False,
+        "act": {
+            "windup_s": 0.03,
+            "release_s": 0.08,
+            "recovery_s": 0.36,
+            "hits": [
+                {"t_s": 0.08, "tag": "zap_1", "freeze_s": 0.03, "flash_s": 0.06, "flash_color": "#c7dbff", "kick_px": 2.0, "kick_s": 0.12},
+                {"t_s": 0.22, "tag": "zap_2", "freeze_s": 0.03, "flash_s": 0.06, "flash_color": "#94c4db", "kick_px": 2.5, "kick_s": 0.14},
+            ],
+        },
+        "nodes": [
+            {
+                "id": "zap_arcs",
+                "kind": "arc",
+                "z_layer": "over",
+                "count": 8,
+                "radius_px": 17.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "ease": "outQuart",
+                "glow_k": 0.65,
+                "ramp": ["#c7dbff", "#9cb7e6", "#9183cf", "#7264ad"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.03, "climax_s": 0.12, "sustain_s": 0.26, "dissipate_s": 0.44},
+            },
+            {
+                "id": "zap_sparks",
+                "kind": "burst",
+                "z_layer": "over",
+                "count": 10,
+                "radius_px": 14.0,
+                "pixel_size": 1,
+                "outline_px": 1,
+                "speed_px_s": 60.0,
+                "gravity_px_s2": 0.0,
+                "ease": "outQuart",
+                "glow_k": 0.60,
+                "ramp": ["#c7dbff", "#94c4db", "#7a95cc"],
+                "envelope": {"start_s": 0.02, "appear_s": 0.06, "climax_s": 0.14, "sustain_s": 0.28, "dissipate_s": 0.42},
+            },
+        ],
+    },
+    "shadow_dash": {
+        "schema": VFX_SCHEMA,
+        "id": "shadow_dash",
+        "role": "aura_ring",
+        "palette_id": "cyber_neon",
+        "seed": 8009,
+        "loop": False,
+        "nodes": [
+            {
+                "id": "dash_ring",
+                "kind": "ring",
+                "z_layer": "ground",
+                "count": 1,
+                "radius_px": 15.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "inBack",
+                "fade_mode": "bayer4",
+                "ramp": ["#9183cf", "#7264ad", "#564a8a", "#282245"],
+                "envelope": {"start_s": 0.0, "appear_s": 0.04, "climax_s": 0.14, "sustain_s": 0.26, "dissipate_s": 0.42},
+            },
+            {
+                "id": "dash_trail",
+                "kind": "trail",
+                "z_layer": "over",
+                "count": 10,
+                "radius_px": 14.0,
+                "pixel_size": 2,
+                "outline_px": 1,
+                "ease": "inBack",
+                "fade_mode": "bayer4",
+                "ramp": ["#9183cf", "#7264ad", "#3d3466", "#171429"],
+                "envelope": {"start_s": 0.02, "appear_s": 0.06, "climax_s": 0.16, "sustain_s": 0.28, "dissipate_s": 0.44},
+            },
+        ],
+    },
+}
+
+ALL_VFX_PRESETS: dict[str, dict[str, Any]] = {**BUILTIN_VFX_PRESETS, **VFX_EXTENDED_PRESETS}
+
+
+def get_all_preset_names() -> list[str]:
+    """Return all built-in and extended `vsvfx/1` preset names (6 core + 18 extended = 24)."""
+    return sorted(ALL_VFX_PRESETS.keys())
+
+
 def get_vfx_preset(name: str) -> dict[str, Any]:
-    """Return a deep copy of a built-in `vsvfx/1` preset by name."""
+    """Return a deep copy of any `vsvfx/1` preset (core or extended) by name."""
     key = str(name or "").strip()
-    if key not in BUILTIN_VFX_PRESETS:
+    if key not in ALL_VFX_PRESETS:
         raise KeyError(
-            f"Unknown VFX preset {name!r}; expected one of {sorted(BUILTIN_VFX_PRESETS)}"
+            f"Unknown VFX preset {name!r}; expected one of {sorted(ALL_VFX_PRESETS)}"
         )
-    return copy.deepcopy(BUILTIN_VFX_PRESETS[key])
+    return copy.deepcopy(ALL_VFX_PRESETS[key])
 
 
 # ---------------------------------------------------------------------------
@@ -899,12 +1852,12 @@ def _resolve_extends(spec: dict[str, Any]) -> tuple[dict[str, Any] | None, str |
     parent_name = spec.get("extends")
     if parent_name is None:
         return copy.deepcopy(spec), None
-    if not isinstance(parent_name, str) or parent_name not in BUILTIN_VFX_PRESETS:
+    if not isinstance(parent_name, str) or parent_name not in ALL_VFX_PRESETS:
         return None, (
             f"Unknown extends preset {parent_name!r}; "
-            f"expected one of {sorted(BUILTIN_VFX_PRESETS)}"
+            f"expected one of {sorted(ALL_VFX_PRESETS)}"
         )
-    merged = copy.deepcopy(BUILTIN_VFX_PRESETS[parent_name])
+    merged = copy.deepcopy(ALL_VFX_PRESETS[parent_name])
     for key, val in spec.items():
         if key == "extends":
             continue
@@ -914,6 +1867,13 @@ def _resolve_extends(spec: dict[str, Any]) -> tuple[dict[str, Any] | None, str |
             merged["game_feel"] = gf
         else:
             merged[key] = copy.deepcopy(val)
+    # When child specifies extends + valid ramp_preset without explicit palette_id/palette_colors,
+    # clear inherited palette_id so the requested ramp_preset renders true-hue.
+    raw_child_rp = spec.get("ramp_preset")
+    has_child_rp = isinstance(raw_child_rp, str) and (raw_child_rp.strip().lower() in VFX_RAMPS)
+    has_child_palette = ("palette_id" in spec) or ("palette_colors" in spec)
+    if has_child_rp and not has_child_palette:
+        merged["palette_id"] = None
     merged["extends"] = parent_name
     return merged, None
 
@@ -960,6 +1920,7 @@ def _compile_internal(spec: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]
         errors.append(ext_err or "failed to resolve extends")
         return _fail()
 
+    inherited_nodes = ("extends" in spec) and ("nodes" not in spec)
     schema = merged.get("schema", VFX_SCHEMA)
     if schema != VFX_SCHEMA:
         errors.append(f"Unsupported schema {schema!r}; expected {VFX_SCHEMA!r}")
@@ -1019,6 +1980,93 @@ def _compile_internal(spec: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]
             )
             schema_notes.append(note)
             warnings.append(note)
+
+    # Validate root-level v1.6.8 craft fields
+    loop_raw = merged.get("loop", False)
+    if not isinstance(loop_raw, bool):
+        errors.append("loop must be a boolean")
+        loop_flag = False
+    else:
+        loop_flag = loop_raw
+
+    fade_out_raw = merged.get("fade_out_s", 0.25)
+    fade_out_s = 0.25
+    if fade_out_raw is not None:
+        if not _is_finite_number(fade_out_raw):
+            errors.append("fade_out_s must be a finite number")
+        else:
+            fv = float(fade_out_raw)
+            if fv < 0.0 or fv > MAX_FADE_OUT_S:
+                fade_out_s = _clamp(fv, 0.0, MAX_FADE_OUT_S)
+                degraded = True
+                schema_notes.append(
+                    f"Clamped fade_out_s from {fv:g} to {fade_out_s:g} (range [0, {MAX_FADE_OUT_S:g}])"
+                )
+            else:
+                fade_out_s = fv
+
+    root_rp_key = ""
+    root_rp_raw = merged.get("ramp_preset")
+    if root_rp_raw is not None:
+        if not isinstance(root_rp_raw, str):
+            degraded = True
+            schema_notes.append(f"Unknown ramp_preset {root_rp_raw!r}; ignored")
+        else:
+            cand = root_rp_raw.strip().lower()
+            if cand and cand in VFX_RAMPS:
+                root_rp_key = cand
+            elif cand:
+                degraded = True
+                schema_notes.append(f"Unknown ramp_preset {root_rp_raw!r}; ignored")
+
+    root_fade_mode = "alpha"
+    rfm_raw = merged.get("fade_mode")
+    if rfm_raw is not None:
+        if isinstance(rfm_raw, str) and rfm_raw in VFX_FADE_MODES:
+            root_fade_mode = rfm_raw
+        else:
+            degraded = True
+            schema_notes.append(f"Unknown fade_mode {rfm_raw!r}; defaulted to 'alpha'")
+
+    root_ease = "linear"
+    rease_raw = merged.get("ease")
+    if rease_raw is not None:
+        if isinstance(rease_raw, str) and rease_raw in VFX_EASE_MODES:
+            root_ease = rease_raw
+        else:
+            degraded = True
+            schema_notes.append(f"Unknown ease {rease_raw!r}; defaulted to 'linear'")
+
+    root_glow_k = 0.0
+    rgk_raw = merged.get("glow_k")
+    if rgk_raw is not None:
+        if not _is_finite_number(rgk_raw):
+            errors.append("glow_k must be a finite number")
+        else:
+            gv = float(rgk_raw)
+            if gv < 0.0 or gv > MAX_GLOW_K:
+                root_glow_k = _clamp(gv, 0.0, MAX_GLOW_K)
+                degraded = True
+                schema_notes.append(
+                    f"Clamped glow_k from {gv:g} to {root_glow_k:g} (range [0, {MAX_GLOW_K:g}])"
+                )
+            else:
+                root_glow_k = gv
+
+    root_flip_x = bool(merged.get("flip_x", False)) if isinstance(merged.get("flip_x", False), bool) else False
+    if "flip_x" in merged and merged["flip_x"] is not None and not isinstance(merged["flip_x"], bool):
+        errors.append("flip_x must be a boolean")
+    root_flip_y = bool(merged.get("flip_y", False)) if isinstance(merged.get("flip_y", False), bool) else False
+    if "flip_y" in merged and merged["flip_y"] is not None and not isinstance(merged["flip_y"], bool):
+        errors.append("flip_y must be a boolean")
+
+    root_angle_deg = 0.0
+    rang_raw = merged.get("angle_deg")
+    if rang_raw is not None:
+        if not _is_finite_number(rang_raw):
+            errors.append("angle_deg must be a finite number")
+        else:
+            root_angle_deg = float(rang_raw)
 
     # Validate game_feel
     gf_raw = merged.get("game_feel")
@@ -1172,38 +2220,138 @@ def _compile_internal(spec: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]
         else:
             count = _default_count_for_kind(kind)
 
-        # Ramp validation + Oklab palette lock
-        ramp_raw = node.get("ramp")
-        if ramp_raw is None:
-            ramp_norm = ["#ffffff", "#c0cbdc"]
-            warnings.append(f"{prefix}.ramp omitted; defaulted to ['#ffffff', '#c0cbdc']")
-        elif not isinstance(ramp_raw, list) or len(ramp_raw) == 0:
-            errors.append(f"{prefix}.ramp must be a non-empty list of hex colors")
-            continue
-        else:
-            ramp_norm = []
+        # Ramp validation + 5-level extends/ramp_preset precedence + Oklab palette lock
+        # (1) explicit node.ramp_preset
+        # (2) explicit child node.ramp (not inherited_nodes)
+        # (3) root ramp_preset (overrides inherited parent ramps, fills missing child ramp)
+        # (4) inherited node.ramp
+        # (5) default ["#ffffff", "#c0cbdc"]
+        existing_ramp_raw = node.get("ramp")
+        existing_ramp_norm: list[str] | None = None
+        if existing_ramp_raw is not None:
+            if not isinstance(existing_ramp_raw, list) or len(existing_ramp_raw) == 0:
+                errors.append(f"{prefix}.ramp must be a non-empty list of hex colors")
+                continue
+            tmp_norm: list[str] = []
             bad_hex = False
-            for ci, c_val in enumerate(ramp_raw):
+            for ci, c_val in enumerate(existing_ramp_raw):
                 nc = _normalize_hex_color(c_val)
                 if nc is None:
                     errors.append(f"{prefix}.ramp[{ci}] invalid hex color {c_val!r}")
                     bad_hex = True
                     break
-                ramp_norm.append(nc)
+                tmp_norm.append(nc)
             if bad_hex:
                 continue
-            if len(ramp_norm) > MAX_RAMP_STOPS:
+            existing_ramp_norm = tmp_norm
+
+        node_rp_key = ""
+        node_rp_raw = node.get("ramp_preset")
+        if node_rp_raw is not None:
+            if not isinstance(node_rp_raw, str):
                 degraded = True
-                schema_notes.append(
-                    f"Truncated {prefix}.ramp from {len(ramp_norm)} to {MAX_RAMP_STOPS} stops"
-                )
-                ramp_norm = ramp_norm[:MAX_RAMP_STOPS]
+                schema_notes.append(f"Unknown {prefix}.ramp_preset {node_rp_raw!r}; ignored")
+            else:
+                cand_nrp = node_rp_raw.strip().lower()
+                if cand_nrp and cand_nrp in VFX_RAMPS:
+                    node_rp_key = cand_nrp
+                elif cand_nrp:
+                    degraded = True
+                    schema_notes.append(f"Unknown {prefix}.ramp_preset {node_rp_raw!r}; ignored")
+
+        ramp_norm: list[str]
+        if node_rp_key:
+            src_rp = VFX_RAMPS[node_rp_key]
+            target_len = (
+                max(2, min(MAX_RAMP_STOPS, len(existing_ramp_norm)))
+                if existing_ramp_norm is not None
+                else len(src_rp)
+            )
+            ramp_norm = fit_ramp(src_rp, target_len)
+        elif (not inherited_nodes) and (existing_ramp_norm is not None):
+            ramp_norm = list(existing_ramp_norm)
+        elif root_rp_key:
+            src_rp = VFX_RAMPS[root_rp_key]
+            target_len = (
+                max(2, min(MAX_RAMP_STOPS, len(existing_ramp_norm)))
+                if existing_ramp_norm is not None
+                else len(src_rp)
+            )
+            ramp_norm = fit_ramp(src_rp, target_len)
+        elif existing_ramp_norm is not None:
+            ramp_norm = list(existing_ramp_norm)
+        else:
+            ramp_norm = ["#ffffff", "#c0cbdc"]
+            warnings.append(f"{prefix}.ramp omitted; defaulted to ['#ffffff', '#c0cbdc']")
+
+        if len(ramp_norm) > MAX_RAMP_STOPS:
+            degraded = True
+            schema_notes.append(
+                f"Truncated {prefix}.ramp from {len(ramp_norm)} to {MAX_RAMP_STOPS} stops"
+            )
+            ramp_norm = ramp_norm[:MAX_RAMP_STOPS]
 
         ramp_original = list(ramp_norm)
         if palette_locked and resolved_palette_colors:
             ramp_locked = _snap_ramp_oklab(ramp_norm, resolved_palette_colors)
         else:
             ramp_locked = list(ramp_norm)
+
+        # Node-level craft fields (inherit root defaults when omitted)
+        n_fade_mode = root_fade_mode
+        if "fade_mode" in node and node["fade_mode"] is not None:
+            nfm = node["fade_mode"]
+            if isinstance(nfm, str) and nfm in VFX_FADE_MODES:
+                n_fade_mode = nfm
+            else:
+                degraded = True
+                schema_notes.append(f"Unknown {prefix}.fade_mode {nfm!r}; defaulted to {root_fade_mode!r}")
+
+        n_ease = root_ease
+        if "ease" in node and node["ease"] is not None:
+            ne = node["ease"]
+            if isinstance(ne, str) and ne in VFX_EASE_MODES:
+                n_ease = ne
+            else:
+                degraded = True
+                schema_notes.append(f"Unknown {prefix}.ease {ne!r}; defaulted to {root_ease!r}")
+
+        n_glow_k = root_glow_k
+        if "glow_k" in node and node["glow_k"] is not None:
+            ngk = node["glow_k"]
+            if not _is_finite_number(ngk):
+                errors.append(f"{prefix}.glow_k must be a finite number")
+                continue
+            gv = float(ngk)
+            if gv < 0.0 or gv > MAX_GLOW_K:
+                n_glow_k = _clamp(gv, 0.0, MAX_GLOW_K)
+                degraded = True
+                schema_notes.append(
+                    f"Clamped {prefix}.glow_k from {gv:g} to {n_glow_k:g} (range [0, {MAX_GLOW_K:g}])"
+                )
+            else:
+                n_glow_k = gv
+
+        n_flip_x = root_flip_x
+        if "flip_x" in node and node["flip_x"] is not None:
+            if not isinstance(node["flip_x"], bool):
+                errors.append(f"{prefix}.flip_x must be a boolean")
+                continue
+            n_flip_x = node["flip_x"]
+
+        n_flip_y = root_flip_y
+        if "flip_y" in node and node["flip_y"] is not None:
+            if not isinstance(node["flip_y"], bool):
+                errors.append(f"{prefix}.flip_y must be a boolean")
+                continue
+            n_flip_y = node["flip_y"]
+
+        n_angle_deg = root_angle_deg
+        if "angle_deg" in node and node["angle_deg"] is not None:
+            if not _is_finite_number(node["angle_deg"]):
+                errors.append(f"{prefix}.angle_deg must be a finite number")
+                continue
+            n_angle_deg = float(node["angle_deg"])
 
         # Geometry / motion numeric fields with soft bounds
         radius_raw = node.get("radius_px", 12.0)
@@ -1253,10 +2401,20 @@ def _compile_internal(spec: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]
             "radius_px": radius_px,
             "pixel_size": pixel_size,
             "outline_px": outline_px,
+            "fade_mode": n_fade_mode,
+            "glow_k": round(n_glow_k, 6),
+            "ease": n_ease,
+            "flip_x": n_flip_x,
+            "flip_y": n_flip_y,
+            "angle_deg": round(n_angle_deg, 6),
             "ramp": ramp_locked,
             "ramp_original": ramp_original,
             "envelope": envelope,
         }
+        if node_rp_key:
+            node_entry["ramp_preset"] = node_rp_key
+        elif root_rp_key and (inherited_nodes or existing_ramp_norm is None):
+            node_entry["ramp_preset"] = root_rp_key
         for opt_key in ("speed_px_s", "gravity_px_s2", "rise_px_s", "spread_deg"):
             if opt_key in node and node[opt_key] is not None:
                 ov = node[opt_key]
@@ -1327,14 +2485,188 @@ def _compile_internal(spec: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]
             f"(budget <= {MAX_TOTAL_PEAK_SPECKS})"
         )
 
-    duration_s = _compute_total_duration(compiled_nodes)
+    nodes_duration_s = _compute_total_duration(compiled_nodes)
+
+    # Validate loop_period_s
+    loop_period_s = 0.0
+    lp_raw = merged.get("loop_period_s")
+    if loop_flag:
+        if lp_raw is not None:
+            if not _is_finite_number(lp_raw) or float(lp_raw) <= 0.0:
+                errors.append(f"loop_period_s must be a positive finite number (got {lp_raw!r})")
+            else:
+                lpv = float(lp_raw)
+                if lpv < MIN_LOOP_PERIOD_S:
+                    loop_period_s = MIN_LOOP_PERIOD_S
+                    degraded = True
+                    schema_notes.append(
+                        f"Clamped loop_period_s from {lpv:g}s to {MIN_LOOP_PERIOD_S:g}s"
+                    )
+                elif lpv > MAX_DURATION_S:
+                    loop_period_s = MAX_DURATION_S
+                    degraded = True
+                    schema_notes.append(
+                        f"Clamped loop_period_s from {lpv:g}s to {MAX_DURATION_S:g}s"
+                    )
+                else:
+                    loop_period_s = lpv
+        else:
+            if nodes_duration_s <= 0.0:
+                errors.append("loop: true requires loop_period_s > 0 or positive node duration")
+            else:
+                lpv = nodes_duration_s
+                if lpv < MIN_LOOP_PERIOD_S:
+                    loop_period_s = MIN_LOOP_PERIOD_S
+                    degraded = True
+                    schema_notes.append(
+                        f"Clamped loop_period_s from {lpv:g}s to {MIN_LOOP_PERIOD_S:g}s"
+                    )
+                elif lpv > MAX_DURATION_S:
+                    loop_period_s = MAX_DURATION_S
+                    degraded = True
+                    schema_notes.append(
+                        f"Clamped loop_period_s from {lpv:g}s to {MAX_DURATION_S:g}s"
+                    )
+                else:
+                    loop_period_s = lpv
+    elif lp_raw is not None and _is_finite_number(lp_raw) and float(lp_raw) > 0.0:
+        loop_period_s = _clamp(float(lp_raw), MIN_LOOP_PERIOD_S, MAX_DURATION_S)
+
+    # Validate act choreography (hard-rejected with loop: true)
+    compiled_act: dict[str, Any] | None = None
+    act_raw = merged.get("act")
+    max_hit_t = 0.0
+    if act_raw is not None:
+        if loop_flag:
+            errors.append("loop: true cannot be combined with non-null act")
+        elif not isinstance(act_raw, dict):
+            errors.append("act must be a dict or null")
+        else:
+            phase_vals: dict[str, float] = {}
+            for pk in ("windup_s", "release_s", "recovery_s"):
+                pv = act_raw.get(pk, 0.0)
+                if not _is_finite_number(pv) or float(pv) < 0.0:
+                    errors.append(f"act.{pk} must be a non-negative finite number (got {pv!r})")
+                    phase_vals[pk] = 0.0
+                else:
+                    phase_vals[pk] = float(pv)
+            if phase_vals["release_s"] < phase_vals["windup_s"]:
+                errors.append(
+                    f"act.release_s ({phase_vals['release_s']:g}) < act.windup_s ({phase_vals['windup_s']:g})"
+                )
+            if phase_vals["release_s"] + phase_vals["recovery_s"] > MAX_DURATION_S:
+                errors.append(
+                    f"act.release_s + act.recovery_s ({phase_vals['release_s'] + phase_vals['recovery_s']:g}s) "
+                    f"exceeds max_duration_s={MAX_DURATION_S:g}s"
+                )
+
+            hits_raw = act_raw.get("hits", [])
+            compiled_hits: list[dict[str, Any]] = []
+            if not isinstance(hits_raw, list):
+                errors.append("act.hits must be a list")
+            elif len(hits_raw) > MAX_ACT_HITS:
+                errors.append(f"act.hits count {len(hits_raw)} exceeds MAX_ACT_HITS={MAX_ACT_HITS}")
+            else:
+                for hi, h_item in enumerate(hits_raw):
+                    hp = f"act.hits[{hi}]"
+                    if not isinstance(h_item, dict):
+                        errors.append(f"{hp} must be a dict")
+                        continue
+                    ht_raw = h_item.get("t_s")
+                    if not _is_finite_number(ht_raw):
+                        errors.append(f"{hp}.t_s must be a finite number")
+                        continue
+                    ht = float(ht_raw)
+                    if ht < 0.0 or ht > MAX_DURATION_S:
+                        errors.append(f"{hp}.t_s ({ht:g}) out of range [0, {MAX_DURATION_S:g}]")
+                        continue
+
+                    h_tag = str(h_item.get("tag") or f"hit_{hi}").strip() or f"hit_{hi}"
+                    h_feel: dict[str, Any] = {
+                        "freeze_s": 0.0,
+                        "flash_s": 0.0,
+                        "flash_color": _DEFAULT_HIT_FLASH_COLOR,
+                        "kick_px": 0.0,
+                        "kick_s": 0.0,
+                    }
+                    for fk, fmax in (
+                        ("freeze_s", MAX_HITSTOP_S),
+                        ("flash_s", MAX_HIT_FLASH_S),
+                        ("kick_px", MAX_CAMERA_KICK_PX),
+                        ("kick_s", MAX_CAMERA_KICK_S),
+                    ):
+                        if fk not in h_item or h_item[fk] is None:
+                            continue
+                        fv_raw = h_item[fk]
+                        if not _is_finite_number(fv_raw):
+                            errors.append(f"{hp}.{fk} must be a finite number")
+                            continue
+                        fv = float(fv_raw)
+                        if fv < 0.0 or fv > fmax:
+                            clamped_fv = _clamp(fv, 0.0, fmax)
+                            h_feel[fk] = clamped_fv
+                            degraded = True
+                            schema_notes.append(
+                                f"Clamped {hp}.{fk} from {fv:g} to {clamped_fv:g} (range [0, {fmax:g}])"
+                            )
+                        else:
+                            h_feel[fk] = fv
+
+                    if h_feel["kick_px"] > 0.0 and ("kick_s" not in h_item or h_item.get("kick_s") is None):
+                        h_feel["kick_s"] = 0.16
+
+                    if "flash_color" in h_item and h_item["flash_color"] is not None:
+                        nc_fc = _normalize_hex_color(h_item["flash_color"])
+                        if nc_fc is None:
+                            errors.append(f"Invalid {hp}.flash_color {h_item['flash_color']!r}")
+                        else:
+                            h_feel["flash_color"] = nc_fc
+
+                    compiled_hits.append({
+                        "t_s": round(ht, 6),
+                        "tag": h_tag,
+                        **h_feel,
+                    })
+                    if ht > max_hit_t:
+                        max_hit_t = ht
+
+                # Stable sort ascending by t_s
+                compiled_hits.sort(key=lambda h: h["t_s"])
+
+            compiled_act = {
+                "windup_s": round(phase_vals["windup_s"], 6),
+                "release_s": round(phase_vals["release_s"], 6),
+                "recovery_s": round(phase_vals["recovery_s"], 6),
+                "hits": compiled_hits,
+            }
+            if (
+                gf_raw is not None
+                and compiled_hits
+                and any(float(gf_out[k]) > 0.0 for k in ("hit_flash_s", "hitstop_s", "camera_kick_px"))
+            ):
+                warnings.append(
+                    "Both root game_feel and non-empty act.hits are specified; "
+                    "act.hits supersedes root game_feel at runtime"
+                )
+            if max_hit_t > nodes_duration_s:
+                warnings.append(
+                    f"act hit at {max_hit_t:g}s extends past visual duration {nodes_duration_s:g}s"
+                )
+
+    if errors:
+        return _fail()
+
+    visual_duration_s = loop_period_s if loop_flag else nodes_duration_s
+    effective_duration_s = max(nodes_duration_s, max_hit_t) if compiled_act is not None else visual_duration_s
     budget = {
         "node_count": len(compiled_nodes),
         "max_nodes": MAX_NODES,
         "max_specks_per_node": MAX_SPECKS_PER_NODE,
         "total_peak_specks": peak_specks,
         "max_total_peak_specks": MAX_TOTAL_PEAK_SPECKS,
-        "duration_s": round(duration_s, 6),
+        "visual_duration_s": round(visual_duration_s, 6),
+        "duration_s": round(effective_duration_s, 6),
+        "total_duration_s": round(effective_duration_s, 6),
         "max_duration_s": MAX_DURATION_S,
         "vram_bytes": 0,
         "extra_dc": 0,
@@ -1349,10 +2681,22 @@ def _compile_internal(spec: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]
         "palette_locked": palette_locked,
         "palette_source": palette_source,
         "palette_colors": list(resolved_palette_colors),
+        "loop": loop_flag,
+        "loop_period_s": round(loop_period_s, 6),
+        "fade_out_s": round(fade_out_s, 6),
+        "fade_mode": root_fade_mode,
+        "glow_k": round(root_glow_k, 6),
+        "ease": root_ease,
+        "flip_x": root_flip_x,
+        "flip_y": root_flip_y,
+        "angle_deg": round(root_angle_deg, 6),
         "game_feel": gf_out,
+        "act": compiled_act,
         "nodes": compiled_nodes,
         "budget": dict(budget),
     }
+    if root_rp_key:
+        compiled["ramp_preset"] = root_rp_key
     if "extends" in merged:
         compiled["extends"] = merged["extends"]
 
@@ -1404,9 +2748,178 @@ def _sample_ramp_rgb(ramp: list[str], u: float) -> tuple[int, int, int]:
     if not ramp:
         return (255, 255, 255)
     idx_f = _clamp(u, 0.0, 1.0) * (len(ramp) - 1)
-    idx = int(round(idx_f))
+    idx = int(math.floor(idx_f + 0.5))
     idx = max(0, min(len(ramp) - 1, idx))
     return _hex_to_rgb(ramp[idx])
+
+
+def _round_half_up(x: float) -> int:
+    return int(math.floor(float(x) + 0.5))
+
+
+def _dilate4_mask(fg_mask: np.ndarray) -> np.ndarray:
+    h, w = fg_mask.shape
+    dilated = np.zeros_like(fg_mask)
+    if h > 1:
+        dilated[:-1, :] |= fg_mask[1:, :]
+        dilated[1:, :] |= fg_mask[:-1, :]
+    if w > 1:
+        dilated[:, :-1] |= fg_mask[:, 1:]
+        dilated[:, 1:] |= fg_mask[:, :-1]
+    return dilated
+
+
+def _dilate4_rgb_max(rgb: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    h, w = mask.shape
+    out_m = mask.copy()
+    out_c = np.where(mask[..., None], rgb, 0).astype(np.uint8)
+    if h > 1:
+        m = mask[1:, :]
+        out_m[:-1, :] |= m
+        out_c[:-1, :] = np.maximum(out_c[:-1, :], np.where(m[..., None], rgb[1:, :], 0))
+        m = mask[:-1, :]
+        out_m[1:, :] |= m
+        out_c[1:, :] = np.maximum(out_c[1:, :], np.where(m[..., None], rgb[:-1, :], 0))
+    if w > 1:
+        m = mask[:, 1:]
+        out_m[:, :-1] |= m
+        out_c[:, :-1] = np.maximum(out_c[:, :-1], np.where(m[..., None], rgb[:, 1:], 0))
+        m = mask[:, :-1]
+        out_m[:, 1:] |= m
+        out_c[:, 1:] = np.maximum(out_c[:, 1:], np.where(m[..., None], rgb[:, :-1], 0))
+    return out_c, out_m
+
+
+def _dilate4_alpha_max(alpha_buf: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    h, w = mask.shape
+    out_a = np.where(mask, alpha_buf, 0.0).astype(np.float32)
+    if h > 1:
+        m = mask[1:, :]
+        out_a[:-1, :] = np.maximum(out_a[:-1, :], np.where(m, alpha_buf[1:, :], 0.0))
+        m = mask[:-1, :]
+        out_a[1:, :] = np.maximum(out_a[1:, :], np.where(m, alpha_buf[:-1, :], 0.0))
+    if w > 1:
+        m = mask[:, 1:]
+        out_a[:, :-1] = np.maximum(out_a[:, :-1], np.where(m, alpha_buf[:, 1:], 0.0))
+        m = mask[:, :-1]
+        out_a[:, 1:] = np.maximum(out_a[:, 1:], np.where(m, alpha_buf[:, :-1], 0.0))
+    return out_a
+
+
+def _set_art_alpha(
+    alpha_buf: np.ndarray,
+    x0: int,
+    y0: int,
+    w: int,
+    h: int,
+    val: float,
+) -> None:
+    ch, cw = alpha_buf.shape
+    rx0 = max(0, int(x0))
+    ry0 = max(0, int(y0))
+    rx1 = min(cw, int(x0) + max(1, int(w)))
+    ry1 = min(ch, int(y0) + max(1, int(h)))
+    if rx0 < rx1 and ry0 < ry1:
+        alpha_buf[ry0:ry1, rx0:rx1] = float(val)
+
+
+def _bayer4_thr_grid(cell_px: int) -> np.ndarray:
+    """Vectorized `(cell_px, cell_px)` float32 Bayer 4x4 threshold grid."""
+    idx_arr = np.asarray(BAYER4, dtype=np.int32).reshape(4, 4)
+    thr_4x4 = ((idx_arr + 0.5) / 16.0).astype(np.float32)
+    ys = np.arange(cell_px, dtype=np.int32) & 3
+    xs = np.arange(cell_px, dtype=np.int32) & 3
+    return thr_4x4[np.ix_(ys, xs)]
+
+
+def _bayer4_grid(cell_px: int, alpha: float) -> np.ndarray:
+    """Vectorized `(cell_px, cell_px)` bool mask matching `bayer4_keep(x, y, alpha)`."""
+    return float(alpha) > _bayer4_thr_grid(cell_px)
+
+
+def _stamp_glow_halo(
+    light_buf: np.ndarray,
+    src_rgb: np.ndarray,
+    src_mask: np.ndarray,
+    glow_k: float,
+    alpha: float | np.ndarray,
+) -> None:
+    if glow_k <= 0.0 or not src_mask.any():
+        return
+    if isinstance(alpha, np.ndarray):
+        c1, m1 = _dilate4_rgb_max(src_rgb, src_mask)
+        c2, m2 = _dilate4_rgb_max(c1, m1)
+        c3, m3 = _dilate4_rgb_max(c2, m2)
+        a1 = _dilate4_alpha_max(alpha, src_mask)
+        a2 = _dilate4_alpha_max(a1, m1)
+        a3 = _dilate4_alpha_max(a2, m2)
+        ring1 = m1 & (~src_mask) & (a1 > 0.01)
+        ring2 = m2 & (~m1) & (a2 > 0.01)
+        ring3 = m3 & (~m2) & (a3 > 0.01)
+        gk = float(glow_k)
+        if ring1.any():
+            s1 = (0.65 * gk * a1[ring1])[..., None]
+            light_buf[ring1] += np.round(c1[ring1].astype(np.float32) * s1).astype(np.uint16)
+        if ring2.any():
+            s2 = (0.40 * gk * a2[ring2])[..., None]
+            light_buf[ring2] += np.round(c2[ring2].astype(np.float32) * s2).astype(np.uint16)
+        if ring3.any():
+            s3 = (0.18 * gk * a3[ring3])[..., None]
+            light_buf[ring3] += np.round(c3[ring3].astype(np.float32) * s3).astype(np.uint16)
+        return
+    if alpha <= 0.01:
+        return
+    k_eff = float(glow_k) * float(alpha)
+    c1, m1 = _dilate4_rgb_max(src_rgb, src_mask)
+    c2, m2 = _dilate4_rgb_max(c1, m1)
+    c3, m3 = _dilate4_rgb_max(c2, m2)
+    ring1 = m1 & (~src_mask)
+    ring2 = m2 & (~m1)
+    ring3 = m3 & (~m2)
+    if ring1.any():
+        light_buf[ring1] += np.round(c1[ring1].astype(np.float32) * (0.65 * k_eff)).astype(np.uint16)
+    if ring2.any():
+        light_buf[ring2] += np.round(c2[ring2].astype(np.float32) * (0.40 * k_eff)).astype(np.uint16)
+    if ring3.any():
+        light_buf[ring3] += np.round(c3[ring3].astype(np.float32) * (0.18 * k_eff)).astype(np.uint16)
+
+
+def _composite_glow_on_bg(
+    bg_rgb: tuple[int, int, int],
+    color_rgb: np.ndarray,
+    opaque_mask: np.ndarray,
+    light_buf: np.ndarray,
+) -> np.ndarray:
+    arr = np.empty_like(color_rgb, dtype=np.uint8)
+    arr[:, :] = bg_rgb
+    if light_buf.any():
+        arr = np.clip(arr.astype(np.uint16) + light_buf, 0, 255).astype(np.uint8)
+    if opaque_mask.any():
+        arr[opaque_mask] = color_rgb[opaque_mask]
+    return arr
+
+
+def _composite_glow_rgba(
+    color_rgb: np.ndarray,
+    opaque_mask: np.ndarray,
+    light_buf: np.ndarray,
+) -> np.ndarray:
+    h, w, _ = color_rgb.shape
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    if light_buf.any():
+        l_clip = np.minimum(light_buf, 255)
+        l_alpha = l_clip.max(axis=-1)
+        glow_only = (~opaque_mask) & (l_alpha > 0)
+        if glow_only.any():
+            a_vals = l_alpha[glow_only].astype(np.float32)
+            l_vals = l_clip[glow_only].astype(np.float32)
+            rgb_unpre = np.round(l_vals * (255.0 / a_vals[:, None]))
+            rgba[glow_only, :3] = np.clip(rgb_unpre, 0, 255).astype(np.uint8)
+            rgba[glow_only, 3] = l_alpha[glow_only].astype(np.uint8)
+    if opaque_mask.any():
+        rgba[opaque_mask, :3] = color_rgb[opaque_mask]
+        rgba[opaque_mask, 3] = 255
+    return rgba
 
 
 def _put_art_rect(
@@ -1486,14 +2999,7 @@ def _apply_1px_outline(
     ink_rgb: tuple[int, int, int],
 ) -> tuple[np.ndarray, np.ndarray]:
     """Composite a crisp 1px 4-connected dark ink outline strictly around foreground pixels."""
-    h, w = fg_mask.shape
-    dilated = np.zeros_like(fg_mask)
-    if h > 1:
-        dilated[:-1, :] |= fg_mask[1:, :]
-        dilated[1:, :] |= fg_mask[:-1, :]
-    if w > 1:
-        dilated[:, :-1] |= fg_mask[:, 1:]
-        dilated[:, 1:] |= fg_mask[:, :-1]
+    dilated = _dilate4_mask(fg_mask)
     outline_mask = dilated & (~fg_mask)
     out_rgb = fg_rgb.copy()
     out_rgb[outline_mask, 0] = ink_rgb[0]
@@ -1502,18 +3008,30 @@ def _apply_1px_outline(
     return out_rgb, (fg_mask | outline_mask)
 
 
-def _render_frame_art(
+def _render_frame_dual(
     compiled: dict[str, Any],
     t_s: float,
     cell_px: int,
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Render one integer art-pixel VFX frame `(cell_px, cell_px)` -> `(rgb, mask, prims)`."""
+    *,
+    clamp_radius: bool = True,
+    exclude_light_pulse: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Render one VFX frame into `(color_rgb, opaque_mask, light_buf_u16, active_prims)`.
+
+    Behind-ink additive glow (`light_buf_u16`) is zeroed strictly inside `opaque_mask`
+    so `#0b0f14` outlines and Oklab palette fills remain exact.
+    """
     base_rgb = np.zeros((cell_px, cell_px, 3), dtype=np.uint8)
     base_mask = np.zeros((cell_px, cell_px), dtype=bool)
+    light_buf = np.zeros((cell_px, cell_px, 3), dtype=np.uint16)
     cx = cell_px // 2
-    cy = cell_px // 2 + 2
+    cy = (cell_px // 2 + 2) if clamp_radius else (cell_px // 2)
     nodes: list[dict[str, Any]] = compiled.get("nodes", [])
     seed = int(compiled.get("seed", 0)) & 0xFFFFFFFF
+    is_loop = bool(compiled.get("loop", False))
+    loop_period = float(compiled.get("loop_period_s") or 0.0)
+    if is_loop and loop_period <= 1e-6:
+        loop_period = max(MIN_LOOP_PERIOD_S, _compute_total_duration(nodes))
     active_prims = 0
 
     for z_pass in ("ground", "over"):
@@ -1525,110 +3043,325 @@ def _render_frame_art(
         for ni, node in enumerate(nodes):
             if node.get("z_layer", _default_z_layer(node["kind"])) != z_pass:
                 continue
-            ev = eval_vfx_envelope(node["envelope"], t_s)
-            if not ev["active"] or ev["alpha"] <= 0.01:
+            kind = node["kind"]
+            if exclude_light_pulse and kind == "light_pulse":
                 continue
 
-            kind = node["kind"]
+            is_particle = kind in _SPECK_KINDS
+            env = node["envelope"]
+            start_s = float(env["start_s"])
+            dissipate_s = float(env["dissipate_s"])
+            node_span = max(1e-6, dissipate_s - start_s)
+
+            if is_loop and is_particle:
+                prog = 0.0
+                alpha = 1.0
+                scale = 1.0
+                phase = vfx_cycle(t_s, loop_period)
+            elif is_loop and not is_particle:
+                phase = vfx_cycle(t_s, loop_period)
+                s_wave = math.sin(math.tau * phase)
+                c_wave = 0.5 - 0.5 * math.cos(math.tau * phase)
+                if kind in ("ring", "shockwave"):
+                    alpha = 0.70 + 0.30 * c_wave
+                    scale = 1.0
+                    prog = c_wave
+                else:
+                    alpha = 0.72 + 0.28 * s_wave
+                    scale = 0.90 + 0.15 * s_wave
+                    prog = c_wave
+            else:
+                ev = eval_vfx_envelope(env, t_s)
+                if not ev["active"] or ev["alpha"] <= 0.01:
+                    continue
+                prog = float(ev["progress"])
+                alpha = float(ev["alpha"])
+                scale = float(ev["scale"])
+                phase = 0.0
+
+            fade_mode = str(node.get("fade_mode", "alpha"))
+            glow_k = float(node.get("glow_k", 0.0))
+            ease_mode = str(node.get("ease", "linear"))
+            ease_prog = eval_vfx_ease(ease_mode, prog)
+            flip_x = bool(node.get("flip_x", False))
+            flip_y = bool(node.get("flip_y", False))
+            angle_rad = math.radians(float(node.get("angle_deg", 0.0)))
+            det = (-1.0 if flip_x else 1.0) * (-1.0 if flip_y else 1.0)
+
             ramp = node.get("ramp") or ["#ffffff"]
             radius = float(node.get("radius_px", 12.0))
             ps = max(1, int(node.get("pixel_size", 1)))
             count = int(node.get("count", 0))
             want_outline = int(node.get("outline_px", 0)) > 0
-            prog = float(ev["progress"])
-            alpha = float(ev["alpha"])
-            scale = float(ev["scale"])
             ox_raw, oy_raw = node.get("offset_xy", (0.0, 0.0))
-            ncx = cx + int(round(float(ox_raw)))
-            ncy = cy + int(round(float(oy_raw)))
+            ox_t, oy_t = transform_local_xy(float(ox_raw), float(oy_raw), flip_x, flip_y, angle_rad)
+            ncx = cx + int(round(ox_t))
+            ncy = cy + int(round(oy_t))
 
             color_rgb = _sample_ramp_rgb(ramp, prog)
-            dst_rgb = outline_rgb if want_outline else layer_rgb
-            dst_mask = outline_mask if want_outline else layer_mask
             rng = Mulberry32((seed ^ ((ni + 1) * 0x9E3779B1)) & 0xFFFFFFFF)
-            dt_local = max(0.0, t_s - float(node["envelope"]["start_s"]))
+            dt_local = max(0.0, t_s - start_s)
+
+            # Node-local buffers enable pre-dither exterior outline & behind-ink glow halos.
+            nd_rgb = np.zeros((cell_px, cell_px, 3), dtype=np.uint8)
+            nd_mask = np.zeros((cell_px, cell_px), dtype=bool)
+            use_per_pixel_alpha = is_loop and is_particle
+            nd_alpha = np.zeros((cell_px, cell_px), dtype=np.float32) if use_per_pixel_alpha else None
+            # Track surviving 1x1 specks separately for Bayer4 screen-door rule.
+            speck1_rgb = np.zeros((cell_px, cell_px, 3), dtype=np.uint8)
+            speck1_mask = np.zeros((cell_px, cell_px), dtype=bool)
+            speck1_alpha = np.zeros((cell_px, cell_px), dtype=np.float32) if use_per_pixel_alpha else None
+            has_speck1_bayer = False
+            node_prims = 0
 
             if kind == "flash":
-                r = max(1, int(round(min(radius, cell_px * 0.34) * scale * max(0.25, alpha))))
-                active_prims += _stamp_pixel_ellipse(
-                    dst_rgb, dst_mask, ncx, ncy, r, r, color_rgb, filled=True
-                )
-                # Crisp 4-point star cross
-                arm = r + max(2, r // 2)
-                active_prims += _put_art_rect(dst_rgb, dst_mask, ncx - arm, ncy - (ps // 2), arm * 2 + 1, ps, color_rgb)
-                active_prims += _put_art_rect(dst_rgb, dst_mask, ncx - (ps // 2), ncy - arm, ps, arm * 2 + 1, color_rgb)
-                if len(ramp) > 1:
-                    core_r = max(1, r // 2)
-                    _stamp_pixel_ellipse(
-                        dst_rgb, dst_mask, ncx, ncy, core_r, core_r, _hex_to_rgb(ramp[0]), filled=True
-                    )
+                base_r = min(radius, cell_px * 0.34) if clamp_radius else radius
+                if fade_mode == "shrink":
+                    r_f = base_r * scale * alpha
+                    if r_f >= 0.5:
+                        r = max(1, _round_half_up(r_f))
+                        node_prims += _stamp_pixel_ellipse(nd_rgb, nd_mask, ncx, ncy, r, r, color_rgb, filled=True)
+                        arm = r + max(2, r // 2)
+                        node_prims += _put_art_rect(nd_rgb, nd_mask, ncx - arm, ncy - (ps // 2), arm * 2 + 1, ps, color_rgb)
+                        node_prims += _put_art_rect(nd_rgb, nd_mask, ncx - (ps // 2), ncy - arm, ps, arm * 2 + 1, color_rgb)
+                        if len(ramp) > 1:
+                            core_r = max(1, r // 2)
+                            _stamp_pixel_ellipse(nd_rgb, nd_mask, ncx, ncy, core_r, core_r, _hex_to_rgb(ramp[0]), filled=True)
+                else:
+                    r = max(1, int(round(base_r * scale * max(0.25, alpha))))
+                    node_prims += _stamp_pixel_ellipse(nd_rgb, nd_mask, ncx, ncy, r, r, color_rgb, filled=True)
+                    arm = r + max(2, r // 2)
+                    node_prims += _put_art_rect(nd_rgb, nd_mask, ncx - arm, ncy - (ps // 2), arm * 2 + 1, ps, color_rgb)
+                    node_prims += _put_art_rect(nd_rgb, nd_mask, ncx - (ps // 2), ncy - arm, ps, arm * 2 + 1, color_rgb)
+                    if len(ramp) > 1:
+                        core_r = max(1, r // 2)
+                        _stamp_pixel_ellipse(nd_rgb, nd_mask, ncx, ncy, core_r, core_r, _hex_to_rgb(ramp[0]), filled=True)
             elif kind in ("ring", "shockwave"):
-                max_r = min(radius, cell_px * 0.44)
-                cur_r = max(2, int(round(max_r * (0.20 + 0.80 * prog))))
+                max_r = min(radius, cell_px * 0.44) if clamp_radius else radius
+                if is_loop:
+                    cur_r = max(2, int(round(max_r * (0.75 + 0.25 * prog))))
+                else:
+                    cur_r = max(2, int(round(max_r * max(0.05, 0.20 + 0.80 * ease_prog))))
                 ry = max(1, int(round(cur_r * 0.55)))
                 thick = max(1, ps + (1 if kind == "shockwave" and prog < 0.5 else 0))
-                dither = 2 if alpha < 0.4 else 1
-                active_prims += _stamp_pixel_ellipse(
-                    dst_rgb, dst_mask, ncx, ncy + 4, cur_r, ry, color_rgb,
-                    thickness=thick, filled=False, dither_step=dither,
-                )
+                if fade_mode == "shrink":
+                    thick_f = thick * alpha
+                    if thick_f < 0.5:
+                        thick = 0
+                    else:
+                        thick = max(1, _round_half_up(thick_f))
+                if thick > 0:
+                    dither = 2 if (fade_mode == "alpha" and alpha < 0.4) else 1
+                    node_prims += _stamp_pixel_ellipse(
+                        nd_rgb, nd_mask, ncx, ncy + (4 if clamp_radius else 0), cur_r, ry, color_rgb,
+                        thickness=thick, filled=False, dither_step=dither,
+                    )
             elif kind == "decal_scorch":
-                max_r = min(radius, cell_px * 0.34)
+                max_r = min(radius, cell_px * 0.34) if clamp_radius else radius
                 cur_r = max(2, int(round(max_r * (0.55 + 0.45 * min(1.0, prog * 4.0)))))
                 ry = max(1, int(round(cur_r * 0.52)))
-                active_prims += _stamp_pixel_ellipse(
-                    dst_rgb, dst_mask, ncx, ncy + 4, cur_r, ry, color_rgb,
-                    filled=True, dither_step=2 if alpha < 0.45 else 1,
-                )
+                if fade_mode == "shrink":
+                    r_f = cur_r * alpha
+                    if r_f < 0.5:
+                        cur_r = 0
+                    else:
+                        cur_r = max(1, _round_half_up(r_f))
+                        ry = max(1, _round_half_up(ry * alpha))
+                if cur_r > 0:
+                    dither = 2 if (fade_mode == "alpha" and alpha < 0.45) else 1
+                    node_prims += _stamp_pixel_ellipse(
+                        nd_rgb, nd_mask, ncx, ncy + (4 if clamp_radius else 0), cur_r, ry, color_rgb,
+                        filled=True, dither_step=dither,
+                    )
             elif kind == "light_pulse":
-                max_r = min(radius * 0.55, cell_px * 0.44)
+                max_r = min(radius * 0.55, cell_px * 0.44) if clamp_radius else radius * 0.55
                 cur_r = max(2, int(round(max_r * (0.5 + 0.5 * scale))))
-                active_prims += _stamp_pixel_ellipse(
-                    dst_rgb, dst_mask, ncx, ncy, cur_r, cur_r, color_rgb,
+                node_prims += _stamp_pixel_ellipse(
+                    nd_rgb, nd_mask, ncx, ncy, cur_r, cur_r, color_rgb,
                     filled=True, dither_step=3 if alpha > 0.5 else 4,
                 )
             elif kind == "arc":
                 n_arcs = max(1, count)
-                for _ in range(n_arcs):
-                    ang = rng.range_float(0.0, math.tau)
-                    seg_len = min(radius, cell_px * 0.40) * (0.35 + 0.65 * prog)
-                    c_arc = _sample_ramp_rgb(ramp, rng.next_float() * 0.6 + prog * 0.4)
-                    segs = 4
+                segs = 4
+                for pi in range(n_arcs):
+                    raw_ang = rng.range_float(0.0, math.tau)
+                    col_r = rng.next_float()
+                    u_p = rng.next_float() if is_loop else 0.0
+                    if is_loop:
+                        phase_off = (pi + u_p) / float(max(1, n_arcs))
+                        p_phase = vfx_cycle(t_s / loop_period + phase_off, 1.0)
+                        ev_p = eval_vfx_envelope(env, start_s + p_phase * node_span)
+                        p_alpha = float(ev_p["alpha"])
+                        p_prog = p_phase
+                        p_ease = eval_vfx_ease(ease_mode, p_prog)
+                    else:
+                        p_alpha = alpha
+                        p_prog = prog
+                        p_ease = ease_prog
+                    ang = transform_local_angle(raw_ang, flip_x, flip_y, angle_rad)
+                    base_len = min(radius, cell_px * 0.40) if clamp_radius else radius
+                    seg_len = max(2.0, base_len * max(0.05, 0.35 + 0.65 * p_ease))
+                    c_arc = _sample_ramp_rgb(ramp, col_r * 0.6 + p_prog * 0.4)
                     for si in range(segs):
                         f0 = si / float(segs)
-                        jitter = rng.range_float(-2.5, 2.5)
+                        jitter = rng.range_float(-2.5, 2.5) * det
+                        if is_loop and p_alpha <= 0.01:
+                            continue
                         px = ncx + int(round(math.cos(ang) * seg_len * f0 - math.sin(ang) * jitter))
                         py = ncy + int(round(math.sin(ang) * seg_len * f0 + math.cos(ang) * jitter))
-                        active_prims += _put_art_rect(dst_rgb, dst_mask, px, py, ps, ps, c_arc)
+                        sz = ps
+                        if fade_mode == "shrink":
+                            if sz * p_alpha < 0.5:
+                                continue
+                            sz = max(1, _round_half_up(sz * p_alpha))
+                        elif fade_mode == "bayer4" and sz == 1:
+                            if not bayer4_keep(pi & 3, (pi >> 2) & 3, p_alpha):
+                                continue
+                            node_prims += _put_art_rect(speck1_rgb, speck1_mask, px, py, 1, 1, c_arc)
+                            if speck1_alpha is not None:
+                                _set_art_alpha(speck1_alpha, px, py, 1, 1, p_alpha)
+                            has_speck1_bayer = True
+                            continue
+                        node_prims += _put_art_rect(nd_rgb, nd_mask, px, py, sz, sz, c_arc)
+                        if nd_alpha is not None:
+                            _set_art_alpha(nd_alpha, px, py, sz, sz, p_alpha)
             else:
                 # burst, smoke, debris, trail
                 n_pts = max(0, count)
                 speed = float(node.get("speed_px_s", 55.0)) * 0.35
                 grav = float(node.get("gravity_px_s2", 40.0 if kind == "debris" else 0.0)) * 0.25
                 rise = float(node.get("rise_px_s", 22.0 if kind == "smoke" else 0.0)) * 0.45
-                for _ in range(n_pts):
-                    ang = rng.range_float(0.0, math.tau)
+                for pi in range(n_pts):
+                    raw_ang = rng.range_float(0.0, math.tau)
                     spd = speed * rng.range_float(0.35, 1.15)
-                    col_u = _clamp(prog * 0.8 + rng.next_float() * 0.25, 0.0, 1.0)
+                    col_r = rng.next_float()
+                    rad0_raw = rng.range_float(0.0, min(radius * 0.45, 9.0) if clamp_radius else radius * 0.45) if kind == "smoke" else 0.0
+                    rise_jit = rng.range_float(0.6, 1.2) if kind == "smoke" else 1.0
+                    u_p = rng.next_float() if is_loop else 0.0
+                    cull_u = rng.next_float() if (is_loop and fade_mode == "alpha") else -1.0
+                    if is_loop:
+                        phase_off = (pi + u_p) / float(max(1, n_pts))
+                        p_phase = vfx_cycle(t_s / loop_period + phase_off, 1.0)
+                        ev_p = eval_vfx_envelope(env, start_s + p_phase * node_span)
+                        p_alpha = float(ev_p["alpha"])
+                        p_scale = float(ev_p["scale"])
+                        p_prog = p_phase
+                        p_ease = eval_vfx_ease(ease_mode, p_prog)
+                        dt_p = p_phase * node_span
+                        if p_alpha <= 0.01:
+                            continue
+                    else:
+                        p_alpha = alpha
+                        p_scale = scale
+                        p_prog = prog
+                        p_ease = ease_prog
+                        dt_p = dt_local
+                    dt_travel = p_ease * node_span
+                    ang = transform_local_angle(raw_ang, flip_x, flip_y, angle_rad)
+                    col_u = _clamp(p_prog * 0.8 + col_r * 0.25, 0.0, 1.0)
                     c_pt = _sample_ramp_rgb(ramp, col_u)
                     if kind == "smoke":
-                        rad0 = rng.range_float(0.0, min(radius * 0.45, 9.0))
-                        px = ncx + int(round(math.cos(ang) * (rad0 + prog * 5.0)))
-                        py = ncy + int(round(math.sin(ang) * (rad0 * 0.5) - dt_local * rise * rng.range_float(0.6, 1.2)))
-                        sz = max(1, int(round(ps * (0.7 + 0.7 * scale))))
+                        noise_dx = vfx_loop_noise(float(pi), float(ni), p_phase, seed + pi) * 1.5 if is_loop else 0.0
+                        px = ncx + int(round(math.cos(ang) * (rad0_raw + max(0.0, p_ease) * 5.0) + noise_dx))
+                        py = ncy + int(round(math.sin(ang) * (rad0_raw * 0.5) - dt_p * rise * rise_jit))
+                        sz = max(1, int(round(ps * (0.7 + 0.7 * p_scale))))
                     elif kind == "trail":
-                        dx = math.cos(ang) * min(radius, 18.0) * prog
-                        dy = math.sin(ang) * min(radius, 18.0) * prog
+                        max_tr = min(radius, 18.0) if clamp_radius else radius
+                        dx = math.cos(ang) * max_tr * p_ease
+                        dy = math.sin(ang) * max_tr * p_ease
                         px = ncx + int(round(dx))
                         py = ncy + int(round(dy))
                         sz = ps
                     else:
-                        px = ncx + int(round(math.cos(ang) * spd * dt_local))
-                        py = ncy + int(round(math.sin(ang) * spd * dt_local + 0.5 * grav * dt_local * dt_local))
+                        px = ncx + int(round(math.cos(ang) * spd * dt_travel))
+                        py = ncy + int(round(math.sin(ang) * spd * dt_travel + 0.5 * grav * dt_p * dt_p))
                         sz = max(1, ps)
-                    if alpha < 0.30 and rng.next_float() > alpha * 2.5:
+
+                    if is_loop:
+                        if fade_mode == "alpha" and p_alpha < 0.30 and cull_u > p_alpha * 2.5:
+                            continue
+                    elif fade_mode == "alpha" and p_alpha < 0.30 and rng.next_float() > p_alpha * 2.5:
                         continue
-                    active_prims += _put_art_rect(dst_rgb, dst_mask, px - sz // 2, py - sz // 2, sz, sz, c_pt)
+                    if fade_mode == "shrink":
+                        if sz * p_alpha < 0.5:
+                            continue
+                        sz = max(1, _round_half_up(sz * p_alpha))
+                    elif fade_mode == "bayer4" and sz == 1:
+                        if not bayer4_keep(pi & 3, (pi >> 2) & 3, p_alpha):
+                            continue
+                        node_prims += _put_art_rect(speck1_rgb, speck1_mask, px - sz // 2, py - sz // 2, 1, 1, c_pt)
+                        if speck1_alpha is not None:
+                            _set_art_alpha(speck1_alpha, px - sz // 2, py - sz // 2, 1, 1, p_alpha)
+                        has_speck1_bayer = True
+                        continue
+                    node_prims += _put_art_rect(nd_rgb, nd_mask, px - sz // 2, py - sz // 2, sz, sz, c_pt)
+                    if nd_alpha is not None:
+                        _set_art_alpha(nd_alpha, px - sz // 2, py - sz // 2, sz, sz, p_alpha)
+
+            active_prims += node_prims
+
+            # Apply pre-dither exterior outline & Bayer4 screen-door gating
+            if fade_mode == "bayer4":
+                if nd_mask.any():
+                    if nd_alpha is not None:
+                        thr_grid = _bayer4_thr_grid(cell_px)
+                        if want_outline:
+                            nd_ext = _dilate4_mask(nd_mask) & (~nd_mask)
+                            ext_alpha = _dilate4_alpha_max(nd_alpha, nd_mask)
+                            kept_out = nd_ext & (ext_alpha > thr_grid)
+                            if kept_out.any():
+                                layer_rgb[kept_out] = _DEFAULT_INK_OUTLINE_RGB
+                                layer_mask |= kept_out
+                        kept_fill = nd_mask & (nd_alpha > thr_grid)
+                        if kept_fill.any():
+                            layer_rgb[kept_fill] = nd_rgb[kept_fill]
+                            layer_mask |= kept_fill
+                            if glow_k > 0.0:
+                                _stamp_glow_halo(light_buf, nd_rgb, kept_fill, glow_k, nd_alpha)
+                    else:
+                        b_grid = _bayer4_grid(cell_px, alpha)
+                        if want_outline:
+                            nd_ext = _dilate4_mask(nd_mask) & (~nd_mask)
+                            kept_out = nd_ext & b_grid
+                            if kept_out.any():
+                                layer_rgb[kept_out] = _DEFAULT_INK_OUTLINE_RGB
+                                layer_mask |= kept_out
+                        kept_fill = nd_mask & b_grid
+                        if kept_fill.any():
+                            layer_rgb[kept_fill] = nd_rgb[kept_fill]
+                            layer_mask |= kept_fill
+                            if glow_k > 0.0:
+                                _stamp_glow_halo(light_buf, nd_rgb, kept_fill, glow_k, alpha)
+                if has_speck1_bayer and speck1_mask.any():
+                    if want_outline:
+                        sp_ext = _dilate4_mask(speck1_mask) & (~speck1_mask)
+                        if sp_ext.any():
+                            layer_rgb[sp_ext] = _DEFAULT_INK_OUTLINE_RGB
+                            layer_mask |= sp_ext
+                    layer_rgb[speck1_mask] = speck1_rgb[speck1_mask]
+                    layer_mask |= speck1_mask
+                    if glow_k > 0.0:
+                        _stamp_glow_halo(
+                            light_buf,
+                            speck1_rgb,
+                            speck1_mask,
+                            glow_k,
+                            speck1_alpha if speck1_alpha is not None else alpha,
+                        )
+            else:
+                dst_rgb = outline_rgb if want_outline else layer_rgb
+                dst_mask = outline_mask if want_outline else layer_mask
+                if nd_mask.any():
+                    dst_rgb[nd_mask] = nd_rgb[nd_mask]
+                    dst_mask |= nd_mask
+                    if glow_k > 0.0:
+                        _stamp_glow_halo(
+                            light_buf,
+                            nd_rgb,
+                            nd_mask,
+                            glow_k,
+                            nd_alpha if nd_alpha is not None else alpha,
+                        )
 
         # Composite un-outlined then outlined onto base
         if layer_mask.any():
@@ -1639,7 +3372,155 @@ def _render_frame_art(
             base_rgb[inked_mask] = inked_rgb[inked_mask]
             base_mask |= inked_mask
 
-    return base_rgb, base_mask, active_prims
+    # Zero additive glow strictly behind opaque pixels (keeps #0b0f14 ink & Oklab fills exact)
+    if base_mask.any() and light_buf.any():
+        light_buf[base_mask] = 0
+
+    return base_rgb, base_mask, light_buf, active_prims
+
+
+def _render_frame_art(
+    compiled: dict[str, Any],
+    t_s: float,
+    cell_px: int,
+    *,
+    clamp_radius: bool = True,
+    exclude_light_pulse: bool = False,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Render one integer art-pixel VFX frame `(cell_px, cell_px)` -> `(rgb, mask, prims)`."""
+    rgb, mask, _light, prims = _render_frame_dual(
+        compiled, t_s, cell_px, clamp_radius=clamp_radius, exclude_light_pulse=exclude_light_pulse
+    )
+    return rgb, mask, prims
+
+
+def _render_frame_rgba(
+    compiled: dict[str, Any],
+    t_s: float,
+    cell_px: int,
+    *,
+    clamp_radius: bool = False,
+    exclude_light_pulse: bool = False,
+) -> tuple[np.ndarray, int]:
+    """Render one transparent unpremultiplied straight-alpha RGBA VFX frame."""
+    rgb, mask, light, prims = _render_frame_dual(
+        compiled, t_s, cell_px, clamp_radius=clamp_radius, exclude_light_pulse=exclude_light_pulse
+    )
+    return _composite_glow_rgba(rgb, mask, light), prims
+
+
+def audit_vfx_visual_qa(
+    compiled: dict[str, Any],
+    *,
+    cell_px: int = 64,
+    sample_frames: int = 8,
+) -> dict[str, Any]:
+    """Run automated visual QA on a compiled `vsvfx/1` tree at `cell_px` (default 64, unclamped).
+
+    Checks:
+      - `clip_ok`: zero silhouette pixels touch frame border across `sample_frames` (excludes `light_pulse`).
+      - `climax_nonempty_ok`: peak foreground pixel count > 0.
+      - `end_empty_ok` (one-shots only; `None` for loops): `fg(full, dur) == 0` AND no hard-cut tail
+        at `0.98 * duration_s` or non-scorch `0.98 * visual_dur`.
+      - `loop_seam_ok` & `loop_seam_ratio` (loops only): `fg(0) > 0`, exact periodicity
+        `diff(0, period) == 0`, and `diff(period - 0.005, 0) / max(1, union) <= 0.08`.
+    """
+    if not isinstance(compiled, dict) or not isinstance(compiled.get("nodes"), list):
+        raise ValueError("compiled must be a compiled vsvfx/1 dict with a nodes list")
+
+    cell_i = max(16, int(cell_px))
+    n_samples = max(2, int(sample_frames))
+    nodes: list[dict[str, Any]] = compiled.get("nodes", [])
+    budget = compiled.get("budget") or {}
+    is_loop = bool(compiled.get("loop", False))
+    nodes_dur = _compute_total_duration(nodes)
+    visual_dur = (
+        float(compiled.get("loop_period_s") or nodes_dur)
+        if is_loop
+        else float(budget.get("visual_duration_s", nodes_dur))
+    )
+    full_dur = float(budget.get("duration_s", nodes_dur))
+
+    edge_touch_frames = 0
+    peak_fg_px = 0
+    for i in range(n_samples):
+        ts = (i / float(n_samples)) * visual_dur
+        _, mask, _ = _render_frame_art(
+            compiled, ts, cell_i, clamp_radius=False, exclude_light_pulse=True
+        )
+        fg_cnt = int(mask.sum())
+        if fg_cnt > peak_fg_px:
+            peak_fg_px = fg_cnt
+        if mask[0, :].any() or mask[-1, :].any() or mask[:, 0].any() or mask[:, -1].any():
+            edge_touch_frames += 1
+
+    clip_ok = edge_touch_frames == 0
+    climax_nonempty_ok = peak_fg_px > 0
+
+    end_empty_ok: bool | None = None
+    hard_cut_tail = False
+    loop_seam_ok: bool | None = None
+    loop_seam_ratio = 0.0
+
+    if is_loop:
+        rgb0, m0, _ = _render_frame_art(
+            compiled, 0.0, cell_i, clamp_radius=False, exclude_light_pulse=True
+        )
+        rgbp, mp, _ = _render_frame_art(
+            compiled, visual_dur, cell_i, clamp_radius=False, exclude_light_pulse=True
+        )
+        t_pre = max(0.0, visual_dur - 0.005)
+        rgb_pre, m_pre, _ = _render_frame_art(
+            compiled, t_pre, cell_i, clamp_radius=False, exclude_light_pulse=True
+        )
+        fg0 = int(m0.sum())
+        period_diff = int(((m0 != mp) | (m0 & mp & np.any(rgb0 != rgbp, axis=-1))).sum())
+        union_pre = int((m0 | m_pre).sum())
+        diff_pre = int(((m0 != m_pre) | (m0 & m_pre & np.any(rgb0 != rgb_pre, axis=-1))).sum())
+        loop_seam_ratio = float(diff_pre) / float(max(1, union_pre))
+        loop_seam_ok = (fg0 > 0) and (period_diff == 0) and (loop_seam_ratio <= 0.08)
+    else:
+        _, m_end, _ = _render_frame_art(
+            compiled, full_dur, cell_i, clamp_radius=False, exclude_light_pulse=True
+        )
+        fg_end = int(m_end.sum())
+        _, m_tail_full, _ = _render_frame_art(
+            compiled, 0.98 * full_dur, cell_i, clamp_radius=False, exclude_light_pulse=True
+        )
+        fg_tail_full = int(m_tail_full.sum())
+        ns_nodes = [n for n in nodes if n.get("kind") != "decal_scorch"]
+        if ns_nodes:
+            ns_compiled = dict(compiled, nodes=ns_nodes)
+            ns_dur = _compute_total_duration(ns_nodes)
+            _, m_tail_ns, _ = _render_frame_art(
+                ns_compiled, 0.98 * ns_dur, cell_i, clamp_radius=False, exclude_light_pulse=True
+            )
+            fg_tail_ns = int(m_tail_ns.sum())
+        else:
+            fg_tail_ns = 0
+        thresh = max(4.0, 0.15 * float(peak_fg_px))
+        hard_cut_tail = (float(fg_tail_full) > thresh) or (float(fg_tail_ns) > thresh)
+        end_empty_ok = (fg_end == 0) and (not hard_cut_tail)
+
+    ok = (
+        clip_ok
+        and climax_nonempty_ok
+        and (end_empty_ok is not False)
+        and (loop_seam_ok is not False)
+    )
+    return {
+        "ok": ok,
+        "cell_px": cell_i,
+        "sample_frames": n_samples,
+        "clip_ok": clip_ok,
+        "edge_touch_frames": edge_touch_frames,
+        "climax_nonempty_ok": climax_nonempty_ok,
+        "peak_fg_px": peak_fg_px,
+        "end_empty_ok": end_empty_ok,
+        "hard_cut_tail": hard_cut_tail,
+        "loop_seam_ok": loop_seam_ok,
+        "loop_seam_ratio": round(loop_seam_ratio, 6),
+    }
 
 
 def _compute_contact_milestones(compiled: dict[str, Any]) -> list[float]:
@@ -1662,11 +3543,14 @@ def _compute_contact_milestones(compiled: dict[str, Any]) -> list[float]:
 def render_vfx_contact_strip(
     compiled: dict[str, Any],
     out_path: str | Path,
+    *,
+    num_frames: int = 4,
+    cell_px: int = 48,
 ) -> dict[str, Any]:
-    """Render a crisp 4-frame keyframe contact strip (`appearance | climax | sustain | dissipation`).
+    """Render a crisp keyframe contact strip (default 4-frame v1.6.7 layout, or 5..16 multi-frame grid).
 
-    Draws 1x and 4x NEAREST previews on both dark and mid backgrounds with integer art-pixel
-    rects and 1px dark outlines, saving atomically to `out_path`.
+    Draws 1x and 4x NEAREST previews on dark (and mid for 4-frame layout) backgrounds with integer
+    art-pixel rects and 1px dark outlines, saving atomically to `out_path`.
     """
     if not isinstance(compiled, dict) or not isinstance(compiled.get("nodes"), list):
         raise ValueError("compiled must be a compiled vsvfx/1 dict with a nodes list")
@@ -1674,81 +3558,134 @@ def render_vfx_contact_strip(
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    cell_px = 48
+    cell_i = max(16, int(cell_px))
+    n_frames = max(4, min(16, int(num_frames)))
     scale_4x = 4
-    big_px = cell_px * scale_4x  # 192
+    big_px = cell_i * scale_4x
     pad = 8
     header_h = 24
-    row_1x_h = cell_px + 12
-    labels = ("appearance", "climax", "sustain", "dissipation")
-    milestones_s = _compute_contact_milestones(compiled)
-
-    sheet_w = pad + 4 * (big_px + pad)
-    sheet_h = header_h + pad + row_1x_h + pad + big_px + pad + big_px + pad
-
-    canvas = Image.new("RGB", (sheet_w, sheet_h), (14, 17, 24))
-    draw = ImageDraw.Draw(canvas)
+    row_1x_h = cell_i + 12
     peak_active_primitives = 0
 
-    try:
-        for col, (label, ts) in enumerate(zip(labels, milestones_s)):
-            col_x = pad + col * (big_px + pad)
-            draw.text((col_x + 4, 6), f"{label} {ts:.2f}s", fill=(224, 232, 242))
+    if n_frames == 4:
+        labels = ("appearance", "climax", "sustain", "dissipation")
+        milestones_s = _compute_contact_milestones(compiled)
+        sheet_w = pad + 4 * (big_px + pad)
+        sheet_h = header_h + pad + row_1x_h + pad + big_px + pad + big_px + pad
 
-            fg_rgb, fg_mask, prims = _render_frame_art(compiled, ts, cell_px)
-            if prims > peak_active_primitives:
-                peak_active_primitives = prims
-
-            # Prepare 1x dark & mid tiles
-            arr_dark = np.empty((cell_px, cell_px, 3), dtype=np.uint8)
-            arr_dark[:, :] = _DARK_BG_RGB
-            arr_dark[fg_mask] = fg_rgb[fg_mask]
-
-            arr_mid = np.empty((cell_px, cell_px, 3), dtype=np.uint8)
-            arr_mid[:, :] = _MID_BG_RGB
-            arr_mid[fg_mask] = fg_rgb[fg_mask]
-
-            # Subtle ground cross hair behind frame where empty
-            im_dark_1x = Image.fromarray(arr_dark, mode="RGB")
-            im_mid_1x = Image.fromarray(arr_mid, mode="RGB")
-            im_dark_4x = im_dark_1x.resize((big_px, big_px), resample=Image.Resampling.NEAREST)
-            im_mid_4x = im_mid_1x.resize((big_px, big_px), resample=Image.Resampling.NEAREST)
-
-            y_1x = header_h + pad
-            y_dark_4x = y_1x + row_1x_h + pad
-            y_mid_4x = y_dark_4x + big_px + pad
-
-            try:
-                # 1x row: dark + mid side-by-side centered in column
-                x1_dark = col_x + (big_px - (cell_px * 2 + 12)) // 2
-                x1_mid = x1_dark + cell_px + 12
-                canvas.paste(im_dark_1x, (x1_dark, y_1x + 4))
-                canvas.paste(im_mid_1x, (x1_mid, y_1x + 4))
-                draw.rectangle([x1_dark - 1, y_1x + 3, x1_dark + cell_px, y_1x + 4 + cell_px], outline=(58, 68, 86))
-                draw.rectangle([x1_mid - 1, y_1x + 3, x1_mid + cell_px, y_1x + 4 + cell_px], outline=(58, 68, 86))
-
-                # 4x rows: dark then mid
-                canvas.paste(im_dark_4x, (col_x, y_dark_4x))
-                canvas.paste(im_mid_4x, (col_x, y_mid_4x))
-                draw.rectangle([col_x - 1, y_dark_4x - 1, col_x + big_px, y_dark_4x + big_px], outline=(58, 68, 86))
-                draw.rectangle([col_x - 1, y_mid_4x - 1, col_x + big_px, y_mid_4x + big_px], outline=(58, 68, 86))
-            finally:
-                im_dark_1x.close()
-                im_mid_1x.close()
-                im_dark_4x.close()
-                im_mid_4x.close()
-
-        fd, tmp_name = tempfile.mkstemp(prefix=".vfx_strip_", suffix=".png", dir=str(out.parent))
-        os.close(fd)
+        canvas = Image.new("RGB", (sheet_w, sheet_h), (14, 17, 24))
+        draw = ImageDraw.Draw(canvas)
         try:
-            canvas.save(tmp_name, format="PNG")
-            os.replace(tmp_name, out)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
-    finally:
-        canvas.close()
+            for col, (label, ts) in enumerate(zip(labels, milestones_s)):
+                col_x = pad + col * (big_px + pad)
+                draw.text((col_x + 4, 6), f"{label} {ts:.2f}s", fill=(224, 232, 242))
+
+                fg_rgb, fg_mask, light_buf, prims = _render_frame_dual(
+                    compiled, ts, cell_i, clamp_radius=True
+                )
+                if prims > peak_active_primitives:
+                    peak_active_primitives = prims
+
+                arr_dark = _composite_glow_on_bg(_DARK_BG_RGB, fg_rgb, fg_mask, light_buf)
+                arr_mid = _composite_glow_on_bg(_MID_BG_RGB, fg_rgb, fg_mask, light_buf)
+
+                im_dark_1x = Image.fromarray(arr_dark, mode="RGB")
+                im_mid_1x = Image.fromarray(arr_mid, mode="RGB")
+                im_dark_4x = im_dark_1x.resize((big_px, big_px), resample=Image.Resampling.NEAREST)
+                im_mid_4x = im_mid_1x.resize((big_px, big_px), resample=Image.Resampling.NEAREST)
+
+                y_1x = header_h + pad
+                y_dark_4x = y_1x + row_1x_h + pad
+                y_mid_4x = y_dark_4x + big_px + pad
+
+                try:
+                    x1_dark = col_x + (big_px - (cell_i * 2 + 12)) // 2
+                    x1_mid = x1_dark + cell_i + 12
+                    canvas.paste(im_dark_1x, (x1_dark, y_1x + 4))
+                    canvas.paste(im_mid_1x, (x1_mid, y_1x + 4))
+                    draw.rectangle([x1_dark - 1, y_1x + 3, x1_dark + cell_i, y_1x + 4 + cell_i], outline=(58, 68, 86))
+                    draw.rectangle([x1_mid - 1, y_1x + 3, x1_mid + cell_i, y_1x + 4 + cell_i], outline=(58, 68, 86))
+
+                    canvas.paste(im_dark_4x, (col_x, y_dark_4x))
+                    canvas.paste(im_mid_4x, (col_x, y_mid_4x))
+                    draw.rectangle([col_x - 1, y_dark_4x - 1, col_x + big_px, y_dark_4x + big_px], outline=(58, 68, 86))
+                    draw.rectangle([col_x - 1, y_mid_4x - 1, col_x + big_px, y_mid_4x + big_px], outline=(58, 68, 86))
+                finally:
+                    im_dark_1x.close()
+                    im_mid_1x.close()
+                    im_dark_4x.close()
+                    im_mid_4x.close()
+
+            fd, tmp_name = tempfile.mkstemp(prefix=".vfx_strip_", suffix=".png", dir=str(out.parent))
+            os.close(fd)
+            try:
+                canvas.save(tmp_name, format="PNG")
+                os.replace(tmp_name, out)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+        finally:
+            canvas.close()
+    else:
+        is_loop = bool(compiled.get("loop", False))
+        nodes_dur = _compute_total_duration(compiled.get("nodes") or [])
+        vis_dur = (
+            float(compiled.get("loop_period_s") or nodes_dur)
+            if is_loop
+            else float((compiled.get("budget") or {}).get("visual_duration_s", nodes_dur))
+        )
+        milestones_s = [
+            round((i / float(n_frames) if is_loop else i / float(max(1, n_frames - 1))) * vis_dur, 4)
+            for i in range(n_frames)
+        ]
+        cols = min(4, n_frames)
+        rows = int(math.ceil(n_frames / float(cols)))
+        tile_h = header_h + row_1x_h + pad + big_px
+        sheet_w = pad + cols * (big_px + pad)
+        sheet_h = pad + rows * (tile_h + pad)
+        canvas = Image.new("RGB", (sheet_w, sheet_h), (14, 17, 24))
+        draw = ImageDraw.Draw(canvas)
+        try:
+            for idx, ts in enumerate(milestones_s):
+                r_i = idx // cols
+                c_i = idx % cols
+                col_x = pad + c_i * (big_px + pad)
+                row_y = pad + r_i * (tile_h + pad)
+                draw.text((col_x + 4, row_y + 6), f"f{idx} {ts:.2f}s", fill=(224, 232, 242))
+
+                fg_rgb, fg_mask, light_buf, prims = _render_frame_dual(
+                    compiled, ts, cell_i, clamp_radius=True
+                )
+                if prims > peak_active_primitives:
+                    peak_active_primitives = prims
+
+                arr_dark = _composite_glow_on_bg(_DARK_BG_RGB, fg_rgb, fg_mask, light_buf)
+                im_1x = Image.fromarray(arr_dark, mode="RGB")
+                im_4x = im_1x.resize((big_px, big_px), resample=Image.Resampling.NEAREST)
+                try:
+                    y_1x = row_y + header_h
+                    x_1x = col_x + (big_px - cell_i) // 2
+                    y_4x = y_1x + row_1x_h + pad
+                    canvas.paste(im_1x, (x_1x, y_1x + 4))
+                    draw.rectangle([x_1x - 1, y_1x + 3, x_1x + cell_i, y_1x + 4 + cell_i], outline=(58, 68, 86))
+                    canvas.paste(im_4x, (col_x, y_4x))
+                    draw.rectangle([col_x - 1, y_4x - 1, col_x + big_px, y_4x + big_px], outline=(58, 68, 86))
+                finally:
+                    im_1x.close()
+                    im_4x.close()
+
+            fd, tmp_name = tempfile.mkstemp(prefix=".vfx_strip_", suffix=".png", dir=str(out.parent))
+            os.close(fd)
+            try:
+                canvas.save(tmp_name, format="PNG")
+                os.replace(tmp_name, out)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+        finally:
+            canvas.close()
 
     return {
         "strip_path": str(out),
@@ -1758,26 +3695,284 @@ def render_vfx_contact_strip(
     }
 
 
+def render_vfx_gif(
+    compiled: dict[str, Any],
+    out_path: str | Path,
+    *,
+    fps: int = 12,
+    cell_px: int = 48,
+    scale: int = 4,
+    bg_rgb: tuple[int, int, int] = _DARK_BG_RGB,
+) -> dict[str, Any]:
+    """Render a crisp animated pure-Pillow GIF preview (zero `ffmpeg`, zero `ResourceWarning`).
+
+    Composites behind-ink glow onto opaque `bg_rgb`, quantizes each 1x frame with
+    `FASTOCTREE` + `Dither.NONE` BEFORE `scale`x `NEAREST` upscale, and saves atomically.
+    """
+    if not isinstance(compiled, dict) or not isinstance(compiled.get("nodes"), list):
+        raise ValueError("compiled must be a compiled vsvfx/1 dict with a nodes list")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fps_i = max(1, min(60, int(fps)))
+    cell_i = max(16, min(256, int(cell_px)))
+    scale_i = max(1, min(8, int(scale)))
+    is_loop = bool(compiled.get("loop", False))
+    nodes_dur = _compute_total_duration(compiled.get("nodes") or [])
+    vis_dur = (
+        float(compiled.get("loop_period_s") or nodes_dur)
+        if is_loop
+        else float((compiled.get("budget") or {}).get("visual_duration_s", nodes_dur))
+    )
+    requested = max(8, min(64, int(round(max(0.05, vis_dur) * fps_i))))
+    frame_dur_ms = max(20, int(round(1000.0 / fps_i)))
+    out_wh = (cell_i * scale_i, cell_i * scale_i)
+
+    frames: list[Image.Image] = []
+    try:
+        for i in range(requested):
+            ts = (
+                (i / float(requested)) * vis_dur
+                if is_loop
+                else (i / float(max(1, requested - 1))) * vis_dur
+            )
+            fg_rgb, fg_mask, light_buf, _ = _render_frame_dual(
+                compiled, ts, cell_i, clamp_radius=True
+            )
+            arr_bg = _composite_glow_on_bg(bg_rgb, fg_rgb, fg_mask, light_buf)
+            im_1x = Image.fromarray(arr_bg, mode="RGB")
+            im_q: Image.Image | None = None
+            try:
+                im_q = im_1x.quantize(
+                    colors=256,
+                    method=Image.Quantize.FASTOCTREE,
+                    dither=Image.Dither.NONE,
+                )
+                im_scaled = (
+                    im_q.resize(out_wh, resample=Image.Resampling.NEAREST)
+                    if scale_i > 1
+                    else im_q.copy()
+                )
+                frames.append(im_scaled)
+            finally:
+                if im_q is not None:
+                    im_q.close()
+                im_1x.close()
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".vfx_gif_", suffix=".gif", dir=str(out.parent))
+        os.close(fd)
+        try:
+            frames[0].save(
+                tmp_name,
+                format="GIF",
+                save_all=True,
+                append_images=frames[1:],
+                duration=frame_dur_ms,
+                loop=0,
+                disposal=2,
+            )
+            os.replace(tmp_name, out)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+    finally:
+        for fr in frames:
+            fr.close()
+
+    return {
+        "gif_path": str(out),
+        "requested_frames": requested,
+        "saved_frames": len(frames),
+        "size_wh": [out_wh[0], out_wh[1]],
+    }
+
+
+def export_vfx_spritesheet(
+    compiled: dict[str, Any],
+    out_dir: str | Path,
+    *,
+    asset_id: str | None = None,
+    fps: int = 12,
+    cell_px: int = 64,
+    num_frames: int = 0,
+    emit_aseprite_json: bool = True,
+) -> dict[str, Any]:
+    """Export a compiled `vsvfx/1` tree to a transparent straight-alpha RGBA spritesheet.
+
+    Emits `<aid>_sheet.png`, `<aid>_sheet.json` (compatible with
+    `SpriteStack2D.load_spritesheet_as_spriteframes()`), and optionally `<aid>_aseprite.json`
+    containing `meta.act`.
+    """
+    if not isinstance(compiled, dict) or not isinstance(compiled.get("nodes"), list):
+        raise ValueError("compiled must be a compiled vsvfx/1 dict with a nodes list")
+
+    import json
+
+    out_path = Path(out_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+    aid_raw = str(asset_id or compiled.get("id") or "vfx").strip()
+    aid = re.sub(r"[^a-zA-Z0-9_-]+", "_", aid_raw).strip("_-") or "vfx"
+    is_loop = bool(compiled.get("loop", False))
+    nodes_dur = _compute_total_duration(compiled.get("nodes") or [])
+    vis_dur = (
+        float(compiled.get("loop_period_s") or nodes_dur)
+        if is_loop
+        else float((compiled.get("budget") or {}).get("visual_duration_s", nodes_dur))
+    )
+    fps_i = max(1, min(60, int(fps)))
+    cell_i = max(16, min(256, int(cell_px)))
+    n_frames = (
+        max(1, min(64, int(num_frames)))
+        if int(num_frames) > 0
+        else max(4, min(64, int(round(max(0.05, vis_dur) * fps_i))))
+    )
+    cols = min(8, n_frames)
+    rows = int(math.ceil(n_frames / float(cols)))
+    sheet_w = cols * cell_i
+    sheet_h = rows * cell_i
+    frame_dur_ms = max(16, int(round(1000.0 / fps_i)))
+
+    sheet_filename = f"{aid}_sheet.png"
+    sheet_file = out_path / sheet_filename
+    anim_frames: list[dict[str, Any]] = []
+    ase_frames: dict[str, Any] = {}
+
+    sheet = Image.new("RGBA", (sheet_w, sheet_h), (0, 0, 0, 0))
+    try:
+        for i in range(n_frames):
+            ts = (
+                (i / float(n_frames)) * vis_dur
+                if is_loop
+                else (i / float(max(1, n_frames - 1))) * vis_dur
+            )
+            rgba, _ = _render_frame_rgba(compiled, ts, cell_i, clamp_radius=False)
+            fx = (i % cols) * cell_i
+            fy = (i // cols) * cell_i
+            im_f = Image.fromarray(rgba, mode="RGBA")
+            try:
+                sheet.paste(im_f, (fx, fy))
+            finally:
+                im_f.close()
+            anim_frames.append({"x": fx, "y": fy, "w": cell_i, "h": cell_i, "duration_ms": frame_dur_ms})
+            ase_frames[f"{aid}_{i:03d}.png"] = {
+                "frame": {"x": fx, "y": fy, "w": cell_i, "h": cell_i},
+                "rotated": False,
+                "trimmed": False,
+                "spriteSourceSize": {"x": 0, "y": 0, "w": cell_i, "h": cell_i},
+                "sourceSize": {"w": cell_i, "h": cell_i},
+                "duration": frame_dur_ms,
+            }
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".vfx_sheet_", suffix=".png", dir=str(out_path))
+        os.close(fd)
+        try:
+            sheet.save(tmp_name, format="PNG")
+            os.replace(tmp_name, sheet_file)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+    finally:
+        sheet.close()
+
+    qa = audit_vfx_visual_qa(compiled, cell_px=cell_i)
+    ase_filename: str | None = None
+    if emit_aseprite_json:
+        ase_filename = f"{aid}_aseprite.json"
+        ase_payload: dict[str, Any] = {
+            "frames": ase_frames,
+            "meta": {
+                "app": "VoxelStack Studio",
+                "version": VFX_SCHEMA,
+                "image": sheet_filename,
+                "format": "RGBA8888",
+                "size": {"w": sheet_w, "h": sheet_h},
+                "scale": "1",
+                "act": compiled.get("act"),
+                "frameTags": [
+                    {
+                        "name": "default",
+                        "from": 0,
+                        "to": n_frames - 1,
+                        "direction": "forward",
+                    }
+                ],
+            },
+        }
+        (out_path / ase_filename).write_text(
+            json.dumps(ase_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    sheet_meta: dict[str, Any] = {
+        "schema": VFX_SCHEMA,
+        "asset_id": aid,
+        "sheet_file": sheet_filename,
+        "sheet_size": [sheet_w, sheet_h],
+        "cell_size": [cell_i, cell_i],
+        "cols": cols,
+        "rows": rows,
+        "maps": {"diffuse": sheet_filename},
+        "animations": {
+            "default": {
+                "fps": fps_i,
+                "loop": is_loop,
+                "frames": anim_frames,
+            }
+        },
+        "act": compiled.get("act"),
+        "visual_qa": qa,
+        "aseprite_json": ase_filename,
+    }
+    (out_path / f"{aid}_sheet.json").write_text(
+        json.dumps(sheet_meta, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return sheet_meta
+
+
 __all__ = [
+    "ALL_VFX_PRESETS",
+    "BAYER4",
     "BUILTIN_VFX_PRESETS",
     "GROUND_DEFAULT_KINDS",
+    "MAX_ACT_HITS",
     "MAX_CAMERA_KICK_PX",
     "MAX_CAMERA_KICK_S",
     "MAX_DURATION_S",
+    "MAX_FADE_OUT_S",
+    "MAX_GLOW_K",
     "MAX_HITSTOP_S",
     "MAX_HIT_FLASH_S",
     "MAX_NODES",
     "MAX_SPECKS_PER_NODE",
     "MAX_TOTAL_PEAK_SPECKS",
+    "MIN_LOOP_PERIOD_S",
     "Mulberry32",
+    "VFX_EASE_MODES",
+    "VFX_EXTENDED_PRESETS",
+    "VFX_FADE_MODES",
     "VFX_NODE_KINDS",
+    "VFX_RAMPS",
     "VFX_ROLES",
     "VFX_SCHEMA",
     "VFX_Z_LAYERS",
+    "audit_vfx_visual_qa",
+    "bayer4_keep",
     "compile_vfx_tree",
+    "eval_vfx_ease",
     "eval_vfx_envelope",
+    "export_vfx_spritesheet",
+    "fit_ramp",
+    "get_all_preset_names",
     "get_vfx_preset",
     "mulberry32_step",
     "render_vfx_contact_strip",
+    "render_vfx_gif",
+    "transform_local_angle",
+    "transform_local_xy",
     "validate_vfx_tree",
+    "vfx_cycle",
+    "vfx_loop_noise",
 ]
