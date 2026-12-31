@@ -12,7 +12,7 @@ DOC_ROUTE_DESCRIPTIONS: dict[str, str] = {
     "aseprite": "Aseprite clips[], slices import/export & hot-watch",
     "map": "Deterministic vsmap/1 Q22.10 maps & Q10-FIM validation",
     "roster": "Asset role validation & vsroster/1 Dual-Atlas SB budget",
-    "vfx": "VoxelVfxDirector 5-axis GPU particle recipes",
+    "vfx": "VoxelVfxDirector 5-axis GPU particle recipes & declarative 2D pixel VFX (vsvfx/1)",
     "spritesheet": "Path A SpriteStack2D/Batch2D & 2D spritesheet .tres export",
     "tileset": "Voxel-baked 2D tilesets (wang16/blob47), TileMapLayer export & unified VoxelTerrainCanvas2D v1.6.0 (vst2d/1, template_2d, height pyramid, WebGL2 editor)",
     "terrain2d": "Alias for 'tileset' (VoxelTerrainCanvas2D v1.6.0 vst2d/1, unified lights/occlusion/shadows/tactical, template_2d, height pyramid & WebGL2 editor)",

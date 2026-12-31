@@ -12,6 +12,7 @@ signal beacon_toggled(enabled: bool)
 signal crater_tool_toggled(enabled: bool)
 signal map_selected(map_name: String)
 signal fire_requested()
+signal vfx_preset_pressed()
 signal quicksave_requested()
 signal quickload_requested()
 
@@ -27,6 +28,7 @@ var _foliage_btn: Button = null
 var _rotor_btn: Button = null
 var _beacon_btn: Button = null
 var _crater_btn: Button = null
+var _vfx_btn: Button = null
 var _map_opt: OptionButton = null
 var _map_names: PackedStringArray = PackedStringArray()
 
@@ -162,6 +164,11 @@ func _build_ui() -> void:
 	fire_btn.pressed.connect(func() -> void: fire_requested.emit())
 	row2.add_child(fire_btn)
 
+	_vfx_btn = Button.new()
+	_vfx_btn.text = "[K] VFX"
+	_vfx_btn.pressed.connect(func() -> void: vfx_preset_pressed.emit())
+	row2.add_child(_vfx_btn)
+
 	var save_btn := Button.new()
 	save_btn.text = "Save (F5)"
 	save_btn.pressed.connect(func() -> void: quicksave_requested.emit())
@@ -173,7 +180,7 @@ func _build_ui() -> void:
 	row2.add_child(load_btn)
 
 	_hint_label = Label.new()
-	_hint_label.text = "WASD pan · Q/E or MMB orbit · Z/X pitch · Wheel zoom · LMB select · RMB move · Shift+RMB/F fire · G wind/grass · H rotor · B beacon/jet"
+	_hint_label.text = "WASD pan · Q/E or MMB orbit · Z/X pitch · Wheel zoom · LMB select · RMB move · Shift+RMB/F fire · K vfx · G wind/grass · H rotor · B beacon/jet"
 	_hint_label.add_theme_font_size_override("font_size", 11)
 	_hint_label.add_theme_color_override("font_color", Color(0.62, 0.72, 0.82, 0.92))
 	vbox.add_child(_hint_label)

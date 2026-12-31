@@ -33,6 +33,8 @@ uniform int shading_bands = 0; // 0 = smooth legacy, >1 = Bayer-dithered quantiz
 uniform float hue_shift_strength = 0.0; // 0.0 = disabled legacy, >0.001 = Linear Oklab ΔL=0 hue-shift
 uniform bool occlusion_dither_enabled = false;
 uniform bool decode_xray_alpha_tag = false;
+uniform float hit_flash_amount = 0.0;
+uniform vec3 hit_flash_rgb = vec3(1.0, 0.97, 0.90);
 
 varying vec4 v_modulate;
 
@@ -346,6 +348,10 @@ void fragment() {
 					}
 				}
 				rgb = best_rgb;
+			}
+
+			if (hit_flash_amount > 0.0001) {
+				rgb = mix(rgb, hit_flash_rgb, clamp(hit_flash_amount, 0.0, 1.0));
 			}
 
 			if (occlusion_dither_enabled && v_modulate.a < 0.999) {

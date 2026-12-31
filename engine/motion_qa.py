@@ -21,7 +21,12 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .csg_voxel import CompiledCsgPart, resolve_part_world_transforms
+from .csg_voxel import (
+    CompiledCsgPart,
+    pack_voxel_keys_i64,
+    resolve_part_world_transforms,
+    unpack_voxel_keys_i64,
+)
 from .inverse_ref import (
     _erode4_2d,
     camera_basis_vs,
@@ -1718,6 +1723,639 @@ def render_changes_sheet(
 
 
 # ---------------------------------------------------------------------------
+# 6b. Bone + Multi-Part Limb Clearance QA (Pure NumPy, 0 SciPy)
+# ---------------------------------------------------------------------------
+
+
+def _part_world_voxel_keys(cp: CompiledCsgPart, canonical_dz: float) -> np.ndarray:
+    if not cp.occ.any():
+        return np.zeros((0,), dtype=np.int64)
+    cz, cy, cx = np.nonzero(cp.occ)
+    wyr = math.radians(float(cp.world_yaw_deg))
+    cw, sw = math.cos(wyr), math.sin(wyr)
+    lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+    ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+    lz = (cz.astype(np.float64) + 0.5 - cp.pivot_xyz[2]) * float(canonical_dz)
+    wx = cp.world_pos_vs[0] + cw * lx - sw * ly
+    wy = cp.world_pos_vs[1] + sw * lx + cw * ly
+    wz = cp.world_pos_vs[2] + lz
+    return pack_voxel_keys_i64(
+        np.floor(wx).astype(np.int64),
+        np.floor(wy).astype(np.int64),
+        np.floor(wz).astype(np.int64),
+    )
+
+
+def _filter_guard_sphere(
+    overlap_keys: np.ndarray,
+    guard_center_xyz: tuple[float, float, float] | None,
+    joint_guard_vox: float,
+    canonical_dz: float,
+) -> int:
+    if overlap_keys.size == 0:
+        return 0
+    if guard_center_xyz is None or joint_guard_vox <= 0.0:
+        return int(overlap_keys.size)
+    ix, iy, iz = unpack_voxel_keys_i64(overlap_keys)
+    gx, gy, gz = guard_center_xyz
+    dx = (ix.astype(np.float64) + 0.5) - gx
+    dy = (iy.astype(np.float64) + 0.5) - gy
+    dz = (iz.astype(np.float64) + 0.5) - (gz * canonical_dz)
+    r2 = float(joint_guard_vox) * float(joint_guard_vox)
+    return int(np.sum((dx * dx + dy * dy + dz * dz) > r2))
+
+
+def _effective_bone_parent(
+    bone: str,
+    bones_def: dict[str, Any],
+    occ_bones: set[str],
+) -> str | None:
+    if bone == "__static__":
+        return None
+    visited = {bone}
+    cur = bones_def.get(bone, {}).get("parent") if isinstance(bones_def.get(bone), dict) else None
+    while cur is not None:
+        cs = str(cur).strip()
+        if not cs or cs in visited:
+            break
+        visited.add(cs)
+        if cs in occ_bones:
+            return cs
+        bentry = bones_def.get(cs)
+        cur = bentry.get("parent") if isinstance(bentry, dict) else None
+    if "__static__" in occ_bones:
+        return "__static__"
+    return None
+
+
+def _effective_ancestors(
+    node: str,
+    eff_parent_map: dict[str, str | None],
+) -> list[str]:
+    chain = [node]
+    seen = {node}
+    cur = eff_parent_map.get(node)
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        chain.append(cur)
+        cur = eff_parent_map.get(cur)
+    return chain
+
+
+def _effective_lca(
+    a: str,
+    b: str,
+    eff_parent_map: dict[str, str | None],
+) -> str | None:
+    anc_a = set(_effective_ancestors(a, eff_parent_map))
+    for node in _effective_ancestors(b, eff_parent_map):
+        if node in anc_a:
+            return node
+    return None
+
+
+def _bone_pivot_world_at_frame(
+    bone_name: str,
+    bones_def: dict[str, Any],
+    rig_frames: list[dict[str, Any]],
+    frame_idx: int,
+) -> tuple[float, float, float] | None:
+    if not bone_name or bone_name == "__static__":
+        return None
+    if 0 <= frame_idx < len(rig_frames) and isinstance(rig_frames[frame_idx], dict):
+        bwp = rig_frames[frame_idx].get("bone_world_pos") or {}
+        if isinstance(bwp, dict) and bone_name in bwp:
+            pt = _parse_point3(bwp[bone_name])
+            if pt is not None:
+                return pt
+    bdef = bones_def.get(bone_name)
+    if isinstance(bdef, dict):
+        return _parse_point3(bdef.get("pivot"))
+    return None
+
+
+def _audit_limb_clearance_src(
+    src: _MotionSource,
+    *,
+    joint_guard_vox: float = 2.0,
+    fail_overlap_ratio: float = 0.08,
+    fail_min_vox: int = 4,
+    warn_near_contact_vox: int = 6,
+    max_frames: int = 8,
+) -> dict[str, Any]:
+    rep_frames = _sample_representative_frames(src.total_frames, max_samples=max(1, int(max_frames)))
+    if 0 not in rep_frames:
+        rep_frames = [0] + rep_frames
+    can_dz = max(1e-5, float(src.canonical_dz))
+    guard_r = max(0.0, float(joint_guard_vox))
+    min_fail_v = max(1, int(fail_min_vox))
+    fail_rat = max(0.0, float(fail_overlap_ratio))
+    warn_v = max(1, int(warn_near_contact_vox))
+
+    failures: list[dict[str, Any]] = []
+    warnings_out: list[dict[str, Any]] = []
+    diagnostics: list[dict[str, Any]] = []
+    checked_pairs = 0
+    max_ov_vox = 0
+    max_ov_ratio = 0.0
+
+    def _evaluate_pair(
+        scope: str,
+        pair_label: str,
+        is_anc_desc: bool,
+        ov_f0: int,
+        worst_ov: int,
+        worst_ratio: float,
+        worst_fi: int,
+        extra: dict[str, Any],
+    ) -> None:
+        nonlocal max_ov_vox, max_ov_ratio
+        eff_ov = worst_ov
+        if eff_ov > max_ov_vox:
+            max_ov_vox = eff_ov
+        if worst_ratio > max_ov_ratio:
+            max_ov_ratio = worst_ratio
+        if eff_ov >= min_fail_v and worst_ratio > fail_rat:
+            msg = (
+                f"{scope} clearance failure on {pair_label}: overlap={eff_ov} vox "
+                f"(ratio={worst_ratio:.3f} > {fail_rat:.3f}) at frame {worst_fi}."
+            )
+            entry = {
+                "scope": scope,
+                "pair": pair_label,
+                "overlap_vox": int(eff_ov),
+                "overlap_ratio": round(float(worst_ratio), 4),
+                "rest_overlap_vox": int(ov_f0),
+                "ancestor_descendant": bool(is_anc_desc),
+                "frame_idx": int(worst_fi),
+                **extra,
+            }
+            failures.append(entry)
+            diagnostics.append(
+                _make_diag("LIMB_SELF_INTERSECTION", msg, severity="error", **entry)
+            )
+        elif eff_ov >= warn_v:
+            msg = (
+                f"{scope} tight clearance on {pair_label}: overlap={eff_ov} vox "
+                f"(ratio={worst_ratio:.3f}) at frame {worst_fi}."
+            )
+            entry = {
+                "scope": scope,
+                "pair": pair_label,
+                "overlap_vox": int(eff_ov),
+                "overlap_ratio": round(float(worst_ratio), 4),
+                "rest_overlap_vox": int(ov_f0),
+                "ancestor_descendant": bool(is_anc_desc),
+                "frame_idx": int(worst_fi),
+                **extra,
+            }
+            warnings_out.append(entry)
+            diagnostics.append(
+                _make_diag("LIMB_TIGHT_CLEARANCE", msg, severity="warning", **entry)
+            )
+
+    # 1. Multi-part pairs (bundles + .vsvox)
+    parts_f0 = src.parts_at(0)
+    if len(parts_f0) > 1:
+        part_parent_map: dict[str, str | None] = {
+            cp.part_id: (parts_f0[cp.parent_idx].part_id if 0 <= cp.parent_idx < len(parts_f0) else None)
+            for cp in parts_f0
+        }
+        part_keys_by_fi: dict[int, dict[str, np.ndarray]] = {}
+        for fi in rep_frames:
+            pts_f = src.parts_at(fi)
+            part_keys_by_fi[fi] = {
+                cp.part_id: _part_world_voxel_keys(cp, can_dz) for cp in pts_f if cp.occ.any()
+            }
+        part_ids = [cp.part_id for cp in parts_f0]
+        for i in range(len(part_ids)):
+            for j in range(i + 1, len(part_ids)):
+                pa, pb = part_ids[i], part_ids[j]
+                lca = _effective_lca(pa, pb, part_parent_map)
+                is_anc = lca in (pa, pb)
+                child_part = pb if lca == pa else (pa if lca == pb else None)
+                is_direct_pc = bool(
+                    is_anc and child_part is not None and part_parent_map.get(child_part) == lca
+                )
+                # Baseline rest overlap (frame 0)
+                ka0 = part_keys_by_fi[0].get(pa)
+                kb0 = part_keys_by_fi[0].get(pb)
+                ov_f0 = int(np.intersect1d(ka0, kb0, assume_unique=True).size) if (ka0 is not None and kb0 is not None and ka0.size and kb0.size) else 0
+                worst_ov = 0
+                worst_ratio = 0.0
+                worst_fi = 0
+                any_checked = False
+                for fi in rep_frames:
+                    ka = part_keys_by_fi[fi].get(pa)
+                    kb = part_keys_by_fi[fi].get(pb)
+                    if ka is None or kb is None or ka.size == 0 or kb.size == 0:
+                        continue
+                    any_checked = True
+                    inter = np.intersect1d(ka, kb, assume_unique=True)
+                    ov_raw = int(inter.size)
+                    if is_anc:
+                        eff_ov = max(0, ov_raw - ov_f0)
+                    else:
+                        guard_c: tuple[float, float, float] | None = None
+                        if lca is not None:
+                            cp_lca = next((c for c in src.parts_at(fi) if c.part_id == lca), None)
+                            if cp_lca is not None:
+                                guard_c = (
+                                    float(cp_lca.world_pos_vs[0]),
+                                    float(cp_lca.world_pos_vs[1]),
+                                    float(cp_lca.world_pos_vs[2]) / can_dz,
+                                )
+                        eff_ov = _filter_guard_sphere(inter, guard_c, guard_r, can_dz)
+                    denom = max(
+                        1,
+                        (int(ka.size) + int(kb.size) - ov_raw)
+                        if is_direct_pc
+                        else min(int(ka.size), int(kb.size)),
+                    )
+                    rat = float(eff_ov) / float(denom)
+                    if eff_ov > worst_ov or (eff_ov == worst_ov and rat > worst_ratio):
+                        worst_ov = eff_ov
+                        worst_ratio = rat
+                        worst_fi = fi
+                if any_checked:
+                    checked_pairs += 1
+                    _evaluate_pair(
+                        "part",
+                        f"{pa}<->{pb}",
+                        is_anc,
+                        ov_f0,
+                        worst_ov,
+                        worst_ratio,
+                        worst_fi,
+                        {"part_a": pa, "part_b": pb},
+                    )
+
+    # 2. Intra-part multi-bone pairs (compiled bundles via bundle["bone_voxel_keys_by_frame"])
+    bone_keys_all = src.bundle.get("bone_voxel_keys_by_frame") if isinstance(src.bundle, dict) else None
+    if isinstance(bone_keys_all, list) and bone_keys_all:
+        # Union of occupied bone names per part across sampled frames so bridge bones collapse consistently
+        part_occ_bones: dict[str, set[str]] = {}
+        for fi in rep_frames:
+            idx_f = fi if fi < len(bone_keys_all) else 0
+            fmap = bone_keys_all[idx_f]
+            if not isinstance(fmap, dict):
+                continue
+            for pid, bmap in fmap.items():
+                if not isinstance(bmap, dict):
+                    continue
+                bset = part_occ_bones.setdefault(str(pid), set())
+                for bn, keys in bmap.items():
+                    if keys is not None and len(keys) > 0:
+                        bset.add(str(bn))
+
+        bones_def = src.bones or {}
+        for pid, occ_bset in sorted(part_occ_bones.items()):
+            bnames = sorted(occ_bset)
+            if len(bnames) < 2:
+                continue
+            eff_parent_map = {bn: _effective_bone_parent(bn, bones_def, occ_bset) for bn in bnames}
+            f0_map = bone_keys_all[0].get(pid, {}) if isinstance(bone_keys_all[0], dict) else {}
+
+            for i in range(len(bnames)):
+                for j in range(i + 1, len(bnames)):
+                    ba, bb = bnames[i], bnames[j]
+                    lca = _effective_lca(ba, bb, eff_parent_map)
+                    is_anc = lca in (ba, bb)
+                    child_bone = bb if lca == ba else (ba if lca == bb else None)
+                    parent_bone = lca if is_anc else None
+                    is_direct_pc = bool(
+                        is_anc and child_bone is not None and eff_parent_map.get(child_bone) == parent_bone
+                    )
+                    ka0 = f0_map.get(ba)
+                    kb0 = f0_map.get(bb)
+                    if ka0 is not None and kb0 is not None and len(ka0) and len(kb0):
+                        ov0_arr = np.intersect1d(
+                            np.asarray(ka0, dtype=np.int64),
+                            np.asarray(kb0, dtype=np.int64),
+                            assume_unique=True,
+                        )
+                    else:
+                        ov0_arr = np.zeros((0,), dtype=np.int64)
+                    ov_f0 = int(ov0_arr.size)
+                    ov_f0_eff = (
+                        _filter_guard_sphere(
+                            ov0_arr,
+                            _bone_pivot_world_at_frame(child_bone, bones_def, src.rig_frames, 0)
+                            if child_bone is not None
+                            else None,
+                            guard_r,
+                            can_dz,
+                        )
+                        if is_direct_pc
+                        else ov_f0
+                    )
+                    worst_ov = 0
+                    worst_ratio = 0.0
+                    worst_fi = 0
+                    any_checked = False
+                    for fi in rep_frames:
+                        idx_f = fi if fi < len(bone_keys_all) else 0
+                        fmap = bone_keys_all[idx_f]
+                        bmap = fmap.get(pid, {}) if isinstance(fmap, dict) else {}
+                        ka = bmap.get(ba)
+                        kb = bmap.get(bb)
+                        if ka is None or kb is None or len(ka) == 0 or len(kb) == 0:
+                            continue
+                        any_checked = True
+                        ka_a = np.asarray(ka, dtype=np.int64)
+                        kb_a = np.asarray(kb, dtype=np.int64)
+                        inter = np.intersect1d(ka_a, kb_a, assume_unique=True)
+                        ov_raw = int(inter.size)
+                        if is_direct_pc and child_bone is not None:
+                            guard_c = _bone_pivot_world_at_frame(child_bone, bones_def, src.rig_frames, fi)
+                            ov_g = _filter_guard_sphere(inter, guard_c, guard_r, can_dz)
+                            eff_ov = max(0, ov_g - ov_f0_eff)
+                        elif is_anc:
+                            eff_ov = max(0, ov_raw - ov_f0)
+                        else:
+                            guard_c = (
+                                _bone_pivot_world_at_frame(lca, bones_def, src.rig_frames, fi)
+                                if lca is not None
+                                else None
+                            )
+                            eff_ov = _filter_guard_sphere(inter, guard_c, guard_r, can_dz)
+                        denom = max(
+                            1,
+                            (int(ka_a.size) + int(kb_a.size) - ov_raw)
+                            if is_direct_pc
+                            else min(int(ka_a.size), int(kb_a.size)),
+                        )
+                        rat = float(eff_ov) / float(denom)
+                        if eff_ov > worst_ov or (eff_ov == worst_ov and rat > worst_ratio):
+                            worst_ov = eff_ov
+                            worst_ratio = rat
+                            worst_fi = fi
+                    if any_checked:
+                        checked_pairs += 1
+                        _evaluate_pair(
+                            "bone",
+                            f"{pid}:{ba}<->{bb}",
+                            is_anc,
+                            ov_f0,
+                            worst_ov,
+                            worst_ratio,
+                            worst_fi,
+                            {"part_id": pid, "bone_a": ba, "bone_b": bb, "lca": lca},
+                        )
+
+    return _json_safe(
+        {
+            "ok": len(failures) == 0,
+            "checked_pairs": checked_pairs,
+            "checked_frames": len(rep_frames),
+            "max_overlap_vox": int(max_ov_vox),
+            "max_overlap_ratio": round(float(max_ov_ratio), 4),
+            "failures": failures,
+            "warnings": warnings_out,
+            "diagnostics": diagnostics,
+        }
+    )
+
+
+def audit_limb_clearance(
+    source_or_bundle: Any,
+    *,
+    joint_guard_vox: float = 2.0,
+    fail_overlap_ratio: float = 0.08,
+    fail_min_vox: int = 4,
+    warn_near_contact_vox: int = 6,
+    max_frames: int = 8,
+) -> dict[str, Any]:
+    """Audit multi-part and intra-part multi-bone voxel overlap for limb self-intersection (pure NumPy)."""
+    src = _MotionSource(source_or_bundle)
+    return _audit_limb_clearance_src(
+        src,
+        joint_guard_vox=joint_guard_vox,
+        fail_overlap_ratio=fail_overlap_ratio,
+        fail_min_vox=fail_min_vox,
+        warn_near_contact_vox=warn_near_contact_vox,
+        max_frames=max_frames,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6c. 5-View Axis-Only Orientation Review Sheet (ZERO "Front"/"Back" Labels)
+# ---------------------------------------------------------------------------
+
+_ORIENTATION_VIEWS: tuple[tuple[float, float], ...] = (
+    (90.0, 0.0),
+    (270.0, 0.0),
+    (0.0, 0.0),
+    (180.0, 0.0),
+    (0.0, 90.0),
+)
+
+_DISCRIMINATION_RULES: dict[str, list[str]] = {
+    "humanoid": [
+        "Locate visor/face/eyes, chest plate, and forward-pointing toes or weapon muzzle.",
+        "Note which camera axis (+X, -X, +Y, -Y) looks straight onto the face.",
+    ],
+    "vehicle": [
+        "Locate cockpit/headlights/sloped glacis armor/gun barrel vs. rear exhaust or engine deck.",
+        "Note which camera axis (+X, -X, +Y, -Y) looks straight onto the nose/bow.",
+    ],
+    "weapon": [
+        "Locate the muzzle/emitter tip vs. stock/grip/rear receiver.",
+        "Note which camera axis (+X, -X, +Y, -Y) looks down the barrel tip.",
+    ],
+    "building": [
+        "Locate main doorway/bay entrance, facade signage, or sloped ramp vs. blank back wall.",
+        "Note which camera axis (+X, -X, +Y, -Y) faces the entrance.",
+    ],
+    "any": [
+        "Identify the primary forward feature (face, headlights, muzzle, entrance, or directional emblem).",
+        "Match the observed forward axis (+Y, -Y, +X, -X) to axis_fix_table for --axis-convention.",
+    ],
+}
+
+_AXIS_FIX_TABLE: dict[str, dict[str, str]] = {
+    "gltf_y_up": {
+        "+Y": "gltf_y_up_pos_z",
+        "-Y": "gltf_y_up_rot180",
+        "+X": "gltf_y_up_pos_x",
+        "-X": "gltf_y_up_neg_x",
+    },
+    "z_up": {
+        "+Y": "z_up_pos_y",
+        "-Y": "z_up_rot180",
+        "+X": "z_up_pos_x",
+        "-X": "z_up_neg_x",
+    },
+}
+
+
+def _axis_label_from_vec(vec: np.ndarray) -> str:
+    idx = int(np.argmax(np.abs(vec)))
+    sign = "+" if float(vec[idx]) >= 0.0 else "-"
+    return f"{sign}{('X', 'Y', 'Z')[idx]}"
+
+
+def _draw_axis_triad(
+    draw: ImageDraw.ImageDraw,
+    cb: dict[str, Any],
+    origin_xy: tuple[float, float],
+    arm_len: float = 16.0,
+) -> None:
+    ox, oy = origin_xy
+    right = cb["right"]
+    up = cb["up"]
+    axes = (
+        ("+X", np.array([1.0, 0.0, 0.0], dtype=np.float64), (255, 76, 76)),
+        ("+Y", np.array([0.0, 1.0, 0.0], dtype=np.float64), (72, 235, 102)),
+        ("+Z", np.array([0.0, 0.0, 1.0], dtype=np.float64), (82, 152, 255)),
+    )
+    for lbl, vec, col in axes:
+        dx = float(np.dot(vec, right)) * arm_len
+        dy = float(-np.dot(vec, up)) * arm_len
+        ex, ey = ox + dx, oy + dy
+        draw.line([(ox, oy), (ex, ey)], fill=col, width=2)
+        draw.text((ex + (2 if dx >= 0 else -12), ey - 5), lbl, fill=col)
+
+
+def render_orientation_review_sheet(
+    source_or_bundle: Any,
+    out_dir: str | Path,
+    *,
+    asset_id: str | None = None,
+    category: str = "any",
+    current_axis_convention: str | None = None,
+) -> dict[str, Any]:
+    """Render a 5-view orthographic axis-only review sheet with projected RGB triads & centered headlamp lighting.
+
+    Accepts a `.vsvox` path, a compiled CSG/PLY bundle dict, OR a `list[CompiledCsgPart]`.
+    Never prints `"Front"` or `"Back"` anywhere on the rendered image.
+    """
+    if isinstance(source_or_bundle, (list, tuple)) and (
+        len(source_or_bundle) == 0 or isinstance(source_or_bundle[0], CompiledCsgPart)
+    ):
+        parts = list(source_or_bundle)
+        can_dz = 1.0
+        eff_aid = _safe_name(asset_id or "asset", default="asset")
+    else:
+        src = _MotionSource(source_or_bundle)
+        parts = src.parts_f0
+        can_dz = float(src.canonical_dz)
+        eff_aid = _safe_name(asset_id or src.asset_id, default="asset")
+
+    out_p = Path(out_dir).expanduser().resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    cat_key = str(category or "any").strip().lower()
+    if cat_key not in _DISCRIMINATION_RULES:
+        cat_key = "any"
+
+    pts_w = _parts_world_bounds_points(parts, can_dz)
+    if pts_w.shape[0] > 0:
+        bmin = [round(float(v), 3) for v in pts_w.min(axis=0)]
+        bmax = [round(float(v), 3) for v in pts_w.max(axis=0)]
+        cam_c = pts_w.mean(axis=0)
+        pts_centered = pts_w - cam_c[None, :]
+    else:
+        bmin = [0.0, 0.0, 0.0]
+        bmax = [0.0, 0.0, 0.0]
+        cam_c = np.zeros(3, dtype=np.float64)
+        pts_centered = np.zeros((0, 3), dtype=np.float64)
+
+    cam_center_tuple = (float(cam_c[0]), float(cam_c[1]), float(cam_c[2]))
+    sc = 4
+    panels: list[tuple[str, Image.Image]] = []
+    views_meta: list[dict[str, Any]] = []
+
+    for yaw, elev in _ORIENTATION_VIEWS:
+        cb = camera_basis_vs(yaw, elev)
+        cam_ax = _axis_label_from_vec(cb["to_cam"])
+        right_ax = _axis_label_from_vec(cb["right"])
+        up_ax = _axis_label_from_vec(cb["up"])
+        caption = f"Cam on {cam_ax} | Right = {right_ax} | Up = {up_ax}"
+
+        sun_raw = 0.60 * cb["to_cam"] + 0.35 * cb["up"] + 0.25 * cb["right"]
+        sun_len = float(np.linalg.norm(sun_raw))
+        sun_dir_w = (sun_raw / sun_len) if sun_len > 1e-6 else np.array([0.42, 0.48, 0.77], dtype=np.float64)
+
+        hw, cxy = _compute_canvas_for_points(pts_centered, yaw, elev, pad=6, min_size=24)
+        dda = render_parts_orthographic_dda(
+            parts,
+            canvas_hw=hw,
+            yaw_deg=yaw,
+            elev_deg=elev,
+            canonical_dz=can_dz,
+            cam_center_vs=cam_center_tuple,
+            screen_center_xy=cxy,
+            sun_dir_w=sun_dir_w,
+            shaded=True,
+        )
+        fg = dda["alpha"]
+        opaque_px = int(fg.sum())
+        rgb = np.full((hw[0], hw[1], 3), 20, dtype=np.uint8)
+        rgb[fg] = dda["rgba"][fg, :3]
+        p_im = Image.fromarray(rgb, mode="RGB").resize((hw[1] * sc, hw[0] * sc), Image.Resampling.NEAREST)
+        p_draw = ImageDraw.Draw(p_im)
+        _draw_axis_triad(p_draw, cb, (28.0, float(p_im.height - 28)), arm_len=16.0)
+        panels.append((caption, p_im))
+        views_meta.append(
+            {
+                "yaw_deg": float(yaw),
+                "elev_deg": float(elev),
+                "cam_axis": cam_ax,
+                "right_axis": right_ax,
+                "up_axis": up_ax,
+                "caption": caption,
+                "opaque_px": opaque_px,
+            }
+        )
+
+    pad_x, hdr_h, title_h, min_col_w = 12, 20, 24, 210
+    col_widths = [max(min_col_w, im.width) for _, im in panels]
+    total_w = pad_x + sum(cw + pad_x for cw in col_widths)
+    max_h = max((im.height for _, im in panels), default=64)
+    total_h = title_h + hdr_h + max_h + pad_x
+
+    sheet = Image.new("RGB", (total_w, total_h), (12, 15, 20))
+    sd = ImageDraw.Draw(sheet)
+    conv_txt = f" | preset={current_axis_convention}" if current_axis_convention else ""
+    sd.text(
+        (pad_x, 6),
+        f"{eff_aid} axis review (category={cat_key}, target_heading=+Y){conv_txt}",
+        fill=(225, 236, 248),
+    )
+
+    x_cur = pad_x
+    for (caption, im), cw in zip(panels, col_widths):
+        sd.text((x_cur, title_h + 3), caption, fill=(210, 224, 238))
+        px_off = x_cur + (cw - im.width) // 2
+        py_off = title_h + hdr_h + (max_h - im.height) // 2
+        sheet.paste(im, (px_off, py_off))
+        x_cur += cw + pad_x
+
+    png_path = out_p / f"{eff_aid}_orientation_review.png"
+    json_path = out_p / f"{eff_aid}_orientation_review.json"
+    _atomic_save_png(png_path, sheet)
+
+    payload: dict[str, Any] = _json_safe(
+        {
+            "asset_id": eff_aid,
+            "canonical_voxel_front": "+Y",
+            "canonical_2d_heading": "+X (exported 2D stacks rotate voxel +Y axis to heading +X)",
+            "studio_bounds_min": bmin,
+            "studio_bounds_max": bmax,
+            "category": cat_key,
+            "discrimination_rules": list(_DISCRIMINATION_RULES[cat_key]),
+            "current_axis_convention": current_axis_convention,
+            "views": views_meta,
+            "axis_fix_table": _AXIS_FIX_TABLE,
+            "sheet_path": str(png_path),
+            "json_path": str(json_path),
+        }
+    )
+    _atomic_write_json(json_path, payload)
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # 7. Unified Motion QA Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1833,6 +2471,15 @@ def run_motion_qa_bundle(
             diagnostics.append(d)
             warnings.append(str(d.get("message", "")))
 
+    strict_review = bool(isinstance(src.review, dict) and src.review.get("strict", False))
+    clearance_res = _audit_limb_clearance_src(src)
+    for d in clearance_res.get("diagnostics") or []:
+        d_fwd = dict(d)
+        if not strict_review and d_fwd.get("severity") == "error":
+            d_fwd["severity"] = "warning"
+        diagnostics.append(d_fwd)
+        warnings.append(str(d_fwd.get("message", "")))
+
     arcs_res: dict[str, Any] | None = None
     focus_res: dict[str, Any] | None = None
     changes_res: dict[str, Any] | None = None
@@ -1871,6 +2518,7 @@ def run_motion_qa_bundle(
             "ground_speed": ground_speed,
             "boil": boil,
             "keep_audit": keep_audit,
+            "clearance": clearance_res,
             "arcs": arcs_res,
             "focus": focus_res,
             "changes": changes_res,

@@ -104,7 +104,10 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
 - `reveal_fow_circle(world_xy: Vector2, radius_vox: float, visible_val: int = 255) -> void`
 - `decay_fow_visible_to_explored(explored_val: int = 128) -> void`
 - `get_fow_state(world_xy: Vector2) -> int` — `0` unexplored, `128` explored, `255` visible.
-- `stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void`
+- `stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75, skip_flooded: bool = false) -> void` — default behavior unchanged (`G29-CPU` compatible); set `skip_flooded = true` to avoid writing on flooded cells.
+- `stamp_scorch_mark(world_xy: Vector2, radius_vox: float = 10.0, strength: float = 0.75) -> bool` (`v1.6.7`) — dry-only ground scorch written directly into existing `_scorch_buf`/`_scorch_tex` (`+0 B` VRAM, `249,418 B`), nearest-dry-vertex fallback for small radii (`r < 5.66` on `cs=8.0`), synchronous upload, survives `carve_crater`.
+- `clear_scorch_marks() -> void` (`v1.6.7`)
+- `_compute_visible_local_rect()` (`v1.6.7`) widens culling margin to `maxf(ps * 4.0, 24.0)` to prevent Frame-1 viewport-edge clipping under `Camera2D.offset` trauma kicks.
 - `stamp_tread_segment(from_xy: Vector2, to_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void`
 - `clear_tread_marks() -> void`
 - `flush_tactical_textures() -> void` — uploads dirty `fow_tex` and `tread_tex` buffers to the GPU.
@@ -237,6 +240,11 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
   - **Follow-through, `Actuator2D` & collapse:** `set_part_follow_through(part_id, freq = 4.5, damp = 0.55, max_lag_deg = 22.0)`, `set_part_actuator(part_id, target_01, delta_xyz = ZERO, delta_yaw_deg = 0.0, freq = 2.5, damp = 0.85)`, `step_actuators(dt)`, and `trigger_building_collapse(duration_sec = 0.85, lateral_shift_px = 5.0, terrain_node = null)` (vertical compression, lateral slip, ground dust, optional blast shockwave).
   - **Clip driver, auto-discovery & live wrappers:** `set_external_clip_driver(enabled)` / `is_external_clip_driver()` (guards `_clip_time += delta` against double-stepping), `find_part_id_by_motion(motion_mode)` (matches `"turret"`/`"sweep"`/`"scan_pause"`), `step_chassis(...)`, `step_turret(...)`, `fire_turret_with_recoil(...)`, `step_distance_gait(...)`, `step_walker(...)`, `step_fixed_wing(...)`, `step_rotor_blur(...)`, `step_hover_float(...)`, `step_chain(...)`, `step_ballistic_hop(...)`, `step_organic_wave(...)`, `step_orbit_path(...)`, `step_signal_beacon(...)` (stack-apex fallback when socket absent), and `trigger_hit_impact(...)`.
   - **Pixel FX (`_fx_rid`):** `set_rotor_blur_visual(blur_alpha, angle_rad, radius_px, local_offset_px, blade_count = 2)`, `emit_signal_pulse(local_offset_px, dir_yaw_rad, max_radius_px, color, ...)`, and `emit_contrail_dot(local_offset_px, color, ...)` (`clear_fx()` resets all).
+- **`v1.6.7` Declarative `vsvfx/1` Player, Dual-Layer `_fx_under_rid` & Hit-Flash / Hitstop:**
+  - `play_vfx_tree(spec_or_preset: Variant, origin_or_socket: Variant = "", terrain_node: Node = null, camera_rig: Node = null, yaw_rad: float = 0.0, light_callback: Callable = Callable(), world_pos_override: Variant = null, apply_self_game_feel: bool = true) -> Dictionary` — validates/compiles via `SpriteStackVfx2D`, fires `start_s == 0.0` triggers synchronously (`shockwave`, dry `decal_scorch` via `stamp_scorch_mark()`, `light_pulse`, `game_feel`, `camera_rig.add_trauma_kick()`), suppresses visual FX/lights/scorch under `FoW < 2`, and uses unit-local delta `(terrain.world_to_canvas_pos(Vector3(w.x, w.y, surf_z)) - terrain.world_to_canvas_pos(_unit_world_pos)) / ps` for airborne ground projection.
+  - **6-tier depth stack (`_fx_under_rid` vs `_fx_rid`):** `terrain (-2) < reflection (-1) < shadow (-1) < _fx_under_rid (under_z, draw_index = 100) < unit (+0) < _fx_rid (+1)`. `under_z` is `(-1 - z_index)` when batched under `_external_outline_parent_rid`, else `-1` (`z_as_relative_to_parent = true`).
+  - **Dual-shader Hit-Flash & Local Hitstop:** `trigger_hit_flash(duration_sec = 0.08, color = Color(1.0, 0.97, 0.90, 1.0))`, `get_hit_flash_amount() -> float`, `trigger_hitstop(duration_sec = 0.045)`, `is_in_hitstop() -> bool`, and `step_fx_and_hit_state(delta: float)` (called from `_process()` and `Game2DController.step_simulation()` under `if step_wakes:`). Writes `hit_flash_amount`/`hit_flash_rgb` via `_sync_hit_flash_uniforms()` exclusively to per-part `fast_material` & `material` (never shared outline/shadow/reflection), hashes `(_hit_flash_amount > 0.0001)` + `ceili(_hit_flash_amount * 1000.0)` in `_compute_pose_sig()`, and pre-steps `_deform_spring`/`_ripple_elapsed` by `0.025 s` before freezing when `hitstop_sec > 0.0`. Both shaders inject hit-flash after unified lighting and before X-Ray / FoW / alpha tags.
+  - `get_active_vfx_count() -> int` (`get_active_fx_count()` sums specks, VFX instances, and active rotor blur).
 
 ### `v1.6.2` Pitfalls & Negative Controls (`G1–G3`)
 
@@ -316,9 +324,22 @@ Bundled in `addons/sprite_stack_2d/` by `cli.py install-sdk` and `export_asset_b
 
 ---
 
-## 6. `Game2DController` (`template_2d/Game2DController.gd`, `extends Node2D`)
+## 6. `SpriteStackVfx2D` (`SpriteStackVfx2D.gd`, `extends RefCounted`, `v1.6.7`)
 
-Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. Loads SDK scripts dynamically from `["res://addons/sprite_stack_2d", "res://sprite_stack_2d", "res://"]` with zero SDK `class_name` annotations.
+Pure-GDScript, zero-`res://`, zero-VRAM (`vram_bytes == 0`, `extra_dc == 0`) declarative pixel VFX compiler & envelope evaluator (`VFX_SCHEMA = "vsvfx/1"`, no internal global self-reference so `tileset_exporter.py` `class_name` stripping stays parse-clean):
+
+- **Deterministic RNG:** 16-bit split `_mul32(a, b)` with `& 0xFFFFFFFF` masking (`mulberry32` bit-exact with Python `engine/vfx_tree.py` and JS `runtime/sprite_stack_runtime.js`).
+- **Palette Locking:** embeds all 6 `BUILTIN_PALETTES` (**`144`** hex stops) + Ottosson Oklab nearest-color ramp snapping (`palette_colors` overrides `BUILTIN_PALETTES[palette_id]`; unknown `palette_id` sets `degraded = true`, `palette_locked = false` + `schema_notes`).
+- **Closed Budgets & Presets:** `MAX_NODES = 16`, `MAX_SPECKS_PER_NODE = 48`, `MAX_TOTAL_PEAK_SPECKS = 192`, `MAX_DURATION_S = 10.0`, `MAX_HIT_FLASH_S = 0.4`, `MAX_HITSTOP_S = 0.15`, `MAX_CAMERA_KICK_PX = 12.0`, `MAX_CAMERA_KICK_S = 0.5`; 6 presets (`cannon_muzzle`, `artillery_explosion`, `armor_hit_spark`, `emp_pulse`, `water_impact` without `decal_scorch`, `building_collapse_dust`).
+- **Public API:** `validate_and_compile(spec_or_preset: Variant) -> Dictionary`, `eval_envelope(env: Dictionary, t: float) -> Dictionary`, NaN/Inf/`dt=0`/`dt=100` guarded; fires `start_s == 0.0` triggers synchronously on spawn.
+
+---
+
+## 7. `Game2DCameraRig` & `Game2DController` (`template_2d/`, `extends Node2D`)
+
+Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. Loads SDK scripts dynamically from `["res://addons/sprite_stack_2d", "res://sprite_stack_2d", "res://"]` with zero SDK `class_name` annotations and exact `5` dry units at default boot.
+
+- **`Game2DCameraRig.gd` (`v1.6.7`):** `process_priority = -1`; `add_trauma_kick(dir_screen: Vector2, amplitude_px: float = 3.0, duration_sec: float = 0.16)`, `clear_trauma_kick()`, `step_trauma(delta: float)` snaps `Camera2D.offset` to integer `pixel_scale` multiples, refreshes `force_update_scroll()` + `terrain._update_draw_rect(true)` on offset change, and never mutates `center_vs`.
 
 - **Constants:** `MAP_NAMES` (`skirmish_valley`, `urban_ruins`, `arctic_ridge`, `archipelago_straits`, `desert_canyon`), `DEFAULT_MAP_NAME` (`"skirmish_valley"`), `SWARM_KEY_TREES` (`"pine_tree"`), `TREE_COUNT` (`24`), `TREE_SWARM_FLAGS` (`2`), `TREE_SWARM_FLAGS_FLEX` (`6`, `TREE_SWARM_FLAGS | 4`), `RENDER_MODE_SINGLE_QUAD_FAST` (`1`), `TANK_MOVE_SPEED` (`42.0`), `TROOPER_MOVE_SPEED` (`28.0`), `TANK_FOW_RADIUS` (`160.0`), `TROOPER_FOW_RADIUS` (`115.0`), `TANK_RANGE_VOX` (`140.0`), `TROOPER_RANGE_VOX` (`82.0`), `MAX_TRANSIENT_LIGHTS` (`16`), `MUZZLE_FLASH_SEC` (`0.16`), `EXPLOSION_FLASH_SEC` (`0.55`).
 - **Exported properties:** `initial_map_name` (`DEFAULT_MAP_NAME`), `quicksave_path` (`"user://game2d_quicksave.vst2d.json"`), `start_with_fow` (`true`), `start_with_xray` (`true`).
@@ -334,14 +355,19 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
   - `spawn_rotor_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` / `despawn_rotor_demo_craft() -> void` / `set_rotor_demo_enabled(enabled: bool) -> void` — opt-in hovering rotorcraft kept separate from the `5` default dry-land units (`[H] Rotor Hover` / `KEY_H`), orbiting with downwash, `step_rotor_blur()` Nothke disc, and periodic dry-land dust rings.
   - `spawn_fixed_wing_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` / `despawn_fixed_wing_demo_craft() -> void` / `set_beacon_jet_demo_enabled(enabled: bool) -> void` — `v1.6.6` opt-in `[B] Beacon/Jet` (`KEY_B`): pulses directional radio arcs from `tank_0`'s stack apex and flies an orbiting `FixedWingBody2D` jet with `@socket`-synced contrails (kept outside `_units` so default boot stays exact `5` dry units; cleared on `load_map()`, same-map `quickload()`, and `_exit_tree()`).
   - `v1.6.6` live unit wiring: dry `tank_0`/`tank_1` run `+X`-basis `step_chassis()`, aligned `TurretController2D` (`reset(0.0, heading_rad)`), 80% gyro `"grizzly-turret"`, and recoil on `fire_artillery_at()`; `trooper_0..2` run zero-slip `step_distance_gait()` (`_external_clip_driver`) and temporary dry-grass `register_brush_parting_source()` when foliage wind is active.
-  - `spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` — spawns/respawns `patrol_0` on water with buoyancy, reflections, and turning wakes; `tank_1` is flagged `"amphibious": true`.
+  - `spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` — spawns/respawns `patrol_0` on water with buoyancy, reflections, and turning wakes (`entry["prev_speed"] = 0.0` seeded for JSON-safe readback); `tank_1` is flagged `"amphibious": true`.
+  - `v1.6.7` `[K] VFX` (`KEY_K` + HUD button) cycles `VFX_PRESET_CYCLE` on the primary selected unit; `fire_artillery_at()` routes muzzle & explosion through `play_vfx_tree()` (`apply_self_game_feel = false`, `carve_crater(..., emit_shockwave = false)`, `emit_shockwave_ring` fallback); `load_map()`, `quickload()`, and `_exit_tree()` call `clear_fx()` and `clear_trauma_kick()`.
+  - **`v1.6.7` Agent Playtest Contract (`vsplaytest/1`):**
+    - `get_test_state() -> Dictionary` — recursive JSON-primitive-only snapshot (`[x, y]`, finite floats/ints/bools/strings, zero `Vector2`/`Color`/`Node`/`NaN`/`Inf`; e.g., `entry["hit_flash"]` / `units[i].hit_flash`, `units[i].speed` from `prev_speed`).
+    - `apply_test_state(requested: Dictionary) -> Dictionary` — idempotent setup (`map_name`, `flags`, `select_ids`, `units`, `move_order`, `fire_at`, `play_vfx`, `step_dt`, `steps`) returning `{ok, applied, warnings, degraded_vfx, state}`.
+    - `run_playtest_scenario(scenario: Dictionary) -> Dictionary` — runs `setup -> initial = get_test_state() -> actions + steps -> final = get_test_state()`, supports `dict.key`, `array.idx`, and `units.<unit_id>.<field>` paths (primitive `eq`, numeric `gt/gte/lt/lte/delta_*`, `reason: "missing_path"` on missing/non-numeric), and enforces strict verdict precedence **`fail > needs_review > pass`**.
   - `quicksave(path: String = "") -> Dictionary`
   - `quickload(path: String = "") -> Dictionary` — updates active map name, syncs HUD selector, syncs foliage wind state, and respawns trees on dry cells when `reloaded_map` is `true`.
   - `get_state_summary() -> Dictionary` — includes `foliage_wind_enabled` and `rotor_demo_active`.
 
 ---
 
-## 7. Lessons (Failure -> Guard -> Gate)
+## 8. Lessons (Failure -> Guard -> Gate)
 
 | Failure Mode | Guard | Gate |
 | :--- | :--- | :--- |
@@ -358,10 +384,16 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
 | `auto_animate` double-steps `DistanceGait2D` / mismatched stride | Set `_external_clip_driver = true` and compute `stride_vox = ground_speed * clip_dur` from Path A `metadata.json` | `G32-CPU` |
 | Turret recoil fails when muzzle socket lives on descendant gun part | Auto-discover turret via `find_part_id_by_motion("turret")` and resolve descendant muzzle sockets (apex fallback for beacons) | `G32-CPU` |
 | Standalone `altitude_vox` double-lifts on terrain or clips in SubViewport | `get_standalone_altitude_lift_px()` returns `0.0` when terrain-bound; apply `-lift_px` to `_outline_sprite` / `_stack_root_rid` / `SpriteStackBatch2D` `st_rid` | `G32-VK` |
+| Naive GDScript 64-bit `mulberry32` diverges from Python/JS & overflows `INT64_MAX` | 16-bit split `_mul32(a, b)` + `& 0xFFFFFFFF` masking after every op (`14/14` golden vectors) | `G33-CPU-V167` |
+| `hit_flash` placed before point lights or frozen by `roundi(0.004 * 100) == 0` / `auto_animate = false` | Inject after unified lighting & before X-Ray/FoW in both shaders; `_sync_hit_flash_uniforms()` per-part only; `ceili(_hit_flash_amount * 1000.0)` in `_compute_pose_sig()`; `step_fx_and_hit_state()` called from `_process()` & `step_simulation()` | `G33-CPU-V167` / `G33-VK-V167` |
+| Standalone `_ReflectionGroup` overwrites `_fx_under_rid` (`692–835 px`) or airborne ground FX mis-project | `under_z = (-1 - z_index)` if batched else `-1` + `canvas_item_set_draw_index(_fx_under_rid, 100)`; unit-local `(w_cp - unit_cp) / ps`; suppress when `FoW < 2` | `G33-VK-V167` |
+| Unconditional `!is_flooded()` in `stamp_tread_mark()` breaks `G29-CPU` or `Camera2D.offset` clips Frame 1 | Keep `stamp_tread_mark()` default untouched; route `decal_scorch` to dry-only `stamp_scorch_mark()` (`+0 B` VRAM); widen terrain margin to `maxf(ps * 4.0, 24.0)` + `process_priority = -1` | `G33-CPU-V167` / `G33-VK-V167` |
 
 ---
 
-## 8. Attribution (`v1.6.4`, `v1.6.5` & `v1.6.6`)
+## 9. Attribution (`v1.6.4`, `v1.6.5`, `v1.6.6` & `v1.6.7`)
+
+- **`v1.6.7`:** `vsvfx/1` declarative effect-tree schema, 5-stage temporal envelope, explicit `degraded`/`schema_notes` reporting, and `vsplaytest/1` contract are clean-room, zero-dependency reimplementations inspired by `OpenDCAI/GameFactory-3A` (Apache-2.0 — zero copied code or extra deps).
 
 - **`v1.6.4`:** Unified 2D pixel water layering, 4-point `BuoyancyBody2D`, and sailed-path turning wake algorithms are cleanly reimplemented in pure GDScript/GLSL with inspiration from `dominonotesexpert/pixel-summer-harbor` (MIT) and `Cozywater 0.3.3` (`floater.ts`, `wakeState.ts`, MIT).
 - **`v1.6.5`:** Unified air field, `FlexiblePropBody2D`, `RotorcraftBody2D` + `audit_kinematics`, and ramp-quantized `_fx_rid` dust/shockwave rings are cleanly reimplemented in pure GDScript/GLSL with inspiration from `danielwh2/ply2d` (`stepFlexibleProps`, `stepRotorcraftCoupled`, `auditKinematics`, `FxBuffer`, MIT).

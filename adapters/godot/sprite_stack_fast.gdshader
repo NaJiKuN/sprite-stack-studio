@@ -135,6 +135,10 @@ uniform bool curved_soft_ink = false;
 uniform float curved_soft_ink_strength = 0.55;
 uniform bool form_preserving_emissive = false;
 
+// v1.6.7 X2: Opt-in zero-VRAM silhouette hit-flash (main foreground pass only)
+uniform float hit_flash_amount = 0.0;
+uniform vec3 hit_flash_rgb = vec3(1.0, 0.97, 0.90);
+
 // v1.6.4 W2: Opt-in inverted mirror_z water reflection pass (neutral defaults)
 uniform bool water_reflection_pass = false;
 uniform float water_level_z_local = 0.0;
@@ -1369,6 +1373,10 @@ void fragment() {
 			vec3 pt_light = eval_unified_point_lights(vec3(hit_world_xy, hit_world_z_abs), n_world, shading_bands, pt_dither);
 			rgb += base_albedo * pt_light * (1.0 - em_alpha);
 			rgb = clamp(rgb, 0.0, 1.0);
+		}
+
+		if (hit_flash_amount > 0.0001) {
+			rgb = mix(rgb, hit_flash_rgb, clamp(hit_flash_amount, 0.0, 1.0));
 		}
 
 		if (per_pixel_occluded) {

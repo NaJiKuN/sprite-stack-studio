@@ -26,12 +26,12 @@ Pass expectations:
 - `validate-map`: exit `0`, JSON `"ok": true`.
 - `sim-probe`: exit `0`, JSON `"ok": true`, deterministic `lockstep_hash` across repeated runs with identical seed/ticks.
 
-## 2. Godot Vertical Slice Gates (`G1-G32`)
+## 2. Godot Vertical Slice Gates (`G1-G33`)
 
 Orchestrator: `adapters/godot/vertical_slice/tests/verify_vertical_slice.gd`
 
 ```bash
-# Headless (fast CPU/logic/contract check, all gates G1-G32)
+# Headless (fast CPU/logic/contract check, all gates G1-G33)
 env GODOT_SILENCE_ROOT_WARNING=1 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
 # Headless targeted gate filter (comma-separated tags supported)
@@ -62,6 +62,7 @@ Registered `--gate=` tags in `verify_vertical_slice.gd`:
 | `verify_g30_v164.gd` | `G30`, `G30-V164`, `G30-WATER` (6-layer water, 4-point buoyancy stability/180° flip, zero-land-leak `mirror_z` reflections, deterministic curved turning wakes & lazy `8 KB` VRAM guard) |
 | `verify_g31_v165.gd` | `G31`, `G31-V165`, `G31-FOLIAGE` (unified air field, ground-effect & hub singularity guards, blast causality, `FlexiblePropBody2D`, `RotorcraftBody2D` + `audit_kinematics`, `vst2d/1` `"foliage"` & `0 B` VRAM guard, interactive grass/tread/non-grass negative controls, flexible `MultiMesh` swarms & `_fx_rid` dust/shockwave rings) |
 | `verify_g32_v166.gd` | `G32`, `G32-V166`, `G32-MOTION` (`G32-CPU`: `SecondOrderScalar/Vec2`, `ChassisBody2D` `+X`/semigroup/Lyapunov sleep/`360°` orbit invariance/5-channel Pose Stack, `TurretController2D` `±180°` unwrapped, `DistanceGait2D` + `ProceduralWalker2D`, `ChainBody2D`/`BallisticHopBody2D`/`OrganicWave2D`/`OrbitPath2D`/`HoverFloat2D`/`FixedWingBody2D`/`RotorBlurState`/`SignalBeacon2D`/`Actuator2D`/collapse, `flutter = 0.0` brush parting, follow-through, `pixel_snap_motion`, `@socket` sync, static `"piston"`/`"scan_pause"`, `_compute_pose_sig` dirty checks, `template_2d` `[B]`; `G32-VK`: 80% gyro turret zero-gap ring, `360°` orbit invariance, `"piston"` Z-stroke & zero neighbor wobble, standalone & batched `altitude_vox` shadow separation, `Actuator2D`/collapse/brush-parting/`vram=249418`/FX `rotor_blur`/`signal_arc`/`contrail`) |
+| `verify_g33_v167.gd` | `G33`, `G33-V167`, `G33-VFX` (`G33-CPU-V167`: `SpriteStackVfx2D` 6 presets/`16-bit _mul32` golden vectors/`144`-stop Oklab lock/`degraded`/5-stage envelope/NaN safety, `hit_flash` + `hitstop` + `step_fx_and_hit_state()` + `_compute_pose_sig()` `0.004 -> 0.0`, `decal_scorch` dry vs flooded negative control, integer `pixel_scale` `Game2DCameraRig` kick, `template_2d` `vsplaytest/1` JSON-primitive/`missing_path`/4-verdict precedence `fail > needs_review > pass` + `[K] VFX`; `G33-VK-V167`: `_fx_under_rid` `draw_index=100` vs `_fx_rid` + FoW suppression, dual-shader `fast`/`legacy` 2-frame `hit_flash` with `0 px` shadow/other-unit bleed & post-decay clear, `artillery_explosion` scorch/light/blast/`vram=249418`/`dc=1`/`Leaked RIDs=0`/`orphans_delta=0`, Frame-1 `Camera2D.offset` zero clear-color edge clip) |
 
 Pass expectations: `0` failures, `Leaked RIDs: 0`, `orphans_delta=0`, `CombatDC <= 18`, `9/9 DC <= 4`, `lockstep_hash = 3592460399058673855` (for RTS baseline), and `vram=249418 <= 262144` / `dc=1` on `G29` `129x129` terrain.
 
@@ -115,7 +116,7 @@ for f in frontend/*.js frontend/modules/*.js runtime/*.js; do node --check "$f" 
 
 ## 6. `v1.6.2` Negative-Control Gates (`G1–G5`), Blender Bridge & Claude Code Marketplace
 
-Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G32` tags above):
+Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G33` tags above):
 
 ```bash
 python3 -W error::ResourceWarning -m unittest tests/test_v162_gates_and_diff.py tests/test_v162_blender_bridge.py tests/test_v161_skills_and_npm.py -v

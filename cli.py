@@ -620,6 +620,24 @@ def _build_import_3d_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Precompute Chebyshev L∞ df_zlib in .vsvox (auto/on/off)",
     )
+    p.add_argument(
+        "--axis-convention",
+        type=str,
+        default=None,
+        help="Override GLB->Studio axis convention preset (e.g. gltf_y_up_pos_z, z_up_pos_y, auto)",
+    )
+    p.add_argument(
+        "--orientation-sheet",
+        action="store_true",
+        help="Render 5-view axis-only orientation review PNG and JSON alongside export",
+    )
+    p.add_argument(
+        "--category",
+        type=str,
+        choices=["any", "humanoid", "vehicle", "weapon", "building"],
+        default="any",
+        help="Asset category for orientation review rules (default: any)",
+    )
     return p
 
 
@@ -669,6 +687,7 @@ def _run_import_3d(argv: list[str]) -> int:
             asset_overrides=None,
             quality="bake",
             include_maps=include_maps,
+            axis_convention_override=args.axis_convention,
         )
 
         metadata = engine_exporter.export_asset_bundle(
@@ -703,6 +722,48 @@ def _run_import_3d(argv: list[str]) -> int:
             print(man_path.read_text(encoding="utf-8").strip())
     if metadata.get("gpu_warning"):
         print(f"[warn] GPU warning: {metadata['gpu_warning']}", file=sys.stderr)
+
+    if getattr(args, "orientation_sheet", False):
+        import tempfile
+        from engine import motion_qa as engine_mqa
+
+        vs_meta = metadata.get("vsvox") if isinstance(metadata.get("vsvox"), dict) else None
+        cand_vs = out_dir / str(vs_meta["file"]) if (vs_meta and vs_meta.get("file")) else None
+        try:
+            if cand_vs is not None and cand_vs.is_file():
+                orient_res = engine_mqa.render_orientation_review_sheet(
+                    cand_vs,
+                    out_dir,
+                    asset_id=asset_id,
+                    category=getattr(args, "category", "any"),
+                    current_axis_convention=args.axis_convention,
+                )
+            else:
+                from engine import vsvox as engine_vsvox
+
+                tmp_vs_bytes = engine_vsvox.build_vsvox_from_baked_parts(
+                    result["baked_parts"],
+                    result["view_bundle"],
+                    preset,
+                    precompute_df=False,
+                    has_true_underside=True,
+                )
+                with tempfile.TemporaryDirectory(prefix="vs_orient_") as tmp_td:
+                    tmp_vs_path = engine_vsvox.write_vsvox_file(
+                        Path(tmp_td) / f"{asset_id}.vsvox", tmp_vs_bytes
+                    )
+                    orient_res = engine_mqa.render_orientation_review_sheet(
+                        tmp_vs_path,
+                        out_dir,
+                        asset_id=asset_id,
+                        category=getattr(args, "category", "any"),
+                        current_axis_convention=args.axis_convention,
+                    )
+            orient_png = orient_res.get("png_path") or orient_res.get("sheet_path") or ""
+            print(f"[orientation] {orient_png}")
+        except (ValueError, OSError, EOFError) as exc:
+            print(f"[error] orientation-sheet failed: {exc}", file=sys.stderr)
+            return 1
 
     if args.zip:
         zip_path = out_dir.parent / f"{out_dir.name}.zip"
@@ -903,6 +964,7 @@ def _run_install_sdk(argv: list[str]) -> int:
     path_a_files = (
         "SpriteStack2D.gd",
         "SpriteStackMotion2D.gd",
+        "SpriteStackVfx2D.gd",
         "SpriteStackBatch2D.gd",
         "SpriteStackAngleCache2D.gd",
         "VoxelTerrainCanvas2D.gd",
@@ -2246,6 +2308,14 @@ def _run_build_ply(argv: list[str]) -> int:
     return 0
 
 
+def _emit_author_check_json(payload: dict[str, Any]) -> None:
+    """Emit pretty JSON if <= 40 lines, else compact single-line JSON."""
+    out_json = json.dumps(payload, indent=2)
+    if len(out_json.splitlines()) > 40:
+        out_json = json.dumps(payload)
+    print(out_json)
+
+
 def _run_author_check(argv: list[str]) -> int:
     import tempfile
     from engine import csg_voxel as engine_csg
@@ -2279,7 +2349,7 @@ def _run_author_check(argv: list[str]) -> int:
 
     src = Path(args.source).expanduser().resolve()
     if not src.is_file():
-        print(json.dumps({"ok": False, "error": f"Source not found: {src}"}, indent=2))
+        _emit_author_check_json({"ok": False, "error": f"Source not found: {src}"})
         return 1
 
     color_bands: list[dict[str, Any]] | None = None
@@ -2304,7 +2374,7 @@ def _run_author_check(argv: list[str]) -> int:
                 raise ValueError("--color-bands must be a JSON list of band objects")
             color_bands = parsed_cb
         except (json.JSONDecodeError, ValueError, OSError) as exc:
-            print(json.dumps({"ok": False, "error": f"Invalid --color-bands: {exc}"}, indent=2))
+            _emit_author_check_json({"ok": False, "error": f"Invalid --color-bands: {exc}"})
             return 1
 
     out_dir = Path(args.out).expanduser().resolve() if args.out else Path(tempfile.mkdtemp(prefix="vs_author_check_"))
@@ -2319,14 +2389,45 @@ def _run_author_check(argv: list[str]) -> int:
         if src.suffix.lower() == ".json":
             spec = json.loads(src.read_text(encoding="utf-8"))
             if not isinstance(spec, dict):
-                print(json.dumps({"ok": False, "error": f"Invalid spec '{src.name}': expected JSON object"}, indent=2))
+                _emit_author_check_json({"ok": False, "error": f"Invalid spec '{src.name}': expected JSON object"})
                 return 1
             schema_tag = str(spec.get("schema") or "vscsg/2")
             aid = _sanitize_id(args.asset_id or str(spec.get("asset_id") or src.stem))
+            if schema_tag == "vsvfx/1":
+                from engine import vfx_tree as engine_vfx
+
+                compiled_vfx, vfx_rep = engine_vfx.compile_vfx_tree(spec)
+                vfx_ok = bool(vfx_rep.get("ok", False)) and compiled_vfx is not None
+                vfx_out: dict[str, Any] = {
+                    "ok": vfx_ok,
+                    "asset_id": aid,
+                    "schema": schema_tag,
+                    "degraded": bool(vfx_rep.get("degraded", False)),
+                    "palette_locked": bool(vfx_rep.get("palette_locked", False)),
+                    "error_count": len(vfx_rep.get("errors") or []),
+                    "warn_count": len(vfx_rep.get("warnings") or []),
+                    "errors": list(vfx_rep.get("errors") or [])[:4],
+                    "schema_notes": list(vfx_rep.get("schema_notes") or [])[:4],
+                }
+                if vfx_ok and compiled_vfx is not None:
+                    compiled_path = out_dir / f"{aid}.vsvfx.compiled.json"
+                    report_path = out_dir / f"{aid}_vfx_report.json"
+                    strip_path = out_dir / f"{aid}_vfx_strip.png"
+                    compiled_path.write_text(json.dumps(compiled_vfx, indent=2), encoding="utf-8")
+                    report_path.write_text(json.dumps(vfx_rep, indent=2), encoding="utf-8")
+                    strip_res = engine_vfx.render_vfx_contact_strip(compiled_vfx, strip_path)
+                    budget = vfx_rep.get("budget") or compiled_vfx.get("budget") or {}
+                    vfx_out["compiled"] = str(compiled_path)
+                    vfx_out["report"] = str(report_path)
+                    vfx_out["strip"] = str(strip_res.get("strip_path") or strip_path)
+                    vfx_out["vram_bytes"] = int(budget.get("vram_bytes", 0))
+                    vfx_out["extra_dc"] = int(budget.get("extra_dc", 0))
+                _emit_author_check_json(vfx_out)
+                return 0 if vfx_ok else 2
             if schema_tag == engine_ply.PLY_SCHEMA:
                 val = engine_ply.ply_validate(spec)
                 if not val["ok"]:
-                    print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
+                    _emit_author_check_json({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]})
                     return 2
                 built = engine_ply.build_vsvox_from_ply(
                     spec, out_dir=str(out_dir), asset_id=aid,
@@ -2337,7 +2438,7 @@ def _run_author_check(argv: list[str]) -> int:
             else:
                 val = engine_csg.csg_validate(spec, base_dir=src.parent)
                 if not val["ok"]:
-                    print(json.dumps({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]}, indent=2))
+                    _emit_author_check_json({"ok": False, "schema": schema_tag, "errors": val["errors"][:5]})
                     return 2
                 bundle = engine_csg.compile_csg_spec(
                     spec,
@@ -2374,7 +2475,7 @@ def _run_author_check(argv: list[str]) -> int:
         )
         vr = engine_roster.validate_vsvox_file(vs_path, role=args.role)
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        _emit_author_check_json({"ok": False, "error": str(exc)})
         return 1
     aud = lr["audit"]
     ang = aud["angle_audit"]
@@ -2411,9 +2512,20 @@ def _run_author_check(argv: list[str]) -> int:
     ok = bool(vr.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"])
 
     keep_audit = mqa.get("keep_audit") if isinstance(mqa, dict) else None
+    clearance_res = mqa.get("clearance") if isinstance(mqa, dict) else None
+    is_review_strict = bool(isinstance(keep_audit, dict) and keep_audit.get("strict")) or bool(
+        isinstance(ac_bundle, dict)
+        and isinstance(ac_bundle.get("review"), dict)
+        and ac_bundle["review"].get("strict")
+    )
     if isinstance(keep_audit, dict) and bool(keep_audit.get("strict")) and not bool(keep_audit.get("keep_ok", True)):
         ok = False
         fail_msg = "review.keep strict check failed"
+        if fail_msg not in all_errs:
+            all_errs.append(fail_msg)
+    if isinstance(clearance_res, dict) and is_review_strict and not bool(clearance_res.get("ok", True)):
+        ok = False
+        fail_msg = "review clearance strict check failed"
         if fail_msg not in all_errs:
             all_errs.append(fail_msg)
 
@@ -2440,7 +2552,7 @@ def _run_author_check(argv: list[str]) -> int:
         "repair_hints": repair_hints[:3],
     }
     if isinstance(mqa, dict) and any(
-        mqa.get(k) for k in ("ground_speed", "boil", "keep_audit", "arcs", "focus", "changes")
+        mqa.get(k) for k in ("ground_speed", "boil", "keep_audit", "clearance", "arcs", "focus", "changes")
     ):
         mq_sum: dict[str, Any] = {}
         gs_map = mqa.get("ground_speed")
@@ -2465,6 +2577,10 @@ def _run_author_check(argv: list[str]) -> int:
             if "keep_ok" in keep_audit:
                 mq_sum["keep_ok"] = bool(keep_audit["keep_ok"])
             mq_sum["hidden_count"] = len(keep_audit.get("hidden_findings") or [])
+        if isinstance(clearance_res, dict):
+            if "ok" in clearance_res:
+                mq_sum["clearance_ok"] = bool(clearance_res["ok"])
+            mq_sum["clearance_failures"] = len(clearance_res.get("failures") or [])
         arcs_res = mqa.get("arcs")
         if isinstance(arcs_res, dict) and arcs_res.get("path") is not None:
             mq_sum["arcs"] = arcs_res["path"]
@@ -2486,10 +2602,7 @@ def _run_author_check(argv: list[str]) -> int:
             "max_hsv_shift": mc["max_hsv_centroid_shift"],
             "panel_path": mc.get("panel_path"),
         }
-    out_json = json.dumps(summary, indent=2)
-    if len(out_json.splitlines()) > 40:
-        out_json = json.dumps(summary)
-    print(out_json)
+    _emit_author_check_json(summary)
     return 0 if ok else 1
 
 
@@ -2511,6 +2624,18 @@ def _build_look_round_parser() -> argparse.ArgumentParser:
         "--changes",
         action="store_true",
         help="Compare against cached renders in --out/.look_round_cache and write changes_strip.png for changed angles only",
+    )
+    p.add_argument(
+        "--orientation-review",
+        action="store_true",
+        help="Also render 5-view axis-only orientation review PNG and JSON",
+    )
+    p.add_argument(
+        "--category",
+        type=str,
+        choices=["any", "humanoid", "vehicle", "weapon", "building"],
+        default="any",
+        help="Asset category for orientation review rules (default: any)",
     )
     return p
 
@@ -2602,6 +2727,22 @@ def _run_look_round(argv: list[str]) -> int:
         f"(L_span={aud['oklab_l_span']:.3f}, flat={aud['flat_cutout_mass_ratio']:.3f}, "
         f"gap28={ang['low_angle_gap_ratio_28deg']:.3f}, sub_draws={ang['recommended_sub_draws']}{extra}, {ms:.1f} ms)"
     )
+    if getattr(args, "orientation_review", False):
+        from engine import motion_qa as engine_mqa
+
+        orient_src = lr_bundle if lr_bundle is not None else src
+        try:
+            orient_res = engine_mqa.render_orientation_review_sheet(
+                orient_src,
+                args.out,
+                asset_id=res["asset_id"],
+                category=getattr(args, "category", "any"),
+            )
+            orient_png = orient_res.get("png_path") or orient_res.get("sheet_path") or ""
+            print(f"[orientation] {orient_png}")
+        except (ValueError, OSError, EOFError) as exc:
+            print(f"[error] orientation-review failed for '{src.name}': {exc}", file=sys.stderr)
+            return 1
     return 0
 
 

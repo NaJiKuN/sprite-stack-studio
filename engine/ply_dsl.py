@@ -135,6 +135,8 @@ REPAIR_HINTS: dict[str, str] = {
     "KEEP_FEATURE_BELOW_MIN": "Thicken or reposition the flagged review.keep feature so visible pixels meet min_px across views.",
     "HIDDEN_CRITICAL_FEATURE": "Shift the occluded critical feature outward or adjust pose so it is visible past the occluding part.",
     "UNEVEN_GROUND_SPEED": "Keep grounded foot displacement per frame duration uniform across left and right strides.",
+    "LIMB_SELF_INTERSECTION": "Adjust joint pivot, shorten overlapping bone segment, or widen limb lateral offset/stride clearance so limbs do not interpenetrate.",
+    "LIMB_TIGHT_CLEARANCE": "Increase lateral gap between neighboring limbs or trim inner faces to improve clearance margin during motion.",
 }
 
 

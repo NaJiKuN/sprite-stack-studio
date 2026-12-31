@@ -1014,17 +1014,25 @@ def load_mesh_parts(
 
 _AXIS_PRESETS: dict[str, np.ndarray] = {
     # glTF right-handed Y-up: X=right, Y=up, Z=front -> Studio (X=right, Y=front, Z=up)
+    # All 4 gltf_y_up_* presets have det(M) = -1 so det(P_sw @ M) = +1 (unmirrored in Godot/DDA).
     "gltf_y_up": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float64),
     "y_up": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float64),
     "gltf_y_up_pos_z": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float64),
-    # glTF Y-up with nose pointing -Z
+    "gltf_y_up_rot180": np.array([[-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+    "gltf_y_up_pos_x": np.array([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+    "gltf_y_up_neg_x": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+    # Legacy alias: glTF Y-up with nose pointing -Z
     "gltf_y_up_neg_z": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64),
     "y_up_neg_z": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64),
-    # Sculta / Blender Z-up: X=right, Y=front, Z=up
+    # Sculta / Blender Z-up Studio-native (SO(3) Z-rotations, det(M) = +1): X=right, Y=front, Z=up
     "z_up": np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+    "z_up_pos_y": np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+    "z_up_rot180": np.array([[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+    "z_up_pos_x": np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+    "z_up_neg_x": np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
     "sculta_z_up": np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
     "blender_z_up": np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
-    # Z-up with nose pointing -Y
+    # Legacy alias: Z-up with nose pointing -Y
     "z_up_neg_y": np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
 }
 
@@ -1114,33 +1122,41 @@ def parse_axis_convention(axis_convention: Any) -> np.ndarray:
         for kx, ky, kz in studio_key_sets:
             if kx in low_map and ky in low_map and kz in low_map:
                 mat = np.zeros((3, 3), dtype=np.float64)
+                seen_axes: set[int] = set()
                 for row, k in enumerate((kx, ky, kz)):
                     ax, sgn = _parse_signed_axis_token(str(low_map[k]))
+                    seen_axes.add(ax)
                     mat[row, ax] = sgn
+                if len(seen_axes) != 3:
+                    raise ValueError(f"Collinear axes in axis_convention: {axis_convention!r}")
                 return mat
 
         # Direction B: GLB axis keys -> Studio signed axis values
         if "glb_x" in low_map and "glb_y" in low_map and "glb_z" in low_map:
             mat = np.zeros((3, 3), dtype=np.float64)
+            seen_axes = set()
             for col, k in enumerate(("glb_x", "glb_y", "glb_z")):
                 row, sgn = _parse_signed_axis_token(str(low_map[k]))
+                seen_axes.add(row)
                 mat[row, col] = sgn
+            if len(seen_axes) != 3:
+                raise ValueError(f"Collinear axes in axis_convention: {axis_convention!r}")
             return mat
 
-        # Also check "up" + "front" shorthand (e.g. {"up": "+y", "front": "+z", "right": "+x"})
+        # Also check "up" + "front" shorthand (e.g. {"up": "+y", "front": "+z"})
+        # (3-key {"right", "front", "up"} is already handled and validated in Direction A above.)
         if "up" in low_map and "front" in low_map:
             u_ax, u_sgn = _parse_signed_axis_token(str(low_map["up"]))
             f_ax, f_sgn = _parse_signed_axis_token(str(low_map["front"]))
-            if "right" in low_map:
-                r_ax, r_sgn = _parse_signed_axis_token(str(low_map["right"]))
-            else:
-                r_ax = ({0, 1, 2} - {u_ax, f_ax}).pop()
-                r_sgn = 1.0
-            mat = np.zeros((3, 3), dtype=np.float64)
-            mat[0, r_ax] = r_sgn
-            mat[1, f_ax] = f_sgn
-            mat[2, u_ax] = u_sgn
-            return mat
+            if u_ax == f_ax:
+                raise ValueError(f"Collinear up and front axes in axis_convention: {axis_convention!r}")
+            u_vec = np.zeros(3, dtype=np.float64)
+            u_vec[u_ax] = u_sgn
+            f_vec = np.zeros(3, dtype=np.float64)
+            f_vec[f_ax] = f_sgn
+            # r = u x f => det(M) = -1, det(P_sw @ M) = +1 for all 24 right-handed pairs.
+            r_vec = np.cross(u_vec, f_vec)
+            return np.vstack([r_vec, f_vec, u_vec])
 
     return _AXIS_PRESETS["gltf_y_up"].copy()
 
@@ -1192,22 +1208,14 @@ def auto_detect_axis_convention(
         pts = pts[::step]
 
     candidates: list[tuple[str, np.ndarray]] = [
-        ("gltf_y_up", _AXIS_PRESETS["gltf_y_up"]),
-        ("gltf_y_up_neg_z", _AXIS_PRESETS["gltf_y_up_neg_z"]),
-        ("z_up", _AXIS_PRESETS["z_up"]),
-        ("z_up_neg_y", _AXIS_PRESETS["z_up_neg_y"]),
-        (
-            "gltf_y_up_rot90",
-            np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
-        ),
-        (
-            "gltf_y_up_rot270",
-            np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
-        ),
-        (
-            "z_up_rot90",
-            np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
-        ),
+        ("gltf_y_up_pos_z", _AXIS_PRESETS["gltf_y_up_pos_z"]),
+        ("gltf_y_up_rot180", _AXIS_PRESETS["gltf_y_up_rot180"]),
+        ("gltf_y_up_pos_x", _AXIS_PRESETS["gltf_y_up_pos_x"]),
+        ("gltf_y_up_neg_x", _AXIS_PRESETS["gltf_y_up_neg_x"]),
+        ("z_up_pos_y", _AXIS_PRESETS["z_up_pos_y"]),
+        ("z_up_rot180", _AXIS_PRESETS["z_up_rot180"]),
+        ("z_up_pos_x", _AXIS_PRESETS["z_up_pos_x"]),
+        ("z_up_neg_x", _AXIS_PRESETS["z_up_neg_x"]),
     ]
 
     if target_views is not None and len(target_views) >= 3:
@@ -1253,7 +1261,7 @@ def auto_detect_axis_convention(
         best_err = 1e9
         best_name = "gltf_y_up"
         best_mat = _AXIS_PRESETS["gltf_y_up"]
-        for name, mat in candidates[:4]:
+        for name, mat in candidates:
             tpts = pts @ mat.T
             span = np.maximum(tpts.max(axis=0) - tpts.min(axis=0), 1e-6)
             norm_span = span / max(1e-6, span.max())

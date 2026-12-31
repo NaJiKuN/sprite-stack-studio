@@ -574,7 +574,7 @@ func _compute_visible_local_rect() -> Rect2:
 		maxf(maxf(p0.y, p1.y), maxf(p2.y, p3.y))
 	)
 	var ps: float = maxf(1.0, pixel_scale)
-	var margin: float = ps * 4.0
+	var margin: float = maxf(ps * 4.0, 24.0)
 	min_p = ((min_p - Vector2(margin, margin)) / ps).floor() * ps
 	max_p = ((max_p + Vector2(margin, margin)) / ps).ceil() * ps
 	return Rect2(min_p, (max_p - min_p).max(Vector2(ps, ps)))
@@ -1903,7 +1903,7 @@ func _set_tread_cell_max(tx: int, ty: int, lvl: int) -> bool:
 	return true
 
 
-func stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void:
+func stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75, skip_flooded: bool = false) -> void:
 	if not _loaded or _tread_buf.is_empty() or _tread_w <= 0 or _tread_h <= 0 or _tread_packed_w <= 0:
 		return
 	if not is_finite(world_xy.x) or not is_finite(world_xy.y) or not is_finite(radius_vox) or not is_finite(strength):
@@ -1917,7 +1917,7 @@ func stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: floa
 	var tcx: float = maxf(1e-4, cs.x)
 	var tcy: float = maxf(1e-4, cs.y)
 	var changed: bool = false
-	if _is_world_in_bounds(world_xy):
+	if _is_world_in_bounds(world_xy) and (not skip_flooded or not is_flooded(world_xy.x, world_xy.y)):
 		var ctx: int = clampi(int(floor((world_xy.x + _world_half_w) / tcx)), 0, _tread_w - 1)
 		var cty: int = clampi(int(floor((world_xy.y + _world_half_d) / tcy)), 0, _tread_h - 1)
 		if _set_tread_cell_max(ctx, cty, lvl):
@@ -1935,12 +1935,112 @@ func stamp_tread_mark(world_xy: Vector2, radius_vox: float = 3.0, strength: floa
 			var cwx: float = -_world_half_w + (float(tx) + 0.5) * tcx
 			var dx: float = cwx - world_xy.x
 			if dx * dx + dy2 <= r2:
+				if skip_flooded and is_flooded(cwx, cwy):
+					continue
 				if _set_tread_cell_max(tx, ty, lvl):
 					changed = true
 	if changed:
 		_tread_dirty = true
 		_tactical_dirty = true
 		_request_redraw()
+
+
+## Stamp a dry-guarded scorch decal directly into existing `_scorch_buf`/`_scorch_tex` (+0 B VRAM).
+func stamp_scorch_mark(world_xy: Vector2, radius_vox: float = 10.0, strength: float = 0.75) -> bool:
+	if not _loaded or _scorch_buf.is_empty() or _grid_w <= 0 or _grid_h <= 0:
+		return false
+	if (
+		not is_finite(world_xy.x)
+		or not is_finite(world_xy.y)
+		or absf(world_xy.x) > MAX_WORLD_COORD
+		or absf(world_xy.y) > MAX_WORLD_COORD
+		or not is_finite(radius_vox)
+		or radius_vox <= 0.0
+		or radius_vox > MAX_CRATER_RADIUS_VOX
+		or not is_finite(strength)
+		or strength <= 0.0
+	):
+		return false
+
+	var peak_s: float = clampf(strength, 0.0, 1.0)
+	var peak_u8: int = clampi(int(round(255.0 * peak_s)), 0, 255)
+	if peak_u8 <= 0:
+		return false
+
+	var has_water: bool = _water_level_z > NO_WATER_Z and not _wet_mask.is_empty()
+	var ix0: int = clampi(int(floor((world_xy.x - radius_vox + _world_half_w) / _cell_size)), 0, _grid_w - 1)
+	var ix1: int = clampi(int(ceil((world_xy.x + radius_vox + _world_half_w) / _cell_size)), 0, _grid_w - 1)
+	var iy0: int = clampi(int(floor((world_xy.y - radius_vox + _world_half_d) / _cell_size)), 0, _grid_h - 1)
+	var iy1: int = clampi(int(ceil((world_xy.y + radius_vox + _world_half_d) / _cell_size)), 0, _grid_h - 1)
+
+	var inv_r: float = 1.0 / maxf(1e-4, radius_vox)
+	var matched_any: bool = false
+	var changed: bool = false
+	for iy in range(iy0, iy1 + 1):
+		var wy: float = float(iy) * _cell_size - _world_half_d
+		var dy: float = wy - world_xy.y
+		var dy2: float = dy * dy
+		var row_off: int = iy * _grid_w
+		for ix in range(ix0, ix1 + 1):
+			var wx: float = float(ix) * _cell_size - _world_half_w
+			var dx: float = wx - world_xy.x
+			var dist: float = sqrt(dx * dx + dy2)
+			if dist > radius_vox:
+				continue
+			var idx: int = row_off + ix
+			if has_water and _wet_mask[idx] != 0 and _heights[idx] < _water_level_z:
+				continue
+			matched_any = true
+			var sc_val: int = clampi(int(round(255.0 * peak_s * (1.0 - dist * inv_r))), 0, 255)
+			if sc_val > _scorch_buf[idx]:
+				_scorch_buf[idx] = sc_val
+				changed = true
+
+	# Nearest-dry-vertex fallback so small radii (e.g. r < 5.66 on cs=8.0) on dry land never miss.
+	if not matched_any and _is_world_in_bounds(world_xy) and not is_flooded(world_xy.x, world_xy.y):
+		var fx: float = clampf((world_xy.x + _world_half_w) / _cell_size, 0.0, float(_grid_w - 1))
+		var fy: float = clampf((world_xy.y + _world_half_d) / _cell_size, 0.0, float(_grid_h - 1))
+		var c0x: int = clampi(int(floor(fx)), 0, _grid_w - 1)
+		var c1x: int = mini(_grid_w - 1, c0x + 1)
+		var c0y: int = clampi(int(floor(fy)), 0, _grid_h - 1)
+		var c1y: int = mini(_grid_h - 1, c0y + 1)
+		var best_idx: int = -1
+		var best_d2: float = INF
+		for cy in [c0y, c1y]:
+			var wy: float = float(cy) * _cell_size - _world_half_d
+			var dy: float = wy - world_xy.y
+			for cx in [c0x, c1x]:
+				var idx: int = cy * _grid_w + cx
+				if has_water and _wet_mask[idx] != 0 and _heights[idx] < _water_level_z:
+					continue
+				var wx: float = float(cx) * _cell_size - _world_half_w
+				var dx: float = wx - world_xy.x
+				var d2: float = dx * dx + dy * dy
+				if d2 < best_d2:
+					best_d2 = d2
+					best_idx = idx
+		if best_idx >= 0:
+			matched_any = true
+			if peak_u8 > _scorch_buf[best_idx]:
+				_scorch_buf[best_idx] = peak_u8
+				changed = true
+
+	if changed and _scorch_img != null and _scorch_tex != null:
+		_scorch_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
+		_scorch_tex.update(_scorch_img)
+		_request_redraw()
+	return matched_any
+
+
+## Clear all scorch marks in existing `_scorch_buf`/`_scorch_tex` (+0 B VRAM).
+func clear_scorch_marks() -> void:
+	if not _loaded or _scorch_buf.is_empty():
+		return
+	_scorch_buf.fill(0)
+	if _scorch_img != null and _scorch_tex != null:
+		_scorch_img.set_data(_grid_w, _grid_h, false, Image.FORMAT_R8, _scorch_buf)
+		_scorch_tex.update(_scorch_img)
+	_request_redraw()
 
 
 func stamp_tread_segment(from_xy: Vector2, to_xy: Vector2, radius_vox: float = 3.0, strength: float = 0.75) -> void:

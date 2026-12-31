@@ -54,6 +54,13 @@ const TROOPER_RANGE_VOX: float = 82.0
 const MAX_TRANSIENT_LIGHTS: int = 16
 const MUZZLE_FLASH_SEC: float = 0.16
 const EXPLOSION_FLASH_SEC: float = 0.55
+const VFX_PRESET_CYCLE: PackedStringArray = [
+	"artillery_explosion",
+	"emp_pulse",
+	"armor_hit_spark",
+	"water_impact",
+	"building_collapse_dust",
+]
 
 @export var initial_map_name: String = DEFAULT_MAP_NAME
 @export var quicksave_path: String = "user://game2d_quicksave.vst2d.json"
@@ -90,6 +97,9 @@ var _has_cursor_world: bool = false
 var _last_shot_count: int = 0
 var _hud_refresh_accum: float = 0.0
 var _tactical_dirty: bool = false
+var _sim_time_s: float = 0.0
+var _vfx_preset_idx: int = 0
+var _last_vfx_preset: String = ""
 
 
 static func _resolve_sdk_2d_dir() -> String:
@@ -173,6 +183,7 @@ func _ready() -> void:
 	_hud.connect("crater_tool_toggled", set_crater_tool_active)
 	_hud.connect("map_selected", _on_hud_map_selected)
 	_hud.connect("fire_requested", func() -> void: _fire_default_artillery())
+	_hud.connect("vfx_preset_pressed", func() -> void: trigger_vfx_preset_cycle())
 	_hud.connect("quicksave_requested", func() -> void: quicksave())
 	_hud.connect("quickload_requested", func() -> void: quickload())
 
@@ -187,6 +198,9 @@ func _exit_tree() -> void:
 	set_process_unhandled_input(false)
 	_initialized = false
 	_transient_lights.clear()
+	_clear_all_unit_fx()
+	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("clear_trauma_kick"):
+		_camera_rig.call("clear_trauma_kick")
 	set_beacon_jet_demo_enabled(false)
 	despawn_rotor_demo_craft()
 	_clear_all_trooper_brushes()
@@ -229,6 +243,21 @@ func _unregister_trooper_brush(u: Dictionary) -> void:
 		if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("unregister_rotor_downwash_source"):
 			_terrain.call("unregister_rotor_downwash_source", "trooper_brush_%s" % str(u.get("id", "")))
 		u["brush_registered"] = false
+
+
+func _clear_all_unit_fx() -> void:
+	for u in _units:
+		var unode: Node2D = u.get("node", null) as Node2D
+		if unode != null and is_instance_valid(unode) and unode.has_method("clear_fx"):
+			unode.call("clear_fx")
+	if _rotor_demo is Dictionary:
+		var rnode: Node2D = (_rotor_demo as Dictionary).get("node", null) as Node2D
+		if rnode != null and is_instance_valid(rnode) and rnode.has_method("clear_fx"):
+			rnode.call("clear_fx")
+	if _fixed_wing_craft is Dictionary:
+		var fnode: Node2D = (_fixed_wing_craft as Dictionary).get("node", null) as Node2D
+		if fnode != null and is_instance_valid(fnode) and fnode.has_method("clear_fx"):
+			fnode.call("clear_fx")
 
 
 func _clear_all_trooper_brushes() -> void:
@@ -436,8 +465,12 @@ func load_map(map_name: String) -> bool:
 		return false
 
 	_current_map_name = target_name
+	_sim_time_s = 0.0
 	_transient_lights.clear()
 	_last_shot_count = 0
+	_clear_all_unit_fx()
+	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("clear_trauma_kick"):
+		_camera_rig.call("clear_trauma_kick")
 	set_beacon_jet_demo_enabled(false)
 	despawn_rotor_demo_craft()
 	_clear_all_trooper_brushes()
@@ -777,6 +810,7 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 	if not _initialized:
 		return
 	var step_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+	_sim_time_s += step_dt
 	var any_moved: bool = false
 	var bounds: Vector2 = _get_terrain_bounds()
 
@@ -972,12 +1006,29 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 					fnode.call("emit_contrail_dot", tail_off, Color(0.92, 0.96, 1.0, 0.88), 2.0, 0.65)
 				fd["contrail_cooldown"] = c_cd
 
-	# Guard both wake and air-field stepping: TerrainCanvas2D._process steps both at 1.0x when in SceneTree.
-	if step_wakes and _terrain != null and is_instance_valid(_terrain):
-		if _terrain.has_method("step_water_wakes"):
-			_terrain.call("step_water_wakes", step_dt)
-		if _terrain.has_method("step_air_field"):
-			_terrain.call("step_air_field", step_dt)
+	# Guard wake, air-field, and unit FX/hit-state stepping: in SceneTree, nodes step themselves at 1.0x.
+	if step_wakes:
+		if _terrain != null and is_instance_valid(_terrain):
+			if _terrain.has_method("step_water_wakes"):
+				_terrain.call("step_water_wakes", step_dt)
+			if _terrain.has_method("step_air_field"):
+				_terrain.call("step_air_field", step_dt)
+		for u in _units:
+			var unode_fx: Node2D = u.get("node", null) as Node2D
+			if unode_fx != null and is_instance_valid(unode_fx) and unode_fx.has_method("step_fx_and_hit_state"):
+				unode_fx.call("step_fx_and_hit_state", step_dt)
+		if _rotor_demo is Dictionary:
+			var rnode_fx: Node2D = (_rotor_demo as Dictionary).get("node", null) as Node2D
+			if rnode_fx != null and is_instance_valid(rnode_fx) and rnode_fx.has_method("step_fx_and_hit_state"):
+				rnode_fx.call("step_fx_and_hit_state", step_dt)
+		if _fixed_wing_craft is Dictionary:
+			var fnode_fx: Node2D = (_fixed_wing_craft as Dictionary).get("node", null) as Node2D
+			if fnode_fx != null and is_instance_valid(fnode_fx) and fnode_fx.has_method("step_fx_and_hit_state"):
+				fnode_fx.call("step_fx_and_hit_state", step_dt)
+
+	# Camera trauma kick is driven strictly by step_simulation() (not _process) for 1.0x parity.
+	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("step_trauma"):
+		_camera_rig.call("step_trauma", step_dt)
 
 	if any_moved:
 		if _fow_enabled and _terrain != null and _terrain.has_method("decay_fow_visible_to_explored"):
@@ -1040,6 +1091,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 		if ke.keycode == KEY_F:
 			_fire_default_artillery()
+		elif ke.keycode == KEY_K:
+			trigger_vfx_preset_cycle()
 		elif ke.keycode == KEY_V:
 			set_enhanced_water(not _enhanced_water)
 		elif ke.keycode == KEY_G:
@@ -1145,15 +1198,67 @@ func _get_primary_shooter() -> Dictionary:
 	return _units[0] if _units.size() > 0 else {}
 
 
+func _append_vfx_light(pos_xy: Vector2, light_z: float, col: Variant, radius_vox: float, intensity: float, duration_s: float) -> void:
+	if not is_finite(pos_xy.x) or not is_finite(pos_xy.y) or not is_finite(light_z):
+		return
+	var c: Color = col as Color if col is Color else Color(1.0, 0.72, 0.25, 1.0)
+	var dur: float = maxf(0.05, duration_s if is_finite(duration_s) else 0.2)
+	var rad: float = maxf(1.0, radius_vox if is_finite(radius_vox) else 32.0)
+	var inten: float = maxf(0.0, intensity if is_finite(intensity) else 1.5)
+	_transient_lights.append({
+		"pos_vs": Vector3(pos_xy.x, pos_xy.y, light_z + 10.0),
+		"radius_vox": rad,
+		"color": [c.r, c.g, c.b],
+		"intensity": inten,
+		"ttl": dur,
+		"max_ttl": dur,
+	})
+	while _transient_lights.size() > MAX_TRANSIENT_LIGHTS:
+		_transient_lights.pop_front()
+	_push_transient_lights()
+
+
+func trigger_vfx_preset_cycle() -> Dictionary:
+	var preset: String = VFX_PRESET_CYCLE[_vfx_preset_idx % VFX_PRESET_CYCLE.size()]
+	_vfx_preset_idx = (_vfx_preset_idx + 1) % VFX_PRESET_CYCLE.size()
+	return play_vfx_preset_on_selected(preset)
+
+
+func play_vfx_preset_on_selected(preset_name: String = "") -> Dictionary:
+	var target_unit: Dictionary = _get_primary_shooter()
+	if target_unit.is_empty():
+		return {"ok": false, "error": "no unit selected"}
+	var unode: Node2D = target_unit.get("node", null) as Node2D
+	if unode == null or not is_instance_valid(unode) or not unode.has_method("play_vfx_tree"):
+		return {"ok": false, "error": "selected unit lacks play_vfx_tree"}
+	var preset: String = preset_name.strip_edges()
+	if preset.is_empty():
+		preset = VFX_PRESET_CYCLE[_vfx_preset_idx % VFX_PRESET_CYCLE.size()]
+	var aim_rad: float = float(target_unit.get("aim_world_yaw_rad", deg_to_rad(float(target_unit.get("heading_deg", 0.0)))))
+	var light_cb := Callable(self, "_append_vfx_light")
+	var res: Dictionary = unode.call("play_vfx_tree", preset, Vector2.ZERO, _terrain, _camera_rig, aim_rad, light_cb, null, true) as Dictionary
+	res["preset"] = preset
+	res["unit_id"] = str(target_unit["id"])
+	_last_vfx_preset = preset
+	_sync_scene()
+	_update_hud_status()
+	if _hud != null and is_instance_valid(_hud):
+		_hud.call("set_status_message", "VFX preset: %s on %s" % [preset, str(target_unit["id"])])
+	return res
+
+
 func fire_artillery_at(target_xy: Vector2) -> Dictionary:
 	if _terrain == null or not is_instance_valid(_terrain):
 		return {"ok": false, "error": "terrain missing"}
 	var shooter: Dictionary = _get_primary_shooter()
+	var aim_rad: float = 0.0
+	var sxy: Vector2 = target_xy
 	if not shooter.is_empty():
-		var sxy: Vector2 = shooter["world_xy"] as Vector2
+		sxy = shooter["world_xy"] as Vector2
+		aim_rad = float(shooter.get("aim_world_yaw_rad", deg_to_rad(float(shooter["heading_deg"]))))
 		var aim: Vector2 = target_xy - sxy
 		if aim.length_squared() > 1e-4:
-			var aim_rad: float = atan2(aim.y, aim.x)
+			aim_rad = atan2(aim.y, aim.x)
 			var heading_deg: float = fposmod(rad_to_deg(aim_rad), 360.0)
 			shooter["heading_deg"] = heading_deg
 			shooter["aim_world_yaw_rad"] = aim_rad
@@ -1176,40 +1281,43 @@ func fire_artillery_at(target_xy: Vector2) -> Dictionary:
 			var rnode_t: Node2D = recoil_unit.get("node", null) as Node2D
 			if rnode_t != null and is_instance_valid(rnode_t) and rnode_t.has_method("fire_turret_with_recoil"):
 				rnode_t.call("fire_turret_with_recoil", str(recoil_unit.get("turret_part_id", "")), "", TANK_RECOIL_IMPULSE, 0.0)
-		var sz: float = _sample_ground_z(sxy)
-		_transient_lights.append({
-			"pos_vs": Vector3(sxy.x, sxy.y, sz + 10.0),
-			"radius_vox": 68.0,
-			"color": [1.0, 0.74, 0.28],
-			"intensity": 2.6,
-			"ttl": MUZZLE_FLASH_SEC,
-			"max_ttl": MUZZLE_FLASH_SEC,
-		})
 
 	var tz: float = _sample_ground_z(target_xy)
-	_transient_lights.append({
-		"pos_vs": Vector3(target_xy.x, target_xy.y, tz + 12.0),
-		"radius_vox": 96.0,
-		"color": [1.0, 0.48, 0.14],
-		"intensity": 3.4,
-		"ttl": EXPLOSION_FLASH_SEC,
-		"max_ttl": EXPLOSION_FLASH_SEC,
-	})
-	while _transient_lights.size() > MAX_TRANSIENT_LIGHTS:
-		_transient_lights.pop_front()
-	_push_transient_lights()
-
-	var crater_res: Dictionary = _terrain.call("carve_crater", target_xy, 18.0, 10.0, 2.0) as Dictionary
-	if _terrain.has_method("trigger_blast_shockwave"):
-		_terrain.call("trigger_blast_shockwave", target_xy, 5.5, 95.0, 14.0, 1.65)
-	if not shooter.is_empty():
-		var snode_fx: Node2D = shooter["node"] as Node2D
+	var crater_res: Dictionary = _terrain.call("carve_crater", target_xy, 18.0, 10.0, 2.0, false) as Dictionary
+	var light_cb := Callable(self, "_append_vfx_light")
+	var snode_fx: Node2D = shooter.get("node", null) as Node2D if not shooter.is_empty() else null
+	if snode_fx != null and is_instance_valid(snode_fx) and snode_fx.has_method("play_vfx_tree"):
+		snode_fx.call("play_vfx_tree", "cannon_muzzle", Vector2.ZERO, _terrain, _camera_rig, aim_rad, light_cb, null, false)
+		snode_fx.call("play_vfx_tree", "artillery_explosion", Vector2.ZERO, _terrain, _camera_rig, aim_rad, light_cb, Vector3(target_xy.x, target_xy.y, tz), false)
+	else:
+		if not shooter.is_empty():
+			var sz: float = _sample_ground_z(sxy)
+			_transient_lights.append({
+				"pos_vs": Vector3(sxy.x, sxy.y, sz + 10.0),
+				"radius_vox": 68.0,
+				"color": [1.0, 0.74, 0.28],
+				"intensity": 2.6,
+				"ttl": MUZZLE_FLASH_SEC,
+				"max_ttl": MUZZLE_FLASH_SEC,
+			})
+		_transient_lights.append({
+			"pos_vs": Vector3(target_xy.x, target_xy.y, tz + 12.0),
+			"radius_vox": 96.0,
+			"color": [1.0, 0.48, 0.14],
+			"intensity": 3.4,
+			"ttl": EXPLOSION_FLASH_SEC,
+			"max_ttl": EXPLOSION_FLASH_SEC,
+		})
+		while _transient_lights.size() > MAX_TRANSIENT_LIGHTS:
+			_transient_lights.pop_front()
+		_push_transient_lights()
+		if _terrain.has_method("trigger_blast_shockwave"):
+			_terrain.call("trigger_blast_shockwave", target_xy, 5.5, 95.0, 14.0, 1.65)
 		if snode_fx != null and is_instance_valid(snode_fx) and snode_fx.has_method("emit_shockwave_ring"):
 			var offset_art_px := Vector2.ZERO
 			if _terrain.has_method("world_to_canvas_pos"):
-				var sxy_fx: Vector2 = shooter["world_xy"] as Vector2
-				var sz_fx: float = _sample_ground_z(sxy_fx)
-				var s_cp: Vector2 = _terrain.call("world_to_canvas_pos", Vector3(sxy_fx.x, sxy_fx.y, sz_fx)) as Vector2
+				var sz_fx: float = _sample_ground_z(sxy)
+				var s_cp: Vector2 = _terrain.call("world_to_canvas_pos", Vector3(sxy.x, sxy.y, sz_fx)) as Vector2
 				var t_cp: Vector2 = _terrain.call("world_to_canvas_pos", Vector3(target_xy.x, target_xy.y, tz)) as Vector2
 				var ps_fx: float = maxf(1.0, float(_terrain.get("pixel_scale")))
 				offset_art_px = (t_cp - s_cp) / ps_fx
@@ -1560,6 +1668,7 @@ func spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionar
 		"world_xy": spawn_xy,
 		"world_z": wl,
 		"heading_deg": heading_deg,
+		"prev_speed": 0.0,
 		"unit_height_vox": 27.0,
 		"speed": TANK_MOVE_SPEED,
 		"fow_radius": TANK_FOW_RADIUS,
@@ -1674,6 +1783,9 @@ func quickload(path: String = "") -> Dictionary:
 						u["world_z"] = _sample_ground_z(nxy)
 
 	set_beacon_jet_demo_enabled(false)
+	_clear_all_unit_fx()
+	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("clear_trauma_kick"):
+		_camera_rig.call("clear_trauma_kick")
 	_clear_all_trooper_brushes()
 	if bool(res.get("reloaded_map", false)):
 		if _terrain.has_method("clear_water_wakes"):
@@ -1686,6 +1798,7 @@ func quickload(path: String = "") -> Dictionary:
 		_spawn_trees()
 
 	_transient_lights.clear()
+	_push_transient_lights()
 	_reveal_all_friendly_fow(true)
 	_rebuild_tactical_rings()
 	_sync_scene()
@@ -1738,4 +1851,630 @@ func get_state_summary() -> Dictionary:
 		"y_band_height": int(_batch.get("y_band_height")) if (_batch != null and is_instance_valid(_batch)) else 0,
 		"quicksave_path": quicksave_path,
 		"units": unit_list,
+	}
+
+
+# --- Hardened Agent Playtest Contract (vsplaytest/1) ---
+
+static func _safe_num(v: Variant, fallback: float = 0.0) -> float:
+	if v is float or v is int:
+		var f: float = float(v)
+		if is_finite(f):
+			return f
+	return fallback
+
+
+static func _try_as_finite_num(v: Variant) -> Dictionary:
+	if v is bool:
+		return {"ok": false, "num": 0.0}
+	if v is float or v is int:
+		var f: float = float(v)
+		if is_finite(f):
+			return {"ok": true, "num": f}
+	return {"ok": false, "num": 0.0}
+
+
+static func _try_as_vec2(v: Variant) -> Dictionary:
+	if v is Vector2:
+		var v2: Vector2 = v as Vector2
+		if is_finite(v2.x) and is_finite(v2.y):
+			return {"ok": true, "vec": v2}
+		return {"ok": false, "vec": Vector2.ZERO}
+	if v is Array and (v as Array).size() >= 2:
+		var arr: Array = v as Array
+		var rx: Dictionary = _try_as_finite_num(arr[0])
+		var ry: Dictionary = _try_as_finite_num(arr[1])
+		if bool(rx["ok"]) and bool(ry["ok"]):
+			return {"ok": true, "vec": Vector2(float(rx["num"]), float(ry["num"]))}
+	return {"ok": false, "vec": Vector2.ZERO}
+
+
+static func _vec2_arr(v: Vector2) -> Array:
+	return [_safe_num(v.x, 0.0), _safe_num(v.y, 0.0)]
+
+
+static func _sanitize_json_value(v: Variant) -> Variant:
+	if v == null:
+		return null
+	if v is bool or v is String or v is int:
+		return v
+	if v is float:
+		var f: float = float(v)
+		return f if is_finite(f) else 0.0
+	if v is Vector2:
+		var v2: Vector2 = v as Vector2
+		return [_safe_num(v2.x, 0.0), _safe_num(v2.y, 0.0)]
+	if v is Vector3:
+		var v3: Vector3 = v as Vector3
+		return [_safe_num(v3.x, 0.0), _safe_num(v3.y, 0.0), _safe_num(v3.z, 0.0)]
+	if v is Color:
+		var c: Color = v as Color
+		return [_safe_num(c.r, 0.0), _safe_num(c.g, 0.0), _safe_num(c.b, 0.0), _safe_num(c.a, 1.0)]
+	if v is Array:
+		var out_a: Array = []
+		for item in (v as Array):
+			out_a.append(_sanitize_json_value(item))
+		return out_a
+	if v is PackedStringArray:
+		var out_s: Array = []
+		for s in (v as PackedStringArray):
+			out_s.append(str(s))
+		return out_s
+	if v is Dictionary:
+		var out_d: Dictionary = {}
+		for k in (v as Dictionary).keys():
+			out_d[str(k)] = _sanitize_json_value((v as Dictionary)[k])
+		return out_d
+	return str(v)
+
+
+func _find_unit_index(unit_id: String) -> int:
+	for i in range(_units.size()):
+		if str(_units[i]["id"]) == unit_id:
+			return i
+	return -1
+
+
+func get_test_state() -> Dictionary:
+	var crater_cnt: int = 0
+	var vram_bytes: int = 0
+	if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("get_telemetry"):
+		var tel: Dictionary = _terrain.call("get_telemetry") as Dictionary
+		crater_cnt = int(tel.get("crater_count", 0))
+		vram_bytes = int(tel.get("vram_bytes", 0))
+
+	var cam_center := Vector2.ZERO
+	var cam_yaw: float = 0.0
+	var cam_pitch: float = 42.8
+	var cam_ps: float = 2.0
+	var cam_kick := Vector2.ZERO
+	if _camera_rig != null and is_instance_valid(_camera_rig):
+		var cv: Variant = _camera_rig.get("center_vs")
+		if cv is Vector2:
+			cam_center = cv as Vector2
+		cam_yaw = _safe_num(_camera_rig.get("orbit_deg"), 0.0)
+		cam_pitch = _safe_num(_camera_rig.get("pitch_deg"), 42.8)
+		cam_ps = _safe_num(_camera_rig.get("pixel_scale"), 2.0)
+		if _camera_rig.has_method("get_kick_offset_px"):
+			var kv: Variant = _camera_rig.call("get_kick_offset_px")
+			if kv is Vector2:
+				cam_kick = kv as Vector2
+
+	var sel_ids_arr: Array = []
+	for sid in _selected_ids:
+		sel_ids_arr.append(str(sid))
+
+	var active_fx_total: int = 0
+	var unit_entries: Array = []
+	for u in _units:
+		var unode: Node2D = u.get("node", null) as Node2D
+		var uxy: Vector2 = u["world_xy"] as Vector2
+		var u_flooded: bool = false
+		if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("is_flooded"):
+			u_flooded = bool(_terrain.call("is_flooded", uxy.x, uxy.y))
+		var u_fx: int = 0
+		var u_flash: float = 0.0
+		var u_hitstop: bool = false
+		var u_shear := Vector2.ZERO
+		var u_squash: float = 1.0
+		var u_alt: float = 0.0
+		if unode != null and is_instance_valid(unode):
+			if unode.has_method("get_active_fx_count"):
+				u_fx = int(unode.call("get_active_fx_count"))
+			if unode.has_method("get_hit_flash_amount"):
+				u_flash = _safe_num(unode.call("get_hit_flash_amount"), 0.0)
+			if unode.has_method("is_in_hitstop"):
+				u_hitstop = bool(unode.call("is_in_hitstop"))
+			var sh_v: Variant = unode.get("deform_shear_xy")
+			if sh_v is Vector2:
+				u_shear = sh_v as Vector2
+			u_squash = _safe_num(unode.get("deform_squash_z"), 1.0)
+			u_alt = _safe_num(unode.get("altitude_vox"), 0.0)
+		active_fx_total += u_fx
+		unit_entries.append({
+			"id": str(u["id"]),
+			"kind": str(u["kind"]),
+			"pos_xy": _vec2_arr(uxy),
+			"z": _safe_num(u.get("world_z", 0.0), 0.0),
+			"heading_deg": _safe_num(u.get("heading_deg", 0.0), 0.0),
+			"flooded": u_flooded,
+			"speed": _safe_num(u.get("prev_speed", 0.0), 0.0),
+			"active_fx": u_fx,
+			"hit_flash": u_flash,
+			"hitstop": u_hitstop,
+			"pose_shear_xy": _vec2_arr(u_shear),
+			"pose_squash_z": u_squash,
+			"pose_alt_vox": u_alt,
+		})
+
+	if _rotor_demo is Dictionary:
+		var rnode: Node2D = (_rotor_demo as Dictionary).get("node", null) as Node2D
+		if rnode != null and is_instance_valid(rnode) and rnode.has_method("get_active_fx_count"):
+			active_fx_total += int(rnode.call("get_active_fx_count"))
+	if _fixed_wing_craft is Dictionary:
+		var fnode: Node2D = (_fixed_wing_craft as Dictionary).get("node", null) as Node2D
+		if fnode != null and is_instance_valid(fnode) and fnode.has_method("get_active_fx_count"):
+			active_fx_total += int(fnode.call("get_active_fx_count"))
+
+	return {
+		"schema": "vsplaytest/1",
+		"map_name": _current_map_name,
+		"sim_time_s": _safe_num(_sim_time_s, 0.0),
+		"unit_count": _units.size(),
+		"selected_ids": sel_ids_arr,
+		"crater_count": crater_cnt,
+		"vram_bytes": vram_bytes,
+		"active_lights": _transient_lights.size(),
+		"active_fx_total": active_fx_total,
+		"camera": {
+			"center_vs": _vec2_arr(cam_center),
+			"yaw_deg": cam_yaw,
+			"pitch_deg": cam_pitch,
+			"pixel_scale": cam_ps,
+			"kick_offset_px": _vec2_arr(cam_kick),
+		},
+		"flags": {
+			"fow": _fow_enabled,
+			"xray": _xray_enabled,
+			"water": _enhanced_water,
+			"foliage": _foliage_wind_enabled,
+			"rotor": _rotor_demo != null,
+			"beacon_jet": _beacon_jet_enabled,
+		},
+		"units": unit_entries,
+	}
+
+
+func apply_test_state(requested: Dictionary) -> Dictionary:
+	var ok: bool = true
+	var applied: Array = []
+	var warnings: Array = []
+	var degraded_vfx: bool = false
+	var bounds: Vector2 = _get_terrain_bounds()
+
+	if requested.has("map_name"):
+		var req_map: String = str(requested["map_name"]).strip_edges()
+		if not MAP_NAMES.has(req_map):
+			ok = false
+			warnings.append("unknown map_name: %s" % req_map)
+		elif load_map(req_map):
+			applied.append("map_name:%s" % req_map)
+		else:
+			ok = false
+			warnings.append("load_map failed: %s" % req_map)
+
+	if requested.has("flags") and requested["flags"] is Dictionary:
+		var fl: Dictionary = requested["flags"] as Dictionary
+		if fl.has("fow"):
+			set_fow_enabled(bool(fl["fow"]))
+			applied.append("flags.fow")
+		if fl.has("xray"):
+			set_xray_enabled(bool(fl["xray"]))
+			applied.append("flags.xray")
+		if fl.has("water"):
+			set_enhanced_water(bool(fl["water"]))
+			applied.append("flags.water")
+		if fl.has("foliage"):
+			set_foliage_wind_enabled(bool(fl["foliage"]))
+			applied.append("flags.foliage")
+		if fl.has("rotor"):
+			set_rotor_demo_enabled(bool(fl["rotor"]))
+			applied.append("flags.rotor")
+		if fl.has("beacon_jet"):
+			set_beacon_jet_demo_enabled(bool(fl["beacon_jet"]))
+			applied.append("flags.beacon_jet")
+
+	if requested.has("units"):
+		var u_req: Variant = requested["units"]
+		var overrides: Array = []
+		if u_req is Dictionary:
+			var ud: Dictionary = u_req as Dictionary
+			for uid_k in ud.keys():
+				var entry_v: Variant = ud[uid_k]
+				if entry_v is Dictionary:
+					var copy_d: Dictionary = (entry_v as Dictionary).duplicate()
+					copy_d["id"] = str(uid_k)
+					overrides.append(copy_d)
+		elif u_req is Array:
+			for item in (u_req as Array):
+				if item is Dictionary:
+					overrides.append(item)
+		var units_dirty: bool = false
+		for ov_v in overrides:
+			var ov: Dictionary = ov_v as Dictionary
+			var uid: String = str(ov.get("id", "")).strip_edges()
+			var idx: int = _find_unit_index(uid)
+			if idx < 0:
+				ok = false
+				warnings.append("unknown unit id: %s" % uid)
+				continue
+			var u: Dictionary = _units[idx]
+			if ov.has("pos_xy"):
+				var pv: Dictionary = _try_as_vec2(ov["pos_xy"])
+				if not bool(pv["ok"]):
+					ok = false
+					warnings.append("invalid pos_xy for %s" % uid)
+				else:
+					var raw_xy: Vector2 = pv["vec"] as Vector2
+					var clamped_xy := Vector2(
+						clampf(raw_xy.x, -bounds.x + 16.0, bounds.x - 16.0),
+						clampf(raw_xy.y, -bounds.y + 16.0, bounds.y - 16.0)
+					)
+					u["world_xy"] = clamped_xy
+					u["has_target"] = false
+					u["move_target"] = clamped_xy
+					u["prev_speed"] = 0.0
+					if bool(u.get("amphibious", false)) and _is_cell_flooded(clamped_xy):
+						u["world_z"] = _get_water_level_z() + float(u.get("buoyancy_heave_z", 0.0))
+					else:
+						u["world_z"] = _sample_ground_z(clamped_xy)
+					units_dirty = true
+					applied.append("units.%s.pos_xy" % uid)
+			if ov.has("heading_deg"):
+				var hv: Dictionary = _try_as_finite_num(ov["heading_deg"])
+				if not bool(hv["ok"]):
+					ok = false
+					warnings.append("invalid heading_deg for %s" % uid)
+				else:
+					var hd: float = fposmod(float(hv["num"]), 360.0)
+					u["heading_deg"] = hd
+					u["aim_world_yaw_rad"] = deg_to_rad(hd)
+					var unode: Node2D = u.get("node", null) as Node2D
+					var root_pid: String = str(u.get("root_part_id", ""))
+					if unode != null and is_instance_valid(unode) and not root_pid.is_empty() and unode.has_method("set_part_angle_deg"):
+						unode.call("set_part_angle_deg", root_pid, hd)
+					units_dirty = true
+					applied.append("units.%s.heading_deg" % uid)
+		if units_dirty:
+			_reveal_all_friendly_fow(true)
+			_rebuild_tactical_rings()
+			_sync_scene()
+
+	if requested.has("select_ids") and requested["select_ids"] is Array:
+		_selected_ids.clear()
+		for sid_v in (requested["select_ids"] as Array):
+			var sid: String = str(sid_v).strip_edges()
+			if not select_unit_by_id(sid, true):
+				warnings.append("unknown select_id: %s" % sid)
+		applied.append("select_ids")
+
+	if requested.has("move_order"):
+		var mo: Variant = requested["move_order"]
+		var mo_target: Variant = null
+		if mo is Dictionary:
+			var mod: Dictionary = mo as Dictionary
+			if mod.has("select_ids") and mod["select_ids"] is Array:
+				_selected_ids.clear()
+				for sid_v in (mod["select_ids"] as Array):
+					select_unit_by_id(str(sid_v).strip_edges(), true)
+			mo_target = mod.get("target_xy", null)
+		else:
+			mo_target = mo
+		var mv: Dictionary = _try_as_vec2(mo_target)
+		if not bool(mv["ok"]):
+			ok = false
+			warnings.append("invalid move_order target_xy")
+		else:
+			var moved_cnt: int = issue_move_order(mv["vec"] as Vector2)
+			if moved_cnt <= 0:
+				ok = false
+				warnings.append("move_order affected 0 units")
+			else:
+				applied.append("move_order")
+
+	if requested.has("fire_at"):
+		var fa: Variant = requested["fire_at"]
+		var fa_target: Variant = (fa as Dictionary).get("target_xy", null) if (fa is Dictionary) else fa
+		var fv: Dictionary = _try_as_vec2(fa_target)
+		if not bool(fv["ok"]):
+			ok = false
+			warnings.append("invalid fire_at target")
+		else:
+			var f_res: Dictionary = fire_artillery_at(fv["vec"] as Vector2)
+			if not bool(f_res.get("ok", false)):
+				ok = false
+				warnings.append("fire_artillery_at failed")
+			else:
+				applied.append("fire_at")
+
+	if requested.has("play_vfx"):
+		var pv_req: Variant = requested["play_vfx"]
+		var preset_or_spec: Variant = null
+		var vfx_uid: String = ""
+		var has_wxy: bool = false
+		var wxy_vec := Vector2.ZERO
+		if pv_req is String:
+			preset_or_spec = str(pv_req)
+		elif pv_req is Dictionary:
+			var pvd: Dictionary = pv_req as Dictionary
+			preset_or_spec = pvd.get("preset_or_spec", pvd.get("preset", pvd.get("spec", "")))
+			vfx_uid = str(pvd.get("unit_id", "")).strip_edges()
+			if pvd.has("world_xy") and pvd["world_xy"] != null:
+				var wv: Dictionary = _try_as_vec2(pvd["world_xy"])
+				if not bool(wv["ok"]):
+					ok = false
+					warnings.append("invalid play_vfx.world_xy")
+				else:
+					has_wxy = true
+					wxy_vec = wv["vec"] as Vector2
+		else:
+			ok = false
+			warnings.append("invalid play_vfx payload")
+		var target_u: Dictionary = {}
+		if not vfx_uid.is_empty():
+			var vidx: int = _find_unit_index(vfx_uid)
+			if vidx >= 0:
+				target_u = _units[vidx]
+			else:
+				ok = false
+				warnings.append("unknown play_vfx.unit_id: %s" % vfx_uid)
+		else:
+			target_u = _get_primary_shooter()
+		if ok and not target_u.is_empty() and preset_or_spec != null:
+			var vnode: Node2D = target_u.get("node", null) as Node2D
+			if vnode == null or not is_instance_valid(vnode) or not vnode.has_method("play_vfx_tree"):
+				ok = false
+				warnings.append("unit lacks play_vfx_tree")
+			else:
+				var aim_r: float = float(target_u.get("aim_world_yaw_rad", deg_to_rad(float(target_u.get("heading_deg", 0.0)))))
+				var light_cb := Callable(self, "_append_vfx_light")
+				var ov_v3: Variant = null
+				if has_wxy:
+					ov_v3 = Vector3(wxy_vec.x, wxy_vec.y, _sample_ground_z(wxy_vec))
+				var vres: Dictionary = vnode.call("play_vfx_tree", preset_or_spec, Vector2.ZERO, _terrain, _camera_rig, aim_r, light_cb, ov_v3, true) as Dictionary
+				if not bool(vres.get("ok", false)):
+					ok = false
+					warnings.append("play_vfx_tree failed: %s" % str(vres.get("errors", vres.get("error", "invalid"))))
+				else:
+					applied.append("play_vfx")
+					var rep_v: Variant = vres.get("report", {})
+					if rep_v is Dictionary and bool((rep_v as Dictionary).get("degraded", false)):
+						degraded_vfx = true
+						warnings.append("vfx degraded")
+
+	var steps_n: int = 0
+	if requested.has("steps"):
+		var sv: Dictionary = _try_as_finite_num(requested["steps"])
+		if bool(sv["ok"]):
+			steps_n = clampi(int(roundf(float(sv["num"]))), 0, 1000)
+		else:
+			ok = false
+			warnings.append("invalid steps")
+	var step_dt_s: float = 1.0 / 60.0
+	if requested.has("step_dt"):
+		var dtv: Dictionary = _try_as_finite_num(requested["step_dt"])
+		if bool(dtv["ok"]):
+			step_dt_s = clampf(float(dtv["num"]), 0.0, 0.25)
+		else:
+			ok = false
+			warnings.append("invalid step_dt")
+	if steps_n > 0:
+		for _si in range(steps_n):
+			step_simulation(step_dt_s, true)
+		applied.append("steps:%d" % steps_n)
+
+	return {
+		"ok": ok,
+		"applied": applied,
+		"warnings": warnings,
+		"degraded_vfx": degraded_vfx,
+		"state": get_test_state(),
+	}
+
+
+static func _resolve_state_path(state: Dictionary, path: String) -> Dictionary:
+	var clean_p: String = path.strip_edges()
+	if clean_p.is_empty():
+		return {"found": false, "value": null}
+	var tokens: PackedStringArray = clean_p.split(".", false)
+	if tokens.is_empty():
+		return {"found": false, "value": null}
+	var cur: Variant = state
+	for tok in tokens:
+		var t: String = str(tok)
+		if cur is Dictionary:
+			var d: Dictionary = cur as Dictionary
+			if not d.has(t):
+				return {"found": false, "value": null}
+			cur = d[t]
+		elif cur is Array:
+			var arr: Array = cur as Array
+			if t.is_valid_int():
+				var idx: int = int(t)
+				if idx < 0 or idx >= arr.size():
+					return {"found": false, "value": null}
+				cur = arr[idx]
+			else:
+				var matched: bool = false
+				for elem in arr:
+					if elem is Dictionary and str((elem as Dictionary).get("id", "")) == t:
+						cur = elem
+						matched = true
+						break
+				if not matched:
+					return {"found": false, "value": null}
+		else:
+			return {"found": false, "value": null}
+	return {"found": true, "value": cur}
+
+
+static func _primitives_equal(actual: Variant, expected: Variant, tol: float) -> bool:
+	if actual == null or expected == null:
+		return actual == null and expected == null
+	if actual is bool or expected is bool:
+		return (actual is bool) and (expected is bool) and bool(actual) == bool(expected)
+	if actual is String or expected is String:
+		return (actual is String) and (expected is String) and str(actual) == str(expected)
+	var na: Dictionary = _try_as_finite_num(actual)
+	var ne: Dictionary = _try_as_finite_num(expected)
+	if bool(na["ok"]) and bool(ne["ok"]):
+		return absf(float(na["num"]) - float(ne["num"])) <= tol
+	return false
+
+
+func run_playtest_scenario(scenario: Dictionary) -> Dictionary:
+	var setup_req: Dictionary = (scenario.get("setup", {}) as Dictionary) if scenario.get("setup") is Dictionary else {}
+	var setup_res: Dictionary = apply_test_state(setup_req)
+	var initial: Dictionary = get_test_state()
+
+	var actions_req: Dictionary = (scenario.get("actions", {}) as Dictionary) if scenario.get("actions") is Dictionary else {}
+	var actions_res: Dictionary = apply_test_state(actions_req)
+	var final_state: Dictionary = get_test_state()
+
+	var degraded_vfx: bool = bool(setup_res.get("degraded_vfx", false)) or bool(actions_res.get("degraded_vfx", false))
+	var warnings_all: Array = []
+	for w in (setup_res.get("warnings", []) as Array):
+		warnings_all.append(str(w))
+	for w2 in (actions_res.get("warnings", []) as Array):
+		warnings_all.append(str(w2))
+
+	var checks: Array = []
+	var deltas: Dictionary = {}
+	var assertions_v: Variant = scenario.get("assertions", [])
+	if assertions_v is Array:
+		for av in (assertions_v as Array):
+			if not (av is Dictionary):
+				checks.append({"path": "", "op": "", "passed": false, "reason": "invalid_assertion", "expected": null, "actual": null})
+				continue
+			var ad: Dictionary = av as Dictionary
+			var path_s: String = str(ad.get("path", "")).strip_edges()
+			var op_s: String = str(ad.get("op", "")).strip_edges()
+			var exp_v: Variant = ad.get("value", null)
+			var tol: float = maxf(0.0, _safe_num(ad.get("tol", 1e-4), 1e-4))
+			var fin_r: Dictionary = _resolve_state_path(final_state, path_s)
+			var ini_r: Dictionary = _resolve_state_path(initial, path_s)
+			var passed: bool = false
+			var reason_s: String = "ok"
+			var actual_out: Variant = fin_r.get("value", null)
+
+			if op_s == "eq":
+				if not bool(fin_r["found"]):
+					passed = false
+					reason_s = "missing_path"
+				else:
+					passed = _primitives_equal(actual_out, exp_v, tol)
+					reason_s = "ok" if passed else "mismatch"
+			elif op_s == "gt" or op_s == "gte" or op_s == "lt" or op_s == "lte":
+				if not bool(fin_r["found"]):
+					passed = false
+					reason_s = "missing_path"
+				else:
+					var fn_r: Dictionary = _try_as_finite_num(actual_out)
+					var en_r: Dictionary = _try_as_finite_num(exp_v)
+					if not bool(fn_r["ok"]) or not bool(en_r["ok"]):
+						passed = false
+						reason_s = "missing_path"
+					else:
+						var fv: float = float(fn_r["num"])
+						var ev: float = float(en_r["num"])
+						if op_s == "gt":
+							passed = fv > ev
+						elif op_s == "gte":
+							passed = fv >= ev - tol
+						elif op_s == "lt":
+							passed = fv < ev
+						else:
+							passed = fv <= ev + tol
+						reason_s = "ok" if passed else "mismatch"
+			elif op_s == "delta_eq" or op_s == "delta_gte" or op_s == "delta_lte":
+				if not bool(ini_r["found"]) or not bool(fin_r["found"]):
+					passed = false
+					reason_s = "missing_path"
+				else:
+					var in_r: Dictionary = _try_as_finite_num(ini_r["value"])
+					var fn_r2: Dictionary = _try_as_finite_num(fin_r["value"])
+					var en_r2: Dictionary = _try_as_finite_num(exp_v)
+					if not bool(in_r["ok"]) or not bool(fn_r2["ok"]) or not bool(en_r2["ok"]):
+						passed = false
+						reason_s = "missing_path"
+					else:
+						var dv: float = float(fn_r2["num"]) - float(in_r["num"])
+						var ev2: float = float(en_r2["num"])
+						deltas[path_s] = _safe_num(dv, 0.0)
+						actual_out = _safe_num(dv, 0.0)
+						if op_s == "delta_eq":
+							passed = absf(dv - ev2) <= tol
+						elif op_s == "delta_gte":
+							passed = dv >= ev2 - tol
+						else:
+							passed = dv <= ev2 + tol
+						reason_s = "ok" if passed else "mismatch"
+			elif op_s == "delta_dist_gte" or op_s == "delta_dist_lte":
+				if not bool(ini_r["found"]) or not bool(fin_r["found"]):
+					passed = false
+					reason_s = "missing_path"
+				else:
+					var iv_r: Dictionary = _try_as_vec2(ini_r["value"])
+					var fv_r: Dictionary = _try_as_vec2(fin_r["value"])
+					var ev_r: Dictionary = _try_as_finite_num(exp_v)
+					if not bool(iv_r["ok"]) or not bool(fv_r["ok"]) or not bool(ev_r["ok"]):
+						passed = false
+						reason_s = "missing_path"
+					else:
+						var dist_v: float = (fv_r["vec"] as Vector2).distance_to(iv_r["vec"] as Vector2)
+						var ev3: float = float(ev_r["num"])
+						deltas[path_s] = _safe_num(dist_v, 0.0)
+						actual_out = _safe_num(dist_v, 0.0)
+						if op_s == "delta_dist_gte":
+							passed = dist_v >= ev3 - tol
+						else:
+							passed = dist_v <= ev3 + tol
+						reason_s = "ok" if passed else "mismatch"
+			else:
+				passed = false
+				reason_s = "unknown_op"
+
+			checks.append({
+				"path": path_s,
+				"op": op_s,
+				"passed": passed,
+				"reason": reason_s,
+				"expected": _sanitize_json_value(exp_v),
+				"actual": _sanitize_json_value(actual_out),
+			})
+
+	var any_failed: bool = (not bool(setup_res.get("ok", false))) or (not bool(actions_res.get("ok", false)))
+	for chk in checks:
+		if not bool((chk as Dictionary).get("passed", false)):
+			any_failed = true
+			break
+
+	var visual_review: bool = bool(scenario.get("visual_review_required", false))
+	var verdict: String = "pass"
+	if any_failed:
+		verdict = "fail"
+	elif visual_review or degraded_vfx:
+		verdict = "needs_review"
+
+	return {
+		"schema": "vsplaytest/1",
+		"verdict": verdict,
+		"degraded_vfx": degraded_vfx,
+		"setup_ok": bool(setup_res.get("ok", false)),
+		"actions_ok": bool(actions_res.get("ok", false)),
+		"warnings": warnings_all,
+		"checks": checks,
+		"deltas": deltas,
+		"initial": initial,
+		"final": final_state,
 	}

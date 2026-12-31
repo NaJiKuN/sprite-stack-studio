@@ -1925,6 +1925,8 @@ _CANVAS2D_BUNDLE_SCRIPTS: tuple[str, ...] = (
     "VoxelTerrainCanvas2D.gd",
     "SpriteStack2D.gd",
     "SpriteStackBatch2D.gd",
+    "SpriteStackMotion2D.gd",
+    "SpriteStackVfx2D.gd",
 )
 _CANVAS2D_BUNDLE_SHADERS: tuple[str, ...] = (
     "voxel_terrain_canvas2d.gdshader",

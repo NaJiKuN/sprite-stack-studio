@@ -12,6 +12,8 @@
  *   - Dynamic canvasToWorldPos (clamp(ceil(z_span / eff_step_z), 8, 511))
  */
 
+import { compileVfxTree } from "../../runtime/sprite_stack_runtime.js?v=283";
+
 export const Q10_SCALE = 1024;
 export const NO_WATER_Z = -900.0;
 export const PYR_B1 = 8;
@@ -1542,6 +1544,7 @@ export class TrackBEditorState {
 
     this.props = [];
     this.pointLights = [];
+    this._vfxLights = [];
     this.rings = [];
     this.craterLog = [];
     this.sculptDirty = false;
@@ -1669,6 +1672,7 @@ export class TrackBEditorState {
 
     this.props = [];
     this.pointLights = [];
+    this._vfxLights = [];
     this.rings = [];
     this.fowEnabled = false;
     this.craterLog = [];
@@ -2118,6 +2122,78 @@ export class TrackBEditorState {
     return true;
   }
 
+  playVfxTree(specOrPreset, worldXY) {
+    const res = compileVfxTree(specOrPreset);
+    if (!res.ok || !res.compiled) {
+      return { ok: false, report: res.report, triggered_shockwaves: 0, triggered_lights: 0 };
+    }
+    if (
+      !Array.isArray(worldXY) ||
+      worldXY.length < 2 ||
+      !isFiniteNum(worldXY[0]) ||
+      !isFiniteNum(worldXY[1]) ||
+      Math.abs(worldXY[0]) > MAX_WORLD_COORD ||
+      Math.abs(worldXY[1]) > MAX_WORLD_COORD
+    ) {
+      res.report.ok = false;
+      res.report.errors = res.report.errors.concat(["worldXY must be a finite [x, y] pair within [-8192..8192]"]);
+      return { ok: false, report: res.report, triggered_shockwaves: 0, triggered_lights: 0 };
+    }
+
+    const wx = worldXY[0];
+    const wy = worldXY[1];
+    const hz = this.loaded ? this.sampleHeight(wx, wy) : 0.0;
+    const nodes = res.compiled.nodes || [];
+    let triggeredShockwaves = 0;
+    let triggeredLights = 0;
+
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (!node || typeof node !== "object") continue;
+      const radiusPx = isFiniteNum(node.radius_px) ? node.radius_px : 12.0;
+      if (node.kind === "shockwave") {
+        const fired = this.triggerBlastShockwave(
+          [wx, wy],
+          Math.max(1.5, radiusPx * 0.12),
+          Math.max(45.0, radiusPx * 3.8),
+          Math.max(6.0, radiusPx * 0.45),
+          1.65
+        );
+        if (fired) triggeredShockwaves += 1;
+      } else if (node.kind === "light_pulse") {
+        const hex = Array.isArray(node.ramp) && typeof node.ramp[0] === "string"
+          ? node.ramp[0].replace(/^#/, "")
+          : "fee761";
+        const r = parseInt(hex.slice(0, 2), 16) / 255.0;
+        const g = parseInt(hex.slice(2, 4), 16) / 255.0;
+        const b = parseInt(hex.slice(4, 6), 16) / 255.0;
+        const env = node.envelope || {};
+        const durS = Math.max(0.05, (isFiniteNum(env.dissipate_s) ? env.dissipate_s : 0.3) - (isFiniteNum(env.start_s) ? env.start_s : 0.0));
+        const light = {
+          pos_vs: [wx, wy, clamp(hz + 10.0, -MAX_Z_COORD, MAX_Z_COORD)],
+          radius_vox: Math.min(MAX_POINT_LIGHT_RADIUS_VOX, Math.max(8.0, radiusPx * 1.4)),
+          color: [clamp(Number.isFinite(r) ? r : 1.0, 0.0, 1.0), clamp(Number.isFinite(g) ? g : 0.9, 0.0, 1.0), clamp(Number.isFinite(b) ? b : 0.4, 0.0, 1.0)],
+          intensity: Math.min(MAX_POINT_LIGHT_INTENSITY, 1.65)
+        };
+        if (this.pointLights.length >= MAX_POINT_LIGHTS) {
+          this.pointLights.shift();
+        }
+        this.pointLights.push(light);
+        if (Array.isArray(this._vfxLights)) {
+          this._vfxLights.push({ light, ttl: durS });
+        }
+        triggeredLights += 1;
+      }
+    }
+
+    return {
+      ok: true,
+      report: res.report,
+      triggered_shockwaves: triggeredShockwaves,
+      triggered_lights: triggeredLights
+    };
+  }
+
   stepAirField(dt) {
     const safeDt = isFiniteNum(dt) ? clamp(dt, 0.0, 0.25) : 0.0;
     if (this.animateAirField) {
@@ -2136,12 +2212,34 @@ export class TrackBEditorState {
       }
       this._blastRings = kept;
     }
+    if (Array.isArray(this._vfxLights) && this._vfxLights.length > 0 && safeDt > 0.0) {
+      const keptLights = [];
+      const expired = new Set();
+      for (let i = 0; i < this._vfxLights.length; i++) {
+        const entry = this._vfxLights[i];
+        entry.ttl -= safeDt;
+        if (entry.ttl > 0.0 && this.pointLights.includes(entry.light)) {
+          keptLights.push(entry);
+        } else {
+          expired.add(entry.light);
+        }
+      }
+      this._vfxLights = keptLights;
+      if (expired.size > 0) {
+        this.pointLights = this.pointLights.filter((l) => !expired.has(l));
+      }
+    }
     return this.getAirFieldStats();
   }
 
   clearAirField() {
     this._rotorSources.clear();
     this._blastRings.length = 0;
+    if (Array.isArray(this._vfxLights) && this._vfxLights.length > 0) {
+      const vfxSet = new Set(this._vfxLights.map((e) => e.light));
+      this.pointLights = this.pointLights.filter((l) => !vfxSet.has(l));
+      this._vfxLights.length = 0;
+    }
     this.airTimeSec = 0.0;
   }
 
@@ -4216,6 +4314,14 @@ export class TrackBEditorGL {
     this.requestRender();
   }
 
+  playVfxTree(specOrPreset, worldXY) {
+    const res = this.state.playVfxTree(specOrPreset, worldXY);
+    if (res.ok && (res.triggered_shockwaves > 0 || res.triggered_lights > 0)) {
+      this.requestRender();
+    }
+    return res;
+  }
+
   undo() {
     const res = this.state.undo();
     if (res.ok) {
@@ -4308,8 +4414,8 @@ export class TrackBEditorGL {
     const dt = this._lastTimeMs > 0 ? Math.min(0.1, (ts - this._lastTimeMs) / 1000.0) : 0.0;
     this._lastTimeMs = ts;
     const windLen = Math.hypot(this.state.windVecXY[0], this.state.windVecXY[1]);
-    const hasAirForce = this.state._rotorSources.size > 0 || this.state._blastRings.length > 0;
-    const animateAir = this.state.rotorDemoEnabled || (this.state.grassEnhanced && (windLen > 1e-4 || hasAirForce)) || this.state._blastRings.length > 0;
+    const hasAirForce = this.state._rotorSources.size > 0 || this.state._blastRings.length > 0 || (this.state._vfxLights && this.state._vfxLights.length > 0);
+    const animateAir = this.state.rotorDemoEnabled || (this.state.grassEnhanced && (windLen > 1e-4 || hasAirForce)) || this.state._blastRings.length > 0 || (this.state._vfxLights && this.state._vfxLights.length > 0);
     const hasWakes = this.state.demoWakeEnabled || this.state.getActiveWakeCount() > 0;
     const animate = this.state.loaded && (this.state.animateWater || hasWakes || animateAir);
     if (animate) {

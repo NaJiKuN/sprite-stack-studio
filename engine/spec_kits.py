@@ -14,7 +14,7 @@ from typing import Any
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 
-_META_KEYS = ("extends", "remove", "use")
+_META_KEYS = ("extends", "remove", "use", "defaults", "with")
 _EXACT_PARAM_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)$")
 _EMBED_PARAM_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -791,6 +791,17 @@ def _apply_use_kits(
             spec["review"] = _merge_review(spec.get("review"), sub_rev)
 
 
+def _substitute_spec_params(spec: dict[str, Any], params: dict[str, Any], origin: str) -> dict[str, Any]:
+    """Substitute `"$param"`/`"${param}"` across `spec`, skipping `"defaults"`, `"with"`, and `"use"` sub-blocks."""
+    out: dict[str, Any] = {}
+    for k, v in spec.items():
+        if k in ("defaults", "with", "use"):
+            out[k] = copy.deepcopy(v)
+        else:
+            out[k] = _substitute_params(v, params, origin)
+    return out
+
+
 def _resolve_recursive(
     spec: dict[str, Any],
     *,
@@ -800,17 +811,39 @@ def _resolve_recursive(
     depth: int,
     active_stack: list[str],
     self_label: str | None,
+    inherited_with: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     if depth > max_depth:
         raise ValueError(
             f"Spec 'extends' depth ({depth}) exceeds max_depth ({max_depth}). Chain: {' -> '.join(active_stack)}"
         )
 
-    ext_ref = spec.get("extends")
+    raw_defaults = spec.get("defaults")
+    if raw_defaults is not None and not isinstance(raw_defaults, dict):
+        raise ValueError(f"'defaults' must be an object in {self_label or spec.get('asset_id') or 'spec'}.")
+    base_defaults: dict[str, Any] = copy.deepcopy(raw_defaults) if isinstance(raw_defaults, dict) else {}
+
+    raw_with = spec.get("with")
+    if raw_with is not None and not isinstance(raw_with, dict):
+        raise ValueError(f"'with' must be an object in {self_label or spec.get('asset_id') or 'spec'}.")
+    local_with: dict[str, Any] = copy.deepcopy(raw_with) if isinstance(raw_with, dict) else {}
+
+    inc_with: dict[str, Any] = copy.deepcopy(inherited_with) if isinstance(inherited_with, dict) else {}
+    own_params: dict[str, Any] = {**base_defaults, **inc_with}
+    work_spec = spec
+    if own_params:
+        work_spec = _substitute_spec_params(
+            spec,
+            own_params,
+            self_label or str(spec.get("asset_id") or "spec"),
+        )
+
+    ext_ref = work_spec.get("extends")
     if ext_ref is not None:
         if not isinstance(ext_ref, str) or not ext_ref.strip():
             raise ValueError("'extends' must be a non-empty built-in template name or relative .json path.")
         ext_key = ext_ref.strip()
+        pass_with: dict[str, Any] = {**local_with, **inc_with}
         if ext_key in BUILTIN_TEMPLATES:
             token = f"template:{ext_key}"
             if token in active_stack:
@@ -824,6 +857,7 @@ def _resolve_recursive(
                 depth=depth + 1,
                 active_stack=active_stack + [token],
                 self_label=f"extends:{ext_key}",
+                inherited_with=pass_with or None,
             )
             # Mark items originating directly from this template
             base_origins = _seed_missing_origins(base_resolved, base_origins, f"extends:{ext_key}")
@@ -847,22 +881,23 @@ def _resolve_recursive(
                 depth=depth + 1,
                 active_stack=active_stack + [token],
                 self_label=f"extends:{ext_key}",
+                inherited_with=pass_with or None,
             )
             base_origins = _seed_missing_origins(base_resolved, base_origins, f"extends:{ext_key}")
 
-        merged, origins = _deep_merge_spec(base_resolved, base_origins, spec, self_label)
+        merged, origins = _deep_merge_spec(base_resolved, base_origins, work_spec, self_label)
     else:
-        merged = {k: copy.deepcopy(v) for k, v in spec.items() if k not in _META_KEYS}
+        merged = {k: copy.deepcopy(v) for k, v in work_spec.items() if k not in _META_KEYS}
         origins = _seed_missing_origins(merged, {}, self_label) if self_label else {}
 
     origin_ctx = self_label or str(merged.get("asset_id") or "spec")
-    if "remove" in spec and spec["remove"] is not None:
-        _apply_remove(merged, origins, spec["remove"], origin_ctx)
-    if "use" in spec and spec["use"] is not None:
+    if "remove" in work_spec and work_spec["remove"] is not None:
+        _apply_remove(merged, origins, work_spec["remove"], origin_ctx)
+    if "use" in work_spec and work_spec["use"] is not None:
         _apply_use_kits(
             merged,
             origins,
-            spec["use"],
+            work_spec["use"],
             base_dir=base_dir,
             allowed_root=allowed_root,
             origin_ctx=origin_ctx,
@@ -909,10 +944,10 @@ def resolve_spec_inheritance(
     base_dir: str | Path | None = None,
     max_depth: int = 8,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Resolve `extends`, `remove`, and `use` into a pure `vscsg/2` spec + `origin_map`.
+    """Resolve `extends`, `remove`, `use`, `defaults`, and `with` into a pure `vscsg/2` spec + `origin_map`.
 
     Fast-path: returns `(spec, {})` immediately with zero copy/overhead when none of
-    `"extends"`, `"remove"`, `"use"` are present.
+    `_META_KEYS` are present.
     """
     if not isinstance(spec, dict) or not any(k in spec for k in _META_KEYS):
         return spec, {}
@@ -925,6 +960,7 @@ def resolve_spec_inheritance(
         depth=0,
         active_stack=[],
         self_label=None,
+        inherited_with=None,
     )
 
 
@@ -1315,7 +1351,447 @@ BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
                 ],
             },
         ],
-    }
+    },
+    "quadruped_walker_rig": {
+        "schema": "vscsg/2",
+        "asset_id": "quadruped_walker_rig",
+        "role": "infantry",
+        "canonical_dz": 1.0,
+        "default_elev_deg": 42.8,
+        "snap_voxel_bob": False,
+        "defaults": {
+            "body_color": "#5b6a58",
+            "accent_color": "#9aa896",
+            "leg_color": "#384136",
+            "eye_color": "#ffaa33",
+            "team_color": "#3dadea",
+            "stride_len": 2.0,
+            "lift_h": 1.3,
+        },
+        "bones": {
+            "pelvis": {"parent": None, "pivot": [0.0, -4.0, 6.2]},
+            "chest": {"parent": "pelvis", "pivot": [0.0, 3.0, 6.5]},
+            "head": {"parent": "chest", "pivot": [0.0, 6.0, 8.2]},
+            "tail": {"parent": "pelvis", "pivot": [0.0, -6.4, 6.6]},
+            "leg_fl": {"parent": "chest", "pivot": [3.5, 3.6, 6.0]},
+            "shin_fl": {"parent": "leg_fl", "pivot": [3.5, 3.6, 3.2]},
+            "foot_fl": {"parent": "shin_fl", "pivot": [3.5, 3.6, 0.8]},
+            "leg_fr": {"parent": "chest", "pivot": [-3.5, 3.6, 6.0]},
+            "shin_fr": {"parent": "leg_fr", "pivot": [-3.5, 3.6, 3.2]},
+            "foot_fr": {"parent": "shin_fr", "pivot": [-3.5, 3.6, 0.8]},
+            "leg_bl": {"parent": "pelvis", "pivot": [3.5, -4.0, 6.0]},
+            "shin_bl": {"parent": "leg_bl", "pivot": [3.5, -4.0, 3.2]},
+            "foot_bl": {"parent": "shin_bl", "pivot": [3.5, -4.0, 0.8]},
+            "leg_br": {"parent": "pelvis", "pivot": [-3.5, -4.0, 6.0]},
+            "shin_br": {"parent": "leg_br", "pivot": [-3.5, -4.0, 3.2]},
+            "foot_br": {"parent": "shin_br", "pivot": [-3.5, -4.0, 0.8]},
+        },
+        "ik": [
+            {"id": "ik_leg_fl", "start": "leg_fl", "joint": "shin_fl", "end": "foot_fl", "pole": [3.5, -2.0, 3.6], "target": [3.5, 3.6, 0.8]},
+            {"id": "ik_leg_fr", "start": "leg_fr", "joint": "shin_fr", "end": "foot_fr", "pole": [-3.5, -2.0, 3.6], "target": [-3.5, 3.6, 0.8]},
+            {"id": "ik_leg_bl", "start": "leg_bl", "joint": "shin_bl", "end": "foot_bl", "pole": [3.5, -9.5, 3.6], "target": [3.5, -4.0, 0.8]},
+            {"id": "ik_leg_br", "start": "leg_br", "joint": "shin_br", "end": "foot_br", "pole": [-3.5, -9.5, 3.6], "target": [-3.5, -4.0, 0.8]},
+        ],
+        "parts": [
+            {
+                "id": "body",
+                "parent_id": None,
+                "attach_xyz": [0.0, 0.0, 0.0],
+                "ops": [
+                    {"type": "chamfer_box", "tag": "torso", "min": [-2.6, -6.2, 5.0], "max": [2.6, -0.4, 8.8], "chamfer_xy": 0.7, "bone": "pelvis", "bone_pivot": [0.0, -4.0, 6.2], "color": "$body_color", "material_id": 0},
+                    {"type": "chamfer_box", "tag": "torso", "min": [-2.7, -0.8, 5.2], "max": [2.7, 5.6, 9.4], "chamfer_xy": 0.7, "bone": "chest", "bone_pivot": [0.0, 3.0, 6.5], "color": "$accent_color", "material_id": 2},
+                    {"type": "box", "tag": "team_stripe", "min": [-2.0, -2.4, 8.6], "max": [2.0, 2.8, 9.8], "bone": "chest", "bone_pivot": [0.0, 3.0, 6.5], "color": "$team_color", "team": 0.95, "material_id": 1},
+                    {"type": "chamfer_box", "tag": "head", "min": [-1.8, 5.4, 6.6], "max": [1.8, 9.4, 9.8], "chamfer_xy": 0.5, "bone": "head", "bone_pivot": [0.0, 6.0, 8.2], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "eyes", "min": [-1.4, 8.6, 7.6], "max": [1.4, 9.6, 8.8], "bone": "head", "bone_pivot": [0.0, 6.0, 8.2], "color": "$eye_color", "emissive": 0.95, "material_id": 15},
+                    {"type": "box", "tag": "tail", "min": [-0.9, -9.8, 5.8], "max": [0.9, -6.0, 7.6], "bone": "tail", "bone_pivot": [0.0, -6.4, 6.6], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_fl", "min": [2.5, 2.6, 3.0], "max": [4.5, 4.6, 7.0], "bone": "leg_fl", "bone_pivot": [3.5, 3.6, 6.0], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "leg_fl", "min": [2.6, 2.7, 1.0], "max": [4.4, 4.5, 3.6], "bone": "shin_fl", "bone_pivot": [3.5, 3.6, 3.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_fl", "min": [2.5, 2.5, 0.0], "max": [4.5, 4.9, 1.6], "bone": "foot_fl", "bone_pivot": [3.5, 3.6, 0.8], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_fr", "min": [-4.5, 2.6, 3.0], "max": [-2.5, 4.6, 7.0], "bone": "leg_fr", "bone_pivot": [-3.5, 3.6, 6.0], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "leg_fr", "min": [-4.4, 2.7, 1.0], "max": [-2.6, 4.5, 3.6], "bone": "shin_fr", "bone_pivot": [-3.5, 3.6, 3.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_fr", "min": [-4.5, 2.5, 0.0], "max": [-2.5, 4.9, 1.6], "bone": "foot_fr", "bone_pivot": [-3.5, 3.6, 0.8], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_bl", "min": [2.5, -5.0, 3.0], "max": [4.5, -3.0, 7.0], "bone": "leg_bl", "bone_pivot": [3.5, -4.0, 6.0], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "leg_bl", "min": [2.6, -4.9, 1.0], "max": [4.4, -3.1, 3.6], "bone": "shin_bl", "bone_pivot": [3.5, -4.0, 3.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_bl", "min": [2.5, -5.1, 0.0], "max": [4.5, -2.7, 1.6], "bone": "foot_bl", "bone_pivot": [3.5, -4.0, 0.8], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_br", "min": [-4.5, -5.0, 3.0], "max": [-2.5, -3.0, 7.0], "bone": "leg_br", "bone_pivot": [-3.5, -4.0, 6.0], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "leg_br", "min": [-4.4, -4.9, 1.0], "max": [-2.6, -3.1, 3.6], "bone": "shin_br", "bone_pivot": [-3.5, -4.0, 3.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_br", "min": [-4.5, -5.1, 0.0], "max": [-2.5, -2.7, 1.6], "bone": "foot_br", "bone_pivot": [-3.5, -4.0, 0.8], "color": "$leg_color", "material_id": 5},
+                ],
+            }
+        ],
+        "sockets": [],
+        "clips": [
+            {
+                "id": "idle",
+                "part_id": "body",
+                "fps": 3.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "snap_voxel_bob": True,
+                "frames": 4,
+                "hip_bob_z": "0.35 * sin(p)",
+                "bones": {
+                    "chest": {"rot": ["1.5 * sin(p)", 0.0, 0.0]},
+                    "head": {"rot": ["-2.0 * sin(p)", 0.0, 0.0]},
+                    "tail": {"rot": [0.0, 0.0, "10.0 * sin(p)"]},
+                },
+            },
+            {
+                "id": "walk",
+                "part_id": "body",
+                "fps": 10.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "frames": 6,
+                "channels": {
+                    "s_a": "${stride_len} * sin(p)",
+                    "l_a": "max(0.0, ${lift_h} * cos(p))",
+                    "s_b": "-${stride_len} * sin(p)",
+                    "l_b": "max(0.0, -${lift_h} * cos(p))",
+                },
+                "hip_bob_z": "-0.3 * abs(sin(p))",
+                "bones": {
+                    "chest": {"rot": ["1.5 * cos(p)", 0.0, "2.0 * sin(p)"]},
+                    "head": {"rot": ["-1.5 * cos(p)", 0.0, "-1.5 * sin(p)"]},
+                    "tail": {"rot": [0.0, 0.0, "14.0 * sin(p)"]},
+                },
+                "ik": {
+                    "ik_leg_fl": {"target": [3.5, "3.6 + s_a", "0.8 + l_a"]},
+                    "ik_leg_br": {"target": [-3.5, "-4.0 + s_a", "0.8 + l_a"]},
+                    "ik_leg_fr": {"target": [-3.5, "3.6 + s_b", "0.8 + l_b"]},
+                    "ik_leg_bl": {"target": [3.5, "-4.0 + s_b", "0.8 + l_b"]},
+                },
+                "events": {"1": ["footstep_diag_a"], "4": ["footstep_diag_b"]},
+            },
+        ],
+    },
+    "hexapod_crawler_rig": {
+        "schema": "vscsg/2",
+        "asset_id": "hexapod_crawler_rig",
+        "role": "infantry",
+        "canonical_dz": 1.0,
+        "default_elev_deg": 42.8,
+        "snap_voxel_bob": False,
+        "defaults": {
+            "shell_color": "#4d5d42",
+            "accent_color": "#8ea06e",
+            "leg_color": "#2b3228",
+            "eye_color": "#ff5533",
+            "team_color": "#3dadea",
+            "stride_len": 1.6,
+            "lift_h": 1.3,
+        },
+        "bones": {
+            "thorax": {"parent": None, "pivot": [0.0, 0.0, 4.6]},
+            "abdomen": {"parent": "thorax", "pivot": [0.0, -3.4, 4.8]},
+            "head": {"parent": "thorax", "pivot": [0.0, 3.6, 4.8]},
+            "leg_fl": {"parent": "thorax", "pivot": [3.2, 2.8, 4.6]},
+            "shin_fl": {"parent": "leg_fl", "pivot": [5.8, 3.8, 4.2]},
+            "foot_fl": {"parent": "shin_fl", "pivot": [6.8, 4.2, 0.8]},
+            "leg_ml": {"parent": "thorax", "pivot": [3.4, 0.0, 4.6]},
+            "shin_ml": {"parent": "leg_ml", "pivot": [6.0, 0.0, 4.2]},
+            "foot_ml": {"parent": "shin_ml", "pivot": [7.0, 0.0, 0.8]},
+            "leg_bl": {"parent": "thorax", "pivot": [3.2, -2.8, 4.6]},
+            "shin_bl": {"parent": "leg_bl", "pivot": [5.8, -3.8, 4.2]},
+            "foot_bl": {"parent": "shin_bl", "pivot": [6.8, -4.2, 0.8]},
+            "leg_fr": {"parent": "thorax", "pivot": [-3.2, 2.8, 4.6]},
+            "shin_fr": {"parent": "leg_fr", "pivot": [-5.8, 3.8, 4.2]},
+            "foot_fr": {"parent": "shin_fr", "pivot": [-6.8, 4.2, 0.8]},
+            "leg_mr": {"parent": "thorax", "pivot": [-3.4, 0.0, 4.6]},
+            "shin_mr": {"parent": "leg_mr", "pivot": [-6.0, 0.0, 4.2]},
+            "foot_mr": {"parent": "shin_mr", "pivot": [-7.0, 0.0, 0.8]},
+            "leg_br": {"parent": "thorax", "pivot": [-3.2, -2.8, 4.6]},
+            "shin_br": {"parent": "leg_br", "pivot": [-5.8, -3.8, 4.2]},
+            "foot_br": {"parent": "shin_br", "pivot": [-6.8, -4.2, 0.8]},
+        },
+        "ik": [
+            {"id": "ik_leg_fl", "start": "leg_fl", "joint": "shin_fl", "end": "foot_fl", "pole": [7.5, 4.8, 8.0], "target": [6.8, 4.2, 0.8]},
+            {"id": "ik_leg_ml", "start": "leg_ml", "joint": "shin_ml", "end": "foot_ml", "pole": [7.8, 0.0, 8.0], "target": [7.0, 0.0, 0.8]},
+            {"id": "ik_leg_bl", "start": "leg_bl", "joint": "shin_bl", "end": "foot_bl", "pole": [7.5, -4.8, 8.0], "target": [6.8, -4.2, 0.8]},
+            {"id": "ik_leg_fr", "start": "leg_fr", "joint": "shin_fr", "end": "foot_fr", "pole": [-7.5, 4.8, 8.0], "target": [-6.8, 4.2, 0.8]},
+            {"id": "ik_leg_mr", "start": "leg_mr", "joint": "shin_mr", "end": "foot_mr", "pole": [-7.8, 0.0, 8.0], "target": [-7.0, 0.0, 0.8]},
+            {"id": "ik_leg_br", "start": "leg_br", "joint": "shin_br", "end": "foot_br", "pole": [-7.5, -4.8, 8.0], "target": [-6.8, -4.2, 0.8]},
+        ],
+        "parts": [
+            {
+                "id": "body",
+                "parent_id": None,
+                "attach_xyz": [0.0, 0.0, 0.0],
+                "ops": [
+                    {"type": "chamfer_box", "tag": "thorax", "min": [-2.8, -3.2, 3.4], "max": [2.8, 3.4, 6.8], "chamfer_xy": 0.8, "bone": "thorax", "bone_pivot": [0.0, 0.0, 4.6], "color": "$shell_color", "material_id": 0},
+                    {"type": "chamfer_box", "tag": "abdomen", "min": [-3.0, -8.2, 3.2], "max": [3.0, -3.0, 7.2], "chamfer_xy": 0.9, "bone": "abdomen", "bone_pivot": [0.0, -3.4, 4.8], "color": "$accent_color", "material_id": 2},
+                    {"type": "box", "tag": "team_stripe", "min": [-1.8, -6.2, 6.6], "max": [1.8, -4.2, 7.6], "bone": "abdomen", "bone_pivot": [0.0, -3.4, 4.8], "color": "$team_color", "team": 0.95, "material_id": 1},
+                    {"type": "chamfer_box", "tag": "head", "min": [-2.0, 3.0, 3.6], "max": [2.0, 6.2, 6.4], "chamfer_xy": 0.6, "bone": "head", "bone_pivot": [0.0, 3.6, 4.8], "color": "$shell_color", "material_id": 0},
+                    {"type": "box", "tag": "eyes", "min": [-1.6, 5.4, 4.4], "max": [1.6, 6.4, 5.6], "bone": "head", "bone_pivot": [0.0, 3.6, 4.8], "color": "$eye_color", "emissive": 0.95, "material_id": 15},
+                    {"type": "box", "tag": "leg_fl", "min": [2.8, 2.0, 3.6], "max": [6.4, 4.0, 5.6], "bone": "leg_fl", "bone_pivot": [3.2, 2.8, 4.6], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_fl", "min": [5.6, 2.8, 0.0], "max": [7.6, 4.8, 4.6], "bone": "shin_fl", "bone_pivot": [5.8, 3.8, 4.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_ml", "min": [2.8, -1.0, 3.6], "max": [6.6, 1.0, 5.6], "bone": "leg_ml", "bone_pivot": [3.4, 0.0, 4.6], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_ml", "min": [5.8, -1.0, 0.0], "max": [7.8, 1.0, 4.6], "bone": "shin_ml", "bone_pivot": [6.0, 0.0, 4.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_bl", "min": [2.8, -4.0, 3.6], "max": [6.4, -2.0, 5.6], "bone": "leg_bl", "bone_pivot": [3.2, -2.8, 4.6], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_bl", "min": [5.6, -4.8, 0.0], "max": [7.6, -2.8, 4.6], "bone": "shin_bl", "bone_pivot": [5.8, -3.8, 4.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_fr", "min": [-6.4, 2.0, 3.6], "max": [-2.8, 4.0, 5.6], "bone": "leg_fr", "bone_pivot": [-3.2, 2.8, 4.6], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_fr", "min": [-7.6, 2.8, 0.0], "max": [-5.6, 4.8, 4.6], "bone": "shin_fr", "bone_pivot": [-5.8, 3.8, 4.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_mr", "min": [-6.6, -1.0, 3.6], "max": [-2.8, 1.0, 5.6], "bone": "leg_mr", "bone_pivot": [-3.4, 0.0, 4.6], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_mr", "min": [-7.8, -1.0, 0.0], "max": [-5.8, 1.0, 4.6], "bone": "shin_mr", "bone_pivot": [-6.0, 0.0, 4.2], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_br", "min": [-6.4, -4.0, 3.6], "max": [-2.8, -2.0, 5.6], "bone": "leg_br", "bone_pivot": [-3.2, -2.8, 4.6], "color": "$leg_color", "material_id": 5},
+                    {"type": "box", "tag": "leg_br", "min": [-7.6, -4.8, 0.0], "max": [-5.6, -2.8, 4.6], "bone": "shin_br", "bone_pivot": [-5.8, -3.8, 4.2], "color": "$leg_color", "material_id": 5},
+                ],
+            }
+        ],
+        "sockets": [],
+        "clips": [
+            {
+                "id": "idle",
+                "part_id": "body",
+                "fps": 3.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "snap_voxel_bob": True,
+                "frames": 4,
+                "hip_bob_z": "0.25 * sin(p)",
+                "bones": {
+                    "abdomen": {"rot": ["2.5 * sin(p)", 0.0, 0.0]},
+                    "head": {"rot": ["-2.0 * sin(p)", 0.0, 0.0]},
+                },
+            },
+            {
+                "id": "walk",
+                "part_id": "body",
+                "fps": 10.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "frames": 6,
+                "channels": {
+                    "s_a": "${stride_len} * sin(p)",
+                    "l_a": "max(0.0, ${lift_h} * cos(p))",
+                    "s_b": "-${stride_len} * sin(p)",
+                    "l_b": "max(0.0, -${lift_h} * cos(p))",
+                },
+                "hip_bob_z": "-0.25 * abs(sin(p))",
+                "bones": {
+                    "abdomen": {"rot": ["1.5 * cos(p)", 0.0, "3.0 * sin(p)"]},
+                },
+                "ik": {
+                    "ik_leg_fl": {"target": [6.8, "4.2 + s_a", "0.8 + l_a"]},
+                    "ik_leg_mr": {"target": [-7.0, "s_a", "0.8 + l_a"]},
+                    "ik_leg_bl": {"target": [6.8, "-4.2 + s_a", "0.8 + l_a"]},
+                    "ik_leg_fr": {"target": [-6.8, "4.2 + s_b", "0.8 + l_b"]},
+                    "ik_leg_ml": {"target": [7.0, "s_b", "0.8 + l_b"]},
+                    "ik_leg_br": {"target": [-6.8, "-4.2 + s_b", "0.8 + l_b"]},
+                },
+                "events": {"1": ["tripod_a"], "4": ["tripod_b"]},
+            },
+        ],
+    },
+    "winged_flyer_rig": {
+        "schema": "vscsg/2",
+        "asset_id": "winged_flyer_rig",
+        "role": "infantry",
+        "canonical_dz": 1.0,
+        "default_elev_deg": 42.8,
+        "snap_voxel_bob": False,
+        "defaults": {
+            "body_color": "#4f6272",
+            "wing_color": "#7f9bb0",
+            "accent_color": "#d4dce3",
+            "eye_color": "#45e6ff",
+            "team_color": "#3dadea",
+            "flap_deg": 24.0,
+        },
+        "bones": {
+            "body": {"parent": None, "pivot": [0.0, 0.0, 5.0]},
+            "tail": {"parent": "body", "pivot": [0.0, -4.4, 5.4]},
+            "wing_l": {"parent": "body", "pivot": [2.2, 0.4, 5.8]},
+            "wing_outer_l": {"parent": "wing_l", "pivot": [6.6, 0.0, 5.8]},
+            "wing_r": {"parent": "body", "pivot": [-2.2, 0.4, 5.8]},
+            "wing_outer_r": {"parent": "wing_r", "pivot": [-6.6, 0.0, 5.8]},
+        },
+        "parts": [
+            {
+                "id": "body",
+                "parent_id": None,
+                "attach_xyz": [0.0, 0.0, 0.0],
+                "ops": [
+                    {"type": "chamfer_box", "tag": "fuselage", "min": [-2.2, -4.8, 3.8], "max": [2.2, 5.4, 7.2], "chamfer_xy": 0.7, "bone": "body", "bone_pivot": [0.0, 0.0, 5.0], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "skid", "min": [0.8, -1.6, 0.0], "max": [2.6, 2.0, 4.0], "bone": "body", "bone_pivot": [0.0, 0.0, 5.0], "color": "$body_color", "material_id": 5},
+                    {"type": "box", "tag": "skid", "min": [-2.6, -1.6, 0.0], "max": [-0.8, 2.0, 4.0], "bone": "body", "bone_pivot": [0.0, 0.0, 5.0], "color": "$body_color", "material_id": 5},
+                    {"type": "box", "tag": "team_stripe", "min": [-1.4, -1.2, 6.6], "max": [1.4, 2.8, 7.8], "bone": "body", "bone_pivot": [0.0, 0.0, 5.0], "color": "$team_color", "team": 0.95, "material_id": 1},
+                    {"type": "box", "tag": "eyes", "min": [-1.4, 4.6, 5.0], "max": [1.4, 5.8, 6.2], "bone": "body", "bone_pivot": [0.0, 0.0, 5.0], "color": "$eye_color", "emissive": 0.95, "material_id": 15},
+                    {"type": "chamfer_box", "tag": "tail", "min": [-1.8, -8.6, 4.6], "max": [1.8, -4.4, 6.4], "chamfer_xy": 0.5, "bone": "tail", "bone_pivot": [0.0, -4.4, 5.4], "color": "$accent_color", "material_id": 2},
+                    {"type": "box", "tag": "wing_inner_l", "min": [2.2, -2.0, 4.8], "max": [6.8, 2.6, 6.8], "bone": "wing_l", "bone_pivot": [2.2, 0.4, 5.8], "color": "$wing_color", "material_id": 0},
+                    {"type": "box", "tag": "wing_outer_l", "min": [6.6, -2.6, 5.0], "max": [11.2, 1.8, 6.8], "bone": "wing_outer_l", "bone_pivot": [6.6, 0.0, 5.8], "color": "$accent_color", "material_id": 2},
+                    {"type": "box", "tag": "wing_inner_r", "min": [-6.8, -2.0, 4.8], "max": [-2.2, 2.6, 6.8], "bone": "wing_r", "bone_pivot": [-2.2, 0.4, 5.8], "color": "$wing_color", "material_id": 0},
+                    {"type": "box", "tag": "wing_outer_r", "min": [-11.2, -2.6, 5.0], "max": [-6.6, 1.8, 6.8], "bone": "wing_outer_r", "bone_pivot": [-6.6, 0.0, 5.8], "color": "$accent_color", "material_id": 2},
+                ],
+            }
+        ],
+        "sockets": [],
+        "clips": [
+            {
+                "id": "fly",
+                "part_id": "body",
+                "fps": 10.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "frames": 6,
+                "hip_bob_z": "0.8 * cos(p)",
+                "bones": {
+                    "body": {"rot": ["3.0 * sin(p)", 0.0, 0.0]},
+                    "tail": {"rot": ["-4.0 * sin(p)", 0.0, 0.0]},
+                    "wing_l": {"rot": [0.0, "-${flap_deg} * sin(p)", 0.0]},
+                    "wing_outer_l": {"rot": [0.0, "-0.6 * ${flap_deg} * sin(p - 0.7)", 0.0]},
+                    "wing_r": {"rot": [0.0, "${flap_deg} * sin(p)", 0.0]},
+                    "wing_outer_r": {"rot": [0.0, "0.6 * ${flap_deg} * sin(p - 0.7)", 0.0]},
+                },
+                "events": {"2": ["wing_downstroke"]},
+            },
+            {
+                "id": "glide",
+                "part_id": "body",
+                "fps": 4.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "frames": 4,
+                "hip_bob_z": "0.35 * sin(p)",
+                "bones": {
+                    "body": {"rot": [2.0, "4.0 * sin(p)", 0.0]},
+                    "wing_l": {"rot": [0.0, -8.0, 0.0]},
+                    "wing_outer_l": {"rot": [0.0, -5.0, 0.0]},
+                    "wing_r": {"rot": [0.0, 8.0, 0.0]},
+                    "wing_outer_r": {"rot": [0.0, 5.0, 0.0]},
+                },
+            },
+        ],
+    },
+    "axial_serpent_rig": {
+        "schema": "vscsg/2",
+        "asset_id": "axial_serpent_rig",
+        "role": "infantry",
+        "canonical_dz": 1.0,
+        "default_elev_deg": 42.8,
+        "snap_voxel_bob": False,
+        "defaults": {
+            "body_color": "#3f6e4c",
+            "belly_color": "#98b878",
+            "head_color": "#2c4f36",
+            "eye_color": "#ffee33",
+            "team_color": "#3dadea",
+            "slither_deg": 14.0,
+        },
+        "bones": {
+            "head": {"parent": None, "pivot": [0.0, 7.0, 2.0]},
+            "seg_1": {"parent": "head", "pivot": [0.0, 4.4, 2.0]},
+            "seg_2": {"parent": "seg_1", "pivot": [0.0, 1.4, 2.0]},
+            "seg_3": {"parent": "seg_2", "pivot": [0.0, -1.6, 2.0]},
+            "seg_4": {"parent": "seg_3", "pivot": [0.0, -4.6, 2.0]},
+            "seg_5": {"parent": "seg_4", "pivot": [0.0, -7.6, 2.0]},
+        },
+        "parts": [
+            {
+                "id": "body",
+                "parent_id": None,
+                "attach_xyz": [0.0, 0.0, 0.0],
+                "ops": [
+                    {"type": "chamfer_box", "tag": "head", "min": [-2.2, 4.6, 0.0], "max": [2.2, 9.2, 3.6], "chamfer_xy": 0.7, "bone": "head", "bone_pivot": [0.0, 7.0, 2.0], "color": "$head_color", "material_id": 0},
+                    {"type": "box", "tag": "eyes", "min": [-1.6, 8.2, 1.6], "max": [1.6, 9.4, 2.8], "bone": "head", "bone_pivot": [0.0, 7.0, 2.0], "color": "$eye_color", "emissive": 0.95, "material_id": 15},
+                    {"type": "box", "tag": "seg_1", "min": [-2.0, 1.8, 0.0], "max": [2.0, 5.2, 3.2], "bone": "seg_1", "bone_pivot": [0.0, 4.4, 2.0], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "team_stripe", "min": [-1.2, 2.4, 2.6], "max": [1.2, 4.4, 3.8], "bone": "seg_1", "bone_pivot": [0.0, 4.4, 2.0], "color": "$team_color", "team": 0.95, "material_id": 1},
+                    {"type": "box", "tag": "seg_2", "min": [-2.0, -1.2, 0.0], "max": [2.0, 2.4, 3.2], "bone": "seg_2", "bone_pivot": [0.0, 1.4, 2.0], "color": "$belly_color", "material_id": 2},
+                    {"type": "box", "tag": "seg_3", "min": [-1.8, -4.2, 0.0], "max": [1.8, -0.6, 3.0], "bone": "seg_3", "bone_pivot": [0.0, -1.6, 2.0], "color": "$body_color", "material_id": 0},
+                    {"type": "box", "tag": "seg_4", "min": [-1.5, -7.2, 0.0], "max": [1.5, -3.6, 2.6], "bone": "seg_4", "bone_pivot": [0.0, -4.6, 2.0], "color": "$belly_color", "material_id": 2},
+                    {"type": "box", "tag": "seg_5", "min": [-1.1, -10.2, 0.0], "max": [1.1, -6.6, 2.2], "bone": "seg_5", "bone_pivot": [0.0, -7.6, 2.0], "color": "$head_color", "material_id": 5},
+                ],
+            }
+        ],
+        "sockets": [],
+        "clips": [
+            {
+                "id": "slither",
+                "part_id": "body",
+                "fps": 10.0,
+                "loop": True,
+                "shadow_stride": 2,
+                "frames": 6,
+                "bones": {
+                    "head": {"rot": [0.0, 0.0, "0.6 * ${slither_deg} * sin(p)"]},
+                    "seg_1": {"rot": [0.0, 0.0, "${slither_deg} * sin(p - 0.8)"]},
+                    "seg_2": {"rot": [0.0, 0.0, "${slither_deg} * sin(p - 1.6)"]},
+                    "seg_3": {"rot": [0.0, 0.0, "${slither_deg} * sin(p - 2.4)"]},
+                    "seg_4": {"rot": [0.0, 0.0, "${slither_deg} * sin(p - 3.2)"]},
+                    "seg_5": {"rot": [0.0, 0.0, "${slither_deg} * sin(p - 4.0)"]},
+                },
+            },
+        ],
+    },
+    "mechanical_turret_rig": {
+        "schema": "vscsg/2",
+        "asset_id": "mechanical_turret_rig",
+        "role": "building",
+        "canonical_dz": 1.0,
+        "default_elev_deg": 42.8,
+        "defaults": {
+            "hull_color": "#4d5560",
+            "turret_color": "#6b7684",
+            "barrel_color": "#2a3038",
+            "accent_color": "#d99b26",
+            "team_color": "#3dadea",
+            "radar_speed": 90.0,
+        },
+        "parts": [
+            {
+                "id": "hull",
+                "parent_id": None,
+                "attach_xyz": [0.0, 0.0, 0.0],
+                "ops": [
+                    {"type": "chamfer_box", "tag": "base", "min": [-7.0, -7.0, 0.0], "max": [7.0, 7.0, 5.0], "chamfer_xy": 2.0, "color": "$hull_color", "material_id": 0},
+                    {"type": "box", "tag": "collar", "min": [-4.5, -4.5, 4.6], "max": [4.5, 4.5, 6.2], "color": "$barrel_color", "material_id": 5},
+                    {"type": "box", "tag": "team_stripe", "min": [-5.2, 5.6, 2.0], "max": [5.2, 7.2, 3.8], "color": "$team_color", "team": 0.95, "material_id": 1},
+                ],
+            },
+            {
+                "id": "turret",
+                "parent_id": "hull",
+                "attach_xyz": [0.0, 0.0, 6.0],
+                "attach_mode": "roof_locked",
+                "motion": {"kind": "scan_pause", "amplitude_deg": 35.0, "period_s": 4.0, "pause_s": 1.0},
+                "ops": [
+                    {"type": "chamfer_box", "tag": "turret_body", "min": [-4.4, -4.6, 0.0], "max": [4.4, 4.2, 4.4], "chamfer_xy": 1.2, "color": "$turret_color", "material_id": 0},
+                    {"type": "box", "tag": "visor", "min": [-2.2, 3.4, 1.8], "max": [2.2, 4.6, 3.2], "color": "$accent_color", "emissive": 0.92, "material_id": 15},
+                ],
+            },
+            {
+                "id": "barrel",
+                "parent_id": "turret",
+                "attach_xyz": [0.0, 4.0, 2.2],
+                "ops": [
+                    {"type": "box", "tag": "cannon", "min": [-1.2, 0.0, -1.1], "max": [1.2, 9.0, 1.1], "color": "$barrel_color", "material_id": 12},
+                    {"type": "box", "tag": "muzzle_brake", "min": [-1.6, 8.2, -1.4], "max": [1.6, 10.2, 1.4], "color": "$accent_color", "material_id": 2},
+                ],
+            },
+            {
+                "id": "radar",
+                "parent_id": "turret",
+                "attach_xyz": [0.0, -2.0, 4.4],
+                "motion": {"kind": "spin", "speed_deg_s": "$radar_speed"},
+                "ops": [
+                    {"type": "box", "tag": "mast", "min": [-0.9, -0.9, 0.0], "max": [0.9, 0.9, 2.6], "color": "$barrel_color", "material_id": 5},
+                    {"type": "box", "tag": "dish", "min": [-3.0, -0.8, 2.0], "max": [3.0, 0.8, 4.0], "color": "$accent_color", "material_id": 2},
+                ],
+            },
+        ],
+        "sockets": [
+            {
+                "id": "muzzle_0",
+                "parent_id": "barrel",
+                "kind": "muzzle",
+                "local_offset_px": [0.0, 10.2],
+                "local_z_px": 0.0,
+                "yaw_deg": 0.0,
+                "fire_group": "main",
+            }
+        ],
+        "clips": [],
+    },
 }
 
 
