@@ -3212,6 +3212,7 @@ def render_look_round_strip(
         arcs_clip
         or focus_target
         or changes_only
+        or (len(parts) > 1)
         or (
             isinstance(mqa_bundle, dict)
             and (mqa_bundle.get("clips") or mqa_bundle.get("review") or mqa_bundle.get("motion_meta"))

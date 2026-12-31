@@ -1310,6 +1310,7 @@ def run_sculta_bundle_pipeline(
     _canonical_dz: float | None = None,
     _include_external_layers: bool = True,
     mirror_x: bool = False,
+    axis_convention_override: Any = None,
 ) -> dict[str, Any]:
     """Direct 3D GLB/OBJ Mesh Voxelization + Per-Part Visibility-Aware PBR Baking Pipeline (v2.4).
 
@@ -1600,7 +1601,11 @@ def run_sculta_bundle_pipeline(
     if all(k in meta for k in ("W", "D", "H")):
         meta_dims = (int(meta["W"]), int(meta["D"]), int(meta["H"]))
 
-    raw_axis_conv = meta.get("axis_convention")
+    raw_axis_conv = (
+        axis_convention_override
+        if axis_convention_override is not None
+        else meta.get("axis_convention")
+    )
     if raw_axis_conv is not None and str(raw_axis_conv).strip().lower() != "auto":
         axis_mat = parse_axis_convention(raw_axis_conv)
     else:

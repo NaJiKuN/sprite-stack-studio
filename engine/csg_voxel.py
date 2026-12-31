@@ -1400,12 +1400,61 @@ def _eval_op_mask(
     return np.zeros((Z, D, W), dtype=bool)
 
 
+_VOX_KEY_BIAS = 1 << 19
+_VOX_KEY_MASK = (1 << 20) - 1
+
+
+def pack_voxel_keys_i64(ix: np.ndarray, iy: np.ndarray, iz: np.ndarray) -> np.ndarray:
+    """Pack integer 3D voxel coordinates into sorted unique non-negative `int64` keys (20 bits/axis)."""
+    if ix.size == 0:
+        return np.zeros((0,), dtype=np.int64)
+    kx = (ix.astype(np.int64) + _VOX_KEY_BIAS) & _VOX_KEY_MASK
+    ky = (iy.astype(np.int64) + _VOX_KEY_BIAS) & _VOX_KEY_MASK
+    kz = (iz.astype(np.int64) + _VOX_KEY_BIAS) & _VOX_KEY_MASK
+    keys = (kx << 40) | (ky << 20) | kz
+    return np.unique(keys)
+
+
+def unpack_voxel_keys_i64(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack `pack_voxel_keys_i64` keys back into integer `(ix, iy, iz)` arrays."""
+    k = np.asarray(keys, dtype=np.int64)
+    ix = ((k >> 40) & _VOX_KEY_MASK) - _VOX_KEY_BIAS
+    iy = ((k >> 20) & _VOX_KEY_MASK) - _VOX_KEY_BIAS
+    iz = (k & _VOX_KEY_MASK) - _VOX_KEY_BIAS
+    return ix, iy, iz
+
+
+def _mask_to_world_voxel_keys(
+    mask: np.ndarray,
+    cp: CompiledCsgPart,
+    canonical_dz: float,
+    extra_pos_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> np.ndarray:
+    if not mask.any():
+        return np.zeros((0,), dtype=np.int64)
+    cz, cy, cx = np.nonzero(mask)
+    wyr = math.radians(float(cp.world_yaw_deg))
+    cw, sw = math.cos(wyr), math.sin(wyr)
+    lx = cx.astype(np.float64) + 0.5 - cp.pivot_xyz[0]
+    ly = cy.astype(np.float64) + 0.5 - cp.pivot_xyz[1]
+    lz = (cz.astype(np.float64) + 0.5 - cp.pivot_xyz[2]) * float(canonical_dz)
+    wx = cp.world_pos_vs[0] + extra_pos_xyz[0] + cw * lx - sw * ly
+    wy = cp.world_pos_vs[1] + extra_pos_xyz[1] + sw * lx + cw * ly
+    wz = cp.world_pos_vs[2] + extra_pos_xyz[2] + lz
+    return pack_voxel_keys_i64(
+        np.floor(wx).astype(np.int64),
+        np.floor(wy).astype(np.int64),
+        np.floor(wz).astype(np.int64),
+    )
+
+
 def compile_csg_part(
     part_spec: dict[str, Any],
     parent_idx: int = -1,
     ground_to_z0: bool = False,
     drop_floating: bool = False,
     check_floating: bool = True,
+    bone_occ_out: dict[str, np.ndarray] | None = None,
 ) -> CompiledCsgPart:
     """Compile a single `vscsg/1` part dict into a tightly bounded dynamic local `(Z, D, W)` grid."""
     pid = str(part_spec["id"])
@@ -1499,13 +1548,14 @@ def compile_csg_part(
                 op_tag_ids=op_tag_ids,
                 op_tag_names=op_tag_names,
                 op_tag_to_id=op_tag_to_id,
+                bone_occ_out=bone_occ_out,
             )
             continue
         op_mir = bool(op.get("mirror_x", False))
         side_flip = bool(op.get("_side_mirror_flip", False))
-        m = _eval_op_mask(op, xs, ys, zs, mirror_flip=side_flip)
-        if op_mir:
-            m |= _eval_op_mask(op, xs, ys, zs, mirror_flip=(not side_flip))
+        m_a = _eval_op_mask(op, xs, ys, zs, mirror_flip=side_flip)
+        m_b = _eval_op_mask(op, xs, ys, zs, mirror_flip=(not side_flip)) if op_mir else None
+        m = (m_a | m_b) if m_b is not None else m_a
         if not m.any():
             continue
         if mode == "subtract":
@@ -1515,6 +1565,9 @@ def compile_csg_part(
             team[m] = 0.0
             emissive[m] = 0.0
             mat_ids[m] = -1
+            if bone_occ_out is not None:
+                for b_mask in bone_occ_out.values():
+                    b_mask[m] = False
         else:
             col = _parse_color_u8(op.get("color"))
             tname = str(op.get("color_tag") or f"{pid}:#{col[0]:02x}{col[1]:02x}{col[2]:02x}")
@@ -1542,6 +1595,34 @@ def compile_csg_part(
                 mat_ids[m] = int(max(0, min(15, int(op["material_id"]))))
             else:
                 mat_ids[m] = -1
+            if bone_occ_out is not None:
+                raw_bn = str(op.get("bone", "") or "").strip()
+                if not raw_bn:
+                    bkey = "__static__"
+                    b_mask = bone_occ_out.get(bkey)
+                    if b_mask is None:
+                        b_mask = np.zeros(occ.shape, dtype=bool)
+                        bone_occ_out[bkey] = b_mask
+                    b_mask |= m
+                elif m_b is not None and not (raw_bn.endswith("_l") or raw_bn.endswith("_r")):
+                    bkey_l = f"{raw_bn}_l"
+                    bkey_r = f"{raw_bn}_r"
+                    bl = bone_occ_out.get(bkey_l)
+                    if bl is None:
+                        bl = np.zeros(occ.shape, dtype=bool)
+                        bone_occ_out[bkey_l] = bl
+                    bl |= m_a
+                    br = bone_occ_out.get(bkey_r)
+                    if br is None:
+                        br = np.zeros(occ.shape, dtype=bool)
+                        bone_occ_out[bkey_r] = br
+                    br |= m_b
+                else:
+                    b_mask = bone_occ_out.get(raw_bn)
+                    if b_mask is None:
+                        b_mask = np.zeros(occ.shape, dtype=bool)
+                        bone_occ_out[raw_bn] = b_mask
+                    b_mask |= m
 
     # Connected component check (skippable during hot inner fitting loop; always enabled in final compile)
     floating_cnt = 0
@@ -1560,6 +1641,9 @@ def compile_csg_part(
                 team[~keep] = 0.0
                 emissive[~keep] = 0.0
                 mat_ids[~keep] = -1
+                if bone_occ_out is not None:
+                    for b_mask in bone_occ_out.values():
+                        b_mask &= keep
                 floating_cnt = 0
 
     # Tighten empty outer margins while preserving exact local pivot_xyz!
@@ -1577,6 +1661,13 @@ def compile_csg_part(
         team = np.ascontiguousarray(team[cz0:cz1, cy0:cy1, cx0:cx1])
         emissive = np.ascontiguousarray(emissive[cz0:cz1, cy0:cy1, cx0:cx1])
         mat_ids = np.ascontiguousarray(mat_ids[cz0:cz1, cy0:cy1, cx0:cx1])
+        if bone_occ_out is not None:
+            for bkey in list(bone_occ_out.keys()):
+                cropped = np.ascontiguousarray(bone_occ_out[bkey][cz0:cz1, cy0:cy1, cx0:cx1])
+                if cropped.any():
+                    bone_occ_out[bkey] = cropped
+                else:
+                    bone_occ_out.pop(bkey, None)
         ix0 += cx0
         iy0 += cy0
         iz0 += cz0
@@ -2467,6 +2558,7 @@ def _apply_smooth_blend_to_grid(
     op_tag_ids: np.ndarray | None = None,
     op_tag_names: list[str] | None = None,
     op_tag_to_id: dict[str, int] | None = None,
+    bone_occ_out: dict[str, np.ndarray] | None = None,
 ) -> None:
     """Evaluate a `smooth_blend` container op inside its tight local merged bbox and apply to `(occ, ...)`."""
     sb_bone = str(sb_op.get("bone", "") or "")
@@ -2531,6 +2623,11 @@ def _apply_smooth_blend_to_grid(
             ot_sub = op_tag_ids[sub_ix]
             ot_sub[solid] = -1
             op_tag_ids[sub_ix] = ot_sub
+        if bone_occ_out is not None:
+            for b_mask in bone_occ_out.values():
+                bm_sub = b_mask[sub_ix]
+                bm_sub[solid] = False
+                b_mask[sub_ix] = bm_sub
     else:
         occ_sub = occ[sub_ix]
         rgb_sub = rgb[sub_ix]
@@ -2554,6 +2651,15 @@ def _apply_smooth_blend_to_grid(
             ot_sub = op_tag_ids[sub_ix]
             ot_sub[solid] = op_tag_b[solid]
             op_tag_ids[sub_ix] = ot_sub
+        if bone_occ_out is not None:
+            sb_key = sb_bone if sb_bone else "__static__"
+            b_mask = bone_occ_out.get(sb_key)
+            if b_mask is None:
+                b_mask = np.zeros(occ.shape, dtype=bool)
+                bone_occ_out[sb_key] = b_mask
+            bm_sub = b_mask[sub_ix]
+            bm_sub[solid] = True
+            b_mask[sub_ix] = bm_sub
 
 
 def _eval_op_on_3d_coords(
@@ -2720,6 +2826,7 @@ def _compile_animated_csg_part(
     parent_idx: int,
     ground_to_z0: bool,
     drop_floating: bool,
+    bone_occ_by_frame_out: list[dict[str, np.ndarray]] | None = None,
 ) -> CompiledCsgPart:
     """Compile a multi-frame kinematic CSG part with:
     1) Pre-split `mirror_x` into `<bone>_l` / `<bone>_r` (zero Bunny-Hop!)
@@ -2805,6 +2912,7 @@ def _compile_animated_csg_part(
         team = np.zeros((Z, D, W), dtype=np.float32)
         emissive = np.zeros((Z, D, W), dtype=np.float32)
         mat_ids = np.full((Z, D, W), -1, dtype=np.int16)
+        bone_occ_frame: dict[str, np.ndarray] | None = {} if bone_occ_by_frame_out is not None else None
 
         for op in expanded_ops:
             otype = str(op.get("type", "")).lower()
@@ -2829,6 +2937,7 @@ def _compile_animated_csg_part(
                     op_tag_ids=op_tag_ids,
                     op_tag_names=op_tag_names,
                     op_tag_to_id=op_tag_to_id,
+                    bone_occ_out=bone_occ_frame,
                 )
                 continue
             mode = str(op.get("mode", "add")).lower()
@@ -2844,6 +2953,9 @@ def _compile_animated_csg_part(
                 team[m] = 0.0
                 emissive[m] = 0.0
                 mat_ids[m] = -1
+                if bone_occ_frame is not None:
+                    for b_mask in bone_occ_frame.values():
+                        b_mask[m] = False
             else:
                 col = _parse_color_u8(op.get("color"))
                 tname = str(op.get("color_tag") or f"{pid}:#{col[0]:02x}{col[1]:02x}{col[2]:02x}")
@@ -2871,6 +2983,13 @@ def _compile_animated_csg_part(
                     mat_ids[m] = int(max(0, min(15, int(op["material_id"]))))
                 else:
                     mat_ids[m] = -1
+                if bone_occ_frame is not None:
+                    bkey = bname.strip() if bname.strip() else "__static__"
+                    b_mask = bone_occ_frame.get(bkey)
+                    if b_mask is None:
+                        b_mask = np.zeros(occ.shape, dtype=bool)
+                        bone_occ_frame[bkey] = b_mask
+                    b_mask |= m
 
         fcnt = 0
         if occ.any() and drop_floating:
@@ -2887,6 +3006,11 @@ def _compile_animated_csg_part(
                 team[~keep] = 0.0
                 emissive[~keep] = 0.0
                 mat_ids[~keep] = -1
+                if bone_occ_frame is not None:
+                    for b_mask in bone_occ_frame.values():
+                        b_mask &= keep
+        if bone_occ_by_frame_out is not None and bone_occ_frame is not None:
+            bone_occ_by_frame_out.append({k: v for k, v in bone_occ_frame.items() if v.any()})
         if fi == 0:
             tag_names_f0 = tag_names
             tag_ids_f0 = tag_ids
@@ -3101,6 +3225,12 @@ def compile_csg_spec(
     # Normalize frame 0 hip_bob baseline so delta_xyz(frame 0) === (0, 0, 0) for v1 compatibility
     bob0 = flat_frames[0]["bob_xyz"] if flat_frames else (0.0, 0.0, 0.0)
 
+    collect_bone_occ = has_rig or any(
+        bool(_collect_bone_names(_expand_ops_side_split(list(by_id[pid].get("ops") or []))))
+        for pid in ordered_ids
+    )
+    part_bone_occ_by_frame: dict[str, list[dict[str, np.ndarray]]] = {}
+
     compiled: list[CompiledCsgPart] = []
     for pid in ordered_ids:
         ps = by_id[pid]
@@ -3109,6 +3239,7 @@ def compile_csg_spec(
         pidx = id_to_idx.get(par_s, -1) if par_s else -1
         ground_root = (pidx < 0) and (int(ps.get("caster_layer_default", 0)) == 0)
         if pid in animated_part_ids and (len(flat_frames) >= 1 if has_rig else len(flat_frames) > 1):
+            bocc_list: list[dict[str, np.ndarray]] | None = [] if collect_bone_occ else None
             compiled.append(
                 _compile_animated_csg_part(
                     ps,
@@ -3116,12 +3247,24 @@ def compile_csg_spec(
                     parent_idx=pidx,
                     ground_to_z0=ground_root,
                     drop_floating=drop_floating,
+                    bone_occ_by_frame_out=bocc_list,
                 )
             )
+            if bocc_list:
+                part_bone_occ_by_frame[pid] = bocc_list
         else:
+            bocc_static: dict[str, np.ndarray] | None = {} if collect_bone_occ else None
             compiled.append(
-                compile_csg_part(ps, parent_idx=pidx, ground_to_z0=ground_root, drop_floating=drop_floating)
+                compile_csg_part(
+                    ps,
+                    parent_idx=pidx,
+                    ground_to_z0=ground_root,
+                    drop_floating=drop_floating,
+                    bone_occ_out=bocc_static,
+                )
             )
+            if bocc_static:
+                part_bone_occ_by_frame[pid] = [bocc_static]
 
     resolve_part_world_transforms(compiled, canonical_dz=can_dz)
 
@@ -3329,6 +3472,40 @@ def compile_csg_spec(
             "ik": ik_norm,
             "rig_frames": rig_frames_meta,
         }
+    if part_bone_occ_by_frame:
+        att_map: dict[tuple[int, int], tuple[float, float, float]] = {}
+        for ad in attach_deltas_out:
+            att_map[(int(ad.get("part_idx", -1)), int(ad.get("parent_frame_idx", 0)))] = tuple(
+                float(v) for v in (ad.get("delta_xyz") or (0.0, 0.0, 0.0))[:3]
+            )
+        total_f = max([1] + [len(fl) for fl in part_bone_occ_by_frame.values()])
+        bone_keys_by_frame: list[dict[str, dict[str, np.ndarray]]] = []
+        for fi in range(total_f):
+            frame_entry: dict[str, dict[str, np.ndarray]] = {}
+            for pi, cp in enumerate(compiled):
+                p_frames = part_bone_occ_by_frame.get(cp.part_id)
+                if not p_frames:
+                    continue
+                p_fi = (fi % len(p_frames)) if len(p_frames) > 1 else 0
+                bmap = p_frames[p_fi]
+                if len(bmap) < 2 and "__static__" in bmap:
+                    continue
+                extra_off = (0.0, 0.0, 0.0)
+                if 0 <= cp.parent_idx < len(compiled):
+                    par_fc = 1 + len(compiled[cp.parent_idx].extra_frames)
+                    par_fi = (fi % par_fc) if par_fc > 1 else 0
+                    dxyz = att_map.get((pi, par_fi))
+                    if dxyz is not None:
+                        extra_off = dxyz
+                packed_map: dict[str, np.ndarray] = {}
+                for bn, b_mask in bmap.items():
+                    if b_mask.any():
+                        packed_map[bn] = _mask_to_world_voxel_keys(b_mask, cp, can_dz, extra_off)
+                if packed_map:
+                    frame_entry[cp.part_id] = packed_map
+            bone_keys_by_frame.append(frame_entry)
+        if any(bool(fe) for fe in bone_keys_by_frame):
+            bundle_out["bone_voxel_keys_by_frame"] = bone_keys_by_frame
     return bundle_out
 
 
