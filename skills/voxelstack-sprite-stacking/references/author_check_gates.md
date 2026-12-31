@@ -5,8 +5,8 @@ Sources of truth: `cli.py`, `engine/inverse_ref.py`, `engine/motion_qa.py`, `eng
 ## 1. CLI Commands & REST Endpoints
 
 ```bash
-python3 cli.py author-check <source> [--out <dir>] [--role infantry|vehicle|aircraft|building|any] [--yaw 45.0] [--elev <deg>] [--preset armor] [--asset-id <id>] [--drop-floating] [--arcs <clip>] [--focus <bone|part>] [--changes]
-python3 cli.py look-round <source> --out <dir> [--yaw 45.0] [--elev <deg>] [--asset-id <id>] [--arcs <clip>] [--focus <bone|part>] [--changes]
+python3 cli.py author-check <source> [--out <dir>] [--role infantry|vehicle|aircraft|building|any] [--biome temperate|desert|arctic|urban_ruins|archipelago] [--yaw 45.0] [--elev <deg>] [--preset armor] [--asset-id <id>] [--drop-floating] [--arcs <clip>] [--focus <bone|part>] [--changes]
+python3 cli.py look-round <source> --out <dir> [--biome temperate|desert|arctic|urban_ruins|archipelago] [--yaw 45.0] [--elev <deg>] [--asset-id <id>] [--arcs <clip>] [--focus <bone|part>] [--changes]
 python3 cli.py validate-asset <vsvox_file> [--role infantry|vehicle|aircraft|building|any] [--json]
 ```
 
@@ -182,5 +182,36 @@ Clean-room workflow and craft guidance for authoring `vsvfx/1` effects (MIT insp
 | 13 | GIF dithering speckle | Error-diffusion dithering or post-upscale quantization adds noise | Render via `author-check --gif` (quantizes `1x` with `FASTOCTREE` + `Dither.NONE` before `4x NEAREST`) |
 | 14 | Ground glow bleeding over units | Additive glow drawn in front of unit ink or ground outline pass | Assign ground kinds (`ring`, `shockwave`, `decal_scorch`, `light_pulse`) to `z_layer: "ground"`; runtimes render glow strictly behind ink |
 | 15 | Stale / stuck looping aura | Looping instance spawned without cleanup or `act` mixed with `loop: true` | Omit `act` (or pass `"act": null`) on loops; stop via handle (`stop_vfx_tree(instance_id, fade_out_s)` or `VfxInstance.stop()`) |
+
+## 10. Closed-Loop Aesthetic Critic, Auto-Repair & MCP (`v1.6.9`, Studio Repo Only)
+
+Dual-context scope: `engine/aesthetic_qa.py`, `engine/agent_loop.py`, `scripts/headless_scene_critic.py`, and `scripts/voxelstack_mcp.py` live in the **Studio Repo Only** (excluded from `npx voxelstack-skills`). From an external game directory, invoke via `--allow-dir <game_dir>` (or `VOXELSTACK_MCP_ALLOWED_DIRS`) and resolve the Studio path from `STUDIO_CLI.json`.
+
+### Metric / Defect -> Tool / Flag -> Stop Condition
+
+| Metric / Defect | Exact Tool / Flag | Stop Condition |
+| :--- | :--- | :--- |
+| `gameplay_1x_legibility` (muddy/fragmented silhouette) | `cli.py author-check` `--biome desert --out ./out_smoke` (or `craft_audit_asset`) | `fg_1x_px >= 16`, `mass_retention >= 0.70`, `largest_cc_ratio >= 0.85`, `accent_px_1x >= 4` |
+| `value_hierarchy` / `neon_oversaturation` | `cli.py look-round` `--biome temperate --out ./out_smoke` | `l_span >= 0.16`, `max_band_pct <= 0.88`, `median_chroma <= 0.22`, `p90_chroma <= 0.26` |
+| `brick_flagged` (core 3D + `1 px` opening) | `craft_audit_asset` (`engine/aesthetic_qa.py`) | `vfill3d_core <= 0.88` and not (`vfill3d_core > 0.30` and `cardinal_fill_op > 0.94` and `sol_34_op >= 0.94`) |
+| `biome_contrast_de` (camouflaged asset on 2D ground) | `cli.py author-check` `--biome <name>` (2D Track B `BIOME_CONFIGS`) | `weighted_de >= 0.12` and `p25_de >= 0.06` |
+| Candidate ranking (`2..5`, homogeneous kind) | `craft_tournament` (`out_dir: "./out_smoke"`) | Longest edge `<= 1536 px`, `[INVALID]` isolated last, valid winner selected |
+| `GROUND_Z_DETACHED` / VFX `act` / tail / `clip_ok` | `craft_auto_repair` (`engine/agent_loop.py`) | `after_ok == true`, no new `FLOATING_PIVOT` or `SIBLING_REST_OVERLAP`, `max_iters <= 4` |
+| In-situ scale, VFX peak, dusk lighting | `scripts/headless_scene_critic.py` `--mode vulkan --out ./out_smoke` | `640×360` `2×2` proof board (`1292×764 px`), `scene_contrast_de >= 0.12`, dusk gain `>= 0.04` |
+
+### 8-Tool Stdlib MCP Server (`scripts/voxelstack_mcp.py`, Studio Repo Only)
+
+Launch: `python3 scripts/voxelstack_mcp.py --allow-dir <game_dir>` (pure stdlib `stdio JSON-RPC 2.0`, OS `fd=1` isolated, non-union schemas, `<= 1536 px` / `<= 1.9 MiB` base64 PNG replies).
+
+| MCP Tool | Key Inputs | Purpose |
+| :--- | :--- | :--- |
+| `studio_route_doc` | `topic`, `schema_json?` | Resolve `doc-route` Markdown section or schema JSON |
+| `craft_tournament` | `candidate_paths?`, `candidate_specs_json?` (`2..5`), `biome?`, `role?`, `out_dir?`, `include_image?` | Homogeneous `<= 1536 px` candidate ranking strip |
+| `craft_audit_asset` | `source_path?`, `inline_spec_json?`, `role?`, `biome?`, `yaw?`, `elev?`, `ref_path?`, `include_image?` | Build `.vsvox`, Look-Round, `validate-asset` & aesthetic QA |
+| `craft_audit_vfx` | `source_path?`, `inline_spec_json?`, `frames?`, `emit_gif?`, `include_image?` | Compile `vsvfx/1`, run `64 px` visual QA & contact strip |
+| `craft_auto_repair` | `source_path?`, `inline_spec_json?`, `biome?`, `role?`, `out_path?`, `include_spec?` | RFC-6902 numeric repair (`GROUND_Z_DETACHED` & 4-stage VFX) |
+| `craft_export_bundle` | `source_path`, `format`, `out_dir`, optional params, `include_image?` | Export Path A, spritesheet, HTML viewer, or Aseprite bundle |
+| `scene_headless_capture` | `map_name?`, `vfx_preset?`, `playtest_scenario?`, `mode?`, `out_dir?`, `include_image?` | Run `scripts/headless_scene_critic.py` (`headless` or `vulkan`) |
+| `sim_run_probe` | `factions?`, `ticks?` (`10..2400`), `map?` (jailed), `seed?` | Run deterministic headless RTS `sim-probe` |
 
 Return to [SKILL.md](../SKILL.md).

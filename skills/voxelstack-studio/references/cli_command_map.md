@@ -10,8 +10,8 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 | :--- | :--- | :--- | :--- |
 | `build-csg` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--ref`, `--fit`, `--project-colors`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset`, `--kit-dir`, `--drop-floating` | Compile hierarchical `vscsg/1-2` JSON (+ optional `--ref` fit/de-light) to `.vsvox` + `.vsvox.json` |
 | `build-ply` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--preset`, `--drop-floating`, `--json` | Compile declarative `vsply/1` slice spec JSON to `.vsvox` + `.vsvox.json` |
-| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--vfx-frames`, `--gif` | Closed LLM check: build `.vsvox` + `look-round` + `validate-asset` (+ optional `G5` `--ref`), **or** validate/render `vsvfx/1` JSON (`<= 40`-line JSON, advisory `64 px` `visual_qa`, multi-frame strip, pure-Pillow `FASTOCTREE` GIF, `errors[:4]`/`schema_notes[:4]`) |
-| `look-round` | `source` | `--out` / `-o` (req), `--yaw`, `--elev`, `--asset-id`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--orientation-review`, `--category` | Render 6-pass Look-Round strip (1x + 4x NEAREST), 5-metric audit JSON (+ optional `G5` `multi_cue_diff`, or 5-view axis-only orientation review sheet) |
+| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--biome` (`temperate\|desert\|arctic\|urban_ruins\|archipelago`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--vfx-frames`, `--gif` | Closed LLM check: build `.vsvox` + `look-round` + `validate-asset` (+ optional `G5` `--ref`, optional advisory `--biome` `aesthetic_qa`), **or** validate/render `vsvfx/1` JSON (`<= 40`-line JSON, advisory `64 px` `visual_qa`, multi-frame strip, pure-Pillow `FASTOCTREE` GIF, `errors[:4]`/`schema_notes[:4]`) |
+| `look-round` | `source` | `--out` / `-o` (req), `--biome` (`temperate\|desert\|arctic\|urban_ruins\|archipelago`), `--yaw`, `--elev`, `--asset-id`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--orientation-review`, `--category` | Render 6-pass Look-Round strip (1x + 4x NEAREST), 5-metric audit JSON (+ optional `G5` `multi_cue_diff`, optional `--biome` `aesthetic_audit`, or 5-view axis-only orientation review sheet) |
 | `refine-ref` | `model_input` | `--ref` (req), `--out` / `-o` (req), `--asset-id`, `--split`, `--mirror-x`, `--max-carve`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset` | Refine `.glb`/`.obj`/`.vox`/`.vsvox` against a reference image (pose, carve, de-light, split) |
 | `validate-asset` | `vsvox_file` | `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--json` | Validate GPU budgets, 32px slab fit, 26-conn floating voxels, sockets & role invariants |
 
@@ -45,6 +45,13 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 | `sim-probe` | *(none)* | `--factions`, `--ticks`, `--map`, `--seed`, `--godot`, `--json` | Run deterministic headless Godot skirmish balance probe and emit JSON |
 | `install-sdk` | *(none)* | `--out` / `-o` (req), `--clean`, `--with-template`, `--with-2d-template` | Install Path B SDK + sibling `sprite_stack_2d/` (+ optional RTS/2D starter templates) |
 | `doc-route` | `topic` (opt) | `--list`, `--schema-json` | Read-only targeted documentation & JSON schema router (13 topics) |
+
+### Companion Scripts (Studio Repo Only — Not Subcommands)
+
+| Script | Verified Flags | Purpose |
+| :--- | :--- | :--- |
+| `scripts/headless_scene_critic.py` | `--map`, `--vfx`, `--playtest-scenario`, `--mode` (`headless\|vulkan`), `--out` (req), `--timeout` | Godot 4.4.1 in-situ `640×360` `2×2` proof board (`1292×764 px`), `scene_contrast_de`, dusk PointLight check & `vsplaytest/1` report (Studio Repo Only) |
+| `scripts/voxelstack_mcp.py` | `--allow-dir` (repeatable) | Pure-stdlib OS-isolated `stdio JSON-RPC 2.0` MCP server exposing `8` tools; respects `VOXELSTACK_MCP_ALLOWED_DIRS` path jail (Studio Repo Only) |
 
 ## 5. Legacy Root Bake Mode (Not a Subcommand)
 

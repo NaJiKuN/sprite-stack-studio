@@ -26,12 +26,12 @@ Pass expectations:
 - `validate-map`: exit `0`, JSON `"ok": true`.
 - `sim-probe`: exit `0`, JSON `"ok": true`, deterministic `lockstep_hash` across repeated runs with identical seed/ticks.
 
-## 2. Godot Vertical Slice Gates (`G1-G34`)
+## 2. Godot Vertical Slice Gates (`G1-G35`)
 
 Orchestrator: `adapters/godot/vertical_slice/tests/verify_vertical_slice.gd`
 
 ```bash
-# Headless (fast CPU/logic/contract check, all gates G1-G34)
+# Headless (fast CPU/logic/contract check, all gates G1-G35)
 env GODOT_SILENCE_ROOT_WARNING=1 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
 # Headless targeted gate filter (comma-separated tags supported)
@@ -64,6 +64,7 @@ Registered `--gate=` tags in `verify_vertical_slice.gd`:
 | `verify_g32_v166.gd` | `G32`, `G32-V166`, `G32-MOTION` (`G32-CPU`: `SecondOrderScalar/Vec2`, `ChassisBody2D` `+X`/semigroup/Lyapunov sleep/`360°` orbit invariance/5-channel Pose Stack, `TurretController2D` `±180°` unwrapped, `DistanceGait2D` + `ProceduralWalker2D`, `ChainBody2D`/`BallisticHopBody2D`/`OrganicWave2D`/`OrbitPath2D`/`HoverFloat2D`/`FixedWingBody2D`/`RotorBlurState`/`SignalBeacon2D`/`Actuator2D`/collapse, `flutter = 0.0` brush parting, follow-through, `pixel_snap_motion`, `@socket` sync, static `"piston"`/`"scan_pause"`, `_compute_pose_sig` dirty checks, `template_2d` `[B]`; `G32-VK`: 80% gyro turret zero-gap ring, `360°` orbit invariance, `"piston"` Z-stroke & zero neighbor wobble, standalone & batched `altitude_vox` shadow separation, `Actuator2D`/collapse/brush-parting/`vram=249418`/FX `rotor_blur`/`signal_arc`/`contrail`) |
 | `verify_g33_v167.gd` | `G33`, `G33-V167`, `G33-VFX` (`G33-CPU-V167`: `SpriteStackVfx2D` 6 presets/`16-bit _mul32` golden vectors/`144`-stop Oklab lock/`degraded`/5-stage envelope/NaN safety, `hit_flash` + `hitstop` + `step_fx_and_hit_state()` + `_compute_pose_sig()` `0.004 -> 0.0`, `decal_scorch` dry vs flooded negative control, integer `pixel_scale` `Game2DCameraRig` kick, `template_2d` `vsplaytest/1` JSON-primitive/`missing_path`/4-verdict precedence `fail > needs_review > pass` + `[K] VFX`; `G33-VK-V167`: `_fx_under_rid` `draw_index=100` vs `_fx_rid` + FoW suppression, dual-shader `fast`/`legacy` 2-frame `hit_flash` with `0 px` shadow/other-unit bleed & post-decay clear, `artillery_explosion` scorch/light/blast/`vram=249418`/`dc=1`/`Leaked RIDs=0`/`orphans_delta=0`, Frame-1 `Camera2D.offset` zero clear-color edge clip) |
 | `verify_g34_v168.gd` | `G34`, `G34-V168`, `G34-PIXELFX` (`G34-CPU-V168`: `25` `VFX_RAMPS` + integer half-up `fit_ramp()`/`extends` true-hue override, `6` core + `18` extended = `24` zero-collapse palette-locked presets, `BAYER4` + `6` ease curves + canonical `flip -> rotate -> yaw`/signed `arc`, anti-blink `loop: true` + pure-float64 `loop_noise` + `stop()` fade-out while animating, `act` superseding `game_feel`/hard-reject with `loop: true`/stable-sort/FoW guard, `stop_vfx_tree()` & `apply_test_state()` `"stop_vfx"`; `G34-VK-V168`: dual lazy behind-ink glow RIDs `_fx_glow_rid` `draw_index=-10` & `_fx_under_glow_rid` `draw_index=90` with instance `_fx_glow_mat`, zero `#0b0f14` ink washout/ground-glow bleed, pre-dither exterior `Bayer 4×4` + `MAX_BAYER_RECTS_PER_UNIT = 2048`, zero-lag `act_hit` hitstop freeze, `NEAREST` `CanvasTexture` `SpriteFrames`, `vram=249418`/`dc=1`/`Leaked RIDs=0`/`orphans_delta=0`) |
+| `verify_g35_v169.gd` | `G35`, `G35-V169`, `G35-SCENE-CRITIC` (`640×360` `2×2` proof board, `scene_contrast_de>=0.12`, dusk `>=0.04`, `vfx_diff_px>40`, `vsplaytest/1`, `vram=249418`, `dc=1`, `Leaked RIDs=0`, `orphans_delta=0`) |
 
 Pass expectations: `0` failures, `Leaked RIDs: 0`, `orphans_delta=0`, `CombatDC <= 18`, `9/9 DC <= 4`, `lockstep_hash = 3592460399058673855` (for RTS baseline), and `vram=249418 <= 262144` / `dc=1` on `G29` `129x129` terrain.
 
@@ -117,7 +118,7 @@ for f in frontend/*.js frontend/modules/*.js runtime/*.js; do node --check "$f" 
 
 ## 6. `v1.6.2` Negative-Control Gates (`G1–G5`), Blender Bridge & Claude Code Marketplace
 
-Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G34` tags above):
+Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G35` tags above):
 
 ```bash
 python3 -W error::ResourceWarning -m unittest tests/test_v162_gates_and_diff.py tests/test_v162_blender_bridge.py tests/test_v161_skills_and_npm.py -v

@@ -374,6 +374,7 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
   - `quicksave(path: String = "") -> Dictionary`
   - `quickload(path: String = "") -> Dictionary` — updates active map name, syncs HUD selector, syncs foliage wind state, and respawns trees on dry cells when `reloaded_map` is `true`.
   - `get_state_summary() -> Dictionary` — includes `foliage_wind_enabled` and `rotor_demo_active`.
+  - **`v1.6.9` Headless Scene Critic (`scripts/headless_scene_critic.py`, Studio Repo Only):** launches Godot 4.4.1 (`--mode headless|vulkan`, manual `_ready()`/`_exit_tree()`, process-group cleanup, temp `quicksave_path`), hides HUD, pauses water/air, calls `clear_trauma_kick()`, and renders a `640×360` `2×2` proof board (`1292×764 px`, `< 2 MiB` base64) verifying `scene_contrast_de >= 0.12`, 3-part dusk PointLight gain `>= 0.04`, `vfx_diff_px > 40`, and `vram_bytes == 249,418`.
 
 ---
 
@@ -402,6 +403,7 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
 | `Bayer 4×4` after outline plugs interior holes with `#0b0f14` ink or exceeds rect budget | Compute 4 exterior border strips before Bayer gating, cap `flash` subdiv `r_art <= 24`, enforce `MAX_BAYER_RECTS_PER_UNIT = 2048` | `G34-CPU-V168` / `G34-VK-V168` |
 | `act` double-fires with `game_feel`, lags 1 frame on hitstop, or collides with `loop: true` | Non-empty `act.hits` supersedes `game_feel`; hard-reject `loop: true` + non-null `act`; check `hitstop_started` right after `step_fx_and_hit_state()`; guard `act_hit` with `if not fow_blocked:` | `G34-CPU-V168` / `G34-VK-V168` |
 | `SpriteFrames` atlas smears in default-`LINEAR` Godot projects | Always wrap `diffuse_tex` inside `CanvasTexture` with `texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST` in `load_spritesheet_as_spriteframes()` | `G34-VK-V168` |
+| Headless scene critic leaks `user://` quicksave, smears `>1568 px` boards, or blurs VFX via camera kick | `scripts/headless_scene_critic.py` (Studio Repo Only) redirects `quicksave_path`, renders `640×360` `2×2` (`1292×764 px`), hides HUD, clears trauma kick, and checks 3-part dusk gain + `scene_contrast_de >= 0.12` | `G35` |
 
 ---
 

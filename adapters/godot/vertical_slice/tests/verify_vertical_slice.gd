@@ -1,6 +1,6 @@
 extends SceneTree
 
-## VoxelStack Studio v1.6.8 — Lean Gate Orchestrator (Gates G1–G34)
+## VoxelStack Studio v1.6.9 — Lean Gate Orchestrator (Gates G1–G35)
 ##
 ## Run headlessly (all gates or a single gate filter):
 ##   godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
@@ -28,6 +28,7 @@ const _GatesG31 := preload("res://vertical_slice/tests/verify_g31_v165.gd")
 const _GatesG32 := preload("res://vertical_slice/tests/verify_g32_v166.gd")
 const _GatesG33 := preload("res://vertical_slice/tests/verify_g33_v167.gd")
 const _GatesG34 := preload("res://vertical_slice/tests/verify_g34_v168.gd")
+const _GatesG35 := preload("res://vertical_slice/tests/verify_g35_v169.gd")
 
 const _GATE_REGISTRY: Array[Dictionary] = [
 	{"tags": ["CORE", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8"], "script": _GatesCore},
@@ -49,10 +50,11 @@ const _GATE_REGISTRY: Array[Dictionary] = [
 	{"tags": ["G32", "G32-V166", "G32-MOTION"], "script": _GatesG32},
 	{"tags": ["G33", "G33-V167", "G33-VFX"], "script": _GatesG33},
 	{"tags": ["G34", "G34-V168", "G34-PIXELFX"], "script": _GatesG34},
+	{"tags": ["G35", "G35-V169", "G35-SCENE-CRITIC"], "script": _GatesG35},
 ]
 
 var _failures: Array[String] = []
-var _module_scripts: Array[Script] = [_GatesCore, _GatesEnv, _GatesRts, _GatesV15, _GatesG21, _GatesG22, _GatesG23Factions, _GatesG23PathA, _GatesG24PathAPlus, _GatesG25, _GatesG26, _GatesG27, _GatesG28, _GatesG29, _GatesG30, _GatesG31, _GatesG32, _GatesG33, _GatesG34]
+var _module_scripts: Array[Script] = [_GatesCore, _GatesEnv, _GatesRts, _GatesV15, _GatesG21, _GatesG22, _GatesG23Factions, _GatesG23PathA, _GatesG24PathAPlus, _GatesG25, _GatesG26, _GatesG27, _GatesG28, _GatesG29, _GatesG30, _GatesG31, _GatesG32, _GatesG33, _GatesG34, _GatesG35]
 var _active_gate_filter: String = ""
 var _mod_idx: int = -1
 var _active_mod: RefCounted = null
@@ -122,8 +124,8 @@ func _initialize() -> void:
 	if not _apply_gate_filter():
 		quit(1)
 		return
-	var banner_scope: String = ("Gate Filter [%s]" % _active_gate_filter) if not _active_gate_filter.is_empty() else "Gates G1-G34"
-	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.6.8 Verification (%s) ===" % banner_scope)
+	var banner_scope: String = ("Gate Filter [%s]" % _active_gate_filter) if not _active_gate_filter.is_empty() else "Gates G1-G35"
+	print("=== VoxelStack Godot 4.4.1 Vertical Slice & v1.6.9 Verification (%s) ===" % banner_scope)
 	var assert_cb := Callable(self, "_assert_true")
 	for m_script in _module_scripts:
 		var mod: RefCounted = m_script.new()
@@ -203,7 +205,7 @@ func _finish_suite() -> void:
 	_print_handover_summary(total_ms)
 	if _failures.is_empty():
 		if _active_gate_filter.is_empty():
-			print("=== ALL GATES G1-G34 PASSED (0 FAILURES) ===")
+			print("=== ALL GATES G1-G35 PASSED (0 FAILURES) ===")
 		else:
 			print("=== GATES [%s] PASSED (0 FAILURES) ===" % _active_gate_filter)
 		quit(0)
