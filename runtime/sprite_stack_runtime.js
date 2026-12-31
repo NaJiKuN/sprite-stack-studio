@@ -45,6 +45,14 @@
  *  - SecondOrderScalar, SecondOrderVec2, DistanceGait2D, TurretController2D,
  *    RotorBlurState, ChainBody2D, BallisticHopBody2D, OrganicWave2D,
  *    OrbitPath2D, Actuator2D, SignalBeacon2D
+ *  - BUILTIN_PALETTES, mulberry32Step, BUILTIN_VFX_PRESETS, getVfxPreset,
+ *    evalVfxEnvelope, validateVfxTree, compileVfxTree, VfxTreePlayer2D,
+ *    drawVfxTree2D
+ *
+ * Apache-2.0 Clean-Room Architecture Attribution:
+ *  - OpenDCAI/GameFactory-3A (declarative effect-tree pattern, 5-stage temporal
+ *    envelope, and explicit degraded/schema_notes verification reporting; zero
+ *    code copied, zero external dependencies).
  *
  * MIT-Licensed Motion Algorithm Attributions (matching SpriteStackMotion2D.gd):
  *  - Xerako/2DSecondOrderDynamics (t3ssel8r second-order spring dynamics & pole stability)
@@ -5652,4 +5660,1791 @@ export function drawSignalArc2D(
     ctx.fillRect(ix, iy, 1, 1);
   }
   ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// v1.6.7 — Declarative Pixel-Art VFX (`vsvfx/1`), Bit-Exact `mulberry32`,
+// Embedded 6 Studio Palettes (144 hex stops) & Oklab Ramp Lock
+// ---------------------------------------------------------------------------
+
+const VFX_SCHEMA = "vsvfx/1";
+
+const VFX_ROLES = Object.freeze([
+  "muzzle_flash",
+  "explosion",
+  "hit_spark",
+  "impact_dust",
+  "beam_pulse",
+  "signal_beacon",
+  "aura_ring",
+  "heal_shimmer",
+  "smoke_plume",
+  "water_splash",
+  "debris_burst",
+]);
+
+const VFX_NODE_KINDS = Object.freeze([
+  "flash",
+  "burst",
+  "ring",
+  "arc",
+  "trail",
+  "shockwave",
+  "smoke",
+  "debris",
+  "light_pulse",
+  "decal_scorch",
+]);
+
+const VFX_Z_LAYERS = Object.freeze(["over", "ground"]);
+
+const VFX_GROUND_DEFAULT_KINDS = new Set([
+  "ring",
+  "shockwave",
+  "decal_scorch",
+  "water_splash",
+]);
+
+const VFX_ENVELOPE_KEYS = Object.freeze([
+  "start_s",
+  "appear_s",
+  "climax_s",
+  "sustain_s",
+  "dissipate_s",
+]);
+
+const VFX_ROLE_SET = new Set(VFX_ROLES);
+const VFX_KIND_SET = new Set(VFX_NODE_KINDS);
+const VFX_Z_LAYER_SET = new Set(VFX_Z_LAYERS);
+
+const VFX_MAX_NODES = 16;
+const VFX_MAX_SPECKS_PER_NODE = 48;
+const VFX_MAX_TOTAL_PEAK_SPECKS = 192;
+const VFX_MAX_DURATION_S = 10.0;
+const VFX_MAX_HIT_FLASH_S = 0.4;
+const VFX_MAX_HITSTOP_S = 0.15;
+const VFX_MAX_CAMERA_KICK_PX = 12.0;
+const VFX_MAX_CAMERA_KICK_S = 0.5;
+const VFX_MAX_RADIUS_PX = 128.0;
+const VFX_MAX_PIXEL_SIZE = 8;
+const VFX_MAX_OUTLINE_PX = 2;
+const VFX_MAX_RAMP_STOPS = 12;
+
+const VFX_DEFAULT_HIT_FLASH_COLOR = "#fff7e6";
+const VFX_DEFAULT_INK_OUTLINE_HEX = "#0b0f14";
+const VFX_HEX_COLOR_RE = /^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const VFX_TAU = Math.PI * 2.0;
+
+/**
+ * All 6 built-in studio palettes (144 hex stops verbatim from `engine/palette.py`).
+ */
+export const BUILTIN_PALETTES = Object.freeze({
+  steel_command: Object.freeze([
+    "#0b0f14", "#151c24", "#222c38", "#324050", "#46586b", "#5d7287",
+    "#7990a6", "#9bb1c4", "#c2d2e0", "#e6eef5", "#1b2128", "#2d353e",
+    "#444e59", "#606b77", "#808b96", "#a4aeb8", "#2a312d", "#454f49",
+    "#68746c", "#4b382a", "#75563f", "#a37856", "#3d5466", "#6c8aa1",
+  ]),
+  desert_armor: Object.freeze([
+    "#14100d", "#241b15", "#382a20", "#4f3b2c", "#694e38", "#856548",
+    "#a37f5a", "#bf9b71", "#d9b88c", "#edd2ab", "#f7e5c8", "#332c22",
+    "#4f4534", "#6e6149", "#8e7e60", "#afa07d", "#cdc09e", "#4d2318",
+    "#733624", "#9c4e33", "#c26c48", "#363b40", "#5b6269", "#878f96",
+  ]),
+  cyber_neon: Object.freeze([
+    "#090a14", "#121526", "#1c223b", "#283254", "#364570", "#485c8f",
+    "#5e76ad", "#7a95cc", "#9cb7e6", "#c7dbff", "#171429", "#282245",
+    "#3d3466", "#564a8a", "#7264ad", "#9183cf", "#1a2936", "#294052",
+    "#3c5c73", "#547c96", "#719fb8", "#94c4db", "#3a253d", "#5e3c63",
+  ]),
+  olive_ops: Object.freeze([
+    "#0d110c", "#1a2117", "#293323", "#3b4731", "#4f5e40", "#657851",
+    "#7e9465", "#9bb07d", "#bacca0", "#dae6c3", "#26241c", "#3d392c",
+    "#57513f", "#736c54", "#91896d", "#b0a78b", "#24292b", "#394042",
+    "#535c5e", "#717b7d", "#939ea1", "#4a3525", "#6e4f36", "#966d4b",
+  ]),
+  endesga32: Object.freeze([
+    "#be4a2f", "#d77643", "#ead4aa", "#e4a672", "#b86f50", "#733e39",
+    "#3e2731", "#a22633", "#e43b44", "#f77622", "#feae34", "#fee761",
+    "#63c74d", "#3e8948", "#265c42", "#193c3e", "#124e89", "#0099db",
+    "#2ce8f5", "#ffffff", "#c0cbdc", "#8b9bb4", "#5a6988", "#3a4466",
+    "#262b44", "#181425", "#ff0044", "#68386c", "#b55088", "#f6757a",
+    "#e8b796", "#c28569",
+  ]),
+  pico8: Object.freeze([
+    "#000000", "#1d2b53", "#7e2553", "#008751",
+    "#ab5236", "#5f574f", "#c2c3c7", "#fff1e8",
+    "#ff004d", "#ffa300", "#ffec27", "#00e436",
+    "#29adff", "#83769c", "#ff77a8", "#ffccaa",
+  ]),
+});
+
+/**
+ * Bit-exact uint32 `mulberry32` PRNG step matching Python `engine/vfx_tree.py`
+ * and Godot `SpriteStackVfx2D.gd`.
+ * @param {number} state
+ * @returns {{ state: number, u32: number, unit: number }}
+ */
+export function mulberry32Step(state) {
+  const a = ((Number(state) >>> 0) + 0x6D2B79F5) >>> 0;
+  let t = Math.imul(a ^ (a >>> 15), 1 | a);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  const u = (t ^ (t >>> 14)) >>> 0;
+  return { state: a, u32: u, unit: u / 4294967296 };
+}
+
+function _vfxDeepFreeze(val) {
+  if (val && typeof val === "object" && !Object.isFrozen(val)) {
+    Object.freeze(val);
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length; i++) {
+      _vfxDeepFreeze(val[keys[i]]);
+    }
+  }
+  return val;
+}
+
+function _vfxDeepClone(val) {
+  if (val === null || typeof val !== "object") return val;
+  if (Array.isArray(val)) {
+    const out = new Array(val.length);
+    for (let i = 0; i < val.length; i++) out[i] = _vfxDeepClone(val[i]);
+    return out;
+  }
+  const out = {};
+  const keys = Object.keys(val);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    out[k] = _vfxDeepClone(val[k]);
+  }
+  return out;
+}
+
+function _vfxIsFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function _vfxIsPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function _vfxClamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function _vfxNormalizeHex(v) {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  if (!VFX_HEX_COLOR_RE.test(s)) return null;
+  let h = s.replace(/^#/, "").toLowerCase();
+  if (h.length === 3) {
+    h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  }
+  return `#${h}`;
+}
+
+function _vfxHexToRgb(hex) {
+  const h = hex.replace(/^#/, "");
+  return [
+    parseInt(h.slice(0, 2), 16),
+    parseInt(h.slice(2, 4), 16),
+    parseInt(h.slice(4, 6), 16),
+  ];
+}
+
+function _vfxSnapRampOklab(ramp, paletteHexes) {
+  if (!ramp.length || paletteHexes.length < 2) return ramp.slice();
+  const palLabs = new Array(paletteHexes.length);
+  for (let i = 0; i < paletteHexes.length; i++) {
+    const [pr, pg, pb] = _vfxHexToRgb(paletteHexes[i]);
+    palLabs[i] = rgbToOklab(pr, pg, pb);
+  }
+  const out = new Array(ramp.length);
+  for (let ri = 0; ri < ramp.length; ri++) {
+    const [r, g, b] = _vfxHexToRgb(ramp[ri]);
+    const srcLab = rgbToOklab(r, g, b);
+    let bestIdx = 0;
+    let bestD2 = Infinity;
+    for (let pi = 0; pi < palLabs.length; pi++) {
+      const p = palLabs[pi];
+      const dL = srcLab[0] - p[0];
+      const dA = srcLab[1] - p[1];
+      const dB = srcLab[2] - p[2];
+      const d2 = dL * dL + dA * dA + dB * dB;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestIdx = pi;
+      }
+    }
+    out[ri] = paletteHexes[bestIdx];
+  }
+  return out;
+}
+
+function _vfxDefaultZLayer(kind) {
+  return VFX_GROUND_DEFAULT_KINDS.has(kind) ? "ground" : "over";
+}
+
+function _vfxDefaultCountForKind(kind) {
+  if (kind === "light_pulse" || kind === "decal_scorch") return 0;
+  if (kind === "flash" || kind === "ring" || kind === "shockwave") return 1;
+  return 8;
+}
+
+function _vfxComputePeakSpecks(nodes) {
+  if (!nodes.length) return 0;
+  const eventSet = new Set();
+  for (let i = 0; i < nodes.length; i++) {
+    const env = nodes[i].envelope;
+    eventSet.add(env.start_s);
+    eventSet.add(env.dissipate_s);
+  }
+  const events = Array.from(eventSet).sort((a, b) => a - b);
+  let peak = 0;
+  for (let ei = 0; ei < events.length; ei++) {
+    const ts = events[ei];
+    let total = 0;
+    for (let ni = 0; ni < nodes.length; ni++) {
+      const nd = nodes[ni];
+      if (nd.envelope.start_s <= ts && ts <= nd.envelope.dissipate_s) {
+        total += nd.count;
+      }
+    }
+    if (total > peak) peak = total;
+  }
+  return peak;
+}
+
+function _vfxComputeTotalDuration(nodes) {
+  let best = 0.0;
+  for (let i = 0; i < nodes.length; i++) {
+    const d = nodes[i].envelope.dissipate_s;
+    if (d > best) best = d;
+  }
+  return best;
+}
+
+/**
+ * All 6 canonical built-in `vsvfx/1` presets matching Python & Godot.
+ */
+export const BUILTIN_VFX_PRESETS = _vfxDeepFreeze({
+  cannon_muzzle: {
+    schema: VFX_SCHEMA,
+    id: "cannon_muzzle",
+    role: "muzzle_flash",
+    palette_id: "endesga32",
+    seed: 1001,
+    game_feel: {
+      hit_flash_s: 0.0,
+      hit_flash_color: "#ffffff",
+      hitstop_s: 0.0,
+      camera_kick_px: 2.5,
+      camera_kick_s: 0.10,
+    },
+    nodes: [
+      {
+        id: "core_flash",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 9.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ramp: ["#ffffff", "#fee761", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.0, climax_s: 0.04, sustain_s: 0.08, dissipate_s: 0.14 },
+      },
+      {
+        id: "muzzle_light",
+        kind: "light_pulse",
+        z_layer: "over",
+        count: 0,
+        radius_px: 28.0,
+        pixel_size: 1,
+        outline_px: 0,
+        ramp: ["#fee761", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.0, climax_s: 0.05, sustain_s: 0.09, dissipate_s: 0.18 },
+      },
+      {
+        id: "sparks",
+        kind: "burst",
+        z_layer: "over",
+        count: 12,
+        radius_px: 18.0,
+        pixel_size: 1,
+        outline_px: 1,
+        spread_deg: 55.0,
+        speed_px_s: 90.0,
+        gravity_px_s2: 30.0,
+        ramp: ["#ffffff", "#fee761", "#f77622", "#be4a2f"],
+        envelope: { start_s: 0.0, appear_s: 0.02, climax_s: 0.06, sustain_s: 0.14, dissipate_s: 0.24 },
+      },
+      {
+        id: "muzzle_smoke",
+        kind: "smoke",
+        z_layer: "over",
+        count: 8,
+        radius_px: 14.0,
+        pixel_size: 2,
+        outline_px: 1,
+        rise_px_s: 24.0,
+        ramp: ["#ead4aa", "#c0cbdc", "#8b9bb4", "#5a6988"],
+        envelope: { start_s: 0.03, appear_s: 0.08, climax_s: 0.16, sustain_s: 0.30, dissipate_s: 0.52 },
+      },
+    ],
+  },
+  artillery_explosion: {
+    schema: VFX_SCHEMA,
+    id: "artillery_explosion",
+    role: "explosion",
+    palette_id: "endesga32",
+    seed: 2002,
+    game_feel: {
+      hit_flash_s: 0.0,
+      hit_flash_color: "#fee761",
+      hitstop_s: 0.0,
+      camera_kick_px: 7.0,
+      camera_kick_s: 0.28,
+    },
+    nodes: [
+      {
+        id: "ground_shockwave",
+        kind: "shockwave",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 24.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#fee761", "#ead4aa", "#8b9bb4"],
+        envelope: { start_s: 0.0, appear_s: 0.02, climax_s: 0.09, sustain_s: 0.18, dissipate_s: 0.36 },
+      },
+      {
+        id: "blast_light",
+        kind: "light_pulse",
+        z_layer: "over",
+        count: 0,
+        radius_px: 46.0,
+        pixel_size: 1,
+        outline_px: 0,
+        ramp: ["#ffffff", "#fee761", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.0, climax_s: 0.08, sustain_s: 0.18, dissipate_s: 0.38 },
+      },
+      {
+        id: "scorch_mark",
+        kind: "decal_scorch",
+        z_layer: "ground",
+        count: 0,
+        radius_px: 14.0,
+        pixel_size: 1,
+        outline_px: 0,
+        ramp: ["#181425", "#262b44", "#3e2731"],
+        envelope: { start_s: 0.0, appear_s: 0.02, climax_s: 0.12, sustain_s: 1.20, dissipate_s: 1.60 },
+      },
+      {
+        id: "core_flash",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 13.0,
+        pixel_size: 2,
+        outline_px: 1,
+        ramp: ["#ffffff", "#fee761", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.0, climax_s: 0.06, sustain_s: 0.14, dissipate_s: 0.24 },
+      },
+      {
+        id: "blast_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 20.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#f77622", "#be4a2f", "#3e2731"],
+        envelope: { start_s: 0.02, appear_s: 0.06, climax_s: 0.14, sustain_s: 0.24, dissipate_s: 0.44 },
+      },
+      {
+        id: "ember_burst",
+        kind: "burst",
+        z_layer: "over",
+        count: 20,
+        radius_px: 22.0,
+        pixel_size: 1,
+        outline_px: 1,
+        speed_px_s: 88.0,
+        gravity_px_s2: 75.0,
+        ramp: ["#ffffff", "#fee761", "#f77622", "#e43b44", "#733e39"],
+        envelope: { start_s: 0.0, appear_s: 0.04, climax_s: 0.14, sustain_s: 0.30, dissipate_s: 0.56 },
+      },
+      {
+        id: "shrapnel",
+        kind: "debris",
+        z_layer: "over",
+        count: 10,
+        radius_px: 22.0,
+        pixel_size: 2,
+        outline_px: 1,
+        speed_px_s: 72.0,
+        gravity_px_s2: 140.0,
+        ramp: ["#733e39", "#3e2731", "#262b44", "#181425"],
+        envelope: { start_s: 0.02, appear_s: 0.06, climax_s: 0.20, sustain_s: 0.46, dissipate_s: 0.78 },
+      },
+      {
+        id: "smoke_column",
+        kind: "smoke",
+        z_layer: "over",
+        count: 16,
+        radius_px: 18.0,
+        pixel_size: 3,
+        outline_px: 1,
+        rise_px_s: 32.0,
+        ramp: ["#feae34", "#b86f50", "#5a6988", "#3a4466", "#262b44"],
+        envelope: { start_s: 0.06, appear_s: 0.16, climax_s: 0.32, sustain_s: 0.65, dissipate_s: 1.10 },
+      },
+    ],
+  },
+  armor_hit_spark: {
+    schema: VFX_SCHEMA,
+    id: "armor_hit_spark",
+    role: "hit_spark",
+    palette_id: "endesga32",
+    seed: 3003,
+    game_feel: {
+      hit_flash_s: 0.08,
+      hit_flash_color: "#ffffff",
+      hitstop_s: 0.045,
+      camera_kick_px: 2.0,
+      camera_kick_s: 0.08,
+    },
+    nodes: [
+      {
+        id: "impact_flash",
+        kind: "flash",
+        z_layer: "over",
+        count: 1,
+        radius_px: 7.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#ffffff", "#fee761", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.0, climax_s: 0.03, sustain_s: 0.06, dissipate_s: 0.12 },
+      },
+      {
+        id: "ricochet_sparks",
+        kind: "burst",
+        z_layer: "over",
+        count: 14,
+        radius_px: 16.0,
+        pixel_size: 1,
+        outline_px: 1,
+        speed_px_s: 96.0,
+        gravity_px_s2: 95.0,
+        ramp: ["#ffffff", "#fee761", "#f77622", "#be4a2f"],
+        envelope: { start_s: 0.0, appear_s: 0.02, climax_s: 0.07, sustain_s: 0.14, dissipate_s: 0.26 },
+      },
+      {
+        id: "spark_light",
+        kind: "light_pulse",
+        z_layer: "over",
+        count: 0,
+        radius_px: 20.0,
+        pixel_size: 1,
+        outline_px: 0,
+        ramp: ["#fee761", "#f77622"],
+        envelope: { start_s: 0.0, appear_s: 0.0, climax_s: 0.04, sustain_s: 0.07, dissipate_s: 0.14 },
+      },
+    ],
+  },
+  emp_pulse: {
+    schema: VFX_SCHEMA,
+    id: "emp_pulse",
+    role: "aura_ring",
+    palette_id: "cyber_neon",
+    seed: 4004,
+    game_feel: {
+      hit_flash_s: 0.06,
+      hit_flash_color: "#c7dbff",
+      hitstop_s: 0.0,
+      camera_kick_px: 3.0,
+      camera_kick_s: 0.14,
+    },
+    nodes: [
+      {
+        id: "emp_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 24.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#c7dbff", "#94c4db", "#719fb8", "#547c96"],
+        envelope: { start_s: 0.0, appear_s: 0.03, climax_s: 0.12, sustain_s: 0.26, dissipate_s: 0.48 },
+      },
+      {
+        id: "electric_arcs",
+        kind: "arc",
+        z_layer: "over",
+        count: 8,
+        radius_px: 18.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#c7dbff", "#9cb7e6", "#9183cf", "#7264ad"],
+        envelope: { start_s: 0.0, appear_s: 0.02, climax_s: 0.10, sustain_s: 0.24, dissipate_s: 0.42 },
+      },
+      {
+        id: "emp_light",
+        kind: "light_pulse",
+        z_layer: "over",
+        count: 0,
+        radius_px: 38.0,
+        pixel_size: 1,
+        outline_px: 0,
+        ramp: ["#c7dbff", "#7a95cc"],
+        envelope: { start_s: 0.0, appear_s: 0.0, climax_s: 0.10, sustain_s: 0.22, dissipate_s: 0.44 },
+      },
+      {
+        id: "static_specks",
+        kind: "burst",
+        z_layer: "over",
+        count: 12,
+        radius_px: 20.0,
+        pixel_size: 1,
+        outline_px: 1,
+        speed_px_s: 56.0,
+        gravity_px_s2: -10.0,
+        ramp: ["#c7dbff", "#94c4db", "#7a95cc"],
+        envelope: { start_s: 0.02, appear_s: 0.06, climax_s: 0.14, sustain_s: 0.28, dissipate_s: 0.46 },
+      },
+    ],
+  },
+  water_impact: {
+    schema: VFX_SCHEMA,
+    id: "water_impact",
+    role: "water_splash",
+    palette_id: "endesga32",
+    seed: 5005,
+    game_feel: {
+      hit_flash_s: 0.0,
+      hit_flash_color: "#c0cbdc",
+      hitstop_s: 0.0,
+      camera_kick_px: 2.0,
+      camera_kick_s: 0.10,
+    },
+    nodes: [
+      {
+        id: "splash_ring",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 18.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+        envelope: { start_s: 0.0, appear_s: 0.03, climax_s: 0.12, sustain_s: 0.26, dissipate_s: 0.50 },
+      },
+      {
+        id: "ripple_wave",
+        kind: "shockwave",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 24.0,
+        pixel_size: 1,
+        outline_px: 0,
+        ramp: ["#c0cbdc", "#2ce8f5", "#124e89"],
+        envelope: { start_s: 0.04, appear_s: 0.10, climax_s: 0.22, sustain_s: 0.40, dissipate_s: 0.68 },
+      },
+      {
+        id: "droplets",
+        kind: "burst",
+        z_layer: "over",
+        count: 18,
+        radius_px: 18.0,
+        pixel_size: 1,
+        outline_px: 1,
+        speed_px_s: 76.0,
+        gravity_px_s2: 150.0,
+        ramp: ["#ffffff", "#c0cbdc", "#2ce8f5", "#0099db"],
+        envelope: { start_s: 0.0, appear_s: 0.04, climax_s: 0.14, sustain_s: 0.30, dissipate_s: 0.54 },
+      },
+      {
+        id: "spray_mist",
+        kind: "smoke",
+        z_layer: "over",
+        count: 8,
+        radius_px: 14.0,
+        pixel_size: 2,
+        outline_px: 0,
+        rise_px_s: 18.0,
+        ramp: ["#ffffff", "#c0cbdc", "#8b9bb4"],
+        envelope: { start_s: 0.04, appear_s: 0.12, climax_s: 0.24, sustain_s: 0.42, dissipate_s: 0.68 },
+      },
+    ],
+  },
+  building_collapse_dust: {
+    schema: VFX_SCHEMA,
+    id: "building_collapse_dust",
+    role: "impact_dust",
+    palette_id: "desert_armor",
+    seed: 6006,
+    game_feel: {
+      hit_flash_s: 0.0,
+      hit_flash_color: "#edd2ab",
+      hitstop_s: 0.0,
+      camera_kick_px: 5.5,
+      camera_kick_s: 0.35,
+    },
+    nodes: [
+      {
+        id: "dust_shockwave",
+        kind: "shockwave",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 26.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#edd2ab", "#d9b88c", "#a37f5a", "#6e6149"],
+        envelope: { start_s: 0.0, appear_s: 0.05, climax_s: 0.18, sustain_s: 0.42, dissipate_s: 0.85 },
+      },
+      {
+        id: "dust_skirt",
+        kind: "ring",
+        z_layer: "ground",
+        count: 1,
+        radius_px: 22.0,
+        pixel_size: 1,
+        outline_px: 1,
+        ramp: ["#cdc09e", "#afa07d", "#6e6149"],
+        envelope: { start_s: 0.04, appear_s: 0.12, climax_s: 0.28, sustain_s: 0.56, dissipate_s: 0.96 },
+      },
+      {
+        id: "dust_plume",
+        kind: "smoke",
+        z_layer: "over",
+        count: 22,
+        radius_px: 20.0,
+        pixel_size: 3,
+        outline_px: 1,
+        rise_px_s: 22.0,
+        ramp: ["#f7e5c8", "#d9b88c", "#afa07d", "#8e7e60", "#4f4534"],
+        envelope: { start_s: 0.02, appear_s: 0.14, climax_s: 0.36, sustain_s: 0.78, dissipate_s: 1.35 },
+      },
+      {
+        id: "rubble_chunks",
+        kind: "debris",
+        z_layer: "over",
+        count: 14,
+        radius_px: 22.0,
+        pixel_size: 2,
+        outline_px: 1,
+        speed_px_s: 62.0,
+        gravity_px_s2: 135.0,
+        ramp: ["#a37f5a", "#694e38", "#4f3b2c", "#382a20"],
+        envelope: { start_s: 0.0, appear_s: 0.05, climax_s: 0.20, sustain_s: 0.52, dissipate_s: 0.92 },
+      },
+    ],
+  },
+});
+
+/**
+ * Return a deep clone of a built-in `vsvfx/1` preset, or `null` if unknown.
+ * @param {string} name
+ * @returns {object|null}
+ */
+export function getVfxPreset(name) {
+  const key = String(name ?? "").trim();
+  if (!Object.prototype.hasOwnProperty.call(BUILTIN_VFX_PRESETS, key)) {
+    return null;
+  }
+  return _vfxDeepClone(BUILTIN_VFX_PRESETS[key]);
+}
+
+/**
+ * Evaluate a 5-stage monotonic `vsvfx/1` temporal envelope at time `t` seconds.
+ * `start_s === 0` triggers synchronously at `t === 0`.
+ * @param {object} env
+ * @param {number} t
+ * @returns {{ active: boolean, stage: string, alpha: number, scale: number, progress: number }}
+ */
+export function evalVfxEnvelope(env, t) {
+  if (!_vfxIsPlainObject(env) || !_vfxIsFiniteNum(t)) {
+    return { active: false, stage: "idle", alpha: 0.0, scale: 0.0, progress: 0.0 };
+  }
+  const vals = new Array(5);
+  for (let i = 0; i < 5; i++) {
+    const v = env[VFX_ENVELOPE_KEYS[i]];
+    if (!_vfxIsFiniteNum(v)) {
+      return { active: false, stage: "idle", alpha: 0.0, scale: 0.0, progress: 0.0 };
+    }
+    vals[i] = v;
+  }
+  const [startS, appearS, climaxS, sustainS, dissipateS] = vals;
+  if (t < startS) {
+    return { active: false, stage: "idle", alpha: 0.0, scale: 0.0, progress: 0.0 };
+  }
+  if (t > dissipateS) {
+    return { active: false, stage: "done", alpha: 0.0, scale: 0.0, progress: 1.0 };
+  }
+  const total = dissipateS - startS;
+  const progress = total <= 1e-9 ? 1.0 : _vfxClamp((t - startS) / total, 0.0, 1.0);
+  if (total <= 1e-9) {
+    return { active: true, stage: "climax", alpha: 1.0, scale: 1.0, progress: 1.0 };
+  }
+  if (t < appearS) {
+    const span = appearS - startS;
+    const u = span <= 1e-9 ? 1.0 : _vfxClamp((t - startS) / span, 0.0, 1.0);
+    const eased = u * (2.0 - u);
+    return { active: true, stage: "appearance", alpha: eased, scale: 0.35 + 0.65 * eased, progress };
+  }
+  if (t <= climaxS) {
+    const span = climaxS - appearS;
+    const u = span <= 1e-9 ? 1.0 : _vfxClamp((t - appearS) / span, 0.0, 1.0);
+    return { active: true, stage: "climax", alpha: 1.0, scale: 1.0 + 0.15 * Math.sin(u * Math.PI), progress };
+  }
+  if (t <= sustainS) {
+    const span = sustainS - climaxS;
+    const u = span <= 1e-9 ? 1.0 : _vfxClamp((t - climaxS) / span, 0.0, 1.0);
+    return { active: true, stage: "sustain", alpha: 1.0 - 0.15 * u, scale: 1.0 - 0.05 * u, progress };
+  }
+  const span = dissipateS - sustainS;
+  const u = span <= 1e-9 ? 1.0 : _vfxClamp((t - sustainS) / span, 0.0, 1.0);
+  const fade = (1.0 - u) * (1.0 - u);
+  return { active: true, stage: "dissipation", alpha: 0.85 * fade, scale: 0.95 + 0.25 * u, progress };
+}
+
+function _vfxEmptyBudget() {
+  return {
+    node_count: 0,
+    max_nodes: VFX_MAX_NODES,
+    max_specks_per_node: VFX_MAX_SPECKS_PER_NODE,
+    total_peak_specks: 0,
+    max_total_peak_specks: VFX_MAX_TOTAL_PEAK_SPECKS,
+    duration_s: 0.0,
+    max_duration_s: VFX_MAX_DURATION_S,
+    uses_light: false,
+    uses_shockwave: false,
+    vram_bytes: 0,
+    extra_dc: 0,
+  };
+}
+
+function _vfxResolveExtends(specObj) {
+  if (specObj.extends === undefined || specObj.extends === null) {
+    return { ok: true, merged: _vfxDeepClone(specObj), error: null };
+  }
+  const parentName = specObj.extends;
+  if (typeof parentName !== "string" || !Object.prototype.hasOwnProperty.call(BUILTIN_VFX_PRESETS, parentName)) {
+    return {
+      ok: false,
+      merged: null,
+      error: `Unknown extends preset '${String(parentName)}'`,
+    };
+  }
+  const merged = _vfxDeepClone(BUILTIN_VFX_PRESETS[parentName]);
+  const keys = Object.keys(specObj);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === "extends") continue;
+    const val = specObj[k];
+    if (k === "game_feel" && _vfxIsPlainObject(val) && _vfxIsPlainObject(merged.game_feel)) {
+      merged.game_feel = { ...merged.game_feel, ..._vfxDeepClone(val) };
+    } else {
+      merged[k] = _vfxDeepClone(val);
+    }
+  }
+  merged.extends = parentName;
+  return { ok: true, merged, error: null };
+}
+
+function _vfxLookupBuiltinPalette(id) {
+  if (!id) return null;
+  if (Object.prototype.hasOwnProperty.call(BUILTIN_PALETTES, id)) {
+    return { id, colors: BUILTIN_PALETTES[id].slice() };
+  }
+  const low = id.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(BUILTIN_PALETTES, low)) {
+    return { id: low, colors: BUILTIN_PALETTES[low].slice() };
+  }
+  return null;
+}
+
+/**
+ * Compile a `vsvfx/1` spec object (or built-in preset name) into `{ ok, compiled, report }`.
+ * Enforces closed budgets (`max_nodes=16`, `max_specks_per_node=48`, `total_peak_specks<=192`,
+ * `max_duration=10.0`, `vram_bytes=0`, `extra_dc=0`) and Oklab palette ramp locking.
+ * @param {string|object} spec
+ * @returns {{ ok: boolean, compiled: object|null, report: object }}
+ */
+export function compileVfxTree(spec) {
+  const errors = [];
+  const warnings = [];
+  const schemaNotes = [];
+  let degraded = false;
+
+  const fail = () => ({
+    ok: false,
+    compiled: null,
+    report: {
+      ok: false,
+      errors,
+      warnings,
+      degraded,
+      schema_notes: schemaNotes,
+      budget: _vfxEmptyBudget(),
+      palette_locked: false,
+      palette_id: "",
+      palette_source: "none",
+      resolved_palette_colors: [],
+      schema: VFX_SCHEMA,
+    },
+  });
+
+  let rawSpec = null;
+  if (typeof spec === "string") {
+    const preset = getVfxPreset(spec);
+    if (!preset) {
+      errors.push(`Unknown VFX preset '${spec.trim()}'`);
+      return fail();
+    }
+    rawSpec = preset;
+  } else if (_vfxIsPlainObject(spec)) {
+    rawSpec = spec;
+  } else {
+    errors.push("spec must be a preset name string or vsvfx/1 object");
+    return fail();
+  }
+
+  const ext = _vfxResolveExtends(rawSpec);
+  if (!ext.ok || !ext.merged) {
+    errors.push(ext.error || "failed to resolve extends");
+    return fail();
+  }
+  const merged = ext.merged;
+
+  const schema = merged.schema === undefined ? VFX_SCHEMA : merged.schema;
+  if (schema !== VFX_SCHEMA) {
+    errors.push(`Unsupported schema '${String(schema)}'; expected '${VFX_SCHEMA}'`);
+  }
+
+  const role = merged.role;
+  if (typeof role !== "string" || !VFX_ROLE_SET.has(role)) {
+    errors.push(`Invalid role '${String(role)}'`);
+  }
+
+  let seed = 0;
+  const seedRaw = merged.seed === undefined ? 0 : merged.seed;
+  if (typeof seedRaw !== "number" || !Number.isFinite(seedRaw) || !Number.isInteger(seedRaw)) {
+    errors.push(`Invalid seed '${String(seedRaw)}'; expected integer`);
+  } else {
+    seed = seedRaw >>> 0;
+  }
+
+  const assetId = String(merged.id || role || "vfx_effect").trim() || "vfx_effect";
+
+  // Palette resolution: palette_colors override > BUILTIN_PALETTES[palette_id]
+  let paletteId = "";
+  if (merged.palette_id !== undefined && merged.palette_id !== null) {
+    if (typeof merged.palette_id !== "string") {
+      errors.push("palette_id must be a string");
+    } else {
+      paletteId = merged.palette_id.trim();
+    }
+  }
+
+  let resolvedPaletteColors = [];
+  let paletteLocked = false;
+  let paletteSource = "none";
+
+  if (merged.palette_colors !== undefined && merged.palette_colors !== null) {
+    if (!Array.isArray(merged.palette_colors)) {
+      errors.push("palette_colors must be an array of hex strings");
+    } else {
+      const parsed = parsePaletteHexColors(merged.palette_colors);
+      const limited = parsed.hexList.slice(0, 64);
+      if (limited.length < 2) {
+        errors.push("palette_colors must contain at least 2 valid hex colors");
+      } else {
+        resolvedPaletteColors = limited;
+        paletteLocked = true;
+        paletteSource = "override";
+      }
+    }
+  } else if (paletteId) {
+    const found = _vfxLookupBuiltinPalette(paletteId);
+    if (found) {
+      paletteId = found.id;
+      resolvedPaletteColors = found.colors;
+      paletteLocked = true;
+      paletteSource = "builtin";
+    } else {
+      degraded = true;
+      paletteLocked = false;
+      paletteSource = "unlocked";
+      const note = `Unknown palette_id '${paletteId}' without palette_colors override; kept original ramp stops unlocked`;
+      schemaNotes.push(note);
+      warnings.push(note);
+    }
+  }
+
+  // game_feel validation
+  const gfOut = {
+    hit_flash_s: 0.0,
+    hit_flash_color: VFX_DEFAULT_HIT_FLASH_COLOR,
+    hitstop_s: 0.0,
+    camera_kick_px: 0.0,
+    camera_kick_s: 0.0,
+  };
+  if (merged.game_feel !== undefined && merged.game_feel !== null) {
+    if (!_vfxIsPlainObject(merged.game_feel)) {
+      errors.push("game_feel must be an object");
+    } else {
+      const gf = merged.game_feel;
+      const caps = [
+        ["hit_flash_s", VFX_MAX_HIT_FLASH_S],
+        ["hitstop_s", VFX_MAX_HITSTOP_S],
+        ["camera_kick_px", VFX_MAX_CAMERA_KICK_PX],
+        ["camera_kick_s", VFX_MAX_CAMERA_KICK_S],
+      ];
+      for (let ci = 0; ci < caps.length; ci++) {
+        const [fieldName, maxVal] = caps[ci];
+        if (gf[fieldName] === undefined || gf[fieldName] === null) continue;
+        const val = gf[fieldName];
+        if (!_vfxIsFiniteNum(val)) {
+          errors.push(`game_feel.${fieldName} must be a finite number`);
+          continue;
+        }
+        if (val < 0.0 || val > maxVal) {
+          const cl = _vfxClamp(val, 0.0, maxVal);
+          gfOut[fieldName] = cl;
+          degraded = true;
+          schemaNotes.push(`Clamped game_feel.${fieldName} from ${val} to ${cl} (range [0, ${maxVal}])`);
+        } else {
+          gfOut[fieldName] = val;
+        }
+      }
+      if (gf.hit_flash_color !== undefined && gf.hit_flash_color !== null) {
+        const normC = _vfxNormalizeHex(gf.hit_flash_color);
+        if (!normC) {
+          errors.push(`Invalid game_feel.hit_flash_color '${String(gf.hit_flash_color)}'`);
+        } else {
+          gfOut.hit_flash_color = normC;
+        }
+      }
+    }
+  }
+
+  // nodes validation
+  if (!Array.isArray(merged.nodes) || merged.nodes.length === 0) {
+    errors.push("nodes must be a non-empty array");
+    return fail();
+  }
+  if (merged.nodes.length > VFX_MAX_NODES) {
+    errors.push(`nodes count ${merged.nodes.length} exceeds max_nodes=${VFX_MAX_NODES}`);
+    return fail();
+  }
+
+  const compiledNodes = [];
+  const seenIds = new Set();
+  let usesLight = false;
+  let usesShockwave = false;
+
+  for (let idx = 0; idx < merged.nodes.length; idx++) {
+    const prefix = `nodes[${idx}]`;
+    const node = merged.nodes[idx];
+    if (!_vfxIsPlainObject(node)) {
+      errors.push(`${prefix} must be an object`);
+      continue;
+    }
+
+    const nid = String(node.id || `node_${idx}`).trim() || `node_${idx}`;
+    if (seenIds.has(nid)) {
+      errors.push(`${prefix}.id '${nid}' is duplicated`);
+      continue;
+    }
+    seenIds.add(nid);
+
+    const kind = node.kind;
+    if (typeof kind !== "string" || !VFX_KIND_SET.has(kind)) {
+      errors.push(`${prefix}.kind '${String(kind)}' invalid`);
+      continue;
+    }
+
+    let zLayer = _vfxDefaultZLayer(kind);
+    if (node.z_layer !== undefined && node.z_layer !== null) {
+      if (typeof node.z_layer !== "string" || !VFX_Z_LAYER_SET.has(node.z_layer)) {
+        errors.push(`${prefix}.z_layer '${String(node.z_layer)}' invalid; expected 'over' or 'ground'`);
+        continue;
+      }
+      zLayer = node.z_layer;
+    }
+
+    // Envelope validation
+    if (!_vfxIsPlainObject(node.envelope)) {
+      errors.push(`${prefix}.envelope must be an object`);
+      continue;
+    }
+    const envVals = new Array(5);
+    let envOk = true;
+    for (let ei = 0; ei < 5; ei++) {
+      const ek = VFX_ENVELOPE_KEYS[ei];
+      if (!Object.prototype.hasOwnProperty.call(node.envelope, ek)) {
+        errors.push(`${prefix}.envelope.${ek} is required`);
+        envOk = false;
+        break;
+      }
+      const ev = node.envelope[ek];
+      if (!_vfxIsFiniteNum(ev)) {
+        errors.push(`${prefix}.envelope.${ek} must be a finite number`);
+        envOk = false;
+        break;
+      }
+      if (ev < 0.0) {
+        errors.push(`${prefix}.envelope.${ek} must be non-negative (got ${ev})`);
+        envOk = false;
+        break;
+      }
+      envVals[ei] = ev;
+    }
+    if (!envOk) continue;
+
+    for (let ei = 1; ei < 5; ei++) {
+      if (envVals[ei] < envVals[ei - 1]) {
+        errors.push(`${prefix}.envelope must be monotonic: ${VFX_ENVELOPE_KEYS[ei]} < ${VFX_ENVELOPE_KEYS[ei - 1]}`);
+        envOk = false;
+        break;
+      }
+    }
+    if (!envOk) continue;
+
+    if (envVals[4] > VFX_MAX_DURATION_S) {
+      const origEnd = envVals[4];
+      const scale = VFX_MAX_DURATION_S / origEnd;
+      for (let ei = 0; ei < 5; ei++) {
+        envVals[ei] = Math.min(VFX_MAX_DURATION_S, envVals[ei] * scale);
+      }
+      envVals[4] = VFX_MAX_DURATION_S;
+      for (let ei = 1; ei < 5; ei++) {
+        if (envVals[ei] < envVals[ei - 1]) envVals[ei] = envVals[ei - 1];
+      }
+      degraded = true;
+      schemaNotes.push(`Scaled ${prefix}.envelope from ${origEnd}s down to ${VFX_MAX_DURATION_S}s`);
+    }
+
+    const envelope = {
+      start_s: Math.round(envVals[0] * 1e6) / 1e6,
+      appear_s: Math.round(envVals[1] * 1e6) / 1e6,
+      climax_s: Math.round(envVals[2] * 1e6) / 1e6,
+      sustain_s: Math.round(envVals[3] * 1e6) / 1e6,
+      dissipate_s: Math.round(envVals[4] * 1e6) / 1e6,
+    };
+
+    // Count validation / soft clamping
+    let count = _vfxDefaultCountForKind(kind);
+    if (node.count !== undefined && node.count !== null) {
+      if (!_vfxIsFiniteNum(node.count)) {
+        errors.push(`${prefix}.count must be a finite number`);
+        continue;
+      }
+      const cInt = Math.round(node.count);
+      if (cInt < 0 || cInt > VFX_MAX_SPECKS_PER_NODE) {
+        const clC = Math.max(0, Math.min(VFX_MAX_SPECKS_PER_NODE, cInt));
+        degraded = true;
+        schemaNotes.push(`Clamped ${prefix}.count from ${cInt} to ${clC} (range [0, ${VFX_MAX_SPECKS_PER_NODE}])`);
+        count = clC;
+      } else {
+        count = cInt;
+      }
+    }
+
+    // Ramp validation + Oklab palette lock
+    let rampNorm = [];
+    if (node.ramp === undefined || node.ramp === null) {
+      rampNorm = ["#ffffff", "#c0cbdc"];
+      warnings.push(`${prefix}.ramp omitted; defaulted to ['#ffffff', '#c0cbdc']`);
+    } else if (!Array.isArray(node.ramp) || node.ramp.length === 0) {
+      errors.push(`${prefix}.ramp must be a non-empty array of hex colors`);
+      continue;
+    } else {
+      let badHex = false;
+      for (let ci = 0; ci < node.ramp.length; ci++) {
+        const nc = _vfxNormalizeHex(node.ramp[ci]);
+        if (!nc) {
+          errors.push(`${prefix}.ramp[${ci}] invalid hex color '${String(node.ramp[ci])}'`);
+          badHex = true;
+          break;
+        }
+        rampNorm.push(nc);
+      }
+      if (badHex) continue;
+      if (rampNorm.length > VFX_MAX_RAMP_STOPS) {
+        degraded = true;
+        schemaNotes.push(`Truncated ${prefix}.ramp from ${rampNorm.length} to ${VFX_MAX_RAMP_STOPS} stops`);
+        rampNorm = rampNorm.slice(0, VFX_MAX_RAMP_STOPS);
+      }
+    }
+
+    const rampOriginal = rampNorm.slice();
+    const rampLocked = paletteLocked && resolvedPaletteColors.length >= 2
+      ? _vfxSnapRampOklab(rampNorm, resolvedPaletteColors)
+      : rampNorm.slice();
+
+    // Geometry / motion numeric fields with soft bounds
+    let radiusPx = 12.0;
+    if (node.radius_px !== undefined && node.radius_px !== null) {
+      if (!_vfxIsFiniteNum(node.radius_px)) {
+        errors.push(`${prefix}.radius_px must be a finite number`);
+        continue;
+      }
+      radiusPx = node.radius_px;
+      if (radiusPx < 1.0 || radiusPx > VFX_MAX_RADIUS_PX) {
+        const clR = _vfxClamp(radiusPx, 1.0, VFX_MAX_RADIUS_PX);
+        degraded = true;
+        schemaNotes.push(`Clamped ${prefix}.radius_px from ${radiusPx} to ${clR} (range [1, ${VFX_MAX_RADIUS_PX}])`);
+        radiusPx = clR;
+      }
+    }
+
+    let pixelSize = 1;
+    if (node.pixel_size !== undefined && node.pixel_size !== null) {
+      if (!_vfxIsFiniteNum(node.pixel_size)) {
+        errors.push(`${prefix}.pixel_size must be a finite number`);
+        continue;
+      }
+      pixelSize = Math.round(node.pixel_size);
+      if (pixelSize < 1 || pixelSize > VFX_MAX_PIXEL_SIZE) {
+        const clPs = Math.max(1, Math.min(VFX_MAX_PIXEL_SIZE, pixelSize));
+        degraded = true;
+        schemaNotes.push(`Clamped ${prefix}.pixel_size from ${pixelSize} to ${clPs} (range [1, ${VFX_MAX_PIXEL_SIZE}])`);
+        pixelSize = clPs;
+      }
+    }
+
+    let outlinePx = kind === "light_pulse" || kind === "decal_scorch" ? 0 : 1;
+    if (node.outline_px !== undefined && node.outline_px !== null) {
+      if (!_vfxIsFiniteNum(node.outline_px)) {
+        errors.push(`${prefix}.outline_px must be a finite number`);
+        continue;
+      }
+      outlinePx = Math.round(node.outline_px);
+      if (outlinePx < 0 || outlinePx > VFX_MAX_OUTLINE_PX) {
+        const clO = Math.max(0, Math.min(VFX_MAX_OUTLINE_PX, outlinePx));
+        degraded = true;
+        schemaNotes.push(`Clamped ${prefix}.outline_px from ${outlinePx} to ${clO} (range [0, ${VFX_MAX_OUTLINE_PX}])`);
+        outlinePx = clO;
+      }
+    }
+
+    const nodeEntry = {
+      id: nid,
+      kind,
+      z_layer: zLayer,
+      count,
+      radius_px: radiusPx,
+      pixel_size: pixelSize,
+      outline_px: outlinePx,
+      ramp: rampLocked,
+      ramp_original: rampOriginal,
+      envelope,
+    };
+
+    const optKeys = ["speed_px_s", "gravity_px_s2", "rise_px_s", "spread_deg"];
+    for (let oi = 0; oi < optKeys.length; oi++) {
+      const okKey = optKeys[oi];
+      if (node[okKey] !== undefined && node[okKey] !== null) {
+        if (!_vfxIsFiniteNum(node[okKey])) {
+          errors.push(`${prefix}.${okKey} must be a finite number`);
+          break;
+        }
+        nodeEntry[okKey] = node[okKey];
+      }
+    }
+
+    if (node.offset_xy !== undefined && node.offset_xy !== null) {
+      const oxy = node.offset_xy;
+      if (Array.isArray(oxy) && oxy.length === 2 && _vfxIsFiniteNum(oxy[0]) && _vfxIsFiniteNum(oxy[1])) {
+        nodeEntry.offset_xy = [oxy[0], oxy[1]];
+      } else {
+        errors.push(`${prefix}.offset_xy must be a pair of finite numbers`);
+      }
+    }
+
+    if (kind === "light_pulse") usesLight = true;
+    else if (kind === "shockwave") usesShockwave = true;
+
+    compiledNodes.push(nodeEntry);
+  }
+
+  if (errors.length > 0) return fail();
+
+  // Enforce closed total_peak_specks <= 192
+  let peakSpecks = _vfxComputePeakSpecks(compiledNodes);
+  if (peakSpecks > VFX_MAX_TOTAL_PEAK_SPECKS) {
+    const origPeak = peakSpecks;
+    while (peakSpecks > VFX_MAX_TOTAL_PEAK_SPECKS) {
+      const evSet = new Set();
+      for (let i = 0; i < compiledNodes.length; i++) {
+        evSet.add(compiledNodes[i].envelope.start_s);
+        evSet.add(compiledNodes[i].envelope.dissipate_s);
+      }
+      const events = Array.from(evSet).sort((a, b) => a - b);
+      let worstT = events[0];
+      let worstSum = -1;
+      for (let ei = 0; ei < events.length; ei++) {
+        const ts = events[ei];
+        let s = 0;
+        for (let ni = 0; ni < compiledNodes.length; ni++) {
+          const nd = compiledNodes[ni];
+          if (nd.envelope.start_s <= ts && ts <= nd.envelope.dissipate_s) s += nd.count;
+        }
+        if (s > worstSum) {
+          worstSum = s;
+          worstT = ts;
+        }
+      }
+      let victim = null;
+      let victimCnt = 0;
+      for (let ni = 0; ni < compiledNodes.length; ni++) {
+        const nd = compiledNodes[ni];
+        if (nd.envelope.start_s <= worstT && worstT <= nd.envelope.dissipate_s) {
+          const minKeep = nd.kind === "light_pulse" || nd.kind === "decal_scorch" ? 0 : 1;
+          if (nd.count > minKeep && nd.count > victimCnt) {
+            victimCnt = nd.count;
+            victim = nd;
+          }
+        }
+      }
+      if (!victim) {
+        for (let ni = 0; ni < compiledNodes.length; ni++) {
+          const nd = compiledNodes[ni];
+          if (nd.envelope.start_s <= worstT && worstT <= nd.envelope.dissipate_s && nd.count > victimCnt) {
+            victimCnt = nd.count;
+            victim = nd;
+          }
+        }
+      }
+      if (!victim) break;
+      const excess = worstSum - VFX_MAX_TOTAL_PEAK_SPECKS;
+      victim.count = Math.max(0, victim.count - Math.max(1, Math.min(excess, victim.count)));
+      peakSpecks = _vfxComputePeakSpecks(compiledNodes);
+    }
+    degraded = true;
+    schemaNotes.push(
+      `Reduced node counts so total_peak_specks dropped from ${origPeak} to ${peakSpecks} (budget <= ${VFX_MAX_TOTAL_PEAK_SPECKS})`
+    );
+  }
+
+  const durationS = Math.round(_vfxComputeTotalDuration(compiledNodes) * 1e6) / 1e6;
+  const budget = {
+    node_count: compiledNodes.length,
+    max_nodes: VFX_MAX_NODES,
+    max_specks_per_node: VFX_MAX_SPECKS_PER_NODE,
+    total_peak_specks: peakSpecks,
+    max_total_peak_specks: VFX_MAX_TOTAL_PEAK_SPECKS,
+    duration_s: durationS,
+    max_duration_s: VFX_MAX_DURATION_S,
+    uses_light: usesLight,
+    uses_shockwave: usesShockwave,
+    vram_bytes: 0,
+    extra_dc: 0,
+  };
+
+  const compiled = {
+    schema: VFX_SCHEMA,
+    id: assetId,
+    role,
+    seed,
+    palette_id: paletteId,
+    palette_locked: paletteLocked,
+    palette_source: paletteSource,
+    palette_colors: resolvedPaletteColors.slice(),
+    game_feel: gfOut,
+    nodes: compiledNodes,
+    budget: { ...budget },
+  };
+  if (Object.prototype.hasOwnProperty.call(merged, "extends")) {
+    compiled.extends = merged.extends;
+  }
+
+  const report = {
+    ok: true,
+    errors,
+    warnings,
+    degraded,
+    schema_notes: schemaNotes,
+    budget: { ...budget },
+    palette_locked: paletteLocked,
+    palette_id: paletteId,
+    palette_source: paletteSource,
+    resolved_palette_colors: resolvedPaletteColors.slice(),
+    schema: VFX_SCHEMA,
+  };
+  return { ok: true, compiled, report };
+}
+
+/**
+ * Validate a `vsvfx/1` spec object (or built-in preset name).
+ * @param {string|object} spec
+ * @returns {{ ok: boolean, errors: string[], warnings: string[], degraded: boolean, schema_notes: string[], budget: object }}
+ */
+export function validateVfxTree(spec) {
+  const { report } = compileVfxTree(spec);
+  return {
+    ok: Boolean(report.ok),
+    errors: report.errors.slice(),
+    warnings: report.warnings.slice(),
+    degraded: Boolean(report.degraded),
+    schema_notes: report.schema_notes.slice(),
+    budget: { ...report.budget },
+  };
+}
+
+/**
+ * Deterministic `vsvfx/1` runtime player matching Godot `SpriteStackVfx2D.VfxInstance`.
+ */
+export class VfxTreePlayer2D {
+  constructor(compiled, opts = {}) {
+    if (!compiled || typeof compiled !== "object" || !Array.isArray(compiled.nodes)) {
+      throw new TypeError("VfxTreePlayer2D requires a compiled vsvfx/1 object");
+    }
+    this._compiled = _vfxDeepClone(compiled);
+    this._nodes = this._compiled.nodes;
+    this._originX = _vfxIsFiniteNum(opts.originX) ? opts.originX : 0.0;
+    this._originY = _vfxIsFiniteNum(opts.originY) ? opts.originY : 0.0;
+    this._groundOriginX = _vfxIsFiniteNum(opts.groundOriginX) ? opts.groundOriginX : this._originX;
+    this._groundOriginY = _vfxIsFiniteNum(opts.groundOriginY) ? opts.groundOriginY : this._originY;
+    this._yawRad = _vfxIsFiniteNum(opts.yawRad) ? opts.yawRad : 0.0;
+    this._elapsed = 0.0;
+    const rawDur = this._compiled.budget?.duration_s ?? _vfxComputeTotalDuration(this._nodes);
+    this._duration = _vfxIsFiniteNum(rawDur) && rawDur >= 0.0 ? rawDur : 0.0;
+    this._finished = false;
+    this._gameFeelFired = false;
+    this._firedNodes = new Set();
+    this._particleSeeds = [];
+    this._groundPrims = [];
+    this._overPrims = [];
+
+    this._precomputeParticleSpecs();
+    this._rebuildPrimitives();
+  }
+
+  _precomputeParticleSpecs() {
+    this._particleSeeds = [];
+    const baseSeed = Number(this._compiled.seed ?? 0) >>> 0;
+    for (let ni = 0; ni < this._nodes.length; ni++) {
+      const node = this._nodes[ni];
+      const kind = node.kind;
+      const count = Math.max(0, Math.trunc(_vfxIsFiniteNum(node.count) ? node.count : 0));
+      const hasSpread = _vfxIsFiniteNum(node.spread_deg);
+      const spreadDeg = hasSpread ? node.spread_deg : 360.0;
+      const spreadRad = (_vfxClamp(spreadDeg, 1.0, 360.0) * Math.PI) / 180.0;
+      const useCone = hasSpread && spreadDeg < 359.0;
+      let st = (baseSeed ^ Math.imul((ni + 1) | 0, 0x9E3779B1)) >>> 0;
+      const specs = new Array(count);
+      for (let pi = 0; pi < count; pi++) {
+        const r0 = mulberry32Step(st); st = r0.state;
+        const r1 = mulberry32Step(st); st = r1.state;
+        const r2 = mulberry32Step(st); st = r2.state;
+        const r3 = mulberry32Step(st); st = r3.state;
+        const ang = useCone
+          ? this._yawRad + (r0.unit - 0.5) * spreadRad
+          : r0.unit * VFX_TAU + this._yawRad;
+        specs[pi] = {
+          ang,
+          spdMul: kind === "smoke" ? 0.6 + 0.6 * r1.unit : 0.35 + 0.80 * r1.unit,
+          colJit: r2.unit * 0.25,
+          fadeRoll: r3.unit,
+          radMul: r2.unit,
+          arcJit: (r2.unit - 0.5) * 5.0,
+        };
+      }
+      this._particleSeeds.push(specs);
+    }
+  }
+
+  _sampleRamp(node, u) {
+    const ramp = Array.isArray(node.ramp) && node.ramp.length > 0 ? node.ramp : ["#ffffff"];
+    const idx = Math.max(0, Math.min(ramp.length - 1, Math.round(_vfxClamp(u, 0.0, 1.0) * (ramp.length - 1))));
+    return ramp[idx];
+  }
+
+  _rebuildPrimitives() {
+    this._groundPrims = [];
+    this._overPrims = [];
+    if (this._finished) return;
+
+    for (let ni = 0; ni < this._nodes.length; ni++) {
+      const node = this._nodes[ni];
+      const env = node.envelope;
+      const ev = evalVfxEnvelope(env, this._elapsed);
+      if (!ev.active || ev.alpha <= 0.01) continue;
+
+      const kind = node.kind;
+      if (kind === "light_pulse" || kind === "decal_scorch") continue;
+
+      const zLayer = node.z_layer === "ground" ? "ground" : "over";
+      const target = zLayer === "ground" ? this._groundPrims : this._overPrims;
+      const baseX = zLayer === "ground" ? this._groundOriginX : this._originX;
+      const baseY = zLayer === "ground" ? this._groundOriginY : this._originY;
+      const offX = Array.isArray(node.offset_xy) ? node.offset_xy[0] : 0.0;
+      const offY = Array.isArray(node.offset_xy) ? node.offset_xy[1] : 0.0;
+      const ncx = baseX + offX;
+      const ncy = baseY + offY;
+      const radius = _vfxIsFiniteNum(node.radius_px) ? node.radius_px : 12.0;
+      const ps = Math.max(1, Math.trunc(_vfxIsFiniteNum(node.pixel_size) ? node.pixel_size : 1));
+      const outlinePx = Math.max(0, Math.trunc(_vfxIsFiniteNum(node.outline_px) ? node.outline_px : 0));
+      const outline = outlinePx > 0 ? VFX_DEFAULT_INK_OUTLINE_HEX : null;
+      const prog = ev.progress;
+      const alpha = _vfxClamp(ev.alpha, 0.0, 1.0);
+      const sc = ev.scale;
+      const col = this._sampleRamp(node, prog);
+      const dtLocal = Math.max(0.0, this._elapsed - env.start_s);
+      const pspecs = this._particleSeeds[ni] || [];
+
+      if (kind === "flash") {
+        const r = Math.max(1, Math.round(radius * sc * Math.max(0.25, alpha)));
+        target.push({
+          kind: "flash",
+          z_layer: zLayer,
+          x: Math.round(ncx),
+          y: Math.round(ncy),
+          size: ps,
+          radius: r,
+          angle: this._yawRad,
+          spread: 0.0,
+          color: col,
+          coreColor: this._sampleRamp(node, 0.0),
+          outline,
+          alpha,
+        });
+      } else if (kind === "ring" || kind === "shockwave") {
+        const curR = Math.max(2, Math.round(radius * (0.20 + 0.80 * prog)));
+        target.push({
+          kind,
+          z_layer: zLayer,
+          x: Math.round(ncx),
+          y: Math.round(ncy),
+          size: ps,
+          radius: curR,
+          angle: this._yawRad,
+          spread: 0.0,
+          color: col,
+          outline,
+          alpha,
+        });
+      } else if (kind === "arc") {
+        const spreadRad = ((_vfxIsFiniteNum(node.spread_deg) ? node.spread_deg : 360.0) * Math.PI) / 180.0;
+        for (let pi = 0; pi < pspecs.length; pi++) {
+          const pd = pspecs[pi];
+          const segLen = radius * (0.35 + 0.65 * prog);
+          const acol = this._sampleRamp(node, _vfxClamp(prog * 0.4 + pd.colJit * 2.4, 0.0, 1.0));
+          target.push({
+            kind: "arc",
+            z_layer: zLayer,
+            x: Math.round(ncx + Math.cos(pd.ang) * segLen * 0.5),
+            y: Math.round(ncy + Math.sin(pd.ang) * segLen * 0.5),
+            originX: Math.round(ncx),
+            originY: Math.round(ncy),
+            size: ps,
+            radius: Math.max(2, Math.round(segLen)),
+            angle: pd.ang,
+            spread: spreadRad,
+            jitter: pd.arcJit,
+            color: acol,
+            outline,
+            alpha,
+          });
+        }
+      } else {
+        const speed = (_vfxIsFiniteNum(node.speed_px_s) ? node.speed_px_s : 55.0) * 0.35;
+        const grav = (_vfxIsFiniteNum(node.gravity_px_s2) ? node.gravity_px_s2 : (kind === "debris" ? 40.0 : 0.0)) * 0.25;
+        const rise = (_vfxIsFiniteNum(node.rise_px_s) ? node.rise_px_s : (kind === "smoke" ? 22.0 : 0.0)) * 0.45;
+        const spreadRad = ((_vfxIsFiniteNum(node.spread_deg) ? node.spread_deg : 360.0) * Math.PI) / 180.0;
+        for (let pi = 0; pi < pspecs.length; pi++) {
+          const pd = pspecs[pi];
+          if (alpha < 0.30 && pd.fadeRoll > alpha * 2.5) continue;
+          const spd = speed * pd.spdMul;
+          const pcol = this._sampleRamp(node, _vfxClamp(prog * 0.8 + pd.colJit, 0.0, 1.0));
+          let px = ncx;
+          let py = ncy;
+          let sz = ps;
+          if (kind === "smoke") {
+            const rad0 = pd.radMul * Math.min(radius * 0.45, 9.0);
+            px = ncx + Math.cos(pd.ang) * (rad0 + prog * 5.0);
+            py = ncy + Math.sin(pd.ang) * (rad0 * 0.5) - dtLocal * rise * pd.spdMul;
+            sz = Math.max(1, Math.round(ps * (0.7 + 0.7 * sc)));
+          } else if (kind === "trail") {
+            px = ncx + Math.cos(pd.ang) * Math.min(radius, 18.0) * prog;
+            py = ncy + Math.sin(pd.ang) * Math.min(radius, 18.0) * prog;
+          } else {
+            px = ncx + Math.cos(pd.ang) * spd * dtLocal;
+            py = ncy + Math.sin(pd.ang) * spd * dtLocal + 0.5 * grav * dtLocal * dtLocal;
+          }
+          target.push({
+            kind,
+            z_layer: zLayer,
+            x: Math.round(px),
+            y: Math.round(py),
+            size: sz,
+            radius: sz,
+            angle: pd.ang,
+            spread: spreadRad,
+            color: pcol,
+            outline,
+            alpha,
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Drain due trigger events (`game_feel`, `shockwave`, `decal_scorch`, `light_pulse`).
+   * Nodes with `start_s === 0` fire synchronously at `tNow === 0`.
+   * @param {number} [tNow=-1]
+   * @returns {object[]}
+   */
+  popDueEvents(tNow = -1) {
+    const out = [];
+    const tCheck = tNow < 0 || !_vfxIsFiniteNum(tNow) ? this._elapsed : Math.max(0.0, tNow);
+
+    if (!this._gameFeelFired && tCheck >= 0.0) {
+      this._gameFeelFired = true;
+      const gf = this._compiled.game_feel || {};
+      const flashS = _vfxIsFiniteNum(gf.hit_flash_s) ? gf.hit_flash_s : 0.0;
+      const stopS = _vfxIsFiniteNum(gf.hitstop_s) ? gf.hitstop_s : 0.0;
+      const kickPx = _vfxIsFiniteNum(gf.camera_kick_px) ? gf.camera_kick_px : 0.0;
+      const kickS = _vfxIsFiniteNum(gf.camera_kick_s) ? gf.camera_kick_s : 0.0;
+      if (flashS > 0.0 || stopS > 0.0 || kickPx > 0.0) {
+        out.push({
+          kind: "game_feel",
+          hit_flash_s: flashS,
+          hit_flash_color: gf.hit_flash_color || VFX_DEFAULT_HIT_FLASH_COLOR,
+          hitstop_s: stopS,
+          camera_kick_px: kickPx,
+          camera_kick_s: kickS,
+          t: tCheck,
+        });
+      }
+    }
+
+    for (let ni = 0; ni < this._nodes.length; ni++) {
+      const node = this._nodes[ni];
+      const nid = String(node.id || `node_${ni}`);
+      if (this._firedNodes.has(nid)) continue;
+      const kind = node.kind;
+      if (kind !== "shockwave" && kind !== "decal_scorch" && kind !== "light_pulse") continue;
+      const startS = node.envelope.start_s;
+      if (startS <= tCheck + 1e-6) {
+        this._firedNodes.add(nid);
+        const radiusPx = _vfxIsFiniteNum(node.radius_px) ? node.radius_px : 12.0;
+        const col0 = this._sampleRamp(node, 0.0);
+        if (kind === "shockwave") {
+          out.push({
+            kind: "shockwave",
+            id: nid,
+            z_layer: "ground",
+            radius_px: radiusPx,
+            power: Math.max(1.5, radiusPx * 0.12),
+            speed: Math.max(45.0, radiusPx * 3.8),
+            width: Math.max(6.0, radiusPx * 0.45),
+            decay: 1.65,
+            color: col0,
+            t: tCheck,
+          });
+        } else if (kind === "decal_scorch") {
+          out.push({
+            kind: "decal_scorch",
+            id: nid,
+            z_layer: "ground",
+            radius_px: radiusPx,
+            radius_vox: _vfxClamp(radiusPx * 0.85, 2.0, 48.0),
+            strength: 0.78,
+            color: col0,
+            t: tCheck,
+          });
+        } else if (kind === "light_pulse") {
+          const durS = Math.max(0.05, node.envelope.dissipate_s - startS);
+          out.push({
+            kind: "light_pulse",
+            id: nid,
+            z_layer: node.z_layer === "ground" ? "ground" : "over",
+            radius_px: radiusPx,
+            radius_vox: Math.max(8.0, radiusPx * 1.4),
+            color: col0,
+            intensity: 1.65,
+            duration_s: durS,
+            t: tCheck,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Advance the VFX playback timer by `dt` seconds (NaN/Inf/`dt<=0` safe).
+   * @param {number} dt
+   */
+  step(dt) {
+    if (this._finished || !_vfxIsFiniteNum(dt) || dt <= 0.0) return;
+    const safeDt = Math.min(dt, VFX_MAX_DURATION_S + 1.0);
+    this._elapsed += safeDt;
+    if (this._elapsed > this._duration + 1e-6) {
+      this._elapsed = this._duration;
+      this._finished = true;
+      this._groundPrims = [];
+      this._overPrims = [];
+      return;
+    }
+    this._rebuildPrimitives();
+  }
+
+  /**
+   * Return current draw primitives for `"ground"`, `"over"`, or `"all"`.
+   * @param {"ground"|"over"|"all"} [zLayer="over"]
+   * @returns {object[]}
+   */
+  getDrawPrimitives(zLayer = "over") {
+    if (zLayer === "ground") return this._groundPrims.slice();
+    if (zLayer === "all") return this._groundPrims.concat(this._overPrims);
+    return this._overPrims.slice();
+  }
+
+  isFinished() {
+    return this._finished;
+  }
+
+  getActiveCount() {
+    if (this._finished) return 0;
+    return this._groundPrims.length + this._overPrims.length;
+  }
+}
+
+/**
+ * Draw active `VfxTreePlayer2D` primitives onto a Canvas2D context using
+ * integer art-pixel snapped `fillRect` calls + optional 1px dark ink outline.
+ * @param {CanvasRenderingContext2D|object} ctx
+ * @param {VfxTreePlayer2D} player
+ * @param {number} cx
+ * @param {number} cy
+ * @param {number} [pixelScale=2]
+ * @param {"ground"|"over"|"all"} [zFilter="all"]
+ * @returns {number} Number of `fillRect` stamps drawn
+ */
+export function drawVfxTree2D(ctx, player, cx, cy, pixelScale = 2, zFilter = "all") {
+  if (
+    !ctx ||
+    !player ||
+    typeof player.getDrawPrimitives !== "function" ||
+    !_vfxIsFiniteNum(cx) ||
+    !_vfxIsFiniteNum(cy) ||
+    (typeof player.isFinished === "function" && player.isFinished())
+  ) {
+    return 0;
+  }
+
+  const ps = Math.max(1, Math.round(_vfxIsFiniteNum(pixelScale) ? pixelScale : 2));
+  const scx = Math.round(cx);
+  const scy = Math.round(cy);
+  const mode = zFilter === "ground" || zFilter === "over" ? zFilter : "all";
+  const layers = mode === "all" ? ["ground", "over"] : [mode];
+
+  const baseAlpha = _vfxIsFiniteNum(ctx.globalAlpha) ? ctx.globalAlpha : 1.0;
+  let drawCount = 0;
+
+  const snapRect = (ax, ay, aw, ah) => {
+    const x = scx + Math.round(ax) * ps;
+    const y = scy + Math.round(ay) * ps;
+    const w = Math.max(1, Math.round(aw)) * ps;
+    const h = Math.max(1, Math.round(ah)) * ps;
+    ctx.fillRect(x, y, w, h);
+    drawCount += 1;
+  };
+
+  const collectPrimArtRects = (p) => {
+    const rects = [];
+    const kind = p.kind;
+    const sz = Math.max(1, Math.round(_vfxIsFiniteNum(p.size) ? p.size : 1));
+    const px = Math.round(p.x);
+    const py = Math.round(p.y);
+
+    if (kind === "flash") {
+      const r = Math.max(1, Math.round(_vfxIsFiniteNum(p.radius) ? p.radius : 4));
+      for (let dy = -r; dy <= r; dy++) {
+        const hw = Math.floor(Math.sqrt(Math.max(0, r * r - dy * dy)));
+        rects.push([px - hw, py + dy, hw * 2 + 1, 1, p.color]);
+      }
+      const arm = r + Math.max(2, Math.floor(r * 0.5));
+      const half = Math.floor(sz * 0.5);
+      rects.push([px - arm, py - half, arm * 2 + 1, sz, p.color]);
+      rects.push([px - half, py - arm, sz, arm * 2 + 1, p.color]);
+      if (p.coreColor && p.coreColor !== p.color) {
+        const cr = Math.max(1, Math.floor(r * 0.5));
+        for (let dy = -cr; dy <= cr; dy++) {
+          const hw = Math.floor(Math.sqrt(Math.max(0, cr * cr - dy * dy)));
+          rects.push([px - hw, py + dy, hw * 2 + 1, 1, p.coreColor]);
+        }
+      }
+    } else if (kind === "ring" || kind === "shockwave") {
+      const rx = Math.max(2, Math.round(_vfxIsFiniteNum(p.radius) ? p.radius : 8));
+      const ry = Math.max(1, Math.round(rx * 0.55));
+      const steps = Math.max(12, Math.ceil(VFX_TAU * rx));
+      const seen = new Set();
+      for (let i = 0; i < steps; i++) {
+        const a = (i * VFX_TAU) / steps;
+        const ix = px + Math.round(Math.cos(a) * rx);
+        const iy = py + Math.round(Math.sin(a) * ry);
+        const key = `${ix},${iy}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rects.push([ix, iy, sz, sz, p.color]);
+      }
+    } else if (kind === "arc") {
+      const ox = _vfxIsFiniteNum(p.originX) ? Math.round(p.originX) : px;
+      const oy = _vfxIsFiniteNum(p.originY) ? Math.round(p.originY) : py;
+      const segLen = Math.max(2, Math.round(_vfxIsFiniteNum(p.radius) ? p.radius : 8));
+      const ang = _vfxIsFiniteNum(p.angle) ? p.angle : 0.0;
+      const jit = _vfxIsFiniteNum(p.jitter) ? p.jitter : 0.0;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      for (let si = 0; si < 4; si++) {
+        const f0 = si / 4;
+        const j = (si & 1 ? jit : -jit * 0.6);
+        const ix = ox + Math.round(ca * segLen * f0 - sa * j);
+        const iy = oy + Math.round(sa * segLen * f0 + ca * j);
+        rects.push([ix, iy, sz, sz, p.color]);
+      }
+    } else {
+      const half = Math.floor(sz * 0.5);
+      rects.push([px - half, py - half, sz, sz, p.color]);
+    }
+    return rects;
+  };
+
+  ctx.save?.();
+  try {
+    for (let li = 0; li < layers.length; li++) {
+      const prims = player.getDrawPrimitives(layers[li]);
+      for (let pi = 0; pi < prims.length; pi++) {
+        const p = prims[pi];
+        if (!p || p.alpha <= 0.01) continue;
+        const rects = collectPrimArtRects(p);
+        if (!rects.length) continue;
+
+        ctx.globalAlpha = baseAlpha * _vfxClamp(p.alpha, 0.0, 1.0);
+        if (p.outline) {
+          ctx.fillStyle = p.outline;
+          for (let ri = 0; ri < rects.length; ri++) {
+            const [ax, ay, aw, ah] = rects[ri];
+            snapRect(ax - 1, ay, aw + 2, ah);
+            snapRect(ax, ay - 1, aw, ah + 2);
+          }
+        }
+        for (let ri = 0; ri < rects.length; ri++) {
+          const [ax, ay, aw, ah, col] = rects[ri];
+          ctx.fillStyle = col;
+          snapRect(ax, ay, aw, ah);
+        }
+      }
+    }
+  } finally {
+    ctx.restore?.();
+  }
+  return drawCount;
 }

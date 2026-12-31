@@ -21,11 +21,18 @@ var _last_applied_center: Vector2 = Vector2(1e9, 1e9)
 var _last_applied_yaw: float = -999.0
 var _last_applied_pitch: float = -999.0
 var _last_applied_scale: float = -1.0
+var _kick_dir: Vector2 = Vector2.RIGHT
+var _kick_amp_px: float = 0.0
+var _kick_duration: float = 0.16
+var _kick_remaining: float = 0.0
+var _kick_offset_px: Vector2 = Vector2.ZERO
 
 
 func _ready() -> void:
 	position = Vector2.ZERO
+	offset = Vector2.ZERO
 	zoom = Vector2.ONE
+	process_priority = -1
 	enabled = true
 	make_current()
 	set_process(true)
@@ -48,6 +55,9 @@ func set_camera_state(new_center: Vector2, new_yaw_deg: float, new_pitch_deg: fl
 		pitch_deg = clampf(new_pitch_deg, 15.0, 80.0)
 	if is_finite(new_pixel_scale):
 		pixel_scale = clampf(roundf(new_pixel_scale), 1.0, 8.0)
+	if _kick_remaining > 0.0:
+		var u: float = clampf(_kick_remaining / maxf(0.001, _kick_duration), 0.0, 1.0)
+		_apply_kick_offset(_snap_kick_px(_kick_dir * (_kick_amp_px * u * u)))
 	apply_to_terrain(true)
 
 
@@ -180,10 +190,75 @@ func pick_world_pos(screen_pos: Vector2) -> Vector3:
 	return Vector3.ZERO
 
 
+func _snap_kick_px(raw: Vector2) -> Vector2:
+	var ps: float = maxf(1.0, roundf(pixel_scale))
+	var rx: float = raw.x if is_finite(raw.x) else 0.0
+	var ry: float = raw.y if is_finite(raw.y) else 0.0
+	return Vector2(roundf(rx / ps) * ps, roundf(ry / ps) * ps)
+
+
+func _apply_kick_offset(new_offset: Vector2) -> void:
+	var changed: bool = (not new_offset.is_equal_approx(_kick_offset_px)) or (not offset.is_equal_approx(new_offset))
+	_kick_offset_px = new_offset
+	offset = new_offset
+	if changed:
+		if is_inside_tree():
+			force_update_scroll()
+		if terrain != null and is_instance_valid(terrain) and terrain.has_method("_update_draw_rect"):
+			terrain.call("_update_draw_rect", true)
+
+
+func add_trauma_kick(dir_screen: Vector2, amplitude_px: float = 3.0, duration_sec: float = 0.16) -> void:
+	var amp: float = clampf(amplitude_px if is_finite(amplitude_px) else 0.0, 0.0, 24.0)
+	var dur: float = clampf(duration_sec if is_finite(duration_sec) else 0.0, 0.0, 2.0)
+	if amp <= 0.0 or dur <= 0.0:
+		return
+	var safe_dir: Vector2 = dir_screen
+	if (not is_finite(safe_dir.x)) or (not is_finite(safe_dir.y)) or safe_dir.length_squared() <= 1e-8:
+		safe_dir = Vector2.RIGHT
+	else:
+		safe_dir = safe_dir.normalized()
+	var cur_u: float = clampf(_kick_remaining / maxf(0.001, _kick_duration), 0.0, 1.0) if _kick_remaining > 0.0 else 0.0
+	var cur_raw_amp: float = _kick_amp_px * cur_u * cur_u
+	if _kick_remaining <= 0.0 or amp >= cur_raw_amp:
+		_kick_dir = safe_dir
+		_kick_amp_px = amp
+		_kick_duration = maxf(0.001, dur)
+		_kick_remaining = _kick_duration
+		_apply_kick_offset(_snap_kick_px(_kick_dir * _kick_amp_px))
+
+
+func clear_trauma_kick() -> void:
+	_kick_amp_px = 0.0
+	_kick_remaining = 0.0
+	_kick_dir = Vector2.RIGHT
+	_apply_kick_offset(Vector2.ZERO)
+
+
+func get_kick_offset_px() -> Vector2:
+	return _kick_offset_px
+
+
+func step_trauma(delta: float) -> void:
+	if _kick_remaining <= 0.0:
+		if not _kick_offset_px.is_equal_approx(Vector2.ZERO) or not offset.is_equal_approx(Vector2.ZERO):
+			_apply_kick_offset(Vector2.ZERO)
+		return
+	var dt: float = maxf(0.0, delta if is_finite(delta) else 0.0)
+	_kick_remaining = maxf(0.0, _kick_remaining - dt)
+	if _kick_remaining <= 0.0:
+		_kick_amp_px = 0.0
+		_apply_kick_offset(Vector2.ZERO)
+		return
+	var u: float = clampf(_kick_remaining / maxf(0.001, _kick_duration), 0.0, 1.0)
+	_apply_kick_offset(_snap_kick_px(_kick_dir * (_kick_amp_px * u * u)))
+
+
 func get_camera_summary() -> Dictionary:
 	return {
 		"center_vs": center_vs,
 		"yaw_deg": orbit_deg,
 		"pitch_deg": pitch_deg,
 		"pixel_scale": pixel_scale,
+		"kick_offset_px": _kick_offset_px,
 	}
