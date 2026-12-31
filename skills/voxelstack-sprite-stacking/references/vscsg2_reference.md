@@ -23,7 +23,7 @@ Root spec fields:
 - `bones`: optional hierarchical bone dictionary (see §6)
 - `ik[]`: optional 2-bone analytic IK constraint list (see §6)
 - `snap_voxel_bob` / `snap_bones`: optional integer bob snapping to prevent idle pixel boil (see §6)
-- `extends`, `remove`, `use[]`: optional inheritance/kit composition directives (see §7)
+- `extends`, `remove`, `use[]`, `defaults`, `with`: optional inheritance/kit composition directives (see §7)
 - `review`: optional `{"keep": [...], "strict": false}` feature visibility rules (see [author_check_gates.md](./author_check_gates.md))
 - `sockets[]`: optional array referencing valid `parent_id`
 - `clips[]`: optional array of articulated frame clips
@@ -130,15 +130,33 @@ Exact `@material` decoding uses only `MATERIAL_PREVIEW_COLORS` RGB matches or ra
 - **Path A `ground_speed` embedding (`v1.6.6`, `engine/spritesheet_exporter.py`):**
   - `export_vsvox_to_path_a()` embeds sidecar `motion_meta["ground_speed"]` directly into Path A `metadata.json` when present and non-empty (omitted when absent/empty), letting `DistanceGait2D` auto-compute `stride_vox = ground_speed * clip_dur`.
 
-## 7. Parametric Inheritance & Infantry Kits (`engine/spec_kits.py`)
+## 7. Parametric Inheritance, Morphology Templates & Infantry Kits (`engine/spec_kits.py`)
 
 `resolve_spec_inheritance()` runs before macro expansion and validation, attributing errors with origin labels (`extends:...`, `kit:... (as ...)`) while blocking path traversal and `extends` cycles (`max_depth = 8`).
 
-- **`extends`:** `"infantry_humanoid"` (built-in) or a safe relative `.json` path (rooted at spec parent dir or `--kit-dir`). Merges `bones` by key and `ik`/`parts`/`sockets`/`clips` by `id` (appends `ops` unless `replace_ops: true`).
+- **`_META_KEYS` (`v1.6.7`):** `("extends", "remove", "use", "defaults", "with")`. Child `"with"` dicts override base `"defaults"` down `_resolve_recursive()` so both direct `BUILTIN_TEMPLATES[name]` compilation and child overrides resolve cleanly.
+- **`extends`:** built-in template key or safe relative `.json` path (rooted at spec parent dir or `--kit-dir`). Merges `template["bones"]` by key and `ik`/`parts`/`sockets`/`clips` by `id` (appends `ops` unless `replace_ops: true`).
 - **`remove`:** list of op `tag` strings or structured `{ops?, parts?, bones?, ik?, sockets?, clips?}` object.
 - **`use[]`:** `[{kit, as?, at_bone?, at_part?, offset?: [dx,dy,dz], scale?, mirror_x?, with?: {...}}]` with safe typed `"$param"` / `"${param}"` substitution (zero `eval()`). Inherits bone `pivot`, tags ops with `as`, mounts kit `sockets`, and merges kit `review.keep`.
-- **`BUILTIN_TEMPLATES["infantry_humanoid"]`:** `role: "infantry"` compliant (`<= 28` vox, `>= 2x2` limbs, `0` floating components), full bone + `2-Bone IK` rig, and `6` clips (`idle` with `snap_voxel_bob: true`, `walk`, `run`, `fire`, `melee`, `die`; `27` frames total).
+- **`BUILTIN_TEMPLATES` (`infantry_humanoid` + 5 `v1.6.7` Morphology Templates):**
+  - `infantry_humanoid`: `role: "infantry"` compliant (`<= 28` vox, `>= 2x2` limbs, `0` floating components), full bone + `2-Bone IK` rig, `6` clips (`idle` with `snap_voxel_bob: true`, `walk`, `run`, `fire`, `melee`, `die`; `27` frames total).
+  - `quadruped_walker_rig`: `pelvis`/`chest`/`head`/`tail` + 4 2-bone legs (`leg_fl/fr/bl/br`) + diagonal trot `walk` & `idle` clips.
+  - `hexapod_crawler_rig`: `thorax`/`abdomen`/`head` + 6 alternating-tripod legs (`leg_fl/ml/bl/fr/mr/br`) + `walk` & `idle`.
+  - `winged_flyer_rig`: `body`/`tail` + `wing_l`/`wing_r` inner+outer flap hierarchy + `fly` & `glide`.
+  - `axial_serpent_rig`: `head` + `seg_1..seg_5` sine-propagated `slither`.
+  - `mechanical_turret_rig`: multi-part `hull` + `turret` (`scan_pause`) + `barrel` child with `muzzle_0` socket + optional `radar` spin.
 - **`BUILTIN_KITS` (6 modular kits enabling `<= 80`-line trooper specs):**
   `sculpted_head` (groove-blended jaw/brow/visor), `combat_helmet` (`revolve` + `shell` + visor), `assault_rifle` (`muzzle_0` socket), `shoulder_pauldron` (sector `revolve` + `team` emblem), `tactical_cloak` (`spline_tube` + `shell`), `field_backpack` (`chamfer_box` + `spline_tube` straps + `emissive` LED).
+
+## 8. Bone+Part Clearance QA & 5-View Orientation Review (`v1.6.7`, `engine/motion_qa.py` & `engine/mesh_voxelizer.py`)
+
+- **Bone+Part Clearance (`audit_limb_clearance()`):**
+  - `csg_voxel.py` records sparse pre-overwrite world-space packed `int64` keys in top-level `bundle["bone_voxel_keys_by_frame"]` (including `smooth_blend` ops via `bone_occ_out`; never inside `motion_meta`).
+  - Audits multi-part pairs (bundles + `.vsvox`) and intra-part multi-bone pairs (pure NumPy, `< 2 ms`), collapses zero-voxel bridge bones, applies `joint_guard_vox = 2.0` on sibling pivots only (`lca not in (bone_A, bone_B)`), measures `delta_ov = max(0, ov_f - ov_f0)` on ancestor/descendant pairs, and emits `LIMB_SELF_INTERSECTION` / `LIMB_TIGHT_CLEARANCE` (with `REPAIR_HINTS` in `ply_dsl.py`; advisory unless `review.strict: true`).
+- **5-View Axis-Only Orientation Review (`render_orientation_review_sheet()`):**
+  - Renders 5 orthographic panels `(90°,0°)`, `(270°,0°)`, `(0°,0°)`, `(180°,0°)`, `(0°,90°)` (`4x NEAREST`) centered on `pts_w - cam_c[None, :]` with per-view headlamp lighting, RGB axis triad, and programmatic axis-only captions from `camera_basis_vs()` (**zero `"Front"`/`"Back"` labels**).
+  - Writes `<asset_id>_orientation_review.png` + `.json` with `"canonical_voxel_front": "+Y"` (2D runtime `+X` heading noted separately).
+  - Locks 8 chirality-clean `mesh_voxelizer._AXIS_PRESETS` (`z_up_pos_y/rot180/pos_x/neg_x` with `det = +1`; `gltf_y_up_pos_z/rot180/pos_x/neg_x` with `det = -1` so `det(P_sw @ M) = +1`; `parse_axis_convention` uses `r = np.cross(u_vec, f_vec)` and rejects collinear axes).
+- **Attribution:** Morphology templates, clearance audits, and axis-only orientation sheets are clean-room designs inspired by `OpenDCAI/GameFactory-3A` (Apache-2.0 — zero copied code or extra deps).
 
 See [SKILL.md](../SKILL.md) and [author_check_gates.md](./author_check_gates.md) for the closed-loop verification workflow.

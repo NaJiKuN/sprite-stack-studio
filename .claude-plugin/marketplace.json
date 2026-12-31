@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Official VoxelStack Studio plugin marketplace for Claude Code.",
-    "version": "1.6.6"
+    "version": "1.6.7"
   },
   "plugins": [
     {
       "name": "voxelstack-skills",
       "source": "./",
       "description": "5 progressive-disclosure AI Agent Skills for VoxelStack Studio (2D Sprite-Stacking, Unified 2D Engine, Godot 4 Path B 3D/RTS, Maps, Rosters & WebGL2 API).",
-      "version": "1.6.6",
+      "version": "1.6.7",
       "license": "MIT",
       "category": "game-development"
     }
