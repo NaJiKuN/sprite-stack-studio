@@ -578,6 +578,14 @@ enum RenderMode {
 			_update_part_shader_uniforms()
 			_mark_dirty()
 
+@export_group("Flexible Prop & Rotorcraft (v1.6.5)")
+@export var flexible_prop_enabled: bool = false
+@export_range(1.0, 200.0, 1.0) var flexible_stiffness: float = 32.0
+@export_range(0.1, 40.0, 0.5) var flexible_damping: float = 6.5
+@export_range(0.0, 48.0, 0.5) var flexible_max_bend_px: float = 10.0
+@export_range(0.0, 6.0, 0.05) var flexible_force_gain: float = 1.0
+@export var rotorcraft_enabled: bool = false
+
 @export_group("")
 
 
@@ -702,6 +710,288 @@ class BuoyancyBody2D:
 		}
 
 
+## Flexible 2D prop spring-damper with perpendicular flutter.
+## Adapted from danielwh2/ply2d (MIT License).
+class FlexiblePropBody2D:
+	var bend_xy: Vector2 = Vector2.ZERO
+	var vel_xy: Vector2 = Vector2.ZERO
+	var flutter_time: float = 0.0
+
+	var stiffness: float = 32.0
+	var damping: float = 6.5
+	var max_bend_px: float = 10.0
+	var force_gain: float = 1.0
+	var flutter_gain: float = 0.18
+
+	func reset() -> void:
+		bend_xy = Vector2.ZERO
+		vel_xy = Vector2.ZERO
+		flutter_time = 0.0
+
+	func step(force_xy: Vector2, dt: float) -> Dictionary:
+		var safe_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+		var safe_fx: float = force_xy.x if is_finite(force_xy.x) else 0.0
+		var safe_fy: float = force_xy.y if is_finite(force_xy.y) else 0.0
+		var k: float = maxf(0.0, stiffness if is_finite(stiffness) else 32.0)
+		var c: float = maxf(0.0, damping if is_finite(damping) else 6.5)
+		var max_b: float = maxf(0.0, max_bend_px if is_finite(max_bend_px) else 10.0)
+		var fg: float = force_gain if is_finite(force_gain) else 1.0
+		var flg: float = flutter_gain if is_finite(flutter_gain) else 0.18
+
+		if not is_finite(bend_xy.x) or not is_finite(bend_xy.y):
+			bend_xy = Vector2.ZERO
+		if not is_finite(vel_xy.x) or not is_finite(vel_xy.y):
+			vel_xy = Vector2.ZERO
+		if not is_finite(flutter_time):
+			flutter_time = 0.0
+
+		var eff_f := Vector2(safe_fx, safe_fy) * fg
+		var f_len: float = eff_f.length()
+		var perp := Vector2(-eff_f.y / f_len, eff_f.x / f_len) if f_len > 1e-4 else Vector2.ZERO
+
+		if safe_dt > 0.0:
+			var h_max: float = 0.02
+			if k > 100.0:
+				h_max = minf(h_max, 0.5 / sqrt(k))
+			if c > 25.0:
+				h_max = minf(h_max, 0.5 / c)
+			var steps: int = clampi(int(ceilf(safe_dt / h_max)), 1, 64)
+			var h: float = safe_dt / float(steps)
+			for _i in range(steps):
+				flutter_time += h
+				var flut: float = sin(flutter_time * 17.3) * flg * f_len
+				var target_xy: Vector2 = eff_f + perp * flut
+				var acc: Vector2 = (target_xy - bend_xy) * k - vel_xy * c
+				vel_xy += acc * h
+				bend_xy += vel_xy * h
+				var b_len: float = bend_xy.length()
+				if max_b <= 0.0:
+					bend_xy = Vector2.ZERO
+					vel_xy = Vector2.ZERO
+				elif b_len > max_b:
+					var n: Vector2 = bend_xy / b_len
+					bend_xy = n * max_b
+					var vr: float = vel_xy.dot(n)
+					if vr > 0.0:
+						vel_xy -= n * vr
+		elif bend_xy.length() > max_b:
+			bend_xy = bend_xy.limit_length(max_b)
+
+		var ratio: float = bend_xy.length() / maxf(1.0, max_b)
+		var squash_z: float = clampf(1.0 - 0.16 * (ratio * ratio), 0.72, 1.0)
+		return {
+			"bend_xy": bend_xy,
+			"vel_xy": vel_xy,
+			"squash_z": squash_z,
+		}
+
+
+## Coupled hover/cruise rotorcraft body with ground-level skid lock & kinematics audit.
+## Adapted from danielwh2/ply2d (MIT License).
+class RotorcraftBody2D:
+	var pos_xy: Vector2 = Vector2.ZERO
+	var vel_xy: Vector2 = Vector2.ZERO
+	var alt_vox: float = 0.0
+	var vel_z: float = 0.0
+	var heading_rad: float = 0.0
+	var pitch_rad: float = 0.0
+	var roll_rad: float = 0.0
+	var rotor_spin_rad: float = 0.0
+	var air_k: float = 0.0
+
+	var max_speed: float = 75.0
+	var accel_gain: float = 4.5
+	var drag: float = 2.6
+	var pitch_gain: float = 0.008
+	var roll_gain: float = 0.010
+	var max_tilt_rad: float = 0.38
+	var alt_ease: float = 3.5
+	var tilt_ease: float = 8.0
+	var downwash_strength: float = 3.2
+	var downwash_radius_vox: float = 42.0
+	var ge_height_vox: float = 28.0
+
+	func reset(p_pos_xy: Vector2 = Vector2.ZERO, p_alt_vox: float = 0.0, p_heading_rad: float = 0.0) -> void:
+		pos_xy = Vector2(p_pos_xy.x if is_finite(p_pos_xy.x) else 0.0, p_pos_xy.y if is_finite(p_pos_xy.y) else 0.0)
+		vel_xy = Vector2.ZERO
+		alt_vox = maxf(0.0, p_alt_vox if is_finite(p_alt_vox) else 0.0)
+		vel_z = 0.0
+		heading_rad = p_heading_rad if is_finite(p_heading_rad) else 0.0
+		pitch_rad = 0.0
+		roll_rad = 0.0
+		rotor_spin_rad = 0.0
+		air_k = clampf(alt_vox / 4.0, 0.0, 1.0)
+
+	func step(target_vel_xy: Vector2, target_alt_vox: float, dt: float) -> Dictionary:
+		var safe_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+		var safe_ms: float = maxf(0.0, max_speed if is_finite(max_speed) else 75.0)
+		var safe_ag: float = maxf(0.1, accel_gain if is_finite(accel_gain) else 4.5)
+		var safe_drag: float = maxf(0.1, drag if is_finite(drag) else 2.6)
+		var safe_pg: float = pitch_gain if is_finite(pitch_gain) else 0.008
+		var safe_rg: float = roll_gain if is_finite(roll_gain) else 0.010
+		var safe_mt: float = maxf(0.0, max_tilt_rad if is_finite(max_tilt_rad) else 0.38)
+		var safe_ae: float = maxf(0.1, alt_ease if is_finite(alt_ease) else 3.5)
+		var safe_te: float = maxf(0.1, tilt_ease if is_finite(tilt_ease) else 8.0)
+
+		if not is_finite(pos_xy.x) or not is_finite(pos_xy.y):
+			pos_xy = Vector2.ZERO
+		if not is_finite(vel_xy.x) or not is_finite(vel_xy.y):
+			vel_xy = Vector2.ZERO
+		if not is_finite(alt_vox):
+			alt_vox = 0.0
+		if not is_finite(heading_rad):
+			heading_rad = 0.0
+		if not is_finite(pitch_rad):
+			pitch_rad = 0.0
+		if not is_finite(roll_rad):
+			roll_rad = 0.0
+		if not is_finite(rotor_spin_rad):
+			rotor_spin_rad = 0.0
+
+		var safe_tv := Vector2(
+			target_vel_xy.x if is_finite(target_vel_xy.x) else 0.0,
+			target_vel_xy.y if is_finite(target_vel_xy.y) else 0.0
+		).limit_length(safe_ms)
+		var safe_ta: float = maxf(0.0, target_alt_vox if is_finite(target_alt_vox) else 0.0)
+
+		var prev_vel: Vector2 = vel_xy
+		var prev_alt: float = alt_vox
+		var accel_xy: Vector2 = Vector2.ZERO
+
+		if safe_dt > 0.0:
+			var v_rate: float = safe_ag if safe_tv.length_squared() > 1e-4 else safe_drag
+			var k_v: float = 1.0 - exp(-v_rate * safe_dt)
+			vel_xy = vel_xy.lerp(safe_tv, k_v).limit_length(safe_ms)
+			accel_xy = (vel_xy - prev_vel) / safe_dt
+			pos_xy += vel_xy * safe_dt
+
+			var k_a: float = 1.0 - exp(-safe_ae * safe_dt)
+			alt_vox = maxf(0.0, lerpf(alt_vox, safe_ta, k_a))
+			if safe_ta <= 1e-4 and alt_vox < 1e-3:
+				alt_vox = 0.0
+			vel_z = (alt_vox - prev_alt) / safe_dt
+		else:
+			vel_z = 0.0
+
+		air_k = clampf(alt_vox / 4.0, 0.0, 1.0)
+		var spd: float = vel_xy.length()
+		if safe_dt > 0.0 and spd > 2.0:
+			var desired_h: float = atan2(vel_xy.y, vel_xy.x)
+			var k_h: float = 1.0 - exp(-5.0 * safe_dt)
+			heading_rad = wrapf(lerp_angle(heading_rad, desired_h, k_h), -PI, PI)
+
+		var fwd := Vector2(cos(heading_rad), sin(heading_rad))
+		var rgt := Vector2(-fwd.y, fwd.x)
+		var a_fwd: float = accel_xy.dot(fwd)
+		var a_rgt: float = accel_xy.dot(rgt)
+		var tgt_tilt := Vector2(-a_fwd * safe_pg * air_k, a_rgt * safe_rg * air_k).limit_length(safe_mt)
+
+		if safe_dt > 0.0:
+			var k_t: float = 1.0 - exp(-safe_te * safe_dt)
+			pitch_rad = lerpf(pitch_rad, tgt_tilt.x, k_t)
+			roll_rad = lerpf(roll_rad, tgt_tilt.y, k_t)
+			rotor_spin_rad = wrapf(rotor_spin_rad + (18.0 + 14.0 * air_k) * safe_dt, 0.0, TAU)
+
+		var alt_tilt_cap: float = safe_mt * clampf(alt_vox, 0.0, 1.0)
+		var cur_tilt := Vector2(pitch_rad, roll_rad).limit_length(alt_tilt_cap)
+		pitch_rad = cur_tilt.x
+		roll_rad = cur_tilt.y
+
+		return {
+			"pos_xy": pos_xy,
+			"vel_xy": vel_xy,
+			"alt_vox": alt_vox,
+			"vel_z": vel_z,
+			"heading_rad": heading_rad,
+			"pitch_rad": pitch_rad,
+			"roll_rad": roll_rad,
+			"rotor_spin_rad": rotor_spin_rad,
+			"air_k": air_k,
+			"speed": spd,
+			"accel_xy": accel_xy,
+		}
+
+	static func audit_kinematics(
+		samples: Array[Dictionary],
+		max_tilt_rad_lim: float = 0.45,
+		max_speed_lim: float = 150.0,
+		max_accel_jump: float = 400.0
+	) -> Dictionary:
+		var violations: Array[String] = []
+		var seen_max_tilt: float = 0.0
+		var seen_max_speed: float = 0.0
+		var prev_vel := Vector2.ZERO
+		var prev_time: float = 0.0
+		var has_prev: bool = false
+
+		for i in range(samples.size()):
+			var s: Dictionary = samples[i]
+			var p: Variant = s.get("pos_xy", Vector2.ZERO)
+			var v: Variant = s.get("vel_xy", Vector2.ZERO)
+			var alt_v: Variant = s.get("alt_vox", 0.0)
+			var pitch_v: Variant = s.get("pitch_rad", 0.0)
+			var roll_v: Variant = s.get("roll_rad", 0.0)
+			var head_v: Variant = s.get("heading_rad", 0.0)
+
+			if not (p is Vector2) or not is_finite((p as Vector2).x) or not is_finite((p as Vector2).y):
+				violations.append("sample_%d:non_finite_pos_xy" % i)
+				has_prev = false
+				continue
+			if not (v is Vector2) or not is_finite((v as Vector2).x) or not is_finite((v as Vector2).y):
+				violations.append("sample_%d:non_finite_vel_xy" % i)
+				has_prev = false
+				continue
+			if not (alt_v is int or alt_v is float) or not is_finite(float(alt_v)):
+				violations.append("sample_%d:non_finite_alt_vox" % i)
+				continue
+			if not (pitch_v is int or pitch_v is float) or not is_finite(float(pitch_v)):
+				violations.append("sample_%d:non_finite_pitch_rad" % i)
+				continue
+			if not (roll_v is int or roll_v is float) or not is_finite(float(roll_v)):
+				violations.append("sample_%d:non_finite_roll_rad" % i)
+				continue
+			if not (head_v is int or head_v is float) or not is_finite(float(head_v)):
+				violations.append("sample_%d:non_finite_heading_rad" % i)
+				continue
+
+			var vel: Vector2 = v as Vector2
+			var alt: float = float(alt_v)
+			var pitch: float = float(pitch_v)
+			var roll: float = float(roll_v)
+			var tilt: float = sqrt(pitch * pitch + roll * roll)
+			var spd: float = vel.length()
+			seen_max_tilt = maxf(seen_max_tilt, tilt)
+			seen_max_speed = maxf(seen_max_speed, spd)
+
+			if alt < -1e-4:
+				violations.append("sample_%d:neg_alt(%.5f)" % [i, alt])
+			if tilt > max_tilt_rad_lim:
+				violations.append("sample_%d:tilt_exceeded(%.4f>%.4f)" % [i, tilt, max_tilt_rad_lim])
+			if spd > max_speed_lim:
+				violations.append("sample_%d:speed_exceeded(%.2f>%.2f)" % [i, spd, max_speed_lim])
+			if alt <= 0.05 and tilt > 0.025:
+				violations.append("sample_%d:ground_tilt(alt=%.4f,tilt=%.4f)" % [i, alt, tilt])
+
+			var cur_time: float = float(s.get("time_sec", prev_time + float(s.get("dt", 1.0 / 60.0))))
+			if has_prev:
+				var dt: float = float(s.get("dt", cur_time - prev_time))
+				if is_finite(dt) and dt > 1e-5:
+					var accel_mag: float = (vel - prev_vel).length() / dt
+					if accel_mag > max_accel_jump:
+						violations.append("sample_%d:accel_spike(%.2f>%.2f)" % [i, accel_mag, max_accel_jump])
+			prev_vel = vel
+			prev_time = cur_time
+			has_prev = true
+
+		return {
+			"ok": violations.is_empty(),
+			"violations": violations,
+			"max_tilt": seen_max_tilt,
+			"max_speed": seen_max_speed,
+			"sample_count": samples.size(),
+		}
+
+
 ## Deterministic 3-harmonic wave elevation matching VoxelTerrainCanvas2D.compute_water_wave_offset() verbatim.
 static func sample_default_water_wave_z(world_xy: Vector2, time_sec: float, amp: float, base_water_z: float = 0.0) -> float:
 	var bz: float = base_water_z if is_finite(base_water_z) else 0.0
@@ -767,6 +1057,11 @@ var _deform_spring: SpringVec3 = SpringVec3.new()
 var _deform_spring_active: bool = false
 var _buoyancy_body: BuoyancyBody2D = BuoyancyBody2D.new()
 var _buoyancy_heave_z: float = 0.0
+var _flexible_prop_body: FlexiblePropBody2D = FlexiblePropBody2D.new()
+var _rotorcraft_body: RotorcraftBody2D = RotorcraftBody2D.new()
+var _rotor_registered_id: String = ""
+var _rotor_wake_registered_id: String = ""
+var _rotor_terrain_ref: WeakRef = null
 var _water_time_sec: float = 0.0
 var _water_shallow_rgb: Vector3 = Vector3(0.20, 0.52, 0.62)
 var _palette_rows_tex: Texture2D = null
@@ -860,8 +1155,13 @@ func _ready() -> void:
 	_sync_process()
 
 
+func _exit_tree() -> void:
+	_unregister_rotor_terrain_sources()
+
+
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
+		_unregister_rotor_terrain_sources()
 		_free_render_rids()
 
 
@@ -1224,6 +1524,135 @@ func step_buoyancy(
 	deform_squash_z = clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0)
 	_buoyancy_heave_z = float(res["heave_z"])
 	_mark_dirty()
+	return res
+
+
+func get_flexible_prop_body() -> FlexiblePropBody2D:
+	return _flexible_prop_body
+
+
+func get_rotorcraft_body() -> RotorcraftBody2D:
+	return _rotorcraft_body
+
+
+func _unregister_rotor_terrain_sources() -> void:
+	var terr_obj: Object = _rotor_terrain_ref.get_ref() if _rotor_terrain_ref != null else null
+	if terr_obj != null and is_instance_valid(terr_obj):
+		if not _rotor_registered_id.is_empty() and terr_obj.has_method("unregister_rotor_downwash_source"):
+			terr_obj.call("unregister_rotor_downwash_source", _rotor_registered_id)
+		if not _rotor_wake_registered_id.is_empty() and terr_obj.has_method("unregister_water_wake_source"):
+			terr_obj.call("unregister_water_wake_source", _rotor_wake_registered_id)
+	_rotor_registered_id = ""
+	_rotor_wake_registered_id = ""
+	_rotor_terrain_ref = null
+
+
+func reset_flexible_prop() -> void:
+	_flexible_prop_body.reset()
+	deform_shear_xy = Vector2.ZERO
+	deform_squash_z = 1.0
+	_mark_dirty()
+
+
+func reset_rotorcraft() -> void:
+	_unregister_rotor_terrain_sources()
+	_rotorcraft_body.reset()
+	deform_shear_xy = Vector2.ZERO
+	deform_squash_z = 1.0
+	_mark_dirty()
+
+
+func step_flexible_prop(
+	dt: float,
+	world_xy: Vector2,
+	terrain_node: Node = null,
+	time_sec: float = -1.0,
+	phase_seed: float = 0.0
+) -> Dictionary:
+	_flexible_prop_body.stiffness = flexible_stiffness
+	_flexible_prop_body.damping = flexible_damping
+	_flexible_prop_body.max_bend_px = flexible_max_bend_px
+	_flexible_prop_body.force_gain = flexible_force_gain
+
+	var force_xy := Vector2.ZERO
+	if terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("sample_air_force_xy"):
+		var raw_f: Variant = terrain_node.call("sample_air_force_xy", world_xy, time_sec, phase_seed)
+		if raw_f is Vector2:
+			force_xy = raw_f as Vector2
+
+	var res: Dictionary = _flexible_prop_body.step(force_xy, dt)
+	var bend_w: Vector2 = res["bend_xy"]
+	var view_yaw_r: float = _effective_yaw_rad()
+	var cy: float = cos(view_yaw_r)
+	var sy: float = sin(view_yaw_r)
+	deform_shear_xy = Vector2(bend_w.x * cy - bend_w.y * sy, bend_w.x * sy + bend_w.y * cy)
+	deform_squash_z = clampf(float(res["squash_z"]), 0.05, 3.0)
+	_mark_dirty()
+	return res
+
+
+func step_rotorcraft(
+	dt: float,
+	target_vel_xy: Vector2,
+	target_alt_vox: float,
+	terrain_node: Node = null,
+	rotor_id: String = ""
+) -> Dictionary:
+	var res: Dictionary = _rotorcraft_body.step(target_vel_xy, target_alt_vox, dt)
+	var p_rad: float = float(res["pitch_rad"])
+	var r_rad: float = float(res["roll_rad"])
+	var h_ang: float = float(res["heading_rad"])
+	var fwd := Vector2(cos(h_ang), sin(h_ang))
+	var rgt := Vector2(-fwd.y, fwd.x)
+	var tilt_world_xy: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
+	var view_yaw_r: float = _effective_yaw_rad()
+	var cy: float = cos(view_yaw_r)
+	var sy: float = sin(view_yaw_r)
+	var tilt_view_rx: float = tilt_world_xy.x * cy - tilt_world_xy.y * sy
+	var tilt_view_ry: float = tilt_world_xy.x * sy + tilt_world_xy.y * cy
+	var stack_h: float = maxf(4.0, float(_max_z) * _resolve_world_dz_per_slice() * restack_spacing * slice_spread)
+	deform_shear_xy = Vector2(tilt_view_rx * stack_h, tilt_view_ry * stack_h)
+	deform_squash_z = clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0)
+	_mark_dirty()
+
+	if terrain_node != null and is_instance_valid(terrain_node):
+		var eff_id: String = rotor_id.strip_edges()
+		if eff_id.is_empty():
+			eff_id = "rotor_%d" % get_instance_id()
+		var old_terr: Object = _rotor_terrain_ref.get_ref() if _rotor_terrain_ref != null else null
+		if old_terr != null and is_instance_valid(old_terr) and (old_terr != terrain_node or _rotor_registered_id != eff_id):
+			if not _rotor_registered_id.is_empty() and old_terr.has_method("unregister_rotor_downwash_source"):
+				old_terr.call("unregister_rotor_downwash_source", _rotor_registered_id)
+			if not _rotor_wake_registered_id.is_empty() and old_terr.has_method("unregister_water_wake_source"):
+				old_terr.call("unregister_water_wake_source", _rotor_wake_registered_id)
+			_rotor_wake_registered_id = ""
+		_rotor_terrain_ref = weakref(terrain_node)
+		var pos_cur: Vector2 = res["pos_xy"]
+		var alt_cur: float = float(res["alt_vox"])
+		if terrain_node.has_method("register_rotor_downwash_source"):
+			terrain_node.call(
+				"register_rotor_downwash_source",
+				eff_id,
+				pos_cur,
+				alt_cur,
+				_rotorcraft_body.downwash_strength,
+				_rotorcraft_body.downwash_radius_vox,
+				_rotorcraft_body.ge_height_vox
+			)
+			_rotor_registered_id = eff_id
+		var wake_id: String = eff_id + "_wash"
+		var low_over_water: bool = (
+			alt_cur < _rotorcraft_body.ge_height_vox * 1.5
+			and terrain_node.has_method("is_flooded")
+			and bool(terrain_node.call("is_flooded", pos_cur.x, pos_cur.y))
+		)
+		if low_over_water and terrain_node.has_method("register_water_wake_source"):
+			var spd_v: float = float(res["speed"])
+			terrain_node.call("register_water_wake_source", wake_id, pos_cur, fwd, maxf(4.0, spd_v * 0.5), 10.0, 10.0, false)
+			_rotor_wake_registered_id = wake_id
+		elif not _rotor_wake_registered_id.is_empty() and terrain_node.has_method("unregister_water_wake_source"):
+			terrain_node.call("unregister_water_wake_source", _rotor_wake_registered_id)
+			_rotor_wake_registered_id = ""
 	return res
 
 
@@ -2469,6 +2898,80 @@ func emit_muzzle_flash(
 	return 1
 
 
+func emit_rotor_dust_ring(
+	local_offset_px: Vector2 = Vector2.ZERO,
+	radius_px: float = 14.0,
+	ramp_colors: PackedColorArray = PackedColorArray(),
+	count: int = 8,
+	speed_px: float = 28.0,
+	life_sec: float = 0.45
+) -> int:
+	var n: int = clampi(count, 1, 16)
+	var safe_life: float = maxf(0.05, life_sec if is_finite(life_sec) else 0.45)
+	var safe_rad: float = maxf(0.0, radius_px if is_finite(radius_px) else 14.0)
+	var safe_spd: float = maxf(0.0, speed_px if is_finite(speed_px) else 28.0)
+	var eff_ramp: PackedColorArray = ramp_colors
+	if eff_ramp.is_empty():
+		eff_ramp = PackedColorArray([
+			Color(0.88, 0.82, 0.68, 0.95),
+			Color(0.72, 0.63, 0.49, 0.88),
+			Color(0.50, 0.44, 0.35, 0.72),
+			Color(0.32, 0.28, 0.24, 0.45),
+		])
+	for i in range(n):
+		while _fx_specks.size() >= MAX_FX_SPECKS:
+			_fx_specks.remove_at(0)
+		var ang: float = (TAU * float(i)) / float(n)
+		var dir := Vector2(cos(ang), sin(ang) * 0.70)
+		var lmax: float = safe_life * _fx_rng.randf_range(0.85, 1.0)
+		_fx_specks.append({
+			"kind": "ramp_dust",
+			"pos": local_offset_px + dir * safe_rad,
+			"vel": dir * safe_spd,
+			"color": eff_ramp[0],
+			"ramp": eff_ramp,
+			"size": _fx_rng.randf_range(2.2, 3.4),
+			"life": lmax,
+			"max_life": lmax,
+		})
+	_sync_process()
+	_render_fx_specks()
+	return n
+
+
+func emit_shockwave_ring(
+	local_offset_px: Vector2 = Vector2.ZERO,
+	max_radius_px: float = 36.0,
+	ramp_colors: PackedColorArray = PackedColorArray(),
+	life_sec: float = 0.38
+) -> int:
+	var safe_life: float = maxf(0.05, life_sec if is_finite(life_sec) else 0.38)
+	var safe_rad: float = maxf(4.0, max_radius_px if is_finite(max_radius_px) else 36.0)
+	var eff_ramp: PackedColorArray = ramp_colors
+	if eff_ramp.is_empty():
+		eff_ramp = PackedColorArray([
+			Color(1.0, 0.97, 0.82, 1.0),
+			Color(1.0, 0.74, 0.32, 0.92),
+			Color(0.82, 0.44, 0.22, 0.78),
+			Color(0.42, 0.34, 0.32, 0.50),
+		])
+	while _fx_specks.size() >= MAX_FX_SPECKS:
+		_fx_specks.remove_at(0)
+	_fx_specks.append({
+		"kind": "shockwave",
+		"pos": local_offset_px,
+		"vel": Vector2.ZERO,
+		"color": eff_ramp[0],
+		"ramp": eff_ramp,
+		"size": safe_rad,
+		"life": safe_life,
+		"max_life": safe_life,
+	})
+	_sync_process()
+	_render_fx_specks()
+	return 1
+
+
 func get_active_fx_count() -> int:
 	return _fx_specks.size()
 
@@ -2492,7 +2995,8 @@ func _step_fx_specks(delta: float) -> void:
 			_fx_specks.remove_at(i)
 			continue
 		sp["life"] = life
-		if str(sp["kind"]) == "dust":
+		var kind: String = str(sp["kind"])
+		if kind == "dust":
 			var vel: Vector2 = sp["vel"]
 			var pos: Vector2 = sp["pos"]
 			pos += vel * dt
@@ -2500,6 +3004,14 @@ func _step_fx_specks(delta: float) -> void:
 			vel.y -= 14.0 * dt
 			sp["pos"] = pos
 			sp["vel"] = vel
+		elif kind == "ramp_dust":
+			var rvel: Vector2 = sp["vel"]
+			var rpos: Vector2 = sp["pos"]
+			rpos += rvel * dt
+			rvel *= pow(0.14, dt)
+			rvel.y -= 10.0 * dt
+			sp["pos"] = rpos
+			sp["vel"] = rvel
 		_fx_specks[i] = sp
 	_render_fx_specks()
 
@@ -2522,12 +3034,14 @@ func _render_fx_specks() -> void:
 		var life: float = float(sp["life"])
 		var max_life: float = maxf(0.001, float(sp["max_life"]))
 		var t: float = clampf(life / max_life, 0.0, 1.0)
+		var age_t: float = 1.0 - t
 		var pos: Vector2 = sp["pos"]
 		var base_col: Color = sp["color"]
 		var base_size: float = float(sp["size"])
 		var cx: float = roundf(pos.x)
 		var cy: float = roundf(pos.y)
-		if str(sp["kind"]) == "flash":
+		var kind: String = str(sp["kind"])
+		if kind == "flash":
 			var r_art: float = maxf(1.0, roundf(base_size * (0.65 + 0.35 * t)))
 			var outer_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * clampf(t * 1.4, 0.0, 1.0))
 			RenderingServer.canvas_item_add_rect(
@@ -2553,8 +3067,57 @@ func _render_fx_specks() -> void:
 				Rect2((cx - s_in * 0.5) * ps, (cy - s_in * 0.5) * ps, s_in * ps, s_in * ps),
 				core_col
 			)
+		elif kind == "ramp_dust":
+			var ramp_v: Variant = sp.get("ramp", PackedColorArray())
+			var q_col: Color = base_col
+			if ramp_v is PackedColorArray and not (ramp_v as PackedColorArray).is_empty():
+				var ramp: PackedColorArray = ramp_v as PackedColorArray
+				var r_idx: int = clampi(int(floor(age_t * float(ramp.size()))), 0, ramp.size() - 1)
+				q_col = ramp[r_idx]
+			var hs: float = maxf(2.0, roundf(lerpf(base_size, base_size * 1.9, age_t)))
+			var ox: float = roundf(cx - hs * 0.5)
+			var oy: float = roundf(cy - hs * 0.5)
+			var out_col := Color(0.06, 0.05, 0.07, clampf(q_col.a, 0.35, 1.0))
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((ox - 1.0) * ps, (oy - 1.0) * ps, (hs + 2.0) * ps, (hs + 2.0) * ps),
+				out_col
+			)
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2(ox * ps, oy * ps, hs * ps, hs * ps),
+				q_col
+			)
+		elif kind == "shockwave":
+			var ramp_sv: Variant = sp.get("ramp", PackedColorArray())
+			var qs_col: Color = base_col
+			if ramp_sv is PackedColorArray and not (ramp_sv as PackedColorArray).is_empty():
+				var sramp: PackedColorArray = ramp_sv as PackedColorArray
+				var sr_idx: int = clampi(int(floor(age_t * float(sramp.size()))), 0, sramp.size() - 1)
+				qs_col = sramp[sr_idx]
+			var r_sw: float = maxf(2.0, roundf(lerpf(2.0, base_size, 1.0 - t * t)))
+			var segs: int = clampi(int(ceilf(r_sw * 1.8)), 16, 48)
+			var sw_out_col := Color(0.06, 0.05, 0.07, clampf(qs_col.a, 0.35, 1.0))
+			for si in range(segs):
+				var sa: float = (TAU * float(si)) / float(segs)
+				var sx: float = cx + roundf(cos(sa) * r_sw)
+				var sy: float = cy + roundf(sin(sa) * r_sw * 0.70)
+				RenderingServer.canvas_item_add_rect(
+					_fx_rid,
+					Rect2((sx - 1.0) * ps, (sy - 1.0) * ps, 4.0 * ps, 4.0 * ps),
+					sw_out_col
+				)
+			for si in range(segs):
+				var sa: float = (TAU * float(si)) / float(segs)
+				var sx: float = cx + roundf(cos(sa) * r_sw)
+				var sy: float = cy + roundf(sin(sa) * r_sw * 0.70)
+				RenderingServer.canvas_item_add_rect(
+					_fx_rid,
+					Rect2(sx * ps, sy * ps, 2.0 * ps, 2.0 * ps),
+					qs_col
+				)
 		else:
-			var hs: float = maxf(1.0, roundf(lerpf(base_size, base_size * 2.1, 1.0 - t)))
+			var hs: float = maxf(1.0, roundf(lerpf(base_size, base_size * 2.1, age_t)))
 			var d_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * t)
 			RenderingServer.canvas_item_add_rect(
 				_fx_rid,

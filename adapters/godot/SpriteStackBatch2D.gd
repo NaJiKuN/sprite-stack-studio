@@ -116,6 +116,20 @@ static func _safe_finite_color(val: Variant, fallback: Color) -> Color:
 	return fallback
 
 
+static func _safe_vec4_array(val: Variant, target_len: int) -> PackedVector4Array:
+	var out := PackedVector4Array()
+	out.resize(target_len)
+	out.fill(Vector4.ZERO)
+	if val is PackedVector4Array:
+		var src: PackedVector4Array = val as PackedVector4Array
+		var n: int = mini(target_len, src.size())
+		for i in range(n):
+			var v: Vector4 = src[i]
+			if is_finite(v.x) and is_finite(v.y) and is_finite(v.z) and is_finite(v.w):
+				out[i] = v
+	return out
+
+
 func _push_terrain_binding_to_material(fm: ShaderMaterial, binding: Dictionary, uws: float) -> void:
 	if fm == null:
 		return
@@ -160,6 +174,16 @@ func _push_terrain_binding_to_material(fm: ShaderMaterial, binding: Dictionary, 
 			var wsc: Color = ws_v as Color
 			if is_finite(wsc.r) and is_finite(wsc.g) and is_finite(wsc.b):
 				fm.set_shader_parameter("water_reflection_tint", Vector3(wsc.r, wsc.g, wsc.b))
+	fm.set_shader_parameter("u_air_time_sec", _safe_finite_float(binding.get("air_time_sec", 0.0), 0.0))
+	fm.set_shader_parameter("u_wind_vec_xy", _safe_finite_vec2(binding.get("wind_vec_xy", Vector2.ZERO), Vector2.ZERO))
+	fm.set_shader_parameter("u_wind_gust_strength", clampf(_safe_finite_float(binding.get("wind_gust_strength", 0.35), 0.35), 0.0, 3.0))
+	fm.set_shader_parameter("u_wind_gust_freq", clampf(_safe_finite_float(binding.get("wind_gust_freq", 0.65), 0.65), 0.05, 4.0))
+	fm.set_shader_parameter("u_rotor_count", clampi(int(_safe_finite_float(binding.get("rotor_count", 0), 0.0)), 0, 4))
+	fm.set_shader_parameter("u_rotor_pos_alt_str", _safe_vec4_array(binding.get("rotor_pos_alt_str", null), 4))
+	fm.set_shader_parameter("u_rotor_rad_ge_ph", _safe_vec4_array(binding.get("rotor_rad_ge_ph", null), 4))
+	fm.set_shader_parameter("u_blast_count", clampi(int(_safe_finite_float(binding.get("blast_count", 0), 0.0)), 0, 8))
+	fm.set_shader_parameter("u_blast_pos_age_pow", _safe_vec4_array(binding.get("blast_pos_age_pow", null), 8))
+	fm.set_shader_parameter("u_blast_spd_wid_dec", _safe_vec4_array(binding.get("blast_spd_wid_dec", null), 8))
 
 
 func _resolve_swarm_uws(batch: Dictionary) -> float:
@@ -226,6 +250,7 @@ func _rebuild_swarm_shadow_mesh(
 		sh_pad_y_up = maxf(max_rise * cos_max_env, max_drop * maxf(0.0, k_len * sq_env - cos_min_env)) / safe_uws
 		sh_pad_y_down = (max_drop * (k_len * sq_env + cos_max_env)) / safe_uws
 
+	var max_bend_px: float = clampf(_safe_finite_float(batch.get("max_bend_px", 0.0), 0.0), 0.0, 48.0)
 	var bounds: Dictionary = _SpriteStack2D.compute_quad_bounds_for_part(
 		int(batch.get("slice_w", 64)),
 		int(batch.get("slice_h", 64)),
@@ -240,8 +265,8 @@ func _rebuild_swarm_shadow_mesh(
 		1.0,
 		k_x,
 		k_y,
-		0.0,
-		0.0,
+		max_bend_px,
+		max_bend_px,
 		2.0,
 		sh_pad_x,
 		sh_pad_y_up,
@@ -834,6 +859,10 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 	var sq_env: float = sin(deg_to_rad(80.0))
 	var cos_max_env: float = cos(deg_to_rad(15.0))
 	var native_eff_step_env: float = world_dz_per_slice * cos_max_env
+	var flex_foliage: bool = bool(config.get("flexible_foliage", false))
+	var default_bend: float = 12.0 if flex_foliage else 0.0
+	var max_bend_px: float = clampf(_safe_finite_float(config.get("max_bend_px", default_bend), default_bend), 0.0, 48.0)
+	var flex_gain: float = clampf(_safe_finite_float(config.get("flex_gain", 1.0), 1.0), 0.0, 6.0)
 	var bounds: Dictionary = _SpriteStack2D.compute_quad_bounds_for_part(
 		int(p["slice_w"]),
 		int(p["slice_h"]),
@@ -847,7 +876,9 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 		world_dz_per_slice,
 		1.0,
 		k_x,
-		k_y
+		k_y,
+		max_bend_px,
+		max_bend_px
 	)
 	var main_mesh: ArrayMesh = _make_quad_array_mesh(bounds["main_rect"])
 	var shadow_mesh: ArrayMesh = _make_quad_array_mesh(bounds["shadow_rect"])
@@ -857,6 +888,8 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 	var enc_id: bool = _should_encode_batch_id()
 	for fm in [main_mat, shadow_mat]:
 		fm.set_shader_parameter("is_multimesh_swarm", true)
+		fm.set_shader_parameter("swarm_flex_gain", flex_gain)
+		fm.set_shader_parameter("swarm_flex_max_px", max_bend_px)
 		fm.set_shader_parameter("part_world_xy", Vector2.ZERO)
 		fm.set_shader_parameter("part_rx_ry", Vector2.ZERO)
 		fm.set_shader_parameter("part_angle", yaw_rad)
@@ -924,6 +957,9 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 		"z_min_vox": _safe_finite_float(_terrain_binding.get("z_min_vox", -32.0), -32.0),
 		"z_max_vox": _safe_finite_float(_terrain_binding.get("z_max_vox", 64.0), 64.0),
 		"unit_world_scale": 1.0,
+		"flexible_foliage": flex_foliage,
+		"max_bend_px": max_bend_px,
+		"flex_gain": flex_gain,
 	}
 	_swarm_batches[swarm_key] = batch_dict
 	if not _terrain_binding.is_empty():
