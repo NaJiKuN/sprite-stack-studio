@@ -32,6 +32,18 @@ const ROTOR_DEMO_ORBIT_RADIUS: float = 56.0
 const ROTOR_DEMO_ORBIT_SPEED_RAD: float = 0.55
 const ROTOR_DEMO_DUST_INTERVAL_SEC: float = 0.22
 const ROTOR_DEMO_FOW_RADIUS: float = 120.0
+const ROTOR_BLUR_RADIUS_PX: float = 16.0
+const ROTOR_BLUR_OFFSET_PX: Vector2 = Vector2(0.0, -16.0)
+const FIXED_WING_DEMO_ID: String = "tpl2d_jet_0"
+const FIXED_WING_ALT_VOX: float = 34.0
+const FIXED_WING_ORBIT_RADIUS: float = 92.0
+const FIXED_WING_ORBIT_SPEED_RAD: float = 0.85
+const FIXED_WING_CONTRAIL_INTERVAL_SEC: float = 0.08
+const BEACON_ARC_RADIUS_PX: float = 24.0
+const TANK_GYRO_DEFORM_SCALE: float = 0.20
+const TANK_RECOIL_IMPULSE: float = 2.8
+const BRUSH_PARTING_RADIUS_VOX: float = 10.0
+const BRUSH_PARTING_STRENGTH: float = 2.4
 const RENDER_MODE_SINGLE_QUAD_FAST: int = 1
 const TANK_MOVE_SPEED: float = 42.0
 const TROOPER_MOVE_SPEED: float = 28.0
@@ -63,6 +75,7 @@ var _fow_enabled: bool = true
 var _xray_enabled: bool = true
 var _enhanced_water: bool = false
 var _foliage_wind_enabled: bool = false
+var _beacon_jet_enabled: bool = false
 var _crater_tool_active: bool = false
 var _initialized: bool = false
 
@@ -70,6 +83,7 @@ var _units: Array[Dictionary] = []
 var _selected_ids: Array[String] = []
 var _trees: Array[Dictionary] = []
 var _rotor_demo: Variant = null
+var _fixed_wing_craft: Variant = null
 var _transient_lights: Array[Dictionary] = []
 var _last_cursor_world_xy: Vector2 = Vector2.ZERO
 var _has_cursor_world: bool = false
@@ -148,12 +162,14 @@ func _ready() -> void:
 	_hud.call("sync_water_button", _enhanced_water)
 	_hud.call("sync_foliage_button", _foliage_wind_enabled)
 	_hud.call("sync_rotor_button", false)
+	_hud.call("sync_beacon_button", false)
 	_hud.call("sync_crater_tool_button", _crater_tool_active)
 	_hud.connect("fow_toggled", set_fow_enabled)
 	_hud.connect("xray_toggled", set_xray_enabled)
 	_hud.connect("water_toggled", set_enhanced_water)
 	_hud.connect("foliage_toggled", set_foliage_wind_enabled)
 	_hud.connect("rotor_toggled", set_rotor_demo_enabled)
+	_hud.connect("beacon_toggled", set_beacon_jet_demo_enabled)
 	_hud.connect("crater_tool_toggled", set_crater_tool_active)
 	_hud.connect("map_selected", _on_hud_map_selected)
 	_hud.connect("fire_requested", func() -> void: _fire_default_artillery())
@@ -171,7 +187,9 @@ func _exit_tree() -> void:
 	set_process_unhandled_input(false)
 	_initialized = false
 	_transient_lights.clear()
+	set_beacon_jet_demo_enabled(false)
 	despawn_rotor_demo_craft()
+	_clear_all_trooper_brushes()
 	if _terrain != null and is_instance_valid(_terrain):
 		if _terrain.has_method("clear_air_field"):
 			_terrain.call("clear_air_field")
@@ -206,7 +224,20 @@ func _on_hud_map_selected(map_name: String) -> void:
 	load_map(map_name)
 
 
+func _unregister_trooper_brush(u: Dictionary) -> void:
+	if bool(u.get("brush_registered", false)):
+		if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("unregister_rotor_downwash_source"):
+			_terrain.call("unregister_rotor_downwash_source", "trooper_brush_%s" % str(u.get("id", "")))
+		u["brush_registered"] = false
+
+
+func _clear_all_trooper_brushes() -> void:
+	for u in _units:
+		_unregister_trooper_brush(u)
+
+
 func _clear_units() -> void:
+	_clear_all_trooper_brushes()
 	for u in _units:
 		var node: Node2D = u.get("node", null) as Node2D
 		if node != null and is_instance_valid(node):
@@ -377,6 +408,8 @@ func _reset_unit_water_state(u: Dictionary, unregister_wake: bool = true) -> voi
 			unode.set("water_reflection_enabled", false)
 		if bool(unode.get("buoyancy_enabled")):
 			unode.set("buoyancy_enabled", false)
+		if unode.has_method("clear_pose_layer"):
+			unode.call("clear_pose_layer", "buoyancy")
 		unode.set("deform_shear_xy", Vector2.ZERO)
 		unode.set("deform_squash_z", 1.0)
 		if unode.has_method("get_buoyancy_body"):
@@ -405,7 +438,9 @@ func load_map(map_name: String) -> bool:
 	_current_map_name = target_name
 	_transient_lights.clear()
 	_last_shot_count = 0
+	set_beacon_jet_demo_enabled(false)
 	despawn_rotor_demo_craft()
+	_clear_all_trooper_brushes()
 	if _terrain.has_method("clear_air_field"):
 		_terrain.call("clear_air_field")
 	if _terrain.has_method("clear_water_wakes"):
@@ -450,6 +485,7 @@ func load_map(map_name: String) -> bool:
 		_hud.call("sync_water_button", _enhanced_water)
 		_hud.call("sync_foliage_button", _foliage_wind_enabled)
 		_hud.call("sync_rotor_button", false)
+		_hud.call("sync_beacon_button", false)
 		_hud.call("set_status_message", "Loaded %s" % _current_map_name)
 	_update_hud_status()
 	return true
@@ -487,19 +523,37 @@ func _spawn_initial_units() -> void:
 		var err: int = int(unit_node.call("load_manifest", manifest_path))
 		if err != OK:
 			push_error("[Game2DController] Failed to load manifest %s (err=%d)" % [manifest_path, err])
-		var root_part_id: String = str(unit_node.call("get_root_part_id")) if unit_node.has_method("get_root_part_id") else ""
+		var root_pid: String = str(unit_node.call("get_root_part_id")) if unit_node.has_method("get_root_part_id") else ""
 		var heading_deg: float = float(sp["heading"])
-		if not root_part_id.is_empty() and unit_node.has_method("set_part_angle_deg"):
-			unit_node.call("set_part_angle_deg", root_part_id, heading_deg)
+		if not root_pid.is_empty() and unit_node.has_method("set_part_angle_deg"):
+			unit_node.call("set_part_angle_deg", root_pid, heading_deg)
+		var turret_pid: String = ""
+		var kind_s: String = str(sp["kind"])
+		if kind_s == "tank":
+			if unit_node.has_method("find_part_id_by_motion"):
+				turret_pid = str(unit_node.call("find_part_id_by_motion", "turret"))
+			if not turret_pid.is_empty() and unit_node.has_method("set_part_deform_scale"):
+				unit_node.call("set_part_deform_scale", turret_pid, TANK_GYRO_DEFORM_SCALE)
+			if unit_node.has_method("get_turret_controller"):
+				var tc_init: Variant = unit_node.call("get_turret_controller")
+				if tc_init != null and tc_init is Object and (tc_init as Object).has_method("reset"):
+					(tc_init as Object).call("reset", 0.0, deg_to_rad(heading_deg))
+		elif kind_s == "trooper":
+			if unit_node.has_method("set_external_clip_driver"):
+				unit_node.call("set_external_clip_driver", true)
 		var wz: float = _sample_ground_z(spawn_xy)
 		_units.append({
 			"id": str(sp["id"]),
-			"kind": str(sp["kind"]),
+			"kind": kind_s,
 			"node": unit_node,
-			"root_part_id": root_part_id,
+			"root_part_id": root_pid,
+			"turret_part_id": turret_pid,
 			"world_xy": spawn_xy,
 			"world_z": wz,
 			"heading_deg": heading_deg,
+			"aim_world_yaw_rad": deg_to_rad(heading_deg),
+			"prev_speed": 0.0,
+			"brush_registered": false,
 			"unit_height_vox": float(sp["height"]),
 			"speed": float(sp["speed"]),
 			"fow_radius": float(sp["fow_r"]),
@@ -675,6 +729,16 @@ func _sync_scene() -> void:
 				"world_pos": Vector3(rxy.x, rxy.y, float(rd["world_z"])),
 				"unit_height_vox": float(rd["unit_height_vox"]),
 			})
+	if _fixed_wing_craft is Dictionary:
+		var fd: Dictionary = _fixed_wing_craft as Dictionary
+		var fnode: Node2D = fd.get("node", null) as Node2D
+		if fnode != null and is_instance_valid(fnode):
+			var fxy: Vector2 = fd["world_xy"] as Vector2
+			unit_specs.append({
+				"node": fnode,
+				"world_pos": Vector3(fxy.x, fxy.y, float(fd["world_z"])),
+				"unit_height_vox": float(fd["unit_height_vox"]),
+			})
 	var swarm_specs: Dictionary = {}
 	if not _trees.is_empty():
 		var tree_list: Array = []
@@ -771,6 +835,16 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 					moved_unit = true
 					any_moved = true
 
+		var prev_speed: float = float(u.get("prev_speed", 0.0))
+		var long_accel: float = clampf((cur_speed - prev_speed) / step_dt, -120.0, 120.0) if step_dt > 1e-4 else 0.0
+		u["prev_speed"] = cur_speed
+		var dist_moved: float = next_xy.distance_to(cur_xy) if moved_unit else 0.0
+		var u_kind: String = str(u.get("kind", ""))
+		var unode_act: Node2D = u.get("node", null) as Node2D
+		var heading_rad_act: float = deg_to_rad(float(u["heading_deg"]))
+		if moved_unit and u_kind == "tank":
+			u["aim_world_yaw_rad"] = heading_rad_act
+
 		var now_on_water: bool = is_amphib and _is_cell_flooded(next_xy)
 		if moved_unit and not now_on_water:
 			if _terrain != null and _terrain.has_method("stamp_tread_segment"):
@@ -778,8 +852,9 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 
 		if now_on_water:
 			u["on_water"] = true
+			if u_kind == "trooper":
+				_unregister_trooper_brush(u)
 			var unode_w: Node2D = u["node"] as Node2D
-			var heading_rad: float = deg_to_rad(float(u["heading_deg"]))
 			var speed_norm: float = clampf(cur_speed / maxf(1.0, float(u["speed"])), 0.0, 1.0)
 			if unode_w != null and is_instance_valid(unode_w):
 				if not bool(unode_w.get("water_reflection_enabled")):
@@ -787,18 +862,37 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 				if not bool(unode_w.get("buoyancy_enabled")):
 					unode_w.set("buoyancy_enabled", true)
 				if unode_w.has_method("step_buoyancy"):
-					unode_w.call("step_buoyancy", step_dt, next_xy, heading_rad, _terrain, speed_norm, yaw_rate)
+					unode_w.call("step_buoyancy", step_dt, next_xy, heading_rad_act, _terrain, speed_norm, yaw_rate)
 				if unode_w.has_method("get_buoyancy_heave_z"):
 					u["buoyancy_heave_z"] = float(unode_w.call("get_buoyancy_heave_z"))
+				if u_kind == "tank" and unode_w.has_method("step_turret"):
+					unode_w.call("step_turret", step_dt, float(u.get("aim_world_yaw_rad", heading_rad_act)), heading_rad_act, str(u.get("turret_part_id", "")))
 			u["world_z"] = _get_water_level_z() + float(u["buoyancy_heave_z"])
 			if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("register_water_wake_source"):
-				var dir_xy := Vector2(cos(heading_rad), sin(heading_rad))
+				var dir_xy := Vector2(cos(heading_rad_act), sin(heading_rad_act))
 				_terrain.call("register_water_wake_source", str(u["id"]), next_xy, dir_xy, cur_speed, 10.0, 5.5, true)
 		else:
 			if bool(u.get("on_water", false)):
 				_reset_unit_water_state(u, true)
 			if moved_unit:
 				u["world_z"] = _sample_ground_z(next_xy)
+			if unode_act != null and is_instance_valid(unode_act):
+				if u_kind == "tank":
+					# Keep amphibious tank_1 dry-land reset clean for G30-CPU (deform_shear==0, deform_squash==1)
+					if not is_amphib and unode_act.has_method("step_chassis"):
+						var h_cb := func(wx: float, wy: float) -> float:
+							return _sample_ground_z(Vector2(wx, wy))
+						unode_act.call("step_chassis", step_dt, next_xy, heading_rad_act, h_cb, long_accel, cur_speed, yaw_rate, str(u.get("turret_part_id", "")))
+					if unode_act.has_method("step_turret"):
+						unode_act.call("step_turret", step_dt, float(u.get("aim_world_yaw_rad", heading_rad_act)), heading_rad_act, str(u.get("turret_part_id", "")))
+				elif u_kind == "trooper":
+					if unode_act.has_method("step_distance_gait"):
+						unode_act.call("step_distance_gait", step_dt, dist_moved, "walk" if moved_unit else "idle")
+					if _foliage_wind_enabled and moved_unit and _is_cell_dry(next_xy) and _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("register_brush_parting_source"):
+						_terrain.call("register_brush_parting_source", "trooper_brush_%s" % str(u["id"]), next_xy, BRUSH_PARTING_RADIUS_VOX, BRUSH_PARTING_STRENGTH)
+						u["brush_registered"] = true
+					else:
+						_unregister_trooper_brush(u)
 
 	if _rotor_demo is Dictionary:
 		var rd: Dictionary = _rotor_demo as Dictionary
@@ -820,6 +914,8 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 			var r_root_pid: String = str(rd.get("root_part_id", ""))
 			if not r_root_pid.is_empty() and rnode.has_method("set_part_angle_deg"):
 				rnode.call("set_part_angle_deg", r_root_pid, fposmod(rad_to_deg(heading_rad), 360.0))
+			if rnode.has_method("step_rotor_blur"):
+				rnode.call("step_rotor_blur", step_dt, 1.0, ROTOR_BLUR_RADIUS_PX, ROTOR_BLUR_OFFSET_PX, 2)
 			var over_water: bool = _is_cell_flooded(pos_xy)
 			var surf_z: float = _get_water_level_z() if over_water else _sample_ground_z(pos_xy)
 			rd["world_xy"] = pos_xy
@@ -837,6 +933,44 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 				rnode.call("emit_rotor_dust_ring", dust_off, 14.0)
 			rd["dust_cooldown"] = dust_cd
 			any_moved = true
+
+	if _beacon_jet_enabled:
+		if not _units.is_empty():
+			var t0_node: Node2D = _units[0].get("node", null) as Node2D
+			if t0_node != null and is_instance_valid(t0_node) and t0_node.has_method("step_signal_beacon"):
+				t0_node.call("step_signal_beacon", step_dt, "", true, Color(0.28, 0.90, 1.0, 1.0), BEACON_ARC_RADIUS_PX)
+		if _fixed_wing_craft is Dictionary:
+			var fd: Dictionary = _fixed_wing_craft as Dictionary
+			var fnode: Node2D = fd.get("node", null) as Node2D
+			if fnode != null and is_instance_valid(fnode) and fnode.has_method("step_fixed_wing"):
+				var fang: float = fposmod(float(fd["orbit_angle"]) + FIXED_WING_ORBIT_SPEED_RAD * step_dt, TAU)
+				fd["orbit_angle"] = fang
+				var fcenter: Vector2 = fd["center_xy"] as Vector2
+				var frad: float = float(fd["orbit_radius"])
+				var fpos_xy: Vector2 = fcenter + Vector2(cos(fang), sin(fang)) * frad
+				var fvel_xy: Vector2 = Vector2(-sin(fang), cos(fang)) * (frad * FIXED_WING_ORBIT_SPEED_RAD)
+				var fw_res: Dictionary = fnode.call("step_fixed_wing", step_dt, fvel_xy, FIXED_WING_ORBIT_SPEED_RAD, 0.0, 0.0) as Dictionary
+				var f_heading_rad: float = float(fw_res.get("heading_rad", atan2(fvel_xy.y, fvel_xy.x)))
+				var f_root_pid: String = str(fd.get("root_part_id", ""))
+				if not f_root_pid.is_empty() and fnode.has_method("set_part_angle_deg"):
+					fnode.call("set_part_angle_deg", f_root_pid, fposmod(rad_to_deg(f_heading_rad), 360.0))
+				var f_surf_z: float = _get_water_level_z() if _is_cell_flooded(fpos_xy) else _sample_ground_z(fpos_xy)
+				var f_wz: float = f_surf_z + FIXED_WING_ALT_VOX
+				fd["world_xy"] = fpos_xy
+				fd["world_z"] = f_wz
+				var c_cd: float = float(fd.get("contrail_cooldown", 0.0)) - step_dt
+				if c_cd <= 0.0 and fnode.has_method("emit_contrail_dot"):
+					c_cd = FIXED_WING_CONTRAIL_INTERVAL_SEC
+					var tail_off := Vector2.ZERO
+					if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("world_to_canvas_pos"):
+						var tail_dir := Vector2(cos(f_heading_rad), sin(f_heading_rad))
+						var tail_w := Vector3(fpos_xy.x - tail_dir.x * 16.0, fpos_xy.y - tail_dir.y * 16.0, f_wz)
+						var craft_cp: Vector2 = _terrain.call("world_to_canvas_pos", Vector3(fpos_xy.x, fpos_xy.y, f_wz)) as Vector2
+						var tail_cp: Vector2 = _terrain.call("world_to_canvas_pos", tail_w) as Vector2
+						var ps_f: float = maxf(1.0, float(_terrain.get("pixel_scale")))
+						tail_off = (tail_cp - craft_cp) / ps_f
+					fnode.call("emit_contrail_dot", tail_off, Color(0.92, 0.96, 1.0, 0.88), 2.0, 0.65)
+				fd["contrail_cooldown"] = c_cd
 
 	# Guard both wake and air-field stepping: TerrainCanvas2D._process steps both at 1.0x when in SceneTree.
 	if step_wakes and _terrain != null and is_instance_valid(_terrain):
@@ -912,6 +1046,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			set_foliage_wind_enabled(not _foliage_wind_enabled)
 		elif ke.keycode == KEY_H:
 			set_rotor_demo_enabled(_rotor_demo == null)
+		elif ke.keycode == KEY_B:
+			set_beacon_jet_demo_enabled(not _beacon_jet_enabled)
 		elif ke.keycode == KEY_F5:
 			quicksave()
 		elif ke.keycode == KEY_F9:
@@ -1017,12 +1153,29 @@ func fire_artillery_at(target_xy: Vector2) -> Dictionary:
 		var sxy: Vector2 = shooter["world_xy"] as Vector2
 		var aim: Vector2 = target_xy - sxy
 		if aim.length_squared() > 1e-4:
-			var heading_deg: float = fposmod(rad_to_deg(atan2(aim.y, aim.x)), 360.0)
+			var aim_rad: float = atan2(aim.y, aim.x)
+			var heading_deg: float = fposmod(rad_to_deg(aim_rad), 360.0)
 			shooter["heading_deg"] = heading_deg
+			shooter["aim_world_yaw_rad"] = aim_rad
 			var snode: Node2D = shooter["node"] as Node2D
 			var root_pid: String = str(shooter["root_part_id"])
 			if snode != null and is_instance_valid(snode) and not root_pid.is_empty() and snode.has_method("set_part_angle_deg"):
 				snode.call("set_part_angle_deg", root_pid, heading_deg)
+			if str(shooter.get("kind", "")) == "tank" and snode != null and is_instance_valid(snode) and snode.has_method("step_turret"):
+				snode.call("step_turret", 0.0, aim_rad, aim_rad, str(shooter.get("turret_part_id", "")))
+		var recoil_unit: Dictionary = shooter
+		if str(recoil_unit.get("kind", "")) != "tank":
+			var best_dist_sq: float = 1e20
+			for u in _units:
+				if str(u.get("kind", "")) == "tank" and not bool(u.get("on_water", false)):
+					var d_sq: float = (u["world_xy"] as Vector2).distance_squared_to(target_xy)
+					if d_sq < best_dist_sq:
+						best_dist_sq = d_sq
+						recoil_unit = u
+		if str(recoil_unit.get("kind", "")) == "tank":
+			var rnode_t: Node2D = recoil_unit.get("node", null) as Node2D
+			if rnode_t != null and is_instance_valid(rnode_t) and rnode_t.has_method("fire_turret_with_recoil"):
+				rnode_t.call("fire_turret_with_recoil", str(recoil_unit.get("turret_part_id", "")), "", TANK_RECOIL_IMPULSE, 0.0)
 		var sz: float = _sample_ground_z(sxy)
 		_transient_lights.append({
 			"pos_vs": Vector3(sxy.x, sxy.y, sz + 10.0),
@@ -1114,6 +1267,8 @@ func set_foliage_wind_enabled(enabled: bool) -> void:
 	var tree_flags: int = TREE_SWARM_FLAGS_FLEX if _foliage_wind_enabled else TREE_SWARM_FLAGS
 	for t in _trees:
 		t["flags"] = tree_flags
+	if not _foliage_wind_enabled:
+		_clear_all_trooper_brushes()
 	if _hud != null:
 		_hud.call("sync_foliage_button", _foliage_wind_enabled)
 	_sync_scene()
@@ -1165,6 +1320,8 @@ func spawn_rotor_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary:
 			(rbody as Object).call("reset", spawn_xy, ROTOR_DEMO_ALT_VOX, PI * 0.5)
 	if rnode.has_method("step_rotorcraft"):
 		rnode.call("step_rotorcraft", 0.0, Vector2.ZERO, ROTOR_DEMO_ALT_VOX, _terrain, ROTOR_DEMO_ID)
+	if rnode.has_method("step_rotor_blur"):
+		rnode.call("step_rotor_blur", 0.0, 0.35, ROTOR_BLUR_RADIUS_PX, ROTOR_BLUR_OFFSET_PX, 2)
 
 	var surf_z: float = _get_water_level_z() if _is_cell_flooded(spawn_xy) else _sample_ground_z(spawn_xy)
 	_rotor_demo = {
@@ -1232,6 +1389,114 @@ func set_rotor_demo_enabled(enabled: bool) -> void:
 		despawn_rotor_demo_craft()
 		if _hud != null and is_instance_valid(_hud):
 			_hud.call("set_status_message", "Rotor hover demo OFF")
+
+
+func is_beacon_jet_demo_enabled() -> bool:
+	return _beacon_jet_enabled
+
+
+func spawn_fixed_wing_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary:
+	if not _initialized or _terrain == null or _batch == null or _stack_script == null:
+		return {"ok": false, "error": "controller not initialized"}
+	despawn_fixed_wing_demo_craft()
+
+	var center_xy: Vector2 = preferred_xy
+	if center_xy == Vector2.ZERO or not _is_cell_in_bounds(center_xy):
+		if not _units.is_empty():
+			center_xy = _units[0]["world_xy"] as Vector2
+		else:
+			center_xy = Vector2.ZERO
+
+	var spawn_xy: Vector2 = center_xy + Vector2(FIXED_WING_ORBIT_RADIUS, 0.0)
+	var jet_manifest: String = _resolve_asset_manifest("grizzly_v2")
+	var fnode: Node2D = _stack_script.new() as Node2D
+	fnode.name = FIXED_WING_DEMO_ID
+	fnode.set("render_mode", RENDER_MODE_SINGLE_QUAD_FAST)
+	fnode.set("use_shared_outline_batch", true)
+	fnode.set("fow_visible_in_explored", false)
+	fnode.set("auto_animate", false)
+	fnode.set("use_team_color", true)
+	fnode.set("team_color", Color(1.0, 0.56, 0.16, 1.0))
+	fnode.set("pixel_scale", float(_camera_rig.get("pixel_scale")) if _camera_rig != null else 2.0)
+	fnode.set("yaw_deg", float(_camera_rig.get("orbit_deg")) if _camera_rig != null else 0.0)
+	fnode.set("pitch_deg", float(_camera_rig.get("pitch_deg")) if _camera_rig != null else 42.8)
+	_batch.add_child(fnode)
+	var err: int = int(fnode.call("load_manifest", jet_manifest))
+	if err != OK:
+		if fnode.get_parent() != null:
+			fnode.get_parent().remove_child(fnode)
+		fnode.free()
+		return {"ok": false, "error": "failed to load fixed-wing demo manifest (err=%d)" % err}
+
+	var root_part_id: String = str(fnode.call("get_root_part_id")) if fnode.has_method("get_root_part_id") else ""
+	var init_vel := Vector2(0.0, FIXED_WING_ORBIT_RADIUS * FIXED_WING_ORBIT_SPEED_RAD)
+	if not root_part_id.is_empty() and fnode.has_method("set_part_angle_deg"):
+		fnode.call("set_part_angle_deg", root_part_id, 90.0)
+	if fnode.has_method("step_fixed_wing"):
+		fnode.call("step_fixed_wing", 0.0, init_vel, FIXED_WING_ORBIT_SPEED_RAD, 0.0, 0.0)
+
+	var surf_z: float = _get_water_level_z() if _is_cell_flooded(spawn_xy) else _sample_ground_z(spawn_xy)
+	_fixed_wing_craft = {
+		"id": FIXED_WING_DEMO_ID,
+		"node": fnode,
+		"root_part_id": root_part_id,
+		"center_xy": center_xy,
+		"orbit_angle": 0.0,
+		"orbit_radius": FIXED_WING_ORBIT_RADIUS,
+		"world_xy": spawn_xy,
+		"world_z": surf_z + FIXED_WING_ALT_VOX,
+		"alt_vox": FIXED_WING_ALT_VOX,
+		"unit_height_vox": 27.0,
+		"contrail_cooldown": 0.0,
+	}
+	_sync_scene()
+	_update_hud_status()
+	return {
+		"ok": true,
+		"id": FIXED_WING_DEMO_ID,
+		"center_xy": center_xy,
+		"world_xy": spawn_xy,
+		"alt_vox": FIXED_WING_ALT_VOX,
+	}
+
+
+func despawn_fixed_wing_demo_craft() -> void:
+	if not (_fixed_wing_craft is Dictionary):
+		_fixed_wing_craft = null
+		return
+	var fd: Dictionary = _fixed_wing_craft as Dictionary
+	var fnode: Node2D = fd.get("node", null) as Node2D
+	_fixed_wing_craft = null
+	if fnode != null and is_instance_valid(fnode):
+		if fnode.has_method("clear_pose_layer"):
+			fnode.call("clear_pose_layer", "fixed_wing")
+		if fnode.has_method("clear_fx"):
+			fnode.call("clear_fx")
+		var p: Node = fnode.get_parent()
+		if p != null:
+			p.remove_child(fnode)
+		fnode.free()
+	if _initialized:
+		_sync_scene()
+		_update_hud_status()
+
+
+func set_beacon_jet_demo_enabled(enabled: bool) -> void:
+	_beacon_jet_enabled = enabled
+	if enabled:
+		spawn_fixed_wing_demo_craft()
+		if _hud != null and is_instance_valid(_hud):
+			_hud.call("sync_beacon_button", true)
+			_hud.call("set_status_message", "Beacon/Jet demo ON")
+	else:
+		despawn_fixed_wing_demo_craft()
+		if not _units.is_empty():
+			var t0_node: Node2D = _units[0].get("node", null) as Node2D
+			if t0_node != null and is_instance_valid(t0_node) and t0_node.has_method("clear_fx"):
+				t0_node.call("clear_fx")
+		if _hud != null and is_instance_valid(_hud):
+			_hud.call("sync_beacon_button", false)
+			_hud.call("set_status_message", "Beacon/Jet demo OFF")
 
 
 func spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary:
@@ -1400,12 +1665,16 @@ func quickload(path: String = "") -> Dictionary:
 					var nxy := Vector2(float(wa[0]), float(wa[1]))
 					u["world_xy"] = nxy
 					u["has_target"] = false
+					u["prev_speed"] = 0.0
+					_unregister_trooper_brush(u)
 					if bool(u.get("amphibious", false)) and _is_cell_flooded(nxy):
 						u["world_z"] = _get_water_level_z() + float(u.get("buoyancy_heave_z", 0.0))
 					else:
 						_reset_unit_water_state(u, true)
 						u["world_z"] = _sample_ground_z(nxy)
 
+	set_beacon_jet_demo_enabled(false)
+	_clear_all_trooper_brushes()
 	if bool(res.get("reloaded_map", false)):
 		if _terrain.has_method("clear_water_wakes"):
 			_terrain.call("clear_water_wakes", true)
@@ -1463,6 +1732,8 @@ func get_state_summary() -> Dictionary:
 		"enhanced_water": _enhanced_water,
 		"foliage_wind_enabled": _foliage_wind_enabled,
 		"rotor_demo_active": (_rotor_demo != null),
+		"beacon_jet_enabled": _beacon_jet_enabled,
+		"fixed_wing_active": (_fixed_wing_craft != null),
 		"active_lights": _transient_lights.size(),
 		"y_band_height": int(_batch.get("y_band_height")) if (_batch != null and is_instance_valid(_batch)) else 0,
 		"quicksave_path": quicksave_path,

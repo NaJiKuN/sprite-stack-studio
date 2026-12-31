@@ -13,7 +13,7 @@ import {
   simProbe,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=281";
+} from "./api_client.js?v=282";
 import {
   TrackBEditorGL,
   DEFAULT_WATER_STATE,
@@ -25,7 +25,7 @@ import {
   validateUnitEntry,
   validateWaterState,
   validateFoliageState
-} from "./track_b_editor_gl.js?v=281";
+} from "./track_b_editor_gl.js?v=282";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },

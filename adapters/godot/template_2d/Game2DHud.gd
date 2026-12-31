@@ -8,6 +8,7 @@ signal xray_toggled(enabled: bool)
 signal water_toggled(enabled: bool)
 signal foliage_toggled(enabled: bool)
 signal rotor_toggled(enabled: bool)
+signal beacon_toggled(enabled: bool)
 signal crater_tool_toggled(enabled: bool)
 signal map_selected(map_name: String)
 signal fire_requested()
@@ -24,6 +25,7 @@ var _xray_btn: Button = null
 var _water_btn: Button = null
 var _foliage_btn: Button = null
 var _rotor_btn: Button = null
+var _beacon_btn: Button = null
 var _crater_btn: Button = null
 var _map_opt: OptionButton = null
 var _map_names: PackedStringArray = PackedStringArray()
@@ -124,6 +126,13 @@ func _build_ui() -> void:
 	_rotor_btn.toggled.connect(func(on: bool) -> void: rotor_toggled.emit(on))
 	row1.add_child(_rotor_btn)
 
+	_beacon_btn = Button.new()
+	_beacon_btn.text = "[B] Beacon/Jet"
+	_beacon_btn.toggle_mode = true
+	_beacon_btn.button_pressed = false
+	_beacon_btn.toggled.connect(func(on: bool) -> void: beacon_toggled.emit(on))
+	row1.add_child(_beacon_btn)
+
 	_crater_btn = Button.new()
 	_crater_btn.text = "Crater Tool"
 	_crater_btn.toggle_mode = true
@@ -164,7 +173,7 @@ func _build_ui() -> void:
 	row2.add_child(load_btn)
 
 	_hint_label = Label.new()
-	_hint_label.text = "WASD pan · Q/E or MMB orbit · Z/X pitch · Wheel zoom · LMB select · RMB move · Shift+RMB/F fire · G wind/grass · H rotor"
+	_hint_label.text = "WASD pan · Q/E or MMB orbit · Z/X pitch · Wheel zoom · LMB select · RMB move · Shift+RMB/F fire · G wind/grass · H rotor · B beacon/jet"
 	_hint_label.add_theme_font_size_override("font_size", 11)
 	_hint_label.add_theme_color_override("font_color", Color(0.62, 0.72, 0.82, 0.92))
 	vbox.add_child(_hint_label)
@@ -224,6 +233,11 @@ func sync_foliage_button(enabled: bool) -> void:
 func sync_rotor_button(enabled: bool) -> void:
 	if _rotor_btn != null:
 		_rotor_btn.set_pressed_no_signal(enabled)
+
+
+func sync_beacon_button(enabled: bool) -> void:
+	if _beacon_btn != null:
+		_beacon_btn.set_pressed_no_signal(enabled)
 
 
 func sync_crater_tool_button(enabled: bool) -> void:
