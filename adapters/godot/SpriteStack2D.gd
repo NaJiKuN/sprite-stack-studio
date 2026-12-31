@@ -9,6 +9,7 @@ extends Node2D
 ## socket projection.
 
 const EPS: float = 1e-6
+const _MotionLib = preload("SpriteStackMotion2D.gd")
 
 enum RenderMode {
 	LEGACY_PER_SLICE = 0,
@@ -60,6 +61,8 @@ enum RenderMode {
 		if absf(yaw_deg - value) <= 1e-5:
 			return
 		yaw_deg = value
+		if not _pose_layers.is_empty():
+			_recompute_composed_pose()
 		_mark_dirty()
 
 @export_range(15.0, 80.0, 0.5) var pitch_deg: float = 45.0:
@@ -219,6 +222,8 @@ enum RenderMode {
 @export_range(0, 128, 1) var yaw_snap_steps: int = 0:
 	set(value):
 		yaw_snap_steps = maxi(0, value)
+		if not _pose_layers.is_empty():
+			_recompute_composed_pose()
 		_mark_dirty()
 
 @export_range(0.0, 1.0, 0.01) var z_clip: float = 1.0:
@@ -395,33 +400,54 @@ enum RenderMode {
 @export var deform_shear_xy: Vector2 = Vector2.ZERO:
 	set(value):
 		var nv := Vector2(value.x if is_finite(value.x) else 0.0, value.y if is_finite(value.y) else 0.0)
+		if not _applying_composed_pose:
+			_base_deform_shear_xy = nv
+			if not _pose_layers.is_empty():
+				_recompute_composed_pose()
+				_mark_dirty()
+				return
 		if deform_shear_xy.is_equal_approx(nv):
 			return
 		deform_shear_xy = nv
-		_update_part_shader_uniforms()
-		_mark_dirty()
+		if not _applying_composed_pose:
+			_update_part_shader_uniforms()
+			_mark_dirty()
 
 @export_range(-3.14159, 3.14159, 0.01) var deform_twist_z: float = 0.0:
 	set(value):
 		if not is_finite(value):
 			value = 0.0
 		var nv: float = clampf(value, -3.14159, 3.14159)
+		if not _applying_composed_pose:
+			_base_deform_twist_z = nv
+			if not _pose_layers.is_empty():
+				_recompute_composed_pose()
+				_mark_dirty()
+				return
 		if absf(deform_twist_z - nv) <= 1e-6:
 			return
 		deform_twist_z = nv
-		_update_part_shader_uniforms()
-		_mark_dirty()
+		if not _applying_composed_pose:
+			_update_part_shader_uniforms()
+			_mark_dirty()
 
 @export_range(0.05, 3.0, 0.01) var deform_squash_z: float = 1.0:
 	set(value):
 		if not is_finite(value):
 			value = 1.0
 		var nv: float = clampf(value, 0.05, 3.0)
+		if not _applying_composed_pose:
+			_base_deform_squash_z = nv
+			if not _pose_layers.is_empty():
+				_recompute_composed_pose()
+				_mark_dirty()
+				return
 		if absf(deform_squash_z - nv) <= 1e-6:
 			return
 		deform_squash_z = nv
-		_update_part_shader_uniforms()
-		_mark_dirty()
+		if not _applying_composed_pose:
+			_update_part_shader_uniforms()
+			_mark_dirty()
 
 @export var deform_wave_amp_xy: Vector2 = Vector2.ZERO:
 	set(value):
@@ -502,6 +528,8 @@ enum RenderMode {
 			_buoyancy_heave_z = 0.0
 			if _buoyancy_body != null:
 				_buoyancy_body.reset()
+			if _pose_layers.has("buoyancy"):
+				clear_pose_layer("buoyancy")
 		_sync_process()
 
 @export_range(0.5, 64.0, 0.5) var buoyancy_radius: float = 8.0
@@ -585,6 +613,38 @@ enum RenderMode {
 @export_range(0.0, 48.0, 0.5) var flexible_max_bend_px: float = 10.0
 @export_range(0.0, 6.0, 0.05) var flexible_force_gain: float = 1.0
 @export var rotorcraft_enabled: bool = false
+
+@export_group("Universal Motion & Pose Layers (v1.6.6)")
+@export var pixel_snap_motion: bool = true:
+	set(value):
+		if pixel_snap_motion == value:
+			return
+		pixel_snap_motion = value
+		if not _pose_layers.is_empty():
+			_recompute_composed_pose()
+		_mark_dirty()
+
+@export_range(0.05, 4.0, 0.05) var pixel_snap_step: float = 0.5:
+	set(value):
+		if not is_finite(value):
+			value = 0.5
+		var nv: float = clampf(value, 0.05, 4.0)
+		if absf(pixel_snap_step - nv) <= 1e-5:
+			return
+		pixel_snap_step = nv
+		if not _pose_layers.is_empty():
+			_recompute_composed_pose()
+		_mark_dirty()
+
+@export var altitude_vox: float = 0.0:
+	set(value):
+		if not is_finite(value):
+			value = 0.0
+		if absf(altitude_vox - value) <= 1e-5:
+			return
+		altitude_vox = value
+		_update_part_shader_uniforms()
+		_mark_dirty()
 
 @export_group("")
 
@@ -1029,6 +1089,47 @@ var _attach_deltas: Dictionary = {}
 var _socket_deltas: Dictionary = {}
 var _part_visibility: Dictionary = {}
 var _part_angles: Dictionary = {}
+var _ground_speed_by_clip: Dictionary = {}
+
+# v1.6.6 M2: 5-channel world-space pose stack, gyro stabilization, follow-through, actuators & collapse
+var _pose_layers: Dictionary = {}
+var _applying_composed_pose: bool = false
+var _pose_xy_scale: float = 1.0
+var _pose_alt_vox: float = 0.0
+var _base_deform_shear_xy: Vector2 = Vector2.ZERO
+var _base_deform_squash_z: float = 1.0
+var _base_deform_twist_z: float = 0.0
+var _external_clip_driver: bool = false
+var _part_deform_scales: Dictionary = {}
+var _part_deform_base_part: Dictionary = {}
+var _part_follow_through: Dictionary = {}
+var _part_follow_through_yaws: Dictionary = {}
+var _part_actuators: Dictionary = {}
+var _part_actuator_states: Dictionary = {}
+var _collapse_active: bool = false
+var _collapse_elapsed: float = 0.0
+var _collapse_duration: float = 0.85
+var _collapse_lateral_shift_px: float = 5.0
+var _collapse_dust_timer: float = 0.0
+var _rotor_blur_alpha: float = 0.0
+var _rotor_blur_angle_rad: float = 0.0
+var _rotor_blur_radius_px: float = 16.0
+var _rotor_blur_offset_px: Vector2 = Vector2.ZERO
+var _rotor_blur_blades: int = 2
+var _chassis_body: RefCounted = null
+var _turret_ctrl: RefCounted = null
+var _distance_gait: RefCounted = null
+var _walker_body: RefCounted = null
+var _fixed_wing_body: RefCounted = null
+var _rotor_blur_state: RefCounted = null
+var _hover_float_body: RefCounted = null
+var _chain_body: RefCounted = null
+var _ballistic_hop_body: RefCounted = null
+var _organic_wave_body: RefCounted = null
+var _orbit_path_body: RefCounted = null
+var _signal_beacon: RefCounted = null
+var _last_gyro_turret_id: String = ""
+var _last_gyro_turret_scale: float = -1.0
 
 # Per-instance animation, recoil, kinetics, and alternating fire state (never shared across nodes)
 var _anim_time: float = 0.0
@@ -1176,11 +1277,13 @@ func _is_phase_lag_active() -> bool:
 
 
 func _sync_process() -> void:
-	var fx_active: bool = (not _fx_specks.is_empty()) or (_dust_fx_cooldown > 0.0)
-	var active: bool = fx_active or _deform_spring_active or (
+	var fx_active: bool = (not _fx_specks.is_empty()) or (_dust_fx_cooldown > 0.0) or (_rotor_blur_alpha > 0.001)
+	var active: bool = fx_active or _deform_spring_active or _collapse_active or (
 		not _parts.is_empty() and (
 			auto_animate
 			or not _recoil_by_part.is_empty()
+			or not _part_actuators.is_empty()
+			or not _part_follow_through.is_empty()
 			or _scatter_animating
 			or _build_active
 			or _ripple_active
@@ -1204,21 +1307,34 @@ func _process(delta: float) -> void:
 			_deform_spring.vel = Vector3.ZERO
 			sp_pos = _deform_spring.target
 			_deform_spring_active = false
-		deform_shear_xy = Vector2(sp_pos.x, sp_pos.y)
-		deform_squash_z = clampf(1.0 + sp_pos.z, 0.05, 3.0)
+		if sp_pos.length_squared() <= 1e-10 and not _deform_spring_active:
+			clear_pose_layer("deform_spring")
+		else:
+			set_pose_layer("deform_spring", Vector2(sp_pos.x, sp_pos.y), clampf(1.0 + sp_pos.z, 0.05, 3.0), 0.0, 0.0, 1.0, false, false)
+		needs_update = true
+	if _collapse_active:
+		step_building_collapse(delta)
 		needs_update = true
 	if _parts.is_empty():
 		_sync_process()
 		return
+	if not _part_actuators.is_empty():
+		var act_res: Dictionary = step_actuators(delta)
+		if not act_res.is_empty():
+			needs_update = true
 	if auto_animate:
 		_anim_time += delta
-		_clip_time += delta
+		if not _external_clip_driver:
+			_clip_time += delta
 		if water_reflection_enabled and not _terrain_binding_enabled:
 			_water_time_sec += delta
 			for p in _parts:
 				var frm: ShaderMaterial = p.get("fast_reflection_material", null)
 				if frm != null:
 					frm.set_shader_parameter("water_time_sec", _water_time_sec)
+		needs_update = true
+	if not _part_follow_through.is_empty():
+		_step_follow_through(delta)
 		needs_update = true
 	if _is_phase_lag_active():
 		_wave_time += delta
@@ -1514,16 +1630,9 @@ func step_buoyancy(
 	var fwd := Vector2(cos(h_ang), sin(h_ang))
 	var rgt := Vector2(-fwd.y, fwd.x)
 	var tilt_world_xy: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
-	var view_yaw_r: float = _effective_yaw_rad()
-	var cy: float = cos(view_yaw_r)
-	var sy: float = sin(view_yaw_r)
-	var tilt_view_rx: float = tilt_world_xy.x * cy - tilt_world_xy.y * sy
-	var tilt_view_ry: float = tilt_world_xy.x * sy + tilt_world_xy.y * cy
 	var stack_h: float = maxf(4.0, float(_max_z) * _resolve_world_dz_per_slice() * restack_spacing * slice_spread)
-	deform_shear_xy = Vector2(tilt_view_rx * stack_h, tilt_view_ry * stack_h)
-	deform_squash_z = clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0)
 	_buoyancy_heave_z = float(res["heave_z"])
-	_mark_dirty()
+	set_pose_layer("buoyancy", tilt_world_xy * stack_h, clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0), 0.0, 0.0, 1.0, false, false)
 	return res
 
 
@@ -1549,17 +1658,13 @@ func _unregister_rotor_terrain_sources() -> void:
 
 func reset_flexible_prop() -> void:
 	_flexible_prop_body.reset()
-	deform_shear_xy = Vector2.ZERO
-	deform_squash_z = 1.0
-	_mark_dirty()
+	clear_pose_layer("flex_prop")
 
 
 func reset_rotorcraft() -> void:
 	_unregister_rotor_terrain_sources()
 	_rotorcraft_body.reset()
-	deform_shear_xy = Vector2.ZERO
-	deform_squash_z = 1.0
-	_mark_dirty()
+	clear_pose_layer("rotorcraft")
 
 
 func step_flexible_prop(
@@ -1582,12 +1687,7 @@ func step_flexible_prop(
 
 	var res: Dictionary = _flexible_prop_body.step(force_xy, dt)
 	var bend_w: Vector2 = res["bend_xy"]
-	var view_yaw_r: float = _effective_yaw_rad()
-	var cy: float = cos(view_yaw_r)
-	var sy: float = sin(view_yaw_r)
-	deform_shear_xy = Vector2(bend_w.x * cy - bend_w.y * sy, bend_w.x * sy + bend_w.y * cy)
-	deform_squash_z = clampf(float(res["squash_z"]), 0.05, 3.0)
-	_mark_dirty()
+	set_pose_layer("flex_prop", bend_w, clampf(float(res["squash_z"]), 0.05, 3.0), 0.0, 0.0, 1.0, false, false)
 	return res
 
 
@@ -1605,15 +1705,8 @@ func step_rotorcraft(
 	var fwd := Vector2(cos(h_ang), sin(h_ang))
 	var rgt := Vector2(-fwd.y, fwd.x)
 	var tilt_world_xy: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
-	var view_yaw_r: float = _effective_yaw_rad()
-	var cy: float = cos(view_yaw_r)
-	var sy: float = sin(view_yaw_r)
-	var tilt_view_rx: float = tilt_world_xy.x * cy - tilt_world_xy.y * sy
-	var tilt_view_ry: float = tilt_world_xy.x * sy + tilt_world_xy.y * cy
 	var stack_h: float = maxf(4.0, float(_max_z) * _resolve_world_dz_per_slice() * restack_spacing * slice_spread)
-	deform_shear_xy = Vector2(tilt_view_rx * stack_h, tilt_view_ry * stack_h)
-	deform_squash_z = clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0)
-	_mark_dirty()
+	set_pose_layer("rotorcraft", tilt_world_xy * stack_h, clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0), 0.0, 0.0, 1.0, false, false)
 
 	if terrain_node != null and is_instance_valid(terrain_node):
 		var eff_id: String = rotor_id.strip_edges()
@@ -2093,8 +2186,10 @@ func set_deform_spring_target(t: Vector3) -> void:
 func reset_deform_spring() -> void:
 	_deform_spring.reset(Vector3.ZERO)
 	_deform_spring_active = false
-	deform_shear_xy = Vector2.ZERO
-	deform_squash_z = 1.0
+	_base_deform_shear_xy = Vector2.ZERO
+	_base_deform_squash_z = 1.0
+	_pose_layers.erase("deform_spring")
+	_recompute_composed_pose()
 	_sync_process()
 	_mark_dirty()
 
@@ -2200,6 +2295,15 @@ func _clear_loaded_asset() -> void:
 	_fire_cursor_by_key.clear()
 	_part_visibility.clear()
 	_part_angles.clear()
+	_ground_speed_by_clip.clear()
+	_part_deform_scales.clear()
+	_part_deform_base_part.clear()
+	_part_follow_through.clear()
+	_part_follow_through_yaws.clear()
+	_part_actuators.clear()
+	_part_actuator_states.clear()
+	_last_gyro_turret_id = ""
+	_last_gyro_turret_scale = -1.0
 	_palette_rgb = PackedVector3Array()
 	_palette_oklab = PackedVector3Array()
 	_has_active_shadow = false
@@ -2283,19 +2387,21 @@ static func _normalize_motion_spec(raw_motion: Variant, legacy_type: String) -> 
 		"sweep_deg": 60.0,
 		"frame_count": 1,
 		"symmetry_period": 360,
+		"pause_sec": 0.6,
+		"stroke_px": 4.0,
 	}
 	if leg == "turret":
-		defaults = {"mode": "sweep", "axis": "z", "direction": 1, "speed_deg_s": 83.0, "sweep_deg": 60.0, "frame_count": 1, "symmetry_period": 360}
+		defaults = {"mode": "sweep", "axis": "z", "direction": 1, "speed_deg_s": 83.0, "sweep_deg": 60.0, "frame_count": 1, "symmetry_period": 360, "pause_sec": 0.6, "stroke_px": 4.0}
 	elif leg == "rotor":
-		defaults = {"mode": "spin", "axis": "z", "direction": 1, "speed_deg_s": 470.0, "sweep_deg": 60.0, "frame_count": 1, "symmetry_period": 360}
+		defaults = {"mode": "spin", "axis": "z", "direction": 1, "speed_deg_s": 470.0, "sweep_deg": 60.0, "frame_count": 1, "symmetry_period": 360, "pause_sec": 0.6, "stroke_px": 4.0}
 	elif leg == "radar":
-		defaults = {"mode": "spin", "axis": "z", "direction": 1, "speed_deg_s": 106.0, "sweep_deg": 60.0, "frame_count": 1, "symmetry_period": 360}
+		defaults = {"mode": "spin", "axis": "z", "direction": 1, "speed_deg_s": 106.0, "sweep_deg": 60.0, "frame_count": 1, "symmetry_period": 360, "pause_sec": 0.6, "stroke_px": 4.0}
 
 	if typeof(raw_motion) != TYPE_DICTIONARY:
 		return defaults
 	var m: Dictionary = raw_motion
 	var mode_str: String = str(m.get("mode", defaults["mode"])).strip_edges().to_lower()
-	if mode_str != "static" and mode_str != "spin" and mode_str != "sweep":
+	if mode_str != "static" and mode_str != "spin" and mode_str != "sweep" and mode_str != "scan_pause" and mode_str != "piston":
 		mode_str = defaults["mode"]
 	var axis_str: String = str(m.get("axis", defaults["axis"])).strip_edges().to_lower()
 	if axis_str != "z" and axis_str != "x" and axis_str != "y":
@@ -2303,6 +2409,8 @@ static func _normalize_motion_spec(raw_motion: Variant, legacy_type: String) -> 
 	var dir_val: int = -1 if int(m.get("direction", defaults["direction"])) < 0 else 1
 	var sym_raw: int = int(m.get("symmetry_period", defaults["symmetry_period"]))
 	var sym_val: int = sym_raw if (sym_raw == 90 or sym_raw == 180 or sym_raw == 360) else 360
+	var pause_sec: float = clampf(_safe_finite_float(m.get("pause_sec", defaults["pause_sec"]), 0.6), 0.0, 30.0)
+	var stroke_px: float = clampf(_safe_finite_float(m.get("stroke_px", defaults["stroke_px"]), 4.0), 0.0, 64.0)
 	return {
 		"mode": mode_str,
 		"axis": axis_str,
@@ -2311,6 +2419,8 @@ static func _normalize_motion_spec(raw_motion: Variant, legacy_type: String) -> 
 		"sweep_deg": float(m.get("sweep_deg", defaults["sweep_deg"])),
 		"frame_count": maxi(1, int(m.get("frame_count", defaults["frame_count"]))),
 		"symmetry_period": sym_val,
+		"pause_sec": pause_sec,
+		"stroke_px": stroke_px,
 	}
 
 
@@ -2673,6 +2783,23 @@ func load_manifest(path: String) -> Error:
 		current_clip = "idle" if _clips.has("idle") else _clip_order[0]
 		_clip_time = 0.0
 
+	var raw_gs: Variant = meta.get("ground_speed", {})
+	if typeof(raw_gs) == TYPE_DICTIONARY:
+		for gk in (raw_gs as Dictionary).keys():
+			var gv: Variant = (raw_gs as Dictionary)[gk]
+			if gv is int or gv is float:
+				var fv: float = float(gv)
+				if is_finite(fv) and fv > 0.0:
+					_ground_speed_by_clip[str(gk)] = fv
+			elif gv is Dictionary:
+				var gd: Dictionary = gv
+				for key_cand in ["vox_per_s", "px_per_s", "ground_speed_vox_s", "speed_vox_s"]:
+					if gd.has(key_cand) and (gd[key_cand] is int or gd[key_cand] is float):
+						var fv2: float = float(gd[key_cand])
+						if is_finite(fv2) and fv2 > 0.0:
+							_ground_speed_by_clip[str(gk)] = fv2
+							break
+
 	var raw_ad: Variant = meta.get("attach_deltas", [])
 	if typeof(raw_ad) == TYPE_ARRAY:
 		for raw_item in raw_ad:
@@ -2972,13 +3099,82 @@ func emit_shockwave_ring(
 	return 1
 
 
+func emit_signal_pulse(
+	local_offset_px: Vector2,
+	dir_yaw_rad: float = 0.0,
+	max_radius_px: float = 24.0,
+	color: Color = Color(0.28, 0.90, 1.0, 1.0),
+	arc_spread_rad: float = 1.05,
+	life_sec: float = 0.55
+) -> int:
+	var safe_life: float = maxf(0.05, life_sec if is_finite(life_sec) else 0.55)
+	var safe_rad: float = maxf(4.0, max_radius_px if is_finite(max_radius_px) else 24.0)
+	var safe_spread: float = clampf(arc_spread_rad if is_finite(arc_spread_rad) else 1.05, 0.2, TAU)
+	while _fx_specks.size() >= MAX_FX_SPECKS:
+		_fx_specks.remove_at(0)
+	_fx_specks.append({
+		"kind": "signal_arc",
+		"pos": _safe_finite_vec2(local_offset_px, Vector2.ZERO),
+		"vel": Vector2.ZERO,
+		"color": color,
+		"size": safe_rad,
+		"dir_yaw_rad": dir_yaw_rad if is_finite(dir_yaw_rad) else 0.0,
+		"arc_spread_rad": safe_spread,
+		"life": safe_life,
+		"max_life": safe_life,
+	})
+	_sync_process()
+	_render_fx_specks()
+	return 1
+
+
+func emit_contrail_dot(
+	local_offset_px: Vector2,
+	color: Color = Color(0.92, 0.96, 1.0, 0.90),
+	size_px: float = 2.0,
+	life_sec: float = 0.65
+) -> int:
+	var safe_life: float = maxf(0.05, life_sec if is_finite(life_sec) else 0.65)
+	while _fx_specks.size() >= MAX_FX_SPECKS:
+		_fx_specks.remove_at(0)
+	_fx_specks.append({
+		"kind": "contrail",
+		"pos": _safe_finite_vec2(local_offset_px, Vector2.ZERO),
+		"vel": Vector2.ZERO,
+		"color": color,
+		"size": maxf(1.0, size_px if is_finite(size_px) else 2.0),
+		"life": safe_life,
+		"max_life": safe_life,
+	})
+	_sync_process()
+	_render_fx_specks()
+	return 1
+
+
+func set_rotor_blur_visual(
+	blur_alpha: float,
+	angle_rad: float = 0.0,
+	radius_px: float = 16.0,
+	local_offset_px: Vector2 = Vector2.ZERO,
+	blade_count: int = 2
+) -> void:
+	_rotor_blur_alpha = clampf(_safe_finite_float(blur_alpha, 0.0), 0.0, 1.0)
+	_rotor_blur_angle_rad = _safe_finite_float(angle_rad, 0.0)
+	_rotor_blur_radius_px = maxf(2.0, _safe_finite_float(radius_px, 16.0))
+	_rotor_blur_offset_px = _safe_finite_vec2(local_offset_px, Vector2.ZERO)
+	_rotor_blur_blades = clampi(blade_count, 2, 6)
+	_sync_process()
+	_render_fx_specks()
+
+
 func get_active_fx_count() -> int:
-	return _fx_specks.size()
+	return _fx_specks.size() + (1 if _rotor_blur_alpha > 0.001 else 0)
 
 
 func clear_fx() -> void:
 	_fx_specks.clear()
 	_dust_fx_cooldown = 0.0
+	_rotor_blur_alpha = 0.0
 	if _fx_rid.is_valid():
 		RenderingServer.canvas_item_clear(_fx_rid)
 		RenderingServer.canvas_item_set_visible(_fx_rid, false)
@@ -3017,7 +3213,7 @@ func _step_fx_specks(delta: float) -> void:
 
 
 func _render_fx_specks() -> void:
-	if _fx_specks.is_empty():
+	if _fx_specks.is_empty() and _rotor_blur_alpha <= 0.001:
 		if _fx_rid.is_valid():
 			RenderingServer.canvas_item_clear(_fx_rid)
 			RenderingServer.canvas_item_set_visible(_fx_rid, false)
@@ -3030,6 +3226,42 @@ func _render_fx_specks() -> void:
 	RenderingServer.canvas_item_clear(_fx_rid)
 	RenderingServer.canvas_item_set_visible(_fx_rid, true)
 	var ps: float = maxf(1.0, pixel_scale)
+	if _rotor_blur_alpha > 0.001:
+		var pitch_rad_rb: float = deg_to_rad(clampf(pitch_deg, 15.0, 80.0))
+		var sq_y_rb: float = sin(pitch_rad_rb)
+		var lift_art_rb: float = get_standalone_altitude_lift_px() / ps
+		var rcx: float = roundf(_rotor_blur_offset_px.x)
+		var rcy: float = roundf(_rotor_blur_offset_px.y - lift_art_rb)
+		var r_rad: float = maxf(2.0, roundf(_rotor_blur_radius_px))
+		var ring_segs: int = clampi(int(ceilf(r_rad * 2.0)), 18, 48)
+		var ring_col := Color(0.76, 0.80, 0.86, 0.24 * _rotor_blur_alpha)
+		for si in range(ring_segs):
+			var sa: float = (TAU * float(si)) / float(ring_segs)
+			var sx: float = rcx + roundf(cos(sa) * r_rad)
+			var sy: float = rcy + roundf(sin(sa) * r_rad * sq_y_rb)
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2(sx * ps, sy * ps, 2.0 * ps, 2.0 * ps),
+				ring_col
+			)
+		var blade_col := Color(0.92, 0.95, 0.98, 0.56 * _rotor_blur_alpha)
+		var smear_arc: float = 0.55
+		var rad_steps: int = clampi(int(ceilf(r_rad / 2.0)), 3, 12)
+		for bi in range(_rotor_blur_blades):
+			var base_a: float = _rotor_blur_angle_rad + (TAU * float(bi)) / float(_rotor_blur_blades)
+			for wi in range(3):
+				var wa: float = base_a - float(wi) * (smear_arc * 0.45)
+				var w_alpha: float = blade_col.a * (1.0 - float(wi) * 0.28)
+				var wc := Color(blade_col.r, blade_col.g, blade_col.b, w_alpha)
+				for ri in range(1, rad_steps + 1):
+					var rr: float = (float(ri) / float(rad_steps)) * r_rad
+					var bx: float = rcx + roundf(cos(wa) * rr)
+					var by: float = rcy + roundf(sin(wa) * rr * sq_y_rb)
+					RenderingServer.canvas_item_add_rect(
+						_fx_rid,
+						Rect2(bx * ps, by * ps, 2.0 * ps, 2.0 * ps),
+						wc
+					)
 	for sp in _fx_specks:
 		var life: float = float(sp["life"])
 		var max_life: float = maxf(0.001, float(sp["max_life"]))
@@ -3116,6 +3348,36 @@ func _render_fx_specks() -> void:
 					Rect2(sx * ps, sy * ps, 2.0 * ps, 2.0 * ps),
 					qs_col
 				)
+		elif kind == "signal_arc":
+			var dir_a: float = float(sp.get("dir_yaw_rad", 0.0))
+			var spread: float = float(sp.get("arc_spread_rad", 1.05))
+			var r_arc: float = maxf(3.0, roundf(lerpf(3.0, base_size, age_t)))
+			var segs_a: int = clampi(int(ceilf(r_arc * spread * 0.9)), 5, 20)
+			var a_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * clampf(t * 1.25, 0.0, 1.0))
+			var a_out := Color(0.04, 0.08, 0.14, clampf(a_col.a * 0.75, 0.0, 1.0))
+			for si in range(segs_a):
+				var frac_a: float = (float(si) / maxf(1.0, float(segs_a - 1))) - 0.5
+				var aa: float = dir_a + frac_a * spread
+				var ax: float = cx + roundf(cos(aa) * r_arc)
+				var ay: float = cy + roundf(sin(aa) * r_arc * 0.70)
+				RenderingServer.canvas_item_add_rect(
+					_fx_rid,
+					Rect2((ax - 1.0) * ps, (ay - 1.0) * ps, 3.0 * ps, 3.0 * ps),
+					a_out
+				)
+				RenderingServer.canvas_item_add_rect(
+					_fx_rid,
+					Rect2(ax * ps, ay * ps, 1.0 * ps, 1.0 * ps),
+					a_col
+				)
+		elif kind == "contrail":
+			var hs_c: float = maxf(1.0, roundf(lerpf(1.0, base_size, t)))
+			var c_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * t)
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((cx - floorf(hs_c * 0.5)) * ps, (cy - floorf(hs_c * 0.5)) * ps, hs_c * ps, hs_c * ps),
+				c_col
+			)
 		else:
 			var hs: float = maxf(1.0, roundf(lerpf(base_size, base_size * 2.1, age_t)))
 			var d_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * t)
@@ -3355,10 +3617,15 @@ func _update_part_shader_uniforms() -> void:
 	var pal_count: int = mini(64, _palette_rgb.size())
 	var pal_active: bool = palette_lock_override and pal_count >= 2
 
+	var resolved_by_id: Dictionary = _resolve_part_hierarchy_transforms() if not _parts.is_empty() else {}
+	var bounds_z_u: Vector2i = _compute_static_z_bounds(_parts)
+	var eff_alt_u: float = 0.0 if _terrain_binding_enabled else maxf(0.0, altitude_vox + _pose_alt_vox)
 	for p in _parts:
 		var use_ns: bool = dynamic_sun and p["normal_tex"] != null
 		var use_tc: bool = use_team_color and p["team_tex"] != null
 		var use_em: bool = p["emissive_tex"] != null
+		var pid_u: String = str(p["id"])
+		var pd_u: Dictionary = _compute_part_deform_params(pid_u, resolved_by_id, bounds_z_u.x, bounds_z_u.y)
 
 		var mat: ShaderMaterial = p["material"]
 		if mat != null:
@@ -3412,6 +3679,9 @@ func _update_part_shader_uniforms() -> void:
 			fm.set_shader_parameter("deform_wave_freq", deform_wave_freq)
 			fm.set_shader_parameter("deform_wave_phase", deform_wave_phase)
 			fm.set_shader_parameter("deform_wave_anchor_z", deform_wave_anchor_z)
+			fm.set_shader_parameter("part_deform_scale", float(pd_u["scale"]))
+			fm.set_shader_parameter("part_deform_base_offset_xy", pd_u["base_offset_xy"] as Vector2)
+			fm.set_shader_parameter("altitude_vox", eff_alt_u)
 			_push_terrain_uniforms_to_material(fm, true)
 		var enc_xray: bool = _external_outline_parent_rid.is_valid() or outline_mode > 0
 		if fast_mat != null:
@@ -3582,7 +3852,7 @@ func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 
 	var mode: String = str(motion["mode"])
 	if mode == "static":
-		return {"yaw_rad": 0.0, "frame_idx": clip_frame_idx, "xy_axis": axis if is_xy else "", "xy_angle_rad": 0.0}
+		return {"yaw_rad": 0.0, "frame_idx": clip_frame_idx, "xy_axis": axis if is_xy else "", "xy_angle_rad": 0.0, "z_offset_px": 0.0}
 
 	var manual_deg: float = turret_angle_deg
 	var manual_rad: float = deg_to_rad(manual_deg)
@@ -3592,6 +3862,40 @@ func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 	var speed_rad: float = deg_to_rad(speed_deg_s)
 	var sweep_rad: float = deg_to_rad(sweep_deg)
 	var omega: float = speed_rad / maxf(0.15, sweep_rad)
+
+	if mode == "piston":
+		var stroke_px: float = maxf(0.0, float(motion.get("stroke_px", 4.0)))
+		var z_off_px: float = (dir_s * sin(_anim_time * deg_to_rad(speed_deg_s)) * stroke_px) if auto_animate else 0.0
+		return {"yaw_rad": 0.0, "frame_idx": clip_frame_idx, "xy_axis": axis if is_xy else "", "xy_angle_rad": 0.0, "z_offset_px": z_off_px}
+
+	if mode == "scan_pause":
+		var sp_deg: float = manual_deg
+		if auto_animate:
+			var half_sw: float = absf(sweep_deg)
+			var sw_dur: float = maxf(0.05, (2.0 * half_sw) / maxf(1.0, absf(speed_deg_s)))
+			var pause_dur: float = maxf(0.0, float(motion.get("pause_sec", 0.6)))
+			var half_cyc: float = sw_dur + pause_dur
+			var full_cyc: float = maxf(0.05, 2.0 * half_cyc)
+			var tc: float = fposmod(_anim_time, full_cyc)
+			var local_sw: float = 0.0
+			if tc < sw_dur:
+				local_sw = lerpf(-half_sw, half_sw, 0.5 - 0.5 * cos(PI * (tc / sw_dur)))
+			elif tc < half_cyc:
+				local_sw = half_sw
+			elif tc < half_cyc + sw_dur:
+				local_sw = lerpf(half_sw, -half_sw, 0.5 - 0.5 * cos(PI * ((tc - half_cyc) / sw_dur)))
+			else:
+				local_sw = -half_sw
+			sp_deg = manual_deg + dir_s * local_sw
+		if is_xy:
+			return {
+				"yaw_rad": 0.0,
+				"frame_idx": _compute_frame_idx_from_deg(sp_deg, sym, fc),
+				"xy_axis": axis,
+				"xy_angle_rad": _quantize_xy_angle_rad(sp_deg, sym, fc),
+				"z_offset_px": 0.0,
+			}
+		return {"yaw_rad": deg_to_rad(sp_deg), "frame_idx": clip_frame_idx, "xy_axis": "", "xy_angle_rad": 0.0, "z_offset_px": 0.0}
 
 	if is_xy:
 		var angle_deg: float = manual_deg
@@ -3604,6 +3908,7 @@ func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 			"frame_idx": _compute_frame_idx_from_deg(angle_deg, sym, fc),
 			"xy_axis": axis,
 			"xy_angle_rad": _quantize_xy_angle_rad(angle_deg, sym, fc),
+			"z_offset_px": 0.0,
 		}
 
 	var out_yaw: float = 0.0
@@ -3611,7 +3916,7 @@ func _evaluate_part_motion(part: Dictionary) -> Dictionary:
 		out_yaw = (dir_s * speed_rad * _anim_time) if auto_animate else manual_rad
 	elif mode == "sweep":
 		out_yaw = (manual_rad + dir_s * sin(_anim_time * omega) * sweep_rad) if auto_animate else manual_rad
-	return {"yaw_rad": out_yaw, "frame_idx": clip_frame_idx, "xy_axis": "", "xy_angle_rad": 0.0}
+	return {"yaw_rad": out_yaw, "frame_idx": clip_frame_idx, "xy_axis": "", "xy_angle_rad": 0.0, "z_offset_px": 0.0}
 
 
 func _resolve_part_hierarchy_transforms() -> Dictionary:
@@ -3691,6 +3996,19 @@ func _resolve_one_part(
 			att += Vector2(d_xyz.x, d_xyz.y)
 			dz = d_xyz.z
 
+	var eval_res: Dictionary = _evaluate_part_motion(part)
+	dz += float(eval_res.get("z_offset_px", 0.0))
+
+	var act_yaw_rad: float = 0.0
+	if _part_actuators.has(part_id):
+		var act_entry: Dictionary = _part_actuators[part_id]
+		var last_act: Dictionary = act_entry.get("last_res", {})
+		if not last_act.is_empty():
+			var adz: Vector3 = last_act.get("delta_xyz", Vector3.ZERO)
+			att += Vector2(adz.x, adz.y)
+			dz += adz.z
+			act_yaw_rad = float(last_act.get("delta_yaw_rad", 0.0))
+
 	var dz_div: float = _canonical_dz if _canonical_dz > 0.0 else maxf(1e-4, _resolve_world_dz_per_slice())
 	var dyn_z: int = p_dyn_z + roundi(dz / maxf(1e-4, dz_div))
 	eff_z_offset += dyn_z
@@ -3703,8 +4021,8 @@ func _resolve_one_part(
 	var anchor_world_x: float = p_world_x + anc.x * cos_p - anc.y * sin_p
 	var anchor_world_y: float = p_world_y + anc.x * sin_p + anc.y * cos_p
 
-	var eval_res: Dictionary = _evaluate_part_motion(part)
-	var local_yaw: float = deg_to_rad(float(part["base_yaw_deg"])) + float(eval_res["yaw_rad"])
+	var ft_lag_yaw: float = float(_part_follow_through_yaws.get(part_id, 0.0))
+	var local_yaw: float = deg_to_rad(float(part["base_yaw_deg"])) + float(eval_res["yaw_rad"]) + act_yaw_rad + ft_lag_yaw
 	var world_yaw: float = p_yaw + local_yaw
 
 	# Per-instance horizontal recoil along negative aim vector before child/socket inheritance
@@ -4052,8 +4370,10 @@ func _compute_pose_sig() -> int:
 		_external_eff_scale, _external_outline_parent_rid.get_id(),
 		_external_shadow_parent_rid.get_id(), _external_reflection_parent_rid.get_id(),
 		_batch_encode_id_alpha, _batch_unit_id_5b,
+		altitude_vox, _pose_alt_vox, pixel_snap_motion, pixel_snap_step,
+		_pose_xy_scale, _collapse_active, _collapse_elapsed,
 	]
-	h = hash([h, state, _recoil_by_part, _part_visibility, _part_angles])
+	h = hash([h, state, _recoil_by_part, _part_visibility, _part_angles, _part_deform_scales, _part_follow_through_yaws, _part_actuator_states])
 	return h
 
 
@@ -4086,8 +4406,10 @@ func _render_stack() -> void:
 	var sin_y: float = sin(yaw_rad)
 
 	var sq_s: float = clampf(squash_stretch, 0.5, 1.8)
-	var sq_xy_mul: float = 1.0 / sqrt(sq_s)
+	var sq_xy_mul: float = (1.0 / sqrt(sq_s)) * _pose_xy_scale
 	var wave_amp: float = _effective_wave_amp()
+	var eff_alt_vox: float = 0.0 if _terrain_binding_enabled else maxf(0.0, altitude_vox + _pose_alt_vox)
+	var lift_px: float = get_standalone_altitude_lift_px()
 
 	var world_dz_per_slice: float = _resolve_world_dz_per_slice()
 	var native_full_step: float = world_dz_per_slice * cos_p * sq_s
@@ -4142,9 +4464,16 @@ func _render_stack() -> void:
 		return
 
 	var part_cache: Array[Dictionary] = _sort_entries_ancestor_aware(raw_entries, resolved_by_id)
-	var min_z: int = 0
-	var dyn_max_z: int = _max_z
+	var static_zb: Vector2i = _compute_static_z_bounds(_parts)
+	var min_z: int = static_zb.x
+	var dyn_max_z: int = static_zb.y
+	var by_id_zb: Dictionary = {}
+	for p_zb in _parts:
+		by_id_zb[str(p_zb["id"])] = p_zb
 	for entry in part_cache:
+		var ep: Dictionary = entry["part"]
+		if _part_piston_stroke_pad(str(ep["id"]), by_id_zb) > 0:
+			continue
 		var ez: int = int(entry["eff_z_offset"])
 		var spf_e: int = int(entry["slices_per_frame"])
 		min_z = mini(min_z, ez)
@@ -4250,6 +4579,12 @@ func _render_stack() -> void:
 					sh_pad_x = (max_drop * k_len) / safe_uws
 					sh_pad_y_up = maxf(max_rise * cos_p, max_drop * maxf(0.0, k_len * squash_y - cos_p)) / safe_uws
 					sh_pad_y_down = (max_drop * (k_len * squash_y + cos_p)) / safe_uws
+				elif eff_alt_vox > 0.001:
+					var k_len_alt: float = sqrt(k_x * k_x + k_y * k_y)
+					var alt_sh_pad: float = eff_alt_vox * k_len_alt
+					sh_pad_x += alt_sh_pad
+					sh_pad_y_up += alt_sh_pad * squash_y
+					sh_pad_y_down += alt_sh_pad * squash_y
 				var bounds: Dictionary = compute_quad_bounds_for_part(
 					int(p["slice_w"]),
 					int(p["slice_h"]),
@@ -4276,7 +4611,7 @@ func _render_stack() -> void:
 				_sync_fast_part_uniforms(
 					fast_sh_mat, entry, yaw_rad, squash_y, sr_eff,
 					native_eff_step, z_phys_step, min_z, draw_max_z, dyn_max_z,
-					wave_amp, k_x, k_y, sh_rgb_v, true
+					wave_amp, k_x, k_y, sh_rgb_v, true, false, resolved_by_id
 				)
 				var s_rid: RID = _acquire_shadow_rid(used_shadows, sh_parent)
 				used_shadows += 1
@@ -4380,12 +4715,20 @@ func _render_stack() -> void:
 		var stack_span: float = maxf(0.0, float(draw_max_z - 1) * native_eff_step) * maxf(1.0, sq_s) * dsz_up + ((_scatter_impulse * 1.5) if _scatter_active else 0.0)
 		var up_h: int = int(ceilf(max_r * xy_pad_mul * squash_y + stack_span + out_kin_pad_y)) + margin
 		_ensure_outline_pipeline(half_w * 2, up_h + down_h, half_w, up_h)
+		if _outline_sprite != null:
+			_outline_sprite.position = Vector2(0.0, -lift_px)
 		draw_scale = 1.0
 		stack_parent = _outline_vp_root.get_canvas_item()
 	elif _outline_sprite != null:
 		_outline_sprite.visible = false
+		_outline_sprite.position = Vector2.ZERO
 
 	RenderingServer.canvas_item_set_parent(_stack_root_rid, stack_parent)
+	if not _external_outline_parent_rid.is_valid():
+		if outline_mode > 0:
+			RenderingServer.canvas_item_set_transform(_stack_root_rid, Transform2D.IDENTITY)
+		else:
+			RenderingServer.canvas_item_set_transform(_stack_root_rid, Transform2D(0.0, Vector2(0.0, -lift_px)))
 
 	# 3. Sub-slice fill prevents Venetian-blind gaps at low pitch; detaches smoothly during slice_spread
 	var spread_detach: float = clampf((slice_spread - 1.0) / 0.22, 0.0, 1.0)
@@ -4433,7 +4776,7 @@ func _render_stack() -> void:
 			_sync_fast_part_uniforms(
 				fast_mat, entry, yaw_rad, squash_y, sr_eff,
 				native_eff_step, z_phys_step, min_z, draw_max_z, dyn_max_z,
-				wave_amp, k_x, k_y, sh_rgb_v, false
+				wave_amp, k_x, k_y, sh_rgb_v, false, false, resolved_by_id
 			)
 			var rid: RID = _acquire_slice_rid(used_slices, _stack_root_rid)
 			used_slices += 1
@@ -4583,7 +4926,7 @@ func _render_stack() -> void:
 				_sync_fast_part_uniforms(
 					fast_refl_mat, entry, yaw_rad, squash_y, sr_eff,
 					native_eff_step, z_phys_step, min_z, draw_max_z, dyn_max_z,
-					wave_amp, k_x, k_y, sh_rgb_v, false, true
+					wave_amp, k_x, k_y, sh_rgb_v, false, true, resolved_by_id
 				)
 				var r_rid: RID = _acquire_reflection_rid(used_reflections, refl_parent)
 				used_reflections += 1
@@ -4617,8 +4960,12 @@ func _sync_fast_part_uniforms(
 	k_y: float,
 	sh_rgb_v: Vector3,
 	is_shadow_pass: bool,
-	is_reflection_pass: bool = false
+	is_reflection_pass: bool = false,
+	resolved_by_id: Dictionary = {}
 ) -> void:
+	var pid_s: String = str((entry["part"] as Dictionary)["id"])
+	var pd_s: Dictionary = _compute_part_deform_params(pid_s, resolved_by_id, min_z, dyn_max_z)
+	var eff_alt_s: float = 0.0 if _terrain_binding_enabled else maxf(0.0, altitude_vox + _pose_alt_vox)
 	fm.set_shader_parameter("part_world_xy", Vector2(float(entry["world_x"]), float(entry["world_y"])))
 	fm.set_shader_parameter("part_rx_ry", Vector2(float(entry["rx"]), float(entry["ry"])))
 	fm.set_shader_parameter("part_angle", float(entry["angle"]))
@@ -4651,6 +4998,9 @@ func _sync_fast_part_uniforms(
 	fm.set_shader_parameter("deform_wave_freq", deform_wave_freq)
 	fm.set_shader_parameter("deform_wave_phase", deform_wave_phase)
 	fm.set_shader_parameter("deform_wave_anchor_z", deform_wave_anchor_z)
+	fm.set_shader_parameter("part_deform_scale", float(pd_s["scale"]))
+	fm.set_shader_parameter("part_deform_base_offset_xy", pd_s["base_offset_xy"] as Vector2)
+	fm.set_shader_parameter("altitude_vox", eff_alt_s)
 	fm.set_shader_parameter("shadow_k", Vector2(k_x, k_y))
 	fm.set_shader_parameter("shadow_rgb", sh_rgb_v)
 	fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
@@ -4946,7 +5296,7 @@ func _project_socket_dict(socket_world: Dictionary, resolved_by_id: Dictionary) 
 	var cos_p: float = cos(pitch_rad)
 
 	var sq_s: float = clampf(squash_stretch, 0.5, 1.8)
-	var sq_xy_mul: float = 1.0 / sqrt(sq_s)
+	var sq_xy_mul: float = (1.0 / sqrt(sq_s)) * _pose_xy_scale
 	var world_dz_per_slice: float = maxf(1e-4, _resolve_world_dz_per_slice())
 	var native_eff_step: float = world_dz_per_slice * cos_p * restack_spacing * slice_spread * sq_s
 
@@ -4956,9 +5306,35 @@ func _project_socket_dict(socket_world: Dictionary, resolved_by_id: Dictionary) 
 	var rx: float = (wx * cos_y - wy * sin_y) * sq_xy_mul
 	var ry: float = (wx * sin_y + wy * cos_y) * sq_xy_mul
 
+	var z_bounds: Vector2i = _compute_static_z_bounds(_parts)
+	var z_base_i: int = z_bounds.x
+	var dyn_max_i: int = z_bounds.y
+	var dsz: float = maxf(0.05, deform_squash_z)
+	var z_out: float = float(z_base_i) + (zs - float(z_base_i)) * dsz
+	var u_sock: float = clampf((zs - float(z_base_i)) / maxf(1.0, float(dyn_max_i - z_base_i)), 0.0, 1.0)
+	if absf(deform_twist_z) > 1e-5:
+		var tw_ang: float = deform_twist_z * u_sock
+		var ctw: float = cos(tw_ang)
+		var stw: float = sin(tw_ang)
+		var trx: float = ctw * rx - stw * ry
+		var try_v: float = stw * rx + ctw * ry
+		rx = trx
+		ry = try_v
+	var parent_pid: String = str(socket_world["parent_id"])
+	var p_def: Dictionary = _compute_part_deform_params(parent_pid, resolved_by_id, z_base_i, dyn_max_i)
+	var p_scale: float = float(p_def["scale"])
+	var p_base_off: Vector2 = p_def["base_offset_xy"] as Vector2
+	var def_off: Vector2 = p_base_off + deform_shear_xy * p_scale * u_sock
+	if deform_wave_amp_xy.length_squared() > 1e-8:
+		var aw_s: float = maxf(0.0, u_sock - deform_wave_anchor_z) / maxf(1e-4, 1.0 - deform_wave_anchor_z)
+		def_off += deform_wave_amp_xy * (aw_s * sin(TAU * (deform_wave_freq * u_sock - deform_wave_phase)))
+	rx += def_off.x
+	ry += def_off.y
+
+	var lift_px: float = get_standalone_altitude_lift_px()
 	var local_pos := Vector2(
 		rx * pixel_scale,
-		(ry * sin_p - zs * native_eff_step) * pixel_scale
+		(ry * sin_p - z_out * native_eff_step) * pixel_scale - lift_px
 	)
 	var screen_pos: Vector2 = to_global(local_pos) if is_inside_tree() else (position + local_pos)
 
@@ -5100,6 +5476,820 @@ func trigger_fire(part_id: String = "", fire_group: String = "") -> Array[Dictio
 
 	_mark_dirty()
 	return fired
+
+
+# ---------------------------------------------------------------------------
+# v1.6.6 M2 — 5-Channel World-Space Pose Stack, Gyro, Follow-Through, Actuators,
+# Collapse & Universal Motion Live Wrappers (delegates to SpriteStackMotion2D)
+# ---------------------------------------------------------------------------
+
+func _effective_stack_h() -> float:
+	return maxf(4.0, float(_max_z) * _resolve_world_dz_per_slice() * restack_spacing * slice_spread)
+
+
+func _part_piston_stroke_pad(part_id: String, by_id: Dictionary) -> int:
+	var dz_div: float = maxf(1e-4, _canonical_dz if _canonical_dz > 0.0 else _resolve_world_dz_per_slice())
+	var pad_total: int = 0
+	var cur_id: String = part_id
+	var seen: Dictionary = {}
+	while not cur_id.is_empty() and not seen.has(cur_id) and by_id.has(cur_id):
+		seen[cur_id] = true
+		var p: Dictionary = by_id[cur_id]
+		var mot: Dictionary = p.get("motion", {})
+		if str(mot.get("mode", "static")) == "piston":
+			pad_total += int(ceilf(maxf(0.0, float(mot.get("stroke_px", 4.0))) / dz_div))
+		cur_id = str(p.get("parent_id", ""))
+	return pad_total
+
+
+func _compute_static_z_bounds(parts_arr: Array) -> Vector2i:
+	var min_z: int = 0
+	var max_z: int = maxi(1, _max_z)
+	var by_id: Dictionary = {}
+	for p_v in parts_arr:
+		if p_v is Dictionary:
+			by_id[str((p_v as Dictionary).get("id", ""))] = p_v
+	for p_v in parts_arr:
+		if not (p_v is Dictionary):
+			continue
+		var p: Dictionary = p_v
+		var base_z: int = int(p.get("z_offset", 0))
+		var spf_p: int = maxi(1, int(p.get("slices_per_frame", 1)))
+		var pad: int = _part_piston_stroke_pad(str(p.get("id", "")), by_id)
+		min_z = mini(min_z, base_z - pad)
+		max_z = maxi(max_z, base_z + spf_p + pad)
+	return Vector2i(min_z, maxi(min_z + 1, max_z))
+
+
+func _collect_part_descendants(root_id: String) -> Array[String]:
+	var out: Array[String] = []
+	if root_id.is_empty():
+		return out
+	var by_parent: Dictionary = {}
+	for p in _parts:
+		var par_id: String = str(p.get("parent_id", ""))
+		if not by_parent.has(par_id):
+			by_parent[par_id] = []
+		(by_parent[par_id] as Array).append(str(p["id"]))
+	var stack: Array[String] = [root_id]
+	var seen: Dictionary = {}
+	while not stack.is_empty():
+		var cur: String = stack.pop_back()
+		if seen.has(cur):
+			continue
+		seen[cur] = true
+		out.append(cur)
+		if by_parent.has(cur):
+			for ch_v in (by_parent[cur] as Array):
+				stack.append(str(ch_v))
+	return out
+
+
+func _compute_part_deform_params(
+	part_id: String,
+	resolved_by_id: Dictionary,
+	min_z: int,
+	dyn_max_z: int
+) -> Dictionary:
+	var p_scale: float = float(_part_deform_scales.get(part_id, 1.0))
+	var base_off := Vector2.ZERO
+	if absf(p_scale - 1.0) > 1e-5:
+		var base_pid: String = str(_part_deform_base_part.get(part_id, part_id))
+		var base_node: Dictionary = resolved_by_id.get(base_pid, resolved_by_id.get(part_id, {}))
+		var z_base_part: float = float(base_node.get("eff_z_offset", 0))
+		var u_base: float = clampf((z_base_part - float(min_z)) / maxf(1.0, float(dyn_max_z - min_z)), 0.0, 1.0)
+		base_off = deform_shear_xy * (1.0 - p_scale) * u_base
+	return {"scale": p_scale, "base_offset_xy": base_off}
+
+
+func get_standalone_altitude_lift_px() -> float:
+	if _terrain_binding_enabled:
+		return 0.0
+	var eff_alt: float = altitude_vox + _pose_alt_vox
+	if not is_finite(eff_alt) or absf(eff_alt) <= 1e-6:
+		return 0.0
+	var pitch_rad_l: float = deg_to_rad(clampf(pitch_deg, 15.0, 80.0))
+	var safe_uws_l: float = maxf(0.05, _resolve_unit_world_scale())
+	return eff_alt * cos(pitch_rad_l) * pixel_scale / safe_uws_l
+
+
+func set_pose_layer(
+	tag: String,
+	shear_xy: Vector2,
+	squash_z: float = 1.0,
+	twist_z: float = 0.0,
+	alt_vox: float = 0.0,
+	xy_scale: float = 1.0,
+	in_view_space: bool = false,
+	quantize_micro: bool = false
+) -> void:
+	var key: String = tag.strip_edges()
+	if key.is_empty():
+		return
+	var sh_safe := Vector2(
+		shear_xy.x if is_finite(shear_xy.x) else 0.0,
+		shear_xy.y if is_finite(shear_xy.y) else 0.0
+	)
+	var sq_safe: float = clampf(squash_z if is_finite(squash_z) else 1.0, 0.05, 3.0)
+	var tw_safe: float = twist_z if is_finite(twist_z) else 0.0
+	var alt_safe: float = alt_vox if is_finite(alt_vox) else 0.0
+	var xys_safe: float = clampf(xy_scale if is_finite(xy_scale) else 1.0, 0.25, 4.0)
+	_pose_layers[key] = {
+		"shear_xy": sh_safe,
+		"squash_z": sq_safe,
+		"twist_z": tw_safe,
+		"alt_vox": alt_safe,
+		"xy_scale": xys_safe,
+		"in_view_space": in_view_space,
+		"quantize_micro": quantize_micro,
+	}
+	_recompute_composed_pose()
+	_mark_dirty()
+
+
+func clear_pose_layer(tag: String) -> void:
+	var key: String = tag.strip_edges()
+	if _pose_layers.erase(key):
+		_recompute_composed_pose()
+		_mark_dirty()
+
+
+func clear_all_pose_layers() -> void:
+	if _pose_layers.is_empty() and absf(_pose_alt_vox) <= 1e-6 and absf(_pose_xy_scale - 1.0) <= 1e-6:
+		return
+	_pose_layers.clear()
+	_recompute_composed_pose()
+	_mark_dirty()
+
+
+func get_pose_layer(tag: String) -> Dictionary:
+	var key: String = tag.strip_edges()
+	if _pose_layers.has(key):
+		return (_pose_layers[key] as Dictionary).duplicate()
+	return {}
+
+
+func get_composed_pose() -> Dictionary:
+	return {
+		"deform_shear_xy": deform_shear_xy,
+		"deform_squash_z": deform_squash_z,
+		"deform_twist_z": deform_twist_z,
+		"alt_vox": altitude_vox + _pose_alt_vox,
+		"xy_scale": _pose_xy_scale,
+		"layer_count": _pose_layers.size(),
+	}
+
+
+func _recompute_composed_pose() -> void:
+	var view_yaw_r: float = _effective_yaw_rad()
+	var cy: float = cos(view_yaw_r)
+	var sy: float = sin(view_yaw_r)
+	var world_shear_sum := Vector2.ZERO
+	var view_shear_sum := Vector2.ZERO
+	var micro_view_shear := Vector2.ZERO
+	var squash_prod: float = _base_deform_squash_z
+	var twist_sum: float = _base_deform_twist_z
+	var alt_sum: float = 0.0
+	var micro_alt: float = 0.0
+	var xy_scale_prod: float = 1.0
+
+	for tag_key in _pose_layers.keys():
+		var layer: Dictionary = _pose_layers[tag_key]
+		var sh_raw: Vector2 = layer.get("shear_xy", Vector2.ZERO)
+		var alt_raw: float = float(layer.get("alt_vox", 0.0))
+		var sq_raw: float = float(layer.get("squash_z", 1.0))
+		var tw_raw: float = float(layer.get("twist_z", 0.0))
+		var xys_raw: float = float(layer.get("xy_scale", 1.0))
+		var in_view: bool = bool(layer.get("in_view_space", false))
+		var q_micro: bool = bool(layer.get("quantize_micro", false))
+		if q_micro:
+			var sv: Vector2 = sh_raw if in_view else Vector2(sh_raw.x * cy - sh_raw.y * sy, sh_raw.x * sy + sh_raw.y * cy)
+			micro_view_shear += sv
+			micro_alt += alt_raw
+		else:
+			if in_view:
+				view_shear_sum += sh_raw
+			else:
+				world_shear_sum += sh_raw
+			alt_sum += alt_raw
+		squash_prod *= clampf(sq_raw, 0.05, 3.0)
+		twist_sum += tw_raw
+		xy_scale_prod *= clampf(xys_raw, 0.25, 4.0)
+
+	var rot_world_shear := Vector2(
+		world_shear_sum.x * cy - world_shear_sum.y * sy,
+		world_shear_sum.x * sy + world_shear_sum.y * cy
+	)
+	if pixel_snap_motion and (micro_view_shear.length_squared() > 0.0 or absf(micro_alt) > 0.0):
+		var st: float = maxf(0.05, pixel_snap_step)
+		micro_view_shear = Vector2(roundf(micro_view_shear.x / st) * st, roundf(micro_view_shear.y / st) * st)
+		micro_alt = roundf(micro_alt / st) * st
+
+	var total_shear: Vector2 = _base_deform_shear_xy + rot_world_shear + view_shear_sum + micro_view_shear
+	var total_squash: float = clampf(squash_prod, 0.05, 3.0)
+	var total_twist: float = clampf(twist_sum, -3.14159, 3.14159)
+	_pose_alt_vox = alt_sum + micro_alt
+	_pose_xy_scale = clampf(xy_scale_prod, 0.25, 4.0)
+
+	_applying_composed_pose = true
+	deform_shear_xy = total_shear
+	deform_squash_z = total_squash
+	deform_twist_z = total_twist
+	_applying_composed_pose = false
+	_update_part_shader_uniforms()
+
+
+func set_part_deform_scale(part_id: String, scale: float) -> void:
+	if part_id.is_empty():
+		return
+	var s: float = clampf(_safe_finite_float(scale, 1.0), 0.0, 2.0)
+	var targets: Array[String] = _collect_part_descendants(part_id)
+	for tid in targets:
+		_part_deform_scales[tid] = s
+		_part_deform_base_part[tid] = part_id
+	_update_part_shader_uniforms()
+	_mark_dirty()
+
+
+func clear_part_deform_scale(part_id: String = "") -> void:
+	if part_id.is_empty():
+		_part_deform_scales.clear()
+		_part_deform_base_part.clear()
+		_last_gyro_turret_id = ""
+		_last_gyro_turret_scale = -1.0
+	else:
+		for tid in _collect_part_descendants(part_id):
+			_part_deform_scales.erase(tid)
+			_part_deform_base_part.erase(tid)
+		if _last_gyro_turret_id == part_id:
+			_last_gyro_turret_id = ""
+			_last_gyro_turret_scale = -1.0
+	_update_part_shader_uniforms()
+	_mark_dirty()
+
+
+func get_part_deform_scale(part_id: String) -> float:
+	return float(_part_deform_scales.get(part_id, 1.0))
+
+
+func set_part_follow_through(
+	part_id: String,
+	freq: float = 4.5,
+	damp: float = 0.55,
+	max_lag_deg: float = 22.0
+) -> void:
+	if part_id.is_empty():
+		return
+	var sp := _MotionLib.SecondOrderScalar.new(freq, damp, 0.0, 0.0)
+	_part_follow_through[part_id] = {
+		"spring": sp,
+		"max_lag_rad": deg_to_rad(clampf(_safe_finite_float(max_lag_deg, 22.0), 0.0, 180.0)),
+		"last_p_yaw": 0.0,
+		"init": false,
+	}
+	_part_follow_through_yaws[part_id] = 0.0
+	_sync_process()
+	_mark_dirty()
+
+
+func clear_part_follow_through(part_id: String = "") -> void:
+	if part_id.is_empty():
+		_part_follow_through.clear()
+		_part_follow_through_yaws.clear()
+	else:
+		_part_follow_through.erase(part_id)
+		_part_follow_through_yaws.erase(part_id)
+	_sync_process()
+	_mark_dirty()
+
+
+func step_follow_through(dt: float) -> void:
+	_step_follow_through(dt)
+
+
+func _step_follow_through(dt: float) -> void:
+	if _part_follow_through.is_empty() or _parts.is_empty():
+		return
+	var safe_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+	if safe_dt <= 1e-6:
+		return
+	var resolved: Dictionary = _resolve_part_hierarchy_transforms()
+	var changed: bool = false
+	for pid_key in _part_follow_through.keys():
+		var pid: String = str(pid_key)
+		var ft: Dictionary = _part_follow_through[pid]
+		var node: Dictionary = resolved.get(pid, {})
+		if node.is_empty():
+			continue
+		var par_id: String = str(node.get("parent_id", ""))
+		var p_yaw: float = 0.0
+		if not par_id.is_empty() and resolved.has(par_id):
+			p_yaw = float((resolved[par_id] as Dictionary).get("world_yaw", 0.0))
+		var sp: RefCounted = ft["spring"]
+		var max_lag: float = float(ft["max_lag_rad"])
+		var prev_lag: float = float(_part_follow_through_yaws.get(pid, 0.0))
+		var new_lag: float = 0.0
+		if not bool(ft["init"]):
+			sp.call("reset", p_yaw)
+			ft["last_p_yaw"] = p_yaw
+			ft["init"] = true
+			new_lag = 0.0
+		else:
+			var dy: float = wrapf(p_yaw - float(ft["last_p_yaw"]), -PI, PI)
+			var tgt: float = float(sp.get("xp")) + dy
+			ft["last_p_yaw"] = p_yaw
+			var y_cur: float = float(sp.call("step", tgt, safe_dt))
+			new_lag = clampf(y_cur - tgt, -max_lag, max_lag)
+		_part_follow_through_yaws[pid] = new_lag
+		if absf(new_lag - prev_lag) > 1e-5:
+			changed = true
+	if changed:
+		_mark_dirty()
+
+
+func set_part_actuator(
+	part_id: String,
+	target_01: float,
+	delta_xyz: Vector3 = Vector3.ZERO,
+	delta_yaw_deg: float = 0.0,
+	freq: float = 2.5,
+	damp: float = 0.85
+) -> void:
+	if part_id.is_empty():
+		return
+	var entry: Dictionary
+	if _part_actuators.has(part_id):
+		entry = _part_actuators[part_id]
+	else:
+		var act := _MotionLib.Actuator2D.new()
+		entry = {"act": act, "last_res": {}}
+		_part_actuators[part_id] = entry
+	var act_obj: RefCounted = entry["act"]
+	var safe_dxyz := Vector3(
+		_safe_finite_float(delta_xyz.x, 0.0),
+		_safe_finite_float(delta_xyz.y, 0.0),
+		_safe_finite_float(delta_xyz.z, 0.0)
+	)
+	act_obj.set("open_delta_xyz", safe_dxyz)
+	act_obj.set("open_delta_yaw_rad", deg_to_rad(_safe_finite_float(delta_yaw_deg, 0.0)))
+	act_obj.set("freq", maxf(0.1, _safe_finite_float(freq, 2.5)))
+	act_obj.set("damp", maxf(0.05, _safe_finite_float(damp, 0.85)))
+	act_obj.call("set_target", clampf(_safe_finite_float(target_01, 0.0), 0.0, 1.0))
+	_part_actuator_states[part_id] = float(act_obj.get("progress"))
+	_sync_process()
+	_mark_dirty()
+
+
+func step_actuators(dt: float) -> Dictionary:
+	var out: Dictionary = {}
+	var changed: bool = false
+	for pid_key in _part_actuators.keys():
+		var pid: String = str(pid_key)
+		var entry: Dictionary = _part_actuators[pid]
+		var act_obj: RefCounted = entry["act"]
+		var prev_p: float = float(_part_actuator_states.get(pid, -999.0))
+		var res: Dictionary = act_obj.call("step", dt)
+		var cur_p: float = float(res["progress"])
+		_part_actuator_states[pid] = cur_p
+		entry["last_res"] = res
+		out[pid] = res
+		if absf(cur_p - prev_p) > 1e-5:
+			changed = true
+	if changed:
+		_mark_dirty()
+	return out
+
+
+func get_part_actuator_state(part_id: String) -> float:
+	return float(_part_actuator_states.get(part_id, 0.0))
+
+
+func trigger_building_collapse(
+	duration_sec: float = 0.85,
+	lateral_shift_px: float = 5.0,
+	terrain_node: Node = null
+) -> void:
+	_collapse_active = true
+	_collapse_elapsed = 0.0
+	_collapse_duration = maxf(0.1, _safe_finite_float(duration_sec, 0.85))
+	_collapse_lateral_shift_px = _safe_finite_float(lateral_shift_px, 5.0)
+	_collapse_dust_timer = 0.0
+	set_pose_layer("collapse", Vector2.ZERO, 1.0, 0.0, 0.0, 1.0, false, false)
+	emit_rotor_dust_ring(Vector2.ZERO, 10.0, PackedColorArray(), 10, 26.0, 0.55)
+	if terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("trigger_blast_shockwave"):
+		terrain_node.call("trigger_blast_shockwave", Vector2(_unit_world_pos.x, _unit_world_pos.y), 5.0, 85.0, 14.0, 1.8)
+	_sync_process()
+	_mark_dirty()
+
+
+func step_building_collapse(delta: float) -> void:
+	if not _collapse_active:
+		return
+	var dt: float = clampf(delta if is_finite(delta) else 0.0, 0.0, 0.25)
+	_collapse_elapsed = minf(_collapse_duration, _collapse_elapsed + dt)
+	var u: float = clampf(_collapse_elapsed / maxf(0.05, _collapse_duration), 0.0, 1.0)
+	var ease_u: float = u * u
+	var sq_z: float = lerpf(1.0, 0.12, ease_u)
+	var slip_x: float = sin(u * PI * 3.5) * _collapse_lateral_shift_px * (1.0 - 0.3 * u)
+	var slip_y: float = cos(u * PI * 2.5) * _collapse_lateral_shift_px * 0.35 * (1.0 - 0.3 * u)
+	var xy_exp: float = lerpf(1.0, 1.18, ease_u)
+	set_pose_layer("collapse", Vector2(slip_x, slip_y), sq_z, ease_u * 0.12, 0.0, xy_exp, false, false)
+	_collapse_dust_timer -= dt
+	if _collapse_dust_timer <= 0.0 and u < 0.98:
+		_collapse_dust_timer = 0.12
+		emit_dust_puff(Vector2(slip_x * 0.4, 2.0), Color(0.66, 0.60, 0.52, 0.85), 3, 24.0, 0.42)
+	if u >= 1.0:
+		_collapse_active = false
+	_mark_dirty()
+
+
+func reset_building_collapse() -> void:
+	_collapse_active = false
+	_collapse_elapsed = 0.0
+	_collapse_dust_timer = 0.0
+	clear_pose_layer("collapse")
+	_sync_process()
+	_mark_dirty()
+
+
+func set_external_clip_driver(enabled: bool) -> void:
+	_external_clip_driver = enabled
+
+
+func is_external_clip_driver() -> bool:
+	return _external_clip_driver
+
+
+func find_part_id_by_motion(motion_mode: String) -> String:
+	var target: String = motion_mode.strip_edges().to_lower()
+	if target.is_empty():
+		return ""
+	for p in _parts:
+		var m: Dictionary = p.get("motion", {})
+		if str(m.get("mode", "")).strip_edges().to_lower() == target:
+			return str(p["id"])
+	if target == "turret":
+		for p in _parts:
+			if str(p.get("motion_type", "")).strip_edges().to_lower() == "turret":
+				return str(p["id"])
+		for p in _parts:
+			var mm: String = str((p.get("motion", {}) as Dictionary).get("mode", "")).strip_edges().to_lower()
+			if mm == "sweep" or mm == "scan_pause":
+				return str(p["id"])
+		for p in _parts:
+			if str(p["id"]).to_lower().contains("turret"):
+				return str(p["id"])
+	return ""
+
+
+func get_clip_ground_speed(clip_name: String = "") -> float:
+	var cname: String = clip_name if not clip_name.is_empty() else current_clip
+	if _ground_speed_by_clip.has(cname):
+		return float(_ground_speed_by_clip[cname])
+	return 0.0
+
+
+func get_chassis_body() -> RefCounted:
+	if _chassis_body == null:
+		_chassis_body = _MotionLib.ChassisBody2D.new()
+	return _chassis_body
+
+
+func get_turret_controller() -> RefCounted:
+	if _turret_ctrl == null:
+		_turret_ctrl = _MotionLib.TurretController2D.new()
+	return _turret_ctrl
+
+
+func get_distance_gait() -> RefCounted:
+	if _distance_gait == null:
+		_distance_gait = _MotionLib.DistanceGait2D.new()
+	return _distance_gait
+
+
+func get_walker_body(leg_count: int = 4) -> RefCounted:
+	var eff_legs: int = clampi(leg_count, 2, 8)
+	if eff_legs % 2 != 0:
+		eff_legs = maxi(2, eff_legs - 1)
+	if _walker_body == null or int(_walker_body.get("leg_count")) != eff_legs:
+		_walker_body = _MotionLib.ProceduralWalker2D.new(eff_legs)
+	return _walker_body
+
+
+func get_fixed_wing_body() -> RefCounted:
+	if _fixed_wing_body == null:
+		_fixed_wing_body = _MotionLib.FixedWingBody2D.new()
+	return _fixed_wing_body
+
+
+func get_rotor_blur_state() -> RefCounted:
+	if _rotor_blur_state == null:
+		_rotor_blur_state = _MotionLib.RotorBlurState.new()
+	return _rotor_blur_state
+
+
+func get_hover_float_body() -> RefCounted:
+	if _hover_float_body == null:
+		_hover_float_body = _MotionLib.HoverFloat2D.new()
+	return _hover_float_body
+
+
+func get_chain_body(segment_lengths: Array = [], topology: int = 0) -> RefCounted:
+	if _chain_body == null:
+		_chain_body = _MotionLib.ChainBody2D.new(segment_lengths, topology)
+	return _chain_body
+
+
+func get_ballistic_hop_body() -> RefCounted:
+	if _ballistic_hop_body == null:
+		_ballistic_hop_body = _MotionLib.BallisticHopBody2D.new()
+	return _ballistic_hop_body
+
+
+func get_organic_wave_body() -> RefCounted:
+	if _organic_wave_body == null:
+		_organic_wave_body = _MotionLib.OrganicWave2D.new()
+	return _organic_wave_body
+
+
+func get_orbit_path_body() -> RefCounted:
+	if _orbit_path_body == null:
+		_orbit_path_body = _MotionLib.OrbitPath2D.new()
+	return _orbit_path_body
+
+
+func get_signal_beacon() -> RefCounted:
+	if _signal_beacon == null:
+		_signal_beacon = _MotionLib.SignalBeacon2D.new()
+	return _signal_beacon
+
+
+func step_chassis(
+	dt: float,
+	world_xy: Vector2,
+	hull_yaw_rad: float,
+	height_fn: Callable = Callable(),
+	longitudinal_accel: float = 0.0,
+	fwd_speed: float = 0.0,
+	yaw_rate_rad: float = 0.0,
+	turret_part_id: String = ""
+) -> Dictionary:
+	var ch: RefCounted = get_chassis_body()
+	ch.set("pos_xy", world_xy)
+	ch.set("hull_yaw_rad", hull_yaw_rad)
+	var res: Dictionary = ch.call("step", dt, height_fn, longitudinal_accel, fwd_speed, yaw_rate_rad)
+	var stack_h: float = _effective_stack_h()
+	var tilt_w: Vector2 = res["tilt_world_xy"]
+	set_pose_layer("chassis", tilt_w * stack_h, 1.0, 0.0, 0.0, 1.0, false, false)
+	var r_xy: Vector2 = res["rumble_world_xy"]
+	var r_sq: float = float(res["rumble_squash_z"])
+	if r_xy.length_squared() > 1e-8 or absf(r_sq - 1.0) > 1e-4:
+		set_pose_layer("chassis_rumble", r_xy, r_sq, 0.0, 0.0, 1.0, false, true)
+	var eff_tid: String = turret_part_id if not turret_part_id.is_empty() else find_part_id_by_motion("turret")
+	if not eff_tid.is_empty():
+		var gs: float = float(res["gyro_turret_scale"])
+		if eff_tid != _last_gyro_turret_id or absf(gs - _last_gyro_turret_scale) > 1e-4:
+			_last_gyro_turret_id = eff_tid
+			_last_gyro_turret_scale = gs
+			set_part_deform_scale(eff_tid, gs)
+	return res
+
+
+func step_turret(
+	dt: float,
+	target_world_yaw_rad: float,
+	hull_yaw_rad: float,
+	turret_part_id: String = ""
+) -> float:
+	var tc: RefCounted = get_turret_controller()
+	var rel_yaw: float = float(tc.call("step", target_world_yaw_rad, hull_yaw_rad, dt))
+	var eff_tid: String = turret_part_id if not turret_part_id.is_empty() else find_part_id_by_motion("turret")
+	if not eff_tid.is_empty():
+		_part_angles[eff_tid] = rel_yaw
+		_mark_dirty()
+	return rel_yaw
+
+
+func fire_turret_with_recoil(
+	turret_part_id: String = "",
+	fire_group: String = "",
+	recoil_impulse: float = 2.0,
+	gun_elev_rad: float = 0.0
+) -> Array[Dictionary]:
+	var eff_tid: String = turret_part_id if not turret_part_id.is_empty() else find_part_id_by_motion("turret")
+	var fired: Array[Dictionary] = trigger_fire(eff_tid, fire_group)
+	if fired.is_empty() and not eff_tid.is_empty():
+		for desc_id in _collect_part_descendants(eff_tid):
+			if desc_id == eff_tid:
+				continue
+			var desc_fired: Array[Dictionary] = trigger_fire(desc_id, fire_group)
+			if not desc_fired.is_empty():
+				fired.append_array(desc_fired)
+		if fired.is_empty() and turret_part_id.is_empty():
+			fired = trigger_fire("", fire_group)
+	var rel_yaw: float = 0.0
+	if _turret_ctrl != null:
+		rel_yaw = float(_turret_ctrl.get("rel_yaw_rad"))
+	elif not eff_tid.is_empty() and _part_angles.has(eff_tid):
+		rel_yaw = float(_part_angles[eff_tid])
+	var ch: RefCounted = get_chassis_body()
+	ch.call("apply_recoil_impulse", recoil_impulse, rel_yaw, gun_elev_rad)
+	return fired
+
+
+func step_distance_gait(
+	dt: float,
+	dist_moved_vox: float,
+	clip_name: String = ""
+) -> Dictionary:
+	_external_clip_driver = true
+	var eff_clip: String = clip_name if not clip_name.is_empty() else current_clip
+	if not eff_clip.is_empty() and current_clip != eff_clip and _clips.has(eff_clip):
+		current_clip = eff_clip
+	var fc: int = 8
+	var fps: float = 12.0
+	if _clips.has(eff_clip):
+		var cd: Dictionary = _clips[eff_clip]
+		fc = maxi(1, int(cd.get("count", 8)))
+		fps = maxf(0.1, float(cd.get("fps", 12.0)))
+	var clip_dur: float = float(fc) / maxf(0.1, fps)
+	var gait: RefCounted = get_distance_gait()
+	var gs: float = get_clip_ground_speed(eff_clip)
+	if gs > 0.0:
+		gait.set("ground_speed_vox_s", gs)
+		gait.set("stride_vox", maxf(1e-3, gs * clip_dur))
+	var res: Dictionary = gait.call("step", dist_moved_vox, dt, fc, fps)
+	_clip_time = float(res["clip_time"])
+	var bob_px: float = float(res["bob_px"])
+	var twist_r: float = float(res["twist_rad"])
+	if bool(res["moving"]):
+		set_pose_layer("gait", Vector2.ZERO, 1.0, twist_r, bob_px, 1.0, false, true)
+	else:
+		clear_pose_layer("gait")
+	_mark_dirty()
+	return res
+
+
+func step_walker(
+	dt: float,
+	body_xy: Vector2,
+	heading_rad: float,
+	vel_xy: Vector2,
+	height_fn: Callable = Callable(),
+	leg_count: int = 4
+) -> Dictionary:
+	var wk: RefCounted = get_walker_body(leg_count)
+	var res: Dictionary = wk.call("step", body_xy, heading_rad, vel_xy, dt, height_fn)
+	var p_rad: float = float(res["pitch_rad"])
+	var r_rad: float = float(res["roll_rad"])
+	var fwd := Vector2(cos(heading_rad), sin(heading_rad))
+	var rgt := Vector2(-fwd.y, fwd.x)
+	var tilt_w: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
+	set_pose_layer("walker", tilt_w * _effective_stack_h(), float(res["stomp_squash_z"]), 0.0, 0.0, 1.0, false, false)
+	var stomps: Array = res.get("stomp_events", [])
+	if enable_dust_fx and not stomps.is_empty():
+		emit_dust_puff(Vector2.ZERO, Color(0.72, 0.65, 0.52, 0.8), 2, 16.0, 0.28)
+	return res
+
+
+func step_fixed_wing(
+	dt: float,
+	vel_xy: Vector2,
+	yaw_rate_rad: float,
+	climb_rate_vox_s: float = 0.0,
+	alt_vox_override: float = NAN
+) -> Dictionary:
+	var fw: RefCounted = get_fixed_wing_body()
+	var res: Dictionary = fw.call("step", vel_xy, yaw_rate_rad, climb_rate_vox_s, dt)
+	var p_rad: float = float(res["pitch_rad"])
+	var r_rad: float = float(res["roll_rad"])
+	var h_ang: float = float(res["heading_rad"])
+	var fwd := Vector2(cos(h_ang), sin(h_ang))
+	var rgt := Vector2(-fwd.y, fwd.x)
+	var tilt_w: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
+	var layer_alt: float = alt_vox_override if is_finite(alt_vox_override) else 0.0
+	set_pose_layer("fixed_wing", tilt_w * _effective_stack_h(), clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0), 0.0, layer_alt, 1.0, false, false)
+	return res
+
+
+func step_rotor_blur(
+	dt: float,
+	target_rpm_norm: float,
+	radius_px: float = 16.0,
+	local_offset_px: Vector2 = Vector2.ZERO,
+	blade_count: int = 2
+) -> Dictionary:
+	var rb: RefCounted = get_rotor_blur_state()
+	var res: Dictionary = rb.call("step", target_rpm_norm, dt)
+	set_rotor_blur_visual(float(res["blur_alpha"]), float(res["angle_rad"]), radius_px, local_offset_px, blade_count)
+	return res
+
+
+func step_hover_float(
+	dt: float,
+	speed_vox_s: float = 0.0,
+	yaw_rate_rad: float = 0.0,
+	longitudinal_accel: float = 0.0,
+	heading_rad: float = 0.0
+) -> Dictionary:
+	var hf: RefCounted = get_hover_float_body()
+	var res: Dictionary = hf.call("step", dt, speed_vox_s, yaw_rate_rad, longitudinal_accel)
+	var p_rad: float = float(res["pitch_rad"])
+	var r_rad: float = float(res["roll_rad"])
+	var fwd := Vector2(cos(heading_rad), sin(heading_rad))
+	var rgt := Vector2(-fwd.y, fwd.x)
+	var tilt_w: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
+	set_pose_layer("hover_float", tilt_w * _effective_stack_h(), 1.0, 0.0, float(res["alt_offset_vox"]), 1.0, false, true)
+	return res
+
+
+func step_chain(
+	dt: float,
+	head_xy: Vector2,
+	head_yaw_rad: float,
+	air_force_xy: Vector2 = Vector2.ZERO,
+	topology: int = 0
+) -> Array[Dictionary]:
+	var cb: RefCounted = get_chain_body()
+	if int(cb.get("topology")) != topology:
+		cb.set("topology", topology)
+	return cb.call("step", head_xy, head_yaw_rad, dt, air_force_xy)
+
+
+func step_ballistic_hop(dt: float, height_fn: Callable = Callable()) -> Dictionary:
+	var bh: RefCounted = get_ballistic_hop_body()
+	var res: Dictionary = bh.call("step", dt, height_fn)
+	set_pose_layer("hop", Vector2.ZERO, float(res["squash_z"]), 0.0, float(res["alt_vox"]), float(res["xy_scale"]), false, false)
+	if bool(res["landed"]) and enable_dust_fx:
+		emit_dust_puff(Vector2.ZERO, Color(0.76, 0.67, 0.52, 0.85), 4, 24.0, 0.36)
+	return res
+
+
+func step_organic_wave(dt: float, speed_vox_s: float = 0.0) -> Dictionary:
+	var ow: RefCounted = get_organic_wave_body()
+	var res: Dictionary = ow.call("step", speed_vox_s, dt)
+	var amp: float = float(res["wave_amp_xy"])
+	deform_wave_amp_xy = Vector2(amp, amp * 0.35)
+	deform_wave_freq = float(res["wave_freq"])
+	deform_wave_phase = float(res["wave_phase"]) / TAU
+	set_pose_layer("organic", Vector2.ZERO, float(res["squash_z"]), 0.0, 0.0, float(res["xy_scale"]), false, false)
+	return res
+
+
+func step_orbit_path(dt: float, parent_xy: Vector2) -> Dictionary:
+	var op: RefCounted = get_orbit_path_body()
+	var res: Dictionary = op.call("step", parent_xy, dt)
+	set_pose_layer("orbit", Vector2.ZERO, 1.0, 0.0, float(res["alt_vox"]), 1.0, false, false)
+	return res
+
+
+func step_signal_beacon(
+	dt: float,
+	socket_id: String = "",
+	emit_fx: bool = false,
+	color: Color = Color(0.28, 0.90, 1.0, 1.0),
+	arc_radius_px: float = 22.0
+) -> Dictionary:
+	var sb: RefCounted = get_signal_beacon()
+	var res: Dictionary = sb.call("step", dt)
+	var origin_local_px := Vector2.ZERO
+	var found_sock: bool = false
+	if not socket_id.is_empty():
+		var sdict: Dictionary = get_socket_screen_pos(socket_id)
+		if not sdict.is_empty():
+			origin_local_px = (sdict["local_position"] as Vector2) / maxf(1.0, pixel_scale)
+			found_sock = true
+	if not found_sock:
+		var zb: Vector2i = _compute_static_z_bounds(_parts)
+		var pitch_rad_b: float = deg_to_rad(clampf(pitch_deg, 15.0, 80.0))
+		var sq_s_b: float = clampf(squash_stretch, 0.5, 1.8)
+		var native_eff_step_b: float = _resolve_world_dz_per_slice() * cos(pitch_rad_b) * restack_spacing * slice_spread * sq_s_b
+		var lift_art_b: float = get_standalone_altitude_lift_px() / maxf(1.0, pixel_scale)
+		origin_local_px = Vector2(0.0, -float(zb.y) * native_eff_step_b - lift_art_b)
+	res["origin_local_px"] = origin_local_px
+	if emit_fx:
+		var pulses: Array = res.get("pulses", [])
+		for p_v in pulses:
+			var pd: Dictionary = p_v as Dictionary
+			emit_signal_pulse(origin_local_px, float(pd.get("yaw_rad", 0.0)), arc_radius_px, color)
+	return res
+
+
+func trigger_hit_impact(
+	dir_xy: Vector2 = Vector2.RIGHT,
+	strength: float = 1.0,
+	duration_sec: float = 0.22
+) -> void:
+	var safe_dir: Vector2 = _safe_finite_vec2(dir_xy, Vector2.RIGHT)
+	var d_norm: Vector2 = safe_dir.normalized() if safe_dir.length_squared() > 1e-6 else Vector2.RIGHT
+	var s: float = maxf(0.0, _safe_finite_float(strength, 1.0))
+	var dur: float = maxf(0.05, _safe_finite_float(duration_sec, 0.22))
+	configure_deform_spring(220.0, 14.0)
+	trigger_deform_spring_impulse(Vector3(d_norm.x * 26.0 * s, d_norm.y * 26.0 * s, -2.4 * s))
+	slice_hit_ripple(d_norm, 3.2 * s, 20.0, dur)
+	if enable_dust_fx:
+		emit_dust_puff(-d_norm * 2.0, Color(0.78, 0.70, 0.56, 0.85), 4, 22.0 * minf(2.0, s), 0.32)
+	_mark_dirty()
 
 
 ## Load an exported `<asset>_sheet.json` spritesheet + PNGs into a `SpriteFrames`

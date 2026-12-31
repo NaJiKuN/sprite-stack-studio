@@ -21,7 +21,7 @@ import {
   triggerFire,
   buildOklabPaletteLut32,
   computeShadowThrowVector
-} from "/runtime/sprite_stack_runtime.js?v=281";
+} from "/runtime/sprite_stack_runtime.js?v=282";
 
 const TEAM_COLORS = {
   original: null,

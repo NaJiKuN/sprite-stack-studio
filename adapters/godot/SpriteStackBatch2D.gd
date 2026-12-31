@@ -757,10 +757,13 @@ func _process(_delta: float) -> void:
 		var vis: bool = unit.is_visible_in_tree() and in_view
 		var st_rid: RID = unit.get("_stack_root_rid")
 		if st_rid.is_valid():
+			var lift_px: float = 0.0
+			if unit.has_method("get_standalone_altitude_lift_px"):
+				lift_px = float(unit.call("get_standalone_altitude_lift_px"))
 			RenderingServer.canvas_item_set_visible(st_rid, vis)
 			RenderingServer.canvas_item_set_transform(
 				st_rid,
-				Transform2D(0.0, (unit.global_position - snapped_origin) / eff_scale)
+				Transform2D(0.0, (unit.global_position + Vector2(0.0, -lift_px) - snapped_origin) / eff_scale)
 			)
 			RenderingServer.canvas_item_set_modulate(
 				st_rid,

@@ -21,7 +21,7 @@ Covers:
    - Protected counts: 22 CLI subcommands, 20 `/api/v2/*` routes, 22 JS files (0 `three.js`),
      16 `skills/**/*.md`, 5 `SKILL.md <= 140` lines, `LLM_CONTRACT.md == 143 <= 144`,
      0 `res://` in `voxel_path_b/*.gd`, 0 SDK `class_name` annotations in `template_2d/*.gd`,
-     `voxelstack-shell-v281` cache in `frontend/sw.js` with 0 stale `v280`,
+     `voxelstack-shell-v282` cache in `frontend/sw.js` with 0 stale `v280`,
      and dynamic `VERSION == package.json["version"]` parity.
 
 Run:
@@ -482,7 +482,7 @@ class TestFoliageAirFieldContractsAndEcosystem(unittest.TestCase):
             )
 
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v281";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v282";', sw_text)
         self.assertNotIn("v280", sw_text)
         for fp in sorted(FRONTEND_DIR.rglob("*")):
             if fp.is_file() and fp.suffix in {".js", ".html", ".css", ".webmanifest"}:

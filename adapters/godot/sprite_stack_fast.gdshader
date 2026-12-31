@@ -125,6 +125,11 @@ uniform float deform_wave_freq = 1.0;
 uniform float deform_wave_phase = 0.0;
 uniform float deform_wave_anchor_z = 0.0;
 
+// v1.6.6 M2: Opt-in per-part gyro stabilization & standalone altitude lift (neutral defaults)
+uniform float part_deform_scale = 1.0;
+uniform vec2 part_deform_base_offset_xy = vec2(0.0);
+uniform float altitude_vox = 0.0;
+
 // v1.6.2 M1: Opt-in 2D surface aesthetics (default false -> 0 px diff)
 uniform bool curved_soft_ink = false;
 uniform float curved_soft_ink_strength = 0.55;
@@ -314,7 +319,8 @@ vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
 		float gauss = exp(-(dist * dist) / (safe_r * safe_r));
 		float center_damp = smoothstep(0.0, 2.0, dist);
 		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
-		float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+		float f_amp = clamp(rg.w, 0.0, 1.0);
+		float flutter = (f_amp > 1e-4) ? (1.0 + f_amp * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z)) : 1.0;
 		force += rad_dir * (strength * ge * gauss * center_damp * flutter);
 	}
 
@@ -346,7 +352,7 @@ vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
 vec2 undeform_unit_xy(vec2 unit_xy, float u, vec2 shear_xy) {
 	float aw = max(0.0, u - deform_wave_anchor_z) / max(1e-4, 1.0 - deform_wave_anchor_z);
 	vec2 wave_off = deform_wave_amp_xy * (aw * sin(TWO_PI * (deform_wave_freq * u - deform_wave_phase)));
-	vec2 q = unit_xy - shear_xy * u - wave_off;
+	vec2 q = unit_xy - part_deform_base_offset_xy - shear_xy * u - wave_off;
 	float th = -deform_twist_z * u;
 	float ct = cos(th);
 	float st = sin(th);
@@ -507,7 +513,7 @@ void fragment() {
 	bool eff_xray = is_multimesh_swarm ? ((flags_packed & 1) != 0) : terrain_xray_enabled;
 	bool eff_fow_exp = is_multimesh_swarm ? ((flags_packed & 2) != 0) : fow_visible_in_explored;
 	bool eff_flex_foliage = is_multimesh_swarm && ((flags_packed & 4) != 0);
-	vec2 eff_deform_shear = deform_shear_xy + (eff_flex_foliage ? v_swarm_bend_xy : vec2(0.0));
+	vec2 eff_deform_shear = deform_shear_xy * part_deform_scale + (eff_flex_foliage ? v_swarm_bend_xy : vec2(0.0));
 	float eff_deform_squash = clamp(deform_squash_z * (eff_flex_foliage ? v_swarm_squash_z : 1.0), 0.05, 3.0);
 	float cy_t = terrain_binding_enabled ? cos(terrain_cam_yaw_rad) : cy;
 	float sy_t = terrain_binding_enabled ? sin(terrain_cam_yaw_rad) : sy;
@@ -515,6 +521,7 @@ void fragment() {
 	bool has_deform = (
 		abs(eff_deform_squash - 1.0) > 1e-4
 		|| dot(eff_deform_shear, eff_deform_shear) > 1e-8
+		|| dot(part_deform_base_offset_xy, part_deform_base_offset_xy) > 1e-8
 		|| abs(deform_twist_z) > 1e-5
 		|| dot(deform_wave_amp_xy, deform_wave_amp_xy) > 1e-8
 	);
@@ -943,7 +950,8 @@ void fragment() {
 			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z_src);
 			vec2 rel;
 			if (shadow_only_pass) {
-				float z_phys = float(z_out) * z_phys_step;
+				float alt_sh = (!terrain_binding_enabled && !use_conforming_shadow && altitude_vox > 0.001) ? altitude_vox : 0.0;
+				float z_phys = float(z_out) * z_phys_step + alt_sh;
 				if (has_deform) {
 					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 					float sh_zx = z_phys * shadow_k.x;

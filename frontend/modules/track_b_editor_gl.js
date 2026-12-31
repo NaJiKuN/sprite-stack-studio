@@ -903,7 +903,10 @@ export function evalAirForceXY(state, wx, wy, timeSec = null, phaseSeed = 0.0) {
     const centerDamp = smoothstep(0.0, 2.0, dist);
     const rx = dist > 1e-4 ? dx / dist : 0.0;
     const ry = dist > 1e-4 ? dy / dist : 0.0;
-    const flutter = 1.0 + 0.22 * Math.sin(t * 34.0 + dist * 0.65 + ps * 12.5663706 + r.phaseOff);
+    const fAmp = isFiniteNum(r.flutterAmp) ? clamp(r.flutterAmp, 0.0, 1.0) : 0.22;
+    const flutter = fAmp > 1e-4
+      ? 1.0 + fAmp * Math.sin(t * 34.0 + dist * 0.65 + ps * 12.5663706 + r.phaseOff)
+      : 1.0;
     const mag = strength * ge * gauss * centerDamp * flutter;
     fx += rx * mag;
     fy += ry * mag;
@@ -2049,7 +2052,7 @@ export class TrackBEditorState {
     return ranked.slice(0, AIR_MAX_ROTORS).map((item) => item.src);
   }
 
-  registerRotorDownwashSource(id, worldXY, altVox, strength, radiusVox = 42.0, geHeightVox = 28.0) {
+  registerRotorDownwashSource(id, worldXY, altVox, strength, radiusVox = 42.0, geHeightVox = 28.0, flutterAmp = 0.22) {
     const cleanId = String(id ?? "").trim();
     if (!cleanId) return false;
     if (
@@ -2060,7 +2063,8 @@ export class TrackBEditorState {
       !isFiniteNum(altVox) ||
       !isFiniteNum(strength) ||
       !isFiniteNum(radiusVox) ||
-      !isFiniteNum(geHeightVox)
+      !isFiniteNum(geHeightVox) ||
+      !isFiniteNum(flutterAmp)
     ) {
       return false;
     }
@@ -2071,9 +2075,14 @@ export class TrackBEditorState {
       strength: Math.max(0.0, strength),
       radiusVox: Math.max(1.0, radiusVox),
       geHeightVox: Math.max(0.5, geHeightVox),
-      phaseOff: deterministicPhaseFromId(cleanId)
+      phaseOff: deterministicPhaseFromId(cleanId),
+      flutterAmp: clamp(flutterAmp, 0.0, 1.0)
     });
     return true;
+  }
+
+  registerBrushPartingSource(id, worldX, worldY, radiusVox = 10.0, strength = 2.4) {
+    return this.registerRotorDownwashSource(id, [worldX, worldY], 0.0, strength, radiusVox, 28.0, 0.0);
   }
 
   unregisterRotorDownwashSource(id) {
@@ -2958,7 +2967,8 @@ vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
     float gauss = exp(-(dist * dist) / (safe_r * safe_r));
     float center_damp = smoothstep(0.0, 2.0, dist);
     vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
-    float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+    float f_amp = clamp(rg.w, 0.0, 1.0);
+    float flutter = (f_amp > 1e-4) ? (1.0 + f_amp * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z)) : 1.0;
     force += rad_dir * (strength * ge * gauss * center_damp * flutter);
   }
 
@@ -4416,7 +4426,7 @@ export class TrackBEditorGL {
       this._rotorRadGePh[i * 4 + 0] = r.radiusVox;
       this._rotorRadGePh[i * 4 + 1] = r.geHeightVox;
       this._rotorRadGePh[i * 4 + 2] = r.phaseOff;
-      this._rotorRadGePh[i * 4 + 3] = 0.0;
+      this._rotorRadGePh[i * 4 + 3] = clamp(isFiniteNum(r.flutterAmp) ? r.flutterAmp : 0.22, 0.0, 1.0);
     }
     gl.uniform1i(u.u_rotor_count, rankedRotors.length);
     gl.uniform4fv(u.u_rotor_pos_alt_str, this._rotorPosAltStr);

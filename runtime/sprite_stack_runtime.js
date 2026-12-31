@@ -40,6 +40,23 @@
  *  - parsePaletteHexColors(colors)
  *  - buildOklabPaletteLut32(hexColors)
  *  - applyPaletteLut32Pixel(lut, r, g, b)
+ *  - drawRotorBlurDisc2D(ctx, cx, cy, radiusPx, blurAlpha, angleRad, opts)
+ *  - drawSignalArc2D(ctx, cx, cy, dirRad, radiusPx, arcSpreadRad, alpha, color)
+ *  - SecondOrderScalar, SecondOrderVec2, DistanceGait2D, TurretController2D,
+ *    RotorBlurState, ChainBody2D, BallisticHopBody2D, OrganicWave2D,
+ *    OrbitPath2D, Actuator2D, SignalBeacon2D
+ *
+ * MIT-Licensed Motion Algorithm Attributions (matching SpriteStackMotion2D.gd):
+ *  - Xerako/2DSecondOrderDynamics (t3ssel8r second-order spring dynamics & pole stability)
+ *  - loktar00/sprite-stack-animation (procedural stack motion & gait modulation)
+ *  - loktar00/sprite-stack-engine (sprite-stack heading/tilt basis conventions)
+ *  - n00begon/godot-2d-tank-tracks (differential track tread phase integration)
+ *  - vi4hu/godot-procedural-recoil (turret recoil impulse & settling)
+ *  - paperjack93/GodotNothkeBlur (smoothstep rotor blade blur alpha cross-fade)
+ *  - AryanRajMaurya/fighter-fly (coordinated banking roll & climb pitch)
+ *  - bzdghf/godot-spider (distance-triggered multi-leg procedural stepping & body counter-tilt)
+ *  - GDQuest/godot-visual-effects (squash/stretch volume preservation & anticipation staging)
+ *  - Clean 2D port of VoxelStack Studio's frozen ChassisSpringODE.gd
  */
 
 // ---------------------------------------------------------------------------
@@ -851,7 +868,14 @@ export function normalizeMotionSpec(motion, legacyMotionType = "static") {
     return { ...base };
   }
   const modeRaw = String(motion.mode ?? base.mode).trim().toLowerCase();
-  const mode = modeRaw === "static" || modeRaw === "spin" || modeRaw === "sweep" ? modeRaw : base.mode;
+  const mode =
+    modeRaw === "static" ||
+    modeRaw === "spin" ||
+    modeRaw === "sweep" ||
+    modeRaw === "scan_pause" ||
+    modeRaw === "piston"
+      ? modeRaw
+      : base.mode;
   const axisRaw = String(motion.axis ?? base.axis).trim().toLowerCase();
   const axis = axisRaw === "z" || axisRaw === "x" || axisRaw === "y" ? axisRaw : base.axis;
   const dirNum = Number(motion.direction ?? base.direction);
@@ -864,7 +888,23 @@ export function normalizeMotionSpec(motion, legacyMotionType = "static") {
   const frame_count = Number.isFinite(fcNum) ? Math.max(1, Math.round(fcNum)) : base.frame_count;
   const symNum = Number(motion.symmetry_period ?? base.symmetry_period);
   const symmetry_period = symNum === 90 || symNum === 180 || symNum === 360 ? symNum : 360;
-  return { mode, axis, direction, speed_deg_s, sweep_deg, frame_count, symmetry_period };
+  const out = { mode, axis, direction, speed_deg_s, sweep_deg, frame_count, symmetry_period };
+  if (mode === "scan_pause") {
+    const rawPause = motion.pause_sec;
+    const pNum =
+      rawPause === undefined || rawPause === null || rawPause === "" || typeof rawPause === "boolean"
+        ? 0.6
+        : Number(rawPause);
+    out.pause_sec = Number.isFinite(pNum) ? Math.max(0.0, Math.min(30.0, pNum)) : 0.6;
+  } else if (mode === "piston") {
+    const rawStroke = motion.stroke_px;
+    const sNum =
+      rawStroke === undefined || rawStroke === null || rawStroke === "" || typeof rawStroke === "boolean"
+        ? 4.0
+        : Number(rawStroke);
+    out.stroke_px = Number.isFinite(sNum) ? Math.max(0.0, Math.min(64.0, sNum)) : 4.0;
+  }
+  return out;
 }
 
 function computeFrameIdxFromDeg(angleDeg, symmetryPeriod, frameCount) {
@@ -925,6 +965,56 @@ export function evaluatePartMotion(part, opts = {}) {
     const sweepRad = (sweepDeg * Math.PI) / 180;
     const omega = speedRad / Math.max(0.15, sweepRad);
 
+    if (motion.mode === "piston") {
+      const rawStroke = motion.stroke_px;
+      const strokeNum = rawStroke === undefined || rawStroke === null || rawStroke === "" || typeof rawStroke === "boolean" ? 4.0 : Number(rawStroke);
+      const strokePx = Number.isFinite(strokeNum) ? Math.max(0.0, Math.min(64.0, strokeNum)) : 4.0;
+      const zOffsetPx = autoAnim ? dir * Math.sin(t * speedRad) * strokePx : 0.0;
+      return {
+        yawRad: 0,
+        frameIdx: 0,
+        xyAxis: isXY ? motion.axis : null,
+        xyAngleRad: 0,
+        zOffsetPx,
+      };
+    }
+
+    if (motion.mode === "scan_pause") {
+      let spDeg = manualDeg;
+      if (autoAnim) {
+        const halfSw = Math.abs(sweepDeg);
+        const swDur = Math.max(0.05, (2.0 * halfSw) / Math.max(1.0, Math.abs(speedDegS)));
+        const rawPause = motion.pause_sec;
+        const pauseNum = rawPause === undefined || rawPause === null || rawPause === "" || typeof rawPause === "boolean" ? 0.6 : Number(rawPause);
+        const pauseDur = Number.isFinite(pauseNum) ? Math.max(0.0, Math.min(30.0, pauseNum)) : 0.6;
+        const halfCyc = swDur + pauseDur;
+        const fullCyc = Math.max(0.05, 2.0 * halfCyc);
+        const tc = _motionFposmod(t, fullCyc);
+        let localSw = 0.0;
+        if (tc < swDur) {
+          const e = 0.5 - 0.5 * Math.cos(Math.PI * (tc / swDur));
+          localSw = -halfSw + 2.0 * halfSw * e;
+        } else if (tc < halfCyc) {
+          localSw = halfSw;
+        } else if (tc < halfCyc + swDur) {
+          const e = 0.5 - 0.5 * Math.cos(Math.PI * ((tc - halfCyc) / swDur));
+          localSw = halfSw - 2.0 * halfSw * e;
+        } else {
+          localSw = -halfSw;
+        }
+        spDeg = manualDeg + dir * localSw;
+      }
+      if (isXY) {
+        return {
+          yawRad: 0,
+          frameIdx: computeFrameIdxFromDeg(spDeg, motion.symmetry_period, frameCount),
+          xyAxis: motion.axis,
+          xyAngleRad: quantizeXYAngleRad(spDeg, motion.symmetry_period, frameCount),
+        };
+      }
+      return { yawRad: (spDeg * Math.PI) / 180, frameIdx: 0, xyAxis: null, xyAngleRad: 0 };
+    }
+
     if (isXY) {
       let angleDeg = manualDeg;
       if (motion.mode === "spin") {
@@ -953,6 +1043,9 @@ export function evaluatePartMotion(part, opts = {}) {
   const mt = String(part?.motionType || part?.motion_type || "static").toLowerCase();
   if (motion.mode === "static" && mt === "static") {
     return { yawRad: 0, frameIdx: 0, xyAxis: isXY ? motion.axis : null, xyAngleRad: 0 };
+  }
+  if (motion.mode === "piston") {
+    return { yawRad: 0, frameIdx: 0, xyAxis: isXY ? motion.axis : null, xyAngleRad: 0, zOffsetPx: 0 };
   }
   let fallbackRad = 0;
   if (mt === "rotor") fallbackRad = Number(opts.rotorAngle) || 0;
@@ -1149,6 +1242,11 @@ export function resolvePartHierarchyTransforms(
       (loc && loc.yawDeg !== undefined ? Number(loc.yawDeg) || 0 : 0);
     const baseYawRad = (baseYawDeg * Math.PI) / 180;
     const evalRes = evalMotionFn(part) || { yawRad: 0, frameIdx: 0, xyAxis: null, xyAngleRad: 0 };
+    const pistonZOff =
+      typeof evalRes.zOffsetPx === "number" && Number.isFinite(evalRes.zOffsetPx)
+        ? evalRes.zOffsetPx
+        : 0;
+    const finalZOffset = effZOffset + pistonZOff;
     const motionYawRad = Number(evalRes.yawRad) || 0;
     const localYaw = baseYawRad + motionYawRad;
     const worldYaw = pYaw + localYaw;
@@ -1170,7 +1268,7 @@ export function resolvePartHierarchyTransforms(
       worldYaw,
       anchorWorldX,
       anchorWorldY,
-      effZOffset,
+      effZOffset: finalZOffset,
       frameIdx: Number(evalRes.frameIdx) || 0,
       slicesPerFrame,
       xyAxis: evalRes.xyAxis || null,
@@ -4360,4 +4458,1198 @@ export class SpriteStackRenderer {
   triggerFire(asset, unitState, opts = {}) {
     return triggerFire(asset, unitState, { ...this.defaults, ...opts });
   }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Universal 2D Motion Controllers & Pixel-Snapped FX Helpers (v1.6.6)
+//    Pure-JS parity mirror of adapters/godot/SpriteStackMotion2D.gd
+// ---------------------------------------------------------------------------
+
+const MOTION_TAU = Math.PI * 2.0;
+const MOTION_MAX_SUBSTEP = 0.02;
+const MOTION_MAX_DT = 0.25;
+
+function _motionSafeF(v, fallback = 0.0) {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function _motionSafeDt(dt) {
+  if (typeof dt !== "number" || !Number.isFinite(dt) || dt <= 0.0) return 0.0;
+  return dt > MOTION_MAX_DT ? MOTION_MAX_DT : dt;
+}
+
+function _motionSafeVec2(v, fbX = 0.0, fbY = 0.0) {
+  if (Array.isArray(v)) {
+    return { x: _motionSafeF(v[0], fbX), y: _motionSafeF(v[1], fbY) };
+  }
+  if (v && typeof v === "object") {
+    return { x: _motionSafeF(v.x, fbX), y: _motionSafeF(v.y, fbY) };
+  }
+  return { x: fbX, y: fbY };
+}
+
+function _motionSafeVec3(v, fbX = 0.0, fbY = 0.0, fbZ = 0.0) {
+  if (Array.isArray(v)) {
+    return {
+      x: _motionSafeF(v[0], fbX),
+      y: _motionSafeF(v[1], fbY),
+      z: _motionSafeF(v[2], fbZ),
+    };
+  }
+  if (v && typeof v === "object") {
+    return {
+      x: _motionSafeF(v.x, fbX),
+      y: _motionSafeF(v.y, fbY),
+      z: _motionSafeF(v.z, fbZ),
+    };
+  }
+  return { x: fbX, y: fbY, z: fbZ };
+}
+
+function _motionClamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function _motionLerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function _motionFposmod(x, m) {
+  const sm = Math.max(1e-9, m);
+  const r = x % sm;
+  return r < 0 ? r + sm : r;
+}
+
+function _motionWrapPi(rad) {
+  if (typeof rad !== "number" || !Number.isFinite(rad)) return 0.0;
+  return _motionFposmod(rad + Math.PI, MOTION_TAU) - Math.PI;
+}
+
+function _motionDegToRad(deg) {
+  return (deg * Math.PI) / 180.0;
+}
+
+function _motionSmoothstep(edge0, edge1, x) {
+  const sx = _motionSafeF(x, 0.0);
+  if (edge1 <= edge0 + 1e-6) return sx >= edge1 ? 1.0 : 0.0;
+  const t = _motionClamp((sx - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+function _motionMoveToward(cur, tgt, maxDelta) {
+  if (Math.abs(tgt - cur) <= maxDelta) return tgt;
+  return cur + Math.sign(tgt - cur) * maxDelta;
+}
+
+function _motionEvalHeight(heightFn, x, y, fallback = 0.0) {
+  if (typeof heightFn !== "function") return fallback;
+  const v = heightFn(x, y);
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+/**
+ * t3ssel8r pole-matched 1D second-order spring dynamics with substepping (h <= 0.02s).
+ */
+export class SecondOrderScalar {
+  constructor(f = 2.5, z = 0.65, r = 0.0, initial = 0.0) {
+    this.f = 2.5;
+    this.z = 0.65;
+    this.r = 0.0;
+    this.k1 = 0.0;
+    this.k2 = 0.0;
+    this.k3 = 0.0;
+    this.xp = 0.0;
+    this.y = 0.0;
+    this.yd = 0.0;
+    this.setParams(f, z, r);
+    this.reset(initial);
+  }
+
+  setParams(f, z, r) {
+    this.f = Math.max(1e-4, _motionSafeF(f, 2.5));
+    this.z = Math.max(0.0, _motionSafeF(z, 0.65));
+    this.r = _motionSafeF(r, 0.0);
+    const w = MOTION_TAU * this.f;
+    this.k1 = this.z / (Math.PI * this.f);
+    this.k2 = 1.0 / (w * w);
+    this.k3 = (this.r * this.z) / w;
+  }
+
+  reset(val = 0.0) {
+    const sv = _motionSafeF(val, 0.0);
+    this.xp = sv;
+    this.y = sv;
+    this.yd = 0.0;
+  }
+
+  step(target, dt, targetVelOpt = NaN) {
+    const safeTarget = _motionSafeF(target, _motionSafeF(this.xp, 0.0));
+    if (!Number.isFinite(this.y)) this.y = safeTarget;
+    if (!Number.isFinite(this.yd)) this.yd = 0.0;
+    if (!Number.isFinite(this.xp)) this.xp = safeTarget;
+
+    const safeDt = _motionSafeDt(dt);
+    if (safeDt <= 1e-9) return this.y;
+
+    const xd =
+      typeof targetVelOpt === "number" && Number.isFinite(targetVelOpt)
+        ? targetVelOpt
+        : (safeTarget - this.xp) / safeDt;
+    this.xp = safeTarget;
+
+    const steps = Math.max(1, Math.ceil(safeDt / MOTION_MAX_SUBSTEP));
+    const h = safeDt / steps;
+    const k2Stable = Math.max(this.k2, h * h * 0.5 + h * this.k1 * 0.5, h * this.k1);
+    for (let i = 0; i < steps; i++) {
+      this.y = this.y + h * this.yd;
+      this.yd = this.yd + (h * (safeTarget + this.k3 * xd - this.y - this.k1 * this.yd)) / k2Stable;
+      if (!Number.isFinite(this.y) || !Number.isFinite(this.yd)) {
+        this.y = safeTarget;
+        this.yd = 0.0;
+        break;
+      }
+    }
+    return this.y;
+  }
+}
+
+/**
+ * t3ssel8r pole-matched 2D second-order spring dynamics with substepping (h <= 0.02s).
+ */
+export class SecondOrderVec2 {
+  constructor(f = 2.5, z = 0.65, r = 0.0, initial = { x: 0.0, y: 0.0 }) {
+    this.f = 2.5;
+    this.z = 0.65;
+    this.r = 0.0;
+    this.k1 = 0.0;
+    this.k2 = 0.0;
+    this.k3 = 0.0;
+    this.xp = { x: 0.0, y: 0.0 };
+    this.y = { x: 0.0, y: 0.0 };
+    this.yd = { x: 0.0, y: 0.0 };
+    this.setParams(f, z, r);
+    this.reset(initial);
+  }
+
+  setParams(f, z, r) {
+    this.f = Math.max(1e-4, _motionSafeF(f, 2.5));
+    this.z = Math.max(0.0, _motionSafeF(z, 0.65));
+    this.r = _motionSafeF(r, 0.0);
+    const w = MOTION_TAU * this.f;
+    this.k1 = this.z / (Math.PI * this.f);
+    this.k2 = 1.0 / (w * w);
+    this.k3 = (this.r * this.z) / w;
+  }
+
+  reset(val = { x: 0.0, y: 0.0 }) {
+    const sv = _motionSafeVec2(val, 0.0, 0.0);
+    this.xp = { x: sv.x, y: sv.y };
+    this.y = { x: sv.x, y: sv.y };
+    this.yd = { x: 0.0, y: 0.0 };
+  }
+
+  step(target, dt, targetVelOpt = null) {
+    const fbX = _motionSafeF(this.xp?.x, 0.0);
+    const fbY = _motionSafeF(this.xp?.y, 0.0);
+    const safeTarget = _motionSafeVec2(target, fbX, fbY);
+    if (!Number.isFinite(this.y.x) || !Number.isFinite(this.y.y)) {
+      this.y.x = safeTarget.x;
+      this.y.y = safeTarget.y;
+    }
+    if (!Number.isFinite(this.yd.x) || !Number.isFinite(this.yd.y)) {
+      this.yd.x = 0.0;
+      this.yd.y = 0.0;
+    }
+    if (!Number.isFinite(this.xp.x) || !Number.isFinite(this.xp.y)) {
+      this.xp.x = safeTarget.x;
+      this.xp.y = safeTarget.y;
+    }
+
+    const safeDt = _motionSafeDt(dt);
+    if (safeDt <= 1e-9) return { x: this.y.x, y: this.y.y };
+
+    let xdX;
+    let xdY;
+    if (
+      targetVelOpt !== null &&
+      targetVelOpt !== undefined &&
+      ((Array.isArray(targetVelOpt) &&
+        typeof targetVelOpt[0] === "number" &&
+        Number.isFinite(targetVelOpt[0]) &&
+        typeof targetVelOpt[1] === "number" &&
+        Number.isFinite(targetVelOpt[1])) ||
+        (typeof targetVelOpt === "object" &&
+          typeof targetVelOpt.x === "number" &&
+          Number.isFinite(targetVelOpt.x) &&
+          typeof targetVelOpt.y === "number" &&
+          Number.isFinite(targetVelOpt.y)))
+    ) {
+      const sv = _motionSafeVec2(targetVelOpt, 0.0, 0.0);
+      xdX = sv.x;
+      xdY = sv.y;
+    } else {
+      xdX = (safeTarget.x - this.xp.x) / safeDt;
+      xdY = (safeTarget.y - this.xp.y) / safeDt;
+    }
+    this.xp.x = safeTarget.x;
+    this.xp.y = safeTarget.y;
+
+    const steps = Math.max(1, Math.ceil(safeDt / MOTION_MAX_SUBSTEP));
+    const h = safeDt / steps;
+    const k2Stable = Math.max(this.k2, h * h * 0.5 + h * this.k1 * 0.5, h * this.k1);
+    for (let i = 0; i < steps; i++) {
+      this.y.x += h * this.yd.x;
+      this.y.y += h * this.yd.y;
+      this.yd.x += (h * (safeTarget.x + this.k3 * xdX - this.y.x - this.k1 * this.yd.x)) / k2Stable;
+      this.yd.y += (h * (safeTarget.y + this.k3 * xdY - this.y.y - this.k1 * this.yd.y)) / k2Stable;
+      if (
+        !Number.isFinite(this.y.x) ||
+        !Number.isFinite(this.y.y) ||
+        !Number.isFinite(this.yd.x) ||
+        !Number.isFinite(this.yd.y)
+      ) {
+        this.y.x = safeTarget.x;
+        this.y.y = safeTarget.y;
+        this.yd.x = 0.0;
+        this.yd.y = 0.0;
+        break;
+      }
+    }
+    return { x: this.y.x, y: this.y.y };
+  }
+}
+
+/**
+ * Zero-slip stride-locked bipedal/infantry gait driver.
+ */
+export class DistanceGait2D {
+  constructor(opts = {}) {
+    this.strideVox = _motionSafeF(opts.strideVox, 18.0);
+    this.groundSpeedVoxS = _motionSafeF(opts.groundSpeedVoxS, 18.0);
+    this.stopSpeedEps = _motionSafeF(opts.stopSpeedEps, 0.5);
+    this.bobAmpPx = _motionSafeF(opts.bobAmpPx, 1.2);
+    this.shoulderTwistRad = _motionSafeF(opts.shoulderTwistRad, 0.14);
+    this.reset();
+  }
+
+  reset() {
+    this.phase = 0.0;
+    this.clipTime = 0.0;
+    this.bobPx = 0.0;
+    this.twistRad = 0.0;
+    this.moving = false;
+    this.speedVoxS = 0.0;
+  }
+
+  step(distMovedVox, dt, clipFrameCount = 8, clipFps = 12.0) {
+    const safeDist = Math.max(0.0, _motionSafeF(distMovedVox, 0.0));
+    const safeDt = _motionSafeDt(dt);
+    const effStride = Math.max(1e-3, _motionSafeF(this.strideVox, 18.0));
+    const effGround = Math.max(1e-3, _motionSafeF(this.groundSpeedVoxS, 18.0));
+    const eps = Math.max(0.0, _motionSafeF(this.stopSpeedEps, 0.5));
+
+    this.speedVoxS = safeDt > 1e-6 ? safeDist / safeDt : 0.0;
+    if (safeDist > 1e-4 && (safeDt <= 1e-6 || this.speedVoxS >= eps)) {
+      this.moving = true;
+      this.phase = _motionFposmod(this.phase + safeDist / effStride, 1.0);
+      const fc = Math.max(1, Math.round(_motionSafeF(clipFrameCount, 8)));
+      const clipDur = fc / Math.max(1e-3, _motionSafeF(clipFps, 12.0));
+      this.clipTime = this.phase * clipDur;
+      this.bobPx = Math.abs(Math.sin(this.phase * MOTION_TAU)) * _motionSafeF(this.bobAmpPx, 1.2);
+      this.twistRad = Math.sin(this.phase * MOTION_TAU) * _motionSafeF(this.shoulderTwistRad, 0.14);
+    } else {
+      this.moving = false;
+      this.phase = 0.0;
+      this.clipTime = 0.0;
+      this.bobPx = 0.0;
+      this.twistRad = 0.0;
+    }
+
+    return {
+      phase: this.phase,
+      clipTime: this.clipTime,
+      bobPx: this.bobPx,
+      twistRad: this.twistRad,
+      moving: this.moving,
+      speedVoxS: this.speedVoxS,
+      speedRatio: this.speedVoxS / effGround,
+    };
+  }
+}
+
+/**
+ * Unwrapped continuous-radian turret slew/arc/settle controller (zero +/-180 whip).
+ */
+export class TurretController2D {
+  constructor(opts = {}) {
+    this.maxSlewDegS = _motionSafeF(opts.maxSlewDegS, 110.0);
+    this.arcLimited = Boolean(opts.arcLimited);
+    this.arcMinDeg = _motionSafeF(opts.arcMinDeg, -60.0);
+    this.arcMaxDeg = _motionSafeF(opts.arcMaxDeg, 60.0);
+    this.settleFreq = _motionSafeF(opts.settleFreq, 4.2);
+    this.settleDamp = _motionSafeF(opts.settleDamp, 0.58);
+    this.settleResp = _motionSafeF(opts.settleResp, 0.0);
+
+    this.cmdRelYaw = 0.0;
+    this.relYawRad = 0.0;
+    this.worldYawRad = 0.0;
+    this._lastDesiredRel = 0.0;
+    this._spring = new SecondOrderScalar(this.settleFreq, this.settleDamp, this.settleResp, 0.0);
+  }
+
+  reset(newRelYawRad = 0.0, hullYawRad = 0.0) {
+    const sr = _motionSafeF(newRelYawRad, 0.0);
+    const sh = _motionSafeF(hullYawRad, 0.0);
+    this.cmdRelYaw = sr;
+    this.relYawRad = sr;
+    this.worldYawRad = sh + sr;
+    this._lastDesiredRel = sr;
+    this._spring.setParams(this.settleFreq, this.settleDamp, this.settleResp);
+    this._spring.reset(sr);
+  }
+
+  step(targetWorldYawRad, hullYawRad, dt) {
+    const safeTarget = _motionSafeF(targetWorldYawRad, 0.0);
+    const safeHull = _motionSafeF(hullYawRad, 0.0);
+    const safeDt = _motionSafeDt(dt);
+
+    this._spring.setParams(this.settleFreq, this.settleDamp, this.settleResp);
+    const rawRel = _motionWrapPi(safeTarget - safeHull);
+    let delta;
+    if (this.arcLimited) {
+      const lo = _motionDegToRad(Math.min(_motionSafeF(this.arcMinDeg, -60.0), _motionSafeF(this.arcMaxDeg, 60.0)));
+      const hi = _motionDegToRad(Math.max(_motionSafeF(this.arcMinDeg, -60.0), _motionSafeF(this.arcMaxDeg, 60.0)));
+      const desiredRel = _motionClamp(rawRel, lo, hi);
+      this._lastDesiredRel = desiredRel;
+      delta = desiredRel - this.cmdRelYaw;
+    } else {
+      this._lastDesiredRel = rawRel;
+      delta = _motionWrapPi(rawRel - this.cmdRelYaw);
+    }
+
+    const maxStep = _motionDegToRad(Math.max(0.0, _motionSafeF(this.maxSlewDegS, 110.0))) * safeDt;
+    this.cmdRelYaw += _motionClamp(delta, -maxStep, maxStep);
+    this.relYawRad = this._spring.step(this.cmdRelYaw, safeDt);
+    this.worldYawRad = safeHull + this.relYawRad;
+    return this.relYawRad;
+  }
+
+  isOnTarget(tolDeg = 2.5) {
+    const tolRad = _motionDegToRad(Math.max(0.0, _motionSafeF(tolDeg, 2.5)));
+    if (this.arcLimited) {
+      return Math.abs(this._lastDesiredRel - this.relYawRad) <= tolRad;
+    }
+    return Math.abs(_motionWrapPi(this._lastDesiredRel - this.relYawRad)) <= tolRad;
+  }
+}
+
+/**
+ * Smooth RPM spin-up/down and Nothke blade-blur smoothstep cross-fade state.
+ */
+export class RotorBlurState {
+  constructor(opts = {}) {
+    this.spinUpRate = _motionSafeF(opts.spinUpRate, 1.2);
+    this.spinDownRate = _motionSafeF(opts.spinDownRate, 0.55);
+    this.maxOmegaRadS = _motionSafeF(opts.maxOmegaRadS, 42.0);
+    this.blurStartRpm = _motionSafeF(opts.blurStartRpm, 0.30);
+    this.blurFullRpm = _motionSafeF(opts.blurFullRpm, 0.80);
+    this.reset(0.0);
+  }
+
+  reset(initialRpmNorm = 0.0) {
+    this.rpmNorm = _motionClamp(_motionSafeF(initialRpmNorm, 0.0), 0.0, 1.0);
+    this.angleRad = 0.0;
+    this.blurAlpha = _motionSmoothstep(this.blurStartRpm, this.blurFullRpm, this.rpmNorm);
+    this.solidBladeAlpha = 1.0 - this.blurAlpha * 0.85;
+  }
+
+  step(targetRpmNorm, dt) {
+    const tgt = _motionClamp(_motionSafeF(targetRpmNorm, 0.0), 0.0, 1.0);
+    const safeDt = _motionSafeDt(dt);
+    const rate = Math.max(0.0, _motionSafeF(tgt >= this.rpmNorm ? this.spinUpRate : this.spinDownRate, 1.0));
+    this.rpmNorm = _motionMoveToward(this.rpmNorm, tgt, rate * safeDt);
+    this.angleRad = _motionFposmod(
+      this.angleRad + this.rpmNorm * _motionSafeF(this.maxOmegaRadS, 42.0) * safeDt,
+      MOTION_TAU
+    );
+    this.blurAlpha = _motionSmoothstep(this.blurStartRpm, this.blurFullRpm, this.rpmNorm);
+    this.solidBladeAlpha = 1.0 - this.blurAlpha * 0.85;
+    return {
+      rpmNorm: this.rpmNorm,
+      angleRad: this.angleRad,
+      blurAlpha: this.blurAlpha,
+      solidBladeAlpha: this.solidBladeAlpha,
+    };
+  }
+}
+
+/**
+ * Dual-topology articulated chain:
+ *  - TOPOLOGY_TRAILING (0): follow-the-leader with maxTurnRad & reverse anti-flip (dot < -0.95)
+ *  - TOPOLOGY_TETHERED (1): PBD Verlet (2-4 iters) + airForceXY wind + pinTail (dt==0 strictly frozen)
+ */
+export class ChainBody2D {
+  static TOPOLOGY_TRAILING = 0;
+  static TOPOLOGY_TETHERED = 1;
+
+  constructor(segmentLengths = [10.0, 10.0, 10.0], topology = ChainBody2D.TOPOLOGY_TRAILING, opts = {}) {
+    this.topology = topology === ChainBody2D.TOPOLOGY_TETHERED ? ChainBody2D.TOPOLOGY_TETHERED : ChainBody2D.TOPOLOGY_TRAILING;
+    this.maxTurnRad = _motionSafeF(opts.maxTurnRad, 0.85);
+    this.constraintIters = Math.max(1, Math.min(8, Math.round(_motionSafeF(opts.constraintIters, 3))));
+    this.damping = _motionSafeF(opts.damping, 0.96);
+    this.pinTail = Boolean(opts.pinTail);
+    this.tailPosXY = _motionSafeVec2(opts.tailPosXY, 0.0, 0.0);
+
+    const srcLens = Array.isArray(segmentLengths) && segmentLengths.length > 0 ? segmentLengths : [10.0, 10.0, 10.0];
+    this.segmentLengths = srcLens.map((len) => Math.max(0.5, _motionSafeF(len, 10.0)));
+    this.positions = [];
+    this.prevPositions = [];
+    this.yaws = [];
+    this._initialized = false;
+    this.reset({ x: 0.0, y: 0.0 }, 0.0);
+  }
+
+  reset(headXY = { x: 0.0, y: 0.0 }, headYawRad = 0.0) {
+    const sh = _motionSafeVec2(headXY, 0.0, 0.0);
+    const sy = _motionSafeF(headYawRad, 0.0);
+    const fwdX = Math.cos(sy);
+    const fwdY = Math.sin(sy);
+    const nodeCount = this.segmentLengths.length + 1;
+    this.positions = new Array(nodeCount);
+    this.prevPositions = new Array(nodeCount);
+    this.yaws = new Array(nodeCount);
+    this.positions[0] = { x: sh.x, y: sh.y };
+    this.prevPositions[0] = { x: sh.x, y: sh.y };
+    this.yaws[0] = sy;
+
+    if (this.topology === ChainBody2D.TOPOLOGY_TETHERED && this.pinTail && nodeCount > 1) {
+      const st = _motionSafeVec2(this.tailPosXY, 0.0, 0.0);
+      for (let i = 1; i < nodeCount; i++) {
+        const t = i / (nodeCount - 1);
+        const px = _motionLerp(sh.x, st.x, t);
+        const py = _motionLerp(sh.y, st.y, t);
+        this.positions[i] = { x: px, y: py };
+        this.prevPositions[i] = { x: px, y: py };
+        const dx = this.positions[i - 1].x - px;
+        const dy = this.positions[i - 1].y - py;
+        this.yaws[i] = dx * dx + dy * dy > 1e-8 ? Math.atan2(dy, dx) : sy;
+      }
+    } else {
+      let cx = sh.x;
+      let cy = sh.y;
+      for (let i = 1; i < nodeCount; i++) {
+        const segLen = Math.max(0.5, this.segmentLengths[i - 1]);
+        cx -= fwdX * segLen;
+        cy -= fwdY * segLen;
+        this.positions[i] = { x: cx, y: cy };
+        this.prevPositions[i] = { x: cx, y: cy };
+        this.yaws[i] = sy;
+      }
+    }
+    this._initialized = true;
+  }
+
+  step(headXY, headYawRad, dt, airForceXY = { x: 0.0, y: 0.0 }) {
+    const sh = _motionSafeVec2(headXY, 0.0, 0.0);
+    const sy = _motionSafeF(headYawRad, 0.0);
+    const safeDt = _motionSafeDt(dt);
+    const safeAir = _motionSafeVec2(airForceXY, 0.0, 0.0);
+    const nodeCount = this.segmentLengths.length + 1;
+    if (!this._initialized || this.positions.length !== nodeCount) {
+      this.reset(sh, sy);
+    }
+
+    if (this.topology === ChainBody2D.TOPOLOGY_TRAILING) {
+      const effMaxTurn = _motionClamp(_motionSafeF(this.maxTurnRad, 0.85), 0.05, Math.PI * 0.92);
+      this.positions[0].x = sh.x;
+      this.positions[0].y = sh.y;
+      this.prevPositions[0].x = sh.x;
+      this.prevPositions[0].y = sh.y;
+      this.yaws[0] = sy;
+
+      for (let i = 1; i < nodeCount; i++) {
+        const segLen = Math.max(0.5, this.segmentLengths[i - 1]);
+        const prevYaw = this.yaws[i - 1];
+        const prevDirX = Math.cos(prevYaw);
+        const prevDirY = Math.sin(prevYaw);
+        const toX = this.positions[i - 1].x - this.positions[i].x;
+        const toY = this.positions[i - 1].y - this.positions[i].y;
+        const lenSq = toX * toX + toY * toY;
+        let segDirX;
+        let segDirY;
+        if (lenSq < 1e-8) {
+          segDirX = prevDirX;
+          segDirY = prevDirY;
+        } else {
+          const invLen = 1.0 / Math.sqrt(lenSq);
+          segDirX = toX * invLen;
+          segDirY = toY * invLen;
+          const dot = segDirX * prevDirX + segDirY * prevDirY;
+          if (dot < -0.95) {
+            const perpX = -prevDirY;
+            const perpY = prevDirX;
+            const side = segDirX * perpX + segDirY * perpY >= 0.0 ? 1.0 : -1.0;
+            const rx = prevDirX * Math.cos(effMaxTurn) + perpX * side * Math.sin(effMaxTurn);
+            const ry = prevDirY * Math.cos(effMaxTurn) + perpY * side * Math.sin(effMaxTurn);
+            const rLen = Math.hypot(rx, ry) || 1.0;
+            segDirX = rx / rLen;
+            segDirY = ry / rLen;
+          } else {
+            const angDiff = _motionWrapPi(Math.atan2(segDirY, segDirX) - prevYaw);
+            if (Math.abs(angDiff) > effMaxTurn) {
+              const clampedAng = prevYaw + _motionClamp(angDiff, -effMaxTurn, effMaxTurn);
+              segDirX = Math.cos(clampedAng);
+              segDirY = Math.sin(clampedAng);
+            }
+          }
+        }
+        const nx = this.positions[i - 1].x - segDirX * segLen;
+        const ny = this.positions[i - 1].y - segDirY * segLen;
+        this.positions[i].x = nx;
+        this.positions[i].y = ny;
+        this.prevPositions[i].x = nx;
+        this.prevPositions[i].y = ny;
+        this.yaws[i] = Math.atan2(segDirY, segDirX);
+      }
+    } else {
+      const lastIdx = nodeCount - 1;
+      if (safeDt > 0.0) {
+        const damp = _motionClamp(_motionSafeF(this.damping, 0.96), 0.0, 1.0);
+        const dt2 = safeDt * safeDt;
+        const st = _motionSafeVec2(this.tailPosXY, 0.0, 0.0);
+
+        this.positions[0].x = sh.x;
+        this.positions[0].y = sh.y;
+        this.prevPositions[0].x = sh.x;
+        this.prevPositions[0].y = sh.y;
+        if (this.pinTail && lastIdx >= 1) {
+          this.positions[lastIdx].x = st.x;
+          this.positions[lastIdx].y = st.y;
+          this.prevPositions[lastIdx].x = st.x;
+          this.prevPositions[lastIdx].y = st.y;
+        }
+
+        for (let i = 1; i < nodeCount; i++) {
+          if (this.pinTail && i === lastIdx) continue;
+          const vx = (this.positions[i].x - this.prevPositions[i].x) * damp;
+          const vy = (this.positions[i].y - this.prevPositions[i].y) * damp;
+          this.prevPositions[i].x = this.positions[i].x;
+          this.prevPositions[i].y = this.positions[i].y;
+          this.positions[i].x += vx + safeAir.x * dt2;
+          this.positions[i].y += vy + safeAir.y * dt2;
+        }
+
+        const iters = Math.max(1, Math.min(8, Math.round(_motionSafeF(this.constraintIters, 3))));
+        const fbX = -Math.cos(sy);
+        const fbY = -Math.sin(sy);
+        for (let it = 0; it < iters; it++) {
+          this.positions[0].x = sh.x;
+          this.positions[0].y = sh.y;
+          if (this.pinTail && lastIdx >= 1) {
+            this.positions[lastIdx].x = st.x;
+            this.positions[lastIdx].y = st.y;
+          }
+          for (let i = 1; i < nodeCount; i++) {
+            const segLen = Math.max(0.5, this.segmentLengths[i - 1]);
+            const aFixed = i - 1 === 0;
+            const bFixed = this.pinTail && i === lastIdx;
+            let dx = this.positions[i].x - this.positions[i - 1].x;
+            let dy = this.positions[i].y - this.positions[i - 1].y;
+            let dist = Math.hypot(dx, dy);
+            if (dist < 1e-6) {
+              dx = fbX;
+              dy = fbY;
+              dist = 1.0;
+            }
+            const diff = (dist - segLen) / dist;
+            if (aFixed && bFixed) {
+              continue;
+            } else if (aFixed) {
+              this.positions[i].x -= dx * diff;
+              this.positions[i].y -= dy * diff;
+            } else if (bFixed) {
+              this.positions[i - 1].x += dx * diff;
+              this.positions[i - 1].y += dy * diff;
+            } else {
+              const half = diff * 0.5;
+              this.positions[i - 1].x += dx * half;
+              this.positions[i - 1].y += dy * half;
+              this.positions[i].x -= dx * half;
+              this.positions[i].y -= dy * half;
+            }
+          }
+        }
+        this.positions[0].x = sh.x;
+        this.positions[0].y = sh.y;
+        if (this.pinTail && lastIdx >= 1) {
+          this.positions[lastIdx].x = st.x;
+          this.positions[lastIdx].y = st.y;
+        }
+        this.yaws[0] = sy;
+        for (let i = 1; i < nodeCount; i++) {
+          const vx = this.positions[i - 1].x - this.positions[i].x;
+          const vy = this.positions[i - 1].y - this.positions[i].y;
+          this.yaws[i] = vx * vx + vy * vy > 1e-8 ? Math.atan2(vy, vx) : this.yaws[i - 1];
+        }
+      }
+      // When safeDt === 0 in TOPOLOGY_TETHERED, keep positions & yaws strictly frozen (zero drift).
+    }
+
+    const out = new Array(nodeCount);
+    for (let i = 0; i < nodeCount; i++) {
+      if (!Number.isFinite(this.positions[i].x) || !Number.isFinite(this.positions[i].y)) {
+        this.positions[i].x = sh.x;
+        this.positions[i].y = sh.y;
+      }
+      if (!Number.isFinite(this.yaws[i])) this.yaws[i] = sy;
+      out[i] = {
+        posXY: { x: this.positions[i].x, y: this.positions[i].y },
+        yawRad: this.yaws[i],
+      };
+    }
+    return out;
+  }
+}
+
+/**
+ * Parabolic jump/dash/drop-pod/bounce & debris tumble with volume-preserving squash/stretch.
+ */
+export class BallisticHopBody2D {
+  constructor(opts = {}) {
+    this.gravityVoxS2 = _motionSafeF(opts.gravityVoxS2, 160.0);
+    this.restitution = _motionSafeF(opts.restitution, 0.45);
+    this.bounceFriction = _motionSafeF(opts.bounceFriction, 0.72);
+    this.angularDamping = _motionSafeF(opts.angularDamping, 0.70);
+    this.minBounceVelZ = _motionSafeF(opts.minBounceVelZ, 12.0);
+    this.groundDrag = _motionSafeF(opts.groundDrag, 8.0);
+    this.anticipationDuration = _motionSafeF(opts.anticipationDuration, 0.08);
+    this.anticipationSquashZ = _motionSafeF(opts.anticipationSquashZ, 0.78);
+    this.stretchVelGain = _motionSafeF(opts.stretchVelGain, 0.0045);
+    this.maxStretchZ = _motionSafeF(opts.maxStretchZ, 1.38);
+    this.landingSquashZ = _motionSafeF(opts.landingSquashZ, 0.72);
+    this.squashRecoverRate = _motionSafeF(opts.squashRecoverRate, 12.0);
+    this.reset({ x: 0.0, y: 0.0 }, 0.0, 0.0);
+  }
+
+  reset(startXY = { x: 0.0, y: 0.0 }, startAlt = 0.0, startYaw = 0.0) {
+    this.posXY = _motionSafeVec2(startXY, 0.0, 0.0);
+    this.velXY = { x: 0.0, y: 0.0 };
+    this.altVox = _motionSafeF(startAlt, 0.0);
+    this.velZ = 0.0;
+    this.yawRad = _motionSafeF(startYaw, 0.0);
+    this.angularVel = 0.0;
+    this.squashZ = 1.0;
+    this.airborne = false;
+    this.groundZ = this.altVox;
+    this._anticipationTimer = 0.0;
+    this._pendingVelXY = { x: 0.0, y: 0.0 };
+    this._pendingVelZ = 0.0;
+    this._pendingAngVel = 0.0;
+  }
+
+  launch(initVelXY, initVelZ, initAngularVel = 0.0, useAnticipation = false) {
+    const svXY = _motionSafeVec2(initVelXY, 0.0, 0.0);
+    const svZ = _motionSafeF(initVelZ, 0.0);
+    const sAng = _motionSafeF(initAngularVel, 0.0);
+    const antDur = _motionSafeF(this.anticipationDuration, 0.0);
+    if (useAnticipation && antDur > 1e-4) {
+      this._anticipationTimer = antDur;
+      this._pendingVelXY = { x: svXY.x, y: svXY.y };
+      this._pendingVelZ = svZ;
+      this._pendingAngVel = sAng;
+      this.squashZ = _motionClamp(_motionSafeF(this.anticipationSquashZ, 0.78), 0.25, 1.0);
+    } else {
+      this._anticipationTimer = 0.0;
+      this.velXY = { x: svXY.x, y: svXY.y };
+      this.velZ = svZ;
+      this.angularVel = sAng;
+      this.airborne = true;
+      this.squashZ = _motionClamp(
+        1.0 + Math.abs(svZ) * _motionSafeF(this.stretchVelGain, 0.0045),
+        1.0,
+        Math.max(1.0, _motionSafeF(this.maxStretchZ, 1.38))
+      );
+    }
+  }
+
+  step(dt, heightFn = null) {
+    const safeDt = _motionSafeDt(dt);
+    const g = Math.max(0.0, _motionSafeF(this.gravityVoxS2, 160.0));
+    const rest = _motionClamp(_motionSafeF(this.restitution, 0.45), 0.0, 0.99);
+    const bf = _motionClamp(_motionSafeF(this.bounceFriction, 0.72), 0.0, 1.0);
+    const ad = _motionClamp(_motionSafeF(this.angularDamping, 0.70), 0.0, 1.0);
+    const recK = 1.0 - Math.exp(-Math.max(0.1, _motionSafeF(this.squashRecoverRate, 12.0)) * safeDt);
+
+    let landed = false;
+    let bounceSpeed = 0.0;
+
+    if (this._anticipationTimer > 0.0) {
+      this._anticipationTimer -= safeDt;
+      this.squashZ = _motionLerp(this.squashZ, _motionClamp(_motionSafeF(this.anticipationSquashZ, 0.78), 0.25, 1.0), recK);
+      if (this._anticipationTimer <= 0.0) {
+        this._anticipationTimer = 0.0;
+        this.velXY = { x: this._pendingVelXY.x, y: this._pendingVelXY.y };
+        this.velZ = this._pendingVelZ;
+        this.angularVel = this._pendingAngVel;
+        this.airborne = true;
+        this.squashZ = _motionClamp(
+          1.0 + Math.abs(this.velZ) * _motionSafeF(this.stretchVelGain, 0.0045),
+          1.0,
+          Math.max(1.0, _motionSafeF(this.maxStretchZ, 1.38))
+        );
+      }
+    } else {
+      this.posXY.x += this.velXY.x * safeDt;
+      this.posXY.y += this.velXY.y * safeDt;
+      this.yawRad = _motionWrapPi(this.yawRad + this.angularVel * safeDt);
+      if (typeof heightFn === "function") {
+        this.groundZ = _motionEvalHeight(heightFn, this.posXY.x, this.posXY.y, this.groundZ);
+      }
+
+      if (this.airborne || this.altVox > this.groundZ + 1e-4 || this.velZ > 0.0) {
+        this.airborne = true;
+        this.velZ -= g * safeDt;
+        this.altVox += this.velZ * safeDt;
+        const targetSq = _motionClamp(
+          1.0 + Math.abs(this.velZ) * _motionSafeF(this.stretchVelGain, 0.0045),
+          1.0,
+          Math.max(1.0, _motionSafeF(this.maxStretchZ, 1.38))
+        );
+        this.squashZ = _motionLerp(this.squashZ, targetSq, recK);
+
+        if (this.altVox <= this.groundZ && this.velZ < 0.0) {
+          this.altVox = this.groundZ;
+          bounceSpeed = Math.abs(this.velZ);
+          landed = true;
+          this.squashZ = _motionClamp(_motionSafeF(this.landingSquashZ, 0.72), 0.25, 1.0);
+          if (bounceSpeed * rest >= Math.max(0.0, _motionSafeF(this.minBounceVelZ, 12.0))) {
+            this.velZ = bounceSpeed * rest;
+            this.velXY.x *= bf;
+            this.velXY.y *= bf;
+            this.angularVel *= ad;
+            this.airborne = true;
+          } else {
+            this.velZ = 0.0;
+            this.velXY.x *= bf;
+            this.velXY.y *= bf;
+            this.angularVel *= 0.25;
+            this.airborne = false;
+          }
+        }
+      } else {
+        this.altVox = this.groundZ;
+        const dragK = Math.exp(-Math.max(0.0, _motionSafeF(this.groundDrag, 8.0)) * safeDt);
+        this.velXY.x *= dragK;
+        this.velXY.y *= dragK;
+        this.angularVel *= dragK;
+        this.squashZ = _motionLerp(this.squashZ, 1.0, recK);
+      }
+    }
+
+    this.squashZ = _motionClamp(_motionSafeF(this.squashZ, 1.0), 0.25, 2.5);
+    const xyScale = 1.0 / Math.sqrt(Math.max(0.25, this.squashZ));
+    return {
+      posXY: { x: this.posXY.x, y: this.posXY.y },
+      velXY: { x: this.velXY.x, y: this.velXY.y },
+      altVox: this.altVox,
+      velZ: this.velZ,
+      yawRad: this.yawRad,
+      angularVel: this.angularVel,
+      squashZ: this.squashZ,
+      xyScale,
+      airborne: this.airborne,
+      landed,
+      bounceSpeed,
+    };
+  }
+}
+
+/**
+ * Volume-preserving gelatinous squash + speed-driven S-wave modulator.
+ */
+export class OrganicWave2D {
+  constructor(opts = {}) {
+    this.baseFreqHz = _motionSafeF(opts.baseFreqHz, 1.4);
+    this.speedFreqGain = _motionSafeF(opts.speedFreqGain, 0.06);
+    this.baseAmpXY = _motionSafeF(opts.baseAmpXY, 1.0);
+    this.speedAmpGain = _motionSafeF(opts.speedAmpGain, 0.08);
+    this.maxAmpXY = _motionSafeF(opts.maxAmpXY, 6.0);
+    this.squashRecoverRate = _motionSafeF(opts.squashRecoverRate, 10.0);
+    this.reset();
+  }
+
+  reset() {
+    this.wavePhase = 0.0;
+    this.squashZ = 1.0;
+    this.xyScale = 1.0;
+  }
+
+  impulseSquash(targetSquashZ) {
+    this.squashZ = _motionClamp(_motionSafeF(targetSquashZ, 1.0), 0.25, 2.5);
+    this.xyScale = 1.0 / Math.sqrt(Math.max(0.25, this.squashZ));
+  }
+
+  step(speedVoxS, dt) {
+    const safeSpeed = Math.abs(_motionSafeF(speedVoxS, 0.0));
+    const safeDt = _motionSafeDt(dt);
+    const effFreq =
+      Math.max(0.0, _motionSafeF(this.baseFreqHz, 1.4)) +
+      safeSpeed * Math.max(0.0, _motionSafeF(this.speedFreqGain, 0.06));
+    this.wavePhase = _motionFposmod(this.wavePhase + effFreq * MOTION_TAU * safeDt, MOTION_TAU);
+    const waveAmpXY = _motionClamp(
+      Math.max(0.0, _motionSafeF(this.baseAmpXY, 1.0)) +
+        safeSpeed * Math.max(0.0, _motionSafeF(this.speedAmpGain, 0.08)),
+      0.0,
+      Math.max(0.0, _motionSafeF(this.maxAmpXY, 6.0))
+    );
+    const recK = 1.0 - Math.exp(-Math.max(0.1, _motionSafeF(this.squashRecoverRate, 10.0)) * safeDt);
+    this.squashZ = _motionClamp(_motionLerp(this.squashZ, 1.0, recK), 0.25, 2.5);
+    this.xyScale = 1.0 / Math.sqrt(Math.max(0.25, this.squashZ));
+    return {
+      squashZ: this.squashZ,
+      xyScale: this.xyScale,
+      waveAmpXY,
+      waveFreq: effFreq,
+      wavePhase: this.wavePhase,
+    };
+  }
+}
+
+/**
+ * 3D elliptical/Lissajous orbit with SecondOrderVec2 parent follow lag.
+ */
+export class OrbitPath2D {
+  constructor(opts = {}) {
+    this.radiusX = _motionSafeF(opts.radiusX, 24.0);
+    this.radiusY = _motionSafeF(opts.radiusY, 18.0);
+    this.freqX = _motionSafeF(opts.freqX, 0.5);
+    this.freqY = _motionSafeF(opts.freqY, 0.5);
+    this.altBase = _motionSafeF(opts.altBase, 12.0);
+    this.altAmp = _motionSafeF(opts.altAmp, 3.0);
+    this.altFreq = _motionSafeF(opts.altFreq, 0.7);
+    this.phaseOffsetRad = _motionSafeF(opts.phaseOffsetRad, 0.0);
+    this.lagFreq = _motionSafeF(opts.lagFreq, 3.0);
+    this.lagDamp = _motionSafeF(opts.lagDamp, 0.85);
+    this.lagResp = _motionSafeF(opts.lagResp, 0.0);
+    this.timeSec = 0.0;
+    this._follow = new SecondOrderVec2(this.lagFreq, this.lagDamp, this.lagResp, { x: 0.0, y: 0.0 });
+  }
+
+  reset(parentXY = { x: 0.0, y: 0.0 }) {
+    this.timeSec = 0.0;
+    this._follow.setParams(this.lagFreq, this.lagDamp, this.lagResp);
+    this._follow.reset(parentXY);
+  }
+
+  step(parentXY, dt) {
+    const safeParent = _motionSafeVec2(parentXY, 0.0, 0.0);
+    const safeDt = _motionSafeDt(dt);
+    this._follow.setParams(this.lagFreq, this.lagDamp, this.lagResp);
+    const anchorXY = this._follow.step(safeParent, safeDt);
+    this.timeSec = _motionFposmod(this.timeSec + safeDt, 10000.0);
+    const fx = _motionSafeF(this.freqX, 0.5);
+    const fy = _motionSafeF(this.freqY, 0.5);
+    const rx = _motionSafeF(this.radiusX, 24.0);
+    const ry = _motionSafeF(this.radiusY, 18.0);
+    const po = _motionSafeF(this.phaseOffsetRad, 0.0);
+    const ox = Math.cos(this.timeSec * fx * MOTION_TAU + po) * rx;
+    const oy = Math.sin(this.timeSec * fy * MOTION_TAU) * ry;
+    const oz =
+      _motionSafeF(this.altBase, 12.0) +
+      Math.sin(this.timeSec * _motionSafeF(this.altFreq, 0.7) * MOTION_TAU) * _motionSafeF(this.altAmp, 3.0);
+    const tx = -Math.sin(this.timeSec * fx * MOTION_TAU + po) * rx * fx;
+    const ty = Math.cos(this.timeSec * fy * MOTION_TAU) * ry * fy;
+    const yawRad = tx * tx + ty * ty > 1e-8 ? Math.atan2(ty, tx) : 0.0;
+    return {
+      posXY: { x: anchorXY.x + ox, y: anchorXY.y + oy },
+      anchorXY,
+      offsetXY: { x: ox, y: oy },
+      altVox: oz,
+      yawRad,
+    };
+  }
+}
+
+/**
+ * State-driven 0.0 <-> 1.0 articulated mechanism with lock events.
+ */
+export class Actuator2D {
+  constructor(opts = {}) {
+    this.openDeltaXYZ = _motionSafeVec3(opts.openDeltaXYZ, 0.0, 0.0, 0.0);
+    this.openDeltaYawRad = _motionSafeF(opts.openDeltaYawRad, 0.0);
+    this.openDeltaXYRad = _motionSafeF(opts.openDeltaXYRad, 0.0);
+    this.freq = _motionSafeF(opts.freq, 2.8);
+    this.damp = _motionSafeF(opts.damp, 0.85);
+    this.resp = _motionSafeF(opts.resp, 0.0);
+    this.lockEps = _motionSafeF(opts.lockEps, 0.01);
+    this.lockVelEps = _motionSafeF(opts.lockVelEps, 0.05);
+    this.targetOpen = 0.0;
+    this.progress = 0.0;
+    this._spring = new SecondOrderScalar(this.freq, this.damp, this.resp, 0.0);
+  }
+
+  setTarget(openState) {
+    this.targetOpen = _motionClamp(_motionSafeF(openState, 0.0), 0.0, 1.0);
+  }
+
+  reset(initialProgress = 0.0) {
+    const sp = _motionClamp(_motionSafeF(initialProgress, 0.0), 0.0, 1.0);
+    this.targetOpen = sp;
+    this.progress = sp;
+    this._spring.setParams(this.freq, this.damp, this.resp);
+    this._spring.reset(sp);
+  }
+
+  step(dt, targetOverride = NaN) {
+    if (typeof targetOverride === "number" && Number.isFinite(targetOverride)) {
+      this.targetOpen = _motionClamp(targetOverride, 0.0, 1.0);
+    }
+    const safeDt = _motionSafeDt(dt);
+    this._spring.setParams(this.freq, this.damp, this.resp);
+    this.progress = _motionClamp(this._spring.step(this.targetOpen, safeDt), -0.25, 1.25);
+
+    const eps = Math.max(1e-4, _motionSafeF(this.lockEps, 0.01));
+    const veps = Math.max(1e-4, _motionSafeF(this.lockVelEps, 0.05));
+    const lockedOpen =
+      this.targetOpen >= 0.999 &&
+      Math.abs(this.progress - 1.0) <= eps &&
+      Math.abs(this._spring.yd) <= veps;
+    const lockedClosed =
+      this.targetOpen <= 0.001 &&
+      Math.abs(this.progress) <= eps &&
+      Math.abs(this._spring.yd) <= veps;
+    if (lockedOpen) this.progress = 1.0;
+    else if (lockedClosed) this.progress = 0.0;
+
+    const dxyz = _motionSafeVec3(this.openDeltaXYZ, 0.0, 0.0, 0.0);
+    return {
+      progress: this.progress,
+      deltaXYZ: {
+        x: dxyz.x * this.progress,
+        y: dxyz.y * this.progress,
+        z: dxyz.z * this.progress,
+      },
+      deltaYawRad: this.openDeltaYawRad * this.progress,
+      deltaXYRad: this.openDeltaXYRad * this.progress,
+      lockedOpen,
+      lockedClosed,
+    };
+  }
+}
+
+/**
+ * Periodic / scan-pause-lock beacon & pulse scheduler.
+ */
+export class SignalBeacon2D {
+  constructor(opts = {}) {
+    this.intervalSec = _motionSafeF(opts.intervalSec, 2.0);
+    this.sweepDeg = _motionSafeF(opts.sweepDeg, 360.0);
+    this.pauseSec = _motionSafeF(opts.pauseSec, 0.5);
+    this.burstCount = Math.max(1, Math.round(_motionSafeF(opts.burstCount, 1)));
+    this.burstGapSec = _motionSafeF(opts.burstGapSec, 0.15);
+    this.blinkDuty = _motionSafeF(opts.blinkDuty, 0.25);
+    this.reset();
+  }
+
+  reset() {
+    this.timer = 0.0;
+    this.yawRad = 0.0;
+    this.blinkOn = false;
+    this._totalTime = 0.0;
+    this._inPause = false;
+    this._burstRemaining = 0;
+    this._burstTimer = 0.0;
+    this._burstIdx = 0;
+    this._sweepDir = 1.0;
+  }
+
+  step(dt) {
+    const safeDt = _motionSafeDt(dt);
+    const effInterval = Math.max(0.05, _motionSafeF(this.intervalSec, 2.0));
+    const effPause = Math.max(0.0, _motionSafeF(this.pauseSec, 0.5));
+    const effSweep = Math.max(0.0, _motionSafeF(this.sweepDeg, 360.0));
+    const effBurst = Math.max(1, Math.round(_motionSafeF(this.burstCount, 1)));
+    const effGap = Math.max(0.01, _motionSafeF(this.burstGapSec, 0.15));
+    const effDuty = _motionClamp(_motionSafeF(this.blinkDuty, 0.25), 0.01, 0.99);
+
+    this._totalTime += safeDt;
+    this.timer += safeDt;
+    const pulses = [];
+
+    if (this._inPause) {
+      if (this._burstRemaining > 0) {
+        this._burstTimer -= safeDt;
+        if (this._burstTimer <= 0.0) {
+          pulses.push({ idx: this._burstIdx, yawRad: this.yawRad, timeSec: this._totalTime });
+          this._burstIdx += 1;
+          this._burstRemaining -= 1;
+          this._burstTimer += effGap;
+        }
+      }
+      if (this.timer >= effPause) {
+        this.timer = 0.0;
+        this._inPause = false;
+        this._burstRemaining = 0;
+        if (effSweep < 359.5) this._sweepDir = -this._sweepDir;
+      }
+    } else {
+      const frac = _motionClamp(this.timer / effInterval, 0.0, 1.0);
+      if (effSweep >= 359.5) {
+        this.yawRad = _motionFposmod(this.yawRad + (MOTION_TAU / effInterval) * safeDt, MOTION_TAU);
+      } else {
+        const halfRad = _motionDegToRad(effSweep * 0.5);
+        this.yawRad = _motionLerp(-halfRad, halfRad, this._sweepDir > 0.0 ? frac : 1.0 - frac);
+      }
+      if (this.timer >= effInterval) {
+        this.timer = 0.0;
+        this._inPause = true;
+        this._burstIdx = 0;
+        pulses.push({ idx: this._burstIdx, yawRad: this.yawRad, timeSec: this._totalTime });
+        this._burstIdx += 1;
+        this._burstRemaining = effBurst - 1;
+        this._burstTimer = effGap;
+      }
+    }
+
+    const cycleDur = effInterval + effPause;
+    const cyclePhase = _motionFposmod(this._totalTime, cycleDur) / cycleDur;
+    this.blinkOn = cyclePhase < effDuty;
+
+    return {
+      pulses,
+      blinkOn: this.blinkOn,
+      yawRad: this.yawRad,
+      inPause: this._inPause,
+      phase: this._inPause ? 1.0 : _motionClamp(this.timer / effInterval, 0.0, 1.0),
+    };
+  }
+}
+
+/**
+ * Pixel-snapped Canvas2D Nothke rotor blur disc overlay.
+ */
+export function drawRotorBlurDisc2D(ctx, cx, cy, radiusPx, blurAlpha, angleRad, opts = {}) {
+  if (
+    !ctx ||
+    !Number.isFinite(cx) ||
+    !Number.isFinite(cy) ||
+    !Number.isFinite(radiusPx) ||
+    !Number.isFinite(blurAlpha) ||
+    radiusPx <= 0 ||
+    blurAlpha <= 0.005
+  ) {
+    return;
+  }
+  const scx = Math.round(cx);
+  const scy = Math.round(cy);
+  const r = Math.max(1, Math.round(radiusPx));
+  const alpha = _motionClamp(blurAlpha, 0.0, 1.0);
+  const ang = Number.isFinite(angleRad) ? angleRad : 0.0;
+  const px = Math.max(1, Math.round(_motionSafeF(opts.pixelScale, 1)));
+  const bladeCount = Math.max(1, Math.min(8, Math.round(_motionSafeF(opts.bladeCount, 2))));
+  const arcSpanRad = _motionClamp(_motionSafeF(opts.arcSpanRad, 0.72), 0.12, Math.PI);
+  const color = typeof opts.color === "string" && opts.color ? opts.color : "#dbe8f5";
+  const ringColor = typeof opts.ringColor === "string" && opts.ringColor ? opts.ringColor : color;
+  const discAlphaScale = _motionClamp(_motionSafeF(opts.discAlphaScale, 0.24), 0.0, 1.0);
+  const sweepAlphaScale = _motionClamp(_motionSafeF(opts.sweepAlphaScale, 0.62), 0.0, 1.0);
+
+  ctx.save();
+  const baseAlpha = ctx.globalAlpha ?? 1.0;
+
+  ctx.fillStyle = color;
+  ctx.globalAlpha = baseAlpha * alpha * discAlphaScale;
+  const r2 = r * r;
+  for (let dy = -r; dy <= r; dy += px) {
+    const hw = Math.floor(Math.sqrt(Math.max(0, r2 - dy * dy)) / px) * px;
+    if (hw > 0) ctx.fillRect(scx - hw, scy + dy, hw * 2 + px, px);
+  }
+
+  const radSteps = Math.max(2, Math.ceil(r / px));
+  const angSteps = Math.max(3, Math.ceil((arcSpanRad * r * 0.5) / px));
+  for (let b = 0; b < bladeCount; b++) {
+    const bAng = ang + (b * MOTION_TAU) / bladeCount;
+    for (let s = 0; s < angSteps; s++) {
+      const frac = s / angSteps;
+      const a = bAng - frac * arcSpanRad;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      ctx.globalAlpha = baseAlpha * alpha * sweepAlphaScale * (1.0 - frac * 0.78);
+      for (let ri = 1; ri <= radSteps; ri++) {
+        const dist = ri * px;
+        if (dist > r) break;
+        const ix = Math.round((scx + ca * dist) / px) * px;
+        const iy = Math.round((scy + sa * dist) / px) * px;
+        ctx.fillRect(ix, iy, px, px);
+      }
+    }
+  }
+
+  ctx.fillStyle = ringColor;
+  ctx.globalAlpha = baseAlpha * alpha * 0.48;
+  const rimSteps = Math.max(12, Math.ceil((MOTION_TAU * r) / px));
+  let prevX = NaN;
+  let prevY = NaN;
+  for (let i = 0; i < rimSteps; i++) {
+    const a = (i * MOTION_TAU) / rimSteps;
+    const ix = Math.round((scx + Math.cos(a) * r) / px) * px;
+    const iy = Math.round((scy + Math.sin(a) * r) / px) * px;
+    if (ix === prevX && iy === prevY) continue;
+    prevX = ix;
+    prevY = iy;
+    ctx.fillRect(ix, iy, px, px);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Pixel-snapped Canvas2D directional radio/sonar signal arc overlay.
+ */
+export function drawSignalArc2D(
+  ctx,
+  cx,
+  cy,
+  dirRad,
+  radiusPx,
+  arcSpreadRad,
+  alpha,
+  color = "#5ce6ff"
+) {
+  if (
+    !ctx ||
+    !Number.isFinite(cx) ||
+    !Number.isFinite(cy) ||
+    !Number.isFinite(dirRad) ||
+    !Number.isFinite(radiusPx) ||
+    !Number.isFinite(arcSpreadRad) ||
+    !Number.isFinite(alpha) ||
+    radiusPx <= 0 ||
+    arcSpreadRad <= 0 ||
+    alpha <= 0.005
+  ) {
+    return;
+  }
+  const scx = Math.round(cx);
+  const scy = Math.round(cy);
+  const r = Math.max(1, Math.round(radiusPx));
+  const halfSpread = _motionClamp(arcSpreadRad, 0.05, MOTION_TAU) * 0.5;
+  const aClamp = _motionClamp(alpha, 0.0, 1.0);
+  const steps = Math.max(4, Math.ceil(halfSpread * 2.0 * r * 1.5));
+
+  ctx.save();
+  ctx.fillStyle = typeof color === "string" && color ? color : "#5ce6ff";
+  ctx.globalAlpha = (ctx.globalAlpha ?? 1.0) * aClamp;
+  let prevX = NaN;
+  let prevY = NaN;
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const ang = dirRad - halfSpread + u * halfSpread * 2.0;
+    const ix = Math.round(scx + Math.cos(ang) * r);
+    const iy = Math.round(scy + Math.sin(ang) * r);
+    if (ix === prevX && iy === prevY) continue;
+    prevX = ix;
+    prevY = iy;
+    ctx.fillRect(ix, iy, 1, 1);
+  }
+  ctx.restore();
 }
