@@ -65,6 +65,32 @@ const WATER_STATE_KEYS = new Set(Object.keys(DEFAULT_WATER_STATE));
 const DEMO_WAKE_SOURCE_ID = "__demo_craft__";
 const WAKE_TEX_RGBA16F_BYTES = MAX_WAKE_TRAIL_LEN * MAX_WAKE_SOURCES * 8; // 8192 B
 
+// v1.6.5 F3: Zero-VRAM unified air force field & interactive pixel grass defaults
+export const AIR_MAX_ROTORS = 4;
+export const AIR_MAX_BLASTS = 8;
+export const AIR_BLAST_MAX_AGE_SEC = 8.0;
+export const AIR_BLAST_MIN_ENV = 0.01;
+export const DEFAULT_GRASS_ENHANCED = false;
+export const DEFAULT_GRASS_DENSITY = 0.65;
+export const DEFAULT_GRASS_BLADE_HEIGHT_PX = 3.0;
+export const DEFAULT_GRASS_BEND_GAIN = 1.0;
+export const DEFAULT_WIND_VEC_XY = Object.freeze([0.0, 0.0]);
+export const DEFAULT_WIND_GUST_STRENGTH = 0.35;
+export const DEFAULT_WIND_GUST_FREQ = 0.65;
+
+export const DEFAULT_FOLIAGE_STATE = Object.freeze({
+  grass_enhanced: DEFAULT_GRASS_ENHANCED,
+  grass_density: DEFAULT_GRASS_DENSITY,
+  grass_blade_height_px: DEFAULT_GRASS_BLADE_HEIGHT_PX,
+  grass_bend_gain: DEFAULT_GRASS_BEND_GAIN,
+  wind_vec_xy: DEFAULT_WIND_VEC_XY,
+  wind_gust_strength: DEFAULT_WIND_GUST_STRENGTH,
+  wind_gust_freq: DEFAULT_WIND_GUST_FREQ
+});
+
+const FOLIAGE_STATE_KEYS = new Set(Object.keys(DEFAULT_FOLIAGE_STATE));
+const DEMO_ROTOR_SOURCE_ID = "__demo_rotor";
+
 export const BIOME_ALIASES = Object.freeze({
   arid: "desert",
   urban: "urban_ruins"
@@ -725,6 +751,188 @@ export function validateWaterState(raw) {
   return { ok: true, value: out };
 }
 
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+function deterministicPhaseFromId(id) {
+  let h = 2166136261;
+  const bytes = new TextEncoder().encode(id);
+  for (let i = 0; i < bytes.length; i++) {
+    h = Math.imul(h ^ bytes[i], 16777619) & 0x7fffffff;
+  }
+  return (h % 6283) / 1000.0;
+}
+
+/**
+ * Strict vst2d/1 "foliage" validator matching Godot VoxelTerrainCanvas2D.gd & Python validate_vst2d_foliage.
+ */
+export function validateFoliageState(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "foliage must be an object" };
+  }
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    if (!FOLIAGE_STATE_KEYS.has(keys[i])) {
+      return { ok: false, error: `foliage contains unknown key: ${keys[i]}` };
+    }
+  }
+  const out = {
+    grass_enhanced: DEFAULT_GRASS_ENHANCED,
+    grass_density: DEFAULT_GRASS_DENSITY,
+    grass_blade_height_px: DEFAULT_GRASS_BLADE_HEIGHT_PX,
+    grass_bend_gain: DEFAULT_GRASS_BEND_GAIN,
+    wind_vec_xy: [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]],
+    wind_gust_strength: DEFAULT_WIND_GUST_STRENGTH,
+    wind_gust_freq: DEFAULT_WIND_GUST_FREQ
+  };
+
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_enhanced")) {
+    if (typeof raw.grass_enhanced !== "boolean") {
+      return { ok: false, error: "foliage.grass_enhanced must be a boolean" };
+    }
+    out.grass_enhanced = raw.grass_enhanced;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_density")) {
+    const v = raw.grass_density;
+    if (!isFiniteNum(v) || v < 0.0 || v > 1.0) {
+      return { ok: false, error: "foliage.grass_density must be a finite number in [0..1]" };
+    }
+    out.grass_density = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_blade_height_px")) {
+    const v = raw.grass_blade_height_px;
+    if (!isFiniteNum(v) || v < 1.0 || v > 6.0) {
+      return { ok: false, error: "foliage.grass_blade_height_px must be a finite number in [1..6]" };
+    }
+    out.grass_blade_height_px = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_bend_gain")) {
+    const v = raw.grass_bend_gain;
+    if (!isFiniteNum(v) || v < 0.0 || v > 3.0) {
+      return { ok: false, error: "foliage.grass_bend_gain must be a finite number in [0..3]" };
+    }
+    out.grass_bend_gain = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "wind_vec_xy")) {
+    const v = raw.wind_vec_xy;
+    if (!Array.isArray(v) || v.length !== 2 || !v.every((c) => isFiniteNum(c) && c >= -12.0 && c <= 12.0)) {
+      return { ok: false, error: "foliage.wind_vec_xy must be a 2-element finite array in [-12..12]" };
+    }
+    out.wind_vec_xy = [v[0], v[1]];
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "wind_gust_strength")) {
+    const v = raw.wind_gust_strength;
+    if (!isFiniteNum(v) || v < 0.0 || v > 3.0) {
+      return { ok: false, error: "foliage.wind_gust_strength must be a finite number in [0..3]" };
+    }
+    out.wind_gust_strength = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "wind_gust_freq")) {
+    const v = raw.wind_gust_freq;
+    if (!isFiniteNum(v) || v < 0.05 || v > 4.0) {
+      return { ok: false, error: "foliage.wind_gust_freq must be a finite number in [0.05..4]" };
+    }
+    out.wind_gust_freq = v;
+  }
+
+  return { ok: true, value: out };
+}
+
+/**
+ * Exact rotor ground-effect multiplier matching VoxelTerrainCanvas2D.compute_rotor_ground_effect.
+ * Equals 1.0 at alt == 0 and strictly decreases with altitude.
+ */
+export function computeRotorGroundEffect(altVox, geHeightVox) {
+  const alt = isFiniteNum(altVox) ? Math.max(0.0, altVox) : 0.0;
+  const geH = isFiniteNum(geHeightVox) ? Math.max(0.5, geHeightVox) : 28.0;
+  const ratio = alt / geH;
+  return 1.0 / (1.0 + ratio * ratio);
+}
+
+/**
+ * Exact CPU mirror of shader eval_air_force_xy & VoxelTerrainCanvas2D.sample_air_force_xy.
+ */
+export function evalAirForceXY(state, wx, wy, timeSec = null, phaseSeed = 0.0) {
+  if (!state || !isFiniteNum(wx) || !isFiniteNum(wy)) {
+    return [0.0, 0.0];
+  }
+  const t = isFiniteNum(timeSec) && timeSec >= 0.0
+    ? timeSec
+    : (isFiniteNum(state.airTimeSec) ? state.airTimeSec : 0.0);
+  const ps = isFiniteNum(phaseSeed) ? phaseSeed : 0.0;
+  const TAU = Math.PI * 2.0;
+
+  const gustStr = isFiniteNum(state.windGustStrength)
+    ? clamp(state.windGustStrength, 0.0, 3.0)
+    : DEFAULT_WIND_GUST_STRENGTH;
+  const gustFreq = isFiniteNum(state.windGustFreq)
+    ? clamp(state.windGustFreq, 0.05, 4.0)
+    : DEFAULT_WIND_GUST_FREQ;
+  const windX = Array.isArray(state.windVecXY) && isFiniteNum(state.windVecXY[0])
+    ? clamp(state.windVecXY[0], -12.0, 12.0)
+    : 0.0;
+  const windY = Array.isArray(state.windVecXY) && isFiniteNum(state.windVecXY[1])
+    ? clamp(state.windVecXY[1], -12.0, 12.0)
+    : 0.0;
+
+  const ph = wx * 0.045 + wy * 0.031 + ps * TAU;
+  const gust = 1.0 + gustStr * (
+    0.65 * Math.sin(t * gustFreq * TAU - ph)
+    + 0.35 * Math.sin(t * gustFreq * 11.7 + ph * 1.37)
+  );
+  const gustClamped = Math.max(0.0, gust);
+  let fx = windX * gustClamped;
+  let fy = windY * gustClamped;
+
+  const rotors = typeof state.getRankedRotorSources === "function"
+    ? state.getRankedRotorSources()
+    : [];
+  const rcnt = Math.min(rotors.length, AIR_MAX_ROTORS);
+  for (let i = 0; i < rcnt; i++) {
+    const r = rotors[i];
+    const strength = Math.max(0.0, r.strength);
+    if (strength <= 0.0) continue;
+    const ge = computeRotorGroundEffect(r.altVox, r.geHeightVox);
+    const safeR = Math.max(1.0, r.radiusVox);
+    const dx = wx - r.worldXY[0];
+    const dy = wy - r.worldXY[1];
+    const dist = Math.hypot(dx, dy);
+    const gauss = Math.exp(-(dist * dist) / (safeR * safeR));
+    const centerDamp = smoothstep(0.0, 2.0, dist);
+    const rx = dist > 1e-4 ? dx / dist : 0.0;
+    const ry = dist > 1e-4 ? dy / dist : 0.0;
+    const flutter = 1.0 + 0.22 * Math.sin(t * 34.0 + dist * 0.65 + ps * 12.5663706 + r.phaseOff);
+    const mag = strength * ge * gauss * centerDamp * flutter;
+    fx += rx * mag;
+    fy += ry * mag;
+  }
+
+  const blasts = Array.isArray(state._blastRings) ? state._blastRings : [];
+  const bcnt = Math.min(blasts.length, AIR_MAX_BLASTS);
+  for (let i = 0; i < bcnt; i++) {
+    const b = blasts[i];
+    const power = Math.max(0.0, b.power);
+    if (power <= 0.0) continue;
+    const age = Math.max(0.0, b.ageSec);
+    const dx = wx - b.worldXY[0];
+    const dy = wy - b.worldXY[1];
+    const dist = Math.hypot(dx, dy);
+    const ringR = age * Math.max(1.0, b.speedVoxS);
+    const dr = (dist - ringR) / Math.max(1.0, b.ringWidthVox);
+    const env = Math.exp(-(dr * dr)) * Math.exp(-age * Math.max(0.0, b.decayRate));
+    const centerDamp = smoothstep(0.0, 1.5, dist);
+    const rx = dist > 1e-4 ? dx / dist : 0.0;
+    const ry = dist > 1e-4 ? dy / dist : 0.0;
+    const mag = power * env * centerDamp;
+    fx += rx * mag;
+    fy += ry * mag;
+  }
+
+  return [fx, fy];
+}
+
 /**
  * Deterministic 3-harmonic wave elevation matching VoxelTerrainCanvas2D.compute_water_wave_offset.
  */
@@ -1302,6 +1510,19 @@ export class TrackBEditorState {
     this._wakeSources = new Map();
     this._wakeTextureAllocated = false;
 
+    this.grassEnhanced = DEFAULT_GRASS_ENHANCED;
+    this.grassDensity = DEFAULT_GRASS_DENSITY;
+    this.grassBladeHeightPx = DEFAULT_GRASS_BLADE_HEIGHT_PX;
+    this.grassBendGain = DEFAULT_GRASS_BEND_GAIN;
+    this.windVecXY = [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]];
+    this.windGustStrength = DEFAULT_WIND_GUST_STRENGTH;
+    this.windGustFreq = DEFAULT_WIND_GUST_FREQ;
+    this.airTimeSec = 0.0;
+    this.animateAirField = true;
+    this.rotorDemoEnabled = false;
+    this._rotorSources = new Map();
+    this._blastRings = [];
+
     this.useHeightPyramid = true;
     this.fowEnabled = false;
     this.treadEnabled = true;
@@ -1454,6 +1675,7 @@ export class TrackBEditorState {
     this.undoStack = [];
     this.redoStack = [];
     this.clearWaterWakes(false);
+    this.clearAirField();
     return {
       ok: true,
       biome: this.biome,
@@ -1535,6 +1757,7 @@ export class TrackBEditorState {
     this.sculptDirty = false;
     this.undoStack = [];
     this.redoStack = [];
+    this.clearAirField();
   }
 
   _captureSnapshot() {
@@ -1603,6 +1826,7 @@ export class TrackBEditorState {
     this.sculptDirty = false;
     this._rebuildHeightWetAndZ();
     this.rebuildPyramidFull();
+    this.clearAirField();
   }
 
   replayCraters(craters) {
@@ -1757,6 +1981,214 @@ export class TrackBEditorState {
     this.bedRefractionStrength = clamp(w.bed_refraction_strength, 0.0, 1.0);
     this.waterWaveAmp = clamp(w.wave_amp, 0.0, 3.0);
     this.wakeTrailBudget = clampInt(w.trail_budget, 20, 128);
+  }
+
+  // ---- v1.6.5 F3: Zero-VRAM Unified Air Force Field & Interactive Grass ----
+
+  resetFoliageDefaults() {
+    this.grassEnhanced = DEFAULT_GRASS_ENHANCED;
+    this.grassDensity = DEFAULT_GRASS_DENSITY;
+    this.grassBladeHeightPx = DEFAULT_GRASS_BLADE_HEIGHT_PX;
+    this.grassBendGain = DEFAULT_GRASS_BEND_GAIN;
+    this.windVecXY = [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]];
+    this.windGustStrength = DEFAULT_WIND_GUST_STRENGTH;
+    this.windGustFreq = DEFAULT_WIND_GUST_FREQ;
+  }
+
+  isFoliageDefault() {
+    const wx = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[0]) ? this.windVecXY[0] : 0.0;
+    const wy = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[1]) ? this.windVecXY[1] : 0.0;
+    return (
+      Boolean(this.grassEnhanced) === DEFAULT_GRASS_ENHANCED &&
+      Math.abs(this.grassDensity - DEFAULT_GRASS_DENSITY) < 1e-6 &&
+      Math.abs(this.grassBladeHeightPx - DEFAULT_GRASS_BLADE_HEIGHT_PX) < 1e-6 &&
+      Math.abs(this.grassBendGain - DEFAULT_GRASS_BEND_GAIN) < 1e-6 &&
+      Math.abs(wx - DEFAULT_WIND_VEC_XY[0]) < 1e-6 &&
+      Math.abs(wy - DEFAULT_WIND_VEC_XY[1]) < 1e-6 &&
+      Math.abs(this.windGustStrength - DEFAULT_WIND_GUST_STRENGTH) < 1e-6 &&
+      Math.abs(this.windGustFreq - DEFAULT_WIND_GUST_FREQ) < 1e-6
+    );
+  }
+
+  getFoliageStateDict() {
+    const wx = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[0]) ? this.windVecXY[0] : 0.0;
+    const wy = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[1]) ? this.windVecXY[1] : 0.0;
+    return {
+      grass_enhanced: Boolean(this.grassEnhanced),
+      grass_density: clamp(isFiniteNum(this.grassDensity) ? this.grassDensity : DEFAULT_GRASS_DENSITY, 0.0, 1.0),
+      grass_blade_height_px: clamp(isFiniteNum(this.grassBladeHeightPx) ? this.grassBladeHeightPx : DEFAULT_GRASS_BLADE_HEIGHT_PX, 1.0, 6.0),
+      grass_bend_gain: clamp(isFiniteNum(this.grassBendGain) ? this.grassBendGain : DEFAULT_GRASS_BEND_GAIN, 0.0, 3.0),
+      wind_vec_xy: [clamp(wx, -12.0, 12.0), clamp(wy, -12.0, 12.0)],
+      wind_gust_strength: clamp(isFiniteNum(this.windGustStrength) ? this.windGustStrength : DEFAULT_WIND_GUST_STRENGTH, 0.0, 3.0),
+      wind_gust_freq: clamp(isFiniteNum(this.windGustFreq) ? this.windGustFreq : DEFAULT_WIND_GUST_FREQ, 0.05, 4.0)
+    };
+  }
+
+  applyFoliageStateDict(f) {
+    this.grassEnhanced = Boolean(f.grass_enhanced);
+    this.grassDensity = clamp(f.grass_density, 0.0, 1.0);
+    this.grassBladeHeightPx = clamp(f.grass_blade_height_px, 1.0, 6.0);
+    this.grassBendGain = clamp(f.grass_bend_gain, 0.0, 3.0);
+    this.windVecXY = [clamp(f.wind_vec_xy[0], -12.0, 12.0), clamp(f.wind_vec_xy[1], -12.0, 12.0)];
+    this.windGustStrength = clamp(f.wind_gust_strength, 0.0, 3.0);
+    this.windGustFreq = clamp(f.wind_gust_freq, 0.05, 4.0);
+  }
+
+  getRankedRotorSources() {
+    const ranked = [];
+    for (const src of this._rotorSources.values()) {
+      const effStrength = Math.max(0.0, src.strength) * computeRotorGroundEffect(src.altVox, src.geHeightVox);
+      ranked.push({ id: src.id, effStrength, src });
+    }
+    ranked.sort((a, b) => {
+      if (a.effStrength !== b.effStrength) return b.effStrength - a.effStrength;
+      if (a.id < b.id) return -1;
+      if (a.id > b.id) return 1;
+      return 0;
+    });
+    return ranked.slice(0, AIR_MAX_ROTORS).map((item) => item.src);
+  }
+
+  registerRotorDownwashSource(id, worldXY, altVox, strength, radiusVox = 42.0, geHeightVox = 28.0) {
+    const cleanId = String(id ?? "").trim();
+    if (!cleanId) return false;
+    if (
+      !Array.isArray(worldXY) ||
+      worldXY.length < 2 ||
+      !isFiniteNum(worldXY[0]) ||
+      !isFiniteNum(worldXY[1]) ||
+      !isFiniteNum(altVox) ||
+      !isFiniteNum(strength) ||
+      !isFiniteNum(radiusVox) ||
+      !isFiniteNum(geHeightVox)
+    ) {
+      return false;
+    }
+    this._rotorSources.set(cleanId, {
+      id: cleanId,
+      worldXY: [worldXY[0], worldXY[1]],
+      altVox: Math.max(0.0, altVox),
+      strength: Math.max(0.0, strength),
+      radiusVox: Math.max(1.0, radiusVox),
+      geHeightVox: Math.max(0.5, geHeightVox),
+      phaseOff: deterministicPhaseFromId(cleanId)
+    });
+    return true;
+  }
+
+  unregisterRotorDownwashSource(id) {
+    const cleanId = String(id ?? "").trim();
+    return this._rotorSources.delete(cleanId);
+  }
+
+  triggerBlastShockwave(worldXY, power = 4.0, speedVoxS = 95.0, ringWidthVox = 14.0, decayRate = 1.65) {
+    if (
+      !Array.isArray(worldXY) ||
+      worldXY.length < 2 ||
+      !isFiniteNum(worldXY[0]) ||
+      !isFiniteNum(worldXY[1]) ||
+      !isFiniteNum(power) ||
+      !isFiniteNum(speedVoxS) ||
+      !isFiniteNum(ringWidthVox) ||
+      !isFiniteNum(decayRate)
+    ) {
+      return false;
+    }
+    if (power <= 0.0) return false;
+    if (this._blastRings.length >= AIR_MAX_BLASTS) {
+      this._blastRings.shift();
+    }
+    this._blastRings.push({
+      worldXY: [worldXY[0], worldXY[1]],
+      ageSec: 0.0,
+      power,
+      speedVoxS: Math.max(1.0, speedVoxS),
+      ringWidthVox: Math.max(1.0, ringWidthVox),
+      decayRate: Math.max(0.0, decayRate)
+    });
+    return true;
+  }
+
+  stepAirField(dt) {
+    const safeDt = isFiniteNum(dt) ? clamp(dt, 0.0, 0.25) : 0.0;
+    if (this.animateAirField) {
+      this.airTimeSec += safeDt;
+    }
+    if (this._blastRings.length > 0) {
+      const kept = [];
+      for (let i = 0; i < this._blastRings.length; i++) {
+        const b = this._blastRings[i];
+        const newAge = b.ageSec + safeDt;
+        const decay = Math.max(0.0, b.decayRate);
+        if (newAge <= AIR_BLAST_MAX_AGE_SEC && Math.exp(-newAge * decay) >= AIR_BLAST_MIN_ENV) {
+          b.ageSec = newAge;
+          kept.push(b);
+        }
+      }
+      this._blastRings = kept;
+    }
+    return this.getAirFieldStats();
+  }
+
+  clearAirField() {
+    this._rotorSources.clear();
+    this._blastRings.length = 0;
+    this.airTimeSec = 0.0;
+  }
+
+  getAirFieldStats() {
+    const ranked = this.getRankedRotorSources();
+    const wx = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[0]) ? this.windVecXY[0] : 0.0;
+    const wy = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[1]) ? this.windVecXY[1] : 0.0;
+    return {
+      rotorCount: ranked.length,
+      blastCount: Math.min(this._blastRings.length, AIR_MAX_BLASTS),
+      rankedRotorIds: ranked.map((r) => r.id),
+      airTimeSec: this.airTimeSec,
+      grassEnhanced: Boolean(this.grassEnhanced),
+      windVecXY: [wx, wy]
+    };
+  }
+
+  findGrassyLandAnchor() {
+    if (!this.loaded) {
+      return { x: this.centerX, y: this.centerY, radius: 18.0, found: false };
+    }
+    const { gw, gd, splat, splatSize, heights, wetMask, waterLevelZ, cellSize, worldHalfW, worldHalfD } = this;
+    const mapW = Math.max(1, gw - 1) * cellSize;
+    const mapD = Math.max(1, gd - 1) * cellSize;
+    let bestScore = Infinity;
+    let bestX = this.centerX;
+    let bestY = this.centerY;
+    let found = false;
+
+    const stride = Math.max(1, Math.floor(Math.min(gw, gd) / 24));
+    for (let iy = stride; iy < gd - stride; iy += stride) {
+      for (let ix = stride; ix < gw - stride; ix += stride) {
+        const idx = iy * gw + ix;
+        if (waterLevelZ > NO_WATER_Z && (wetMask[idx] !== 0 || heights[idx] < waterLevelZ + 0.5)) continue;
+        const wx = ix * cellSize - worldHalfW;
+        const wy = iy * cellSize - worldHalfD;
+        const u = clamp((wx + worldHalfW) / mapW, 0, 1);
+        const v = clamp((wy + worldHalfD) / mapD, 0, 1);
+        const sx = clampInt(Math.floor(u * (splatSize - 1) + 0.5), 0, splatSize - 1);
+        const sy = clampInt(Math.floor(v * (splatSize - 1) + 0.5), 0, splatSize - 1);
+        const o = (sy * splatSize + sx) * 4;
+        const spR = splat[o] / 255.0;
+        const spB = splat[o + 2] / 255.0;
+        if (spR <= 0.35 || spB > 0.35) continue;
+        const distCenter = Math.hypot(wx - this.centerX, wy - this.centerY);
+        const score = distCenter - spR * 25.0;
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = wx;
+          bestY = wy;
+          found = true;
+        }
+      }
+    }
+    const radius = found ? clamp(Math.min(mapW, mapD) * 0.08, 12.0, 34.0) : 18.0;
+    return { x: bestX, y: bestY, radius, found };
   }
 
   registerWaterWakeSource(id, worldXY, dirXY = [1, 0], speed = 0, halfLen = 8, halfW = 4, reserved = false) {
@@ -1997,6 +2429,9 @@ export class TrackBEditorState {
     if (!this.isWaterDefault()) {
       out.water = this.getWaterStateDict();
     }
+    if (!this.isFoliageDefault()) {
+      out.foliage = this.getFoliageStateDict();
+    }
     return out;
   }
 
@@ -2079,7 +2514,23 @@ export class TrackBEditorState {
       nextWater = wCheck.value;
     }
 
+    let nextFoliage = {
+      grass_enhanced: DEFAULT_GRASS_ENHANCED,
+      grass_density: DEFAULT_GRASS_DENSITY,
+      grass_blade_height_px: DEFAULT_GRASS_BLADE_HEIGHT_PX,
+      grass_bend_gain: DEFAULT_GRASS_BEND_GAIN,
+      wind_vec_xy: [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]],
+      wind_gust_strength: DEFAULT_WIND_GUST_STRENGTH,
+      wind_gust_freq: DEFAULT_WIND_GUST_FREQ
+    };
+    if (raw.foliage !== undefined && raw.foliage !== null) {
+      const fCheck = validateFoliageState(raw.foliage);
+      if (!fCheck.ok) return { ok: false, error: fCheck.error };
+      nextFoliage = fCheck.value;
+    }
+
     // Phase 2: atomic commit
+    this.clearAirField();
     if (nextBiome) this.setBiome(nextBiome);
     if (nextCam) {
       if (nextCam.yawDeg !== undefined) this.yawDeg = nextCam.yawDeg;
@@ -2102,7 +2553,12 @@ export class TrackBEditorState {
     } else {
       this.resetWaterDefaults();
     }
-    return { ok: true, water: this.getWaterStateDict() };
+    if (raw.foliage !== undefined && raw.foliage !== null) {
+      this.applyFoliageStateDict(nextFoliage);
+    } else {
+      this.resetFoliageDefaults();
+    }
+    return { ok: true, water: this.getWaterStateDict(), foliage: this.getFoliageStateDict() };
   }
 
   getVramStats() {
@@ -2220,6 +2676,22 @@ uniform int u_wake_slot_count;
 uniform vec4 u_wake_slot_meta[8]; // xy=head_world_xy, z=half_len, w=half_width
 uniform vec4 u_wake_slot_dir[8];  // xy=dir_unit, z=fade, w=point_count
 uniform sampler2D u_wake_trail_tex; // 128x8 RGBA16F: R=rel_x, G=rel_y, B=age_s, A=intensity
+
+// v1.6.5 F3: Zero-VRAM unified air force field & interactive pixel grass
+uniform bool grass_enhanced;
+uniform float grass_density;
+uniform float grass_blade_height_px;
+uniform float grass_bend_gain;
+uniform float u_air_time_sec;
+uniform vec2 u_wind_vec_xy;
+uniform float u_wind_gust_strength;
+uniform float u_wind_gust_freq;
+uniform int u_rotor_count;
+uniform vec4 u_rotor_pos_alt_str[4];
+uniform vec4 u_rotor_rad_ge_ph[4];
+uniform int u_blast_count;
+uniform vec4 u_blast_pos_age_pow[8];
+uniform vec4 u_blast_spd_wid_dec[8];
 
 uniform int u_point_light_count;
 uniform vec4 u_point_light_pos_rad[16];
@@ -2457,6 +2929,58 @@ vec2 eval_water_wakes(vec2 hit_w, vec2 wp_s, float t_w) {
     total_flux = max(total_flux, slot_flux);
   }
   return vec2(clamp(total_foam, 0.0, 1.0), clamp(total_flux, 0.0, 1.0));
+}
+
+// v1.6.5 F3: Unified zero-VRAM air force field (exact parity with VoxelTerrainCanvas2D & evalAirForceXY)
+vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
+  const float TAU_F = 6.28318530718;
+  float ph = wxy.x * 0.045 + wxy.y * 0.031 + phase_seed * TAU_F;
+  float gust = 1.0 + u_wind_gust_strength * (
+    0.65 * sin(t_air * u_wind_gust_freq * TAU_F - ph)
+    + 0.35 * sin(t_air * u_wind_gust_freq * 11.7 + ph * 1.37)
+  );
+  vec2 force = u_wind_vec_xy * max(0.0, gust);
+
+  int rcnt = clamp(u_rotor_count, 0, 4);
+  for (int i = 0; i < 4; i++) {
+    if (i >= rcnt) break;
+    vec4 p = u_rotor_pos_alt_str[i];
+    vec4 rg = u_rotor_rad_ge_ph[i];
+    float strength = max(0.0, p.w);
+    if (strength <= 0.0) continue;
+    float alt = max(0.0, p.z);
+    float ge_h = max(0.5, rg.y);
+    float ratio = alt / ge_h;
+    float ge = 1.0 / (1.0 + ratio * ratio);
+    float safe_r = max(1.0, rg.x);
+    vec2 d = wxy - p.xy;
+    float dist = length(d);
+    float gauss = exp(-(dist * dist) / (safe_r * safe_r));
+    float center_damp = smoothstep(0.0, 2.0, dist);
+    vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+    float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+    force += rad_dir * (strength * ge * gauss * center_damp * flutter);
+  }
+
+  int bcnt = clamp(u_blast_count, 0, 8);
+  for (int i = 0; i < 8; i++) {
+    if (i >= bcnt) break;
+    vec4 bp = u_blast_pos_age_pow[i];
+    vec4 bs = u_blast_spd_wid_dec[i];
+    float power = max(0.0, bp.w);
+    if (power <= 0.0) continue;
+    float age = max(0.0, bp.z);
+    vec2 d = wxy - bp.xy;
+    float dist = length(d);
+    float ring_r = age * max(1.0, bs.x);
+    float dr = (dist - ring_r) / max(1.0, bs.y);
+    float env = exp(-(dr * dr)) * exp(-age * max(0.0, bs.z));
+    float center_damp = smoothstep(0.0, 1.5, dist);
+    vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+    force += rad_dir * (power * env * center_damp);
+  }
+
+  return force;
 }
 
 vec2 snap_xy(vec2 w) {
@@ -2950,16 +3474,102 @@ void main() {
         albedo = clamp(mix(albedo, biome_c2, 0.65) + pebble, 0.0, 1.0);
       }
     }
+    float tread_val = 0.0;
     if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
-      float tread = sample_tread_at(hit_w);
-      if (tread > 0.01) {
+      tread_val = sample_tread_at(hit_w);
+      if (tread_val > 0.01) {
         vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
-        albedo = mix(albedo, tread_col, clamp(tread * 0.72, 0.0, 0.72));
+        albedo = mix(albedo, tread_col, clamp(tread_val * 0.72, 0.0, 0.72));
       }
     }
     float scorch = sample_scorch_at(hit_w);
     if (scorch > 0.01) {
       albedo = mix(albedo, vec3(0.09, 0.08, 0.07), clamp(scorch * 0.85, 0.0, 0.88));
+    }
+
+    // v1.6.5 F3: Interactive pixel-art grass blades & unified air-field deflection (0 B VRAM)
+    if (grass_enhanced && !is_cliff_face && sp.r > 0.35 && sp.b <= 0.35 && scorch <= 0.15) {
+      float flatten = clamp(tread_val * 1.15, 0.0, 1.0);
+      float stand = 1.0 - flatten * 0.85;
+      float blade_h = clamp(grass_blade_height_px, 1.0, 6.0);
+      float gain = clamp(grass_bend_gain, 0.0, 3.0);
+      float active_thr = 1.0 - clamp(grass_density, 0.0, 1.0);
+      float max_bend = blade_h * 0.95 + 0.5;
+      vec2 base_air = eval_air_force_xy(hit_w, u_air_time_sec, 0.0);
+      vec2 up_dir = vec2(-sin_y, -cos_y);
+      vec2 sun_opp = (length(sun_dir_world.xy) > 1e-4) ? -normalize(sun_dir_world.xy) : vec2(-0.7071, 0.7071);
+
+      vec2 tuft_cell = floor(wp_s / 3.0);
+      bool hit_blade = false;
+      bool hit_shadow = false;
+      float best_u = -1.0;
+      float best_var = 0.0;
+      vec2 best_bend = vec2(0.0);
+
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          vec2 nc = tuft_cell + vec2(float(dx), float(dy));
+          float nh = hash21(nc + vec2(3.17, 7.91));
+          if (nh < active_thr) continue;
+          vec2 anchor = nc * 3.0 + vec2(
+            0.5 + floor(hash21(nc + vec2(11.3, 2.7)) * 2.0),
+            0.5 + floor(hash21(nc + vec2(5.1, 13.9)) * 2.0)
+          );
+          float gust_var = 1.0 + 0.18 * u_wind_gust_strength * sin(u_air_time_sec * u_wind_gust_freq * 6.2831853 + nc.x * 0.71 + nc.y * 0.53 + nh * 6.2831853);
+          vec2 air_f = base_air * gust_var;
+          vec2 raw_bend = air_f * (0.28 * gain * stand * (blade_h / 3.0));
+          float blen = length(raw_bend);
+          vec2 bend_px = (blen > max_bend && blen > 1e-4) ? (raw_bend * (max_bend / blen)) : raw_bend;
+
+          float eff_h = max(0.6, blade_h * (0.65 + 0.45 * hash21(nc + vec2(29.1, 1.3))) * stand);
+          float upright_h = eff_h * clamp(1.0 - length(bend_px) / max(1.0, blade_h * 1.45), 0.22, 1.0);
+          vec2 tip_off = up_dir * (upright_h * 0.65) + bend_px;
+          vec2 rel = (wp_s + vec2(0.5)) - anchor;
+
+          vec2 sh_px = floor(anchor + sun_opp * 0.8 + bend_px * 0.25);
+          if (all(equal(wp_s, sh_px))) {
+            hit_shadow = true;
+          }
+
+          float seg_l2 = dot(tip_off, tip_off);
+          float u = (seg_l2 > 1e-4) ? clamp(dot(rel, tip_off) / seg_l2, 0.0, 1.0) : 0.0;
+          vec2 closest = tip_off * u;
+          float d_px = length(rel - closest);
+          if (d_px <= 0.62 && u > best_u) {
+            hit_blade = true;
+            best_u = u;
+            best_var = nh;
+            best_bend = bend_px;
+          }
+        }
+      }
+
+      if (hit_shadow && !hit_blade) {
+        albedo *= mix(0.76, 0.90, flatten);
+      }
+      if (hit_blade) {
+        vec3 g_root = mix(biome_c0, biome_c1, 0.45) * 0.74;
+        vec3 g_mid = mix(biome_c0 * 0.92, biome_c1 * 1.08, 0.55);
+        vec3 g_tip = clamp(mix(biome_c0, biome_c1, 0.50) * 1.28 + vec3(0.03, 0.05, 0.01), 0.0, 1.0);
+        vec3 blade_col = (best_u < 0.5)
+          ? mix(g_root, g_mid, best_u * 2.0)
+          : mix(g_mid, g_tip, (best_u - 0.5) * 2.0);
+        blade_col = clamp(blade_col + (best_var - 0.5) * 0.08, 0.0, 1.0);
+        if (flatten > 0.01) {
+          vec3 crushed_col = mix(blade_col * 0.58, strata_dark_rgb, 0.40);
+          blade_col = mix(blade_col, crushed_col, flatten * 0.85);
+        }
+        albedo = mix(albedo, blade_col, clamp(0.78 + 0.20 * best_u, 0.0, 0.98));
+
+        vec2 g_tilt = best_bend * (0.09 * best_u * stand);
+        float gt_len = length(g_tilt);
+        if (gt_len > 0.14) {
+          g_tilt *= (0.14 / gt_len);
+        }
+        if (gt_len > 1e-4) {
+          n_w = normalize(vec3(g_tilt, 1.0));
+        }
+      }
     }
   }
 
@@ -3132,6 +3742,12 @@ export class TrackBEditorGL {
     this._wakeSlotDir = new Float32Array(MAX_WAKE_SOURCES * 4);
     this._demoPhase = 0.0;
     this._demoRegion = null;
+    this._rotorPosAltStr = new Float32Array(AIR_MAX_ROTORS * 4);
+    this._rotorRadGePh = new Float32Array(AIR_MAX_ROTORS * 4);
+    this._blastPosAgePow = new Float32Array(AIR_MAX_BLASTS * 4);
+    this._blastSpdWidDec = new Float32Array(AIR_MAX_BLASTS * 4);
+    this._rotorDemoPhase = 0.0;
+    this._rotorDemoAnchor = null;
 
     this._drag = null;
     this._hoverWorld = null;
@@ -3222,6 +3838,10 @@ export class TrackBEditorGL {
       "caustics_strength", "ripple_strength", "shore_foam_rings",
       "bed_refraction_strength", "water_wave_amp", "u_water_wipe_x",
       "u_wake_slot_count", "u_wake_slot_meta", "u_wake_slot_dir", "u_wake_trail_tex",
+      "grass_enhanced", "grass_density", "grass_blade_height_px", "grass_bend_gain",
+      "u_air_time_sec", "u_wind_vec_xy", "u_wind_gust_strength", "u_wind_gust_freq",
+      "u_rotor_count", "u_rotor_pos_alt_str", "u_rotor_rad_ge_ph",
+      "u_blast_count", "u_blast_pos_age_pow", "u_blast_spd_wid_dec",
       "u_point_light_count", "u_point_light_pos_rad", "u_point_light_col_int",
       "u_ring_count", "u_ring_pos_rad_w", "u_ring_col_style",
       "biome_c0", "biome_c1", "biome_c2", "biome_c3",
@@ -3337,11 +3957,17 @@ export class TrackBEditorGL {
     const res = await this.state.loadVsmap(mapData, sourcePath);
     this._demoRegion = null;
     this._demoPhase = 0.0;
+    this._rotorDemoAnchor = null;
+    this._rotorDemoPhase = 0.0;
     this.clearWaterWakes(true);
     this.uploadAllTextures();
     this._syncSize();
     if (this.state.demoWakeEnabled) {
       this._demoRegion = this.state.findLargestWaterRegion();
+    }
+    if (this.state.rotorDemoEnabled) {
+      this._rotorDemoAnchor = this.state.findGrassyLandAnchor();
+      this._stepDemoRotor(0.0);
     }
     this.requestRender();
     this.callbacks.onStateChange?.("map_loaded", res);
@@ -3507,6 +4133,37 @@ export class TrackBEditorGL {
     st.registerWaterWakeSource(DEMO_WAKE_SOURCE_ID, [x, y], [vx, vy], spd, 10.0, 5.0, true);
   }
 
+  setRotorDemoEnabled(enabled) {
+    const next = Boolean(enabled);
+    this.state.rotorDemoEnabled = next;
+    if (next) {
+      this._rotorDemoAnchor = this.state.loaded ? this.state.findGrassyLandAnchor() : null;
+      this._rotorDemoPhase = 0.0;
+      if (this.state.loaded) {
+        this._stepDemoRotor(0.0);
+      }
+    } else {
+      this.state.unregisterRotorDownwashSource(DEMO_ROTOR_SOURCE_ID);
+    }
+    this.requestRender();
+  }
+
+  _stepDemoRotor(dt) {
+    const st = this.state;
+    if (!st.loaded || !st.rotorDemoEnabled) return;
+    if (!this._rotorDemoAnchor) {
+      this._rotorDemoAnchor = st.findGrassyLandAnchor();
+    }
+    const anc = this._rotorDemoAnchor;
+    this._rotorDemoPhase += dt * 0.72;
+    const u = this._rotorDemoPhase;
+    const rOrbit = anc.radius;
+    const x = anc.x + Math.cos(u) * rOrbit;
+    const y = anc.y + Math.sin(u) * rOrbit * 0.72;
+    const alt = 12.0 + Math.sin(u * 1.9) * 2.0; // alt in [10..14] vox
+    st.registerRotorDownwashSource(DEMO_ROTOR_SOURCE_ID, [x, y], alt, 4.2, 42.0, 28.0);
+  }
+
   async exportVsmap() {
     return this.state.exportVsmap();
   }
@@ -3640,8 +4297,11 @@ export class TrackBEditorGL {
     }
     const dt = this._lastTimeMs > 0 ? Math.min(0.1, (ts - this._lastTimeMs) / 1000.0) : 0.0;
     this._lastTimeMs = ts;
+    const windLen = Math.hypot(this.state.windVecXY[0], this.state.windVecXY[1]);
+    const hasAirForce = this.state._rotorSources.size > 0 || this.state._blastRings.length > 0;
+    const animateAir = this.state.rotorDemoEnabled || (this.state.grassEnhanced && (windLen > 1e-4 || hasAirForce)) || this.state._blastRings.length > 0;
     const hasWakes = this.state.demoWakeEnabled || this.state.getActiveWakeCount() > 0;
-    const animate = this.state.loaded && (this.state.animateWater || hasWakes);
+    const animate = this.state.loaded && (this.state.animateWater || hasWakes || animateAir);
     if (animate) {
       this._timeSec += dt;
       if (this.state.demoWakeEnabled && dt > 0) {
@@ -3649,6 +4309,12 @@ export class TrackBEditorGL {
       }
       if (hasWakes && dt > 0) {
         this.state.stepWaterWakes(dt);
+      }
+      if (this.state.rotorDemoEnabled && dt > 0) {
+        this._stepDemoRotor(dt);
+      }
+      if (animateAir && dt > 0) {
+        this.state.stepAirField(dt);
       }
       this._needsRender = true;
     }
@@ -3725,6 +4391,54 @@ export class TrackBEditorGL {
     gl.uniform1i(u.u_wake_slot_count, wakeSlotCount);
     gl.uniform4fv(u.u_wake_slot_meta, this._wakeSlotMeta);
     gl.uniform4fv(u.u_wake_slot_dir, this._wakeSlotDir);
+
+    // v1.6.5 F3: Zero-VRAM unified air force field & interactive pixel grass uniforms
+    gl.uniform1i(u.grass_enhanced, st.grassEnhanced ? 1 : 0);
+    gl.uniform1f(u.grass_density, clamp(st.grassDensity, 0.0, 1.0));
+    gl.uniform1f(u.grass_blade_height_px, clamp(st.grassBladeHeightPx, 1.0, 6.0));
+    gl.uniform1f(u.grass_bend_gain, clamp(st.grassBendGain, 0.0, 3.0));
+    gl.uniform1f(u.u_air_time_sec, isFiniteNum(st.airTimeSec) ? st.airTimeSec : 0.0);
+    const windX = Array.isArray(st.windVecXY) && isFiniteNum(st.windVecXY[0]) ? clamp(st.windVecXY[0], -12.0, 12.0) : 0.0;
+    const windY = Array.isArray(st.windVecXY) && isFiniteNum(st.windVecXY[1]) ? clamp(st.windVecXY[1], -12.0, 12.0) : 0.0;
+    gl.uniform2f(u.u_wind_vec_xy, windX, windY);
+    gl.uniform1f(u.u_wind_gust_strength, clamp(st.windGustStrength, 0.0, 3.0));
+    gl.uniform1f(u.u_wind_gust_freq, clamp(st.windGustFreq, 0.05, 4.0));
+
+    const rankedRotors = st.getRankedRotorSources();
+    this._rotorPosAltStr.fill(0);
+    this._rotorRadGePh.fill(0);
+    for (let i = 0; i < rankedRotors.length; i++) {
+      const r = rankedRotors[i];
+      this._rotorPosAltStr[i * 4 + 0] = r.worldXY[0];
+      this._rotorPosAltStr[i * 4 + 1] = r.worldXY[1];
+      this._rotorPosAltStr[i * 4 + 2] = r.altVox;
+      this._rotorPosAltStr[i * 4 + 3] = r.strength;
+      this._rotorRadGePh[i * 4 + 0] = r.radiusVox;
+      this._rotorRadGePh[i * 4 + 1] = r.geHeightVox;
+      this._rotorRadGePh[i * 4 + 2] = r.phaseOff;
+      this._rotorRadGePh[i * 4 + 3] = 0.0;
+    }
+    gl.uniform1i(u.u_rotor_count, rankedRotors.length);
+    gl.uniform4fv(u.u_rotor_pos_alt_str, this._rotorPosAltStr);
+    gl.uniform4fv(u.u_rotor_rad_ge_ph, this._rotorRadGePh);
+
+    const blastCount = Math.min(st._blastRings.length, AIR_MAX_BLASTS);
+    this._blastPosAgePow.fill(0);
+    this._blastSpdWidDec.fill(0);
+    for (let i = 0; i < blastCount; i++) {
+      const b = st._blastRings[i];
+      this._blastPosAgePow[i * 4 + 0] = b.worldXY[0];
+      this._blastPosAgePow[i * 4 + 1] = b.worldXY[1];
+      this._blastPosAgePow[i * 4 + 2] = b.ageSec;
+      this._blastPosAgePow[i * 4 + 3] = b.power;
+      this._blastSpdWidDec[i * 4 + 0] = b.speedVoxS;
+      this._blastSpdWidDec[i * 4 + 1] = b.ringWidthVox;
+      this._blastSpdWidDec[i * 4 + 2] = b.decayRate;
+      this._blastSpdWidDec[i * 4 + 3] = 0.0;
+    }
+    gl.uniform1i(u.u_blast_count, blastCount);
+    gl.uniform4fv(u.u_blast_pos_age_pow, this._blastPosAgePow);
+    gl.uniform4fv(u.u_blast_spd_wid_dec, this._blastSpdWidDec);
 
     const plCount = Math.min(st.pointLights.length, MAX_POINT_LIGHTS);
     this._plPosRad.fill(0);
@@ -3906,6 +4620,15 @@ export class TrackBEditorGL {
       targetHeight: this._drag?.flattenTarget
     });
     if (!res.changed) return;
+    if (st.tool === "crater") {
+      st.triggerBlastShockwave(
+        [wx, wy],
+        Math.max(1.5, st.brushRadius * 0.22),
+        95.0,
+        Math.max(8.0, st.brushRadius * 0.65),
+        1.65
+      );
+    }
     const gl = this.gl;
     if (gl && !this._contextLost) {
       if (st.tool === "road" || res.splatDirty) {
@@ -4215,6 +4938,9 @@ export class TrackBEditorGL {
     this._wakeTex = null;
     this.state._wakeTextureAllocated = false;
     this.state.clearWaterWakes(true);
+    this.state.unregisterRotorDownwashSource(DEMO_ROTOR_SOURCE_ID);
+    this.state.rotorDemoEnabled = false;
+    this.state.clearAirField();
     this.textures = {};
     this.gl = null;
     this.program = null;

@@ -1,10 +1,10 @@
-"""Batch T3 (`v1.5.8-s3`) Web Terrain 2D API, Security & v280 Cache Contract Tests.
+"""Batch T3 (`v1.5.8-s3`) Web Terrain 2D API, Security & v281 Cache Contract Tests.
 
 Covers:
 1. `POST /api/v2/export/tileset` (`wang16`, `blob47`, `48.59°` / `angles=4`, `maps=[]`).
 2. `POST /api/v2/maps/export-2d` (repo `map_path` and inline `vsmap/1` `map` dict).
 3. Security & input validation negative controls (path traversal, invalid biome/mode/ranges).
-4. Frontend `voxelstack-shell-v280` cache consistency, live ASGI HTTP 200 on every shell asset,
+4. Frontend `voxelstack-shell-v281` cache consistency, live ASGI HTTP 200 on every shell asset,
    UI wiring tokens, and `node --check` across `frontend/*.js`, `frontend/modules/*.js`, `runtime/*.js`.
 
 Uses pure Python stdlib + `unittest` + raw ASGI scope (zero `httpx`, zero `pytest`).
@@ -313,10 +313,10 @@ class TestV158WebTerrain2DApi(unittest.IsolatedAsyncioTestCase):
                 st, _res = await _asgi_json(server.app, "POST", "/api/v2/maps/export-2d", payload)
                 self.assertIn(st, expected, f"{label} expected {expected}, got {st}")
 
-    async def test_04_frontend_v280_cache_wiring_and_node_check(self) -> None:
+    async def test_04_frontend_v281_cache_wiring_and_node_check(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v280";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v281";', sw_text)
 
         stale_hits: list[str] = []
         for path in sorted(FRONTEND_DIR.rglob("*")):

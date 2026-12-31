@@ -19,7 +19,7 @@ Covers:
    - Protected counts: 22 CLI subcommands, 20 `/api/v2/*` routes, 22 JS files (0 `three.js`),
      16 `skills/**/*.md` files, 5 `SKILL.md <= 140` lines, `LLM_CONTRACT.md == 143 <= 144`,
      0 `res://` in `voxel_path_b/*.gd`, 0 SDK `class_name` annotations in `template_2d/*.gd`,
-     `voxelstack-shell-v280` cache consistency in `frontend/sw.js` with 0 stale `v279`.
+     `voxelstack-shell-v281` cache consistency in `frontend/sw.js` with 0 stale `v279`.
 
 Run:
     python3 -W error::ResourceWarning -m unittest tests.test_v164_water_buoyancy_wakes
@@ -420,7 +420,7 @@ class TestCrossStackContractsAndEcosystem(unittest.TestCase):
             )
 
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v280";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v281";', sw_text)
         self.assertNotIn("v279", sw_text)
         for fp in sorted(FRONTEND_DIR.rglob("*")):
             if fp.is_file() and fp.suffix in {".js", ".html", ".css", ".webmanifest"}:

@@ -13,17 +13,19 @@ import {
   simProbe,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=280";
+} from "./api_client.js?v=281";
 import {
   TrackBEditorGL,
   DEFAULT_WATER_STATE,
+  DEFAULT_FOLIAGE_STATE,
   normalizeTrackBBiome,
   validateCraterEntry,
   validatePointLights,
   validateTactical,
   validateUnitEntry,
-  validateWaterState
-} from "./track_b_editor_gl.js?v=280";
+  validateWaterState,
+  validateFoliageState
+} from "./track_b_editor_gl.js?v=281";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -103,6 +105,7 @@ export function initMapRosterTab(container, ctx = {}) {
   let loadedTrackBPointLights = [];
   let loadedTrackBTactical = null;
   let loadedTrackBWater = null;
+  let loadedTrackBFoliage = null;
   let editor = null;
   let propsLoaded = false;
   let availableProps = [
@@ -349,6 +352,25 @@ export function initMapRosterTab(container, ctx = {}) {
           <label class="v153-field" style="width:128px;">
             <span>Wipe A/B (0&ndash;100)</span>
             <input id="v153-trackb-water-wipe" class="cad-input" type="range" min="0" max="100" step="1" value="0" />
+          </label>
+        </div>
+
+        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
+          <label class="v153-check v153-check-align">
+            <input id="v153-trackb-grass-enh" class="cad-check" type="checkbox" />
+            <span>Interactive Grass</span>
+          </label>
+          <label class="v153-field" style="width:128px;">
+            <span>Wind Dir &deg; (0&ndash;360)</span>
+            <input id="v153-trackb-wind-dir" class="cad-input" type="range" min="0" max="360" step="1" value="20" />
+          </label>
+          <label class="v153-field" style="width:128px;">
+            <span>Wind (0&ndash;6)</span>
+            <input id="v153-trackb-wind-str" class="cad-input" type="range" min="0" max="6" step="0.2" value="0" />
+          </label>
+          <label class="v153-check v153-check-align">
+            <input id="v153-trackb-rotor-demo" class="cad-check" type="checkbox" />
+            <span>Test Rotor Hover</span>
           </label>
         </div>
 
@@ -600,6 +622,10 @@ export function initMapRosterTab(container, ctx = {}) {
   const trackBWakeBudget = container.querySelector("#v153-trackb-wake-budget");
   const trackBWakeDemo = container.querySelector("#v153-trackb-wake-demo");
   const trackBWaterWipe = container.querySelector("#v153-trackb-water-wipe");
+  const trackBGrassEnh = container.querySelector("#v153-trackb-grass-enh");
+  const trackBWindDir = container.querySelector("#v153-trackb-wind-dir");
+  const trackBWindStr = container.querySelector("#v153-trackb-wind-str");
+  const trackBRotorDemo = container.querySelector("#v153-trackb-rotor-demo");
   const btnTrackBUndo = container.querySelector("#v153-trackb-undo");
   const btnTrackBRedo = container.querySelector("#v153-trackb-redo");
   const btnTrackBDelSel = container.querySelector("#v153-trackb-del-sel");
@@ -644,7 +670,60 @@ export function initMapRosterTab(container, ctx = {}) {
     if (trackBWakeBudget) trackBWakeBudget.value = String(st.wakeTrailBudget);
     if (trackBWakeDemo) trackBWakeDemo.checked = Boolean(st.demoWakeEnabled);
     if (trackBWaterWipe) trackBWaterWipe.value = String(Math.round(st.waterWipeX * 100));
+    syncFoliageControlsFromDict(st.getFoliageStateDict());
+    if (trackBRotorDemo) trackBRotorDemo.checked = Boolean(st.rotorDemoEnabled);
     updateTrackBReadout();
+  }
+
+  function syncFoliageControlsFromDict(fol) {
+    const f = fol || DEFAULT_FOLIAGE_STATE;
+    if (trackBGrassEnh) trackBGrassEnh.checked = Boolean(f.grass_enhanced);
+    const wx = Array.isArray(f.wind_vec_xy) ? Number(f.wind_vec_xy[0]) : 0;
+    const wy = Array.isArray(f.wind_vec_xy) ? Number(f.wind_vec_xy[1]) : 0;
+    const mag = Math.hypot(wx, wy);
+    if (trackBWindStr) trackBWindStr.value = String(Number(Math.min(6, mag).toFixed(1)));
+    if (trackBWindDir && mag > 1e-4) {
+      const deg = ((Math.atan2(wy, wx) * 180) / Math.PI + 360) % 360;
+      trackBWindDir.value = String(Math.round(deg));
+    } else if (trackBWindDir && fol === DEFAULT_FOLIAGE_STATE) {
+      trackBWindDir.value = "20";
+    }
+  }
+
+  function readWindVecFromControls() {
+    const dirDeg = trackBWindDir ? Number(trackBWindDir.value) : 20;
+    const strVal = trackBWindStr ? Number(trackBWindStr.value) : 0;
+    const mag = Number.isFinite(strVal) ? Math.max(0, Math.min(12, strVal)) : 0;
+    if (mag <= 1e-5) return [0.0, 0.0];
+    const rad = ((Number.isFinite(dirDeg) ? dirDeg : 20) * Math.PI) / 180.0;
+    return [Number((Math.cos(rad) * mag).toFixed(4)), Number((Math.sin(rad) * mag).toFixed(4))];
+  }
+
+  function readFoliageStateFromControls() {
+    const base = loadedTrackBFoliage
+      ? { ...DEFAULT_FOLIAGE_STATE, ...loadedTrackBFoliage }
+      : { ...DEFAULT_FOLIAGE_STATE, wind_vec_xy: readWindVecFromControls() };
+    const grass_enhanced = trackBGrassEnh ? Boolean(trackBGrassEnh.checked) : base.grass_enhanced;
+    return {
+      ...base,
+      grass_enhanced,
+      wind_vec_xy: Array.isArray(base.wind_vec_xy) ? [base.wind_vec_xy[0], base.wind_vec_xy[1]] : readWindVecFromControls()
+    };
+  }
+
+  function isFoliageDictDefault(f) {
+    const wx = Array.isArray(f.wind_vec_xy) ? Number(f.wind_vec_xy[0]) : 0;
+    const wy = Array.isArray(f.wind_vec_xy) ? Number(f.wind_vec_xy[1]) : 0;
+    return (
+      Boolean(f.grass_enhanced) === DEFAULT_FOLIAGE_STATE.grass_enhanced &&
+      Math.abs(f.grass_density - DEFAULT_FOLIAGE_STATE.grass_density) < 1e-6 &&
+      Math.abs(f.grass_blade_height_px - DEFAULT_FOLIAGE_STATE.grass_blade_height_px) < 1e-6 &&
+      Math.abs(f.grass_bend_gain - DEFAULT_FOLIAGE_STATE.grass_bend_gain) < 1e-6 &&
+      Math.abs(wx - DEFAULT_FOLIAGE_STATE.wind_vec_xy[0]) < 1e-6 &&
+      Math.abs(wy - DEFAULT_FOLIAGE_STATE.wind_vec_xy[1]) < 1e-6 &&
+      Math.abs(f.wind_gust_strength - DEFAULT_FOLIAGE_STATE.wind_gust_strength) < 1e-6 &&
+      Math.abs(f.wind_gust_freq - DEFAULT_FOLIAGE_STATE.wind_gust_freq) < 1e-6
+    );
   }
 
   function syncWaterControlsFromDict(water) {
@@ -699,14 +778,19 @@ export function initMapRosterTab(container, ctx = {}) {
     loadedTrackBPointLights = [];
     loadedTrackBTactical = null;
     loadedTrackBWater = null;
+    loadedTrackBFoliage = null;
     if (trackBFowToggle) trackBFowToggle.checked = false;
     syncWaterControlsFromDict(DEFAULT_WATER_STATE);
+    syncFoliageControlsFromDict(DEFAULT_FOLIAGE_STATE);
     if (trackBWakeDemo) trackBWakeDemo.checked = false;
     if (trackBWaterWipe) trackBWaterWipe.value = "0";
+    if (trackBRotorDemo) trackBRotorDemo.checked = false;
     if (editor) {
       editor.state.resetWaterDefaults();
+      editor.state.resetFoliageDefaults();
       editor.state.waterWipeX = 0.0;
       editor.setDemoWakeEnabled(false);
+      editor.setRotorDemoEnabled(false);
     }
     updateTrackBReadout();
   }
@@ -855,6 +939,35 @@ export function initMapRosterTab(container, ctx = {}) {
     editor.state.waterWipeX = Math.max(0, Math.min(1, v / 100.0));
     editor.requestRender();
   });
+  trackBGrassEnh?.addEventListener("change", () => {
+    if (!editor) return;
+    editor.state.grassEnhanced = Boolean(trackBGrassEnh.checked);
+    loadedTrackBFoliage = editor.state.isFoliageDefault() ? null : editor.state.getFoliageStateDict();
+    editor.requestRender();
+    updateTrackBReadout();
+  });
+  function applyWindControlsToEditor() {
+    if (!editor) return;
+    editor.state.windVecXY = readWindVecFromControls();
+    loadedTrackBFoliage = editor.state.isFoliageDefault() ? null : editor.state.getFoliageStateDict();
+    editor.requestRender();
+    updateTrackBReadout();
+  }
+  trackBWindDir?.addEventListener("input", applyWindControlsToEditor);
+  trackBWindDir?.addEventListener("change", applyWindControlsToEditor);
+  trackBWindStr?.addEventListener("input", applyWindControlsToEditor);
+  trackBWindStr?.addEventListener("change", applyWindControlsToEditor);
+  trackBRotorDemo?.addEventListener("change", () => {
+    if (!editor) return;
+    const on = Boolean(trackBRotorDemo.checked);
+    if (on && !editor.state.grassEnhanced) {
+      editor.state.grassEnhanced = true;
+      if (trackBGrassEnh) trackBGrassEnh.checked = true;
+      loadedTrackBFoliage = editor.state.isFoliageDefault() ? null : editor.state.getFoliageStateDict();
+    }
+    editor.setRotorDemoEnabled(on);
+    updateTrackBReadout();
+  });
 
   btnTrackBUndo?.addEventListener("click", () => editor?.undo());
   btnTrackBRedo?.addEventListener("click", () => editor?.redo());
@@ -978,6 +1091,11 @@ export function initMapRosterTab(container, ctx = {}) {
       const wCheck = validateWaterState(curWater);
       if (wCheck.ok) state.water = wCheck.value;
     }
+    const curFoliage = hasEditorMap ? editor.state.getFoliageStateDict() : readFoliageStateFromControls();
+    if (!isFoliageDictDefault(curFoliage)) {
+      const fCheck = validateFoliageState(curFoliage);
+      if (fCheck.ok) state.foliage = fCheck.value;
+    }
     return state;
   }
 
@@ -1048,6 +1166,20 @@ export function initMapRosterTab(container, ctx = {}) {
           loadedTrackBWater = null;
           editor?.state.resetWaterDefaults();
           syncWaterControlsFromDict(DEFAULT_WATER_STATE);
+          editor?.requestRender();
+        }
+        if (res.state_json.foliage !== undefined && res.state_json.foliage !== null) {
+          const fCheck = validateFoliageState(res.state_json.foliage);
+          if (fCheck.ok) {
+            loadedTrackBFoliage = fCheck.value;
+            editor?.state.applyFoliageStateDict(fCheck.value);
+            syncFoliageControlsFromDict(fCheck.value);
+            editor?.requestRender();
+          }
+        } else {
+          loadedTrackBFoliage = null;
+          editor?.state.resetFoliageDefaults();
+          syncFoliageControlsFromDict(DEFAULT_FOLIAGE_STATE);
           editor?.requestRender();
         }
       }
@@ -1240,6 +1372,15 @@ export function initMapRosterTab(container, ctx = {}) {
       }
       nextWater = wCheck.value;
     }
+    let nextFoliage = null;
+    if (parsed.foliage !== undefined && parsed.foliage !== null) {
+      const fCheck = validateFoliageState(parsed.foliage);
+      if (!fCheck.ok) {
+        notify(`Invalid vst2d/1 foliage: ${fCheck.error}`, "error");
+        return;
+      }
+      nextFoliage = fCheck.value;
+    }
 
     if (nextYaw !== null) trackBYawInput.value = String(nextYaw);
     if (nextPitch !== null) trackBPitchInput.value = String(nextPitch);
@@ -1251,6 +1392,7 @@ export function initMapRosterTab(container, ctx = {}) {
     loadedTrackBPointLights = plCheck.value;
     loadedTrackBTactical = tacCheck.value;
     loadedTrackBWater = nextWater;
+    loadedTrackBFoliage = nextFoliage;
 
     if (editor && editor.hasLoadedMap()) {
       if (nextBiome) editor.state.setBiome(nextBiome);
@@ -1268,14 +1410,23 @@ export function initMapRosterTab(container, ctx = {}) {
       });
       if (nextWater) editor.state.applyWaterStateDict(nextWater);
       else editor.state.resetWaterDefaults();
+      if (nextFoliage) editor.state.applyFoliageStateDict(nextFoliage);
+      else editor.state.resetFoliageDefaults();
       // Reset WebGL2 heights to clean base and replay parsed.craters[] into live heightfield
       editor.replayCraters(nextCraters);
       syncEditorControlsFromState();
     } else {
+      if (editor) {
+        if (nextWater) editor.state.applyWaterStateDict(nextWater);
+        else editor.state.resetWaterDefaults();
+        if (nextFoliage) editor.state.applyFoliageStateDict(nextFoliage);
+        else editor.state.resetFoliageDefaults();
+      }
       if (trackBFowToggle) {
         trackBFowToggle.checked = Boolean(loadedTrackBTactical?.fow_enabled);
       }
       syncWaterControlsFromDict(nextWater || DEFAULT_WATER_STATE);
+      syncFoliageControlsFromDict(nextFoliage || DEFAULT_FOLIAGE_STATE);
     }
 
     mapCanvas2dBox.hidden = false;
