@@ -64,7 +64,7 @@ Implemented in `frontend/modules/track_b_editor_gl.js` (ES module, Node-importab
 - **Undo/Redo**: `MAX_UNDO_STEPS = 20` with full pyramid rebuild and `u_z_min`/`u_z_max` refresh.
 - **RFC-1950 Transport**: `zlibCompressRfc1950` / `zlibDecompressRfc1950` use concurrent write/read draining (Web Streams `CompressionStream("deflate")` in browser, `node:zlib` in Node) to avoid deadlocks above 64 KB; `bytesToBase64Chunked` uses `BASE64_CHUNK_BYTES = 16384`.
 - **`tab_map_roster.js`**: connects left map/2D/`vst2d/1` panel (enforcing 256 KB limit on imported `vst2d/1` JSON, `yaw_deg`, `pitch_deg` in `15..80`, `pixel_scale` in `1.0..8.0`) and right Dual-Atlas SB gauge + roster builder + `sim/probe` panel.
-- **Service Worker (`frontend/sw.js`)**: `CACHE_NAME = "voxelstack-shell-v280"`, `32` `SHELL_URLS`, network-first, bypasses non-`GET`, cross-origin, and `/api/`.
+- **Service Worker (`frontend/sw.js`)**: `CACHE_NAME = "voxelstack-shell-v281"`, `32` `SHELL_URLS`, network-first, bypasses non-`GET`, cross-origin, and `/api/`.
 
 ### `v1.6.4` Water Lab, Turning Wake Parity & `vst2d/1` Validator
 - **`track_b_editor_gl.js` water parity**: mirrors `VoxelTerrainCanvas2D`'s 6-layer pixel water (`water_layers_mask` bitfield `0..63`, `water_quantize_levels` `0..16`, `wake_trail_budget` `20..128`) and curved sailed-path wakes via `validateWaterState(raw)`, `computeWaterWaveOffset(wx, wy, timeSec, amp)`, `rankWaterWakeSources(sources, camCenterXY, maxSlots, reservedSlots)`, `registerWaterWakeSource(id, worldXY, dirXY, speed, halfLen, halfW, reserved)`, `unregisterWaterWakeSource(id)`, `stepWaterWakes(dt)`, and `demoWakeEnabled`.
@@ -72,6 +72,13 @@ Implemented in `frontend/modules/track_b_editor_gl.js` (ES module, Node-importab
 - **`tab_map_roster.js` Water Lab controls**: `Enhanced Water`, `Pixel Stepping (0–16)`, `Trail Budget (20–128)`, `Demo Turning Wake`, and `Wipe A/B (0–100)`.
 - **Python `vst2d/1` validator parity**: `engine/tileset_exporter.py` exposes `validate_vst2d_water(raw_water)` matching `validateWaterState` and `VoxelTerrainCanvas2D`'s `WATER_STATE_KEYS`.
 - **MIT attribution**: `v1.6.4` water layering, wave buoyancy, and sailed-path wake mechanics are cleanly reimplemented in pure JS/GLSL/Python with inspiration from `dominonotesexpert/pixel-summer-harbor` (MIT) and `Cozywater 0.3.3` (`floater.ts`, `wakeState.ts`, MIT).
+
+### `v1.6.5` Track B Air Field, Interactive Grass & Foliage/Air Lab
+- **`track_b_editor_gl.js` air-field & grass parity (`0 B` extra VRAM)**: mirrors `VoxelTerrainCanvas2D`'s uniform-only air field (`AIR_MAX_ROTORS = 4`, `AIR_MAX_BLASTS = 8`, `AIR_BLAST_MAX_AGE_SEC = 8.0`, `AIR_BLAST_MIN_ENV = 0.01`, `14` GLSL ES 3.00 uniforms, reuses `splat_tex` & `tread_tex` -> `249,418 B` unchanged on `129×129`) via `DEFAULT_FOLIAGE_STATE`, `validateFoliageState(raw)`, `computeRotorGroundEffect(altVox, geHeightVox)`, `evalAirForceXY(state, wx, wy, timeSec, phaseSeed)`, `registerRotorDownwashSource(...)`, `unregisterRotorDownwashSource(id)`, `triggerBlastShockwave(...)`, `stepAirField(dt)`, `clearAirField()`, `getAirFieldStats()`, and `setRotorDemoEnabled(enabled)` (smoothly orbits `"__demo_rotor"`, cleaned up on disable/`dispose()`).
+- **Live crater shockwaves**: interactive `crater` brush strokes call `triggerBlastShockwave()`; static `replayCraters()` never emits shockwaves. Optional `vst2d/1` `"foliage"` (7 keys) is omitted when default and atomically validated on import.
+- **`tab_map_roster.js` Foliage & Air Lab controls**: `Interactive Grass` (`#v153-trackb-grass-enh`), `Wind Dir` (`#v153-trackb-wind-dir`), `Wind` (`#v153-trackb-wind-str`), and `Test Rotor Hover` (`#v153-trackb-rotor-demo`; auto-enables `Interactive Grass`), bidirectionally synced across Load/Download/Export/Reset.
+- **Python `vst2d/1` validator parity**: `engine/tileset_exporter.py` exposes `validate_vst2d_foliage(raw_foliage)` matching `validateFoliageState` and `VoxelTerrainCanvas2D`'s `FOLIAGE_STATE_KEYS`.
+- **MIT attribution**: `v1.6.5` air-field dynamics, flexible-prop springs, coupled rotorcraft kinematics, and ramp-quantized FX rings are cleanly reimplemented in pure JS/GLSL/Python with inspiration from `danielwh2/ply2d` (`stepFlexibleProps`, `stepRotorcraftCoupled`, `auditKinematics`, `FxBuffer`, MIT).
 
 ## 4. Bidirectional `.aseprite` Bridge
 
@@ -113,3 +120,11 @@ Implemented in `engine/html_exporter.py` (zero-CORS classic IIFE `<script>` safe
 - **Deterministic `D24 Depth-Bucket` (`runtime/voxel_gl_runtime.js`):** Opt-in via `depthBuckets: true` (`depthSlots` clamped `2..256`, default `64` when enabled; `1` when disabled). Computes order-independent `stableSlot` via `computeStableDepthSlot(entityKey, partKey, totalSlots)` and stable `entityId` via `computeStableEntityId(entityKey)` (FNV-1a 32-bit, independent of array index `ei`). Packs `entityId + stableSlot * 256.0` into `aInstMeta.x` (`LIVE_OBB`) and `stableSlot` into `aInstMeta.w` (`IMPOSTOR`), applying `computeD24BucketDepth(rawDepth, slot, totalSlots)` for `G4` `0 px` draw-order invariance on coplanar overlapping instances.
 - **Live `SPRITE STACK` (`marchStack`) & Diagonal Wipe (`runtime/shaders/voxel_dda.glsl`, `voxel_post.glsl`):** `uViewMode` (`0=final`, `1=sprite_stack`, `2=normals`, `3=volume_ao`, `4=wipe`), `uStackGap` (default `0.38`), `uWipeOffset`. `marchStack` handles `6-DOF` rays (`dG.z >= 0`, horizontal `|dG.z| < 1e-5`, cutaway `cell.x == 0`), splits `wipe` into 4 bands (`FINAL | SPRITE STACK | NORMALS | VOLUME AO`), disables outlines on modes `1..3` (and masks `wipe` outlines to `FINAL` so `1 px` air gaps stay clean), and quantizes composite wipe seams to art-pixel UV centers with bloom suppressed over `NORMALS`/`VOLUME AO`.
 - **Headless WebGL2 / SwiftShader `gl.finish()` readback pitfall:** Before pixel readbacks (`readPixels`, canvas screenshots, or `G4` parity checks) in headless Chromium/SwiftShader, issue `gl.finish()` after `renderFrame()` and read back within the same frame/tick (or with `preserveDrawingBuffer: true`); otherwise asynchronous tiling returns stale or zeroed pixels even when shaders compiled cleanly.
+
+## 6. Lessons (Failure -> Guard -> Gate)
+
+| Failure Mode | Guard | Gate |
+| :--- | :--- | :--- |
+| Unloaded-editor `vst2d/1` Load followed by UI toggle wipes loaded `foliage` / `wind_vec_xy` | Sync `editor.state` in the unloaded `else` branch; bind `change` alongside `input` and fall back to `readWindVecFromControls()` when `loadedTrackBFoliage` is null | `test_v160` + Chrome UI |
+| Static `replayCraters()` spawns spurious shockwaves on reload/undo | Emit `triggerBlastShockwave()` only on live interactive `crater` brush strokes | `G31` / `test_v165_foliage_editor.mjs` |
+| Grass/air textures pushing Track B over `256 KB` VRAM cap | Uniform-only air arrays (`4` rotors, `8` blasts) + reuse `splat_tex`/`tread_tex` (`+0 B` VRAM, `249,418 B`) | `G31-VK` + WebGL2 |

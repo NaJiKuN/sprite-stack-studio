@@ -64,6 +64,14 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
 | `wake_trail_budget` | `int` (`20..128`) | `64` |
 | `wake_trail_spacing_vox` | `float` (`0.20..1.0`, step `0.05`) | `0.50` |
 | `wake_trail_lifetime_sec` | `float` (`1.0..20.0`, step `0.5`) | `9.0` |
+| `grass_enhanced` | `bool` | `false` (`v1.6.5` opt-in interactive grass) |
+| `grass_density` | `float` (`0.0..1.0`, step `0.02`) | `0.65` |
+| `grass_blade_height_px` | `float` (`1.0..6.0`, step `0.25`) | `3.0` |
+| `grass_bend_gain` | `float` (`0.0..3.0`, step `0.05`) | `1.0` |
+| `wind_vec_xy` | `Vector2` (`[-12..12]` per axis) | `Vector2.ZERO` |
+| `wind_gust_strength` | `float` (`0.0..3.0`, step `0.05`) | `0.35` |
+| `wind_gust_freq` | `float` (`0.05..4.0`, step `0.05`) | `0.65` |
+| `animate_air_field` | `bool` | `true` |
 
 ### Public Methods
 
@@ -114,6 +122,17 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
   - `static rank_water_wake_sources(sources: Array[Dictionary], cam_center_xy: Vector2, max_slots: int = 8, reserved_slots: int = 2) -> Array[Dictionary]` — permutation-invariant ranking.
 - Optional `vst2d/1` `"water"` section: serialized when non-default; validated keys are `enhanced`, `layers_mask`, `quantize_levels`, `caustics_strength`, `ripple_strength`, `shore_foam_rings`, `bed_refraction_strength`, `wave_amp`, `trail_budget` (`WATER_STATE_KEYS`). Defaults omit `"water"` for byte-identical legacy `vst2d/1` exports.
 
+**`v1.6.5` Unified Air Field & Interactive Pixel Grass (`0 B` extra VRAM, `+0 DC`)**
+- Uniform-only air field (`AIR_MAX_ROTORS = 4`, `AIR_MAX_BLASTS = 8`, `AIR_BLAST_MAX_AGE_SEC = 8.0`, `AIR_BLAST_MIN_ENV = 0.01`): reuses existing `splat_tex` & `tread_tex` (`249,418 B` unchanged on `129×129`).
+- Air-field API:
+  - `static compute_rotor_ground_effect(alt_vox: float, ge_height_vox: float) -> float` — `1.0 / (1.0 + (alt / h)^2)` (`1.0` at `alt == 0`, strictly decreasing, NaN/Inf-guarded).
+  - `register_rotor_downwash_source(id: String, world_xy: Vector2, alt_vox: float, strength: float, radius_vox: float = 42.0, ge_height_vox: float = 28.0) -> bool` — deterministic FNV-1a phase offset, top-4 `(-eff_strength, id)` ranking (permutation-invariant).
+  - `unregister_rotor_downwash_source(id: String) -> void`
+  - `trigger_blast_shockwave(world_xy: Vector2, power: float = 4.0, speed_vox_s: float = 95.0, ring_width_vox: float = 14.0, decay_rate: float = 1.65) -> bool` — cap `8`, FIFO eviction, also fired by live `carve_crater()`.
+  - `step_air_field(delta: float) -> void` — clamps `dt` to `[0..0.25]`, expires faded blasts (`age > 8.0` or `exp(-age * decay) < 0.01`).
+  - `clear_air_field() -> void` / `get_air_field_stats() -> Dictionary` / `sample_air_force_xy(world_xy: Vector2, time_sec: float = -1.0, phase_seed: float = 0.0) -> Vector2` (exact CPU mirror of shader `eval_air_force_xy`).
+- Optional `vst2d/1` `"foliage"` section (7 validated keys in `FOLIAGE_STATE_KEYS`): `grass_enhanced`, `grass_density`, `grass_blade_height_px`, `grass_bend_gain`, `wind_vec_xy`, `wind_gust_strength`, `wind_gust_freq`. Omitted when all 7 match defaults; atomically validated on import (`Phase 1` reject before mutation, `Phase 2` reset + `clear_air_field()`).
+
 ---
 
 ## 2. `SpriteStack2D` (`SpriteStack2D.gd`, `extends Node2D`)
@@ -163,6 +182,9 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 | `buoyancy_bank_gain` / `buoyancy_bow_rise_gain` / `buoyancy_wave_amp` | `0.25` / `0.12` / `0.45` | Turn bank, bow rise & local fallback wave amplitude |
 | `water_reflection_enabled` / `water_reflection_alpha` / `water_reflection_ripple_px` | `false` / `0.48` / `1.8` | `v1.6.4` wet-clipped inverted `mirror_z` reflection pass |
 | `water_level_z` / `water_hull_occlude_strength` | `0.0` / `0.40` | Standalone reflection plane Z & hull occlusion dimming (`0.0..0.85`) |
+| `flexible_prop_enabled` / `flexible_stiffness` / `flexible_damping` | `false` / `32.0` / `6.5` | `v1.6.5` `FlexiblePropBody2D` spring-damper prop sway (`stiffness` `1..200`, `damping` `0.1..40`) |
+| `flexible_max_bend_px` / `flexible_force_gain` | `10.0` / `1.0` | Radial clamp (`0..48 px`) & air-force multiplier (`0..6`) |
+| `rotorcraft_enabled` | `false` | `v1.6.5` `RotorcraftBody2D` coupled pitch/roll & downwash/wake integration |
 
 ### Public Methods
 
@@ -199,6 +221,10 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
   - `get_buoyancy_body() -> BuoyancyBody2D` / `get_buoyancy_heave_z() -> float`
   - Reflections render an inverted `mirror_z` pass (higher Z drawn first so the hull sits cleanly on top) clipped strictly to wet pixels (`0` dry-land leak), inside a lazy `_ReflectionGroup` (standalone) or `_BatchReflectionGroup` (`SpriteStackBatch2D`) placed at `z_index = -1` strictly behind shadows and units.
   - `set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: float, rebuild_standalone: bool = true, reflection_rid: RID = RID()) -> void`
+- **`v1.6.5` `FlexiblePropBody2D`, `RotorcraftBody2D` & Ramp-Quantized `_fx_rid` Rings:**
+  - Inner class `FlexiblePropBody2D` (`get_flexible_prop_body()`, `reset_flexible_prop()`, `step_flexible_prop(dt, world_xy, terrain_node = null, time_sec = -1.0, phase_seed = 0.0) -> Dictionary`): NaN/Inf-guarded, `<= 0.02s` substepped spring-damper (with extra `0.5 / c` cap when `damping > 25.0`), perpendicular flutter, radial clamp, and un-squashed `view_yaw`-plane `deform_shear_xy`.
+  - Inner class `RotorcraftBody2D` (`get_rotorcraft_body()`, `reset_rotorcraft()`, `step_rotorcraft(dt, target_vel_xy, target_alt_vox, terrain_node = null, rotor_id = "") -> Dictionary`): coupled pitch/roll (`-a_fwd * air_k`, `+a_rgt * air_k`), skid lock at `alt = 0`, downwash registration + low-hover flooded-water wake register/unregister with `WeakRef` cleanup on `_exit_tree()` and `NOTIFICATION_PREDELETE`, and static `audit_kinematics(...)` checking NaN/Inf, negative altitude, max tilt/speed, ground tilt, and accel spikes.
+  - Ramp-quantized `_fx_rid` rings (`MAX_FX_SPECKS = 32`, 1 px dark outline, zero batch-ID viewport pollution): `emit_rotor_dust_ring(local_offset_px = ZERO, radius_px = 14.0, ramp_colors = ..., count = 8, speed_px = 28.0, life_sec = 0.45) -> int` and `emit_shockwave_ring(local_offset_px = ZERO, max_radius_px = 36.0, ramp_colors = ..., life_sec = 0.38) -> int`.
 
 ### `v1.6.2` Pitfalls & Negative Controls (`G1–G3`)
 
@@ -233,8 +259,8 @@ Shared offscreen outline/shadow compositor and Y-banded `MultiMeshInstance2D` sw
 1. `set_terrain_binding(binding: Dictionary) -> void`
 2. `update_swarm_camera_and_sun(yaw_deg: float, pitch_deg: float, sun_az_deg: float, sun_elev_deg: float, pixel_scale: float, terrain_z_min: float, terrain_z_max: float, swarm_key: String = "") -> void`
 3. `set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void`
-4. `register_swarm_asset(swarm_key: String, manifest_path: String, config: Dictionary = {}) -> Error` — `config` keys: `pixel_scale`, `yaw_deg`, `pitch_deg`, `sun_az_deg`, `sun_elev_deg`, `z_scale`, `shadow_color`, `shading_bands`, `hue_shift_strength`, `self_shadow_strength`, `part_idx`.
-5. `set_swarm_instances(swarm_key: String, instances: Array) -> void` — accepts `Vector2` or `Dictionary` entries (`pos`, `world_pos`, `flags`, `team_rgb`, `use_team`, `pixel_scale`, `custom_data`). Flag bit `0` = X-Ray, bit `1` = `fow_visible_in_explored`.
+4. `register_swarm_asset(swarm_key: String, manifest_path: String, config: Dictionary = {}) -> Error` — `config` keys: `pixel_scale`, `yaw_deg`, `pitch_deg`, `sun_az_deg`, `sun_elev_deg`, `z_scale`, `shadow_color`, `shading_bands`, `hue_shift_strength`, `self_shadow_strength`, `part_idx`, plus `v1.6.5` `flexible_foliage` (`bool`, default `false`), `max_bend_px` (`0.0` rigid / `12.0` flexible, clamped `0..48` — pads both main & shadow quads), `flex_gain` (`0..6`).
+5. `set_swarm_instances(swarm_key: String, instances: Array) -> void` — accepts `Vector2` or `Dictionary` entries (`pos`, `world_pos`, `flags`, `team_rgb`, `use_team`, `pixel_scale`, `custom_data`). Flag bit `0` = X-Ray, bit `1` = `fow_visible_in_explored`, bit `2` (`4`) = `flexible_foliage` GPU bend (rigid `bit 2 == 0` stays on untouched `0 px` diff path; main, flat shadow, and terrain-conforming shadow bend in lockstep via `eff_deform_shear`/`eff_deform_squash`).
 6. `get_swarm_draw_call_count(swarm_key: String = "") -> int`
 7. `clear_swarm_batch(swarm_key: String = "") -> void`
 
@@ -260,23 +286,39 @@ Lazy quantized-yaw 1-quad CPU LRU cache for mobile or low-end GPUs (`0` extra `S
 
 Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. Loads SDK scripts dynamically from `["res://addons/sprite_stack_2d", "res://sprite_stack_2d", "res://"]` with zero SDK `class_name` annotations.
 
-- **Constants:** `MAP_NAMES` (`skirmish_valley`, `urban_ruins`, `arctic_ridge`, `archipelago_straits`, `desert_canyon`), `DEFAULT_MAP_NAME` (`"skirmish_valley"`), `SWARM_KEY_TREES` (`"pine_tree"`), `TREE_COUNT` (`24`), `TREE_SWARM_FLAGS` (`2`), `RENDER_MODE_SINGLE_QUAD_FAST` (`1`), `TANK_MOVE_SPEED` (`42.0`), `TROOPER_MOVE_SPEED` (`28.0`), `TANK_FOW_RADIUS` (`160.0`), `TROOPER_FOW_RADIUS` (`115.0`), `TANK_RANGE_VOX` (`140.0`), `TROOPER_RANGE_VOX` (`82.0`), `MAX_TRANSIENT_LIGHTS` (`16`), `MUZZLE_FLASH_SEC` (`0.16`), `EXPLOSION_FLASH_SEC` (`0.55`).
+- **Constants:** `MAP_NAMES` (`skirmish_valley`, `urban_ruins`, `arctic_ridge`, `archipelago_straits`, `desert_canyon`), `DEFAULT_MAP_NAME` (`"skirmish_valley"`), `SWARM_KEY_TREES` (`"pine_tree"`), `TREE_COUNT` (`24`), `TREE_SWARM_FLAGS` (`2`), `TREE_SWARM_FLAGS_FLEX` (`6`, `TREE_SWARM_FLAGS | 4`), `RENDER_MODE_SINGLE_QUAD_FAST` (`1`), `TANK_MOVE_SPEED` (`42.0`), `TROOPER_MOVE_SPEED` (`28.0`), `TANK_FOW_RADIUS` (`160.0`), `TROOPER_FOW_RADIUS` (`115.0`), `TANK_RANGE_VOX` (`140.0`), `TROOPER_RANGE_VOX` (`82.0`), `MAX_TRANSIENT_LIGHTS` (`16`), `MUZZLE_FLASH_SEC` (`0.16`), `EXPLOSION_FLASH_SEC` (`0.55`).
 - **Exported properties:** `initial_map_name` (`DEFAULT_MAP_NAME`), `quicksave_path` (`"user://game2d_quicksave.vst2d.json"`), `start_with_fow` (`true`), `start_with_xray` (`true`).
 - **Public methods:**
   - `load_map(map_name: String) -> bool`
-  - `step_simulation(dt: float) -> void`
+  - `step_simulation(dt: float, step_wakes: bool = true) -> void` — SceneTree `_process(delta)` passes `false` so child terrain steps wakes and air field at exact `1.0x`.
   - `select_unit_by_id(unit_id: String, additive: bool = false) -> bool` / `select_all_units() -> void`
   - `issue_move_order(target_xy: Vector2) -> int`
-  - `fire_artillery_at(target_xy: Vector2) -> Dictionary`
+  - `fire_artillery_at(target_xy: Vector2) -> Dictionary` — also triggers `trigger_blast_shockwave()` and `emit_shockwave_ring()`.
   - `set_fow_enabled(enabled: bool) -> void` / `set_xray_enabled(enabled: bool) -> void` / `set_crater_tool_active(active: bool) -> void`
   - `set_enhanced_water(enabled: bool) -> void` — toggles 6-layer pixel water (`[V] Water FX` / `KEY_V`).
+  - `set_foliage_wind_enabled(enabled: bool) -> void` — toggles interactive grass, wind, and tree swarm `flags` `2 <-> 6` (`[G] Wind/Grass` / `KEY_G`).
+  - `spawn_rotor_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` / `despawn_rotor_demo_craft() -> void` / `set_rotor_demo_enabled(enabled: bool) -> void` — opt-in hovering rotorcraft kept separate from the `5` default dry-land units (`[H] Rotor Hover` / `KEY_H`), orbiting with downwash and periodic dry-land dust rings.
   - `spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` — spawns/respawns `patrol_0` on water with buoyancy, reflections, and turning wakes; `tank_1` is flagged `"amphibious": true`.
   - `quicksave(path: String = "") -> Dictionary`
-  - `quickload(path: String = "") -> Dictionary` — updates active map name, syncs HUD selector, and respawns trees on dry cells when `reloaded_map` is `true`.
-  - `get_state_summary() -> Dictionary`
+  - `quickload(path: String = "") -> Dictionary` — updates active map name, syncs HUD selector, syncs foliage wind state, and respawns trees on dry cells when `reloaded_map` is `true`.
+  - `get_state_summary() -> Dictionary` — includes `foliage_wind_enabled` and `rotor_demo_active`.
 
 ---
 
-## 6. `v1.6.4` Attribution
+## 6. Lessons (Failure -> Guard -> Gate)
 
-The `v1.6.4` Unified 2D pixel water layering, 4-point `BuoyancyBody2D`, and sailed-path turning wake algorithms are cleanly reimplemented in pure GDScript/GLSL with inspiration from `dominonotesexpert/pixel-summer-harbor` (MIT) and `Cozywater 0.3.3` (`floater.ts`, `wakeState.ts`, MIT).
+| Failure Mode | Guard | Gate |
+| :--- | :--- | :--- |
+| Rotor hub `dist -> 0` radial direction singularity / spike | Multiply rotor push by `smoothstep(0.0, 2.0, dist)` (blast `smoothstep(0.0, 1.5, dist)`) | `G31-CPU` |
+| Double-squashed `deform_shear_xy.y` under pitched camera projection | Rotate wind/tilt vectors into the un-squashed `view_yaw` plane without applying pitch squash twice | `G30` / `G31` |
+| Inverted rotorcraft pitch sign (forward accel leaning nose up) | Negate forward accel in `RotorcraftBody2D` tilt target (`-a_fwd * air_k`, matching `-fwd * sin(p_rad)`) | `G31-CPU` |
+| SceneTree `2x` double-step on wakes & air field | Pass `step_simulation(delta, false)` from `_process(delta)` so child terrain advances both at `1.0x` | `G30` / `G31` |
+| `MultiMesh` quad clipping when flexible trees bend past static bounds | Pad both main and shadow swarm meshes by `max_bend_px` (`0` when `flexible_foliage = false`) | `G31-VK` |
+| High damping (`c > 25`) Euler blow-up or off-tree rotor/wake leak | Substep cap `0.5 / c` when `c > 25.0`; WeakRef unregister in `_exit_tree()` & `NOTIFICATION_PREDELETE` | `G31-CPU` |
+
+---
+
+## 7. Attribution (`v1.6.4` & `v1.6.5`)
+
+- **`v1.6.4`:** Unified 2D pixel water layering, 4-point `BuoyancyBody2D`, and sailed-path turning wake algorithms are cleanly reimplemented in pure GDScript/GLSL with inspiration from `dominonotesexpert/pixel-summer-harbor` (MIT) and `Cozywater 0.3.3` (`floater.ts`, `wakeState.ts`, MIT).
+- **`v1.6.5`:** Unified air field, `FlexiblePropBody2D`, `RotorcraftBody2D` + `audit_kinematics`, and ramp-quantized `_fx_rid` dust/shockwave rings are cleanly reimplemented in pure GDScript/GLSL with inspiration from `danielwh2/ply2d` (`stepFlexibleProps`, `stepRotorcraftCoupled`, `auditKinematics`, `FxBuffer`, MIT).
