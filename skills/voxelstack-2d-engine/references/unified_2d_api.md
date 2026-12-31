@@ -126,7 +126,8 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
 - Uniform-only air field (`AIR_MAX_ROTORS = 4`, `AIR_MAX_BLASTS = 8`, `AIR_BLAST_MAX_AGE_SEC = 8.0`, `AIR_BLAST_MIN_ENV = 0.01`): reuses existing `splat_tex` & `tread_tex` (`249,418 B` unchanged on `129×129`).
 - Air-field API:
   - `static compute_rotor_ground_effect(alt_vox: float, ge_height_vox: float) -> float` — `1.0 / (1.0 + (alt / h)^2)` (`1.0` at `alt == 0`, strictly decreasing, NaN/Inf-guarded).
-  - `register_rotor_downwash_source(id: String, world_xy: Vector2, alt_vox: float, strength: float, radius_vox: float = 42.0, ge_height_vox: float = 28.0) -> bool` — deterministic FNV-1a phase offset, top-4 `(-eff_strength, id)` ranking (permutation-invariant).
+  - `register_rotor_downwash_source(id: String, world_xy: Vector2, alt_vox: float, strength: float, radius_vox: float = 42.0, ge_height_vox: float = 28.0, flutter_amp: float = 0.22) -> bool` — deterministic FNV-1a phase offset, top-4 `(-eff_strength, id)` ranking (permutation-invariant); `flutter_amp` packs into the existing unused `.w` slot of `u_rotor_rad_ge_ph[4]` (`0.22` default matches `v1.6.5`).
+  - `register_brush_parting_source(id: String, world_xy: Vector2, radius_vox: float = 10.0, strength: float = 2.4) -> bool` — `v1.6.6` convenience wrapper (`alt = 0.0`, `ge_height = 28.0`, `flutter_amp = 0.0`) for smooth temporary grass & flexible bush parting behind ground units (`+0` uniforms, `+0 B` VRAM).
   - `unregister_rotor_downwash_source(id: String) -> void`
   - `trigger_blast_shockwave(world_xy: Vector2, power: float = 4.0, speed_vox_s: float = 95.0, ring_width_vox: float = 14.0, decay_rate: float = 1.65) -> bool` — cap `8`, FIFO eviction, also fired by live `carve_crater()`.
   - `step_air_field(delta: float) -> void` — clamps `dt` to `[0..0.25]`, expires faded blasts (`age > 8.0` or `exp(-age * decay) < 0.01`).
@@ -185,6 +186,8 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 | `flexible_prop_enabled` / `flexible_stiffness` / `flexible_damping` | `false` / `32.0` / `6.5` | `v1.6.5` `FlexiblePropBody2D` spring-damper prop sway (`stiffness` `1..200`, `damping` `0.1..40`) |
 | `flexible_max_bend_px` / `flexible_force_gain` | `10.0` / `1.0` | Radial clamp (`0..48 px`) & air-force multiplier (`0..6`) |
 | `rotorcraft_enabled` | `false` | `v1.6.5` `RotorcraftBody2D` coupled pitch/roll & downwash/wake integration |
+| `pixel_snap_motion` | `true` | `v1.6.6` snap `quantize_micro = true` pose layers to art-pixel steps (`pixel_snap_step = 0.5`, range `0.05..4.0`) |
+| `altitude_vox` | `0.0` | `v1.6.6` standalone vertical lift (`0.0` when terrain-bound; lifts stack & offsets flat shadow) |
 
 ### Public Methods
 
@@ -225,6 +228,15 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
   - Inner class `FlexiblePropBody2D` (`get_flexible_prop_body()`, `reset_flexible_prop()`, `step_flexible_prop(dt, world_xy, terrain_node = null, time_sec = -1.0, phase_seed = 0.0) -> Dictionary`): NaN/Inf-guarded, `<= 0.02s` substepped spring-damper (with extra `0.5 / c` cap when `damping > 25.0`), perpendicular flutter, radial clamp, and un-squashed `view_yaw`-plane `deform_shear_xy`.
   - Inner class `RotorcraftBody2D` (`get_rotorcraft_body()`, `reset_rotorcraft()`, `step_rotorcraft(dt, target_vel_xy, target_alt_vox, terrain_node = null, rotor_id = "") -> Dictionary`): coupled pitch/roll (`-a_fwd * air_k`, `+a_rgt * air_k`), skid lock at `alt = 0`, downwash registration + low-hover flooded-water wake register/unregister with `WeakRef` cleanup on `_exit_tree()` and `NOTIFICATION_PREDELETE`, and static `audit_kinematics(...)` checking NaN/Inf, negative altitude, max tilt/speed, ground tilt, and accel spikes.
   - Ramp-quantized `_fx_rid` rings (`MAX_FX_SPECKS = 32`, 1 px dark outline, zero batch-ID viewport pollution): `emit_rotor_dust_ring(local_offset_px = ZERO, radius_px = 14.0, ramp_colors = ..., count = 8, speed_px = 28.0, life_sec = 0.45) -> int` and `emit_shockwave_ring(local_offset_px = ZERO, max_radius_px = 36.0, ramp_colors = ..., life_sec = 0.38) -> int`.
+- **`v1.6.6` 5-Channel World-Space Pose Stack, Gyro Turret, Altitude, Actuators & Motion Wrappers:**
+  - **5-channel Pose Stack:** `set_pose_layer(tag, shear_xy, squash_z = 1.0, twist_z = 0.0, alt_vox = 0.0, xy_scale = 1.0, in_view_space = false, quantize_micro = false)`, `clear_pose_layer(tag)`, `clear_all_pose_layers()`, `get_pose_layer(tag)`. Stores `world_shear_xy` per layer and rotates the sum through live `R(view_yaw)` on layer writes and inside the `yaw_deg` setter (`360°` orbit invariance on sleeping tilted tanks). `xy_scale` preserves volume cleanly without mutating legacy `squash_stretch`.
+  - **Dirty pose hashing (`_compute_pose_sig`):** hashes `altitude_vox`, `_pose_alt_vox`, `pixel_snap_motion`, `pixel_snap_step`, `_pose_xy_scale`, `_collapse_active`, `_collapse_elapsed`, `_part_deform_scales`, `_part_follow_through_yaws`, and `_part_actuator_states` so updates never stall behind a stale cached pose.
+  - **80% gyro turret & ring continuity:** `set_part_deform_scale(part_id, scale)` (e.g., `0.20` turret vs `1.0` hull, inherited by descendants) drives shader uniforms `part_deform_scale` and `part_deform_base_offset_xy = deform_shear_xy * (1.0 - p_scale) * u_base` (computed from the exact `(min_z, dyn_max_z)` sent to the shader) for exact zero-gap continuity at the turret ring.
+  - **Standalone `altitude_vox` lift & `@socket` sync:** `get_standalone_altitude_lift_px() -> float` returns `0.0` when terrain-bound (`_terrain_binding_enabled`), preventing double-lift; otherwise offsets `_outline_sprite.position.y`, `_stack_root_rid`, `SpriteStackBatch2D` instance transform (`-lift_px`), and flat shadow projection (`+altitude_vox * shadow_k`). `get_socket_screen_pos()` / `_sync_socket_decals()` / `trigger_fire()` sync with parent deform offset/shear, squash, and standalone lift.
+  - **Static `"piston"` envelope & `"scan_pause"`:** `"piston"` parts pad `min_z`/`dyn_max_z` to their static max stroke envelope (`base_z ± ceil(stroke_px)`) so neighboring `u_def` never wobbles and top slices never clip. `"scan_pause"` pauses turret/dish sweeps smoothly.
+  - **Follow-through, `Actuator2D` & collapse:** `set_part_follow_through(part_id, freq = 4.5, damp = 0.55, max_lag_deg = 22.0)`, `set_part_actuator(part_id, target_01, delta_xyz = ZERO, delta_yaw_deg = 0.0, freq = 2.5, damp = 0.85)`, `step_actuators(dt)`, and `trigger_building_collapse(duration_sec = 0.85, lateral_shift_px = 5.0, terrain_node = null)` (vertical compression, lateral slip, ground dust, optional blast shockwave).
+  - **Clip driver, auto-discovery & live wrappers:** `set_external_clip_driver(enabled)` / `is_external_clip_driver()` (guards `_clip_time += delta` against double-stepping), `find_part_id_by_motion(motion_mode)` (matches `"turret"`/`"sweep"`/`"scan_pause"`), `step_chassis(...)`, `step_turret(...)`, `fire_turret_with_recoil(...)`, `step_distance_gait(...)`, `step_walker(...)`, `step_fixed_wing(...)`, `step_rotor_blur(...)`, `step_hover_float(...)`, `step_chain(...)`, `step_ballistic_hop(...)`, `step_organic_wave(...)`, `step_orbit_path(...)`, `step_signal_beacon(...)` (stack-apex fallback when socket absent), and `trigger_hit_impact(...)`.
+  - **Pixel FX (`_fx_rid`):** `set_rotor_blur_visual(blur_alpha, angle_rad, radius_px, local_offset_px, blade_count = 2)`, `emit_signal_pulse(local_offset_px, dir_yaw_rad, max_radius_px, color, ...)`, and `emit_contrail_dot(local_offset_px, color, ...)` (`clear_fx()` resets all).
 
 ### `v1.6.2` Pitfalls & Negative Controls (`G1–G3`)
 
@@ -282,7 +294,29 @@ Lazy quantized-yaw 1-quad CPU LRU cache for mobile or low-end GPUs (`0` extra `S
 
 ---
 
-## 5. `Game2DController` (`template_2d/Game2DController.gd`, `extends Node2D`)
+## 5. `SpriteStackMotion2D` (`SpriteStackMotion2D.gd`, `extends RefCounted`, `v1.6.6`)
+
+Pure-math, zero-`res://`, zero-VRAM motion library (`11` groups / `15` public classes) unified on VoxelStack 2D **`+X` forward** (`fwd = (cos, sin)`, `rgt = (-sin, cos)`), NaN/Inf-guarded and substepped (`<= 0.02 s`):
+
+| Group | Classes | Summary |
+| :--- | :--- | :--- |
+| `1a–1b` | `SecondOrderScalar`, `SecondOrderVec2` | `t3ssel8r` pole-matched 2nd-order springs (`f, z, r`), overshoot/overdamped/anticipation, huge-`dt` stability |
+| `2` | `ChassisBody2D` | Closed-form 1D spring propagator (`20/60/144 Hz` semigroup), monotonic Lyapunov sleep, 4-corner slope tilt, Squat/Dive (`+X`), 3D recoil torque, 80% gyro, differential 4-phase treads, output-only idle rumble |
+| `3` | `TurretController2D` | Unwrapped continuous radians (`±180°` zero whip), max slew cap, hull-local arc clamp, `is_on_target` |
+| `4` | `DistanceGait2D` | Zero-slip stride-locked gait (`stride_vox = ground_speed * clip_dur`), double-freq hip bob & twist, instant stop plant |
+| `5` | `ProceduralWalker2D` | Distance-triggered `2/4/6/8`-leg gait (works during in-place turning), `<= N/2` mutual exclusion, terrain `height_fn`, stomp events, counter-tilt |
+| `6` | `FixedWingBody2D` | Coordinated bank roll & climb pitch + `audit_kinematics` |
+| `7` | `RotorBlurState` | Smooth RPM spin-up/down & Nothke blade blur alpha cross-fade `[0..1]` |
+| `8` | `HoverFloat2D` | Dual-harmonic hover oscillation, turn bank & accel pitch |
+| `9` | `ChainBody2D` | `TOPOLOGY_TRAILING` (max turn + reverse anti-flip) & `TOPOLOGY_TETHERED` (PBD Verlet, wind, `pin_tail`) |
+| `10` | `BallisticHopBody2D` | Parabolic jump/dash/drop-pod/bounce + debris tumble (`angular_vel`, `bounce_friction`) + volume-preserving `xy_scale` |
+| `11a–11d` | `SignalBeacon2D`, `OrganicWave2D`, `OrbitPath2D`, `Actuator2D` | Periodic/scan-pause pulse scheduler; volume-preserving squash + S-wave; 3D elliptical/Lissajous orbit + lag; state-driven `0.0 <-> 1.0` buildings/doors/MCVs |
+
+Bundled in `addons/sprite_stack_2d/` by `cli.py install-sdk` and `export_asset_bundle` (never in `addons/voxel_path_b/`).
+
+---
+
+## 6. `Game2DController` (`template_2d/Game2DController.gd`, `extends Node2D`)
 
 Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. Loads SDK scripts dynamically from `["res://addons/sprite_stack_2d", "res://sprite_stack_2d", "res://"]` with zero SDK `class_name` annotations.
 
@@ -297,7 +331,9 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
   - `set_fow_enabled(enabled: bool) -> void` / `set_xray_enabled(enabled: bool) -> void` / `set_crater_tool_active(active: bool) -> void`
   - `set_enhanced_water(enabled: bool) -> void` — toggles 6-layer pixel water (`[V] Water FX` / `KEY_V`).
   - `set_foliage_wind_enabled(enabled: bool) -> void` — toggles interactive grass, wind, and tree swarm `flags` `2 <-> 6` (`[G] Wind/Grass` / `KEY_G`).
-  - `spawn_rotor_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` / `despawn_rotor_demo_craft() -> void` / `set_rotor_demo_enabled(enabled: bool) -> void` — opt-in hovering rotorcraft kept separate from the `5` default dry-land units (`[H] Rotor Hover` / `KEY_H`), orbiting with downwash and periodic dry-land dust rings.
+  - `spawn_rotor_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` / `despawn_rotor_demo_craft() -> void` / `set_rotor_demo_enabled(enabled: bool) -> void` — opt-in hovering rotorcraft kept separate from the `5` default dry-land units (`[H] Rotor Hover` / `KEY_H`), orbiting with downwash, `step_rotor_blur()` Nothke disc, and periodic dry-land dust rings.
+  - `spawn_fixed_wing_demo_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` / `despawn_fixed_wing_demo_craft() -> void` / `set_beacon_jet_demo_enabled(enabled: bool) -> void` — `v1.6.6` opt-in `[B] Beacon/Jet` (`KEY_B`): pulses directional radio arcs from `tank_0`'s stack apex and flies an orbiting `FixedWingBody2D` jet with `@socket`-synced contrails (kept outside `_units` so default boot stays exact `5` dry units; cleared on `load_map()`, same-map `quickload()`, and `_exit_tree()`).
+  - `v1.6.6` live unit wiring: dry `tank_0`/`tank_1` run `+X`-basis `step_chassis()`, aligned `TurretController2D` (`reset(0.0, heading_rad)`), 80% gyro `"grizzly-turret"`, and recoil on `fire_artillery_at()`; `trooper_0..2` run zero-slip `step_distance_gait()` (`_external_clip_driver`) and temporary dry-grass `register_brush_parting_source()` when foliage wind is active.
   - `spawn_water_patrol_craft(preferred_xy: Vector2 = Vector2.ZERO) -> Dictionary` — spawns/respawns `patrol_0` on water with buoyancy, reflections, and turning wakes; `tank_1` is flagged `"amphibious": true`.
   - `quicksave(path: String = "") -> Dictionary`
   - `quickload(path: String = "") -> Dictionary` — updates active map name, syncs HUD selector, syncs foliage wind state, and respawns trees on dry cells when `reloaded_map` is `true`.
@@ -305,7 +341,7 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
 
 ---
 
-## 6. Lessons (Failure -> Guard -> Gate)
+## 7. Lessons (Failure -> Guard -> Gate)
 
 | Failure Mode | Guard | Gate |
 | :--- | :--- | :--- |
@@ -315,10 +351,18 @@ Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. L
 | SceneTree `2x` double-step on wakes & air field | Pass `step_simulation(delta, false)` from `_process(delta)` so child terrain advances both at `1.0x` | `G30` / `G31` |
 | `MultiMesh` quad clipping when flexible trees bend past static bounds | Pad both main and shadow swarm meshes by `max_bend_px` (`0` when `flexible_foliage = false`) | `G31-VK` |
 | High damping (`c > 25`) Euler blow-up or off-tree rotor/wake leak | Substep cap `0.5 / c` when `c > 25.0`; WeakRef unregister in `_exit_tree()` & `NOTIFICATION_PREDELETE` | `G31-CPU` |
+| Stale `_compute_pose_sig()` freezes new pose/part fields | Hash all 9 new fields (`altitude_vox`, `pixel_snap_*`, `_pose_xy_scale`, `_collapse_*`, `_part_deform_scales`, `_part_follow_through_yaws`, `_part_actuator_states`) | `G32-CPU` / `G32-VK` |
+| View-space shear breaks on `360°` camera orbit while tank sleeps | Store `world_shear_xy` per layer; rotate by live `R(view_yaw)` on layer write and inside `yaw_deg` setter | `G32-CPU` / `G32-VK` |
+| `+Y` vs `+X` forward/recoil sign mismatch in `ChassisBody2D` | Unify on `+X` forward: Squat (`a>0`) -> `+pitch` (`-fwd`), Dive (`a<0`) -> `-pitch` (`+fwd`), recoil `Δψ=0°` -> `+pitch`/`-fwd`, `90°` -> `-roll`/`-rgt` | `G32-CPU` |
+| Wrapped `[-π, +π]` turret angles whip `-356°` across `±180°` | Accumulate shortest `wrapf(raw - cmd, -PI, PI)` in unwrapped radians (or clamp hull-local arc before spring) | `G32-CPU` |
+| `auto_animate` double-steps `DistanceGait2D` / mismatched stride | Set `_external_clip_driver = true` and compute `stride_vox = ground_speed * clip_dur` from Path A `metadata.json` | `G32-CPU` |
+| Turret recoil fails when muzzle socket lives on descendant gun part | Auto-discover turret via `find_part_id_by_motion("turret")` and resolve descendant muzzle sockets (apex fallback for beacons) | `G32-CPU` |
+| Standalone `altitude_vox` double-lifts on terrain or clips in SubViewport | `get_standalone_altitude_lift_px()` returns `0.0` when terrain-bound; apply `-lift_px` to `_outline_sprite` / `_stack_root_rid` / `SpriteStackBatch2D` `st_rid` | `G32-VK` |
 
 ---
 
-## 7. Attribution (`v1.6.4` & `v1.6.5`)
+## 8. Attribution (`v1.6.4`, `v1.6.5` & `v1.6.6`)
 
 - **`v1.6.4`:** Unified 2D pixel water layering, 4-point `BuoyancyBody2D`, and sailed-path turning wake algorithms are cleanly reimplemented in pure GDScript/GLSL with inspiration from `dominonotesexpert/pixel-summer-harbor` (MIT) and `Cozywater 0.3.3` (`floater.ts`, `wakeState.ts`, MIT).
 - **`v1.6.5`:** Unified air field, `FlexiblePropBody2D`, `RotorcraftBody2D` + `audit_kinematics`, and ramp-quantized `_fx_rid` dust/shockwave rings are cleanly reimplemented in pure GDScript/GLSL with inspiration from `danielwh2/ply2d` (`stepFlexibleProps`, `stepRotorcraftCoupled`, `auditKinematics`, `FxBuffer`, MIT).
+- **`v1.6.6`:** `SpriteStackMotion2D.gd` is a clean pure-GDScript/JS reimplementation with MIT attribution to `Xerako/2DSecondOrderDynamics` (`t3ssel8r`), `loktar00/sprite-stack-animation`, `loktar00/sprite-stack-engine`, `n00begon/godot-2d-tank-tracks`, `vi4hu/godot-procedural-recoil`, `paperjack93/GodotNothkeBlur`, `AryanRajMaurya/fighter-fly`, `bzdghf/godot-spider`, `GDQuest/godot-visual-effects`, and a clean 2D port of `ChassisSpringODE.gd`.

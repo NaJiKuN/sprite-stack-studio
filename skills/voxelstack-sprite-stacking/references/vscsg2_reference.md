@@ -36,7 +36,7 @@ Part fields (`parts[]`):
 - `attach_mode`: `"free"` (default) or `"roof_locked"`
 - `base_yaw_deg`: float (default `0.0`)
 - `caster_layer_default`: `0` (ground, default) or `1` (elevated/aircraft)
-- `motion`: optional dict (e.g. `{"mode": "spin"|"sweep", "axis": "z", "speed_deg_s": 36.0, "sweep_deg": 75.0, "direction": 1|-1}`)
+- `motion`: optional dict (`"mode": "static"|"spin"|"sweep"|"scan_pause"|"piston"`, `"axis": "z"`, `"speed_deg_s": 36.0`, `"sweep_deg": 75.0`, `"direction": 1|-1`, plus `v1.6.6` `"pause_sec"` default `0.6` clamped `[0..30]` for `"scan_pause"` and `"stroke_px"` default `4.0` clamped `[0..64]` for `"piston"`; omitted when serializing other modes, NaN/Inf/bool rejected)
 - `recoil`: optional dict (e.g. `{"enabled": true, "distance_px": 2.0, "duration_ms": 160, "fire_mode": "simultaneous"|"alternate", "rpm": 120}`)
 - `ops[]`: non-empty array with at least one `"mode": "add"` op (or `kitbash_*` macro)
 
@@ -127,6 +127,8 @@ Exact `@material` decoding uses only `MATERIAL_PREVIEW_COLORS` RGB matches or ra
 - **`snap_voxel_bob` & `socket_deltas`:**
   - Setting `snap_voxel_bob: true` (root or clip level, optionally scoped by `snap_bones[]`) rounds root bob and bone translations to integer voxels to eliminate idle pixel boil.
   - `hip_bob_z`/`bob_xyz` normalize frame 0 so `delta_xyz(frame 0) === (0, 0, 0)`; child parts emit sparse `attach_deltas`. `socket_deltas` are either explicit or derived automatically from the solved bone (including IK-driven hands).
+- **Path A `ground_speed` embedding (`v1.6.6`, `engine/spritesheet_exporter.py`):**
+  - `export_vsvox_to_path_a()` embeds sidecar `motion_meta["ground_speed"]` directly into Path A `metadata.json` when present and non-empty (omitted when absent/empty), letting `DistanceGait2D` auto-compute `stride_vox = ground_speed * clip_dur`.
 
 ## 7. Parametric Inheritance & Infantry Kits (`engine/spec_kits.py`)
 
