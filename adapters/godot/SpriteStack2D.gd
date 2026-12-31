@@ -10,6 +10,7 @@ extends Node2D
 
 const EPS: float = 1e-6
 const _MotionLib = preload("SpriteStackMotion2D.gd")
+const _VfxLib = preload("SpriteStackVfx2D.gd")
 
 enum RenderMode {
 	LEGACY_PER_SLICE = 0,
@@ -1185,13 +1186,22 @@ var _stack_root_rid: RID
 var _shadow_root_rid: RID
 var _reflection_root_rid: RID
 var _fx_rid: RID = RID()
+var _fx_under_rid: RID = RID()
 var _oval_shadow_rid: RID
 var _slice_rids: Array[RID] = []
 var _shadow_rids: Array[RID] = []
 var _reflection_rids: Array[RID] = []
 var _fx_specks: Array[Dictionary] = []
+var _vfx_instances: Array[Dictionary] = []
 var _dust_fx_cooldown: float = 0.0
 var _fx_rng := RandomNumberGenerator.new()
+
+# v1.6.7 X2: Zero-VRAM silhouette hit-flash & local hitstop state
+var _hit_flash_timer: float = 0.0
+var _hit_flash_duration: float = 0.0
+var _hit_flash_amount: float = 0.0
+var _hit_flash_rgb: Vector3 = Vector3(1.0, 0.97, 0.90)
+var _hitstop_timer: float = 0.0
 
 var _external_outline_parent_rid: RID
 var _external_shadow_parent_rid: RID
@@ -1258,6 +1268,12 @@ func _ready() -> void:
 
 func _exit_tree() -> void:
 	_unregister_rotor_terrain_sources()
+	if _fx_rid.is_valid():
+		RenderingServer.free_rid(_fx_rid)
+		_fx_rid = RID()
+	if _fx_under_rid.is_valid():
+		RenderingServer.free_rid(_fx_under_rid)
+		_fx_under_rid = RID()
 
 
 func _notification(what: int) -> void:
@@ -1277,7 +1293,14 @@ func _is_phase_lag_active() -> bool:
 
 
 func _sync_process() -> void:
-	var fx_active: bool = (not _fx_specks.is_empty()) or (_dust_fx_cooldown > 0.0) or (_rotor_blur_alpha > 0.001)
+	var fx_active: bool = (
+		(not _fx_specks.is_empty())
+		or (not _vfx_instances.is_empty())
+		or (_hit_flash_timer > 0.0)
+		or (_hitstop_timer > 0.0)
+		or (_dust_fx_cooldown > 0.0)
+		or (_rotor_blur_alpha > 0.001)
+	)
 	var active: bool = fx_active or _deform_spring_active or _collapse_active or (
 		not _parts.is_empty() and (
 			auto_animate
@@ -1295,10 +1318,13 @@ func _sync_process() -> void:
 
 
 func _process(delta: float) -> void:
-	if _dust_fx_cooldown > 0.0:
-		_dust_fx_cooldown = maxf(0.0, _dust_fx_cooldown - delta)
-	if not _fx_specks.is_empty():
-		_step_fx_specks(delta)
+	var in_hitstop: bool = _hitstop_timer > 0.0
+	step_fx_and_hit_state(delta)
+	if in_hitstop:
+		if _dirty and not _parts.is_empty():
+			_render_stack()
+		_sync_process()
+		return
 	var needs_update: bool = _dirty
 	if _deform_spring_active:
 		var sp_pos: Vector3 = _deform_spring.step(delta)
@@ -1801,6 +1827,8 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 			RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
 			RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
 			RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
+		if _fx_under_rid.is_valid() and is_inside_tree():
+			_configure_fx_under_rid()
 		_mark_dirty()
 		return
 
@@ -1831,6 +1859,8 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 	_external_reflection_parent_rid = RID()
 	_external_eff_scale = 1.0
 	_has_pose_sig = false
+	if _fx_under_rid.is_valid() and is_inside_tree():
+		_configure_fx_under_rid()
 
 	var enc_xray_detach: bool = outline_mode > 0
 	for p in _parts:
@@ -1874,7 +1904,11 @@ func _free_render_rids() -> void:
 	if _fx_rid.is_valid():
 		RenderingServer.free_rid(_fx_rid)
 		_fx_rid = RID()
+	if _fx_under_rid.is_valid():
+		RenderingServer.free_rid(_fx_under_rid)
+		_fx_under_rid = RID()
 	_fx_specks.clear()
+	_vfx_instances.clear()
 	_parts.clear()
 	_socket_decals.clear()
 	_palette_rows_tex = null
@@ -2954,6 +2988,28 @@ func apply_velocity_tilt(
 		_sync_process()
 
 
+func _configure_fx_under_rid() -> void:
+	if not _fx_under_rid.is_valid() or not is_inside_tree():
+		return
+	var under_z: int = (-1 - z_index) if _external_outline_parent_rid.is_valid() else -1
+	RenderingServer.canvas_item_set_parent(_fx_under_rid, get_canvas_item())
+	RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_under_rid, true)
+	RenderingServer.canvas_item_set_z_index(_fx_under_rid, under_z)
+	RenderingServer.canvas_item_set_draw_index(_fx_under_rid, 100)
+
+
+func _ensure_fx_under_rid() -> void:
+	if not is_inside_tree():
+		return
+	if not _fx_under_rid.is_valid():
+		_fx_under_rid = RenderingServer.canvas_item_create()
+		RenderingServer.canvas_item_set_default_texture_filter(
+			_fx_under_rid,
+			RenderingServer.CANVAS_ITEM_TEXTURE_FILTER_NEAREST
+		)
+	_configure_fx_under_rid()
+
+
 func _ensure_fx_rid() -> void:
 	if not is_inside_tree():
 		return
@@ -2969,6 +3025,8 @@ func _ensure_fx_rid() -> void:
 	RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
 	RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
 	RenderingServer.canvas_item_set_z_index(_fx_rid, 1)
+	if _fx_under_rid.is_valid():
+		_configure_fx_under_rid()
 
 
 func emit_dust_puff(
@@ -3167,21 +3225,82 @@ func set_rotor_blur_visual(
 	_render_fx_specks()
 
 
+func _sync_hit_flash_uniforms() -> void:
+	for p in _parts:
+		var mat: ShaderMaterial = p.get("material", null)
+		if mat != null:
+			mat.set_shader_parameter("hit_flash_amount", _hit_flash_amount)
+			mat.set_shader_parameter("hit_flash_rgb", _hit_flash_rgb)
+		var fast_mat: ShaderMaterial = p.get("fast_material", null)
+		if fast_mat != null:
+			fast_mat.set_shader_parameter("hit_flash_amount", _hit_flash_amount)
+			fast_mat.set_shader_parameter("hit_flash_rgb", _hit_flash_rgb)
+
+
+func trigger_hit_flash(duration_sec: float = 0.08, color: Color = Color(1.0, 0.97, 0.90, 1.0)) -> void:
+	var dur: float = _safe_finite_float(duration_sec, 0.0)
+	if dur <= 0.0:
+		_hit_flash_timer = 0.0
+		_hit_flash_duration = 0.0
+		_hit_flash_amount = 0.0
+		_sync_hit_flash_uniforms()
+		_mark_dirty()
+		_sync_process()
+		return
+	_hit_flash_duration = maxf(0.001, dur)
+	_hit_flash_timer = _hit_flash_duration
+	_hit_flash_amount = 1.0
+	_hit_flash_rgb = Vector3(
+		clampf(_safe_finite_float(color.r, 1.0), 0.0, 1.0),
+		clampf(_safe_finite_float(color.g, 0.97), 0.0, 1.0),
+		clampf(_safe_finite_float(color.b, 0.90), 0.0, 1.0)
+	)
+	_sync_hit_flash_uniforms()
+	_mark_dirty()
+	_sync_process()
+
+
+func get_hit_flash_amount() -> float:
+	return _hit_flash_amount
+
+
+func trigger_hitstop(duration_sec: float = 0.045) -> void:
+	var dur: float = maxf(0.0, _safe_finite_float(duration_sec, 0.0))
+	if dur <= 0.0:
+		return
+	_hitstop_timer = maxf(_hitstop_timer, dur)
+	_sync_process()
+
+
+func is_in_hitstop() -> bool:
+	return _hitstop_timer > 0.0
+
+
+func get_active_vfx_count() -> int:
+	return _vfx_instances.size()
+
+
 func get_active_fx_count() -> int:
-	return _fx_specks.size() + (1 if _rotor_blur_alpha > 0.001 else 0)
+	return _fx_specks.size() + _vfx_instances.size() + (1 if _rotor_blur_alpha > 0.001 else 0)
 
 
 func clear_fx() -> void:
 	_fx_specks.clear()
+	_vfx_instances.clear()
 	_dust_fx_cooldown = 0.0
 	_rotor_blur_alpha = 0.0
 	if _fx_rid.is_valid():
 		RenderingServer.canvas_item_clear(_fx_rid)
 		RenderingServer.canvas_item_set_visible(_fx_rid, false)
+	if _fx_under_rid.is_valid():
+		RenderingServer.canvas_item_clear(_fx_under_rid)
+		RenderingServer.canvas_item_set_visible(_fx_under_rid, false)
 	_sync_process()
 
 
-func _step_fx_specks(delta: float) -> void:
+func _step_fx_specks_only(delta: float) -> bool:
+	if _fx_specks.is_empty():
+		return false
 	var dt: float = maxf(0.0, delta)
 	var dust_drag: float = pow(0.08, dt)
 	for i in range(_fx_specks.size() - 1, -1, -1):
@@ -3209,23 +3328,365 @@ func _step_fx_specks(delta: float) -> void:
 			sp["pos"] = rpos
 			sp["vel"] = rvel
 		_fx_specks[i] = sp
+	return true
+
+
+func _step_fx_specks(delta: float) -> void:
+	if _step_fx_specks_only(delta):
+		_render_fx_specks()
+
+
+func step_fx_and_hit_state(delta: float) -> void:
+	var dt: float = maxf(0.0, _safe_finite_float(delta, 0.0))
+	if _dust_fx_cooldown > 0.0:
+		_dust_fx_cooldown = maxf(0.0, _dust_fx_cooldown - dt)
+	if _hitstop_timer > 0.0:
+		_hitstop_timer = maxf(0.0, _hitstop_timer - dt)
+	if _hit_flash_timer > 0.0 or _hit_flash_amount > 0.0:
+		var prev_amt: float = _hit_flash_amount
+		_hit_flash_timer = maxf(0.0, _hit_flash_timer - dt)
+		_hit_flash_amount = clampf(_hit_flash_timer / maxf(0.001, _hit_flash_duration), 0.0, 1.0) if _hit_flash_timer > 0.0 else 0.0
+		if absf(_hit_flash_amount - prev_amt) > 1e-6:
+			_sync_hit_flash_uniforms()
+			_mark_dirty()
+	var had_specks: bool = _step_fx_specks_only(dt)
+	var had_vfx: bool = not _vfx_instances.is_empty()
+	if had_vfx:
+		for i in range(_vfx_instances.size() - 1, -1, -1):
+			var entry: Dictionary = _vfx_instances[i]
+			var inst: RefCounted = entry.get("inst", null) as RefCounted
+			if inst == null:
+				_vfx_instances.remove_at(i)
+				continue
+			if dt > 0.0:
+				inst.call("step", dt)
+			var due_evs: Variant = inst.call("pop_due_events")
+			if due_evs is Array and not (due_evs as Array).is_empty():
+				_dispatch_vfx_events(due_evs as Array, entry)
+			if bool(inst.call("is_finished")):
+				_vfx_instances.remove_at(i)
+	if had_specks or had_vfx:
+		_render_fx_specks()
+	_sync_process()
+
+
+func _is_fow_hidden_at(terrain_node: Node, world_xy: Vector2) -> bool:
+	if terrain_node == null or not is_instance_valid(terrain_node):
+		return false
+	if not terrain_node.has_method("is_fow_enabled") or not bool(terrain_node.call("is_fow_enabled")):
+		return false
+	if not terrain_node.has_method("get_fow_state"):
+		return false
+	return int(terrain_node.call("get_fow_state", world_xy)) < 2
+
+
+func _sample_terrain_surface_z(terrain_node: Node, world_xy: Vector2) -> float:
+	if terrain_node != null and is_instance_valid(terrain_node):
+		if terrain_node.has_method("is_flooded") and bool(terrain_node.call("is_flooded", world_xy.x, world_xy.y)):
+			if _terrain_binding_enabled:
+				return _terrain_water_level_z
+			var twl: Variant = terrain_node.get("_water_level_z")
+			if twl is float or twl is int:
+				return float(twl)
+			return water_level_z
+		if terrain_node.has_method("sample_height"):
+			return _safe_finite_float(terrain_node.call("sample_height", world_xy.x, world_xy.y), _unit_world_pos.z)
+	return _unit_world_pos.z
+
+
+func _dispatch_vfx_events(events: Array, entry: Dictionary) -> void:
+	var tn_wr: WeakRef = entry.get("terrain_wr", null) as WeakRef
+	var tn: Node = (tn_wr.get_ref() as Node) if tn_wr != null else null
+	var cam_wr: WeakRef = entry.get("camera_wr", null) as WeakRef
+	var cam: Node = (cam_wr.get_ref() as Node) if cam_wr != null else null
+	var fx_world_xy: Vector2 = entry.get("fx_world_xy", Vector2.ZERO) as Vector2
+	var light_z: float = float(entry.get("light_z", _unit_world_pos.z))
+	var yaw_r: float = float(entry.get("yaw_rad", 0.0))
+	var light_cb: Callable = entry.get("light_callback", Callable()) as Callable
+	var apply_self: bool = bool(entry.get("apply_self_game_feel", true))
+	var fow_blocked: bool = _is_fow_hidden_at(tn, fx_world_xy)
+
+	for ev_v in events:
+		if not (ev_v is Dictionary):
+			continue
+		var ev: Dictionary = ev_v as Dictionary
+		var kind: String = str(ev.get("kind", ""))
+		if kind == "shockwave":
+			if not fow_blocked and tn != null and is_instance_valid(tn) and tn.has_method("trigger_blast_shockwave"):
+				tn.call(
+					"trigger_blast_shockwave",
+					fx_world_xy,
+					_safe_finite_float(ev.get("power", 4.0), 4.0),
+					_safe_finite_float(ev.get("speed", 95.0), 95.0),
+					_safe_finite_float(ev.get("width", 14.0), 14.0),
+					_safe_finite_float(ev.get("decay", 1.65), 1.65)
+				)
+		elif kind == "decal_scorch":
+			if not fow_blocked and tn != null and is_instance_valid(tn) and tn.has_method("stamp_scorch_mark"):
+				tn.call(
+					"stamp_scorch_mark",
+					fx_world_xy,
+					_safe_finite_float(ev.get("radius_vox", 10.0), 10.0),
+					_safe_finite_float(ev.get("strength", 0.78), 0.78)
+				)
+		elif kind == "light_pulse":
+			if not fow_blocked and light_cb.is_valid():
+				light_cb.call(
+					fx_world_xy,
+					light_z,
+					ev.get("color", Color.WHITE),
+					_safe_finite_float(ev.get("radius_vox", 24.0), 24.0),
+					_safe_finite_float(ev.get("intensity", 1.65), 1.65),
+					_safe_finite_float(ev.get("duration_s", 0.2), 0.2)
+				)
+		elif kind == "game_feel":
+			if apply_self:
+				var fl_s: float = _safe_finite_float(ev.get("hit_flash_s", 0.0), 0.0)
+				if fl_s > 0.0:
+					var fl_col: Color = ev.get("hit_flash_color", Color(1.0, 0.97, 0.90, 1.0)) as Color if ev.get("hit_flash_color") is Color else Color(1.0, 0.97, 0.90, 1.0)
+					trigger_hit_flash(fl_s, fl_col)
+				var hs_s: float = _safe_finite_float(ev.get("hitstop_s", 0.0), 0.0)
+				if hs_s > 0.0:
+					trigger_hitstop(hs_s)
+			var kick_px: float = _safe_finite_float(ev.get("camera_kick_px", 0.0), 0.0)
+			if cam != null and is_instance_valid(cam) and cam.has_method("add_trauma_kick") and kick_px > 0.0:
+				var kick_dir := Vector2(cos(yaw_r), sin(yaw_r))
+				if kick_dir.length_squared() <= 1e-6:
+					kick_dir = Vector2.RIGHT
+				cam.call("add_trauma_kick", kick_dir, kick_px, _safe_finite_float(ev.get("camera_kick_s", 0.16), 0.16))
+
+
+func play_vfx_tree(
+	spec_or_preset: Variant,
+	origin_or_socket: Variant = "",
+	terrain_node: Node = null,
+	camera_rig: Node = null,
+	yaw_rad: float = 0.0,
+	light_callback: Callable = Callable(),
+	world_pos_override: Variant = null,
+	apply_self_game_feel: bool = true
+) -> Dictionary:
+	var compiled_res: Dictionary = _VfxLib.validate_and_compile(spec_or_preset)
+	if not bool(compiled_res.get("ok", false)):
+		return compiled_res
+
+	var has_override: bool = false
+	var override_v3: Vector3 = _unit_world_pos
+	var fx_world_xy: Vector2 = Vector2(_unit_world_pos.x, _unit_world_pos.y)
+	if world_pos_override is Vector3:
+		override_v3 = world_pos_override as Vector3
+		fx_world_xy = Vector2(override_v3.x, override_v3.y)
+		has_override = true
+	elif world_pos_override is Vector2:
+		var w2: Vector2 = world_pos_override as Vector2
+		fx_world_xy = w2
+		var ov_z: float = _sample_terrain_surface_z(terrain_node, fx_world_xy) if terrain_node != null else _unit_world_pos.z
+		override_v3 = Vector3(w2.x, w2.y, ov_z)
+		has_override = true
+
+	if _is_fow_hidden_at(terrain_node, fx_world_xy):
+		return {
+			"ok": true,
+			"skipped_fow": true,
+			"report": compiled_res.get("report", {}),
+			"active_vfx": _vfx_instances.size(),
+			"events_fired": 0,
+		}
+
+	var ps: float = maxf(1.0, pixel_scale)
+	var has_w2c: bool = terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("world_to_canvas_pos")
+	var origin_over_art: Vector2 = Vector2.ZERO
+	var is_sock: bool = (origin_or_socket is String) and not (origin_or_socket as String).is_empty()
+	if is_sock:
+		var sock_d: Dictionary = get_socket_screen_pos(origin_or_socket as String)
+		if not sock_d.is_empty():
+			origin_over_art = (sock_d["local_position"] as Vector2) / ps
+		elif has_override and has_w2c:
+			var ov_cp_s: Vector2 = terrain_node.call("world_to_canvas_pos", override_v3) as Vector2
+			var u_cp_s: Vector2 = terrain_node.call("world_to_canvas_pos", _unit_world_pos) as Vector2
+			origin_over_art = (ov_cp_s - u_cp_s) / ps
+		elif not _terrain_binding_enabled:
+			origin_over_art = Vector2(0.0, -get_standalone_altitude_lift_px() / ps)
+	else:
+		var raw_off: Vector2 = _safe_finite_vec2(origin_or_socket as Vector2, Vector2.ZERO) if (origin_or_socket is Vector2) else Vector2.ZERO
+		if has_override and has_w2c and raw_off.length_squared() <= 1e-6:
+			var ov_cp: Vector2 = terrain_node.call("world_to_canvas_pos", override_v3) as Vector2
+			var u_cp: Vector2 = terrain_node.call("world_to_canvas_pos", _unit_world_pos) as Vector2
+			origin_over_art = (ov_cp - u_cp) / ps
+		else:
+			origin_over_art = raw_off
+			if not _terrain_binding_enabled:
+				origin_over_art.y -= get_standalone_altitude_lift_px() / ps
+
+	var origin_ground_art: Vector2 = Vector2.ZERO
+	var surf_z: float = _sample_terrain_surface_z(terrain_node, fx_world_xy)
+	if (_terrain_binding_enabled or has_override) and has_w2c:
+		var g_cp: Vector2 = terrain_node.call("world_to_canvas_pos", Vector3(fx_world_xy.x, fx_world_xy.y, surf_z)) as Vector2
+		var u_cp_g: Vector2 = terrain_node.call("world_to_canvas_pos", _unit_world_pos) as Vector2
+		origin_ground_art = (g_cp - u_cp_g) / ps
+	elif origin_or_socket is Vector2:
+		origin_ground_art = _safe_finite_vec2(origin_or_socket as Vector2, Vector2.ZERO)
+
+	var light_z: float = override_v3.z if has_override else (_unit_world_pos.z if _terrain_binding_enabled else surf_z)
+	var safe_yaw: float = _safe_finite_float(yaw_rad, 0.0)
+	var inst: RefCounted = _VfxLib.create_instance(
+		compiled_res.get("compiled", {}) as Dictionary,
+		origin_over_art,
+		safe_yaw,
+		origin_ground_art
+	)
+	var entry: Dictionary = {
+		"inst": inst,
+		"fx_world_xy": fx_world_xy,
+		"light_z": light_z,
+		"yaw_rad": safe_yaw,
+		"terrain_wr": weakref(terrain_node) if terrain_node != null else null,
+		"camera_wr": weakref(camera_rig) if camera_rig != null else null,
+		"light_callback": light_callback,
+		"apply_self_game_feel": apply_self_game_feel,
+	}
+	while _vfx_instances.size() >= 12:
+		_vfx_instances.remove_at(0)
+	_vfx_instances.append(entry)
+
+	var evs_v: Variant = inst.call("pop_due_events", 0.0)
+	var evs: Array = evs_v as Array if evs_v is Array else []
+	if not evs.is_empty():
+		_dispatch_vfx_events(evs, entry)
+	_sync_process()
 	_render_fx_specks()
+	return {
+		"ok": true,
+		"skipped_fow": false,
+		"report": compiled_res.get("report", {}),
+		"active_vfx": _vfx_instances.size(),
+		"events_fired": evs.size(),
+		"origin_over_art": origin_over_art,
+		"origin_ground_art": origin_ground_art,
+	}
+
+
+func _draw_vfx_primitive(rid: RID, prim: Dictionary, ps: float) -> void:
+	var kind: String = str(prim.get("kind", "burst"))
+	var cx: float = float(int(prim.get("x", 0)))
+	var cy: float = float(int(prim.get("y", 0)))
+	var sz: float = maxf(1.0, float(int(prim.get("size", 1))))
+	var rad: float = maxf(1.0, float(int(prim.get("radius", int(sz)))))
+	var alpha: float = clampf(float(prim.get("alpha", 1.0)), 0.0, 1.0)
+	if alpha <= 0.01:
+		return
+	var base_c: Color = prim.get("color", Color.WHITE) as Color if prim.get("color") is Color else Color.WHITE
+	var col := Color(base_c.r, base_c.g, base_c.b, base_c.a * alpha)
+	var out_raw: Color = prim.get("outline", Color(0.0, 0.0, 0.0, 0.0)) as Color if prim.get("outline") is Color else Color(0.0, 0.0, 0.0, 0.0)
+	var has_out: bool = out_raw.a > 0.01
+	var out_c := Color(out_raw.r, out_raw.g, out_raw.b, clampf(out_raw.a * alpha, 0.0, 1.0))
+
+	if kind == "flash":
+		var r_art: float = maxf(1.0, roundf(rad))
+		var s_out: float = maxf(2.0, roundf(r_art * 1.15))
+		var s_in: float = maxf(1.0, roundf(r_art * 0.55))
+		if has_out:
+			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - r_art - 1.0) * ps, (cy - 1.5) * ps, (r_art * 2.0 + 2.0) * ps, 3.0 * ps), out_c)
+			RenderingServer.canvas_item_add_rect(rid, Rect2((cx - 1.5) * ps, (cy - r_art - 1.0) * ps, 3.0 * ps, (r_art * 2.0 + 2.0) * ps), out_c)
+		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - r_art) * ps, (cy - 0.5) * ps, (r_art * 2.0) * ps, ps), col)
+		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - 0.5) * ps, (cy - r_art) * ps, ps, (r_art * 2.0) * ps), col)
+		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - floorf(s_out * 0.5)) * ps, (cy - floorf(s_out * 0.5)) * ps, s_out * ps, s_out * ps), col)
+		var core_c := Color(1.0, 0.99, 0.92, clampf(alpha * 1.2, 0.0, 1.0))
+		RenderingServer.canvas_item_add_rect(rid, Rect2((cx - floorf(s_in * 0.5)) * ps, (cy - floorf(s_in * 0.5)) * ps, s_in * ps, s_in * ps), core_c)
+	elif kind == "ring" or kind == "shockwave":
+		var r_sw: float = maxf(2.0, roundf(rad))
+		var segs: int = clampi(int(ceilf(r_sw * 1.8)), 16, 48)
+		if has_out:
+			for si in range(segs):
+				var sa: float = (TAU * float(si)) / float(segs)
+				var sx: float = cx + roundf(cos(sa) * r_sw)
+				var sy: float = cy + roundf(sin(sa) * r_sw * 0.70)
+				RenderingServer.canvas_item_add_rect(rid, Rect2((sx - 1.0) * ps, (sy - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
+		for si in range(segs):
+			var sa2: float = (TAU * float(si)) / float(segs)
+			var sx2: float = cx + roundf(cos(sa2) * r_sw)
+			var sy2: float = cy + roundf(sin(sa2) * r_sw * 0.70)
+			RenderingServer.canvas_item_add_rect(rid, Rect2(sx2 * ps, sy2 * ps, sz * ps, sz * ps), col)
+	elif kind == "arc":
+		var dir_a: float = float(prim.get("angle", 0.0))
+		var spread: float = maxf(0.15, float(prim.get("spread", 1.05)))
+		var segs_a: int = clampi(int(ceilf(rad * spread * 0.9)), 4, 18)
+		for si in range(segs_a):
+			var frac_a: float = (float(si) / maxf(1.0, float(segs_a - 1))) - 0.5
+			var aa: float = dir_a + frac_a * spread
+			var ax: float = cx + roundf(cos(aa) * rad * 0.5)
+			var ay: float = cy + roundf(sin(aa) * rad * 0.35)
+			if has_out:
+				RenderingServer.canvas_item_add_rect(rid, Rect2((ax - 1.0) * ps, (ay - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
+			RenderingServer.canvas_item_add_rect(rid, Rect2(ax * ps, ay * ps, sz * ps, sz * ps), col)
+	else:
+		var ox: float = cx - floorf(sz * 0.5)
+		var oy: float = cy - floorf(sz * 0.5)
+		if has_out:
+			RenderingServer.canvas_item_add_rect(rid, Rect2((ox - 1.0) * ps, (oy - 1.0) * ps, (sz + 2.0) * ps, (sz + 2.0) * ps), out_c)
+		RenderingServer.canvas_item_add_rect(rid, Rect2(ox * ps, oy * ps, sz * ps, sz * ps), col)
 
 
 func _render_fx_specks() -> void:
-	if _fx_specks.is_empty() and _rotor_blur_alpha <= 0.001:
+	var ground_prims: Array[Dictionary] = []
+	var over_prims: Array[Dictionary] = []
+	if not _vfx_instances.is_empty():
+		for entry in _vfx_instances:
+			var tn_wr: WeakRef = entry.get("terrain_wr", null) as WeakRef
+			var tn: Node = (tn_wr.get_ref() as Node) if tn_wr != null else null
+			var fx_wxy: Vector2 = entry.get("fx_world_xy", Vector2.ZERO) as Vector2
+			if _is_fow_hidden_at(tn, fx_wxy):
+				continue
+			var inst: RefCounted = entry.get("inst", null) as RefCounted
+			if inst == null:
+				continue
+			var gp_v: Variant = inst.call("get_draw_primitives", "ground")
+			if gp_v is Array:
+				for p_d in (gp_v as Array):
+					if p_d is Dictionary:
+						ground_prims.append(p_d as Dictionary)
+			var op_v: Variant = inst.call("get_draw_primitives", "over")
+			if op_v is Array:
+				for p_d in (op_v as Array):
+					if p_d is Dictionary:
+						over_prims.append(p_d as Dictionary)
+
+	var has_over: bool = (not _fx_specks.is_empty()) or (_rotor_blur_alpha > 0.001) or (not over_prims.is_empty())
+	var has_ground: bool = not ground_prims.is_empty()
+	if not has_over and not has_ground:
 		if _fx_rid.is_valid():
 			RenderingServer.canvas_item_clear(_fx_rid)
 			RenderingServer.canvas_item_set_visible(_fx_rid, false)
+		if _fx_under_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_under_rid)
+			RenderingServer.canvas_item_set_visible(_fx_under_rid, false)
 		return
 	if not is_inside_tree():
+		return
+	var ps: float = maxf(1.0, pixel_scale)
+	if has_ground:
+		_ensure_fx_under_rid()
+		if _fx_under_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_under_rid)
+			RenderingServer.canvas_item_set_visible(_fx_under_rid, true)
+			for g_prim in ground_prims:
+				_draw_vfx_primitive(_fx_under_rid, g_prim, ps)
+	elif _fx_under_rid.is_valid():
+		RenderingServer.canvas_item_clear(_fx_under_rid)
+		RenderingServer.canvas_item_set_visible(_fx_under_rid, false)
+
+	if not has_over:
+		if _fx_rid.is_valid():
+			RenderingServer.canvas_item_clear(_fx_rid)
+			RenderingServer.canvas_item_set_visible(_fx_rid, false)
 		return
 	_ensure_fx_rid()
 	if not _fx_rid.is_valid():
 		return
 	RenderingServer.canvas_item_clear(_fx_rid)
 	RenderingServer.canvas_item_set_visible(_fx_rid, true)
-	var ps: float = maxf(1.0, pixel_scale)
+	for o_prim in over_prims:
+		_draw_vfx_primitive(_fx_rid, o_prim, ps)
 	if _rotor_blur_alpha > 0.001:
 		var pitch_rad_rb: float = deg_to_rad(clampf(pitch_deg, 15.0, 80.0))
 		var sq_y_rb: float = sin(pitch_rad_rb)
@@ -3646,6 +4107,8 @@ func _update_part_shader_uniforms() -> void:
 			mat.set_shader_parameter("shading_bands", shading_bands)
 			mat.set_shader_parameter("hue_shift_strength", hue_shift_strength)
 			mat.set_shader_parameter("occlusion_dither_enabled", terrain_occlude_z_vox > 0.001)
+			mat.set_shader_parameter("hit_flash_amount", _hit_flash_amount)
+			mat.set_shader_parameter("hit_flash_rgb", _hit_flash_rgb)
 
 		var fast_mat: ShaderMaterial = p.get("fast_material", null)
 		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
@@ -3712,6 +4175,8 @@ func _update_part_shader_uniforms() -> void:
 			fast_mat.set_shader_parameter("curved_soft_ink", curved_soft_ink)
 			fast_mat.set_shader_parameter("curved_soft_ink_strength", curved_soft_ink_strength)
 			fast_mat.set_shader_parameter("form_preserving_emissive", form_preserving_emissive)
+			fast_mat.set_shader_parameter("hit_flash_amount", _hit_flash_amount)
+			fast_mat.set_shader_parameter("hit_flash_rgb", _hit_flash_rgb)
 		if fast_sh_mat != null:
 			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
 			fast_sh_mat.set_shader_parameter("water_reflection_pass", false)
@@ -4372,6 +4837,7 @@ func _compute_pose_sig() -> int:
 		_batch_encode_id_alpha, _batch_unit_id_5b,
 		altitude_vox, _pose_alt_vox, pixel_snap_motion, pixel_snap_step,
 		_pose_xy_scale, _collapse_active, _collapse_elapsed,
+		(_hit_flash_amount > 0.0001), ceili(_hit_flash_amount * 1000.0), _hit_flash_rgb,
 	]
 	h = hash([h, state, _recoil_by_part, _part_visibility, _part_angles, _part_deform_scales, _part_follow_through_yaws, _part_actuator_states])
 	return h
@@ -5045,6 +5511,8 @@ func _sync_fast_part_uniforms(
 		fm.set_shader_parameter("curved_soft_ink", curved_soft_ink)
 		fm.set_shader_parameter("curved_soft_ink_strength", curved_soft_ink_strength)
 		fm.set_shader_parameter("form_preserving_emissive", form_preserving_emissive)
+		fm.set_shader_parameter("hit_flash_amount", _hit_flash_amount)
+		fm.set_shader_parameter("hit_flash_rgb", _hit_flash_rgb)
 
 
 func _resolve_socket_world_pos(socket: Dictionary, resolved_by_id: Dictionary) -> Dictionary:
@@ -6278,18 +6746,32 @@ func step_signal_beacon(
 func trigger_hit_impact(
 	dir_xy: Vector2 = Vector2.RIGHT,
 	strength: float = 1.0,
-	duration_sec: float = 0.22
+	duration_sec: float = 0.22,
+	flash_sec: float = 0.08,
+	hitstop_sec: float = 0.0
 ) -> void:
 	var safe_dir: Vector2 = _safe_finite_vec2(dir_xy, Vector2.RIGHT)
 	var d_norm: Vector2 = safe_dir.normalized() if safe_dir.length_squared() > 1e-6 else Vector2.RIGHT
 	var s: float = maxf(0.0, _safe_finite_float(strength, 1.0))
 	var dur: float = maxf(0.05, _safe_finite_float(duration_sec, 0.22))
+	var fl_s: float = maxf(0.0, _safe_finite_float(flash_sec, 0.0))
+	var hs_s: float = maxf(0.0, _safe_finite_float(hitstop_sec, 0.0))
 	configure_deform_spring(220.0, 14.0)
 	trigger_deform_spring_impulse(Vector3(d_norm.x * 26.0 * s, d_norm.y * 26.0 * s, -2.4 * s))
 	slice_hit_ripple(d_norm, 3.2 * s, 20.0, dur)
 	if enable_dust_fx:
 		emit_dust_puff(-d_norm * 2.0, Color(0.78, 0.70, 0.56, 0.85), 4, 22.0 * minf(2.0, s), 0.32)
+	if fl_s > 0.0:
+		trigger_hit_flash(fl_s)
+	if hs_s > 0.0:
+		if _deform_spring_active:
+			var sp_pre: Vector3 = _deform_spring.step(0.025)
+			set_pose_layer("deform_spring", Vector2(sp_pre.x, sp_pre.y), clampf(1.0 + sp_pre.z, 0.05, 3.0), 0.0, 0.0, 1.0, false, false)
+		if _ripple_active:
+			_ripple_elapsed = minf(_ripple_elapsed + 0.025, _ripple_duration * 0.99)
+		trigger_hitstop(hs_s)
 	_mark_dirty()
+	_sync_process()
 
 
 ## Load an exported `<asset>_sheet.json` spritesheet + PNGs into a `SpriteFrames`

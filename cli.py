@@ -964,6 +964,7 @@ def _run_install_sdk(argv: list[str]) -> int:
     path_a_files = (
         "SpriteStack2D.gd",
         "SpriteStackMotion2D.gd",
+        "SpriteStackVfx2D.gd",
         "SpriteStackBatch2D.gd",
         "SpriteStackAngleCache2D.gd",
         "VoxelTerrainCanvas2D.gd",
