@@ -15,6 +15,7 @@ Implemented in `engine/map_builder.py` (pure stdlib + NumPy).
 - **5 Biomes**: `temperate`, `desert` (alias `arid`), `arctic`, `archipelago`, `urban_ruins` (alias `urban`).
 - **Default `nav_spec`** (5 map-specific keys): `slope_tan2_q20` (`249438`), `pier_block_local_x` (`[[0, 28], [68, 96]]`), `water_block_q10` (`1024`), `sun_az_bam` (`3584`), `sun_tan_el_q10` (`1547`).
 - **Validation output** (`validate_rts_map`): `ok`, `schema`, `name`, `biome`, `players`, `grid_w`, `grid_d`, `dual_cells`, `platform_count`, `symmetry_mae_vox`, `build_area_parity_pct`, `q10_fim_parity_pct`, `errors`, `warnings`.
+- **2D Aesthetic Contrast (`engine/aesthetic_qa.py`, Studio Repo Only)**: reuses `BIOME_CONFIGS[b]["colors"]["c0"]`/`["c1"]` directly for 2D Track B (`VoxelTerrainCanvas2D`) sRGB ground contrast (`weighted_de >= 0.12`, `p25_de >= 0.06`). Do not assume parity with 3D Path B (`terrain_pixel.gdshader`), which writes linear unshaded `ALBEDO`.
 
 ### CLI Flags (exact)
 - `python3 cli.py generate-map --biome <name> --players 2 --seed 42 --name <id> --grid 129 --cell-size 8.0 --splat-size 128 --out <file> --json`

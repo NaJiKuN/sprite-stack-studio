@@ -966,16 +966,17 @@ class TestEcosystemContractsV168(unittest.TestCase):
     """VERSION 1.6.8, v284 SW cache, counts, unified_2d_api anti-drift & dual-registered G34."""
 
     def test_release_version_cache_counts_skill_symbols_and_g34_registration(self) -> None:
-        # 1. VERSION, package.json, plugin.json, marketplace.json (both metadata & plugins[0]) == 1.6.8
+        # 1. VERSION, package.json, plugin.json, marketplace.json (both metadata & plugins[0]) parity >= 1.6.8
         ver_txt = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
         pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         mkt = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver_txt, "1.6.8")
-        self.assertEqual(pkg.get("version"), "1.6.8")
-        self.assertEqual(plugin.get("version"), "1.6.8")
-        self.assertEqual(mkt.get("metadata", {}).get("version"), "1.6.8")
-        self.assertEqual(mkt.get("plugins", [{}])[0].get("version"), "1.6.8")
+        self.assertEqual(ver_txt, pkg.get("version"))
+        self.assertEqual(ver_txt, plugin.get("version"))
+        self.assertEqual(ver_txt, mkt.get("metadata", {}).get("version"))
+        self.assertEqual(ver_txt, mkt.get("plugins", [{}])[0].get("version"))
+        parsed = tuple(int(x) for x in ver_txt.split("."))
+        self.assertGreaterEqual(parsed, (1, 6, 8), f"Expected version >= 1.6.8, got {ver_txt}")
 
         # 2. sw.js v284 (32 SHELL_URLS) & 0 "v283" / "?v=283" in frontend/ (NEVER bare "283"!)
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")

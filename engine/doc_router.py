@@ -7,19 +7,19 @@ import re
 from typing import Any
 
 DOC_ROUTE_DESCRIPTIONS: dict[str, str] = {
-    "ply": "Declarative slice DSL vsply/1 (ascii_grid, loft, cut, engrave, solid_interior)",
-    "csg": "CSG vscsg/1-2 primitives, material_id LUT, BODY_PLANS",
+    "ply": "Declarative slice DSL vsply/1 (ascii_grid, loft, cut, engrave, solid_interior) & --biome aesthetic_qa",
+    "csg": "CSG vscsg/1-2 primitives, material_id LUT, BODY_PLANS, --biome aesthetic_qa & agent_loop repair",
     "aseprite": "Aseprite clips[], slices import/export & hot-watch",
     "map": "Deterministic vsmap/1 Q22.10 maps & Q10-FIM validation",
     "roster": "Asset role validation & vsroster/1 Dual-Atlas SB budget",
-    "vfx": "VoxelVfxDirector 5-axis GPU particle recipes & declarative 2D pixel VFX (vsvfx/1)",
+    "vfx": "VoxelVfxDirector 5-axis GPU particle recipes, declarative 2D pixel VFX (vsvfx/1) & agent_loop/aesthetic_qa",
     "spritesheet": "Path A SpriteStack2D/Batch2D & 2D spritesheet .tres export",
-    "tileset": "Voxel-baked 2D tilesets (wang16/blob47), TileMapLayer export & unified VoxelTerrainCanvas2D v1.6.0 (vst2d/1, template_2d, height pyramid, WebGL2 editor)",
-    "terrain2d": "Alias for 'tileset' (VoxelTerrainCanvas2D v1.6.0 vst2d/1, unified lights/occlusion/shadows/tactical, template_2d, height pyramid & WebGL2 editor)",
+    "tileset": "Voxel-baked 2D tilesets (wang16/blob47), TileMapLayer export, VoxelTerrainCanvas2D (vst2d/1) & headless_scene_critic.py (G35)",
+    "terrain2d": "Alias for 'tileset' (VoxelTerrainCanvas2D vst2d/1, template_2d, WebGL2 editor & headless_scene_critic.py G35)",
     "tilemap": "Alias for 'tileset' (export-tileset & export-map-2d)",
     "skill": "Official 2D Sprite-Stacking Craft SKILL.md",
     "stacking": "Alias for 'skill' (SKILL.md)",
-    "skills": "Alias for 'skill' (5-skill Agent Skills Suite & npx installer)",
+    "skills": "Alias for 'skill' (5-skill Agent Skills Suite, npx installer, scripts/voxelstack_mcp.py & aesthetic_qa/agent_loop)",
 }
 
 DOC_ROUTE_TOPICS: tuple[str, ...] = tuple(DOC_ROUTE_DESCRIPTIONS.keys())
@@ -181,6 +181,11 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
                 "smooth_blend",
             ],
             "cli": "python3 cli.py build-csg <spec.json> --out <dir> [--ref ref.png --fit]",
+            "mcp_tools": ["craft_tournament", "craft_audit_asset", "craft_auto_repair", "craft_export_bundle"],
+            "closed_loop": {
+                "aesthetic_qa": "engine/aesthetic_qa.py (--biome on author-check/look-round, <=1536px tournament)",
+                "agent_loop": "engine/agent_loop.py (HeadlessCraftSession vscraftsession/1, auto_repair_spec)",
+            },
         }
     if t == "roster":
         return {
@@ -199,6 +204,16 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
             "path_a": "python3 cli.py export-path-a <in.vsvox> --out <dir> [--scale 1.0] [--no-dedup]",
             "sheet": "python3 cli.py export-spritesheet <in.vsvox> --out <dir> --dirs 16",
         }
+    if t == "vfx":
+        return {
+            "topic": "vfx",
+            "description": DOC_ROUTE_DESCRIPTIONS[t],
+            "mcp_tools": ["craft_audit_vfx", "craft_tournament", "craft_auto_repair", "scene_headless_capture"],
+            "closed_loop": {
+                "aesthetic_qa": "engine/aesthetic_qa.py (homogeneous vsvfx/1 tournament)",
+                "agent_loop": "engine/agent_loop.py (4-stage VFX auto_repair_spec)",
+            },
+        }
     if t in ("tileset", "terrain2d", "tilemap"):
         return {
             "topic": "tileset",
@@ -215,9 +230,20 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
             "install_2d_template": "python3 cli.py install-sdk --out <dir>/addons/voxel_path_b --with-2d-template [--clean]",
             "web_editor": {
                 "module": "frontend/modules/track_b_editor_gl.js",
-                "service_worker_cache": "voxelstack-shell-v279",
+                "service_worker_cache": "voxelstack-shell-v284",
                 "textures": 7,
                 "undo_steps": 20,
+            },
+            "scene_critic": {
+                "script": "scripts/headless_scene_critic.py",
+                "proof_board": "640x360 2x2 (1292x764 px)",
+                "gate": "G35",
+                "scope": "Studio Repo Only",
+            },
+            "mcp_tools": ["scene_headless_capture", "sim_run_probe"],
+            "closed_loop": {
+                "aesthetic_qa": "engine/aesthetic_qa.py (BIOME_CONFIGS 2D Track B contrast)",
+                "agent_loop": "engine/agent_loop.py (HeadlessCraftSession vscraftsession/1)",
             },
             "godot_runtime": {
                 "tilemap_nodes": ["WaterLayer", "GroundLayer", "RoadLayer", "CliffLayer1", "CliffLayer2"],
@@ -286,6 +312,29 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
                 "npx github:NaJiKuN/sprite-stack-studio install",
                 "npx voxelstack-skills install",
             ],
+            "mcp_server": {
+                "script": "scripts/voxelstack_mcp.py",
+                "scope": "Studio Repo Only",
+                "transport": "stdio JSON-RPC 2.0 (pure stdlib, OS fd=1 isolated)",
+                "allow_dir_flag": "--allow-dir <game_dir>",
+                "allow_dir_env": "VOXELSTACK_MCP_ALLOWED_DIRS",
+                "tools": [
+                    "studio_route_doc",
+                    "craft_tournament",
+                    "craft_audit_asset",
+                    "craft_audit_vfx",
+                    "craft_auto_repair",
+                    "craft_export_bundle",
+                    "scene_headless_capture",
+                    "sim_run_probe",
+                ],
+            },
+            "closed_loop_craft": {
+                "aesthetic_qa": "engine/aesthetic_qa.py",
+                "agent_loop": "engine/agent_loop.py",
+                "scene_critic": "scripts/headless_scene_critic.py",
+                "gate": "G35",
+            },
         }
     return {"topic": t, "description": DOC_ROUTE_DESCRIPTIONS[t]}
 
@@ -323,6 +372,11 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
             "",
             "Install commands:",
             *[f"- `{cmd}`" for cmd in schema_obj["install"]],
+            "",
+            "## Headless Closed-Loop Craft & MCP (`v1.6.9`, Studio Repo Only)",
+            "- MCP server (`scripts/voxelstack_mcp.py`, pure stdlib stdio JSON-RPC 2.0, `--allow-dir <game_dir>`): `studio_route_doc`, `craft_tournament`, `craft_audit_asset`, `craft_audit_vfx`, `craft_auto_repair`, `craft_export_bundle`, `scene_headless_capture`, `sim_run_probe`.",
+            "- Critic & repair: `engine/aesthetic_qa.py` (`--biome` on `author-check`/`look-round`, `<=1536 px` tournament), `engine/agent_loop.py` (`HeadlessCraftSession`, `max_iters<=4`, `auto_repair_spec`).",
+            "- In-situ Godot scene critic: `scripts/headless_scene_critic.py` (`--mode headless|vulkan`, `640x360` `2x2` proof board, Gate `G35`); `engine/` and `scripts/` are Studio Repo Only (excluded from `npx voxelstack-skills`).",
         ]
         text = text + "\n" + "\n".join(footer_lines)
     elif t == "ply":
@@ -330,7 +384,7 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
         lines = [
             "# vsply/1 Declarative Slice DSL",
             "CLI: python3 cli.py build-ply <spec.json> --out <dir>",
-            "Loop: python3 cli.py author-check <spec.json> --role <role>",
+            "Loop: python3 cli.py author-check <spec.json> --role <role> [--biome temperate|desert|arctic|urban_ruins|archipelago]",
             "Ops:",
         ] + [f"  - {k}: {v}" for k, v in schema_obj["ops"].items()] + [
             "Guards: " + ", ".join(schema_obj["guards"]),
@@ -402,7 +456,8 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
             "- Hybrid tactical layer (`+0 DC`): `fow_tex` (`129×129 FORMAT_R8`, pre-split `explored/visible` 4-tap filter preventing false `EXPLORED` halos), 2-bit packed `256²` `tread_tex` (`64×256 FORMAT_R8`, monotonic `maxi`, `stamp_tread_segment()`), and terrain-wrapping vector rings `u_tactical_rings[16]` (`set_tactical_rings()`).",
             "- 2-level conservative height pyramid (`P1`, `use_height_pyramid = true`): `pyr_l1_tex` (`8×8` blocks) + `pyr_l2_tex` (`32×32` blocks, `FORMAT_RF`, `+1,088 B` -> `249,418 B <= 256 KB`) with `FixAABB + Analytical 2D Grid DDA` (`MAX_MARCH_STEPS = 512`), signed-zero/negative-dir guards, partial BFS rebuilds on `carve_crater()`, and bit-exact parity vs linear marching.",
             "- Playable `2D-Native` starter template: `adapters/godot/template_2d/Game2DStarterScene.tscn` with 3 pre-baked Path A assets (`grizzly_v2`, `trooper`, `pine_tree`), installable via `python3 cli.py install-sdk --out <dir>/addons/voxel_path_b --with-2d-template [--clean]`.",
-            "- Live WebGL2 Track B scene editor (`frontend/modules/track_b_editor_gl.js`, `sw.js` `voxelstack-shell-v279`): 7-texture GLSL ES 3.00 mirror of `U3+P1`, sculpt brushes (`Raise/Lower/Smooth/Flatten/Road/Crater + BFS`), `20`-step `Undo/Redo`, RFC-1950 chunked zlib, `GET /api/v2/maps/load?map_path=...`, and `GET /api/v2/maps/props`.",
+            "- Live WebGL2 Track B scene editor (`frontend/modules/track_b_editor_gl.js`, `sw.js` `voxelstack-shell-v284`): 7-texture GLSL ES 3.00 mirror of `U3+P1`, sculpt brushes (`Raise/Lower/Smooth/Flatten/Road/Crater + BFS`), `20`-step `Undo/Redo`, RFC-1950 chunked zlib, `GET /api/v2/maps/load?map_path=...`, and `GET /api/v2/maps/props`.",
+            "- Headless/Vulkan scene critic (`scripts/headless_scene_critic.py`, Gate `G35`, Studio Repo Only): captures deterministic `640×360` `2×2` proof boards (`1292×764 px`), checks `scene_contrast_de >= 0.12`, 3-part dusk PointLight gain `>= 0.04`, `vfx_diff_px > 40`, and `vram_bytes == 249,418`.",
             "- Save/Load State Schema (`vst2d/1`): `export_scene_state_dict(units_meta)`, `import_scene_state_dict(state, reload_map_if_needed, base_dir)`, `save_state_json(path, units_meta)`, `load_state_json(path)` — stores `map_path`, `biome`, `camera` (`center_vs`, `yaw_deg`, `pitch_deg ∈ [15..80]`, `pixel_scale ∈ [1.0..8.0]`), `voxel`, `lighting`, `occlusion`, deterministic `craters[]` (`<= 64`), `units[]` (`<= 128`), plus optional `point_lights[]` (`<= 16`, omitted when empty) and `tactical` (`fow_enabled`, `rings[] <= 16`, omitted when default empty).",
         ])
     else:  # spritesheet

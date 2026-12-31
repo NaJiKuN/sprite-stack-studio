@@ -6,13 +6,13 @@
 
 *Author once in 4-View, `.aseprite`, `.vox`, `.glb`, `vscsg/2`, or `vsply/1` — ship crisp pixel-locked `2D` worlds (`1 DC`, `<= 256 KB` VRAM) or full `6-DOF` Godot 4 RD Compute `3D` RTS battlefields (`CombatDC <= 18`, pure-`int64` Lockstep) with built-in AI Agent Skills.*
 
-[![Version](https://img.shields.io/badge/version-v1.6.8-2ea44f?style=flat-square)](VERSION)
+[![Version](https://img.shields.io/badge/version-v1.6.9-2ea44f?style=flat-square)](VERSION)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-ff6b35?style=flat-square)](https://najikun.github.io/sprite-stack-studio/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Godot 4.3+ / 4.4+](https://img.shields.io/badge/Godot-4.3%2B%20%2F%204.4%2B-478cbf?style=flat-square)](adapters/godot/README_GODOT4.md)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20%286%20deps%29-3776ab?style=flat-square)](requirements.txt)
 [![Node.js >= 18](https://img.shields.io/badge/npx%20Skills%20CLI-Node%20%3E%3D%2018%20%280%20deps%29-339933?style=flat-square)](package.json)
-[![Gates G1-G34](https://img.shields.io/badge/Godot%20Vulkan%20Gates-G1%E2%80%93G34%20PASS-brightgreen?style=flat-square)](#verification--engineering-benchmarks)
+[![Gates G1-G35](https://img.shields.io/badge/Godot%20Vulkan%20Gates-G1%E2%80%93G35%20PASS-brightgreen?style=flat-square)](#verification--engineering-benchmarks)
 
 [Live Demo](https://najikun.github.io/sprite-stack-studio/) · [Showcase](#visual-showcase) · [Why VoxelStack](#why-voxelstack-studio) · [Tracks](#choose-your-rendering-track) · [How It Works](#how-it-works) · [Installation](#installation) · [Core Systems](#core-engine-systems) · [AI Agent Skills](#ai-agent-skills-suite) · [Quickstart](#quickstart-playbooks) · [Verification](#verification--engineering-benchmarks) · [Docs](#documentation-map)
 
@@ -45,8 +45,8 @@ Building crisp, pixel-aligned 2.5D/3D voxel games and RTS battlefields usually f
 
 - **Dual-Mode Rendering from One Source:** Export the same voxel asset to **Path A** (ultra-light 2D sprite-stacking & unified 2D canvas terrain) or **Path B** (compact binary `.vsvox` volumes rendered by 10 GLSL 450 RD Compute shaders with LRU impostors and 6-DOF ray-marching).
 - **Zero Engine Lock-In & Drop-In SDK:** Ship directly into any Godot 4.3+/4.4+ project via `cli.py install-sdk`, run in any browser with the zero-framework WebGL2 / Canvas2D runtimes, or share zero-CORS standalone `.html` turntables.
-- **Deterministic & Hardware-Budgeted:** Hard-capped draw calls (`1 DC` 2D terrain, `<= 18` 3D combat DCs, `<= 4` strategic zoom DCs), pure-`int64` `Q10` lockstep simulation across `20/60/144 Hz`, and `326` automated Python + `71` Node.js + `G1–G34` Godot Vulkan gates.
-- **AI-Native by Design:** Ships with a `143`-line frozen SDK contract (`LLM_CONTRACT.md`), closed-loop visual QA (`author-check`, `look-round`), machine-routable docs (`doc-route`), and `5` progressive-disclosure Agent Skills installable via `npx`.
+- **Deterministic & Hardware-Budgeted:** Hard-capped draw calls (`1 DC` 2D terrain, `<= 18` 3D combat DCs, `<= 4` strategic zoom DCs), pure-`int64` `Q10` lockstep simulation across `20/60/144 Hz`, and `344` automated Python + `71` Node.js + `G1–G35` Godot Vulkan gates.
+- **AI-Native by Design:** Ships with a `143`-line frozen SDK contract (`LLM_CONTRACT.md`), closed-loop visual QA (`author-check`, `look-round`, `--biome`), headless closed-loop craft (`engine/aesthetic_qa.py`, `engine/agent_loop.py`), a zero-dependency pure-stdlib MCP server (`scripts/voxelstack_mcp.py`, `8` tools, Dual-Context `Studio Repo Only`, `--allow-dir`), machine-routable docs (`doc-route`), and `5` progressive-disclosure Agent Skills installable via `npx`.
 
 ---
 
@@ -328,12 +328,12 @@ VoxelStack Studio ships `5` self-contained, progressive-disclosure Agent Skills 
 
 ## Verification & Engineering Benchmarks
 
-| Metric / Gate | Enforced Bar | Measured (`v1.6.8`) |
+| Metric / Gate | Enforced Bar | Measured (`v1.6.9`) |
 | :--- | :---: | :---: |
-| Python Unit, API, Pipeline & Anti-Drift Suites | `0` failures · `0 ResourceWarning` | **`326 / 326` PASS** |
+| Python Unit, API, Pipeline & Anti-Drift Suites | `0` failures · `0 ResourceWarning` | **`344 / 344` PASS** |
 | Node.js Math, WebGL2 Deform, Water, Foliage, Motion, VFX & Skills CLI (`node --test`) | `0` failures · `0` external deps | **`71 / 71` PASS** (`14` CLI + `13` Math + `7` `v1.6.2` + `7` `v1.6.4` + `7` `v1.6.5` + `9` `v1.6.6` + `7` `v1.6.7` + `7` `v1.6.8`) |
 | Frontend & Runtime JS Syntax + `sw.js` Cache | `22/22` `node --check` · `32` `SHELL_URLS` | **`22 / 22` PASS** (`voxelstack-shell-v284`) |
-| Godot 4.4.1 Modular Gates (`G1–G34`, Headless + Live Vulkan) | `10/10` RD GLSL 450 · `0` leaked RIDs | **PASS** (`orphans_delta = 0`) |
+| Godot 4.4.1 Modular Gates (`G1–G35`, Headless + Live Vulkan) | `10/10` RD GLSL 450 · `0` leaked RIDs | **PASS** (`orphans_delta = 0`) |
 | Path B 3D RTS Draw Calls & Shadow Atlas Budget | `CombatDC <= 18` · `9/9 <= 4` · `ShdSB <= 13/16` | **`CombatDC = 6–14`** · **`9/9 = 3`** · **`ShdSB = 4/16`** |
 | Unified 2D Terrain (`Track B`, `129×129`, Height Pyramid) | `1 DC` · `<= 262,144 B` (`256 KB`) VRAM | **`1 DC`** · **`249,418 B`** · **`0`** parity diff px |
 | Windowed `8×8` Wang-Bovik SSIM Visual Golden QA | `SSIM >= 0.992` | **`v142 = 0.9937`** · **`v143 = 1.0000`** |
@@ -342,7 +342,7 @@ VoxelStack Studio ships `5` self-contained, progressive-disclosure Agent Skills 
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Full Python test & Anti-Drift suite (326 tests, 0 ResourceWarning)
+# 1. Full Python test & Anti-Drift suite (344 tests, 0 ResourceWarning)
 python3 -W default -m unittest discover -s tests -p "test_*.py"
 
 # 2. Node.js WebGL2 deform, Water, Foliage, Motion, VFX, Skills CLI & math tests (71 tests) + JS syntax (22 scripts) + npm pack
@@ -350,8 +350,8 @@ node --test tests/*.mjs
 for f in runtime/*.js frontend/*.js frontend/modules/*.js bin/*.mjs; do node --check "$f" || exit 1; done
 npm pack --dry-run --json
 
-# 3. Godot 4.4.1 Headless & Live Vulkan Gates (G1–G34, or fast targeted --gate=G34)
-godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G34
+# 3. Godot 4.4.1 Headless & Live Vulkan Gates (G1–G35, or fast targeted --gate=G35)
+godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd -- --gate=G35
 xvfb-run -a -s "-screen 0 1280x720x24" env GODOT_SILENCE_ROOT_WARNING=1 \
   godot --rendering-driver vulkan --audio-driver Dummy --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
@@ -366,7 +366,7 @@ python3 cli.py sim-probe --factions vanguard,synapse,nomad --ticks 120 --json
 
 ```text
 sprite_stack_studio/
-├── VERSION, LICENSE, package.json      # v1.6.8 single source of truth, MIT License, zero-dep npm package
+├── VERSION, LICENSE, package.json      # v1.6.9 single source of truth, MIT License, zero-dep npm package
 ├── .agents/skills.json                 # Antigravity zero-duplication skill discovery -> skills/
 ├── .claude-plugin/                     # Claude Code plugin & marketplace manifests (voxelstack-skills)
 ├── bin/voxelstack-skills.mjs           # Zero-dependency npx skills installer (8 agents + 5 safety guards)
@@ -381,10 +381,10 @@ sprite_stack_studio/
 │   ├── template_2d/                                # Playable Unified 2D starter scene
 │   ├── voxel_path_b/                               # Drop-In Path B 3D SDK (10 RD GLSL 450 shaders, LLM_CONTRACT.md)
 │   ├── rts_template/                               # Shippable 3-faction pure-int64 Lockstep RTS starter
-│   └── vertical_slice/                             # Reference physical showcase, 38 .vsvox assets & Gates G1–G34
-├── scripts/                            # Asset builders, SSIM golden runner & Vulkan GPU benchmark profiler
+│   └── vertical_slice/                             # Reference physical showcase, 38 .vsvox assets & Gates G1–G35
+├── scripts/                            # Asset builders, SSIM golden runner, Vulkan profiler, headless_scene_critic.py & voxelstack_mcp.py (Studio Repo Only)
 ├── docs/                               # Deep engine reference, AI builder contract, dev plan & showcase media
-└── tests/                              # 326 Python tests, 71 Node.js tests & SSIM golden baselines
+└── tests/                              # 344 Python tests, 71 Node.js tests & SSIM golden baselines
 ```
 
 ---
