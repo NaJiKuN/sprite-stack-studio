@@ -744,6 +744,7 @@ def export_asset_bundle(
         godot_src_dir = STUDIO_ROOT / "adapters" / "godot"
         godot_files = (
             "SpriteStack2D.gd",
+            "SpriteStackMotion2D.gd",
             "SpriteStackBatch2D.gd",
             "SpriteStackAngleCache2D.gd",
             "VoxelTerrainCanvas2D.gd",

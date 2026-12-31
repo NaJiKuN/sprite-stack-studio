@@ -1161,6 +1161,12 @@ def export_vsvox_to_path_a(
     sock_ids = [str(s["id"]) for s in (dec.get("sockets") or [])]
 
     metadata["clips"] = [dict(c) for c in (dec.get("clips") or [])]
+    from . import motion_qa as engine_mqa
+    eff_motion_meta = engine_mqa.load_vsvox_motion_meta(vp)
+    if isinstance(eff_motion_meta, dict):
+        gs_map = eff_motion_meta.get("ground_speed")
+        if isinstance(gs_map, dict) and gs_map:
+            metadata["ground_speed"] = dict(gs_map)
     metadata["attach_deltas"] = [
         {
             "part_id": id_by_idx[int(ad["part_idx"])],

@@ -406,7 +406,8 @@ vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
 		float gauss = exp(-(dist * dist) / (safe_r * safe_r));
 		float center_damp = smoothstep(0.0, 2.0, dist);
 		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
-		float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+		float f_amp = clamp(rg.w, 0.0, 1.0);
+		float flutter = (f_amp > 1e-4) ? (1.0 + f_amp * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z)) : 1.0;
 		force += rad_dir * (strength * ge * gauss * center_damp * flutter);
 	}
 

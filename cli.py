@@ -902,6 +902,7 @@ def _run_install_sdk(argv: list[str]) -> int:
         shutil.rmtree(path_a_dst_dir)
     path_a_files = (
         "SpriteStack2D.gd",
+        "SpriteStackMotion2D.gd",
         "SpriteStackBatch2D.gd",
         "SpriteStackAngleCache2D.gd",
         "VoxelTerrainCanvas2D.gd",

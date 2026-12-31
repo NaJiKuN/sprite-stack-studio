@@ -919,7 +919,7 @@ func _rebuild_air_field_packed() -> void:
 		var s: Dictionary = ranked[i]["src"] as Dictionary
 		var rpos: Vector2 = s["world_xy"]
 		_rotor_pos_alt_str[i] = Vector4(rpos.x, rpos.y, float(s["alt_vox"]), float(s["strength"]))
-		_rotor_rad_ge_ph[i] = Vector4(float(s["radius_vox"]), float(s["ge_height_vox"]), float(s["phase_off"]), 0.0)
+		_rotor_rad_ge_ph[i] = Vector4(float(s["radius_vox"]), float(s["ge_height_vox"]), float(s["phase_off"]), clampf(float(s.get("flutter_amp", 0.22)), 0.0, 1.0))
 		_rotor_ranked_ids.append(str(s["id"]))
 
 	if _blast_pos_age_pow.size() != AIR_MAX_BLASTS:
@@ -975,7 +975,8 @@ func register_rotor_downwash_source(
 	alt_vox: float,
 	strength: float,
 	radius_vox: float = 42.0,
-	ge_height_vox: float = 28.0
+	ge_height_vox: float = 28.0,
+	flutter_amp: float = 0.22
 ) -> bool:
 	var clean_id: String = id.strip_edges()
 	if clean_id.is_empty():
@@ -987,6 +988,7 @@ func register_rotor_downwash_source(
 		or not is_finite(strength)
 		or not is_finite(radius_vox)
 		or not is_finite(ge_height_vox)
+		or not is_finite(flutter_amp)
 	):
 		return false
 	_rotor_sources[clean_id] = {
@@ -997,11 +999,22 @@ func register_rotor_downwash_source(
 		"radius_vox": maxf(1.0, radius_vox),
 		"ge_height_vox": maxf(0.5, ge_height_vox),
 		"phase_off": _deterministic_phase_from_id(clean_id),
+		"flutter_amp": clampf(flutter_amp, 0.0, 1.0),
 	}
 	_rebuild_air_field_packed()
 	_sync_air_field_uniforms()
 	_request_redraw()
 	return true
+
+
+## Register or update a zero-flutter radial brush-parting source (e.g. ground units/boulders).
+func register_brush_parting_source(
+	id: String,
+	world_xy: Vector2,
+	radius_vox: float = 10.0,
+	strength: float = 2.4
+) -> bool:
+	return register_rotor_downwash_source(id, world_xy, 0.0, strength, radius_vox, 28.0, 0.0)
 
 
 ## Remove a rotor downwash source and re-rank remaining sources immediately.
@@ -1119,7 +1132,8 @@ func sample_air_force_xy(world_xy: Vector2, time_sec: float = -1.0, phase_seed: 
 		var gauss: float = exp(-(dist * dist) / (safe_r * safe_r))
 		var center_damp: float = smoothstep(0.0, 2.0, dist)
 		var rad_dir: Vector2 = (d / dist) if dist > 1e-4 else Vector2.ZERO
-		var flutter: float = 1.0 + 0.22 * sin(t * 34.0 + dist * 0.65 + ps * 12.5663706 + rg.z)
+		var f_amp: float = clampf(rg.w, 0.0, 1.0)
+		var flutter: float = (1.0 + f_amp * sin(t * 34.0 + dist * 0.65 + ps * 12.5663706 + rg.z)) if f_amp > 1e-4 else 1.0
 		force += rad_dir * (strength * ge * gauss * center_damp * flutter)
 
 	var bcnt: int = mini(_blast_waves.size(), AIR_MAX_BLASTS)

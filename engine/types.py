@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+import math
 from typing import Any
 
 import numpy as np
@@ -86,13 +87,15 @@ class ShapeSpec:
 class MotionSpec:
     """Articulation and animation specification for a part or composite layer."""
 
-    mode: str = "static"       # "static" | "spin" | "sweep"
+    mode: str = "static"       # "static" | "spin" | "sweep" | "scan_pause" | "piston"
     axis: str = "z"            # "z" | "x" | "y"
     direction: int = 1         # 1 | -1
     speed_deg_s: float = 0.0
     sweep_deg: float = 60.0
     frame_count: int = 1
     symmetry_period: int = 360  # 360 | 180 | 90
+    pause_sec: float = 0.6
+    stroke_px: float = 4.0
 
 
 @dataclass
@@ -347,6 +350,8 @@ def motion_spec_from_dict(
             "sweep_deg": d.sweep_deg,
             "frame_count": d.frame_count,
             "symmetry_period": d.symmetry_period,
+            "pause_sec": d.pause_sec,
+            "stroke_px": d.stroke_px,
         }
     elif isinstance(d, dict):
         raw = d
@@ -354,7 +359,7 @@ def motion_spec_from_dict(
         return MotionSpec(**base)
 
     mode = str(raw.get("mode", base["mode"]) or base["mode"]).strip().lower()
-    if mode not in ("static", "spin", "sweep"):
+    if mode not in ("static", "spin", "sweep", "scan_pause", "piston"):
         mode = base["mode"]
 
     axis = str(raw.get("axis", base["axis"]) or base["axis"]).strip().lower()
@@ -393,6 +398,24 @@ def motion_spec_from_dict(
     if symmetry_period not in (360, 180, 90):
         symmetry_period = 360
 
+    raw_pause = raw.get("pause_sec", 0.6)
+    try:
+        pause_sec = float(raw_pause) if not isinstance(raw_pause, bool) else 0.6
+    except (TypeError, ValueError):
+        pause_sec = 0.6
+    if not math.isfinite(pause_sec):
+        pause_sec = 0.6
+    pause_sec = max(0.0, min(30.0, pause_sec))
+
+    raw_stroke = raw.get("stroke_px", 4.0)
+    try:
+        stroke_px = float(raw_stroke) if not isinstance(raw_stroke, bool) else 4.0
+    except (TypeError, ValueError):
+        stroke_px = 4.0
+    if not math.isfinite(stroke_px):
+        stroke_px = 4.0
+    stroke_px = max(0.0, min(64.0, stroke_px))
+
     return MotionSpec(
         mode=mode,
         axis=axis,
@@ -401,13 +424,15 @@ def motion_spec_from_dict(
         sweep_deg=sweep_deg,
         frame_count=frame_count,
         symmetry_period=symmetry_period,
+        pause_sec=pause_sec,
+        stroke_px=stroke_px,
     )
 
 
 def motion_spec_to_dict(m: MotionSpec | dict[str, Any] | None) -> dict[str, Any]:
     """Serialize a MotionSpec to a clean JSON-compatible dictionary."""
     spec = motion_spec_from_dict(m)
-    return {
+    out: dict[str, Any] = {
         "mode": str(spec.mode),
         "axis": str(spec.axis),
         "direction": -1 if int(spec.direction) < 0 else 1,
@@ -418,6 +443,11 @@ def motion_spec_to_dict(m: MotionSpec | dict[str, Any] | None) -> dict[str, Any]
             int(spec.symmetry_period) if int(spec.symmetry_period) in (360, 180, 90) else 360
         ),
     }
+    if spec.mode == "scan_pause":
+        out["pause_sec"] = float(spec.pause_sec)
+    elif spec.mode == "piston":
+        out["stroke_px"] = float(spec.stroke_px)
+    return out
 
 
 def layer_transform_from_dict(d: dict[str, Any] | LayerTransform | None) -> LayerTransform:
