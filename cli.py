@@ -2378,6 +2378,12 @@ def _run_author_check(argv: list[str]) -> int:
     )
     parser.add_argument("--vfx-frames", type=int, default=4, help="Number of frames in vsvfx/1 contact strip (4..16, default: 4)")
     parser.add_argument("--gif", action="store_true", help="Also render animated pure-Pillow GIF preview for vsvfx/1 specs")
+    parser.add_argument(
+        "--biome",
+        choices=["temperate", "desert", "arctic", "urban_ruins", "archipelago"],
+        default=None,
+        help="Optional 2D biome palette for advisory aesthetic_qa audit (writes aesthetic_audit.json)",
+    )
     args = parser.parse_args(argv)
 
     src = Path(args.source).expanduser().resolve()
@@ -2653,6 +2659,18 @@ def _run_author_check(argv: list[str]) -> int:
             "max_hsv_shift": mc["max_hsv_centroid_shift"],
             "panel_path": mc.get("panel_path"),
         }
+    if args.biome is not None:
+        from engine import aesthetic_qa as engine_aes
+
+        aes = engine_aes.audit_asset_aesthetics(
+            vs_path,
+            biome=args.biome,
+            role=args.role,
+            yaw_deg=float(args.yaw),
+            elev_deg=args.elev,
+        )
+        engine_aes._atomic_write_json(out_dir / "aesthetic_audit.json", aes)
+        summary["aesthetic_summary"] = aes["summary"]
     _emit_author_check_json(summary)
     return 0 if ok else 1
 
@@ -2687,6 +2705,12 @@ def _build_look_round_parser() -> argparse.ArgumentParser:
         choices=["any", "humanoid", "vehicle", "weapon", "building"],
         default="any",
         help="Asset category for orientation review rules (default: any)",
+    )
+    p.add_argument(
+        "--biome",
+        choices=["temperate", "desert", "arctic", "urban_ruins", "archipelago"],
+        default=None,
+        help="Optional 2D biome palette for advisory aesthetic_qa audit",
     )
     return p
 
@@ -2773,6 +2797,19 @@ def _run_look_round(argv: list[str]) -> int:
             f"base_f1={mc['baseline_f1']:.3f}, hull={mc['hull_only_iou']:.3f}, "
             f"hsv_shift={mc['max_hsv_centroid_shift']:.3f}"
         )
+    if args.biome is not None:
+        from engine import aesthetic_qa as engine_aes
+
+        aes = engine_aes.audit_asset_aesthetics(
+            src if lr_bundle is None else lr_source,
+            biome=args.biome,
+            yaw_deg=float(args.yaw),
+            elev_deg=args.elev,
+            compiled_bundle=lr_bundle,
+        )
+        aud["aesthetic_audit"] = aes
+        engine_aes._atomic_write_json(Path(res["audit_path"]), aud)
+        extra += f", aes_score={aes['aesthetic_score']:.1f}"
     print(
         f"[look-round] {res['asset_id']} -> {res['strip_path']} "
         f"(L_span={aud['oklab_l_span']:.3f}, flat={aud['flat_cutout_mass_ratio']:.3f}, "
