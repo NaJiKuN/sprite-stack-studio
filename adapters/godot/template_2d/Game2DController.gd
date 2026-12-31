@@ -1247,6 +1247,17 @@ func play_vfx_preset_on_selected(preset_name: String = "") -> Dictionary:
 	return res
 
 
+func stop_vfx_on_selected(fade_out_s: float = -1.0) -> int:
+	var stopped_total: int = 0
+	for u in _units:
+		if not _selected_ids.has(str(u["id"])):
+			continue
+		var unode: Node2D = u.get("node", null) as Node2D
+		if unode != null and is_instance_valid(unode) and unode.has_method("stop_vfx_tree"):
+			stopped_total += int(unode.call("stop_vfx_tree", -1, fade_out_s))
+	return stopped_total
+
+
 func fire_artillery_at(target_xy: Vector2) -> Dictionary:
 	if _terrain == null or not is_instance_valid(_terrain):
 		return {"ok": false, "error": "terrain missing"}
@@ -2247,10 +2258,75 @@ func apply_test_state(requested: Dictionary) -> Dictionary:
 					warnings.append("play_vfx_tree failed: %s" % str(vres.get("errors", vres.get("error", "invalid"))))
 				else:
 					applied.append("play_vfx")
+					if vres.has("instance_id"):
+						applied.append("vfx_instance_id:%d" % int(vres["instance_id"]))
 					var rep_v: Variant = vres.get("report", {})
 					if rep_v is Dictionary and bool((rep_v as Dictionary).get("degraded", false)):
 						degraded_vfx = true
 						warnings.append("vfx degraded")
+
+	if requested.has("stop_vfx"):
+		var sv_req: Variant = requested["stop_vfx"]
+		var sv_active: bool = (sv_req != null) and not (sv_req is bool and not bool(sv_req)) and not (sv_req is String and str(sv_req).strip_edges().is_empty())
+		if sv_active:
+			var stop_uid: String = ""
+			var stop_inst_id: int = -1
+			var stop_fade_s: float = -1.0
+			var stop_valid: bool = true
+			if sv_req is bool:
+				pass
+			elif sv_req is String:
+				stop_uid = str(sv_req).strip_edges()
+			elif sv_req is Dictionary:
+				var svd: Dictionary = sv_req as Dictionary
+				if svd.has("unit_id") and svd["unit_id"] != null:
+					stop_uid = str(svd["unit_id"]).strip_edges()
+				if svd.has("instance_id") and svd["instance_id"] != null:
+					var iv: Dictionary = _try_as_finite_num(svd["instance_id"])
+					if not bool(iv["ok"]):
+						stop_valid = false
+						ok = false
+						warnings.append("invalid stop_vfx.instance_id")
+					else:
+						stop_inst_id = int(roundf(float(iv["num"])))
+				if svd.has("fade_out_s") and svd["fade_out_s"] != null:
+					var fv_s: Dictionary = _try_as_finite_num(svd["fade_out_s"])
+					if not bool(fv_s["ok"]):
+						stop_valid = false
+						ok = false
+						warnings.append("invalid stop_vfx.fade_out_s")
+					else:
+						stop_fade_s = float(fv_s["num"])
+			else:
+				stop_valid = false
+				ok = false
+				warnings.append("invalid stop_vfx payload")
+			if stop_valid:
+				var stopped_total: int = 0
+				if not stop_uid.is_empty():
+					var sidx: int = _find_unit_index(stop_uid)
+					if sidx >= 0:
+						var snode_v: Node2D = _units[sidx].get("node", null) as Node2D
+						if snode_v != null and is_instance_valid(snode_v) and snode_v.has_method("stop_vfx_tree"):
+							stopped_total += int(snode_v.call("stop_vfx_tree", stop_inst_id, stop_fade_s))
+						applied.append("stop_vfx_count:%d" % stopped_total)
+					else:
+						ok = false
+						warnings.append("unknown stop_vfx.unit_id: %s" % stop_uid)
+				else:
+					for u in _units:
+						var unode_s: Node2D = u.get("node", null) as Node2D
+						if unode_s != null and is_instance_valid(unode_s) and unode_s.has_method("stop_vfx_tree"):
+							stopped_total += int(unode_s.call("stop_vfx_tree", stop_inst_id, stop_fade_s))
+					if _rotor_demo is Dictionary:
+						var rnode_s: Node2D = (_rotor_demo as Dictionary).get("node", null) as Node2D
+						if rnode_s != null and is_instance_valid(rnode_s) and rnode_s.has_method("stop_vfx_tree"):
+							stopped_total += int(rnode_s.call("stop_vfx_tree", stop_inst_id, stop_fade_s))
+					if _fixed_wing_craft is Dictionary:
+						var fnode_s: Node2D = (_fixed_wing_craft as Dictionary).get("node", null) as Node2D
+						if fnode_s != null and is_instance_valid(fnode_s) and fnode_s.has_method("stop_vfx_tree"):
+							stopped_total += int(fnode_s.call("stop_vfx_tree", stop_inst_id, stop_fade_s))
+					applied.append("stop_vfx_count:%d" % stopped_total)
 
 	var steps_n: int = 0
 	if requested.has("steps"):

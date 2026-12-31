@@ -12,7 +12,7 @@
  *   - Dynamic canvasToWorldPos (clamp(ceil(z_span / eff_step_z), 8, 511))
  */
 
-import { compileVfxTree } from "../../runtime/sprite_stack_runtime.js?v=283";
+import { compileVfxTree } from "../../runtime/sprite_stack_runtime.js?v=284";
 
 export const Q10_SCALE = 1024;
 export const NO_WATER_Z = -900.0;
@@ -2125,7 +2125,13 @@ export class TrackBEditorState {
   playVfxTree(specOrPreset, worldXY) {
     const res = compileVfxTree(specOrPreset);
     if (!res.ok || !res.compiled) {
-      return { ok: false, report: res.report, triggered_shockwaves: 0, triggered_lights: 0 };
+      return {
+        ok: false,
+        report: res.report,
+        triggered_shockwaves: 0,
+        triggered_lights: 0,
+        act_summary: { hit_count: 0, peak_kick_px: 0, duration_s: 0 }
+      };
     }
     if (
       !Array.isArray(worldXY) ||
@@ -2137,13 +2143,40 @@ export class TrackBEditorState {
     ) {
       res.report.ok = false;
       res.report.errors = res.report.errors.concat(["worldXY must be a finite [x, y] pair within [-8192..8192]"]);
-      return { ok: false, report: res.report, triggered_shockwaves: 0, triggered_lights: 0 };
+      return {
+        ok: false,
+        report: res.report,
+        triggered_shockwaves: 0,
+        triggered_lights: 0,
+        act_summary: { hit_count: 0, peak_kick_px: 0, duration_s: 0 }
+      };
     }
 
     const wx = worldXY[0];
     const wy = worldXY[1];
     const hz = this.loaded ? this.sampleHeight(wx, wy) : 0.0;
     const nodes = res.compiled.nodes || [];
+    const act = res.compiled.act && typeof res.compiled.act === "object" ? res.compiled.act : null;
+    const hits = act && Array.isArray(act.hits) ? act.hits : [];
+    const actEndS = act
+      ? Math.max(
+          0.0,
+          (isFiniteNum(act.release_s) ? act.release_s : 0.0) +
+            (isFiniteNum(act.recovery_s) ? act.recovery_s : 0.0),
+          ...hits.map((h) => (h && isFiniteNum(h.t_s) ? h.t_s : 0.0))
+        )
+      : 0.0;
+    let peakKickPx = 0.0;
+    for (let i = 0; i < hits.length; i++) {
+      const k = hits[i] && isFiniteNum(hits[i].kick_px) ? hits[i].kick_px : 0.0;
+      if (k > peakKickPx) peakKickPx = k;
+    }
+    const rawDurS = Number(res.compiled.budget?.duration_s || 0);
+    const actSummary = {
+      hit_count: act ? hits.length : 0,
+      peak_kick_px: act ? peakKickPx : 0,
+      duration_s: Number.isFinite(rawDurS) ? rawDurS : 0
+    };
     let triggeredShockwaves = 0;
     let triggeredLights = 0;
 
@@ -2168,7 +2201,9 @@ export class TrackBEditorState {
         const g = parseInt(hex.slice(2, 4), 16) / 255.0;
         const b = parseInt(hex.slice(4, 6), 16) / 255.0;
         const env = node.envelope || {};
-        const durS = Math.max(0.05, (isFiniteNum(env.dissipate_s) ? env.dissipate_s : 0.3) - (isFiniteNum(env.start_s) ? env.start_s : 0.0));
+        const rawDissS = Number(env.dissipate_s || 0.2);
+        const dissS = Number.isFinite(rawDissS) ? rawDissS : 0.2;
+        const durS = Math.min(10.0, Math.max(0.05, Math.max(dissS, actEndS)));
         const light = {
           pos_vs: [wx, wy, clamp(hz + 10.0, -MAX_Z_COORD, MAX_Z_COORD)],
           radius_vox: Math.min(MAX_POINT_LIGHT_RADIUS_VOX, Math.max(8.0, radiusPx * 1.4)),
@@ -2190,7 +2225,8 @@ export class TrackBEditorState {
       ok: true,
       report: res.report,
       triggered_shockwaves: triggeredShockwaves,
-      triggered_lights: triggeredLights
+      triggered_lights: triggeredLights,
+      act_summary: actSummary
     };
   }
 
