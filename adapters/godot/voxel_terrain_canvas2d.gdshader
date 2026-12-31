@@ -58,6 +58,39 @@ uniform int u_ring_count = 0;
 uniform vec4 u_ring_pos_rad_w[16]; // xy=world_xy, z=radius_vox, w=line_width_vox
 uniform vec4 u_ring_col_style[16]; // rgb=sRGB, a=alpha (negative for dashed, positive for solid)
 
+// v1.6.4 W1: Opt-in 6-layer pixel-art water shader (defaults preserve v1.6.3 bit-for-bit)
+uniform bool water_enhanced = false;
+uniform int water_layers_mask = 63; // bit0:bed refraction, bit1:warped Voronoi caustics, bit2:quantized wavelets, bit3:concentric shore lapping rings, bit4:pulsing sun glint, bit5:wake (W3)
+uniform float water_quantize_levels = 8.0; // 0 = smooth A/B; 2..16 = pixel stepped
+uniform float caustics_strength = 0.32;
+uniform float ripple_strength = 0.55;
+uniform float shore_foam_rings = 3.0;
+uniform float bed_refraction_strength = 0.45;
+uniform float water_wave_amp = 0.45;
+
+// v1.6.4 W3: Layer 6 Sailed-Path Turning Wake (lazy 128x8 RGBAH; 0 fetches when u_wake_count == 0)
+uniform int u_wake_count = 0;
+uniform vec4 u_wake_head_xy_dir[8]; // xy = head_world_xy, zw = unit forward dir_xy
+uniform vec4 u_wake_params[8];      // x = speed, y = half_len, z = half_w, w = flux
+uniform vec4 u_wake_meta[8];        // x = pt_count, y = fade_alpha, z = lifetime_sec, w = reserved
+uniform sampler2D u_wake_trail_tex : filter_nearest, repeat_disable;
+
+// v1.6.5 F1: Zero-VRAM unified air force field & interactive pixel grass
+uniform bool grass_enhanced = false;
+uniform float grass_density = 0.65;
+uniform float grass_blade_height_px = 3.0;
+uniform float grass_bend_gain = 1.0;
+uniform float u_air_time_sec = 0.0;
+uniform vec2 u_wind_vec_xy = vec2(0.0);
+uniform float u_wind_gust_strength = 0.35;
+uniform float u_wind_gust_freq = 0.65;
+uniform int u_rotor_count = 0;
+uniform vec4 u_rotor_pos_alt_str[4];
+uniform vec4 u_rotor_rad_ge_ph[4];
+uniform int u_blast_count = 0;
+uniform vec4 u_blast_pos_age_pow[8];
+uniform vec4 u_blast_spd_wid_dec[8];
+
 // Biome palette
 uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);          // Primary ground
 uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);          // Secondary ground
@@ -175,6 +208,231 @@ float hash21(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
 	p += dot(p, p + 45.32);
 	return fract(p.x * p.y);
+}
+
+// ---- v1.6.4 W1: Enhanced pixel-art water helpers ----
+
+float crush(float v, float levels) {
+	return (levels >= 1.5) ? floor(clamp(v, 0.0, 1.0) * levels + 0.5) / levels : v;
+}
+
+// Exact 3-harmonic wave elevation bounded in [-amp, +amp]
+// CPU parity: VoxelTerrainCanvas2D.compute_water_wave_offset
+float eval_water_wave_z(vec2 wxy, float t, float amp) {
+	if (amp <= 1e-5) {
+		return 0.0;
+	}
+	float w1 = sin(wxy.x * 0.095 + wxy.y * 0.055 - t * 1.65) * 0.52;
+	float w2 = sin(-wxy.x * 0.060 + wxy.y * 0.130 + t * 1.20) * 0.31;
+	float w3 = cos(wxy.x * 0.175 - wxy.y * 0.115 - t * 2.35) * 0.17;
+	return (w1 + w2 + w3) * amp;
+}
+
+vec2 hash22(vec2 p) {
+	p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+	return fract(sin(p) * 43758.5453123);
+}
+
+// 3x3 Voronoi cell search computing sqrt(d2) - sqrt(d1) on domain-warped pixel-snapped bed coords
+float warped_voronoi_caustics(vec2 wp_s, float t_w) {
+	vec2 p = wp_s * 0.11;
+	p += vec2(
+		sin(wp_s.y * 0.13 + t_w * 0.85) * 0.38 + cos(wp_s.x * 0.07 - t_w * 0.55) * 0.22,
+		cos(wp_s.x * 0.12 - t_w * 0.72) * 0.38 + sin(wp_s.y * 0.08 + t_w * 0.62) * 0.22
+	);
+	vec2 n = floor(p);
+	vec2 f = fract(p);
+	float d1 = 8.0;
+	float d2 = 8.0;
+	for (int j = -1; j <= 1; j++) {
+		for (int i = -1; i <= 1; i++) {
+			vec2 g = vec2(float(i), float(j));
+			vec2 o = hash22(n + g);
+			o = 0.5 + 0.42 * sin(t_w * 0.95 + 6.2831853 * o);
+			vec2 r = g + o - f;
+			float d = dot(r, r);
+			if (d < d1) {
+				d2 = d1;
+				d1 = d;
+			} else if (d < d2) {
+				d2 = d;
+			}
+		}
+	}
+	float edge = sqrt(d2) - sqrt(d1);
+	float ca = smoothstep(0.32, 0.02, edge);
+	return crush(ca, max(2.0, water_quantize_levels));
+}
+
+// v1.6.4 W3: Layer 6 Sailed-Path Turning Wake & Hull Collar
+// Returns vec4(arm_foam, stern_wash, collar_foam, local_flux).
+// Uses max() reduction across all segments (NEVER +=) to prevent Voronoi/overlap crease seams in tight turns.
+vec4 eval_water_wake(vec2 hit_w, vec2 wp_s, float t_w) {
+	int wcnt = clamp(u_wake_count, 0, 8);
+	if (wcnt <= 0) {
+		return vec4(0.0);
+	}
+	float arm_foam = 0.0;
+	float stern_wash = 0.0;
+	float collar_foam = 0.0;
+	float local_flux = 0.0;
+
+	for (int s = 0; s < 8; s++) {
+		if (s >= wcnt) {
+			break;
+		}
+		vec4 wm = u_wake_meta[s];
+		float fade = wm.y;
+		if (fade <= 0.001) {
+			continue;
+		}
+		vec4 whd = u_wake_head_xy_dir[s];
+		vec4 wp = u_wake_params[s];
+		vec2 head = whd.xy;
+		vec2 dir = whd.zw;
+		float d_len = length(dir);
+		dir = (d_len > 1e-4) ? (dir / d_len) : vec2(1.0, 0.0);
+		vec2 perp = vec2(-dir.y, dir.x);
+		float spd = max(0.0, wp.x);
+		float hlen = max(1.0, wp.y);
+		float hw = max(1.0, wp.z);
+		float flux = max(0.0, wp.w);
+		int pt_cnt = clamp(int(wm.x + 0.5), 0, 128);
+		float life = max(0.5, wm.z);
+
+		vec2 rel_head = hit_w - head;
+		float max_reach = max(96.0, max(spd * life, float(pt_cnt) * 1.5) + hlen + 48.0);
+		if (dot(rel_head, rel_head) > max_reach * max_reach) {
+			continue;
+		}
+
+		// Hull collar rings (crisp pixel-quantized concentric ripples even at idle/low speed)
+		float along = dot(rel_head, dir);
+		float across = dot(rel_head, perp);
+		float ed = length(vec2(along / hlen, across / hw));
+		if (ed >= 0.85 && ed <= 2.6) {
+			float ring_env = smoothstep(2.6, 1.0, ed) * smoothstep(0.85, 0.98, ed);
+			float c_phase = ed * 5.2 - t_w * (2.6 + spd * 0.15);
+			float c_wave = smoothstep(0.35, 0.90, sin(c_phase * 3.1415926));
+			float inner_ring = smoothstep(1.22, 0.88, ed);
+			float seg_collar = max(c_wave * ring_env * 0.85, inner_ring * 0.92) * fade;
+			collar_foam = max(collar_foam, seg_collar);
+			local_flux = max(local_flux, ring_env * (0.35 + flux * 0.25) * fade);
+		}
+
+		// Curved sailed-path double-arm Kelvin foam wake & central stern wash
+		if (pt_cnt >= 2) {
+			vec4 t0 = texelFetch(u_wake_trail_tex, ivec2(0, s), 0);
+			vec2 p0 = head + t0.xy;
+			for (int k = 0; k < 127; k++) {
+				if (k >= pt_cnt - 1) {
+					break;
+				}
+				vec4 t1 = texelFetch(u_wake_trail_tex, ivec2(k + 1, s), 0);
+				vec2 p1 = head + t1.xy;
+
+				float age_max = max(t0.z, t1.z);
+				float max_arm = hw * 0.85 + age_max * life * (1.8 + 0.14 * spd) + 3.5;
+				vec2 bmin = min(p0, p1) - vec2(max_arm);
+				vec2 bmax = max(p0, p1) + vec2(max_arm);
+				if (hit_w.x >= bmin.x && hit_w.x <= bmax.x && hit_w.y >= bmin.y && hit_w.y <= bmax.y) {
+					vec2 seg = p1 - p0;
+					float seg_l2 = dot(seg, seg);
+					float u = (seg_l2 > 1e-6) ? clamp(dot(hit_w - p0, seg) / seg_l2, 0.0, 1.0) : 0.0;
+					vec2 q = p0 + seg * u;
+					float lat_d = length(hit_w - q);
+					float age_n = mix(t0.z, t1.z, u);
+					float spd_n = mix(t0.w, t1.w, u);
+
+					float arm_w = hw * 0.85 + age_n * life * (1.8 + 0.14 * spd);
+					float att = (1.0 - age_n) * smoothstep(0.0, 0.06, age_n + 0.04) * clamp(spd_n * 1.4 + 0.15, 0.0, 1.0);
+
+					float arm_band = 1.6 + age_n * 2.2;
+					float arm_d = abs(lat_d - arm_w);
+					if (arm_d < arm_band) {
+						float seg_arm = smoothstep(arm_band, 0.0, arm_d) * att * fade;
+						arm_foam = max(arm_foam, seg_arm);
+						local_flux = max(local_flux, seg_arm * (0.65 + flux * 0.30));
+					}
+
+					float stern_lim = arm_w * 0.72;
+					if (lat_d < stern_lim) {
+						float s_env = smoothstep(stern_lim, stern_lim * 0.15, lat_d);
+						float churn = hash21(wp_s * 0.5 + vec2(floor(t_w * 3.0), floor(age_n * 14.0)));
+						float streak = smoothstep(0.28, 0.78, churn * 0.75 + 0.35 * sin(lat_d * 0.85 - t_w * 4.2));
+						float seg_stern = s_env * streak * att * 0.82 * fade;
+						stern_wash = max(stern_wash, seg_stern);
+						local_flux = max(local_flux, s_env * att * (0.45 + flux * 0.25) * fade);
+					}
+				}
+
+				t0 = t1;
+				p0 = p1;
+			}
+		}
+	}
+
+	return vec4(arm_foam, stern_wash, collar_foam, local_flux);
+}
+
+// v1.6.5 F1: Unified zero-VRAM air force field (CPU parity: VoxelTerrainCanvas2D.sample_air_force_xy)
+vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
+	const float TAU_F = 6.28318530718;
+	float ph = wxy.x * 0.045 + wxy.y * 0.031 + phase_seed * TAU_F;
+	float gust = 1.0 + u_wind_gust_strength * (
+		0.65 * sin(t_air * u_wind_gust_freq * TAU_F - ph)
+		+ 0.35 * sin(t_air * u_wind_gust_freq * 11.7 + ph * 1.37)
+	);
+	vec2 force = u_wind_vec_xy * max(0.0, gust);
+
+	int rcnt = clamp(u_rotor_count, 0, 4);
+	for (int i = 0; i < 4; i++) {
+		if (i >= rcnt) {
+			break;
+		}
+		vec4 p = u_rotor_pos_alt_str[i];
+		vec4 rg = u_rotor_rad_ge_ph[i];
+		float strength = max(0.0, p.w);
+		if (strength <= 0.0) {
+			continue;
+		}
+		float alt = max(0.0, p.z);
+		float ge_h = max(0.5, rg.y);
+		float ratio = alt / ge_h;
+		float ge = 1.0 / (1.0 + ratio * ratio);
+		float safe_r = max(1.0, rg.x);
+		vec2 d = wxy - p.xy;
+		float dist = length(d);
+		float gauss = exp(-(dist * dist) / (safe_r * safe_r));
+		float center_damp = smoothstep(0.0, 2.0, dist);
+		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+		float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+		force += rad_dir * (strength * ge * gauss * center_damp * flutter);
+	}
+
+	int bcnt = clamp(u_blast_count, 0, 8);
+	for (int i = 0; i < 8; i++) {
+		if (i >= bcnt) {
+			break;
+		}
+		vec4 bp = u_blast_pos_age_pow[i];
+		vec4 bs = u_blast_spd_wid_dec[i];
+		float power = max(0.0, bp.w);
+		if (power <= 0.0) {
+			continue;
+		}
+		float age = max(0.0, bp.z);
+		vec2 d = wxy - bp.xy;
+		float dist = length(d);
+		float ring_r = age * max(1.0, bs.x);
+		float dr = (dist - ring_r) / max(1.0, bs.y);
+		float env = exp(-(dr * dr)) * exp(-age * max(0.0, bs.z));
+		float center_damp = smoothstep(0.0, 1.5, dist);
+		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+		force += rad_dir * (power * env * center_damp);
+	}
+
+	return force;
 }
 
 // ---- Coordinate & map sampling helpers ----
@@ -506,6 +764,8 @@ void fragment() {
 	vec3 n_w = vec3(0.0, 0.0, 1.0);
 	float slope_mag = 0.0;
 	float wall_n_blend = 0.0;
+	bool water_tilt_active = false;
+	bool grass_tilt_active = false;
 	float local_max_h = hit_z;
 	if (!is_water) {
 		float eps = max(1.0, cell_size_vox * 0.25);
@@ -536,27 +796,151 @@ void fragment() {
 	// Base albedo
 	vec3 albedo = biome_c0;
 	if (is_water) {
-		float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
-		albedo = mix(water_shallow_rgb, water_deep_rgb, depth_t);
-		float t_w = animate_water ? time_sec : 0.0;
-		// Flowing horizontal pixel-art wave streaks (no polka-dot grid)
-		float flow = sin(wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(wp_s.x * 0.07 - t_w * 0.6) * 0.9;
-		float w1 = sin(wp_s.y * 0.42 + flow - t_w * 1.8);
-		float w2 = sin(wp_s.y * 0.22 - wp_s.x * 0.06 + t_w * 1.2);
-		float ripple = w1 * 0.65 + w2 * 0.35;
-		float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(wp_s.x * 0.25), floor(wp_s.y * 0.5))));
-		if (glint > 0.5) {
-			albedo = mix(albedo, foam_rgb, 0.28);
-		} else if (ripple > 0.58) {
-			albedo = mix(albedo, water_shallow_rgb * 1.16, 0.32);
-		} else if (ripple < -0.58) {
-			albedo *= 0.92;
-		}
-		// Shore foam band near water_level_z - h_water
-		float foam_edge = 1.9 + 0.5 * sin(wp_s.y * 0.45 + wp_s.x * 0.25 + t_w * 2.2);
-		if (water_depth < foam_edge) {
-			float f_amt = smoothstep(foam_edge, 0.2, water_depth);
-			albedo = mix(albedo, foam_rgb, 0.72 * f_amt);
+		if (!water_enhanced) {
+			float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
+			albedo = mix(water_shallow_rgb, water_deep_rgb, depth_t);
+			float t_w = animate_water ? time_sec : 0.0;
+			// Flowing horizontal pixel-art wave streaks (no polka-dot grid)
+			float flow = sin(wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(wp_s.x * 0.07 - t_w * 0.6) * 0.9;
+			float w1 = sin(wp_s.y * 0.42 + flow - t_w * 1.8);
+			float w2 = sin(wp_s.y * 0.22 - wp_s.x * 0.06 + t_w * 1.2);
+			float ripple = w1 * 0.65 + w2 * 0.35;
+			float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(wp_s.x * 0.25), floor(wp_s.y * 0.5))));
+			if (glint > 0.5) {
+				albedo = mix(albedo, foam_rgb, 0.28);
+			} else if (ripple > 0.58) {
+				albedo = mix(albedo, water_shallow_rgb * 1.16, 0.32);
+			} else if (ripple < -0.58) {
+				albedo *= 0.92;
+			}
+			// Shore foam band near water_level_z - h_water
+			float foam_edge = 1.9 + 0.5 * sin(wp_s.y * 0.45 + wp_s.x * 0.25 + t_w * 2.2);
+			if (water_depth < foam_edge) {
+				float f_amt = smoothstep(foam_edge, 0.2, water_depth);
+				albedo = mix(albedo, foam_rgb, 0.72 * f_amt);
+			}
+		} else {
+			float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
+			float ql = water_quantize_levels;
+			albedo = mix(water_shallow_rgb, water_deep_rgb, crush(depth_t, ql));
+			float t_w = animate_water ? time_sec : 0.0;
+
+			// L1 (bit 0): Subsurface Bed Refraction
+			if ((water_layers_mask & 1) != 0 && bed_refraction_strength > 0.001) {
+				float shore_fade = smoothstep(0.0, 2.5, water_depth);
+				vec2 refr_off = vec2(
+					sin(wp_s.y * 0.24 + t_w * 1.9),
+					cos(wp_s.x * 0.21 - t_w * 1.5)
+				) * (bed_refraction_strength * 2.4 * shore_fade);
+				vec2 bed_w = hit_w + refr_off;
+				vec2 hw_bed = sample_height_wet_raw(bed_w);
+				if (hw_bed.x > -1e4 && hw_bed.y >= 0.5 && hw_bed.x < water_level_z) {
+					vec4 sp_bed = sample_splat_at(bed_w);
+					float bsum = sp_bed.r + sp_bed.g + sp_bed.b + sp_bed.a;
+					vec3 bed_col = biome_c0;
+					if (bsum > 0.001) {
+						bed_col = (biome_c0 * sp_bed.r + biome_c1 * sp_bed.g + biome_c2 * sp_bed.b + biome_c3 * sp_bed.a) / bsum;
+					}
+					vec2 bed_wp_s = floor(snap_xy(bed_w) / max(0.5, voxel_snap_xy));
+					float bed_grain = (hash21(bed_wp_s) - 0.5) * 0.04;
+					bed_col = clamp(bed_col * 0.72 + bed_grain, 0.0, 1.0);
+					float refr_w = clamp(exp(-water_depth * 0.22) * bed_refraction_strength, 0.0, 0.92);
+					albedo = mix(albedo, bed_col, refr_w);
+				}
+			}
+
+			// L2 (bit 1): Warped Voronoi Caustics (shallow water only)
+			if ((water_layers_mask & 2) != 0 && water_depth < 12.0 && caustics_strength > 0.001) {
+				float ca_mask = smoothstep(12.0, 1.0, water_depth) * smoothstep(0.0, 0.8, water_depth);
+				float ca_val = warped_voronoi_caustics(wp_s, t_w);
+				vec3 ca_col = clamp(mix(water_shallow_rgb * 1.45, foam_rgb, 0.45), 0.0, 1.0);
+				albedo = mix(albedo, ca_col, clamp(ca_val * ca_mask * caustics_strength, 0.0, 0.85));
+			}
+
+			// L6 (bit 5) pre-pass: evaluate wake contribution so wake_flux can boost Layer 3 wavelets (0 fetches when off/idle)
+			vec4 wake_val = vec4(0.0);
+			if ((water_layers_mask & 32) != 0 && u_wake_count > 0) {
+				wake_val = eval_water_wake(hit_w, wp_s, t_w);
+			}
+
+			// L3 (bit 2): Quantized Pixel Wavelets
+			bool has_wavelets = (water_layers_mask & 4) != 0 && ripple_strength > 0.001;
+			float wavelet_h = 0.5;
+			vec2 wavelet_grad = vec2(0.0);
+			if (has_wavelets) {
+				float eff_ripple = clamp(ripple_strength * (1.0 + wake_val.w * 0.85), 0.0, 1.5);
+				float w_a = sin(wp_s.x * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50;
+				float w_b = sin(-wp_s.x * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32;
+				float w_c = cos(wp_s.x * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+				wavelet_h = crush(clamp(0.5 + 0.5 * (w_a + w_b + w_c), 0.0, 1.0), ql);
+
+				float w_ax = sin((wp_s.x + 1.0) * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50
+					+ sin(-(wp_s.x + 1.0) * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32
+					+ cos((wp_s.x + 1.0) * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+				float w_ay = sin(wp_s.x * 0.28 + (wp_s.y + 1.0) * 0.14 - t_w * 1.75) * 0.50
+					+ sin(-wp_s.x * 0.19 + (wp_s.y + 1.0) * 0.36 + t_w * 1.35) * 0.32
+					+ cos(wp_s.x * 0.43 - (wp_s.y + 1.0) * 0.29 - t_w * 2.40) * 0.18;
+				float wx_q = crush(clamp(0.5 + 0.5 * w_ax, 0.0, 1.0), ql);
+				float wy_q = crush(clamp(0.5 + 0.5 * w_ay, 0.0, 1.0), ql);
+				wavelet_grad = vec2(wavelet_h - wx_q, wavelet_h - wy_q);
+
+				float crest = smoothstep(0.62, 0.92, wavelet_h);
+				float trough = smoothstep(0.38, 0.08, wavelet_h);
+				albedo = mix(albedo, clamp(water_shallow_rgb * 1.24, 0.0, 1.0), clamp(crest * eff_ripple * 0.48, 0.0, 0.85));
+				albedo = mix(albedo, albedo * 0.84, clamp(trough * eff_ripple * 0.42, 0.0, 0.72));
+			}
+
+			// L4 (bit 3): Concentric Shore Lapping Rings
+			if ((water_layers_mask & 8) != 0 && shore_foam_rings > 0.01) {
+				float wobble = sin(wp_s.y * 0.33 + wp_s.x * 0.27 + t_w * 2.1) * 0.38
+					+ cos(wp_s.x * 0.19 - wp_s.y * 0.23 - t_w * 1.4) * 0.24;
+				float shore_d = max(0.0, water_depth + wobble);
+				float ring_span = max(2.2, shore_foam_rings * 1.85);
+				float rim = smoothstep(1.45, 0.25, water_depth + wobble * 0.5);
+				albedo = mix(albedo, foam_rgb, rim * 0.82);
+				if (shore_d < ring_span) {
+					float ring_env = smoothstep(ring_span, 0.4, shore_d);
+					float phase = shore_d * (shore_foam_rings / max(1.0, ring_span * 0.45)) - t_w * 1.65;
+					float band = smoothstep(0.62, 0.88, sin(phase * 6.2831853));
+					float band_q = crush(band * ring_env, max(2.0, ql));
+					albedo = mix(albedo, foam_rgb, band_q * 0.58);
+				}
+			}
+
+			// L5 (bit 4): Pulsing Pixel Sun Glint aligned to sun_dir_world.xy on wave crests
+			if ((water_layers_mask & 16) != 0) {
+				vec2 s_xy = sun_dir_world.xy;
+				float s_len = length(s_xy);
+				vec2 s_dir = (s_len > 1e-4) ? (s_xy / s_len) : vec2(0.7071, -0.7071);
+				float wg_len = length(wavelet_grad);
+				float sun_align = (wg_len > 1e-4)
+					? clamp(0.5 + 0.5 * dot(wavelet_grad / wg_len, s_dir), 0.0, 1.0)
+					: (0.55 + 0.45 * sin(dot(wp_s, s_dir) * 0.22 - t_w * 2.2));
+				float crest_src = has_wavelets ? wavelet_h : (0.5 + 0.5 * eval_water_wave_z(hit_w, t_w, 1.0));
+				float sparkle_cell = hash21(floor(wp_s * 0.5) + vec2(floor(t_w * 2.5), floor(t_w * 1.7)));
+				float pulse = 0.5 + 0.5 * sin(t_w * 3.8 + wp_s.x * 0.37 - wp_s.y * 0.29);
+				float crest_gate = smoothstep(0.60, 0.86, crest_src);
+				float glint_mask = step(0.82, sparkle_cell) * step(0.45, pulse) * crest_gate * smoothstep(0.35, 0.90, sun_align);
+				albedo = mix(albedo, mix(foam_rgb, vec3(1.0, 0.98, 0.92), 0.65), glint_mask * (0.45 + 0.50 * pulse));
+			}
+
+			// L6 (bit 5): Blend quantized sailed-path wake & hull collar foam
+			float wake_foam_raw = max(max(wake_val.x, wake_val.y * 0.78), wake_val.z * 0.90);
+			if (wake_foam_raw > 0.01) {
+				float wf_q = crush(clamp(wake_foam_raw, 0.0, 1.0), max(2.0, ql));
+				albedo = mix(albedo, foam_rgb, clamp(wf_q * 0.88, 0.0, 0.92));
+			}
+
+			// Subtle water surface normal tilt (<= 0.18 slope) from quantized wavelet gradient
+			if (length(wavelet_grad) > 1e-4) {
+				vec2 g_tilt = wavelet_grad * (1.2 * clamp(ripple_strength, 0.0, 1.0));
+				float g_len = length(g_tilt);
+				if (g_len > 0.18) {
+					g_tilt *= (0.18 / g_len);
+				}
+				n_w = normalize(vec3(g_tilt, 1.0));
+				water_tilt_active = true;
+			}
 		}
 	} else {
 		vec4 sp = sample_splat_at(hit_w);
@@ -595,11 +979,12 @@ void fragment() {
 		}
 
 		// v1.6.0 U3: 2-bit packed vehicle/unit tread marks on soil/snow/sand only (skip water, cliffs & roads)
+		float tread_val = 0.0;
 		if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
-			float tread = sample_tread_at(hit_w);
-			if (tread > 0.01) {
+			tread_val = sample_tread_at(hit_w);
+			if (tread_val > 0.01) {
 				vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
-				albedo = mix(albedo, tread_col, clamp(tread * 0.72, 0.0, 0.72));
+				albedo = mix(albedo, tread_col, clamp(tread_val * 0.72, 0.0, 0.72));
 			}
 		}
 
@@ -608,6 +993,94 @@ void fragment() {
 		if (scorch > 0.01) {
 			vec3 char_col = vec3(0.09, 0.08, 0.07);
 			albedo = mix(albedo, char_col, clamp(scorch * 0.85, 0.0, 0.88));
+		}
+
+		// v1.6.5 F1: Interactive pixel-art grass blades & unified air-field deflection (0 B VRAM, +0 DC)
+		if (grass_enhanced && !is_cliff_face && sp.r > 0.35 && sp.b <= 0.35 && scorch <= 0.15) {
+			float flatten = clamp(tread_val * 1.15, 0.0, 1.0);
+			float stand = 1.0 - flatten * 0.85;
+			float blade_h = clamp(grass_blade_height_px, 1.0, 6.0);
+			float gain = clamp(grass_bend_gain, 0.0, 3.0);
+			float active_thr = 1.0 - clamp(grass_density, 0.0, 1.0);
+			float max_bend = blade_h * 0.95 + 0.5;
+			vec2 base_air = eval_air_force_xy(hit_w, u_air_time_sec, 0.0);
+			vec2 up_dir = vec2(-sin_y, -cos_y);
+			vec2 sun_opp = (length(sun_dir_world.xy) > 1e-4) ? -normalize(sun_dir_world.xy) : vec2(-0.7071, 0.7071);
+
+			vec2 tuft_cell = floor(wp_s / 3.0);
+			bool hit_blade = false;
+			bool hit_shadow = false;
+			float best_u = -1.0;
+			float best_var = 0.0;
+			vec2 best_bend = vec2(0.0);
+
+			for (int dy = -1; dy <= 1; dy++) {
+				for (int dx = -1; dx <= 1; dx++) {
+					vec2 nc = tuft_cell + vec2(float(dx), float(dy));
+					float nh = hash21(nc + vec2(3.17, 7.91));
+					if (nh < active_thr) {
+						continue;
+					}
+					vec2 anchor = nc * 3.0 + vec2(
+						0.5 + floor(hash21(nc + vec2(11.3, 2.7)) * 2.0),
+						0.5 + floor(hash21(nc + vec2(5.1, 13.9)) * 2.0)
+					);
+					float gust_var = 1.0 + 0.18 * u_wind_gust_strength * sin(u_air_time_sec * u_wind_gust_freq * 6.2831853 + nc.x * 0.71 + nc.y * 0.53 + nh * 6.2831853);
+					vec2 air_f = base_air * gust_var;
+					vec2 raw_bend = air_f * (0.28 * gain * stand * (blade_h / 3.0));
+					float blen = length(raw_bend);
+					vec2 bend_px = (blen > max_bend && blen > 1e-4) ? (raw_bend * (max_bend / blen)) : raw_bend;
+
+					float eff_h = max(0.6, blade_h * (0.65 + 0.45 * hash21(nc + vec2(29.1, 1.3))) * stand);
+					float upright_h = eff_h * clamp(1.0 - length(bend_px) / max(1.0, blade_h * 1.45), 0.22, 1.0);
+					vec2 tip_off = up_dir * (upright_h * 0.65) + bend_px;
+					vec2 rel = (wp_s + vec2(0.5)) - anchor;
+
+					vec2 sh_px = floor(anchor + sun_opp * 0.8 + bend_px * 0.25);
+					if (all(equal(wp_s, sh_px))) {
+						hit_shadow = true;
+					}
+
+					float seg_l2 = dot(tip_off, tip_off);
+					float u = (seg_l2 > 1e-4) ? clamp(dot(rel, tip_off) / seg_l2, 0.0, 1.0) : 0.0;
+					vec2 closest = tip_off * u;
+					float d_px = length(rel - closest);
+					if (d_px <= 0.62 && u > best_u) {
+						hit_blade = true;
+						best_u = u;
+						best_var = nh;
+						best_bend = bend_px;
+					}
+				}
+			}
+
+			if (hit_shadow && !hit_blade) {
+				albedo *= mix(0.76, 0.90, flatten);
+			}
+			if (hit_blade) {
+				vec3 g_root = mix(biome_c0, biome_c1, 0.45) * 0.74;
+				vec3 g_mid = mix(biome_c0 * 0.92, biome_c1 * 1.08, 0.55);
+				vec3 g_tip = clamp(mix(biome_c0, biome_c1, 0.50) * 1.28 + vec3(0.03, 0.05, 0.01), 0.0, 1.0);
+				vec3 blade_col = (best_u < 0.5)
+					? mix(g_root, g_mid, best_u * 2.0)
+					: mix(g_mid, g_tip, (best_u - 0.5) * 2.0);
+				blade_col = clamp(blade_col + (best_var - 0.5) * 0.08, 0.0, 1.0);
+				if (flatten > 0.01) {
+					vec3 crushed_col = mix(blade_col * 0.58, strata_dark_rgb, 0.40);
+					blade_col = mix(blade_col, crushed_col, flatten * 0.85);
+				}
+				albedo = mix(albedo, blade_col, clamp(0.78 + 0.20 * best_u, 0.0, 0.98));
+
+				vec2 g_tilt = best_bend * (0.09 * best_u * stand);
+				float gt_len = length(g_tilt);
+				if (gt_len > 0.14) {
+					g_tilt *= (0.14 / gt_len);
+				}
+				if (gt_len > 1e-4) {
+					n_w = normalize(vec3(g_tilt, 1.0));
+					grass_tilt_active = true;
+				}
+			}
 		}
 	}
 
@@ -727,6 +1200,11 @@ void fragment() {
 		float nrz = n_w.z;
 		vec3 wall_cam_n = normalize(vec3(nrx, nry * squash_y, max(0.15, nry * cos_p + nrz * squash_y)));
 		NORMAL = normalize(mix(vec3(0.0, 0.0, 1.0), wall_cam_n, wall_n_blend));
+	} else if (water_tilt_active || grass_tilt_active) {
+		float nrx = n_w.x * cos_y - n_w.y * sin_y;
+		float nry = n_w.x * sin_y + n_w.y * cos_y;
+		float nrz = n_w.z;
+		NORMAL = normalize(vec3(nrx, nry * squash_y, max(0.15, nry * cos_p + nrz * squash_y)));
 	} else {
 		NORMAL = vec3(0.0, 0.0, 1.0);
 	}

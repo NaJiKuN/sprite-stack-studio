@@ -561,6 +561,16 @@ def _validate_vst2d_optional_sections(obj: dict[str, Any]) -> None:
             engine_tileset.validate_vst2d_point_lights(obj["point_lights"])
         if "tactical" in obj and obj["tactical"] is not None:
             engine_tileset.validate_vst2d_tactical(obj["tactical"])
+        if "water" in obj:
+            if obj["water"] is None:
+                obj.pop("water", None)
+            else:
+                obj["water"] = engine_tileset.validate_vst2d_water(obj["water"])
+        if "foliage" in obj:
+            if obj["foliage"] is None:
+                obj.pop("foliage", None)
+            else:
+                obj["foliage"] = engine_tileset.validate_vst2d_foliage(obj["foliage"])
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -586,10 +596,11 @@ def _parse_canvas2d_state_field(raw_state: Any) -> dict[str, Any] | None:
         _validate_vst2d_optional_sections(parsed)
         return parsed
     if isinstance(raw_state, dict):
-        _check_no_nonfinite_or_bad_bool(raw_state, "state")
-        _validate_vst2d_optional_sections(raw_state)
+        parsed = dict(raw_state)
+        _check_no_nonfinite_or_bad_bool(parsed, "state")
+        _validate_vst2d_optional_sections(parsed)
         try:
-            encoded = json.dumps(raw_state, allow_nan=False).encode("utf-8")
+            encoded = json.dumps(parsed, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid 'state' object: {exc}") from exc
         if len(encoded) > max_bytes:
@@ -597,7 +608,7 @@ def _parse_canvas2d_state_field(raw_state: Any) -> dict[str, Any] | None:
                 status_code=400,
                 detail=f"Field 'state' exceeds maximum size of {max_bytes} bytes",
             )
-        return raw_state
+        return parsed
     raise HTTPException(status_code=400, detail="Field 'state' must be a JSON object or JSON string")
 
 

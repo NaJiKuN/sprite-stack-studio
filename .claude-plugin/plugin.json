@@ -1,6 +1,6 @@
 {
   "name": "voxelstack-skills",
-  "version": "1.6.3",
+  "version": "1.6.5",
   "description": "Official VoxelStack Studio AI Agent Skills suite (2D Sprite-Stacking, Unified 2D Engine, Godot 4 Path B 3D/RTS, Maps, Rosters & WebGL2 API).",
   "author": {
     "name": "NaJiKuN",

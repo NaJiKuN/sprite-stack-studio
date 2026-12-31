@@ -33,6 +33,64 @@ export const MAX_POINT_LIGHT_INTENSITY = 4.0;
 export const MAX_UNDO_STEPS = 20;
 export const BASE64_CHUNK_BYTES = 16384;
 
+export const MAX_WAKE_SOURCES = 8;
+export const MAX_WAKE_TRAIL_LEN = 128;
+export const DEFAULT_WATER_ENHANCED = false;
+export const DEFAULT_WATER_LAYERS_MASK = 63;
+export const DEFAULT_WATER_QUANTIZE_LEVELS = 8.0;
+export const DEFAULT_CAUSTICS_STRENGTH = 0.32;
+export const DEFAULT_RIPPLE_STRENGTH = 0.55;
+export const DEFAULT_SHORE_FOAM_RINGS = 3.0;
+export const DEFAULT_BED_REFRACTION_STRENGTH = 0.45;
+export const DEFAULT_WATER_WAVE_AMP = 0.45;
+export const DEFAULT_WAKE_TRAIL_BUDGET = 64;
+export const WAKE_LIFETIME_SEC = 9.0;
+export const WAKE_FADE_SEC = 0.25;
+export const WAKE_MIN_SPACING_VOX = 0.20;
+export const WAKE_MAX_SPACING_VOX = 1.0;
+
+export const DEFAULT_WATER_STATE = Object.freeze({
+  enhanced: DEFAULT_WATER_ENHANCED,
+  layers_mask: DEFAULT_WATER_LAYERS_MASK,
+  quantize_levels: DEFAULT_WATER_QUANTIZE_LEVELS,
+  caustics_strength: DEFAULT_CAUSTICS_STRENGTH,
+  ripple_strength: DEFAULT_RIPPLE_STRENGTH,
+  shore_foam_rings: DEFAULT_SHORE_FOAM_RINGS,
+  bed_refraction_strength: DEFAULT_BED_REFRACTION_STRENGTH,
+  wave_amp: DEFAULT_WATER_WAVE_AMP,
+  trail_budget: DEFAULT_WAKE_TRAIL_BUDGET
+});
+
+const WATER_STATE_KEYS = new Set(Object.keys(DEFAULT_WATER_STATE));
+const DEMO_WAKE_SOURCE_ID = "__demo_craft__";
+const WAKE_TEX_RGBA16F_BYTES = MAX_WAKE_TRAIL_LEN * MAX_WAKE_SOURCES * 8; // 8192 B
+
+// v1.6.5 F3: Zero-VRAM unified air force field & interactive pixel grass defaults
+export const AIR_MAX_ROTORS = 4;
+export const AIR_MAX_BLASTS = 8;
+export const AIR_BLAST_MAX_AGE_SEC = 8.0;
+export const AIR_BLAST_MIN_ENV = 0.01;
+export const DEFAULT_GRASS_ENHANCED = false;
+export const DEFAULT_GRASS_DENSITY = 0.65;
+export const DEFAULT_GRASS_BLADE_HEIGHT_PX = 3.0;
+export const DEFAULT_GRASS_BEND_GAIN = 1.0;
+export const DEFAULT_WIND_VEC_XY = Object.freeze([0.0, 0.0]);
+export const DEFAULT_WIND_GUST_STRENGTH = 0.35;
+export const DEFAULT_WIND_GUST_FREQ = 0.65;
+
+export const DEFAULT_FOLIAGE_STATE = Object.freeze({
+  grass_enhanced: DEFAULT_GRASS_ENHANCED,
+  grass_density: DEFAULT_GRASS_DENSITY,
+  grass_blade_height_px: DEFAULT_GRASS_BLADE_HEIGHT_PX,
+  grass_bend_gain: DEFAULT_GRASS_BEND_GAIN,
+  wind_vec_xy: DEFAULT_WIND_VEC_XY,
+  wind_gust_strength: DEFAULT_WIND_GUST_STRENGTH,
+  wind_gust_freq: DEFAULT_WIND_GUST_FREQ
+});
+
+const FOLIAGE_STATE_KEYS = new Set(Object.keys(DEFAULT_FOLIAGE_STATE));
+const DEMO_ROTOR_SOURCE_ID = "__demo_rotor";
+
 export const BIOME_ALIASES = Object.freeze({
   arid: "desert",
   urban: "urban_ruins"
@@ -612,6 +670,337 @@ export function validateUnitEntry(raw) {
   return { ok: true, value: { name: raw.name, world_xy: [xy[0], xy[1]], unit_height_vox: uh } };
 }
 
+/**
+ * Strict vst2d/1 "water" validator matching Godot VoxelTerrainCanvas2D.gd & Python tileset_exporter.py.
+ */
+export function validateWaterState(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "water must be an object" };
+  }
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    if (!WATER_STATE_KEYS.has(keys[i])) {
+      return { ok: false, error: `water contains unknown key: ${keys[i]}` };
+    }
+  }
+  const out = { ...DEFAULT_WATER_STATE };
+
+  if (Object.prototype.hasOwnProperty.call(raw, "enhanced")) {
+    if (typeof raw.enhanced !== "boolean") {
+      return { ok: false, error: "water.enhanced must be a boolean" };
+    }
+    out.enhanced = raw.enhanced;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "layers_mask")) {
+    const v = raw.layers_mask;
+    if (typeof v !== "number" || !Number.isFinite(v) || !Number.isInteger(v) || v < 0 || v > 63) {
+      return { ok: false, error: "water.layers_mask must be an integer in [0..63]" };
+    }
+    out.layers_mask = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "quantize_levels")) {
+    const v = raw.quantize_levels;
+    if (!isFiniteNum(v) || v < 0.0 || v > 16.0) {
+      return { ok: false, error: "water.quantize_levels must be a finite number in [0..16]" };
+    }
+    out.quantize_levels = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "caustics_strength")) {
+    const v = raw.caustics_strength;
+    if (!isFiniteNum(v) || v < 0.0 || v > 1.0) {
+      return { ok: false, error: "water.caustics_strength must be a finite number in [0..1]" };
+    }
+    out.caustics_strength = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "ripple_strength")) {
+    const v = raw.ripple_strength;
+    if (!isFiniteNum(v) || v < 0.0 || v > 1.0) {
+      return { ok: false, error: "water.ripple_strength must be a finite number in [0..1]" };
+    }
+    out.ripple_strength = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "shore_foam_rings")) {
+    const v = raw.shore_foam_rings;
+    if (!isFiniteNum(v) || v < 0.0 || v > 6.0) {
+      return { ok: false, error: "water.shore_foam_rings must be a finite number in [0..6]" };
+    }
+    out.shore_foam_rings = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "bed_refraction_strength")) {
+    const v = raw.bed_refraction_strength;
+    if (!isFiniteNum(v) || v < 0.0 || v > 1.0) {
+      return { ok: false, error: "water.bed_refraction_strength must be a finite number in [0..1]" };
+    }
+    out.bed_refraction_strength = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "wave_amp")) {
+    const v = raw.wave_amp;
+    if (!isFiniteNum(v) || v < 0.0 || v > 3.0) {
+      return { ok: false, error: "water.wave_amp must be a finite number in [0..3]" };
+    }
+    out.wave_amp = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "trail_budget")) {
+    const v = raw.trail_budget;
+    if (typeof v !== "number" || !Number.isFinite(v) || !Number.isInteger(v) || v < 20 || v > 128) {
+      return { ok: false, error: "water.trail_budget must be an integer in [20..128]" };
+    }
+    out.trail_budget = v;
+  }
+
+  return { ok: true, value: out };
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+function deterministicPhaseFromId(id) {
+  let h = 2166136261;
+  const bytes = new TextEncoder().encode(id);
+  for (let i = 0; i < bytes.length; i++) {
+    h = Math.imul(h ^ bytes[i], 16777619) & 0x7fffffff;
+  }
+  return (h % 6283) / 1000.0;
+}
+
+/**
+ * Strict vst2d/1 "foliage" validator matching Godot VoxelTerrainCanvas2D.gd & Python validate_vst2d_foliage.
+ */
+export function validateFoliageState(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "foliage must be an object" };
+  }
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    if (!FOLIAGE_STATE_KEYS.has(keys[i])) {
+      return { ok: false, error: `foliage contains unknown key: ${keys[i]}` };
+    }
+  }
+  const out = {
+    grass_enhanced: DEFAULT_GRASS_ENHANCED,
+    grass_density: DEFAULT_GRASS_DENSITY,
+    grass_blade_height_px: DEFAULT_GRASS_BLADE_HEIGHT_PX,
+    grass_bend_gain: DEFAULT_GRASS_BEND_GAIN,
+    wind_vec_xy: [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]],
+    wind_gust_strength: DEFAULT_WIND_GUST_STRENGTH,
+    wind_gust_freq: DEFAULT_WIND_GUST_FREQ
+  };
+
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_enhanced")) {
+    if (typeof raw.grass_enhanced !== "boolean") {
+      return { ok: false, error: "foliage.grass_enhanced must be a boolean" };
+    }
+    out.grass_enhanced = raw.grass_enhanced;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_density")) {
+    const v = raw.grass_density;
+    if (!isFiniteNum(v) || v < 0.0 || v > 1.0) {
+      return { ok: false, error: "foliage.grass_density must be a finite number in [0..1]" };
+    }
+    out.grass_density = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_blade_height_px")) {
+    const v = raw.grass_blade_height_px;
+    if (!isFiniteNum(v) || v < 1.0 || v > 6.0) {
+      return { ok: false, error: "foliage.grass_blade_height_px must be a finite number in [1..6]" };
+    }
+    out.grass_blade_height_px = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "grass_bend_gain")) {
+    const v = raw.grass_bend_gain;
+    if (!isFiniteNum(v) || v < 0.0 || v > 3.0) {
+      return { ok: false, error: "foliage.grass_bend_gain must be a finite number in [0..3]" };
+    }
+    out.grass_bend_gain = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "wind_vec_xy")) {
+    const v = raw.wind_vec_xy;
+    if (!Array.isArray(v) || v.length !== 2 || !v.every((c) => isFiniteNum(c) && c >= -12.0 && c <= 12.0)) {
+      return { ok: false, error: "foliage.wind_vec_xy must be a 2-element finite array in [-12..12]" };
+    }
+    out.wind_vec_xy = [v[0], v[1]];
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "wind_gust_strength")) {
+    const v = raw.wind_gust_strength;
+    if (!isFiniteNum(v) || v < 0.0 || v > 3.0) {
+      return { ok: false, error: "foliage.wind_gust_strength must be a finite number in [0..3]" };
+    }
+    out.wind_gust_strength = v;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "wind_gust_freq")) {
+    const v = raw.wind_gust_freq;
+    if (!isFiniteNum(v) || v < 0.05 || v > 4.0) {
+      return { ok: false, error: "foliage.wind_gust_freq must be a finite number in [0.05..4]" };
+    }
+    out.wind_gust_freq = v;
+  }
+
+  return { ok: true, value: out };
+}
+
+/**
+ * Exact rotor ground-effect multiplier matching VoxelTerrainCanvas2D.compute_rotor_ground_effect.
+ * Equals 1.0 at alt == 0 and strictly decreases with altitude.
+ */
+export function computeRotorGroundEffect(altVox, geHeightVox) {
+  const alt = isFiniteNum(altVox) ? Math.max(0.0, altVox) : 0.0;
+  const geH = isFiniteNum(geHeightVox) ? Math.max(0.5, geHeightVox) : 28.0;
+  const ratio = alt / geH;
+  return 1.0 / (1.0 + ratio * ratio);
+}
+
+/**
+ * Exact CPU mirror of shader eval_air_force_xy & VoxelTerrainCanvas2D.sample_air_force_xy.
+ */
+export function evalAirForceXY(state, wx, wy, timeSec = null, phaseSeed = 0.0) {
+  if (!state || !isFiniteNum(wx) || !isFiniteNum(wy)) {
+    return [0.0, 0.0];
+  }
+  const t = isFiniteNum(timeSec) && timeSec >= 0.0
+    ? timeSec
+    : (isFiniteNum(state.airTimeSec) ? state.airTimeSec : 0.0);
+  const ps = isFiniteNum(phaseSeed) ? phaseSeed : 0.0;
+  const TAU = Math.PI * 2.0;
+
+  const gustStr = isFiniteNum(state.windGustStrength)
+    ? clamp(state.windGustStrength, 0.0, 3.0)
+    : DEFAULT_WIND_GUST_STRENGTH;
+  const gustFreq = isFiniteNum(state.windGustFreq)
+    ? clamp(state.windGustFreq, 0.05, 4.0)
+    : DEFAULT_WIND_GUST_FREQ;
+  const windX = Array.isArray(state.windVecXY) && isFiniteNum(state.windVecXY[0])
+    ? clamp(state.windVecXY[0], -12.0, 12.0)
+    : 0.0;
+  const windY = Array.isArray(state.windVecXY) && isFiniteNum(state.windVecXY[1])
+    ? clamp(state.windVecXY[1], -12.0, 12.0)
+    : 0.0;
+
+  const ph = wx * 0.045 + wy * 0.031 + ps * TAU;
+  const gust = 1.0 + gustStr * (
+    0.65 * Math.sin(t * gustFreq * TAU - ph)
+    + 0.35 * Math.sin(t * gustFreq * 11.7 + ph * 1.37)
+  );
+  const gustClamped = Math.max(0.0, gust);
+  let fx = windX * gustClamped;
+  let fy = windY * gustClamped;
+
+  const rotors = typeof state.getRankedRotorSources === "function"
+    ? state.getRankedRotorSources()
+    : [];
+  const rcnt = Math.min(rotors.length, AIR_MAX_ROTORS);
+  for (let i = 0; i < rcnt; i++) {
+    const r = rotors[i];
+    const strength = Math.max(0.0, r.strength);
+    if (strength <= 0.0) continue;
+    const ge = computeRotorGroundEffect(r.altVox, r.geHeightVox);
+    const safeR = Math.max(1.0, r.radiusVox);
+    const dx = wx - r.worldXY[0];
+    const dy = wy - r.worldXY[1];
+    const dist = Math.hypot(dx, dy);
+    const gauss = Math.exp(-(dist * dist) / (safeR * safeR));
+    const centerDamp = smoothstep(0.0, 2.0, dist);
+    const rx = dist > 1e-4 ? dx / dist : 0.0;
+    const ry = dist > 1e-4 ? dy / dist : 0.0;
+    const flutter = 1.0 + 0.22 * Math.sin(t * 34.0 + dist * 0.65 + ps * 12.5663706 + r.phaseOff);
+    const mag = strength * ge * gauss * centerDamp * flutter;
+    fx += rx * mag;
+    fy += ry * mag;
+  }
+
+  const blasts = Array.isArray(state._blastRings) ? state._blastRings : [];
+  const bcnt = Math.min(blasts.length, AIR_MAX_BLASTS);
+  for (let i = 0; i < bcnt; i++) {
+    const b = blasts[i];
+    const power = Math.max(0.0, b.power);
+    if (power <= 0.0) continue;
+    const age = Math.max(0.0, b.ageSec);
+    const dx = wx - b.worldXY[0];
+    const dy = wy - b.worldXY[1];
+    const dist = Math.hypot(dx, dy);
+    const ringR = age * Math.max(1.0, b.speedVoxS);
+    const dr = (dist - ringR) / Math.max(1.0, b.ringWidthVox);
+    const env = Math.exp(-(dr * dr)) * Math.exp(-age * Math.max(0.0, b.decayRate));
+    const centerDamp = smoothstep(0.0, 1.5, dist);
+    const rx = dist > 1e-4 ? dx / dist : 0.0;
+    const ry = dist > 1e-4 ? dy / dist : 0.0;
+    const mag = power * env * centerDamp;
+    fx += rx * mag;
+    fy += ry * mag;
+  }
+
+  return [fx, fy];
+}
+
+/**
+ * Deterministic 3-harmonic wave elevation matching VoxelTerrainCanvas2D.compute_water_wave_offset.
+ */
+export function computeWaterWaveOffset(wx, wy, timeSec, amp) {
+  if (!isFiniteNum(amp) || amp <= 1e-5 || !isFiniteNum(wx) || !isFiniteNum(wy) || !isFiniteNum(timeSec)) {
+    return 0;
+  }
+  const w1 = Math.sin(wx * 0.095 + wy * 0.055 - timeSec * 1.65) * 0.52;
+  const w2 = Math.sin(-wx * 0.060 + wy * 0.130 + timeSec * 1.20) * 0.31;
+  const w3 = Math.cos(wx * 0.175 - wy * 0.115 - timeSec * 2.35) * 0.17;
+  return (w1 + w2 + w3) * amp;
+}
+
+/**
+ * Deterministic input-order-independent wake slot ranker using (-score, id),
+ * honoring up to 2 reserved hero slots.
+ */
+export function rankWaterWakeSources(sources, camCenterXY = [0, 0], maxSlots = MAX_WAKE_SOURCES, reservedSlots = 2) {
+  if (!sources) return [];
+  const cap = Math.max(0, Math.trunc(isFiniteNum(maxSlots) ? maxSlots : MAX_WAKE_SOURCES));
+  if (cap === 0) return [];
+  const resCap = Math.min(cap, Math.max(0, Math.min(2, Math.trunc(isFiniteNum(reservedSlots) ? reservedSlots : 2))));
+  const cx = Array.isArray(camCenterXY) && isFiniteNum(camCenterXY[0]) ? camCenterXY[0] : 0;
+  const cy = Array.isArray(camCenterXY) && isFiniteNum(camCenterXY[1]) ? camCenterXY[1] : 0;
+
+  const list = [];
+  for (const src of sources) {
+    if (!src || typeof src !== "object") continue;
+    const id = String(src.id ?? "").trim();
+    if (!id) continue;
+    const xy = Array.isArray(src.worldXY) && src.worldXY.length >= 2
+      ? src.worldXY
+      : (Array.isArray(src.world_xy) && src.world_xy.length >= 2 ? src.world_xy : [0, 0]);
+    const wx = isFiniteNum(xy[0]) ? xy[0] : 0;
+    const wy = isFiniteNum(xy[1]) ? xy[1] : 0;
+    const dist = Math.hypot(wx - cx, wy - cy);
+    const speed = isFiniteNum(src.speed) ? Math.max(0, src.speed) : 0;
+    const flux = isFiniteNum(src.flux) ? Math.max(0, src.flux) : 0;
+    const score = speed * 2.0 + flux * 1.5 - dist * 0.015;
+    list.push({
+      id,
+      score,
+      reserved: Boolean(src.reserved),
+      src
+    });
+  }
+
+  const cmp = (a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.id < b.id) return -1;
+    if (a.id > b.id) return 1;
+    return 0;
+  };
+
+  const reservedItems = [];
+  const normalItems = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].reserved) reservedItems.push(list[i]);
+    else normalItems.push(list[i]);
+  }
+  reservedItems.sort(cmp);
+  const chosenReserved = reservedItems.slice(0, resCap);
+  const pool = normalItems.concat(reservedItems.slice(resCap));
+  pool.sort(cmp);
+  const chosenRest = pool.slice(0, Math.max(0, cap - chosenReserved.length));
+  return chosenReserved.concat(chosenRest).map((item) => item.src);
+}
+
 // ==================== Projection & Picking Math (Exact P1 Parity) ====================
 
 export function computeMarchParams(cellSize, pitchDeg, voxelStepZ, zMinVox, zMaxVox) {
@@ -1107,6 +1496,33 @@ export class TrackBEditorState {
     this.hueShiftStrength = 0.34;
     this.animateWater = true;
 
+    this.waterEnhanced = DEFAULT_WATER_ENHANCED;
+    this.waterLayersMask = DEFAULT_WATER_LAYERS_MASK;
+    this.waterQuantizeLevels = DEFAULT_WATER_QUANTIZE_LEVELS;
+    this.causticsStrength = DEFAULT_CAUSTICS_STRENGTH;
+    this.rippleStrength = DEFAULT_RIPPLE_STRENGTH;
+    this.shoreFoamRings = DEFAULT_SHORE_FOAM_RINGS;
+    this.bedRefractionStrength = DEFAULT_BED_REFRACTION_STRENGTH;
+    this.waterWaveAmp = DEFAULT_WATER_WAVE_AMP;
+    this.wakeTrailBudget = DEFAULT_WAKE_TRAIL_BUDGET;
+    this.waterWipeX = 0.0;
+    this.demoWakeEnabled = false;
+    this._wakeSources = new Map();
+    this._wakeTextureAllocated = false;
+
+    this.grassEnhanced = DEFAULT_GRASS_ENHANCED;
+    this.grassDensity = DEFAULT_GRASS_DENSITY;
+    this.grassBladeHeightPx = DEFAULT_GRASS_BLADE_HEIGHT_PX;
+    this.grassBendGain = DEFAULT_GRASS_BEND_GAIN;
+    this.windVecXY = [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]];
+    this.windGustStrength = DEFAULT_WIND_GUST_STRENGTH;
+    this.windGustFreq = DEFAULT_WIND_GUST_FREQ;
+    this.airTimeSec = 0.0;
+    this.animateAirField = true;
+    this.rotorDemoEnabled = false;
+    this._rotorSources = new Map();
+    this._blastRings = [];
+
     this.useHeightPyramid = true;
     this.fowEnabled = false;
     this.treadEnabled = true;
@@ -1258,6 +1674,8 @@ export class TrackBEditorState {
     this.selectedLightIndex = -1;
     this.undoStack = [];
     this.redoStack = [];
+    this.clearWaterWakes(false);
+    this.clearAirField();
     return {
       ok: true,
       biome: this.biome,
@@ -1339,6 +1757,7 @@ export class TrackBEditorState {
     this.sculptDirty = false;
     this.undoStack = [];
     this.redoStack = [];
+    this.clearAirField();
   }
 
   _captureSnapshot() {
@@ -1407,6 +1826,7 @@ export class TrackBEditorState {
     this.sculptDirty = false;
     this._rebuildHeightWetAndZ();
     this.rebuildPyramidFull();
+    this.clearAirField();
   }
 
   replayCraters(craters) {
@@ -1511,8 +1931,638 @@ export class TrackBEditorState {
     return changed;
   }
 
+  resetWaterDefaults() {
+    this.waterEnhanced = DEFAULT_WATER_ENHANCED;
+    this.waterLayersMask = DEFAULT_WATER_LAYERS_MASK;
+    this.waterQuantizeLevels = DEFAULT_WATER_QUANTIZE_LEVELS;
+    this.causticsStrength = DEFAULT_CAUSTICS_STRENGTH;
+    this.rippleStrength = DEFAULT_RIPPLE_STRENGTH;
+    this.shoreFoamRings = DEFAULT_SHORE_FOAM_RINGS;
+    this.bedRefractionStrength = DEFAULT_BED_REFRACTION_STRENGTH;
+    this.waterWaveAmp = DEFAULT_WATER_WAVE_AMP;
+    this.wakeTrailBudget = DEFAULT_WAKE_TRAIL_BUDGET;
+  }
+
+  isWaterDefault() {
+    return (
+      this.waterEnhanced === DEFAULT_WATER_ENHANCED &&
+      this.waterLayersMask === DEFAULT_WATER_LAYERS_MASK &&
+      Math.abs(this.waterQuantizeLevels - DEFAULT_WATER_QUANTIZE_LEVELS) < 1e-6 &&
+      Math.abs(this.causticsStrength - DEFAULT_CAUSTICS_STRENGTH) < 1e-6 &&
+      Math.abs(this.rippleStrength - DEFAULT_RIPPLE_STRENGTH) < 1e-6 &&
+      Math.abs(this.shoreFoamRings - DEFAULT_SHORE_FOAM_RINGS) < 1e-6 &&
+      Math.abs(this.bedRefractionStrength - DEFAULT_BED_REFRACTION_STRENGTH) < 1e-6 &&
+      Math.abs(this.waterWaveAmp - DEFAULT_WATER_WAVE_AMP) < 1e-6 &&
+      this.wakeTrailBudget === DEFAULT_WAKE_TRAIL_BUDGET
+    );
+  }
+
+  getWaterStateDict() {
+    return {
+      enhanced: Boolean(this.waterEnhanced),
+      layers_mask: clampInt(this.waterLayersMask, 0, 63),
+      quantize_levels: clamp(this.waterQuantizeLevels, 0.0, 16.0),
+      caustics_strength: clamp(this.causticsStrength, 0.0, 1.0),
+      ripple_strength: clamp(this.rippleStrength, 0.0, 1.0),
+      shore_foam_rings: clamp(this.shoreFoamRings, 0.0, 6.0),
+      bed_refraction_strength: clamp(this.bedRefractionStrength, 0.0, 1.0),
+      wave_amp: clamp(this.waterWaveAmp, 0.0, 3.0),
+      trail_budget: clampInt(this.wakeTrailBudget, 20, 128)
+    };
+  }
+
+  applyWaterStateDict(w) {
+    this.waterEnhanced = Boolean(w.enhanced);
+    this.waterLayersMask = clampInt(w.layers_mask, 0, 63);
+    this.waterQuantizeLevels = clamp(w.quantize_levels, 0.0, 16.0);
+    this.causticsStrength = clamp(w.caustics_strength, 0.0, 1.0);
+    this.rippleStrength = clamp(w.ripple_strength, 0.0, 1.0);
+    this.shoreFoamRings = clamp(w.shore_foam_rings, 0.0, 6.0);
+    this.bedRefractionStrength = clamp(w.bed_refraction_strength, 0.0, 1.0);
+    this.waterWaveAmp = clamp(w.wave_amp, 0.0, 3.0);
+    this.wakeTrailBudget = clampInt(w.trail_budget, 20, 128);
+  }
+
+  // ---- v1.6.5 F3: Zero-VRAM Unified Air Force Field & Interactive Grass ----
+
+  resetFoliageDefaults() {
+    this.grassEnhanced = DEFAULT_GRASS_ENHANCED;
+    this.grassDensity = DEFAULT_GRASS_DENSITY;
+    this.grassBladeHeightPx = DEFAULT_GRASS_BLADE_HEIGHT_PX;
+    this.grassBendGain = DEFAULT_GRASS_BEND_GAIN;
+    this.windVecXY = [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]];
+    this.windGustStrength = DEFAULT_WIND_GUST_STRENGTH;
+    this.windGustFreq = DEFAULT_WIND_GUST_FREQ;
+  }
+
+  isFoliageDefault() {
+    const wx = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[0]) ? this.windVecXY[0] : 0.0;
+    const wy = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[1]) ? this.windVecXY[1] : 0.0;
+    return (
+      Boolean(this.grassEnhanced) === DEFAULT_GRASS_ENHANCED &&
+      Math.abs(this.grassDensity - DEFAULT_GRASS_DENSITY) < 1e-6 &&
+      Math.abs(this.grassBladeHeightPx - DEFAULT_GRASS_BLADE_HEIGHT_PX) < 1e-6 &&
+      Math.abs(this.grassBendGain - DEFAULT_GRASS_BEND_GAIN) < 1e-6 &&
+      Math.abs(wx - DEFAULT_WIND_VEC_XY[0]) < 1e-6 &&
+      Math.abs(wy - DEFAULT_WIND_VEC_XY[1]) < 1e-6 &&
+      Math.abs(this.windGustStrength - DEFAULT_WIND_GUST_STRENGTH) < 1e-6 &&
+      Math.abs(this.windGustFreq - DEFAULT_WIND_GUST_FREQ) < 1e-6
+    );
+  }
+
+  getFoliageStateDict() {
+    const wx = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[0]) ? this.windVecXY[0] : 0.0;
+    const wy = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[1]) ? this.windVecXY[1] : 0.0;
+    return {
+      grass_enhanced: Boolean(this.grassEnhanced),
+      grass_density: clamp(isFiniteNum(this.grassDensity) ? this.grassDensity : DEFAULT_GRASS_DENSITY, 0.0, 1.0),
+      grass_blade_height_px: clamp(isFiniteNum(this.grassBladeHeightPx) ? this.grassBladeHeightPx : DEFAULT_GRASS_BLADE_HEIGHT_PX, 1.0, 6.0),
+      grass_bend_gain: clamp(isFiniteNum(this.grassBendGain) ? this.grassBendGain : DEFAULT_GRASS_BEND_GAIN, 0.0, 3.0),
+      wind_vec_xy: [clamp(wx, -12.0, 12.0), clamp(wy, -12.0, 12.0)],
+      wind_gust_strength: clamp(isFiniteNum(this.windGustStrength) ? this.windGustStrength : DEFAULT_WIND_GUST_STRENGTH, 0.0, 3.0),
+      wind_gust_freq: clamp(isFiniteNum(this.windGustFreq) ? this.windGustFreq : DEFAULT_WIND_GUST_FREQ, 0.05, 4.0)
+    };
+  }
+
+  applyFoliageStateDict(f) {
+    this.grassEnhanced = Boolean(f.grass_enhanced);
+    this.grassDensity = clamp(f.grass_density, 0.0, 1.0);
+    this.grassBladeHeightPx = clamp(f.grass_blade_height_px, 1.0, 6.0);
+    this.grassBendGain = clamp(f.grass_bend_gain, 0.0, 3.0);
+    this.windVecXY = [clamp(f.wind_vec_xy[0], -12.0, 12.0), clamp(f.wind_vec_xy[1], -12.0, 12.0)];
+    this.windGustStrength = clamp(f.wind_gust_strength, 0.0, 3.0);
+    this.windGustFreq = clamp(f.wind_gust_freq, 0.05, 4.0);
+  }
+
+  getRankedRotorSources() {
+    const ranked = [];
+    for (const src of this._rotorSources.values()) {
+      const effStrength = Math.max(0.0, src.strength) * computeRotorGroundEffect(src.altVox, src.geHeightVox);
+      ranked.push({ id: src.id, effStrength, src });
+    }
+    ranked.sort((a, b) => {
+      if (a.effStrength !== b.effStrength) return b.effStrength - a.effStrength;
+      if (a.id < b.id) return -1;
+      if (a.id > b.id) return 1;
+      return 0;
+    });
+    return ranked.slice(0, AIR_MAX_ROTORS).map((item) => item.src);
+  }
+
+  registerRotorDownwashSource(id, worldXY, altVox, strength, radiusVox = 42.0, geHeightVox = 28.0) {
+    const cleanId = String(id ?? "").trim();
+    if (!cleanId) return false;
+    if (
+      !Array.isArray(worldXY) ||
+      worldXY.length < 2 ||
+      !isFiniteNum(worldXY[0]) ||
+      !isFiniteNum(worldXY[1]) ||
+      !isFiniteNum(altVox) ||
+      !isFiniteNum(strength) ||
+      !isFiniteNum(radiusVox) ||
+      !isFiniteNum(geHeightVox)
+    ) {
+      return false;
+    }
+    this._rotorSources.set(cleanId, {
+      id: cleanId,
+      worldXY: [worldXY[0], worldXY[1]],
+      altVox: Math.max(0.0, altVox),
+      strength: Math.max(0.0, strength),
+      radiusVox: Math.max(1.0, radiusVox),
+      geHeightVox: Math.max(0.5, geHeightVox),
+      phaseOff: deterministicPhaseFromId(cleanId)
+    });
+    return true;
+  }
+
+  unregisterRotorDownwashSource(id) {
+    const cleanId = String(id ?? "").trim();
+    return this._rotorSources.delete(cleanId);
+  }
+
+  triggerBlastShockwave(worldXY, power = 4.0, speedVoxS = 95.0, ringWidthVox = 14.0, decayRate = 1.65) {
+    if (
+      !Array.isArray(worldXY) ||
+      worldXY.length < 2 ||
+      !isFiniteNum(worldXY[0]) ||
+      !isFiniteNum(worldXY[1]) ||
+      !isFiniteNum(power) ||
+      !isFiniteNum(speedVoxS) ||
+      !isFiniteNum(ringWidthVox) ||
+      !isFiniteNum(decayRate)
+    ) {
+      return false;
+    }
+    if (power <= 0.0) return false;
+    if (this._blastRings.length >= AIR_MAX_BLASTS) {
+      this._blastRings.shift();
+    }
+    this._blastRings.push({
+      worldXY: [worldXY[0], worldXY[1]],
+      ageSec: 0.0,
+      power,
+      speedVoxS: Math.max(1.0, speedVoxS),
+      ringWidthVox: Math.max(1.0, ringWidthVox),
+      decayRate: Math.max(0.0, decayRate)
+    });
+    return true;
+  }
+
+  stepAirField(dt) {
+    const safeDt = isFiniteNum(dt) ? clamp(dt, 0.0, 0.25) : 0.0;
+    if (this.animateAirField) {
+      this.airTimeSec += safeDt;
+    }
+    if (this._blastRings.length > 0) {
+      const kept = [];
+      for (let i = 0; i < this._blastRings.length; i++) {
+        const b = this._blastRings[i];
+        const newAge = b.ageSec + safeDt;
+        const decay = Math.max(0.0, b.decayRate);
+        if (newAge <= AIR_BLAST_MAX_AGE_SEC && Math.exp(-newAge * decay) >= AIR_BLAST_MIN_ENV) {
+          b.ageSec = newAge;
+          kept.push(b);
+        }
+      }
+      this._blastRings = kept;
+    }
+    return this.getAirFieldStats();
+  }
+
+  clearAirField() {
+    this._rotorSources.clear();
+    this._blastRings.length = 0;
+    this.airTimeSec = 0.0;
+  }
+
+  getAirFieldStats() {
+    const ranked = this.getRankedRotorSources();
+    const wx = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[0]) ? this.windVecXY[0] : 0.0;
+    const wy = Array.isArray(this.windVecXY) && isFiniteNum(this.windVecXY[1]) ? this.windVecXY[1] : 0.0;
+    return {
+      rotorCount: ranked.length,
+      blastCount: Math.min(this._blastRings.length, AIR_MAX_BLASTS),
+      rankedRotorIds: ranked.map((r) => r.id),
+      airTimeSec: this.airTimeSec,
+      grassEnhanced: Boolean(this.grassEnhanced),
+      windVecXY: [wx, wy]
+    };
+  }
+
+  findGrassyLandAnchor() {
+    if (!this.loaded) {
+      return { x: this.centerX, y: this.centerY, radius: 18.0, found: false };
+    }
+    const { gw, gd, splat, splatSize, heights, wetMask, waterLevelZ, cellSize, worldHalfW, worldHalfD } = this;
+    const mapW = Math.max(1, gw - 1) * cellSize;
+    const mapD = Math.max(1, gd - 1) * cellSize;
+    let bestScore = Infinity;
+    let bestX = this.centerX;
+    let bestY = this.centerY;
+    let found = false;
+
+    const stride = Math.max(1, Math.floor(Math.min(gw, gd) / 24));
+    for (let iy = stride; iy < gd - stride; iy += stride) {
+      for (let ix = stride; ix < gw - stride; ix += stride) {
+        const idx = iy * gw + ix;
+        if (waterLevelZ > NO_WATER_Z && (wetMask[idx] !== 0 || heights[idx] < waterLevelZ + 0.5)) continue;
+        const wx = ix * cellSize - worldHalfW;
+        const wy = iy * cellSize - worldHalfD;
+        const u = clamp((wx + worldHalfW) / mapW, 0, 1);
+        const v = clamp((wy + worldHalfD) / mapD, 0, 1);
+        const sx = clampInt(Math.floor(u * (splatSize - 1) + 0.5), 0, splatSize - 1);
+        const sy = clampInt(Math.floor(v * (splatSize - 1) + 0.5), 0, splatSize - 1);
+        const o = (sy * splatSize + sx) * 4;
+        const spR = splat[o] / 255.0;
+        const spB = splat[o + 2] / 255.0;
+        if (spR <= 0.35 || spB > 0.35) continue;
+        const distCenter = Math.hypot(wx - this.centerX, wy - this.centerY);
+        const score = distCenter - spR * 25.0;
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = wx;
+          bestY = wy;
+          found = true;
+        }
+      }
+    }
+    const radius = found ? clamp(Math.min(mapW, mapD) * 0.08, 12.0, 34.0) : 18.0;
+    return { x: bestX, y: bestY, radius, found };
+  }
+
+  registerWaterWakeSource(id, worldXY, dirXY = [1, 0], speed = 0, halfLen = 8, halfW = 4, reserved = false) {
+    const key = String(id ?? "").trim();
+    if (!key || !Array.isArray(worldXY) || worldXY.length < 2 || !isFiniteNum(worldXY[0]) || !isFiniteNum(worldXY[1])) {
+      return false;
+    }
+    const wx = worldXY[0];
+    const wy = worldXY[1];
+    let dx = Array.isArray(dirXY) && isFiniteNum(dirXY[0]) ? dirXY[0] : 1.0;
+    let dy = Array.isArray(dirXY) && isFiniteNum(dirXY[1]) ? dirXY[1] : 0.0;
+    const dlen = Math.hypot(dx, dy);
+    if (dlen > 1e-5) {
+      dx /= dlen;
+      dy /= dlen;
+    } else {
+      dx = 1.0;
+      dy = 0.0;
+    }
+    const spd = isFiniteNum(speed) ? Math.max(0.0, speed) : 0.0;
+    const hl = isFiniteNum(halfLen) ? clamp(halfLen, 1.0, 64.0) : 8.0;
+    const hw = isFiniteNum(halfW) ? clamp(halfW, 1.0, 32.0) : 4.0;
+    const flux = clamp(spd / 24.0, 0.0, 2.0);
+    let entry = this._wakeSources.get(key);
+    if (!entry) {
+      entry = {
+        id: key,
+        worldXY: [wx, wy],
+        dirXY: [dx, dy],
+        speed: spd,
+        halfLen: hl,
+        halfW: hw,
+        reserved: Boolean(reserved),
+        active: true,
+        fade: 0.0,
+        flux,
+        trail: [{ x: wx, y: wy, age: 0.0, intensity: clamp(spd / 20.0, 0.15, 1.5) }]
+      };
+      this._wakeSources.set(key, entry);
+    } else {
+      entry.worldXY[0] = wx;
+      entry.worldXY[1] = wy;
+      entry.dirXY[0] = dx;
+      entry.dirXY[1] = dy;
+      entry.speed = spd;
+      entry.halfLen = hl;
+      entry.halfW = hw;
+      entry.reserved = Boolean(reserved);
+      entry.active = true;
+      entry.flux = flux;
+    }
+    return true;
+  }
+
+  unregisterWaterWakeSource(id) {
+    const key = String(id ?? "").trim();
+    const entry = this._wakeSources.get(key);
+    if (!entry) return false;
+    entry.active = false;
+    entry.speed = 0.0;
+    entry.flux = 0.0;
+    return true;
+  }
+
+  stepWaterWakes(dt) {
+    if (!isFiniteNum(dt) || dt <= 0) {
+      return { activeCount: this._wakeSources.size, ranked: this.getRankedWakeSources() };
+    }
+    const stepDt = Math.min(dt, 0.25);
+    const fadeDelta = stepDt / WAKE_FADE_SEC;
+    const budget = clampInt(this.wakeTrailBudget, 20, 128);
+
+    for (const src of this._wakeSources.values()) {
+      const nextTrail = [];
+      for (let i = 0; i < src.trail.length; i++) {
+        const pt = src.trail[i];
+        const age = pt.age + stepDt;
+        if (age < WAKE_LIFETIME_SEC) {
+          pt.age = age;
+          nextTrail.push(pt);
+        }
+      }
+      src.trail = nextTrail;
+
+      if (src.active && src.speed > 0.05) {
+        const spacing = clamp(WAKE_MIN_SPACING_VOX + src.speed * 0.025, WAKE_MIN_SPACING_VOX, WAKE_MAX_SPACING_VOX);
+        const wx = src.worldXY[0];
+        const wy = src.worldXY[1];
+        const headPt = src.trail.length > 0 ? src.trail[0] : null;
+        if (!headPt || Math.hypot(wx - headPt.x, wy - headPt.y) >= spacing) {
+          const effFade = Math.max(0.15, src.fade);
+          src.trail.unshift({
+            x: wx,
+            y: wy,
+            age: 0.0,
+            intensity: clamp(src.speed / 20.0, 0.15, 1.5) * effFade
+          });
+        }
+      }
+
+      if (src.trail.length > budget) {
+        src.trail.length = budget;
+      }
+    }
+
+    const ranked = this.getRankedWakeSources(MAX_WAKE_SOURCES, 2);
+    const topIds = new Set(ranked.map((r) => String(r.id ?? "").trim()));
+    const toDelete = [];
+
+    for (const [key, src] of this._wakeSources.entries()) {
+      const target = (topIds.has(key) && src.active) ? 1.0 : 0.0;
+      if (src.fade < target) src.fade = Math.min(target, src.fade + fadeDelta);
+      else if (src.fade > target) src.fade = Math.max(target, src.fade - fadeDelta);
+      if (!src.active && src.fade <= 1e-4) {
+        toDelete.push(key);
+      }
+    }
+
+    for (let i = 0; i < toDelete.length; i++) {
+      this._wakeSources.delete(toDelete[i]);
+    }
+    const activeRanked = ranked.filter((r) => this._wakeSources.has(String(r.id ?? "").trim()));
+    return { activeCount: this._wakeSources.size, ranked: activeRanked };
+  }
+
+  getActiveWakeCount() {
+    return this._wakeSources.size;
+  }
+
+  getRankedWakeSources(maxSlots = MAX_WAKE_SOURCES, reservedSlots = 2) {
+    return rankWaterWakeSources(this._wakeSources.values(), [this.centerX, this.centerY], maxSlots, reservedSlots);
+  }
+
+  clearWaterWakes(freeGpu = false) {
+    this._wakeSources.clear();
+    if (freeGpu) {
+      this._wakeTextureAllocated = false;
+    }
+  }
+
+  findLargestWaterRegion() {
+    if (!this.loaded || !(this.waterLevelZ > NO_WATER_Z)) {
+      return { x: this.centerX, y: this.centerY, radius: 18.0, found: false };
+    }
+    const { gw, gd, wetMask, heights, waterLevelZ, cellSize, worldHalfW, worldHalfD } = this;
+    const visited = new Uint8Array(gw * gd);
+    let bestCount = 0;
+    let bestSumX = 0;
+    let bestSumY = 0;
+    let bestMinX = gw;
+    let bestMaxX = 0;
+    let bestMinY = gd;
+    let bestMaxY = 0;
+
+    for (let iy = 0; iy < gd; iy++) {
+      for (let ix = 0; ix < gw; ix++) {
+        const start = iy * gw + ix;
+        if (visited[start] || wetMask[start] === 0 || heights[start] >= waterLevelZ) continue;
+        const q = [start];
+        visited[start] = 1;
+        let head = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let minX = ix;
+        let maxX = ix;
+        let minY = iy;
+        let maxY = iy;
+        while (head < q.length) {
+          const cur = q[head++];
+          const cx = cur % gw;
+          const cy = (cur - cx) / gw;
+          sumX += cx;
+          sumY += cy;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+          const nbs = [
+            cx + 1 < gw ? cur + 1 : -1,
+            cx - 1 >= 0 ? cur - 1 : -1,
+            cy + 1 < gd ? cur + gw : -1,
+            cy - 1 >= 0 ? cur - gw : -1
+          ];
+          for (let k = 0; k < 4; k++) {
+            const ni = nbs[k];
+            if (ni >= 0 && !visited[ni] && wetMask[ni] !== 0 && heights[ni] < waterLevelZ) {
+              visited[ni] = 1;
+              q.push(ni);
+            }
+          }
+        }
+        if (q.length > bestCount) {
+          bestCount = q.length;
+          bestSumX = sumX;
+          bestSumY = sumY;
+          bestMinX = minX;
+          bestMaxX = maxX;
+          bestMinY = minY;
+          bestMaxY = maxY;
+        }
+      }
+    }
+
+    if (bestCount === 0) {
+      return { x: this.centerX, y: this.centerY, radius: 18.0, found: false };
+    }
+    const cx = (bestSumX / bestCount) * cellSize - worldHalfW;
+    const cy = (bestSumY / bestCount) * cellSize - worldHalfD;
+    const spanX = (bestMaxX - bestMinX) * cellSize * 0.5;
+    const spanY = (bestMaxY - bestMinY) * cellSize * 0.5;
+    const radius = clamp(Math.min(spanX, spanY) * 0.55, 10.0, 48.0);
+    return { x: cx, y: cy, radius, found: true };
+  }
+
+  exportVst2dState() {
+    const out = {
+      schema: "vst2d/1",
+      map_path: this.sourceMapPath || `${this.mapData?.name || "map"}.vsmap.json`,
+      biome: normalizeTrackBBiome(this.biome, "temperate"),
+      camera: {
+        center_vs: [this.centerX, this.centerY],
+        yaw_deg: this.yawDeg,
+        pitch_deg: this.pitchDeg,
+        pixel_scale: this.pixelScale
+      },
+      craters: cloneJsonList(this.craterLog),
+      units: cloneJsonList(this.props)
+    };
+    if (this.pointLights.length > 0) {
+      out.point_lights = cloneJsonList(this.pointLights);
+    }
+    if (this.fowEnabled || this.rings.length > 0) {
+      out.tactical = {
+        fow_enabled: Boolean(this.fowEnabled),
+        rings: cloneJsonList(this.rings)
+      };
+    }
+    if (!this.isWaterDefault()) {
+      out.water = this.getWaterStateDict();
+    }
+    if (!this.isFoliageDefault()) {
+      out.foliage = this.getFoliageStateDict();
+    }
+    return out;
+  }
+
+  importVst2dState(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.schema !== "vst2d/1") {
+      return { ok: false, error: 'schema must be "vst2d/1"' };
+    }
+    let nextBiome = null;
+    if (raw.biome !== undefined) {
+      if (typeof raw.biome !== "string" || !raw.biome.trim()) {
+        return { ok: false, error: "invalid biome" };
+      }
+      nextBiome = normalizeTrackBBiome(raw.biome, "");
+      if (!nextBiome) return { ok: false, error: `unknown biome: ${raw.biome}` };
+    }
+    let nextCam = null;
+    if (raw.camera !== undefined && raw.camera !== null) {
+      if (typeof raw.camera !== "object" || Array.isArray(raw.camera)) {
+        return { ok: false, error: "camera must be an object" };
+      }
+      const c = raw.camera;
+      nextCam = {};
+      if (c.yaw_deg !== undefined) {
+        if (!isFiniteNum(c.yaw_deg)) return { ok: false, error: "camera.yaw_deg must be finite" };
+        nextCam.yawDeg = ((c.yaw_deg % 360) + 360) % 360;
+      }
+      if (c.pitch_deg !== undefined) {
+        if (!isFiniteNum(c.pitch_deg) || c.pitch_deg < 15 || c.pitch_deg > 80) {
+          return { ok: false, error: "camera.pitch_deg must be in [15..80]" };
+        }
+        nextCam.pitchDeg = c.pitch_deg;
+      }
+      if (c.pixel_scale !== undefined) {
+        if (!isFiniteNum(c.pixel_scale) || c.pixel_scale < 1.0 || c.pixel_scale > 8.0) {
+          return { ok: false, error: "camera.pixel_scale must be in [1..8]" };
+        }
+        nextCam.pixelScale = c.pixel_scale;
+      }
+      if (c.center_vs !== undefined) {
+        if (!Array.isArray(c.center_vs) || c.center_vs.length !== 2 || !c.center_vs.every(isFiniteNum)) {
+          return { ok: false, error: "camera.center_vs must be [x,y] finite numbers" };
+        }
+        nextCam.centerX = c.center_vs[0];
+        nextCam.centerY = c.center_vs[1];
+      }
+    }
+    let nextCraters = null;
+    if (raw.craters !== undefined) {
+      if (!Array.isArray(raw.craters) || raw.craters.length > MAX_CRATERS) {
+        return { ok: false, error: `craters must be an array of <= ${MAX_CRATERS} objects` };
+      }
+      nextCraters = [];
+      for (let i = 0; i < raw.craters.length; i++) {
+        const chk = validateCraterEntry(raw.craters[i]);
+        if (!chk.ok) return { ok: false, error: `craters[${i}]: ${chk.error}` };
+        nextCraters.push(chk.value);
+      }
+    }
+    let nextUnits = null;
+    if (raw.units !== undefined) {
+      if (!Array.isArray(raw.units) || raw.units.length > MAX_UNITS) {
+        return { ok: false, error: `units must be an array of <= ${MAX_UNITS} objects` };
+      }
+      nextUnits = [];
+      for (let i = 0; i < raw.units.length; i++) {
+        const chk = validateUnitEntry(raw.units[i]);
+        if (!chk.ok) return { ok: false, error: `units[${i}]: ${chk.error}` };
+        nextUnits.push(chk.value);
+      }
+    }
+    const plCheck = validatePointLights(raw.point_lights);
+    if (!plCheck.ok) return { ok: false, error: plCheck.error };
+    const tacCheck = validateTactical(raw.tactical);
+    if (!tacCheck.ok) return { ok: false, error: tacCheck.error };
+
+    let nextWater = { ...DEFAULT_WATER_STATE };
+    if (raw.water !== undefined && raw.water !== null) {
+      const wCheck = validateWaterState(raw.water);
+      if (!wCheck.ok) return { ok: false, error: wCheck.error };
+      nextWater = wCheck.value;
+    }
+
+    let nextFoliage = {
+      grass_enhanced: DEFAULT_GRASS_ENHANCED,
+      grass_density: DEFAULT_GRASS_DENSITY,
+      grass_blade_height_px: DEFAULT_GRASS_BLADE_HEIGHT_PX,
+      grass_bend_gain: DEFAULT_GRASS_BEND_GAIN,
+      wind_vec_xy: [DEFAULT_WIND_VEC_XY[0], DEFAULT_WIND_VEC_XY[1]],
+      wind_gust_strength: DEFAULT_WIND_GUST_STRENGTH,
+      wind_gust_freq: DEFAULT_WIND_GUST_FREQ
+    };
+    if (raw.foliage !== undefined && raw.foliage !== null) {
+      const fCheck = validateFoliageState(raw.foliage);
+      if (!fCheck.ok) return { ok: false, error: fCheck.error };
+      nextFoliage = fCheck.value;
+    }
+
+    // Phase 2: atomic commit
+    this.clearAirField();
+    if (nextBiome) this.setBiome(nextBiome);
+    if (nextCam) {
+      if (nextCam.yawDeg !== undefined) this.yawDeg = nextCam.yawDeg;
+      if (nextCam.pitchDeg !== undefined) this.pitchDeg = nextCam.pitchDeg;
+      if (nextCam.pixelScale !== undefined) this.pixelScale = nextCam.pixelScale;
+      if (nextCam.centerX !== undefined) this.centerX = nextCam.centerX;
+      if (nextCam.centerY !== undefined) this.centerY = nextCam.centerY;
+    }
+    if (nextUnits !== null) this.props = nextUnits;
+    this.pointLights = plCheck.value;
+    this.fowEnabled = Boolean(tacCheck.value?.fow_enabled);
+    this.rings = tacCheck.value?.rings || [];
+    if (nextCraters !== null && this.loaded) {
+      this.replayCraters(nextCraters);
+    } else if (nextCraters !== null) {
+      this.craterLog = nextCraters;
+    }
+    if (raw.water !== undefined && raw.water !== null) {
+      this.applyWaterStateDict(nextWater);
+    } else {
+      this.resetWaterDefaults();
+    }
+    if (raw.foliage !== undefined && raw.foliage !== null) {
+      this.applyFoliageStateDict(nextFoliage);
+    } else {
+      this.resetFoliageDefaults();
+    }
+    return { ok: true, water: this.getWaterStateDict(), foliage: this.getFoliageStateDict() };
+  }
+
   getVramStats() {
-    if (!this.loaded) return { totalBytes: 0 };
+    if (!this.loaded) return { totalBytes: 0, wakeBytes: 0 };
     const hwBytes = this.heightWet.byteLength;
     const splatBytes = this.splat.byteLength;
     const scorchBytes = this.scorch.byteLength;
@@ -1520,6 +2570,7 @@ export class TrackBEditorState {
     const treadBytes = this.tread.byteLength;
     const l1Bytes = this.pyrL1.byteLength;
     const l2Bytes = this.pyrL2.byteLength;
+    const wakeBytes = this._wakeTextureAllocated ? WAKE_TEX_RGBA16F_BYTES : 0;
     return {
       hwBytes,
       splatBytes,
@@ -1528,7 +2579,8 @@ export class TrackBEditorState {
       treadBytes,
       l1Bytes,
       l2Bytes,
-      totalBytes: hwBytes + splatBytes + scorchBytes + fowBytes + treadBytes + l1Bytes + l2Bytes
+      wakeBytes,
+      totalBytes: hwBytes + splatBytes + scorchBytes + fowBytes + treadBytes + l1Bytes + l2Bytes + wakeBytes
     };
   }
 
@@ -1608,6 +2660,38 @@ uniform vec2 pyr_l2_dims;
 
 uniform bool fow_enabled;
 uniform bool tread_enabled;
+
+// v1.6.4 W3: 6-layer pixel water + curved sailed-path wake + A/B wipe parity
+uniform bool water_enhanced;
+uniform int water_layers_mask;
+uniform float water_quantize_levels;
+uniform float caustics_strength;
+uniform float ripple_strength;
+uniform float shore_foam_rings;
+uniform float bed_refraction_strength;
+uniform float water_wave_amp;
+uniform float u_water_wipe_x;
+
+uniform int u_wake_slot_count;
+uniform vec4 u_wake_slot_meta[8]; // xy=head_world_xy, z=half_len, w=half_width
+uniform vec4 u_wake_slot_dir[8];  // xy=dir_unit, z=fade, w=point_count
+uniform sampler2D u_wake_trail_tex; // 128x8 RGBA16F: R=rel_x, G=rel_y, B=age_s, A=intensity
+
+// v1.6.5 F3: Zero-VRAM unified air force field & interactive pixel grass
+uniform bool grass_enhanced;
+uniform float grass_density;
+uniform float grass_blade_height_px;
+uniform float grass_bend_gain;
+uniform float u_air_time_sec;
+uniform vec2 u_wind_vec_xy;
+uniform float u_wind_gust_strength;
+uniform float u_wind_gust_freq;
+uniform int u_rotor_count;
+uniform vec4 u_rotor_pos_alt_str[4];
+uniform vec4 u_rotor_rad_ge_ph[4];
+uniform int u_blast_count;
+uniform vec4 u_blast_pos_age_pow[8];
+uniform vec4 u_blast_spd_wid_dec[8];
 
 uniform int u_point_light_count;
 uniform vec4 u_point_light_pos_rad[16];
@@ -1718,6 +2802,185 @@ float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
   p += dot(p, p + 45.32);
   return fract(p.x * p.y);
+}
+
+// v1.6.4 W3: Pixel-art water helpers (Cozywater 0.3.3 MIT clean reimplementation)
+float crush(float v, float levels) {
+  return (levels >= 1.5) ? floor(clamp(v, 0.0, 1.0) * levels + 0.5) / levels : v;
+}
+
+float eval_water_wave_z(vec2 wxy, float t, float amp) {
+  if (amp <= 1e-5) return 0.0;
+  float w1 = sin(wxy.x * 0.095 + wxy.y * 0.055 - t * 1.65) * 0.52;
+  float w2 = sin(-wxy.x * 0.060 + wxy.y * 0.130 + t * 1.20) * 0.31;
+  float w3 = cos(wxy.x * 0.175 - wxy.y * 0.115 - t * 2.35) * 0.17;
+  return (w1 + w2 + w3) * amp;
+}
+
+vec2 hash22(vec2 p) {
+  p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+  return fract(sin(p) * 43758.5453123);
+}
+
+float warped_voronoi_caustics(vec2 wp_s, float t_w) {
+  vec2 p = wp_s * 0.11;
+  p += vec2(
+    sin(wp_s.y * 0.13 + t_w * 0.85) * 0.38 + cos(wp_s.x * 0.07 - t_w * 0.55) * 0.22,
+    cos(wp_s.x * 0.12 - t_w * 0.72) * 0.38 + sin(wp_s.y * 0.08 + t_w * 0.62) * 0.22
+  );
+  vec2 n = floor(p);
+  vec2 f = fract(p);
+  float d1 = 8.0;
+  float d2 = 8.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      vec2 g = vec2(float(i), float(j));
+      vec2 o = hash22(n + g);
+      o = 0.5 + 0.42 * sin(t_w * 0.95 + 6.2831853 * o);
+      vec2 r = g + o - f;
+      float d = dot(r, r);
+      if (d < d1) {
+        d2 = d1;
+        d1 = d;
+      } else if (d < d2) {
+        d2 = d;
+      }
+    }
+  }
+  float edge = sqrt(d2) - sqrt(d1);
+  float ca = smoothstep(0.32, 0.02, edge);
+  return crush(ca, max(2.0, water_quantize_levels));
+}
+
+// Curved sailed-path double-arm wake + stern wash + hull collar rings with max() turn-seam prevention
+vec2 eval_water_wakes(vec2 hit_w, vec2 wp_s, float t_w) {
+  int scnt = clamp(u_wake_slot_count, 0, 8);
+  if (scnt <= 0) return vec2(0.0);
+  float total_foam = 0.0;
+  float total_flux = 0.0;
+  for (int s = 0; s < 8; s++) {
+    if (s >= scnt) break;
+    vec4 meta = u_wake_slot_meta[s];
+    vec4 dinfo = u_wake_slot_dir[s];
+    float fade = dinfo.z;
+    if (fade <= 0.005) continue;
+    vec2 head = meta.xy;
+    float half_len = max(2.0, meta.z);
+    float half_w = max(1.5, meta.w);
+    int pcnt = clamp(int(dinfo.w + 0.5), 0, 128);
+    vec2 rel_h = hit_w - head;
+    float max_r = max(128.0, float(pcnt) * 1.6 + half_len + 48.0);
+    if (dot(rel_h, rel_h) > max_r * max_r) continue;
+
+    float slot_foam = 0.0;
+    float slot_flux = 0.0;
+    vec2 fwd = dinfo.xy;
+    vec2 perp = vec2(-fwd.y, fwd.x);
+    float along = dot(rel_h, fwd);
+    float side = dot(rel_h, perp);
+    float hull_d = length(vec2(along / half_len, side / half_w));
+    if (hull_d >= 0.65 && hull_d <= 2.45) {
+      float ring_wave = sin((hull_d - 1.0) * 10.5 - t_w * 4.5);
+      float collar = smoothstep(0.35, 0.85, ring_wave)
+        * smoothstep(2.45, 1.02, hull_d)
+        * smoothstep(0.65, 0.98, hull_d);
+      slot_foam = max(slot_foam, collar * fade * 0.72);
+      slot_flux = max(slot_flux, smoothstep(2.2, 0.9, hull_d) * fade * 0.55);
+    }
+
+    if (pcnt >= 2) {
+      vec4 prev_p = texelFetch(u_wake_trail_tex, ivec2(0, s), 0);
+      vec2 a = head + prev_p.rg;
+      for (int k = 1; k < 128; k++) {
+        if (k >= pcnt) break;
+        vec4 cur_p = texelFetch(u_wake_trail_tex, ivec2(k, s), 0);
+        vec2 b = head + cur_p.rg;
+        vec2 ab = b - a;
+        float ab2 = dot(ab, ab);
+        float seg_t = (ab2 > 1e-4) ? clamp(dot(hit_w - a, ab) / ab2, 0.0, 1.0) : 0.0;
+        vec2 proj = a + ab * seg_t;
+        float dist = length(hit_w - proj);
+        float age = mix(prev_p.b, cur_p.b, seg_t);
+        float inten = mix(prev_p.a, cur_p.a, seg_t);
+        if (age < 9.0 && inten > 0.005) {
+          float age_t = clamp(age / 9.0, 0.0, 1.0);
+          float env = (1.0 - age_t) * (1.0 - age_t) * inten;
+          float arm_off = half_w * 0.72 + age * 2.15;
+          float arm_w = 1.15 + age * 0.35;
+          float arm_d = abs(dist - arm_off);
+          float arm_f = smoothstep(arm_w, 0.15, arm_d);
+          float brk = 0.65 + 0.35 * sin(wp_s.x * 0.6 + wp_s.y * 0.5 - t_w * 3.0 + age * 2.2);
+          arm_f *= brk * env * fade * 0.88;
+
+          float wash_w = half_w * (0.58 + age_t * 0.35);
+          float wash_env = pow(max(0.0, 1.0 - age_t * 1.45), 1.6) * inten;
+          float wash_f = smoothstep(wash_w, 0.0, dist) * wash_env * fade * 0.62
+            * (0.6 + 0.4 * hash21(wp_s + vec2(floor(t_w * 4.0), 0.0)));
+
+          slot_foam = max(slot_foam, max(arm_f, wash_f));
+          slot_flux = max(slot_flux, smoothstep(arm_off + arm_w * 2.5, 0.0, dist) * env * fade);
+        }
+        prev_p = cur_p;
+        a = b;
+      }
+    }
+
+    total_foam = max(total_foam, slot_foam);
+    total_flux = max(total_flux, slot_flux);
+  }
+  return vec2(clamp(total_foam, 0.0, 1.0), clamp(total_flux, 0.0, 1.0));
+}
+
+// v1.6.5 F3: Unified zero-VRAM air force field (exact parity with VoxelTerrainCanvas2D & evalAirForceXY)
+vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
+  const float TAU_F = 6.28318530718;
+  float ph = wxy.x * 0.045 + wxy.y * 0.031 + phase_seed * TAU_F;
+  float gust = 1.0 + u_wind_gust_strength * (
+    0.65 * sin(t_air * u_wind_gust_freq * TAU_F - ph)
+    + 0.35 * sin(t_air * u_wind_gust_freq * 11.7 + ph * 1.37)
+  );
+  vec2 force = u_wind_vec_xy * max(0.0, gust);
+
+  int rcnt = clamp(u_rotor_count, 0, 4);
+  for (int i = 0; i < 4; i++) {
+    if (i >= rcnt) break;
+    vec4 p = u_rotor_pos_alt_str[i];
+    vec4 rg = u_rotor_rad_ge_ph[i];
+    float strength = max(0.0, p.w);
+    if (strength <= 0.0) continue;
+    float alt = max(0.0, p.z);
+    float ge_h = max(0.5, rg.y);
+    float ratio = alt / ge_h;
+    float ge = 1.0 / (1.0 + ratio * ratio);
+    float safe_r = max(1.0, rg.x);
+    vec2 d = wxy - p.xy;
+    float dist = length(d);
+    float gauss = exp(-(dist * dist) / (safe_r * safe_r));
+    float center_damp = smoothstep(0.0, 2.0, dist);
+    vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+    float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+    force += rad_dir * (strength * ge * gauss * center_damp * flutter);
+  }
+
+  int bcnt = clamp(u_blast_count, 0, 8);
+  for (int i = 0; i < 8; i++) {
+    if (i >= bcnt) break;
+    vec4 bp = u_blast_pos_age_pow[i];
+    vec4 bs = u_blast_spd_wid_dec[i];
+    float power = max(0.0, bp.w);
+    if (power <= 0.0) continue;
+    float age = max(0.0, bp.z);
+    vec2 d = wxy - bp.xy;
+    float dist = length(d);
+    float ring_r = age * max(1.0, bs.x);
+    float dr = (dist - ring_r) / max(1.0, bs.y);
+    float env = exp(-(dr * dr)) * exp(-age * max(0.0, bs.z));
+    float center_damp = smoothstep(0.0, 1.5, dist);
+    vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+    force += rad_dir * (power * env * center_damp);
+  }
+
+  return force;
 }
 
 vec2 snap_xy(vec2 w) {
@@ -2043,21 +3306,144 @@ void main() {
 
   vec3 albedo = biome_c0;
   if (is_water) {
-    float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
-    albedo = mix(water_shallow_rgb, water_deep_rgb, depth_t);
-    float t_w = animate_water ? time_sec : 0.0;
-    float flow = sin(wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(wp_s.x * 0.07 - t_w * 0.6) * 0.9;
-    float w1 = sin(wp_s.y * 0.42 + flow - t_w * 1.8);
-    float w2 = sin(wp_s.y * 0.22 - wp_s.x * 0.06 + t_w * 1.2);
-    float ripple = w1 * 0.65 + w2 * 0.35;
-    float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(wp_s.x * 0.25), floor(wp_s.y * 0.5))));
-    if (glint > 0.5) albedo = mix(albedo, foam_rgb, 0.28);
-    else if (ripple > 0.58) albedo = mix(albedo, water_shallow_rgb * 1.16, 0.32);
-    else if (ripple < -0.58) albedo *= 0.92;
-    float foam_edge = 1.9 + 0.5 * sin(wp_s.y * 0.45 + wp_s.x * 0.25 + t_w * 2.2);
-    if (water_depth < foam_edge) {
-      float f_amt = smoothstep(foam_edge, 0.2, water_depth);
-      albedo = mix(albedo, foam_rgb, 0.72 * f_amt);
+    bool use_enh = water_enhanced;
+    if (use_enh && u_water_wipe_x > 0.001 && gl_FragCoord.x < u_water_wipe_x * u_vp.x) {
+      use_enh = false;
+    }
+    if (!use_enh) {
+      float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
+      albedo = mix(water_shallow_rgb, water_deep_rgb, depth_t);
+      float t_w = animate_water ? time_sec : 0.0;
+      float flow = sin(wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(wp_s.x * 0.07 - t_w * 0.6) * 0.9;
+      float w1 = sin(wp_s.y * 0.42 + flow - t_w * 1.8);
+      float w2 = sin(wp_s.y * 0.22 - wp_s.x * 0.06 + t_w * 1.2);
+      float ripple = w1 * 0.65 + w2 * 0.35;
+      float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(wp_s.x * 0.25), floor(wp_s.y * 0.5))));
+      if (glint > 0.5) albedo = mix(albedo, foam_rgb, 0.28);
+      else if (ripple > 0.58) albedo = mix(albedo, water_shallow_rgb * 1.16, 0.32);
+      else if (ripple < -0.58) albedo *= 0.92;
+      float foam_edge = 1.9 + 0.5 * sin(wp_s.y * 0.45 + wp_s.x * 0.25 + t_w * 2.2);
+      if (water_depth < foam_edge) {
+        float f_amt = smoothstep(foam_edge, 0.2, water_depth);
+        albedo = mix(albedo, foam_rgb, 0.72 * f_amt);
+      }
+    } else {
+      float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
+      float ql = water_quantize_levels;
+      albedo = mix(water_shallow_rgb, water_deep_rgb, crush(depth_t, ql));
+      float t_w = animate_water ? time_sec : 0.0;
+
+      // L6 pre-eval (bit 5): curved sailed-path wake feeds flux into L3 wavelets & foam into albedo
+      vec2 wake_res = ((water_layers_mask & 32) != 0 && u_wake_slot_count > 0)
+        ? eval_water_wakes(hit_w, wp_s, t_w)
+        : vec2(0.0);
+
+      // L1 (bit 0): Subsurface Bed Refraction
+      if ((water_layers_mask & 1) != 0 && bed_refraction_strength > 0.001) {
+        float shore_fade = smoothstep(0.0, 2.5, water_depth);
+        vec2 refr_off = vec2(
+          sin(wp_s.y * 0.24 + t_w * 1.9),
+          cos(wp_s.x * 0.21 - t_w * 1.5)
+        ) * (bed_refraction_strength * 2.4 * shore_fade);
+        vec2 bed_w = hit_w + refr_off;
+        vec2 hw_bed = sample_height_wet_raw(bed_w);
+        if (hw_bed.x > -1e4 && hw_bed.y >= 0.5 && hw_bed.x < water_level_z) {
+          vec4 sp_bed = sample_splat_at(bed_w);
+          float bsum = sp_bed.r + sp_bed.g + sp_bed.b + sp_bed.a;
+          vec3 bed_col = biome_c0;
+          if (bsum > 0.001) {
+            bed_col = (biome_c0 * sp_bed.r + biome_c1 * sp_bed.g + biome_c2 * sp_bed.b + biome_c3 * sp_bed.a) / bsum;
+          }
+          vec2 bed_wp_s = floor(snap_xy(bed_w) / max(0.5, voxel_snap_xy));
+          float bed_grain = (hash21(bed_wp_s) - 0.5) * 0.04;
+          bed_col = clamp(bed_col * 0.72 + bed_grain, 0.0, 1.0);
+          float refr_w = clamp(exp(-water_depth * 0.22) * bed_refraction_strength, 0.0, 0.92);
+          albedo = mix(albedo, bed_col, refr_w);
+        }
+      }
+
+      // L2 (bit 1): Warped Voronoi Caustics (shallow water only)
+      if ((water_layers_mask & 2) != 0 && water_depth < 12.0 && caustics_strength > 0.001) {
+        float ca_mask = smoothstep(12.0, 1.0, water_depth) * smoothstep(0.0, 0.8, water_depth);
+        float ca_val = warped_voronoi_caustics(wp_s, t_w);
+        vec3 ca_col = clamp(mix(water_shallow_rgb * 1.45, foam_rgb, 0.45), 0.0, 1.0);
+        albedo = mix(albedo, ca_col, clamp(ca_val * ca_mask * caustics_strength, 0.0, 0.85));
+      }
+
+      // L3 (bit 2): Quantized Pixel Wavelets + wake flux boost
+      float eff_ripple = clamp(ripple_strength + wake_res.y * 0.45, 0.0, 1.0);
+      bool has_wavelets = (water_layers_mask & 4) != 0 && eff_ripple > 0.001;
+      float wavelet_h = 0.5;
+      vec2 wavelet_grad = vec2(0.0);
+      if (has_wavelets) {
+        float w_a = sin(wp_s.x * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50;
+        float w_b = sin(-wp_s.x * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32;
+        float w_c = cos(wp_s.x * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+        wavelet_h = crush(clamp(0.5 + 0.5 * (w_a + w_b + w_c), 0.0, 1.0), ql);
+
+        float w_ax = sin((wp_s.x + 1.0) * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50
+          + sin(-(wp_s.x + 1.0) * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32
+          + cos((wp_s.x + 1.0) * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+        float w_ay = sin(wp_s.x * 0.28 + (wp_s.y + 1.0) * 0.14 - t_w * 1.75) * 0.50
+          + sin(-wp_s.x * 0.19 + (wp_s.y + 1.0) * 0.36 + t_w * 1.35) * 0.32
+          + cos(wp_s.x * 0.43 - (wp_s.y + 1.0) * 0.29 - t_w * 2.40) * 0.18;
+        float wx_q = crush(clamp(0.5 + 0.5 * w_ax, 0.0, 1.0), ql);
+        float wy_q = crush(clamp(0.5 + 0.5 * w_ay, 0.0, 1.0), ql);
+        wavelet_grad = vec2(wavelet_h - wx_q, wavelet_h - wy_q);
+
+        float crest = smoothstep(0.62, 0.92, wavelet_h);
+        float trough = smoothstep(0.38, 0.08, wavelet_h);
+        albedo = mix(albedo, clamp(water_shallow_rgb * 1.24, 0.0, 1.0), crest * eff_ripple * 0.48);
+        albedo = mix(albedo, albedo * 0.84, trough * eff_ripple * 0.42);
+      }
+
+      // L4 (bit 3): Concentric Shore Lapping Rings
+      if ((water_layers_mask & 8) != 0 && shore_foam_rings > 0.01) {
+        float wobble = sin(wp_s.y * 0.33 + wp_s.x * 0.27 + t_w * 2.1) * 0.38
+          + cos(wp_s.x * 0.19 - wp_s.y * 0.23 - t_w * 1.4) * 0.24;
+        float shore_d = max(0.0, water_depth + wobble);
+        float ring_span = max(2.2, shore_foam_rings * 1.85);
+        float rim = smoothstep(1.45, 0.25, water_depth + wobble * 0.5);
+        albedo = mix(albedo, foam_rgb, rim * 0.82);
+        if (shore_d < ring_span) {
+          float ring_env = smoothstep(ring_span, 0.4, shore_d);
+          float phase = shore_d * (shore_foam_rings / max(1.0, ring_span * 0.45)) - t_w * 1.65;
+          float band = smoothstep(0.62, 0.88, sin(phase * 6.2831853));
+          float band_q = crush(band * ring_env, max(2.0, ql));
+          albedo = mix(albedo, foam_rgb, band_q * 0.58);
+        }
+      }
+
+      // L5 (bit 4): Pulsing Pixel Sun Glint aligned to sun_dir_world.xy on wave crests
+      if ((water_layers_mask & 16) != 0) {
+        vec2 s_xy = sun_dir_world.xy;
+        float s_len = length(s_xy);
+        vec2 s_dir = (s_len > 1e-4) ? (s_xy / s_len) : vec2(0.7071, -0.7071);
+        float wg_len = length(wavelet_grad);
+        float sun_align = (wg_len > 1e-4)
+          ? clamp(0.5 + 0.5 * dot(wavelet_grad / wg_len, s_dir), 0.0, 1.0)
+          : (0.55 + 0.45 * sin(dot(wp_s, s_dir) * 0.22 - t_w * 2.2));
+        float crest_src = has_wavelets ? wavelet_h : (0.5 + 0.5 * eval_water_wave_z(hit_w, t_w, 1.0));
+        float sparkle_cell = hash21(floor(wp_s * 0.5) + vec2(floor(t_w * 2.5), floor(t_w * 1.7)));
+        float pulse = 0.5 + 0.5 * sin(t_w * 3.8 + wp_s.x * 0.37 - wp_s.y * 0.29);
+        float crest_gate = smoothstep(0.60, 0.86, crest_src);
+        float glint_mask = step(0.82, sparkle_cell) * step(0.45, pulse) * crest_gate * smoothstep(0.35, 0.90, sun_align);
+        albedo = mix(albedo, mix(foam_rgb, vec3(1.0, 0.98, 0.92), 0.65), glint_mask * (0.45 + 0.50 * pulse));
+      }
+
+      // L6 (bit 5): Quantized curved wake foam composite
+      if (wake_res.x > 0.01) {
+        float wake_q = crush(wake_res.x, max(2.0, ql));
+        albedo = mix(albedo, foam_rgb, clamp(wake_q * 0.90, 0.0, 0.92));
+      }
+
+      // Subtle water surface normal tilt (<= 0.18 slope) from quantized wavelet gradient
+      if (length(wavelet_grad) > 1e-4) {
+        vec2 g_tilt = wavelet_grad * (1.2 * eff_ripple);
+        float g_len = length(g_tilt);
+        if (g_len > 0.18) g_tilt *= (0.18 / g_len);
+        n_w = normalize(vec3(g_tilt, 1.0));
+      }
     }
   } else {
     vec4 sp = sample_splat_at(hit_w);
@@ -2088,16 +3474,102 @@ void main() {
         albedo = clamp(mix(albedo, biome_c2, 0.65) + pebble, 0.0, 1.0);
       }
     }
+    float tread_val = 0.0;
     if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
-      float tread = sample_tread_at(hit_w);
-      if (tread > 0.01) {
+      tread_val = sample_tread_at(hit_w);
+      if (tread_val > 0.01) {
         vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
-        albedo = mix(albedo, tread_col, clamp(tread * 0.72, 0.0, 0.72));
+        albedo = mix(albedo, tread_col, clamp(tread_val * 0.72, 0.0, 0.72));
       }
     }
     float scorch = sample_scorch_at(hit_w);
     if (scorch > 0.01) {
       albedo = mix(albedo, vec3(0.09, 0.08, 0.07), clamp(scorch * 0.85, 0.0, 0.88));
+    }
+
+    // v1.6.5 F3: Interactive pixel-art grass blades & unified air-field deflection (0 B VRAM)
+    if (grass_enhanced && !is_cliff_face && sp.r > 0.35 && sp.b <= 0.35 && scorch <= 0.15) {
+      float flatten = clamp(tread_val * 1.15, 0.0, 1.0);
+      float stand = 1.0 - flatten * 0.85;
+      float blade_h = clamp(grass_blade_height_px, 1.0, 6.0);
+      float gain = clamp(grass_bend_gain, 0.0, 3.0);
+      float active_thr = 1.0 - clamp(grass_density, 0.0, 1.0);
+      float max_bend = blade_h * 0.95 + 0.5;
+      vec2 base_air = eval_air_force_xy(hit_w, u_air_time_sec, 0.0);
+      vec2 up_dir = vec2(-sin_y, -cos_y);
+      vec2 sun_opp = (length(sun_dir_world.xy) > 1e-4) ? -normalize(sun_dir_world.xy) : vec2(-0.7071, 0.7071);
+
+      vec2 tuft_cell = floor(wp_s / 3.0);
+      bool hit_blade = false;
+      bool hit_shadow = false;
+      float best_u = -1.0;
+      float best_var = 0.0;
+      vec2 best_bend = vec2(0.0);
+
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          vec2 nc = tuft_cell + vec2(float(dx), float(dy));
+          float nh = hash21(nc + vec2(3.17, 7.91));
+          if (nh < active_thr) continue;
+          vec2 anchor = nc * 3.0 + vec2(
+            0.5 + floor(hash21(nc + vec2(11.3, 2.7)) * 2.0),
+            0.5 + floor(hash21(nc + vec2(5.1, 13.9)) * 2.0)
+          );
+          float gust_var = 1.0 + 0.18 * u_wind_gust_strength * sin(u_air_time_sec * u_wind_gust_freq * 6.2831853 + nc.x * 0.71 + nc.y * 0.53 + nh * 6.2831853);
+          vec2 air_f = base_air * gust_var;
+          vec2 raw_bend = air_f * (0.28 * gain * stand * (blade_h / 3.0));
+          float blen = length(raw_bend);
+          vec2 bend_px = (blen > max_bend && blen > 1e-4) ? (raw_bend * (max_bend / blen)) : raw_bend;
+
+          float eff_h = max(0.6, blade_h * (0.65 + 0.45 * hash21(nc + vec2(29.1, 1.3))) * stand);
+          float upright_h = eff_h * clamp(1.0 - length(bend_px) / max(1.0, blade_h * 1.45), 0.22, 1.0);
+          vec2 tip_off = up_dir * (upright_h * 0.65) + bend_px;
+          vec2 rel = (wp_s + vec2(0.5)) - anchor;
+
+          vec2 sh_px = floor(anchor + sun_opp * 0.8 + bend_px * 0.25);
+          if (all(equal(wp_s, sh_px))) {
+            hit_shadow = true;
+          }
+
+          float seg_l2 = dot(tip_off, tip_off);
+          float u = (seg_l2 > 1e-4) ? clamp(dot(rel, tip_off) / seg_l2, 0.0, 1.0) : 0.0;
+          vec2 closest = tip_off * u;
+          float d_px = length(rel - closest);
+          if (d_px <= 0.62 && u > best_u) {
+            hit_blade = true;
+            best_u = u;
+            best_var = nh;
+            best_bend = bend_px;
+          }
+        }
+      }
+
+      if (hit_shadow && !hit_blade) {
+        albedo *= mix(0.76, 0.90, flatten);
+      }
+      if (hit_blade) {
+        vec3 g_root = mix(biome_c0, biome_c1, 0.45) * 0.74;
+        vec3 g_mid = mix(biome_c0 * 0.92, biome_c1 * 1.08, 0.55);
+        vec3 g_tip = clamp(mix(biome_c0, biome_c1, 0.50) * 1.28 + vec3(0.03, 0.05, 0.01), 0.0, 1.0);
+        vec3 blade_col = (best_u < 0.5)
+          ? mix(g_root, g_mid, best_u * 2.0)
+          : mix(g_mid, g_tip, (best_u - 0.5) * 2.0);
+        blade_col = clamp(blade_col + (best_var - 0.5) * 0.08, 0.0, 1.0);
+        if (flatten > 0.01) {
+          vec3 crushed_col = mix(blade_col * 0.58, strata_dark_rgb, 0.40);
+          blade_col = mix(blade_col, crushed_col, flatten * 0.85);
+        }
+        albedo = mix(albedo, blade_col, clamp(0.78 + 0.20 * best_u, 0.0, 0.98));
+
+        vec2 g_tilt = best_bend * (0.09 * best_u * stand);
+        float gt_len = length(g_tilt);
+        if (gt_len > 0.14) {
+          g_tilt *= (0.14 / gt_len);
+        }
+        if (gt_len > 1e-4) {
+          n_w = normalize(vec3(g_tilt, 1.0));
+        }
+      }
     }
   }
 
@@ -2184,6 +3656,10 @@ void main() {
     }
   }
 
+  if (water_enhanced && u_water_wipe_x > 0.001 && abs(gl_FragCoord.x - u_water_wipe_x * u_vp.x) <= 0.55) {
+    rgb = vec3(0.94, 0.99, 1.0);
+  }
+
   outColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 `;
@@ -2260,6 +3736,18 @@ export class TrackBEditorGL {
     this._plColInt = new Float32Array(MAX_POINT_LIGHTS * 4);
     this._rgPosRadW = new Float32Array(MAX_TACTICAL_RINGS * 4);
     this._rgColStyle = new Float32Array(MAX_TACTICAL_RINGS * 4);
+    this._wakeTex = null;
+    this._wakeBuf = new Float32Array(MAX_WAKE_TRAIL_LEN * MAX_WAKE_SOURCES * 4);
+    this._wakeSlotMeta = new Float32Array(MAX_WAKE_SOURCES * 4);
+    this._wakeSlotDir = new Float32Array(MAX_WAKE_SOURCES * 4);
+    this._demoPhase = 0.0;
+    this._demoRegion = null;
+    this._rotorPosAltStr = new Float32Array(AIR_MAX_ROTORS * 4);
+    this._rotorRadGePh = new Float32Array(AIR_MAX_ROTORS * 4);
+    this._blastPosAgePow = new Float32Array(AIR_MAX_BLASTS * 4);
+    this._blastSpdWidDec = new Float32Array(AIR_MAX_BLASTS * 4);
+    this._rotorDemoPhase = 0.0;
+    this._rotorDemoAnchor = null;
 
     this._drag = null;
     this._hoverWorld = null;
@@ -2346,6 +3834,14 @@ export class TrackBEditorGL {
       "sun_dir_world", "shadow_strength", "shading_bands", "hue_shift_strength", "time_sec", "animate_water",
       "use_height_pyramid", "pyr_l1_dims", "pyr_l2_dims",
       "fow_enabled", "tread_enabled",
+      "water_enhanced", "water_layers_mask", "water_quantize_levels",
+      "caustics_strength", "ripple_strength", "shore_foam_rings",
+      "bed_refraction_strength", "water_wave_amp", "u_water_wipe_x",
+      "u_wake_slot_count", "u_wake_slot_meta", "u_wake_slot_dir", "u_wake_trail_tex",
+      "grass_enhanced", "grass_density", "grass_blade_height_px", "grass_bend_gain",
+      "u_air_time_sec", "u_wind_vec_xy", "u_wind_gust_strength", "u_wind_gust_freq",
+      "u_rotor_count", "u_rotor_pos_alt_str", "u_rotor_rad_ge_ph",
+      "u_blast_count", "u_blast_pos_age_pow", "u_blast_spd_wid_dec",
       "u_point_light_count", "u_point_light_pos_rad", "u_point_light_col_int",
       "u_ring_count", "u_ring_pos_rad_w", "u_ring_col_style",
       "biome_c0", "biome_c1", "biome_c2", "biome_c3",
@@ -2369,6 +3865,12 @@ export class TrackBEditorGL {
     });
 
     this._uploadPlaceholderTextures();
+    // Unit 7 stays aliased to existing dummy/pyr_l2 texture until active wake sources > 0
+    this._wakeTex = null;
+    this.state._wakeTextureAllocated = false;
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this.textures.pyr_l2);
+    gl.uniform1i(this.uniforms.u_wake_trail_tex, 7);
     if (this.state.loaded) {
       this.uploadAllTextures();
     }
@@ -2453,12 +3955,213 @@ export class TrackBEditorGL {
 
   async loadVsmap(mapData, sourcePath = "") {
     const res = await this.state.loadVsmap(mapData, sourcePath);
+    this._demoRegion = null;
+    this._demoPhase = 0.0;
+    this._rotorDemoAnchor = null;
+    this._rotorDemoPhase = 0.0;
+    this.clearWaterWakes(true);
     this.uploadAllTextures();
     this._syncSize();
+    if (this.state.demoWakeEnabled) {
+      this._demoRegion = this.state.findLargestWaterRegion();
+    }
+    if (this.state.rotorDemoEnabled) {
+      this._rotorDemoAnchor = this.state.findGrassyLandAnchor();
+      this._stepDemoRotor(0.0);
+    }
     this.requestRender();
     this.callbacks.onStateChange?.("map_loaded", res);
     this.callbacks.onCameraChange?.(this.getCamera());
     return res;
+  }
+
+  _syncWakeTexture() {
+    const st = this.state;
+    const ranked = st.getRankedWakeSources(MAX_WAKE_SOURCES, 2);
+    this._wakeSlotMeta.fill(0);
+    this._wakeSlotDir.fill(0);
+    if (ranked.length === 0) {
+      return 0;
+    }
+
+    const budget = clampInt(st.wakeTrailBudget, 20, MAX_WAKE_TRAIL_LEN);
+    this._wakeBuf.fill(0);
+    for (let s = 0; s < ranked.length; s++) {
+      const src = ranked[s];
+      const hx = src.worldXY[0];
+      const hy = src.worldXY[1];
+      const cnt = Math.min(budget, src.trail.length);
+      this._wakeSlotMeta[s * 4 + 0] = hx;
+      this._wakeSlotMeta[s * 4 + 1] = hy;
+      this._wakeSlotMeta[s * 4 + 2] = src.halfLen;
+      this._wakeSlotMeta[s * 4 + 3] = src.halfW;
+      this._wakeSlotDir[s * 4 + 0] = src.dirXY[0];
+      this._wakeSlotDir[s * 4 + 1] = src.dirXY[1];
+      this._wakeSlotDir[s * 4 + 2] = src.fade;
+      this._wakeSlotDir[s * 4 + 3] = cnt;
+      const rowOff = s * MAX_WAKE_TRAIL_LEN * 4;
+      for (let k = 0; k < cnt; k++) {
+        const pt = src.trail[k];
+        const o = rowOff + k * 4;
+        this._wakeBuf[o + 0] = pt.x - hx;
+        this._wakeBuf[o + 1] = pt.y - hy;
+        this._wakeBuf[o + 2] = pt.age;
+        this._wakeBuf[o + 3] = pt.intensity;
+      }
+    }
+
+    const gl = this.gl;
+    if (gl && !this._contextLost) {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.activeTexture(gl.TEXTURE7);
+      if (!this._wakeTex) {
+        const tex = gl.createTexture();
+        configureNearestTexture(gl, tex);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA16F,
+          MAX_WAKE_TRAIL_LEN,
+          MAX_WAKE_SOURCES,
+          0,
+          gl.RGBA,
+          gl.FLOAT,
+          this._wakeBuf
+        );
+        this._wakeTex = tex;
+        st._wakeTextureAllocated = true;
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, this._wakeTex);
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          0,
+          MAX_WAKE_TRAIL_LEN,
+          MAX_WAKE_SOURCES,
+          gl.RGBA,
+          gl.FLOAT,
+          this._wakeBuf
+        );
+      }
+    }
+    return ranked.length;
+  }
+
+  registerWaterWakeSource(id, worldXY, dirXY = [1, 0], speed = 0, halfLen = 8, halfW = 4, reserved = false) {
+    const ok = this.state.registerWaterWakeSource(id, worldXY, dirXY, speed, halfLen, halfW, reserved);
+    if (ok) {
+      this._syncWakeTexture();
+      this.requestRender();
+    }
+    return ok;
+  }
+
+  unregisterWaterWakeSource(id) {
+    const ok = this.state.unregisterWaterWakeSource(id);
+    if (ok) {
+      this._syncWakeTexture();
+      this.requestRender();
+    }
+    return ok;
+  }
+
+  stepWaterWakes(dt) {
+    const res = this.state.stepWaterWakes(dt);
+    this._syncWakeTexture();
+    this.requestRender();
+    return res;
+  }
+
+  clearWaterWakes(freeGpu = true) {
+    this.state.clearWaterWakes(freeGpu);
+    if (freeGpu && this._wakeTex) {
+      const gl = this.gl;
+      if (gl && !this._contextLost) {
+        gl.activeTexture(gl.TEXTURE7);
+        gl.bindTexture(gl.TEXTURE_2D, this.textures.pyr_l2 || null);
+        gl.deleteTexture(this._wakeTex);
+      }
+      this._wakeTex = null;
+      this.state._wakeTextureAllocated = false;
+    }
+    this._wakeSlotMeta.fill(0);
+    this._wakeSlotDir.fill(0);
+    this.requestRender();
+  }
+
+  setDemoWakeEnabled(enabled) {
+    const next = Boolean(enabled);
+    this.state.demoWakeEnabled = next;
+    if (next) {
+      this._demoRegion = this.state.loaded ? this.state.findLargestWaterRegion() : null;
+      this._demoPhase = 0.0;
+    } else {
+      this.state.unregisterWaterWakeSource(DEMO_WAKE_SOURCE_ID);
+      if (this.state.getActiveWakeCount() <= 1 && this.state._wakeSources.has(DEMO_WAKE_SOURCE_ID)) {
+        this.clearWaterWakes(true);
+      }
+    }
+    this.requestRender();
+  }
+
+  _stepDemoWake(dt) {
+    const st = this.state;
+    if (!st.loaded || !st.demoWakeEnabled) return;
+    if (!this._demoRegion) {
+      this._demoRegion = st.findLargestWaterRegion();
+    }
+    const reg = this._demoRegion;
+    const omega = 0.95;
+    this._demoPhase += dt * omega;
+    const u = this._demoPhase;
+    const rx = reg.radius;
+    const ry = reg.radius * 0.58;
+    let x = reg.x + Math.sin(u) * rx;
+    let y = reg.y + Math.sin(u * 2.0) * ry;
+    let vx = Math.cos(u) * rx * omega;
+    let vy = Math.cos(u * 2.0) * 2.0 * ry * omega;
+    if (reg.found && !st.isFlooded(x, y)) {
+      const altR = Math.max(6.0, rx * 0.45);
+      x = reg.x + Math.cos(u) * altR;
+      y = reg.y + Math.sin(u) * altR;
+      vx = -Math.sin(u) * altR * omega;
+      vy = Math.cos(u) * altR * omega;
+    }
+    const spd = dt > 1e-5 ? Math.max(12.0, Math.hypot(vx, vy)) : 18.0;
+    st.registerWaterWakeSource(DEMO_WAKE_SOURCE_ID, [x, y], [vx, vy], spd, 10.0, 5.0, true);
+  }
+
+  setRotorDemoEnabled(enabled) {
+    const next = Boolean(enabled);
+    this.state.rotorDemoEnabled = next;
+    if (next) {
+      this._rotorDemoAnchor = this.state.loaded ? this.state.findGrassyLandAnchor() : null;
+      this._rotorDemoPhase = 0.0;
+      if (this.state.loaded) {
+        this._stepDemoRotor(0.0);
+      }
+    } else {
+      this.state.unregisterRotorDownwashSource(DEMO_ROTOR_SOURCE_ID);
+    }
+    this.requestRender();
+  }
+
+  _stepDemoRotor(dt) {
+    const st = this.state;
+    if (!st.loaded || !st.rotorDemoEnabled) return;
+    if (!this._rotorDemoAnchor) {
+      this._rotorDemoAnchor = st.findGrassyLandAnchor();
+    }
+    const anc = this._rotorDemoAnchor;
+    this._rotorDemoPhase += dt * 0.72;
+    const u = this._rotorDemoPhase;
+    const rOrbit = anc.radius;
+    const x = anc.x + Math.cos(u) * rOrbit;
+    const y = anc.y + Math.sin(u) * rOrbit * 0.72;
+    const alt = 12.0 + Math.sin(u * 1.9) * 2.0; // alt in [10..14] vox
+    st.registerRotorDownwashSource(DEMO_ROTOR_SOURCE_ID, [x, y], alt, 4.2, 42.0, 28.0);
   }
 
   async exportVsmap() {
@@ -2594,9 +4297,25 @@ export class TrackBEditorGL {
     }
     const dt = this._lastTimeMs > 0 ? Math.min(0.1, (ts - this._lastTimeMs) / 1000.0) : 0.0;
     this._lastTimeMs = ts;
-    const animate = this.state.loaded && this.state.animateWater;
+    const windLen = Math.hypot(this.state.windVecXY[0], this.state.windVecXY[1]);
+    const hasAirForce = this.state._rotorSources.size > 0 || this.state._blastRings.length > 0;
+    const animateAir = this.state.rotorDemoEnabled || (this.state.grassEnhanced && (windLen > 1e-4 || hasAirForce)) || this.state._blastRings.length > 0;
+    const hasWakes = this.state.demoWakeEnabled || this.state.getActiveWakeCount() > 0;
+    const animate = this.state.loaded && (this.state.animateWater || hasWakes || animateAir);
     if (animate) {
       this._timeSec += dt;
+      if (this.state.demoWakeEnabled && dt > 0) {
+        this._stepDemoWake(dt);
+      }
+      if (hasWakes && dt > 0) {
+        this.state.stepWaterWakes(dt);
+      }
+      if (this.state.rotorDemoEnabled && dt > 0) {
+        this._stepDemoRotor(dt);
+      }
+      if (animateAir && dt > 0) {
+        this.state.stepAirField(dt);
+      }
       this._needsRender = true;
     }
     if (this._needsRender) {
@@ -2654,6 +4373,72 @@ export class TrackBEditorGL {
 
     gl.uniform1i(u.fow_enabled, st.fowEnabled ? 1 : 0);
     gl.uniform1i(u.tread_enabled, st.treadEnabled ? 1 : 0);
+
+    gl.uniform1i(u.water_enhanced, st.waterEnhanced ? 1 : 0);
+    gl.uniform1i(u.water_layers_mask, clampInt(st.waterLayersMask, 0, 63));
+    gl.uniform1f(u.water_quantize_levels, clamp(st.waterQuantizeLevels, 0.0, 16.0));
+    gl.uniform1f(u.caustics_strength, clamp(st.causticsStrength, 0.0, 1.0));
+    gl.uniform1f(u.ripple_strength, clamp(st.rippleStrength, 0.0, 1.0));
+    gl.uniform1f(u.shore_foam_rings, clamp(st.shoreFoamRings, 0.0, 6.0));
+    gl.uniform1f(u.bed_refraction_strength, clamp(st.bedRefractionStrength, 0.0, 1.0));
+    gl.uniform1f(u.water_wave_amp, clamp(st.waterWaveAmp, 0.0, 3.0));
+    gl.uniform1f(u.u_water_wipe_x, clamp(st.waterWipeX, 0.0, 1.0));
+
+    const wakeSlotCount = this._syncWakeTexture();
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this._wakeTex || this.textures.pyr_l2);
+    gl.uniform1i(u.u_wake_trail_tex, 7);
+    gl.uniform1i(u.u_wake_slot_count, wakeSlotCount);
+    gl.uniform4fv(u.u_wake_slot_meta, this._wakeSlotMeta);
+    gl.uniform4fv(u.u_wake_slot_dir, this._wakeSlotDir);
+
+    // v1.6.5 F3: Zero-VRAM unified air force field & interactive pixel grass uniforms
+    gl.uniform1i(u.grass_enhanced, st.grassEnhanced ? 1 : 0);
+    gl.uniform1f(u.grass_density, clamp(st.grassDensity, 0.0, 1.0));
+    gl.uniform1f(u.grass_blade_height_px, clamp(st.grassBladeHeightPx, 1.0, 6.0));
+    gl.uniform1f(u.grass_bend_gain, clamp(st.grassBendGain, 0.0, 3.0));
+    gl.uniform1f(u.u_air_time_sec, isFiniteNum(st.airTimeSec) ? st.airTimeSec : 0.0);
+    const windX = Array.isArray(st.windVecXY) && isFiniteNum(st.windVecXY[0]) ? clamp(st.windVecXY[0], -12.0, 12.0) : 0.0;
+    const windY = Array.isArray(st.windVecXY) && isFiniteNum(st.windVecXY[1]) ? clamp(st.windVecXY[1], -12.0, 12.0) : 0.0;
+    gl.uniform2f(u.u_wind_vec_xy, windX, windY);
+    gl.uniform1f(u.u_wind_gust_strength, clamp(st.windGustStrength, 0.0, 3.0));
+    gl.uniform1f(u.u_wind_gust_freq, clamp(st.windGustFreq, 0.05, 4.0));
+
+    const rankedRotors = st.getRankedRotorSources();
+    this._rotorPosAltStr.fill(0);
+    this._rotorRadGePh.fill(0);
+    for (let i = 0; i < rankedRotors.length; i++) {
+      const r = rankedRotors[i];
+      this._rotorPosAltStr[i * 4 + 0] = r.worldXY[0];
+      this._rotorPosAltStr[i * 4 + 1] = r.worldXY[1];
+      this._rotorPosAltStr[i * 4 + 2] = r.altVox;
+      this._rotorPosAltStr[i * 4 + 3] = r.strength;
+      this._rotorRadGePh[i * 4 + 0] = r.radiusVox;
+      this._rotorRadGePh[i * 4 + 1] = r.geHeightVox;
+      this._rotorRadGePh[i * 4 + 2] = r.phaseOff;
+      this._rotorRadGePh[i * 4 + 3] = 0.0;
+    }
+    gl.uniform1i(u.u_rotor_count, rankedRotors.length);
+    gl.uniform4fv(u.u_rotor_pos_alt_str, this._rotorPosAltStr);
+    gl.uniform4fv(u.u_rotor_rad_ge_ph, this._rotorRadGePh);
+
+    const blastCount = Math.min(st._blastRings.length, AIR_MAX_BLASTS);
+    this._blastPosAgePow.fill(0);
+    this._blastSpdWidDec.fill(0);
+    for (let i = 0; i < blastCount; i++) {
+      const b = st._blastRings[i];
+      this._blastPosAgePow[i * 4 + 0] = b.worldXY[0];
+      this._blastPosAgePow[i * 4 + 1] = b.worldXY[1];
+      this._blastPosAgePow[i * 4 + 2] = b.ageSec;
+      this._blastPosAgePow[i * 4 + 3] = b.power;
+      this._blastSpdWidDec[i * 4 + 0] = b.speedVoxS;
+      this._blastSpdWidDec[i * 4 + 1] = b.ringWidthVox;
+      this._blastSpdWidDec[i * 4 + 2] = b.decayRate;
+      this._blastSpdWidDec[i * 4 + 3] = 0.0;
+    }
+    gl.uniform1i(u.u_blast_count, blastCount);
+    gl.uniform4fv(u.u_blast_pos_age_pow, this._blastPosAgePow);
+    gl.uniform4fv(u.u_blast_spd_wid_dec, this._blastSpdWidDec);
 
     const plCount = Math.min(st.pointLights.length, MAX_POINT_LIGHTS);
     this._plPosRad.fill(0);
@@ -2835,6 +4620,15 @@ export class TrackBEditorGL {
       targetHeight: this._drag?.flattenTarget
     });
     if (!res.changed) return;
+    if (st.tool === "crater") {
+      st.triggerBlastShockwave(
+        [wx, wy],
+        Math.max(1.5, st.brushRadius * 0.22),
+        95.0,
+        Math.max(8.0, st.brushRadius * 0.65),
+        1.65
+      );
+    }
     const gl = this.gl;
     if (gl && !this._contextLost) {
       if (st.tool === "road" || res.splatDirty) {
@@ -3131,6 +4925,9 @@ export class TrackBEditorGL {
     }
     const gl = this.gl;
     if (gl && !this._contextLost) {
+      if (this._wakeTex) {
+        gl.deleteTexture(this._wakeTex);
+      }
       for (const tex of Object.values(this.textures)) {
         if (tex) gl.deleteTexture(tex);
       }
@@ -3138,6 +4935,12 @@ export class TrackBEditorGL {
       if (this.vao) gl.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
     }
+    this._wakeTex = null;
+    this.state._wakeTextureAllocated = false;
+    this.state.clearWaterWakes(true);
+    this.state.unregisterRotorDownwashSource(DEMO_ROTOR_SOURCE_ID);
+    this.state.rotorDemoEnabled = false;
+    this.state.clearAirField();
     this.textures = {};
     this.gl = null;
     this.program = null;

@@ -88,6 +88,9 @@ enum RenderMode {
 			var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
 			if fast_sh_mat != null:
 				fast_sh_mat.set_shader_parameter("unit_world_scale", uws)
+			var fast_refl_mat: ShaderMaterial = p.get("fast_reflection_material", null)
+			if fast_refl_mat != null:
+				fast_refl_mat.set_shader_parameter("unit_world_scale", uws)
 		_mark_dirty()
 
 @export_range(0.25, 3.0, 0.05) var z_scale: float = 1.0:
@@ -381,6 +384,9 @@ enum RenderMode {
 			var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
 			if fast_sh_mat != null:
 				fast_sh_mat.set_shader_parameter("fow_visible_in_explored", fow_visible_in_explored)
+			var fast_refl_mat: ShaderMaterial = p.get("fast_reflection_material", null)
+			if fast_refl_mat != null:
+				fast_refl_mat.set_shader_parameter("fow_visible_in_explored", fow_visible_in_explored)
 
 @export var enable_muzzle_flash_fx: bool = true
 @export var enable_dust_fx: bool = true
@@ -486,6 +492,102 @@ enum RenderMode {
 		_update_part_shader_uniforms()
 		_mark_dirty()
 
+@export_group("Water Buoyancy & Reflection")
+@export var buoyancy_enabled: bool = false:
+	set(value):
+		if buoyancy_enabled == value:
+			return
+		buoyancy_enabled = value
+		if not buoyancy_enabled:
+			_buoyancy_heave_z = 0.0
+			if _buoyancy_body != null:
+				_buoyancy_body.reset()
+		_sync_process()
+
+@export_range(0.5, 64.0, 0.5) var buoyancy_radius: float = 8.0
+@export_range(0.0, 4.0, 0.05) var buoyancy_tilt: float = 1.0
+@export_range(0.1, 30.0, 0.5) var buoyancy_ease: float = 6.0
+@export_range(0.0, 2.0, 0.05) var buoyancy_bank_gain: float = 0.25
+@export_range(0.0, 2.0, 0.02) var buoyancy_bow_rise_gain: float = 0.12
+@export_range(0.0, 3.0, 0.05) var buoyancy_wave_amp: float = 0.45
+
+@export var water_reflection_enabled: bool = false:
+	set(value):
+		if water_reflection_enabled == value:
+			return
+		water_reflection_enabled = value
+		if water_reflection_enabled:
+			_has_pose_sig = false
+			_update_part_shader_uniforms()
+		else:
+			_has_active_reflection = false
+			_hide_unused_reflection_rids(0)
+			if _reflection_root_rid.is_valid():
+				RenderingServer.canvas_item_set_visible(_reflection_root_rid, false)
+			if _reflection_group != null and is_instance_valid(_reflection_group):
+				_reflection_group.visible = false
+		_mark_dirty()
+
+@export_range(0.0, 1.0, 0.01) var water_reflection_alpha: float = 0.48:
+	set(value):
+		if not is_finite(value):
+			value = 0.48
+		var nv: float = clampf(value, 0.0, 1.0)
+		if absf(water_reflection_alpha - nv) <= 1e-5:
+			return
+		var crossed_zero: bool = (water_reflection_alpha <= 0.001) != (nv <= 0.001)
+		water_reflection_alpha = nv
+		if _reflection_group != null and is_instance_valid(_reflection_group):
+			_reflection_group.self_modulate = Color(1.0, 1.0, 1.0, water_reflection_alpha)
+		if water_reflection_enabled and crossed_zero:
+			_has_pose_sig = false
+			_mark_dirty()
+
+@export_range(0.0, 8.0, 0.1) var water_reflection_ripple_px: float = 1.8:
+	set(value):
+		if not is_finite(value):
+			value = 1.8
+		var nv: float = clampf(value, 0.0, 8.0)
+		if absf(water_reflection_ripple_px - nv) <= 1e-5:
+			return
+		water_reflection_ripple_px = nv
+		if water_reflection_enabled:
+			_update_part_shader_uniforms()
+			_mark_dirty()
+
+@export var water_level_z: float = 0.0:
+	set(value):
+		if not is_finite(value):
+			value = 0.0
+		if absf(water_level_z - value) <= 1e-5:
+			return
+		water_level_z = value
+		if water_reflection_enabled:
+			_update_part_shader_uniforms()
+			_mark_dirty()
+
+@export_range(0.0, 0.85, 0.02) var water_hull_occlude_strength: float = 0.40:
+	set(value):
+		if not is_finite(value):
+			value = 0.40
+		var nv: float = clampf(value, 0.0, 0.85)
+		if absf(water_hull_occlude_strength - nv) <= 1e-5:
+			return
+		water_hull_occlude_strength = nv
+		if water_reflection_enabled:
+			_update_part_shader_uniforms()
+			_mark_dirty()
+
+@export_group("Flexible Prop & Rotorcraft (v1.6.5)")
+@export var flexible_prop_enabled: bool = false
+@export_range(1.0, 200.0, 1.0) var flexible_stiffness: float = 32.0
+@export_range(0.1, 40.0, 0.5) var flexible_damping: float = 6.5
+@export_range(0.0, 48.0, 0.5) var flexible_max_bend_px: float = 10.0
+@export_range(0.0, 6.0, 0.05) var flexible_force_gain: float = 1.0
+@export var rotorcraft_enabled: bool = false
+
+@export_group("")
+
 
 class SpringVec3:
 	var pos: Vector3 = Vector3.ZERO
@@ -517,6 +619,388 @@ class SpringVec3:
 
 	func is_settled(eps: float = 1e-4) -> bool:
 		return pos.distance_to(target) <= eps and vel.length() <= eps
+
+
+class BuoyancyBody2D:
+	var heave_z: float = 0.0
+	var pitch_rad: float = 0.0
+	var roll_rad: float = 0.0
+
+	var radius: float = 8.0
+	var tilt_gain: float = 1.0
+	var ease_rate: float = 6.0
+	var bank_gain: float = 0.25
+	var bow_rise_gain: float = 0.12
+	var max_tilt_rad: float = 0.55
+
+	func reset() -> void:
+		heave_z = 0.0
+		pitch_rad = 0.0
+		roll_rad = 0.0
+
+	func step(
+		world_xy: Vector2,
+		heading_rad: float,
+		dt: float,
+		wave_sampler: Callable,
+		forward_speed_norm: float = 0.0,
+		yaw_rate_rad: float = 0.0,
+		base_water_z: float = 0.0
+	) -> Dictionary:
+		var safe_xy := Vector2(
+			world_xy.x if is_finite(world_xy.x) else 0.0,
+			world_xy.y if is_finite(world_xy.y) else 0.0
+		)
+		var safe_heading: float = heading_rad if is_finite(heading_rad) else 0.0
+		var safe_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+		var safe_spd: float = forward_speed_norm if is_finite(forward_speed_norm) else 0.0
+		var safe_yaw_rate: float = yaw_rate_rad if is_finite(yaw_rate_rad) else 0.0
+		var safe_base: float = base_water_z if is_finite(base_water_z) else 0.0
+		var r: float = maxf(0.5, radius if is_finite(radius) else 8.0)
+		var tg: float = tilt_gain if is_finite(tilt_gain) else 1.0
+		var er: float = maxf(0.1, ease_rate if is_finite(ease_rate) else 6.0)
+		var bg: float = bank_gain if is_finite(bank_gain) else 0.25
+		var brg: float = bow_rise_gain if is_finite(bow_rise_gain) else 0.12
+		var mt: float = maxf(0.0, max_tilt_rad if is_finite(max_tilt_rad) else 0.55)
+
+		var fwd := Vector2(cos(safe_heading), sin(safe_heading))
+		var rgt := Vector2(-fwd.y, fwd.x)
+
+		var h_bow: float = safe_base
+		var h_rear: float = safe_base
+		var h_rgt: float = safe_base
+		var h_lft: float = safe_base
+		if wave_sampler.is_valid():
+			var vb: Variant = wave_sampler.call(safe_xy + fwd * r)
+			var vr: Variant = wave_sampler.call(safe_xy - fwd * r)
+			var vrg: Variant = wave_sampler.call(safe_xy + rgt * r)
+			var vl: Variant = wave_sampler.call(safe_xy - rgt * r)
+			if (vb is int or vb is float) and is_finite(float(vb)):
+				h_bow = float(vb)
+			if (vr is int or vr is float) and is_finite(float(vr)):
+				h_rear = float(vr)
+			if (vrg is int or vrg is float) and is_finite(float(vrg)):
+				h_rgt = float(vrg)
+			if (vl is int or vl is float) and is_finite(float(vl)):
+				h_lft = float(vl)
+
+		var target_heave: float = 0.25 * (h_bow + h_rear + h_rgt + h_lft) - safe_base
+		var target_pitch: float = atan2(h_bow - h_rear, 2.0 * r) * tg + clampf(safe_spd, -1.0, 1.0) * brg
+		var target_roll: float = atan2(h_lft - h_rgt, 2.0 * r) * tg + clampf(safe_yaw_rate * safe_spd, -2.0, 2.0) * bg
+		var tv := Vector2(target_pitch, target_roll).limit_length(mt)
+
+		if not is_finite(heave_z):
+			heave_z = 0.0
+		if not is_finite(pitch_rad):
+			pitch_rad = 0.0
+		if not is_finite(roll_rad):
+			roll_rad = 0.0
+
+		var k: float = 1.0 - exp(-er * safe_dt)
+		heave_z = lerpf(heave_z, target_heave, k)
+		pitch_rad = lerpf(pitch_rad, tv.x, k)
+		roll_rad = lerpf(roll_rad, tv.y, k)
+		return {
+			"heave_z": heave_z,
+			"pitch_rad": pitch_rad,
+			"roll_rad": roll_rad,
+			"target_heave_z": target_heave,
+			"target_pitch_rad": tv.x,
+			"target_roll_rad": tv.y,
+		}
+
+
+## Flexible 2D prop spring-damper with perpendicular flutter.
+## Adapted from danielwh2/ply2d (MIT License).
+class FlexiblePropBody2D:
+	var bend_xy: Vector2 = Vector2.ZERO
+	var vel_xy: Vector2 = Vector2.ZERO
+	var flutter_time: float = 0.0
+
+	var stiffness: float = 32.0
+	var damping: float = 6.5
+	var max_bend_px: float = 10.0
+	var force_gain: float = 1.0
+	var flutter_gain: float = 0.18
+
+	func reset() -> void:
+		bend_xy = Vector2.ZERO
+		vel_xy = Vector2.ZERO
+		flutter_time = 0.0
+
+	func step(force_xy: Vector2, dt: float) -> Dictionary:
+		var safe_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+		var safe_fx: float = force_xy.x if is_finite(force_xy.x) else 0.0
+		var safe_fy: float = force_xy.y if is_finite(force_xy.y) else 0.0
+		var k: float = maxf(0.0, stiffness if is_finite(stiffness) else 32.0)
+		var c: float = maxf(0.0, damping if is_finite(damping) else 6.5)
+		var max_b: float = maxf(0.0, max_bend_px if is_finite(max_bend_px) else 10.0)
+		var fg: float = force_gain if is_finite(force_gain) else 1.0
+		var flg: float = flutter_gain if is_finite(flutter_gain) else 0.18
+
+		if not is_finite(bend_xy.x) or not is_finite(bend_xy.y):
+			bend_xy = Vector2.ZERO
+		if not is_finite(vel_xy.x) or not is_finite(vel_xy.y):
+			vel_xy = Vector2.ZERO
+		if not is_finite(flutter_time):
+			flutter_time = 0.0
+
+		var eff_f := Vector2(safe_fx, safe_fy) * fg
+		var f_len: float = eff_f.length()
+		var perp := Vector2(-eff_f.y / f_len, eff_f.x / f_len) if f_len > 1e-4 else Vector2.ZERO
+
+		if safe_dt > 0.0:
+			var h_max: float = 0.02
+			if k > 100.0:
+				h_max = minf(h_max, 0.5 / sqrt(k))
+			if c > 25.0:
+				h_max = minf(h_max, 0.5 / c)
+			var steps: int = clampi(int(ceilf(safe_dt / h_max)), 1, 64)
+			var h: float = safe_dt / float(steps)
+			for _i in range(steps):
+				flutter_time += h
+				var flut: float = sin(flutter_time * 17.3) * flg * f_len
+				var target_xy: Vector2 = eff_f + perp * flut
+				var acc: Vector2 = (target_xy - bend_xy) * k - vel_xy * c
+				vel_xy += acc * h
+				bend_xy += vel_xy * h
+				var b_len: float = bend_xy.length()
+				if max_b <= 0.0:
+					bend_xy = Vector2.ZERO
+					vel_xy = Vector2.ZERO
+				elif b_len > max_b:
+					var n: Vector2 = bend_xy / b_len
+					bend_xy = n * max_b
+					var vr: float = vel_xy.dot(n)
+					if vr > 0.0:
+						vel_xy -= n * vr
+		elif bend_xy.length() > max_b:
+			bend_xy = bend_xy.limit_length(max_b)
+
+		var ratio: float = bend_xy.length() / maxf(1.0, max_b)
+		var squash_z: float = clampf(1.0 - 0.16 * (ratio * ratio), 0.72, 1.0)
+		return {
+			"bend_xy": bend_xy,
+			"vel_xy": vel_xy,
+			"squash_z": squash_z,
+		}
+
+
+## Coupled hover/cruise rotorcraft body with ground-level skid lock & kinematics audit.
+## Adapted from danielwh2/ply2d (MIT License).
+class RotorcraftBody2D:
+	var pos_xy: Vector2 = Vector2.ZERO
+	var vel_xy: Vector2 = Vector2.ZERO
+	var alt_vox: float = 0.0
+	var vel_z: float = 0.0
+	var heading_rad: float = 0.0
+	var pitch_rad: float = 0.0
+	var roll_rad: float = 0.0
+	var rotor_spin_rad: float = 0.0
+	var air_k: float = 0.0
+
+	var max_speed: float = 75.0
+	var accel_gain: float = 4.5
+	var drag: float = 2.6
+	var pitch_gain: float = 0.008
+	var roll_gain: float = 0.010
+	var max_tilt_rad: float = 0.38
+	var alt_ease: float = 3.5
+	var tilt_ease: float = 8.0
+	var downwash_strength: float = 3.2
+	var downwash_radius_vox: float = 42.0
+	var ge_height_vox: float = 28.0
+
+	func reset(p_pos_xy: Vector2 = Vector2.ZERO, p_alt_vox: float = 0.0, p_heading_rad: float = 0.0) -> void:
+		pos_xy = Vector2(p_pos_xy.x if is_finite(p_pos_xy.x) else 0.0, p_pos_xy.y if is_finite(p_pos_xy.y) else 0.0)
+		vel_xy = Vector2.ZERO
+		alt_vox = maxf(0.0, p_alt_vox if is_finite(p_alt_vox) else 0.0)
+		vel_z = 0.0
+		heading_rad = p_heading_rad if is_finite(p_heading_rad) else 0.0
+		pitch_rad = 0.0
+		roll_rad = 0.0
+		rotor_spin_rad = 0.0
+		air_k = clampf(alt_vox / 4.0, 0.0, 1.0)
+
+	func step(target_vel_xy: Vector2, target_alt_vox: float, dt: float) -> Dictionary:
+		var safe_dt: float = clampf(dt if is_finite(dt) else 0.0, 0.0, 0.25)
+		var safe_ms: float = maxf(0.0, max_speed if is_finite(max_speed) else 75.0)
+		var safe_ag: float = maxf(0.1, accel_gain if is_finite(accel_gain) else 4.5)
+		var safe_drag: float = maxf(0.1, drag if is_finite(drag) else 2.6)
+		var safe_pg: float = pitch_gain if is_finite(pitch_gain) else 0.008
+		var safe_rg: float = roll_gain if is_finite(roll_gain) else 0.010
+		var safe_mt: float = maxf(0.0, max_tilt_rad if is_finite(max_tilt_rad) else 0.38)
+		var safe_ae: float = maxf(0.1, alt_ease if is_finite(alt_ease) else 3.5)
+		var safe_te: float = maxf(0.1, tilt_ease if is_finite(tilt_ease) else 8.0)
+
+		if not is_finite(pos_xy.x) or not is_finite(pos_xy.y):
+			pos_xy = Vector2.ZERO
+		if not is_finite(vel_xy.x) or not is_finite(vel_xy.y):
+			vel_xy = Vector2.ZERO
+		if not is_finite(alt_vox):
+			alt_vox = 0.0
+		if not is_finite(heading_rad):
+			heading_rad = 0.0
+		if not is_finite(pitch_rad):
+			pitch_rad = 0.0
+		if not is_finite(roll_rad):
+			roll_rad = 0.0
+		if not is_finite(rotor_spin_rad):
+			rotor_spin_rad = 0.0
+
+		var safe_tv := Vector2(
+			target_vel_xy.x if is_finite(target_vel_xy.x) else 0.0,
+			target_vel_xy.y if is_finite(target_vel_xy.y) else 0.0
+		).limit_length(safe_ms)
+		var safe_ta: float = maxf(0.0, target_alt_vox if is_finite(target_alt_vox) else 0.0)
+
+		var prev_vel: Vector2 = vel_xy
+		var prev_alt: float = alt_vox
+		var accel_xy: Vector2 = Vector2.ZERO
+
+		if safe_dt > 0.0:
+			var v_rate: float = safe_ag if safe_tv.length_squared() > 1e-4 else safe_drag
+			var k_v: float = 1.0 - exp(-v_rate * safe_dt)
+			vel_xy = vel_xy.lerp(safe_tv, k_v).limit_length(safe_ms)
+			accel_xy = (vel_xy - prev_vel) / safe_dt
+			pos_xy += vel_xy * safe_dt
+
+			var k_a: float = 1.0 - exp(-safe_ae * safe_dt)
+			alt_vox = maxf(0.0, lerpf(alt_vox, safe_ta, k_a))
+			if safe_ta <= 1e-4 and alt_vox < 1e-3:
+				alt_vox = 0.0
+			vel_z = (alt_vox - prev_alt) / safe_dt
+		else:
+			vel_z = 0.0
+
+		air_k = clampf(alt_vox / 4.0, 0.0, 1.0)
+		var spd: float = vel_xy.length()
+		if safe_dt > 0.0 and spd > 2.0:
+			var desired_h: float = atan2(vel_xy.y, vel_xy.x)
+			var k_h: float = 1.0 - exp(-5.0 * safe_dt)
+			heading_rad = wrapf(lerp_angle(heading_rad, desired_h, k_h), -PI, PI)
+
+		var fwd := Vector2(cos(heading_rad), sin(heading_rad))
+		var rgt := Vector2(-fwd.y, fwd.x)
+		var a_fwd: float = accel_xy.dot(fwd)
+		var a_rgt: float = accel_xy.dot(rgt)
+		var tgt_tilt := Vector2(-a_fwd * safe_pg * air_k, a_rgt * safe_rg * air_k).limit_length(safe_mt)
+
+		if safe_dt > 0.0:
+			var k_t: float = 1.0 - exp(-safe_te * safe_dt)
+			pitch_rad = lerpf(pitch_rad, tgt_tilt.x, k_t)
+			roll_rad = lerpf(roll_rad, tgt_tilt.y, k_t)
+			rotor_spin_rad = wrapf(rotor_spin_rad + (18.0 + 14.0 * air_k) * safe_dt, 0.0, TAU)
+
+		var alt_tilt_cap: float = safe_mt * clampf(alt_vox, 0.0, 1.0)
+		var cur_tilt := Vector2(pitch_rad, roll_rad).limit_length(alt_tilt_cap)
+		pitch_rad = cur_tilt.x
+		roll_rad = cur_tilt.y
+
+		return {
+			"pos_xy": pos_xy,
+			"vel_xy": vel_xy,
+			"alt_vox": alt_vox,
+			"vel_z": vel_z,
+			"heading_rad": heading_rad,
+			"pitch_rad": pitch_rad,
+			"roll_rad": roll_rad,
+			"rotor_spin_rad": rotor_spin_rad,
+			"air_k": air_k,
+			"speed": spd,
+			"accel_xy": accel_xy,
+		}
+
+	static func audit_kinematics(
+		samples: Array[Dictionary],
+		max_tilt_rad_lim: float = 0.45,
+		max_speed_lim: float = 150.0,
+		max_accel_jump: float = 400.0
+	) -> Dictionary:
+		var violations: Array[String] = []
+		var seen_max_tilt: float = 0.0
+		var seen_max_speed: float = 0.0
+		var prev_vel := Vector2.ZERO
+		var prev_time: float = 0.0
+		var has_prev: bool = false
+
+		for i in range(samples.size()):
+			var s: Dictionary = samples[i]
+			var p: Variant = s.get("pos_xy", Vector2.ZERO)
+			var v: Variant = s.get("vel_xy", Vector2.ZERO)
+			var alt_v: Variant = s.get("alt_vox", 0.0)
+			var pitch_v: Variant = s.get("pitch_rad", 0.0)
+			var roll_v: Variant = s.get("roll_rad", 0.0)
+			var head_v: Variant = s.get("heading_rad", 0.0)
+
+			if not (p is Vector2) or not is_finite((p as Vector2).x) or not is_finite((p as Vector2).y):
+				violations.append("sample_%d:non_finite_pos_xy" % i)
+				has_prev = false
+				continue
+			if not (v is Vector2) or not is_finite((v as Vector2).x) or not is_finite((v as Vector2).y):
+				violations.append("sample_%d:non_finite_vel_xy" % i)
+				has_prev = false
+				continue
+			if not (alt_v is int or alt_v is float) or not is_finite(float(alt_v)):
+				violations.append("sample_%d:non_finite_alt_vox" % i)
+				continue
+			if not (pitch_v is int or pitch_v is float) or not is_finite(float(pitch_v)):
+				violations.append("sample_%d:non_finite_pitch_rad" % i)
+				continue
+			if not (roll_v is int or roll_v is float) or not is_finite(float(roll_v)):
+				violations.append("sample_%d:non_finite_roll_rad" % i)
+				continue
+			if not (head_v is int or head_v is float) or not is_finite(float(head_v)):
+				violations.append("sample_%d:non_finite_heading_rad" % i)
+				continue
+
+			var vel: Vector2 = v as Vector2
+			var alt: float = float(alt_v)
+			var pitch: float = float(pitch_v)
+			var roll: float = float(roll_v)
+			var tilt: float = sqrt(pitch * pitch + roll * roll)
+			var spd: float = vel.length()
+			seen_max_tilt = maxf(seen_max_tilt, tilt)
+			seen_max_speed = maxf(seen_max_speed, spd)
+
+			if alt < -1e-4:
+				violations.append("sample_%d:neg_alt(%.5f)" % [i, alt])
+			if tilt > max_tilt_rad_lim:
+				violations.append("sample_%d:tilt_exceeded(%.4f>%.4f)" % [i, tilt, max_tilt_rad_lim])
+			if spd > max_speed_lim:
+				violations.append("sample_%d:speed_exceeded(%.2f>%.2f)" % [i, spd, max_speed_lim])
+			if alt <= 0.05 and tilt > 0.025:
+				violations.append("sample_%d:ground_tilt(alt=%.4f,tilt=%.4f)" % [i, alt, tilt])
+
+			var cur_time: float = float(s.get("time_sec", prev_time + float(s.get("dt", 1.0 / 60.0))))
+			if has_prev:
+				var dt: float = float(s.get("dt", cur_time - prev_time))
+				if is_finite(dt) and dt > 1e-5:
+					var accel_mag: float = (vel - prev_vel).length() / dt
+					if accel_mag > max_accel_jump:
+						violations.append("sample_%d:accel_spike(%.2f>%.2f)" % [i, accel_mag, max_accel_jump])
+			prev_vel = vel
+			prev_time = cur_time
+			has_prev = true
+
+		return {
+			"ok": violations.is_empty(),
+			"violations": violations,
+			"max_tilt": seen_max_tilt,
+			"max_speed": seen_max_speed,
+			"sample_count": samples.size(),
+		}
+
+
+## Deterministic 3-harmonic wave elevation matching VoxelTerrainCanvas2D.compute_water_wave_offset() verbatim.
+static func sample_default_water_wave_z(world_xy: Vector2, time_sec: float, amp: float, base_water_z: float = 0.0) -> float:
+	var bz: float = base_water_z if is_finite(base_water_z) else 0.0
+	if not is_finite(amp) or amp <= 1e-5 or not is_finite(world_xy.x) or not is_finite(world_xy.y) or not is_finite(time_sec):
+		return bz
+	var w1: float = sin(world_xy.x * 0.095 + world_xy.y * 0.055 - time_sec * 1.65) * 0.52
+	var w2: float = sin(-world_xy.x * 0.060 + world_xy.y * 0.130 + time_sec * 1.20) * 0.31
+	var w3: float = cos(world_xy.x * 0.175 - world_xy.y * 0.115 - time_sec * 2.35) * 0.17
+	return bz + (w1 + w2 + w3) * amp
 
 const MAX_FX_SPECKS: int = 32
 
@@ -571,6 +1055,15 @@ var _build_twist_rad: float = 0.65
 var _blink_time: float = 0.0
 var _deform_spring: SpringVec3 = SpringVec3.new()
 var _deform_spring_active: bool = false
+var _buoyancy_body: BuoyancyBody2D = BuoyancyBody2D.new()
+var _buoyancy_heave_z: float = 0.0
+var _flexible_prop_body: FlexiblePropBody2D = FlexiblePropBody2D.new()
+var _rotorcraft_body: RotorcraftBody2D = RotorcraftBody2D.new()
+var _rotor_registered_id: String = ""
+var _rotor_wake_registered_id: String = ""
+var _rotor_terrain_ref: WeakRef = null
+var _water_time_sec: float = 0.0
+var _water_shallow_rgb: Vector3 = Vector3(0.20, 0.52, 0.62)
 var _palette_rows_tex: Texture2D = null
 var _palette_row_count: int = 0
 var _palette_row_cols: int = 0
@@ -586,20 +1079,25 @@ var _shadow_shader: Shader = null
 var _shadow_material: ShaderMaterial = null
 var _empty_tex: ImageTexture = null
 var _shadow_group: CanvasGroup = null
+var _reflection_group: CanvasGroup = null
 var _stack_root_rid: RID
 var _shadow_root_rid: RID
+var _reflection_root_rid: RID
 var _fx_rid: RID = RID()
 var _oval_shadow_rid: RID
 var _slice_rids: Array[RID] = []
 var _shadow_rids: Array[RID] = []
+var _reflection_rids: Array[RID] = []
 var _fx_specks: Array[Dictionary] = []
 var _dust_fx_cooldown: float = 0.0
 var _fx_rng := RandomNumberGenerator.new()
 
 var _external_outline_parent_rid: RID
 var _external_shadow_parent_rid: RID
+var _external_reflection_parent_rid: RID
 var _external_eff_scale: float = 1.0
 var _has_active_shadow: bool = false
+var _has_active_reflection: bool = false
 
 # Persistent batch-ID encoding state (survives _clear_loaded_asset() / load_manifest())
 var _batch_encode_id_alpha: bool = false
@@ -657,8 +1155,13 @@ func _ready() -> void:
 	_sync_process()
 
 
+func _exit_tree() -> void:
+	_unregister_rotor_terrain_sources()
+
+
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
+		_unregister_rotor_terrain_sources()
 		_free_render_rids()
 
 
@@ -710,6 +1213,12 @@ func _process(delta: float) -> void:
 	if auto_animate:
 		_anim_time += delta
 		_clip_time += delta
+		if water_reflection_enabled and not _terrain_binding_enabled:
+			_water_time_sec += delta
+			for p in _parts:
+				var frm: ShaderMaterial = p.get("fast_reflection_material", null)
+				if frm != null:
+					frm.set_shader_parameter("water_time_sec", _water_time_sec)
 		needs_update = true
 	if _is_phase_lag_active():
 		_wave_time += delta
@@ -803,7 +1312,21 @@ func set_terrain_binding(binding: Dictionary) -> void:
 	var old_conforming: bool = _terrain_conforming_shadows
 	var old_z_min: float = _terrain_z_min_vox
 	var old_z_max: float = _terrain_z_max_vox
+	var old_wl: float = _terrain_water_level_z
 	var old_tps: float = _terrain_pixel_scale
+
+	if binding.has("water_time_sec"):
+		_water_time_sec = _safe_finite_float(binding.get("water_time_sec", _water_time_sec), _water_time_sec)
+	if binding.has("water_shallow_rgb"):
+		var ws_v: Variant = binding.get("water_shallow_rgb", null)
+		if ws_v is Vector3:
+			var ws3: Vector3 = ws_v as Vector3
+			if is_finite(ws3.x) and is_finite(ws3.y) and is_finite(ws3.z):
+				_water_shallow_rgb = ws3
+		elif ws_v is Color:
+			var wsc: Color = ws_v as Color
+			if is_finite(wsc.r) and is_finite(wsc.g) and is_finite(wsc.b):
+				_water_shallow_rgb = Vector3(wsc.r, wsc.g, wsc.b)
 
 	var new_enabled: bool = bool(binding.get("enabled", false))
 	_terrain_binding_enabled = new_enabled
@@ -838,12 +1361,18 @@ func set_terrain_binding(binding: Dictionary) -> void:
 	for p in _parts:
 		_push_terrain_uniforms_to_material(p.get("fast_material", null), true)
 		_push_terrain_uniforms_to_material(p.get("fast_shadow_material", null), true)
+		var frm: ShaderMaterial = p.get("fast_reflection_material", null)
+		if frm != null:
+			_push_terrain_uniforms_to_material(frm, true)
+			frm.set_shader_parameter("water_time_sec", _water_time_sec)
+			frm.set_shader_parameter("water_reflection_tint", _water_shallow_rgb)
 
 	var bounds_dirty: bool = (
 		old_enabled != _terrain_binding_enabled
 		or old_conforming != _terrain_conforming_shadows
 		or absf(old_z_min - _terrain_z_min_vox) > 1e-4
 		or absf(old_z_max - _terrain_z_max_vox) > 1e-4
+		or absf(old_wl - _terrain_water_level_z) > 1e-4
 		or absf(old_tps - _terrain_pixel_scale) > 1e-4
 	)
 	if bounds_dirty:
@@ -863,7 +1392,12 @@ func set_unit_world_pos(wpos: Vector3) -> void:
 		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
 		if fast_sh_mat != null:
 			fast_sh_mat.set_shader_parameter("unit_world_pos", _unit_world_pos)
+		var fast_refl_mat: ShaderMaterial = p.get("fast_reflection_material", null)
+		if fast_refl_mat != null:
+			fast_refl_mat.set_shader_parameter("unit_world_pos", _unit_world_pos)
 	if _terrain_binding_enabled and _terrain_conforming_shadows and roundi(wpos.z) != roundi(old_z):
+		_mark_dirty()
+	elif water_reflection_enabled and absf(wpos.z - old_z) > 1e-4:
 		_mark_dirty()
 
 
@@ -920,7 +1454,209 @@ func _mark_dirty() -> void:
 	_sync_process()
 
 
-func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: float, rebuild_standalone: bool = true) -> void:
+func get_buoyancy_body() -> BuoyancyBody2D:
+	return _buoyancy_body
+
+
+func get_buoyancy_heave_z() -> float:
+	return _buoyancy_body.heave_z if _buoyancy_body != null else _buoyancy_heave_z
+
+
+func step_buoyancy(
+	dt: float,
+	world_xy: Vector2,
+	heading_rad: float,
+	terrain_node: Node = null,
+	forward_speed_norm: float = 0.0,
+	yaw_rate_rad: float = 0.0,
+	time_sec: float = -1.0
+) -> Dictionary:
+	if not buoyancy_enabled:
+		return {
+			"heave_z": _buoyancy_heave_z,
+			"pitch_rad": _buoyancy_body.pitch_rad,
+			"roll_rad": _buoyancy_body.roll_rad,
+		}
+	_buoyancy_body.radius = buoyancy_radius
+	_buoyancy_body.tilt_gain = buoyancy_tilt
+	_buoyancy_body.ease_rate = buoyancy_ease
+	_buoyancy_body.bank_gain = buoyancy_bank_gain
+	_buoyancy_body.bow_rise_gain = buoyancy_bow_rise_gain
+
+	var eff_wl: float = _terrain_water_level_z if _terrain_binding_enabled else water_level_z
+	var sampler: Callable
+	if terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("sample_water_wave_z"):
+		var raw_wl: Variant = terrain_node.get("_water_level_z")
+		if (raw_wl is int or raw_wl is float) and is_finite(float(raw_wl)):
+			eff_wl = float(raw_wl)
+		var t_arg: float = time_sec
+		sampler = func(pt: Vector2) -> float:
+			return float(terrain_node.call("sample_water_wave_z", pt, t_arg))
+	else:
+		var t_loc: float = (_water_time_sec if auto_animate else 0.0) if time_sec < 0.0 else time_sec
+		var amp_loc: float = buoyancy_wave_amp
+		var wl_loc: float = eff_wl
+		sampler = func(pt: Vector2) -> float:
+			return sample_default_water_wave_z(pt, t_loc, amp_loc, wl_loc)
+
+	var res: Dictionary = _buoyancy_body.step(
+		world_xy,
+		heading_rad,
+		dt,
+		sampler,
+		forward_speed_norm,
+		yaw_rate_rad,
+		eff_wl
+	)
+	var p_rad: float = float(res["pitch_rad"])
+	var r_rad: float = float(res["roll_rad"])
+	var h_ang: float = heading_rad if is_finite(heading_rad) else 0.0
+	var fwd := Vector2(cos(h_ang), sin(h_ang))
+	var rgt := Vector2(-fwd.y, fwd.x)
+	var tilt_world_xy: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
+	var view_yaw_r: float = _effective_yaw_rad()
+	var cy: float = cos(view_yaw_r)
+	var sy: float = sin(view_yaw_r)
+	var tilt_view_rx: float = tilt_world_xy.x * cy - tilt_world_xy.y * sy
+	var tilt_view_ry: float = tilt_world_xy.x * sy + tilt_world_xy.y * cy
+	var stack_h: float = maxf(4.0, float(_max_z) * _resolve_world_dz_per_slice() * restack_spacing * slice_spread)
+	deform_shear_xy = Vector2(tilt_view_rx * stack_h, tilt_view_ry * stack_h)
+	deform_squash_z = clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0)
+	_buoyancy_heave_z = float(res["heave_z"])
+	_mark_dirty()
+	return res
+
+
+func get_flexible_prop_body() -> FlexiblePropBody2D:
+	return _flexible_prop_body
+
+
+func get_rotorcraft_body() -> RotorcraftBody2D:
+	return _rotorcraft_body
+
+
+func _unregister_rotor_terrain_sources() -> void:
+	var terr_obj: Object = _rotor_terrain_ref.get_ref() if _rotor_terrain_ref != null else null
+	if terr_obj != null and is_instance_valid(terr_obj):
+		if not _rotor_registered_id.is_empty() and terr_obj.has_method("unregister_rotor_downwash_source"):
+			terr_obj.call("unregister_rotor_downwash_source", _rotor_registered_id)
+		if not _rotor_wake_registered_id.is_empty() and terr_obj.has_method("unregister_water_wake_source"):
+			terr_obj.call("unregister_water_wake_source", _rotor_wake_registered_id)
+	_rotor_registered_id = ""
+	_rotor_wake_registered_id = ""
+	_rotor_terrain_ref = null
+
+
+func reset_flexible_prop() -> void:
+	_flexible_prop_body.reset()
+	deform_shear_xy = Vector2.ZERO
+	deform_squash_z = 1.0
+	_mark_dirty()
+
+
+func reset_rotorcraft() -> void:
+	_unregister_rotor_terrain_sources()
+	_rotorcraft_body.reset()
+	deform_shear_xy = Vector2.ZERO
+	deform_squash_z = 1.0
+	_mark_dirty()
+
+
+func step_flexible_prop(
+	dt: float,
+	world_xy: Vector2,
+	terrain_node: Node = null,
+	time_sec: float = -1.0,
+	phase_seed: float = 0.0
+) -> Dictionary:
+	_flexible_prop_body.stiffness = flexible_stiffness
+	_flexible_prop_body.damping = flexible_damping
+	_flexible_prop_body.max_bend_px = flexible_max_bend_px
+	_flexible_prop_body.force_gain = flexible_force_gain
+
+	var force_xy := Vector2.ZERO
+	if terrain_node != null and is_instance_valid(terrain_node) and terrain_node.has_method("sample_air_force_xy"):
+		var raw_f: Variant = terrain_node.call("sample_air_force_xy", world_xy, time_sec, phase_seed)
+		if raw_f is Vector2:
+			force_xy = raw_f as Vector2
+
+	var res: Dictionary = _flexible_prop_body.step(force_xy, dt)
+	var bend_w: Vector2 = res["bend_xy"]
+	var view_yaw_r: float = _effective_yaw_rad()
+	var cy: float = cos(view_yaw_r)
+	var sy: float = sin(view_yaw_r)
+	deform_shear_xy = Vector2(bend_w.x * cy - bend_w.y * sy, bend_w.x * sy + bend_w.y * cy)
+	deform_squash_z = clampf(float(res["squash_z"]), 0.05, 3.0)
+	_mark_dirty()
+	return res
+
+
+func step_rotorcraft(
+	dt: float,
+	target_vel_xy: Vector2,
+	target_alt_vox: float,
+	terrain_node: Node = null,
+	rotor_id: String = ""
+) -> Dictionary:
+	var res: Dictionary = _rotorcraft_body.step(target_vel_xy, target_alt_vox, dt)
+	var p_rad: float = float(res["pitch_rad"])
+	var r_rad: float = float(res["roll_rad"])
+	var h_ang: float = float(res["heading_rad"])
+	var fwd := Vector2(cos(h_ang), sin(h_ang))
+	var rgt := Vector2(-fwd.y, fwd.x)
+	var tilt_world_xy: Vector2 = -fwd * sin(p_rad) + rgt * sin(r_rad)
+	var view_yaw_r: float = _effective_yaw_rad()
+	var cy: float = cos(view_yaw_r)
+	var sy: float = sin(view_yaw_r)
+	var tilt_view_rx: float = tilt_world_xy.x * cy - tilt_world_xy.y * sy
+	var tilt_view_ry: float = tilt_world_xy.x * sy + tilt_world_xy.y * cy
+	var stack_h: float = maxf(4.0, float(_max_z) * _resolve_world_dz_per_slice() * restack_spacing * slice_spread)
+	deform_shear_xy = Vector2(tilt_view_rx * stack_h, tilt_view_ry * stack_h)
+	deform_squash_z = clampf(cos(p_rad) * cos(r_rad), 0.65, 1.0)
+	_mark_dirty()
+
+	if terrain_node != null and is_instance_valid(terrain_node):
+		var eff_id: String = rotor_id.strip_edges()
+		if eff_id.is_empty():
+			eff_id = "rotor_%d" % get_instance_id()
+		var old_terr: Object = _rotor_terrain_ref.get_ref() if _rotor_terrain_ref != null else null
+		if old_terr != null and is_instance_valid(old_terr) and (old_terr != terrain_node or _rotor_registered_id != eff_id):
+			if not _rotor_registered_id.is_empty() and old_terr.has_method("unregister_rotor_downwash_source"):
+				old_terr.call("unregister_rotor_downwash_source", _rotor_registered_id)
+			if not _rotor_wake_registered_id.is_empty() and old_terr.has_method("unregister_water_wake_source"):
+				old_terr.call("unregister_water_wake_source", _rotor_wake_registered_id)
+			_rotor_wake_registered_id = ""
+		_rotor_terrain_ref = weakref(terrain_node)
+		var pos_cur: Vector2 = res["pos_xy"]
+		var alt_cur: float = float(res["alt_vox"])
+		if terrain_node.has_method("register_rotor_downwash_source"):
+			terrain_node.call(
+				"register_rotor_downwash_source",
+				eff_id,
+				pos_cur,
+				alt_cur,
+				_rotorcraft_body.downwash_strength,
+				_rotorcraft_body.downwash_radius_vox,
+				_rotorcraft_body.ge_height_vox
+			)
+			_rotor_registered_id = eff_id
+		var wake_id: String = eff_id + "_wash"
+		var low_over_water: bool = (
+			alt_cur < _rotorcraft_body.ge_height_vox * 1.5
+			and terrain_node.has_method("is_flooded")
+			and bool(terrain_node.call("is_flooded", pos_cur.x, pos_cur.y))
+		)
+		if low_over_water and terrain_node.has_method("register_water_wake_source"):
+			var spd_v: float = float(res["speed"])
+			terrain_node.call("register_water_wake_source", wake_id, pos_cur, fwd, maxf(4.0, spd_v * 0.5), 10.0, 10.0, false)
+			_rotor_wake_registered_id = wake_id
+		elif not _rotor_wake_registered_id.is_empty() and terrain_node.has_method("unregister_water_wake_source"):
+			terrain_node.call("unregister_water_wake_source", _rotor_wake_registered_id)
+			_rotor_wake_registered_id = ""
+	return res
+
+
+func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: float, rebuild_standalone: bool = true, reflection_rid: RID = RID()) -> void:
 	if outline_rid.is_valid():
 		if _outline_viewport != null and is_instance_valid(_outline_viewport):
 			_outline_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
@@ -941,9 +1677,16 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 				remove_child(_shadow_group)
 			_shadow_group.queue_free()
 			_shadow_group = null
+		if reflection_rid.is_valid() and _reflection_group != null and is_instance_valid(_reflection_group):
+			_reflection_group.visible = false
+			if _reflection_group.get_parent() == self:
+				remove_child(_reflection_group)
+			_reflection_group.queue_free()
+			_reflection_group = null
 
 		_external_outline_parent_rid = outline_rid
 		_external_shadow_parent_rid = shadow_rid
+		_external_reflection_parent_rid = reflection_rid
 		_external_eff_scale = maxf(0.05, eff_scale)
 
 		if _stack_root_rid.is_valid():
@@ -955,6 +1698,12 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 			elif is_inside_tree():
 				RenderingServer.canvas_item_set_parent(_shadow_root_rid, get_canvas_item())
 			RenderingServer.canvas_item_set_transform(_shadow_root_rid, Transform2D.IDENTITY)
+		if _reflection_root_rid.is_valid():
+			if _external_reflection_parent_rid.is_valid():
+				RenderingServer.canvas_item_set_parent(_reflection_root_rid, _external_reflection_parent_rid)
+			elif is_inside_tree():
+				RenderingServer.canvas_item_set_parent(_reflection_root_rid, get_canvas_item())
+			RenderingServer.canvas_item_set_transform(_reflection_root_rid, Transform2D.IDENTITY)
 		if _fx_rid.is_valid() and is_inside_tree():
 			RenderingServer.canvas_item_set_parent(_fx_rid, get_canvas_item())
 			RenderingServer.canvas_item_set_z_as_relative_to_parent(_fx_rid, true)
@@ -962,7 +1711,7 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 		_mark_dirty()
 		return
 
-	_hide_unused_rids(0, 0)
+	_hide_unused_rids(0, 0, 0)
 	if _oval_shadow_rid.is_valid():
 		RenderingServer.canvas_item_set_visible(_oval_shadow_rid, false)
 	if _shadow_root_rid.is_valid():
@@ -970,6 +1719,11 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 		if is_inside_tree():
 			RenderingServer.canvas_item_set_parent(_shadow_root_rid, get_canvas_item())
 			RenderingServer.canvas_item_set_transform(_shadow_root_rid, Transform2D.IDENTITY)
+	if _reflection_root_rid.is_valid():
+		RenderingServer.canvas_item_set_visible(_reflection_root_rid, false)
+		if is_inside_tree():
+			RenderingServer.canvas_item_set_parent(_reflection_root_rid, get_canvas_item())
+			RenderingServer.canvas_item_set_transform(_reflection_root_rid, Transform2D.IDENTITY)
 	if _stack_root_rid.is_valid() and is_inside_tree():
 		RenderingServer.canvas_item_set_parent(_stack_root_rid, get_canvas_item())
 		RenderingServer.canvas_item_set_transform(_stack_root_rid, Transform2D.IDENTITY)
@@ -981,6 +1735,7 @@ func set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: fl
 
 	_external_outline_parent_rid = RID()
 	_external_shadow_parent_rid = RID()
+	_external_reflection_parent_rid = RID()
 	_external_eff_scale = 1.0
 	_has_pose_sig = false
 
@@ -1007,12 +1762,19 @@ func _free_render_rids() -> void:
 		if rid.is_valid():
 			RenderingServer.free_rid(rid)
 	_shadow_rids.clear()
+	for rid in _reflection_rids:
+		if rid.is_valid():
+			RenderingServer.free_rid(rid)
+	_reflection_rids.clear()
 	if _oval_shadow_rid.is_valid():
 		RenderingServer.free_rid(_oval_shadow_rid)
 		_oval_shadow_rid = RID()
 	if _shadow_root_rid.is_valid():
 		RenderingServer.free_rid(_shadow_root_rid)
 		_shadow_root_rid = RID()
+	if _reflection_root_rid.is_valid():
+		RenderingServer.free_rid(_reflection_root_rid)
+		_reflection_root_rid = RID()
 	if _stack_root_rid.is_valid():
 		RenderingServer.free_rid(_stack_root_rid)
 		_stack_root_rid = RID()
@@ -1023,6 +1785,7 @@ func _free_render_rids() -> void:
 	_parts.clear()
 	_socket_decals.clear()
 	_palette_rows_tex = null
+	_reflection_group = null
 	_fast_shader = null
 	_shader = null
 	_shadow_shader = null
@@ -1356,7 +2119,9 @@ static func compute_quad_bounds_for_part(
 	sh_pad_x: float = 0.0,
 	sh_pad_y_up: float = 0.0,
 	sh_pad_y_down: float = 0.0,
-	deform_squash_z_val: float = 1.0
+	deform_squash_z_val: float = 1.0,
+	z_water_offset_px: float = 0.0,
+	ripple_pad_px: float = 0.0
 ) -> Dictionary:
 	var dsz_up: float = maxf(1.0, deform_squash_z_val)
 	var corner_r: float = Vector2(maxf(piv.x, float(sw) - piv.x), maxf(piv.y, float(sh) - piv.y)).length() * sr_eff
@@ -1374,6 +2139,22 @@ static func compute_quad_bounds_for_part(
 		2.0 * (half_w + sh_pad + sh_pad_x),
 		2.0 * (down_h + sh_pad * squash_y) + sh_pad_y_up + sh_pad_y_down
 	)
+	var r_pad_x: float = ceilf(absf(ripple_pad_px) * 1.5)
+	var r_pad_y: float = ceilf(absf(ripple_pad_px))
+	var dsz_lo: float = clampf(deform_squash_z_val, 0.05, 1.0)
+	var z_lo_term: float = float(z0_e) * native_eff_step * (dsz_lo if z0_e >= 0 else dsz_up)
+	var z_hi_term: float = float(maxi(0, z1_e - 1)) * native_eff_step * dsz_up
+	var stack_h_px: float = float(maxi(0, z1_e - z0_e)) * native_eff_step * dsz_up
+	var z_refl_shift: float = -2.0 * z_water_offset_px
+	var r_y_lo: float = -part_r * squash_y + z_lo_term + z_refl_shift - kin_pad_y - r_pad_y - margin
+	var r_y_hi: float = part_r * squash_y + z_hi_term + z_refl_shift + kin_pad_y + r_pad_y + margin
+	var refl_down: float = maxf(r_y_hi, down_h + 2.0 * absf(z_water_offset_px) + stack_h_px + r_pad_y + margin)
+	var refl_rect := Rect2(
+		-(half_w + r_pad_x),
+		minf(r_y_lo, refl_down),
+		2.0 * (half_w + r_pad_x),
+		maxf(1.0, refl_down - minf(r_y_lo, refl_down))
+	)
 	return {
 		"half_w": half_w,
 		"up_h": up_h,
@@ -1381,6 +2162,7 @@ static func compute_quad_bounds_for_part(
 		"sh_pad": sh_pad,
 		"main_rect": main_rect,
 		"shadow_rect": sh_rect,
+		"reflection_rect": refl_rect,
 	}
 
 
@@ -1421,12 +2203,15 @@ func _clear_loaded_asset() -> void:
 	_palette_rgb = PackedVector3Array()
 	_palette_oklab = PackedVector3Array()
 	_has_active_shadow = false
+	_has_active_reflection = false
 	_has_pose_sig = false
-	_hide_unused_rids(0, 0)
+	_hide_unused_rids(0, 0, 0)
 	if _oval_shadow_rid.is_valid():
 		RenderingServer.canvas_item_clear(_oval_shadow_rid)
 	if _shadow_root_rid.is_valid():
 		RenderingServer.canvas_item_set_visible(_shadow_root_rid, false)
+	if _reflection_root_rid.is_valid():
+		RenderingServer.canvas_item_set_visible(_reflection_root_rid, false)
 
 
 func _resolve_atlas_origin(
@@ -2113,6 +2898,80 @@ func emit_muzzle_flash(
 	return 1
 
 
+func emit_rotor_dust_ring(
+	local_offset_px: Vector2 = Vector2.ZERO,
+	radius_px: float = 14.0,
+	ramp_colors: PackedColorArray = PackedColorArray(),
+	count: int = 8,
+	speed_px: float = 28.0,
+	life_sec: float = 0.45
+) -> int:
+	var n: int = clampi(count, 1, 16)
+	var safe_life: float = maxf(0.05, life_sec if is_finite(life_sec) else 0.45)
+	var safe_rad: float = maxf(0.0, radius_px if is_finite(radius_px) else 14.0)
+	var safe_spd: float = maxf(0.0, speed_px if is_finite(speed_px) else 28.0)
+	var eff_ramp: PackedColorArray = ramp_colors
+	if eff_ramp.is_empty():
+		eff_ramp = PackedColorArray([
+			Color(0.88, 0.82, 0.68, 0.95),
+			Color(0.72, 0.63, 0.49, 0.88),
+			Color(0.50, 0.44, 0.35, 0.72),
+			Color(0.32, 0.28, 0.24, 0.45),
+		])
+	for i in range(n):
+		while _fx_specks.size() >= MAX_FX_SPECKS:
+			_fx_specks.remove_at(0)
+		var ang: float = (TAU * float(i)) / float(n)
+		var dir := Vector2(cos(ang), sin(ang) * 0.70)
+		var lmax: float = safe_life * _fx_rng.randf_range(0.85, 1.0)
+		_fx_specks.append({
+			"kind": "ramp_dust",
+			"pos": local_offset_px + dir * safe_rad,
+			"vel": dir * safe_spd,
+			"color": eff_ramp[0],
+			"ramp": eff_ramp,
+			"size": _fx_rng.randf_range(2.2, 3.4),
+			"life": lmax,
+			"max_life": lmax,
+		})
+	_sync_process()
+	_render_fx_specks()
+	return n
+
+
+func emit_shockwave_ring(
+	local_offset_px: Vector2 = Vector2.ZERO,
+	max_radius_px: float = 36.0,
+	ramp_colors: PackedColorArray = PackedColorArray(),
+	life_sec: float = 0.38
+) -> int:
+	var safe_life: float = maxf(0.05, life_sec if is_finite(life_sec) else 0.38)
+	var safe_rad: float = maxf(4.0, max_radius_px if is_finite(max_radius_px) else 36.0)
+	var eff_ramp: PackedColorArray = ramp_colors
+	if eff_ramp.is_empty():
+		eff_ramp = PackedColorArray([
+			Color(1.0, 0.97, 0.82, 1.0),
+			Color(1.0, 0.74, 0.32, 0.92),
+			Color(0.82, 0.44, 0.22, 0.78),
+			Color(0.42, 0.34, 0.32, 0.50),
+		])
+	while _fx_specks.size() >= MAX_FX_SPECKS:
+		_fx_specks.remove_at(0)
+	_fx_specks.append({
+		"kind": "shockwave",
+		"pos": local_offset_px,
+		"vel": Vector2.ZERO,
+		"color": eff_ramp[0],
+		"ramp": eff_ramp,
+		"size": safe_rad,
+		"life": safe_life,
+		"max_life": safe_life,
+	})
+	_sync_process()
+	_render_fx_specks()
+	return 1
+
+
 func get_active_fx_count() -> int:
 	return _fx_specks.size()
 
@@ -2136,7 +2995,8 @@ func _step_fx_specks(delta: float) -> void:
 			_fx_specks.remove_at(i)
 			continue
 		sp["life"] = life
-		if str(sp["kind"]) == "dust":
+		var kind: String = str(sp["kind"])
+		if kind == "dust":
 			var vel: Vector2 = sp["vel"]
 			var pos: Vector2 = sp["pos"]
 			pos += vel * dt
@@ -2144,6 +3004,14 @@ func _step_fx_specks(delta: float) -> void:
 			vel.y -= 14.0 * dt
 			sp["pos"] = pos
 			sp["vel"] = vel
+		elif kind == "ramp_dust":
+			var rvel: Vector2 = sp["vel"]
+			var rpos: Vector2 = sp["pos"]
+			rpos += rvel * dt
+			rvel *= pow(0.14, dt)
+			rvel.y -= 10.0 * dt
+			sp["pos"] = rpos
+			sp["vel"] = rvel
 		_fx_specks[i] = sp
 	_render_fx_specks()
 
@@ -2166,12 +3034,14 @@ func _render_fx_specks() -> void:
 		var life: float = float(sp["life"])
 		var max_life: float = maxf(0.001, float(sp["max_life"]))
 		var t: float = clampf(life / max_life, 0.0, 1.0)
+		var age_t: float = 1.0 - t
 		var pos: Vector2 = sp["pos"]
 		var base_col: Color = sp["color"]
 		var base_size: float = float(sp["size"])
 		var cx: float = roundf(pos.x)
 		var cy: float = roundf(pos.y)
-		if str(sp["kind"]) == "flash":
+		var kind: String = str(sp["kind"])
+		if kind == "flash":
 			var r_art: float = maxf(1.0, roundf(base_size * (0.65 + 0.35 * t)))
 			var outer_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * clampf(t * 1.4, 0.0, 1.0))
 			RenderingServer.canvas_item_add_rect(
@@ -2197,8 +3067,57 @@ func _render_fx_specks() -> void:
 				Rect2((cx - s_in * 0.5) * ps, (cy - s_in * 0.5) * ps, s_in * ps, s_in * ps),
 				core_col
 			)
+		elif kind == "ramp_dust":
+			var ramp_v: Variant = sp.get("ramp", PackedColorArray())
+			var q_col: Color = base_col
+			if ramp_v is PackedColorArray and not (ramp_v as PackedColorArray).is_empty():
+				var ramp: PackedColorArray = ramp_v as PackedColorArray
+				var r_idx: int = clampi(int(floor(age_t * float(ramp.size()))), 0, ramp.size() - 1)
+				q_col = ramp[r_idx]
+			var hs: float = maxf(2.0, roundf(lerpf(base_size, base_size * 1.9, age_t)))
+			var ox: float = roundf(cx - hs * 0.5)
+			var oy: float = roundf(cy - hs * 0.5)
+			var out_col := Color(0.06, 0.05, 0.07, clampf(q_col.a, 0.35, 1.0))
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2((ox - 1.0) * ps, (oy - 1.0) * ps, (hs + 2.0) * ps, (hs + 2.0) * ps),
+				out_col
+			)
+			RenderingServer.canvas_item_add_rect(
+				_fx_rid,
+				Rect2(ox * ps, oy * ps, hs * ps, hs * ps),
+				q_col
+			)
+		elif kind == "shockwave":
+			var ramp_sv: Variant = sp.get("ramp", PackedColorArray())
+			var qs_col: Color = base_col
+			if ramp_sv is PackedColorArray and not (ramp_sv as PackedColorArray).is_empty():
+				var sramp: PackedColorArray = ramp_sv as PackedColorArray
+				var sr_idx: int = clampi(int(floor(age_t * float(sramp.size()))), 0, sramp.size() - 1)
+				qs_col = sramp[sr_idx]
+			var r_sw: float = maxf(2.0, roundf(lerpf(2.0, base_size, 1.0 - t * t)))
+			var segs: int = clampi(int(ceilf(r_sw * 1.8)), 16, 48)
+			var sw_out_col := Color(0.06, 0.05, 0.07, clampf(qs_col.a, 0.35, 1.0))
+			for si in range(segs):
+				var sa: float = (TAU * float(si)) / float(segs)
+				var sx: float = cx + roundf(cos(sa) * r_sw)
+				var sy: float = cy + roundf(sin(sa) * r_sw * 0.70)
+				RenderingServer.canvas_item_add_rect(
+					_fx_rid,
+					Rect2((sx - 1.0) * ps, (sy - 1.0) * ps, 4.0 * ps, 4.0 * ps),
+					sw_out_col
+				)
+			for si in range(segs):
+				var sa: float = (TAU * float(si)) / float(segs)
+				var sx: float = cx + roundf(cos(sa) * r_sw)
+				var sy: float = cy + roundf(sin(sa) * r_sw * 0.70)
+				RenderingServer.canvas_item_add_rect(
+					_fx_rid,
+					Rect2(sx * ps, sy * ps, 2.0 * ps, 2.0 * ps),
+					qs_col
+				)
 		else:
-			var hs: float = maxf(1.0, roundf(lerpf(base_size, base_size * 2.1, 1.0 - t)))
+			var hs: float = maxf(1.0, roundf(lerpf(base_size, base_size * 2.1, age_t)))
 			var d_col := Color(base_col.r, base_col.g, base_col.b, base_col.a * t)
 			RenderingServer.canvas_item_add_rect(
 				_fx_rid,
@@ -2350,6 +3269,84 @@ func compute_shadow_throw_vector() -> Dictionary:
 	}
 
 
+func _ensure_fast_reflection_material(p: Dictionary) -> ShaderMaterial:
+	var existing: ShaderMaterial = p.get("fast_reflection_material", null)
+	if existing != null:
+		return existing
+	if _fast_shader == null or p.get("slice_lut_tex", null) == null:
+		return null
+	var frm := ShaderMaterial.new()
+	frm.shader = _fast_shader
+	var ctex: Texture2D = p.get("color_tex", null)
+	var ntex: Texture2D = p.get("normal_tex", null)
+	var etex: Texture2D = p.get("emissive_tex", null)
+	var ttex: Texture2D = p.get("team_tex", null)
+	frm.set_shader_parameter("color_tex", ctex if ctex != null else _empty_tex)
+	frm.set_shader_parameter("normal_tex", ntex if ntex != null else _empty_tex)
+	frm.set_shader_parameter("emissive_tex", etex if etex != null else _empty_tex)
+	frm.set_shader_parameter("team_tex", ttex if ttex != null else _empty_tex)
+	frm.set_shader_parameter("slice_lut_tex", p.get("slice_lut_tex", null))
+	var fc: int = int(p.get("frame_count", 1))
+	var spf: int = int(p.get("slices_per_frame", 1))
+	frm.set_shader_parameter("lut_count", maxi(1, fc * spf))
+	frm.set_shader_parameter("slice_size", Vector2(float(int(p.get("slice_w", 64))), float(int(p.get("slice_h", 64)))))
+	frm.set_shader_parameter("pivot_xy", p.get("pivot_xy", Vector2(32.0, 32.0)))
+	frm.set_shader_parameter("use_normal_sun", dynamic_sun and ntex != null)
+	frm.set_shader_parameter("flip_normal_y", _normal_convention == "directx")
+	frm.set_shader_parameter("sun_dir", _compute_sun_dir())
+	frm.set_shader_parameter("use_team_color", use_team_color and ttex != null)
+	frm.set_shader_parameter("team_rgb", Vector3(team_color.r, team_color.g, team_color.b))
+	frm.set_shader_parameter("use_emissive", etex != null)
+	frm.set_shader_parameter("emissive_boost", 0.34)
+	frm.set_shader_parameter("is_multimesh_swarm", false)
+	frm.set_shader_parameter("shadow_only_pass", false)
+	frm.set_shader_parameter("water_reflection_pass", true)
+	frm.set_shader_parameter("encode_batch_id_alpha", false)
+	frm.set_shader_parameter("encode_xray_alpha_tag", false)
+	frm.set_shader_parameter("unit_id_5b", 0)
+	frm.set_shader_parameter("ghost_opacity", 1.0)
+	frm.set_shader_parameter("terrain_occlude_z_vox", 0.0)
+	frm.set_shader_parameter("pusher_cutout_enabled", false)
+	frm.set_shader_parameter("palette_row_enabled", false)
+	frm.set_shader_parameter("water_level_z_local", water_level_z)
+	frm.set_shader_parameter("water_reflection_ripple_px", water_reflection_ripple_px)
+	frm.set_shader_parameter("water_time_sec", _water_time_sec)
+	frm.set_shader_parameter("water_hull_occlude_strength", water_hull_occlude_strength)
+	frm.set_shader_parameter("water_reflection_tint", _water_shallow_rgb)
+	_push_terrain_uniforms_to_material(frm, true)
+	p["fast_reflection_material"] = frm
+	return frm
+
+
+func _ensure_reflection_pipeline() -> void:
+	if not water_reflection_enabled or not is_inside_tree():
+		return
+	if _external_outline_parent_rid.is_valid() and not _external_reflection_parent_rid.is_valid():
+		var pnode := get_parent()
+		if pnode != null and pnode.has_method("ensure_reflection_group"):
+			var rrid: RID = pnode.call("ensure_reflection_group")
+			if rrid.is_valid():
+				_external_reflection_parent_rid = rrid
+	if _reflection_group == null and not _external_reflection_parent_rid.is_valid():
+		_reflection_group = CanvasGroup.new()
+		_reflection_group.name = "_ReflectionGroup"
+		_reflection_group.z_index = -1
+		_reflection_group.z_as_relative = true
+		_reflection_group.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		_reflection_group.self_modulate = Color(1.0, 1.0, 1.0, water_reflection_alpha)
+		add_child(_reflection_group, false, Node.INTERNAL_MODE_FRONT)
+		move_child(_reflection_group, 0)
+	if not _reflection_root_rid.is_valid():
+		_reflection_root_rid = RenderingServer.canvas_item_create()
+		var r_parent: RID = _external_reflection_parent_rid if _external_reflection_parent_rid.is_valid() else (_reflection_group.get_canvas_item() if _reflection_group != null else get_canvas_item())
+		RenderingServer.canvas_item_set_parent(_reflection_root_rid, r_parent)
+		RenderingServer.canvas_item_set_z_index(_reflection_root_rid, 0)
+		RenderingServer.canvas_item_set_default_texture_filter(
+			_reflection_root_rid,
+			RenderingServer.CANVAS_ITEM_TEXTURE_FILTER_NEAREST
+		)
+
+
 func _update_part_shader_uniforms() -> void:
 	var sun_v: Vector3 = _compute_sun_dir()
 	var flip_y: bool = _normal_convention == "directx"
@@ -2385,7 +3382,8 @@ func _update_part_shader_uniforms() -> void:
 
 		var fast_mat: ShaderMaterial = p.get("fast_material", null)
 		var fast_sh_mat: ShaderMaterial = p.get("fast_shadow_material", null)
-		for fm in [fast_mat, fast_sh_mat]:
+		var fast_refl_mat: ShaderMaterial = p.get("fast_reflection_material", null)
+		for fm in [fast_mat, fast_sh_mat, fast_refl_mat]:
 			if fm == null:
 				continue
 			fm.set_shader_parameter("use_normal_sun", use_ns)
@@ -2446,6 +3444,7 @@ func _update_part_shader_uniforms() -> void:
 			fast_mat.set_shader_parameter("form_preserving_emissive", form_preserving_emissive)
 		if fast_sh_mat != null:
 			fast_sh_mat.set_shader_parameter("shadow_only_pass", true)
+			fast_sh_mat.set_shader_parameter("water_reflection_pass", false)
 			fast_sh_mat.set_shader_parameter("encode_batch_id_alpha", false)
 			fast_sh_mat.set_shader_parameter("encode_xray_alpha_tag", false)
 			fast_sh_mat.set_shader_parameter("unit_id_5b", 0)
@@ -2453,6 +3452,21 @@ func _update_part_shader_uniforms() -> void:
 			fast_sh_mat.set_shader_parameter("terrain_occlude_z_vox", 0.0)
 			fast_sh_mat.set_shader_parameter("pusher_cutout_enabled", false)
 			fast_sh_mat.set_shader_parameter("palette_row_enabled", false)
+		if fast_refl_mat != null:
+			fast_refl_mat.set_shader_parameter("shadow_only_pass", false)
+			fast_refl_mat.set_shader_parameter("water_reflection_pass", true)
+			fast_refl_mat.set_shader_parameter("encode_batch_id_alpha", false)
+			fast_refl_mat.set_shader_parameter("encode_xray_alpha_tag", false)
+			fast_refl_mat.set_shader_parameter("unit_id_5b", 0)
+			fast_refl_mat.set_shader_parameter("ghost_opacity", 1.0)
+			fast_refl_mat.set_shader_parameter("terrain_occlude_z_vox", 0.0)
+			fast_refl_mat.set_shader_parameter("pusher_cutout_enabled", false)
+			fast_refl_mat.set_shader_parameter("palette_row_enabled", false)
+			fast_refl_mat.set_shader_parameter("water_level_z_local", water_level_z)
+			fast_refl_mat.set_shader_parameter("water_reflection_ripple_px", water_reflection_ripple_px)
+			fast_refl_mat.set_shader_parameter("water_time_sec", _water_time_sec)
+			fast_refl_mat.set_shader_parameter("water_hull_occlude_strength", water_hull_occlude_strength)
+			fast_refl_mat.set_shader_parameter("water_reflection_tint", _water_shallow_rgb)
 
 
 func _resolve_world_dz_per_slice() -> float:
@@ -2737,7 +3751,7 @@ static func _is_ancestor(anc_id: String, desc_id: String, resolved_by_id: Dictio
 	return false
 
 
-func _sort_entries_ancestor_aware(entries: Array[Dictionary], resolved_by_id: Dictionary) -> Array[Dictionary]:
+func _sort_entries_ancestor_aware(entries: Array[Dictionary], resolved_by_id: Dictionary, invert_z: bool = false) -> Array[Dictionary]:
 	var n: int = entries.size()
 	if n <= 1:
 		return entries.duplicate()
@@ -2758,20 +3772,29 @@ func _sort_entries_ancestor_aware(entries: Array[Dictionary], resolved_by_id: Di
 			var zi1: int = zi0 + int(ei["slices_per_frame"])
 			var zj0: int = int(ej["eff_z_offset"])
 			var zj1: int = zj0 + int(ej["slices_per_frame"])
-			# Z-Disjoint Dominance: strictly lower Z-range part always draws before strictly higher part
+			# Z-Disjoint Dominance: upright draws lower Z first; inverted mirror_z draws higher Z first (hull on top)
 			if zi1 <= zj0:
-				adj[i].append(j)
-				in_deg[j] += 1
+				if invert_z:
+					adj[j].append(i)
+					in_deg[i] += 1
+				else:
+					adj[i].append(j)
+					in_deg[j] += 1
 				continue
 			if zj1 <= zi0:
-				adj[j].append(i)
-				in_deg[i] += 1
+				if invert_z:
+					adj[i].append(j)
+					in_deg[j] += 1
+				else:
+					adj[j].append(i)
+					in_deg[i] += 1
 				continue
 			var id_i: String = str(ei["part"]["id"])
 			var id_j: String = str(ej["part"]["id"])
 			if _is_ancestor(id_i, id_j, resolved_by_id):
 				var child_above: bool = (zj0 > zi0 and (zj1 > zi1 or zj0 * 2 >= zi0 + zi1))
-				if child_above or float(ej["sort_y"]) >= float(ej["anchor_sort_y"]) - EPS:
+				var i_before_j: bool = ((not child_above) if zj0 != zi0 else (float(ej["sort_y"]) >= float(ej["anchor_sort_y"]) - EPS)) if invert_z else (child_above or float(ej["sort_y"]) >= float(ej["anchor_sort_y"]) - EPS)
+				if i_before_j:
 					adj[i].append(j)
 					in_deg[j] += 1
 				else:
@@ -2779,7 +3802,8 @@ func _sort_entries_ancestor_aware(entries: Array[Dictionary], resolved_by_id: Di
 					in_deg[i] += 1
 			elif _is_ancestor(id_j, id_i, resolved_by_id):
 				var child_above_i: bool = (zi0 > zj0 and (zi1 > zj1 or zi0 * 2 >= zj0 + zj1))
-				if child_above_i or float(ei["sort_y"]) >= float(ei["anchor_sort_y"]) - EPS:
+				var j_before_i: bool = ((not child_above_i) if zi0 != zj0 else (float(ei["sort_y"]) >= float(ei["anchor_sort_y"]) - EPS)) if invert_z else (child_above_i or float(ei["sort_y"]) >= float(ei["anchor_sort_y"]) - EPS)
+				if j_before_i:
 					adj[j].append(i)
 					in_deg[i] += 1
 				else:
@@ -2805,7 +3829,8 @@ func _sort_entries_ancestor_aware(entries: Array[Dictionary], resolved_by_id: Di
 				var by: float = float(b["sort_y"])
 				var az: int = int(a["eff_z_offset"])
 				var bz: int = int(b["eff_z_offset"])
-				if ay < by - EPS or (absf(ay - by) <= EPS and (az < bz or (az == bz and i < best))):
+				var z_win: bool = (az > bz) if invert_z else (az < bz)
+				if ay < by - EPS or (absf(ay - by) <= EPS and (z_win or (az == bz and i < best))):
 					best = i
 
 		if best == -1:
@@ -2847,13 +3872,33 @@ func _acquire_shadow_rid(idx: int, parent_rid: RID) -> RID:
 	return rid
 
 
-func _hide_unused_rids(used_slices: int, used_shadows: int) -> void:
+func _acquire_reflection_rid(idx: int, parent_rid: RID) -> RID:
+	while _reflection_rids.size() <= idx:
+		var r: RID = RenderingServer.canvas_item_create()
+		RenderingServer.canvas_item_set_default_texture_filter(r, RenderingServer.CANVAS_ITEM_TEXTURE_FILTER_NEAREST)
+		_reflection_rids.append(r)
+	var rid: RID = _reflection_rids[idx]
+	RenderingServer.canvas_item_set_parent(rid, parent_rid)
+	RenderingServer.canvas_item_set_visible(rid, true)
+	RenderingServer.canvas_item_set_draw_index(rid, idx)
+	RenderingServer.canvas_item_clear(rid)
+	return rid
+
+
+func _hide_unused_reflection_rids(used_reflections: int) -> void:
+	for i in range(used_reflections, _reflection_rids.size()):
+		if _reflection_rids[i].is_valid():
+			RenderingServer.canvas_item_set_visible(_reflection_rids[i], false)
+
+
+func _hide_unused_rids(used_slices: int, used_shadows: int, used_reflections: int = 0) -> void:
 	for i in range(used_slices, _slice_rids.size()):
 		if _slice_rids[i].is_valid():
 			RenderingServer.canvas_item_set_visible(_slice_rids[i], false)
 	for i in range(used_shadows, _shadow_rids.size()):
 		if _shadow_rids[i].is_valid():
 			RenderingServer.canvas_item_set_visible(_shadow_rids[i], false)
+	_hide_unused_reflection_rids(used_reflections)
 
 
 static func _make_slice_xform(draw_x: float, draw_y: float, sc: float, squash_y: float, angle: float, sr: float) -> Transform2D:
@@ -3000,10 +4045,13 @@ func _compute_pose_sig() -> int:
 		palette_row_enabled, palette_row_index, _palette_row_count,
 		terrain_occlude_z_vox, terrain_occlusion_alpha,
 		_terrain_binding_enabled, _terrain_conforming_shadows,
-		_terrain_z_min_vox, _terrain_z_max_vox, _terrain_pixel_scale,
+		_terrain_z_min_vox, _terrain_z_max_vox, _terrain_water_level_z, _terrain_pixel_scale,
 		roundi(_unit_world_pos.z),
+		water_reflection_enabled, (water_reflection_alpha > 0.001), water_level_z, water_reflection_ripple_px, water_hull_occlude_strength,
+		(_water_time_sec if (water_reflection_enabled and not _terrain_binding_enabled) else 0.0),
 		_external_eff_scale, _external_outline_parent_rid.get_id(),
-		_external_shadow_parent_rid.get_id(), _batch_encode_id_alpha, _batch_unit_id_5b,
+		_external_shadow_parent_rid.get_id(), _external_reflection_parent_rid.get_id(),
+		_batch_encode_id_alpha, _batch_unit_id_5b,
 	]
 	h = hash([h, state, _recoil_by_part, _part_visibility, _part_angles])
 	return h
@@ -3081,11 +4129,16 @@ func _render_stack() -> void:
 
 	if raw_entries.is_empty():
 		_has_active_shadow = false
-		_hide_unused_rids(0, 0)
+		_has_active_reflection = false
+		_hide_unused_rids(0, 0, 0)
 		if _shadow_root_rid.is_valid():
 			RenderingServer.canvas_item_set_visible(_shadow_root_rid, false)
 		if _shadow_group != null:
 			_shadow_group.visible = false
+		if _reflection_root_rid.is_valid():
+			RenderingServer.canvas_item_set_visible(_reflection_root_rid, false)
+		if _reflection_group != null:
+			_reflection_group.visible = false
 		return
 
 	var part_cache: Array[Dictionary] = _sort_entries_ancestor_aware(raw_entries, resolved_by_id)
@@ -3467,7 +4520,84 @@ func _render_stack() -> void:
 						src_rect
 					)
 
-	_hide_unused_rids(used_slices, used_shadows)
+	# 1b. Lazy Water Reflection Pass (inverted mirror_z strictly behind shadow & unit)
+	var used_reflections: int = 0
+	_has_active_reflection = (water_reflection_enabled and use_fast_quad and water_reflection_alpha > 0.001)
+	if _has_active_reflection:
+		_ensure_reflection_pipeline()
+		var batched_refl: bool = _external_reflection_parent_rid.is_valid()
+		var refl_parent: RID = _reflection_root_rid if batched_refl else (_reflection_group.get_canvas_item() if _reflection_group != null else RID())
+		if batched_refl:
+			if _reflection_group != null:
+				_reflection_group.visible = false
+			if _reflection_root_rid.is_valid():
+				RenderingServer.canvas_item_set_parent(_reflection_root_rid, _external_reflection_parent_rid)
+				RenderingServer.canvas_item_set_visible(_reflection_root_rid, true)
+		elif _reflection_group != null:
+			_reflection_group.visible = true
+			_reflection_group.self_modulate = Color(1.0, 1.0, 1.0, water_reflection_alpha)
+		if refl_parent.is_valid():
+			var eff_wl_r: float = _terrain_water_level_z if _terrain_binding_enabled else water_level_z
+			var safe_uws_r: float = maxf(0.05, _resolve_unit_world_scale())
+			var z_to_y_px_r: float = native_eff_step / maxf(1e-4, z_phys_step * safe_uws_r)
+			var z_water_off_px_r: float = (eff_wl_r - _unit_world_pos.z) * z_to_y_px_r
+			var refl_ripple_pad: float = water_reflection_ripple_px
+			var refl_part_cache: Array[Dictionary] = _sort_entries_ancestor_aware(raw_entries, resolved_by_id, true)
+			for entry in refl_part_cache:
+				var p: Dictionary = entry["part"]
+				var fast_refl_mat: ShaderMaterial = _ensure_fast_reflection_material(p)
+				if fast_refl_mat == null:
+					continue
+				var eff_z_off: int = int(entry["eff_z_offset"])
+				var spf: int = int(entry["slices_per_frame"])
+				var z0_e: int = maxi(min_z, eff_z_off)
+				var z1_e: int = mini(draw_max_z, eff_z_off + spf)
+				if z1_e <= z0_e:
+					continue
+				var sr_eff: float = float(entry["scale_ratio"]) * sq_xy_mul
+				var bounds_r: Dictionary = compute_quad_bounds_for_part(
+					int(p["slice_w"]),
+					int(p["slice_h"]),
+					p["pivot_xy"],
+					Vector2(float(entry["world_x"]), float(entry["world_y"])),
+					sr_eff,
+					squash_y,
+					z0_e,
+					z1_e,
+					native_eff_step,
+					world_dz_per_slice,
+					restack_mul,
+					k_x,
+					k_y,
+					kin_pad_x,
+					kin_pad_y,
+					2.0,
+					0.0,
+					0.0,
+					0.0,
+					deform_squash_z,
+					z_water_off_px_r,
+					refl_ripple_pad
+				)
+				var refl_rect: Rect2 = bounds_r["reflection_rect"]
+				_sync_fast_part_uniforms(
+					fast_refl_mat, entry, yaw_rad, squash_y, sr_eff,
+					native_eff_step, z_phys_step, min_z, draw_max_z, dyn_max_z,
+					wave_amp, k_x, k_y, sh_rgb_v, false, true
+				)
+				var r_rid: RID = _acquire_reflection_rid(used_reflections, refl_parent)
+				used_reflections += 1
+				RenderingServer.canvas_item_set_material(r_rid, fast_refl_mat.get_rid())
+				RenderingServer.canvas_item_set_modulate(r_rid, Color.WHITE)
+				RenderingServer.canvas_item_set_transform(r_rid, Transform2D(0.0, Vector2(pixel_scale, pixel_scale), 0.0, Vector2.ZERO))
+				RenderingServer.canvas_item_add_texture_rect(r_rid, refl_rect, (p["color_tex"] as Texture2D).get_rid())
+	else:
+		if _reflection_root_rid.is_valid():
+			RenderingServer.canvas_item_set_visible(_reflection_root_rid, false)
+		if _reflection_group != null and is_instance_valid(_reflection_group):
+			_reflection_group.visible = false
+
+	_hide_unused_rids(used_slices, used_shadows, used_reflections)
 	_sync_socket_decals(resolved_by_id)
 
 
@@ -3486,7 +4616,8 @@ func _sync_fast_part_uniforms(
 	k_x: float,
 	k_y: float,
 	sh_rgb_v: Vector3,
-	is_shadow_pass: bool
+	is_shadow_pass: bool,
+	is_reflection_pass: bool = false
 ) -> void:
 	fm.set_shader_parameter("part_world_xy", Vector2(float(entry["world_x"]), float(entry["world_y"])))
 	fm.set_shader_parameter("part_rx_ry", Vector2(float(entry["rx"]), float(entry["ry"])))
@@ -3525,9 +4656,19 @@ func _sync_fast_part_uniforms(
 	fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
 	fm.set_shader_parameter("unit_world_scale", _resolve_unit_world_scale())
 	_push_terrain_uniforms_to_material(fm, false)
-	fm.set_shader_parameter("shadow_only_pass", is_shadow_pass)
-	if is_shadow_pass:
+	fm.set_shader_parameter("shadow_only_pass", is_shadow_pass and not is_reflection_pass)
+	fm.set_shader_parameter("water_reflection_pass", is_reflection_pass)
+	if is_shadow_pass and not is_reflection_pass:
 		fm.set_shader_parameter("encode_xray_alpha_tag", false)
+	elif is_reflection_pass:
+		fm.set_shader_parameter("encode_batch_id_alpha", false)
+		fm.set_shader_parameter("encode_xray_alpha_tag", false)
+		fm.set_shader_parameter("unit_id_5b", 0)
+		fm.set_shader_parameter("water_level_z_local", water_level_z)
+		fm.set_shader_parameter("water_reflection_ripple_px", water_reflection_ripple_px)
+		fm.set_shader_parameter("water_time_sec", _water_time_sec)
+		fm.set_shader_parameter("water_hull_occlude_strength", water_hull_occlude_strength)
+		fm.set_shader_parameter("water_reflection_tint", _water_shallow_rgb)
 	else:
 		var enc_xray: bool = _external_outline_parent_rid.is_valid() or outline_mode > 0
 		fm.set_shader_parameter("encode_batch_id_alpha", _batch_encode_id_alpha)

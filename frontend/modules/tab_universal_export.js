@@ -16,7 +16,7 @@ import {
   exportTileset,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=279";
+} from "./api_client.js?v=281";
 
 function esc(val) {
   return String(val ?? "")

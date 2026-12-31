@@ -5,6 +5,9 @@ extends CanvasLayer
 
 signal fow_toggled(enabled: bool)
 signal xray_toggled(enabled: bool)
+signal water_toggled(enabled: bool)
+signal foliage_toggled(enabled: bool)
+signal rotor_toggled(enabled: bool)
 signal crater_tool_toggled(enabled: bool)
 signal map_selected(map_name: String)
 signal fire_requested()
@@ -18,6 +21,9 @@ var _hint_label: Label = null
 var _status_label: Label = null
 var _fow_btn: Button = null
 var _xray_btn: Button = null
+var _water_btn: Button = null
+var _foliage_btn: Button = null
+var _rotor_btn: Button = null
 var _crater_btn: Button = null
 var _map_opt: OptionButton = null
 var _map_names: PackedStringArray = PackedStringArray()
@@ -97,6 +103,27 @@ func _build_ui() -> void:
 	_xray_btn.toggled.connect(func(on: bool) -> void: xray_toggled.emit(on))
 	row1.add_child(_xray_btn)
 
+	_water_btn = Button.new()
+	_water_btn.text = "[V] Water FX"
+	_water_btn.toggle_mode = true
+	_water_btn.button_pressed = false
+	_water_btn.toggled.connect(func(on: bool) -> void: water_toggled.emit(on))
+	row1.add_child(_water_btn)
+
+	_foliage_btn = Button.new()
+	_foliage_btn.text = "[G] Wind/Grass"
+	_foliage_btn.toggle_mode = true
+	_foliage_btn.button_pressed = false
+	_foliage_btn.toggled.connect(func(on: bool) -> void: foliage_toggled.emit(on))
+	row1.add_child(_foliage_btn)
+
+	_rotor_btn = Button.new()
+	_rotor_btn.text = "[H] Rotor Hover"
+	_rotor_btn.toggle_mode = true
+	_rotor_btn.button_pressed = false
+	_rotor_btn.toggled.connect(func(on: bool) -> void: rotor_toggled.emit(on))
+	row1.add_child(_rotor_btn)
+
 	_crater_btn = Button.new()
 	_crater_btn.text = "Crater Tool"
 	_crater_btn.toggle_mode = true
@@ -137,7 +164,7 @@ func _build_ui() -> void:
 	row2.add_child(load_btn)
 
 	_hint_label = Label.new()
-	_hint_label.text = "WASD pan · Q/E or MMB orbit · Z/X pitch · Wheel zoom · LMB select · RMB move · Shift+RMB/F fire"
+	_hint_label.text = "WASD pan · Q/E or MMB orbit · Z/X pitch · Wheel zoom · LMB select · RMB move · Shift+RMB/F fire · G wind/grass · H rotor"
 	_hint_label.add_theme_font_size_override("font_size", 11)
 	_hint_label.add_theme_color_override("font_color", Color(0.62, 0.72, 0.82, 0.92))
 	vbox.add_child(_hint_label)
@@ -182,6 +209,21 @@ func sync_fow_button(enabled: bool) -> void:
 func sync_xray_button(enabled: bool) -> void:
 	if _xray_btn != null:
 		_xray_btn.set_pressed_no_signal(enabled)
+
+
+func sync_water_button(enabled: bool) -> void:
+	if _water_btn != null:
+		_water_btn.set_pressed_no_signal(enabled)
+
+
+func sync_foliage_button(enabled: bool) -> void:
+	if _foliage_btn != null:
+		_foliage_btn.set_pressed_no_signal(enabled)
+
+
+func sync_rotor_button(enabled: bool) -> void:
+	if _rotor_btn != null:
+		_rotor_btn.set_pressed_no_signal(enabled)
 
 
 func sync_crater_tool_button(enabled: bool) -> void:

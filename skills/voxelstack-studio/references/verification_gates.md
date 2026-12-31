@@ -26,12 +26,12 @@ Pass expectations:
 - `validate-map`: exit `0`, JSON `"ok": true`.
 - `sim-probe`: exit `0`, JSON `"ok": true`, deterministic `lockstep_hash` across repeated runs with identical seed/ticks.
 
-## 2. Godot Vertical Slice Gates (`G1-G29`)
+## 2. Godot Vertical Slice Gates (`G1-G31`)
 
 Orchestrator: `adapters/godot/vertical_slice/tests/verify_vertical_slice.gd`
 
 ```bash
-# Headless (fast CPU/logic/contract check, all gates G1-G29)
+# Headless (fast CPU/logic/contract check, all gates G1-G31)
 env GODOT_SILENCE_ROOT_WARNING=1 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
 # Headless targeted gate filter (comma-separated tags supported)
@@ -59,6 +59,8 @@ Registered `--gate=` tags in `verify_vertical_slice.gd`:
 | `verify_g27_v158.gd` | `G27`, `G27-V158`, `G27-TERRAIN2D` |
 | `verify_g28_v159.gd` | `G28`, `G28-V159` |
 | `verify_g29_v160.gd` | `G29`, `G29-V160`, `G29-UNIFIED-2D` |
+| `verify_g30_v164.gd` | `G30`, `G30-V164`, `G30-WATER` (6-layer water, 4-point buoyancy stability/180° flip, zero-land-leak `mirror_z` reflections, deterministic curved turning wakes & lazy `8 KB` VRAM guard) |
+| `verify_g31_v165.gd` | `G31`, `G31-V165`, `G31-FOLIAGE` (unified air field, ground-effect & hub singularity guards, blast causality, `FlexiblePropBody2D`, `RotorcraftBody2D` + `audit_kinematics`, `vst2d/1` `"foliage"` & `0 B` VRAM guard, interactive grass/tread/non-grass negative controls, flexible `MultiMesh` swarms & `_fx_rid` dust/shockwave rings) |
 
 Pass expectations: `0` failures, `Leaked RIDs: 0`, `orphans_delta=0`, `CombatDC <= 18`, `9/9 DC <= 4`, `lockstep_hash = 3592460399058673855` (for RTS baseline), and `vram=249418 <= 262144` / `dc=1` on `G29` `129x129` terrain.
 
@@ -112,7 +114,7 @@ for f in frontend/*.js frontend/modules/*.js runtime/*.js; do node --check "$f" 
 
 ## 6. `v1.6.2` Negative-Control Gates (`G1–G5`), Blender Bridge & Claude Code Marketplace
 
-Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G29` tags above):
+Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G31` tags above):
 
 ```bash
 python3 -W error::ResourceWarning -m unittest tests/test_v162_gates_and_diff.py tests/test_v162_blender_bridge.py tests/test_v161_skills_and_npm.py -v

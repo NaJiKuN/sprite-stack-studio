@@ -130,9 +130,33 @@ uniform bool curved_soft_ink = false;
 uniform float curved_soft_ink_strength = 0.55;
 uniform bool form_preserving_emissive = false;
 
+// v1.6.4 W2: Opt-in inverted mirror_z water reflection pass (neutral defaults)
+uniform bool water_reflection_pass = false;
+uniform float water_level_z_local = 0.0;
+uniform float water_reflection_ripple_px = 1.8;
+uniform float water_time_sec = 0.0;
+uniform float water_hull_occlude_strength = 0.40;
+uniform vec3 water_reflection_tint = vec3(0.20, 0.52, 0.62);
+
+// v1.6.5 F2: Zero-VRAM unified air force field & GPU flexible MultiMesh swarms
+uniform float u_air_time_sec = 0.0;
+uniform vec2 u_wind_vec_xy = vec2(0.0);
+uniform float u_wind_gust_strength = 0.35;
+uniform float u_wind_gust_freq = 0.65;
+uniform int u_rotor_count = 0;
+uniform vec4 u_rotor_pos_alt_str[4];
+uniform vec4 u_rotor_rad_ge_ph[4];
+uniform int u_blast_count = 0;
+uniform vec4 u_blast_pos_age_pow[8];
+uniform vec4 u_blast_spd_wid_dec[8];
+uniform float swarm_flex_gain = 1.0;
+uniform float swarm_flex_max_px = 10.0;
+
 varying vec2 v_local_px;
 varying vec4 v_modulate;
 varying vec4 v_inst_world;
+varying flat vec2 v_swarm_bend_xy;
+varying flat float v_swarm_squash_z;
 
 const float TWO_PI = 6.28318530718;
 
@@ -259,10 +283,70 @@ vec2 compute_kinetic_off(int z) {
 	return off;
 }
 
-vec2 undeform_unit_xy(vec2 unit_xy, float u) {
+// v1.6.5 F1/F2: Unified zero-VRAM air force field (CPU parity: VoxelTerrainCanvas2D.sample_air_force_xy)
+vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
+	const float TAU_F = 6.28318530718;
+	float ph = wxy.x * 0.045 + wxy.y * 0.031 + phase_seed * TAU_F;
+	float gust = 1.0 + u_wind_gust_strength * (
+		0.65 * sin(t_air * u_wind_gust_freq * TAU_F - ph)
+		+ 0.35 * sin(t_air * u_wind_gust_freq * 11.7 + ph * 1.37)
+	);
+	vec2 force = u_wind_vec_xy * max(0.0, gust);
+
+	int rcnt = clamp(u_rotor_count, 0, 4);
+	for (int i = 0; i < 4; i++) {
+		if (i >= rcnt) {
+			break;
+		}
+		vec4 p = u_rotor_pos_alt_str[i];
+		vec4 rg = u_rotor_rad_ge_ph[i];
+		float strength = max(0.0, p.w);
+		if (strength <= 0.0) {
+			continue;
+		}
+		float alt = max(0.0, p.z);
+		float ge_h = max(0.5, rg.y);
+		float ratio = alt / ge_h;
+		float ge = 1.0 / (1.0 + ratio * ratio);
+		float safe_r = max(1.0, rg.x);
+		vec2 d = wxy - p.xy;
+		float dist = length(d);
+		float gauss = exp(-(dist * dist) / (safe_r * safe_r));
+		float center_damp = smoothstep(0.0, 2.0, dist);
+		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+		float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+		force += rad_dir * (strength * ge * gauss * center_damp * flutter);
+	}
+
+	int bcnt = clamp(u_blast_count, 0, 8);
+	for (int i = 0; i < 8; i++) {
+		if (i >= bcnt) {
+			break;
+		}
+		vec4 bp = u_blast_pos_age_pow[i];
+		vec4 bs = u_blast_spd_wid_dec[i];
+		float power = max(0.0, bp.w);
+		if (power <= 0.0) {
+			continue;
+		}
+		float age = max(0.0, bp.z);
+		vec2 d = wxy - bp.xy;
+		float dist = length(d);
+		float ring_r = age * max(1.0, bs.x);
+		float dr = (dist - ring_r) / max(1.0, bs.y);
+		float env = exp(-(dr * dr)) * exp(-age * max(0.0, bs.z));
+		float center_damp = smoothstep(0.0, 1.5, dist);
+		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+		force += rad_dir * (power * env * center_damp);
+	}
+
+	return force;
+}
+
+vec2 undeform_unit_xy(vec2 unit_xy, float u, vec2 shear_xy) {
 	float aw = max(0.0, u - deform_wave_anchor_z) / max(1e-4, 1.0 - deform_wave_anchor_z);
 	vec2 wave_off = deform_wave_amp_xy * (aw * sin(TWO_PI * (deform_wave_freq * u - deform_wave_phase)));
-	vec2 q = unit_xy - deform_shear_xy * u - wave_off;
+	vec2 q = unit_xy - shear_xy * u - wave_off;
 	float th = -deform_twist_z * u;
 	float ct = cos(th);
 	float st = sin(th);
@@ -377,8 +461,27 @@ vec2 sample_terrain_fow_presplit(vec2 w) {
 void vertex() {
 	v_local_px = VERTEX;
 	v_modulate = COLOR;
+	v_swarm_bend_xy = vec2(0.0);
+	v_swarm_squash_z = 1.0;
 	if (is_multimesh_swarm) {
 		v_inst_world = INSTANCE_CUSTOM;
+		int flags_v = int(floor(INSTANCE_CUSTOM.w + 0.5));
+		if ((flags_v & 4) != 0) {
+			float seed = fract(sin(dot(INSTANCE_CUSTOM.xy, vec2(12.9898, 78.233))) * 43758.5453);
+			vec2 f_w = eval_air_force_xy(INSTANCE_CUSTOM.xy, u_air_time_sec, seed) * swarm_flex_gain;
+			float cy_v = cos(view_yaw);
+			float sy_v = sin(view_yaw);
+			vec2 bend_v = vec2(f_w.x * cy_v - f_w.y * sy_v, f_w.x * sy_v + f_w.y * cy_v);
+			float max_b = max(0.0, swarm_flex_max_px);
+			float b_len = length(bend_v);
+			if (b_len > max_b) {
+				bend_v = (b_len > 1e-6) ? (bend_v * (max_b / b_len)) : vec2(0.0);
+				b_len = max_b;
+			}
+			v_swarm_bend_xy = bend_v;
+			float ratio = b_len / max(1.0, swarm_flex_max_px);
+			v_swarm_squash_z = clamp(1.0 - 0.16 * (ratio * ratio), 0.72, 1.0);
+		}
 	} else {
 		v_inst_world = vec4(unit_world_pos, 0.0);
 	}
@@ -403,16 +506,19 @@ void fragment() {
 	int flags_packed = is_multimesh_swarm ? int(floor(v_inst_world.w + 0.5)) : 0;
 	bool eff_xray = is_multimesh_swarm ? ((flags_packed & 1) != 0) : terrain_xray_enabled;
 	bool eff_fow_exp = is_multimesh_swarm ? ((flags_packed & 2) != 0) : fow_visible_in_explored;
+	bool eff_flex_foliage = is_multimesh_swarm && ((flags_packed & 4) != 0);
+	vec2 eff_deform_shear = deform_shear_xy + (eff_flex_foliage ? v_swarm_bend_xy : vec2(0.0));
+	float eff_deform_squash = clamp(deform_squash_z * (eff_flex_foliage ? v_swarm_squash_z : 1.0), 0.05, 3.0);
 	float cy_t = terrain_binding_enabled ? cos(terrain_cam_yaw_rad) : cy;
 	float sy_t = terrain_binding_enabled ? sin(terrain_cam_yaw_rad) : sy;
 	int step_stride = max(1, z_stride);
 	bool has_deform = (
-		abs(deform_squash_z - 1.0) > 1e-4
-		|| dot(deform_shear_xy, deform_shear_xy) > 1e-8
+		abs(eff_deform_squash - 1.0) > 1e-4
+		|| dot(eff_deform_shear, eff_deform_shear) > 1e-8
 		|| abs(deform_twist_z) > 1e-5
 		|| dot(deform_wave_amp_xy, deform_wave_amp_xy) > 1e-8
 	);
-	float safe_dsz = max(0.05, deform_squash_z);
+	float safe_dsz = max(0.05, eff_deform_squash);
 	int z_base = min_z;
 	int loop_lo = has_deform ? (z_base + int(floor(float(z_lo - z_base) * safe_dsz))) : z_lo;
 	int loop_hi = has_deform ? min(loop_lo + 511, z_base + int(ceil(float(z_hi - z_base) * safe_dsz))) : z_hi;
@@ -420,7 +526,12 @@ void fragment() {
 		discard;
 	}
 	bool static_ray = (!has_deform && wave_amp <= 0.001 && ripple_amp <= 0.001 && dot(slice_shear_xy, slice_shear_xy) <= 1e-8);
+	bool is_refl_pass = (water_reflection_pass && !shadow_only_pass);
 	bool use_conforming_shadow = (shadow_only_pass && terrain_binding_enabled && terrain_conforming_shadows);
+	float eff_wl = terrain_binding_enabled ? terrain_water_level_z : water_level_z_local;
+	float z_to_y_px = native_eff_step / max(1e-4, z_phys_step * safe_uws);
+	float z_water_offset_px = (eff_wl - eff_unit_world.z) * z_to_y_px;
+	vec2 surf_world_xy = eff_unit_world.xy;
 
 	// Per -1 Z step delta in slice-local pixel space for safe tight-box ray-AABB skipping
 	vec2 d_screen_per_down_z = vec2(0.0, native_eff_step);
@@ -449,7 +560,115 @@ void fragment() {
 		}
 	}
 
-	if (use_conforming_shadow) {
+	if (is_refl_pass) {
+		float rx_surf = v_local_px.x * safe_uws;
+		float ry_surf = (v_local_px.y + z_water_offset_px) * safe_uws / safe_squash;
+		surf_world_xy = eff_unit_world.xy + vec2(rx_surf * cy_t + ry_surf * sy_t, -rx_surf * sy_t + ry_surf * cy_t);
+
+		// ZERO-DRY-LAND-LEAK CLIP (first check before slice scan)
+		if (terrain_binding_enabled) {
+			vec2 hw_surf = sample_terrain_hw(surf_world_xy);
+			if (hw_surf.x < -1e4 || hw_surf.y < 0.5 || hw_surf.x >= terrain_water_level_z) {
+				discard;
+			}
+			// Guard foreground raised banks/cliffs between camera and water surface
+			float cos_p_r = sqrt(max(0.0, 1.0 - min(0.999, safe_squash * safe_squash)));
+			vec2 dir_xy_r = vec2(sy_t, cy_t) * cos_p_r;
+			float ds_r = max(2.0, terrain_cell_size_vox * 0.5);
+			for (int sr = 1; sr <= 48; sr++) {
+				float dist_r = float(sr) * ds_r;
+				float ray_z_r = eff_wl + safe_squash * dist_r;
+				if (ray_z_r > terrain_z_max_vox) {
+					break;
+				}
+				vec2 hw_occ = sample_terrain_hw(surf_world_xy + dir_xy_r * dist_r);
+				if (hw_occ.x < -1e4) {
+					break;
+				}
+				if (hw_occ.x > ray_z_r + 0.05) {
+					discard;
+				}
+			}
+			if (terrain_fow_enabled) {
+				vec2 fv_surf = sample_terrain_fow_presplit(surf_world_xy);
+				if (eff_fow_exp ? (fv_surf.x < 0.5) : (fv_surf.y < 0.5)) {
+					discard;
+				}
+			}
+		}
+
+		// Pixel-snapped horizontal wave ripple (~1.8x stronger than bed refraction)
+		float row_y = floor(v_local_px.y);
+		float rip_x = sin(row_y * 0.65 + water_time_sec * 3.4 + surf_world_xy.x * 0.12) * water_reflection_ripple_px
+			+ sin(row_y * 1.15 - water_time_sec * 2.1) * (water_reflection_ripple_px * 0.35);
+		vec2 refl_px = vec2(v_local_px.x + rip_x, v_local_px.y);
+
+		// Physically correct inverted mirror_z scan: ASCENDING z_out (NO descending run_len skip!)
+		int z_out = loop_lo;
+		int guard = 0;
+		while (z_out <= loop_hi && guard < 512) {
+			guard += 1;
+			float z_vox_abs = eff_unit_world.z + float(z_out) * z_phys_step * safe_uws;
+			if (z_vox_abs < eff_wl - 0.05) {
+				z_out += has_deform ? 1 : step_stride;
+				continue;
+			}
+			int z_src = z_out;
+			float z_src_f = float(z_out);
+			if (has_deform) {
+				z_src_f = float(z_base) + float(z_out - z_base) / safe_dsz;
+				z_src = int(floor(z_src_f + 0.5));
+				if (z_src < z_lo || z_src > z_hi) {
+					z_out += 1;
+					continue;
+				}
+			}
+			int local_z = z_src - eff_z_offset;
+			int aidx = clamp(frame_idx * slices_per_frame + local_z, 0, lut_count - 1);
+			vec4 lut = texelFetch(slice_lut_tex, ivec2(aidx, 0), 0);
+			ivec2 src_xy = unpack_12b(lut.r);
+			ivec2 tr_xy = unpack_12b(lut.g);
+			ivec2 tr_wh = unpack_12b(lut.b);
+			ivec2 run_meta = unpack_12b(lut.a);
+			bool is_empty = (run_meta.y != 0) || (tr_wh.x <= 0) || (tr_wh.y <= 0);
+			if (is_empty) {
+				z_out += has_deform ? 1 : step_stride;
+				continue;
+			}
+
+			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z_src);
+			vec2 rel;
+			float z_y = float(z_out) * native_eff_step;
+			if (has_deform) {
+				float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
+				vec2 unit_xy = vec2(refl_px.x - kin.x, (refl_px.y - kin.y + 2.0 * z_water_offset_px - z_y) / safe_squash);
+				rel = undeform_unit_xy(unit_xy, u_def, eff_deform_shear) - part_rx_ry;
+			} else {
+				float draw_x = part_rx_ry.x + kin.x;
+				float draw_y_refl = part_rx_ry.y * safe_squash + kin.y - 2.0 * z_water_offset_px + z_y;
+				rel = vec2(refl_px.x - draw_x, (refl_px.y - draw_y_refl) / safe_squash);
+			}
+
+			vec2 p_local = vec2(ca * rel.x + sa * rel.y, -sa * rel.x + ca * rel.y) * inv_sr;
+			vec2 uv_px = p_local + pivot_xy;
+			ivec2 ip = ivec2(floor(uv_px));
+			if (ip.x >= tr_xy.x && ip.y >= tr_xy.y && ip.x < tr_xy.x + tr_wh.x && ip.y < tr_xy.y + tr_wh.y) {
+				ivec2 ap = src_xy + ip;
+				if (texelFetch(color_tex, ap, 0).a >= 0.5) {
+					hit = true;
+					hit_atlas_px = ap;
+					hit_local_px = ip;
+					hit_local_z = local_z;
+					hit_z_out = z_out;
+					break;
+				}
+			}
+			z_out += has_deform ? 1 : step_stride;
+		}
+		if (!hit) {
+			discard;
+		}
+	} else if (use_conforming_shadow) {
 		float cos_p = sqrt(max(0.0, 1.0 - min(0.999, safe_squash * safe_squash)));
 		vec2 sh_k_rot = vec2(shadow_k.x * cy_t - shadow_k.y * sy_t, shadow_k.x * sy_t + shadow_k.y * cy_t);
 
@@ -639,7 +858,7 @@ void fragment() {
 			if (has_deform) {
 				float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 				vec2 unit_xy = g_rot - sh_rot - vec2(kin.x, kin.y / max(0.1, safe_squash));
-				d_rot = undeform_unit_xy(unit_xy, u_def) - part_rx_ry;
+				d_rot = undeform_unit_xy(unit_xy, u_def, eff_deform_shear) - part_rx_ry;
 			} else {
 				d_rot = g_rot - part_rx_ry - sh_rot - vec2(kin.x, kin.y / max(0.1, safe_squash));
 			}
@@ -735,7 +954,7 @@ void fragment() {
 						v_local_px.x - sh_zrx - kin.x,
 						(v_local_px.y - kin.y) / safe_squash - sh_zry
 					);
-					rel = undeform_unit_xy(unit_xy, u_def) - part_rx_ry;
+					rel = undeform_unit_xy(unit_xy, u_def, eff_deform_shear) - part_rx_ry;
 				} else {
 					float sh_wx = part_world_xy.x + z_phys * shadow_k.x;
 					float sh_wy = part_world_xy.y + z_phys * shadow_k.y;
@@ -750,7 +969,7 @@ void fragment() {
 				if (has_deform) {
 					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 					vec2 unit_xy = vec2(v_local_px.x - kin.x, (v_local_px.y - kin.y + z_y) / safe_squash);
-					rel = undeform_unit_xy(unit_xy, u_def) - part_rx_ry;
+					rel = undeform_unit_xy(unit_xy, u_def, eff_deform_shear) - part_rx_ry;
 				} else {
 					float draw_x = part_rx_ry.x + kin.x;
 					float draw_y = part_rx_ry.y * safe_squash + kin.y - z_y;
@@ -815,7 +1034,7 @@ void fragment() {
 		}
 	}
 
-	if (!shadow_only_pass) {
+	if (!shadow_only_pass && !is_refl_pass) {
 		// v1.6.0 U3: Coherent FoW cutoff (no Bayer discard!) strictly before cliffs, X-Ray & lighting
 		if (terrain_binding_enabled && terrain_fow_enabled) {
 			vec2 fv = sample_terrain_fow_presplit(hit_world_xy);
@@ -899,6 +1118,51 @@ void fragment() {
 
 	if (shadow_only_pass) {
 		COLOR = vec4(shadow_rgb, 1.0);
+	} else if (is_refl_pass) {
+		vec4 base_col = texelFetch(color_tex, hit_atlas_px, 0);
+		vec4 norm_s = texelFetch(normal_tex, hit_atlas_px, 0);
+		vec4 em_s = texelFetch(emissive_tex, hit_atlas_px, 0);
+		vec4 tm_s = texelFetch(team_tex, hit_atlas_px, 0);
+
+		vec3 refl_rgb = base_col.rgb;
+		float em_alpha = use_emissive ? em_s.a : 0.0;
+		float tm_alpha = tm_s.a;
+		if (use_team_color && tm_alpha > 0.02) {
+			float lum = dot(refl_rgb, vec3(0.299, 0.587, 0.114));
+			float shade = 0.22 + 1.28 * lum;
+			float hi = (lum > 0.78) ? ((lum - 0.78) * (140.0 / 255.0)) : 0.0;
+			vec3 team_shaded = clamp(team_rgb * shade + vec3(hi), 0.0, 1.0);
+			refl_rgb = mix(refl_rgb, team_shaded, tm_alpha);
+		}
+		if (use_normal_sun && norm_s.a > 0.01) {
+			float c_wy = cos(part_world_yaw);
+			float s_wy = sin(part_world_yaw);
+			vec3 n = norm_s.rgb * 2.0 - 1.0;
+			if (flip_normal_y) {
+				n.y = -n.y;
+			}
+			float n_len = length(n);
+			vec3 n_unit = (n_len > 1e-4) ? (n / n_len) : vec3(0.0, 0.0, 1.0);
+			vec3 n_world = vec3(
+				n_unit.x * c_wy - n_unit.y * s_wy,
+				n_unit.x * s_wy + n_unit.y * c_wy,
+				-n_unit.z
+			);
+			float l_len = length(sun_dir);
+			vec3 l_unit = (l_len > 1e-4) ? (sun_dir / l_len) : vec3(0.4056, 0.4056, 0.8192);
+			float ndotl = max(0.0, dot(n_world, l_unit));
+			float sun_mul = 0.68 + 0.50 * ndotl;
+			refl_rgb *= (sun_mul * (1.0 - em_alpha) + em_alpha);
+		}
+		if (use_emissive && em_alpha > 0.04) {
+			refl_rgb += em_s.rgb * emissive_boost * em_alpha;
+		}
+		float dist_above_wl = max(0.0, hit_world_z_abs - eff_wl);
+		float hull_occ = mix(1.0 - clamp(water_hull_occlude_strength, 0.0, 0.85), 1.0, smoothstep(0.0, 4.5, dist_above_wl));
+		refl_rgb *= hull_occ;
+		refl_rgb = mix(refl_rgb, water_reflection_tint, 0.28);
+		refl_rgb *= v_modulate.rgb;
+		COLOR = vec4(clamp(refl_rgb, 0.0, 1.0), 1.0);
 	} else {
 		vec4 base_col = texelFetch(color_tex, hit_atlas_px, 0);
 		vec4 norm_s = texelFetch(normal_tex, hit_atlas_px, 0);

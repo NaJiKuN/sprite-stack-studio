@@ -1,4 +1,4 @@
-"""Batch W1 (`v1.6.0.3-s1`) Unified 2D Schema, Security Caps, WebGL2 Editor & v279 Tests.
+"""Batch W1 (`v1.6.0.3-s1`) Unified 2D Schema, Security Caps, WebGL2 Editor & v281 Tests.
 
 Covers:
 1. `GET /api/v2/maps/load`:
@@ -27,8 +27,8 @@ Covers:
    - Dynamic `canvasToWorldPos` (`8..511`).
    - `normalizeTrackBBiome`, `validatePointLights`, `validateTactical`.
    - Node-safe `TrackBEditorGL` lifecycle (`active=false` init, `setActive`, `dispose`).
-6. `voxelstack-shell-v279` HTTP contract:
-   - `32/32` `SHELL_URLS` serve `HTTP 200` (including `/modules/track_b_editor_gl.js?v=279`).
+6. `voxelstack-shell-v281` HTTP contract:
+   - `32/32` `SHELL_URLS` serve `HTTP 200` (including `/modules/track_b_editor_gl.js?v=281`).
    - `0` stale `v278` / `v=278` references in `frontend/`.
    - `22/22` JS files pass `node --check`.
    - `frontend/app.js` wires `mapApi?.setActive?.` in both `setOpen` and `tabBtns` click.
@@ -556,7 +556,7 @@ class TestV160SecurityStreamingCaps(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_warnings, [], f"Unexpected ResourceWarning(s): {res_warnings}")
 
 
-class TestV160TrackBEditorGlAndV279(unittest.IsolatedAsyncioTestCase):
+class TestV160TrackBEditorGlAndV280(unittest.IsolatedAsyncioTestCase):
     def _require_node(self) -> str:
         node_bin = shutil.which("node")
         self.assertIsNotNone(node_bin, "node is required for JS contract verification")
@@ -755,16 +755,16 @@ console.log("TRACK_B_EDITOR_PROBE_OK");
         )
         self.assertIn("TRACK_B_EDITOR_PROBE_OK", proc.stdout)
 
-    async def test_02_sw_v279_http_200_zero_v278_and_app_js_wiring(self) -> None:
+    async def test_02_sw_v281_http_200_zero_v278_and_app_js_wiring(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v279";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v281";', sw_text)
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")
         shell_urls = json.loads(m.group(1))
         self.assertEqual(len(shell_urls), 32, f"Expected 32 SHELL_URLS, got {len(shell_urls)}")
-        self.assertIn("/modules/track_b_editor_gl.js?v=279", shell_urls)
+        self.assertIn("/modules/track_b_editor_gl.js?v=281", shell_urls)
 
         for url in shell_urls:
             with self.subTest(url=url):
@@ -884,10 +884,10 @@ class TestV160Pillar6Regressions(unittest.TestCase):
 
         src = roster_js.read_text(encoding="utf-8")
         imp_m = re.search(
-            r'import\s*\{([\s\S]*?)\}\s*from\s*"\./track_b_editor_gl\.js\?v=279";',
+            r'import\s*\{([\s\S]*?)\}\s*from\s*"\./track_b_editor_gl\.js\?v=281";',
             src,
         )
-        self.assertIsNotNone(imp_m, "Missing import from ./track_b_editor_gl.js?v=279")
+        self.assertIsNotNone(imp_m, "Missing import from ./track_b_editor_gl.js?v=281")
         imp_block = imp_m.group(1)
         self.assertIn("validateUnitEntry", imp_block)
         self.assertIn("validateCraterEntry", imp_block)
