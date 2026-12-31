@@ -2232,6 +2232,85 @@ def validate_vst2d_water(raw_water: Any) -> dict[str, Any]:
     }
 
 
+VST2D_FOLIAGE_KEYS: frozenset[str] = frozenset({
+    "grass_enhanced",
+    "grass_density",
+    "grass_blade_height_px",
+    "grass_bend_gain",
+    "wind_vec_xy",
+    "wind_gust_strength",
+    "wind_gust_freq",
+})
+
+
+def validate_vst2d_foliage(raw_foliage: Any) -> dict[str, Any]:
+    """Validate optional `vst2d/1` `foliage` object (strict JSON parity with VoxelTerrainCanvas2D.gd)."""
+    if not isinstance(raw_foliage, dict):
+        raise ValueError("state['foliage'] must be a dict")
+    unknown = set(raw_foliage.keys()) - VST2D_FOLIAGE_KEYS
+    if unknown:
+        raise ValueError(f"state['foliage'] contains unknown key(s): {sorted(unknown, key=str)}")
+    return {
+        "grass_enhanced": (
+            _req_bool(raw_foliage["grass_enhanced"], "foliage.grass_enhanced")
+            if "grass_enhanced" in raw_foliage
+            else False
+        ),
+        "grass_density": (
+            _req_finite_float(
+                raw_foliage["grass_density"], "foliage.grass_density", min_val=0.0, max_val=1.0
+            )
+            if "grass_density" in raw_foliage
+            else 0.65
+        ),
+        "grass_blade_height_px": (
+            _req_finite_float(
+                raw_foliage["grass_blade_height_px"],
+                "foliage.grass_blade_height_px",
+                min_val=1.0,
+                max_val=6.0,
+            )
+            if "grass_blade_height_px" in raw_foliage
+            else 3.0
+        ),
+        "grass_bend_gain": (
+            _req_finite_float(
+                raw_foliage["grass_bend_gain"], "foliage.grass_bend_gain", min_val=0.0, max_val=3.0
+            )
+            if "grass_bend_gain" in raw_foliage
+            else 1.0
+        ),
+        "wind_vec_xy": (
+            _req_json_vec(
+                raw_foliage["wind_vec_xy"],
+                "foliage.wind_vec_xy",
+                lengths=(2,),
+                min_val=-12.0,
+                max_val=12.0,
+            )
+            if "wind_vec_xy" in raw_foliage
+            else [0.0, 0.0]
+        ),
+        "wind_gust_strength": (
+            _req_finite_float(
+                raw_foliage["wind_gust_strength"],
+                "foliage.wind_gust_strength",
+                min_val=0.0,
+                max_val=3.0,
+            )
+            if "wind_gust_strength" in raw_foliage
+            else 0.35
+        ),
+        "wind_gust_freq": (
+            _req_finite_float(
+                raw_foliage["wind_gust_freq"], "foliage.wind_gust_freq", min_val=0.05, max_val=4.0
+            )
+            if "wind_gust_freq" in raw_foliage
+            else 0.65
+        ),
+    }
+
+
 def _default_units_from_props(map_data: dict[str, Any], cell_q10: int) -> list[dict[str, Any]]:
     del cell_q10  # props already store world Q10 coordinates
     out: list[dict[str, Any]] = []
@@ -2458,6 +2537,9 @@ def _build_validated_vst2d_state(
 
     if "water" in state_overrides and state_overrides["water"] is not None:
         state["water"] = validate_vst2d_water(state_overrides["water"])
+
+    if "foliage" in state_overrides and state_overrides["foliage"] is not None:
+        state["foliage"] = validate_vst2d_foliage(state_overrides["foliage"])
 
     return state
 

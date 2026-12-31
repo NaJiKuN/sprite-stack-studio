@@ -62,6 +62,29 @@ const WATER_STATE_KEYS: PackedStringArray = [
 	"trail_budget",
 ]
 
+# v1.6.5 F1: Zero-VRAM unified air force field & interactive pixel grass defaults
+const AIR_MAX_ROTORS: int = 4
+const AIR_MAX_BLASTS: int = 8
+const AIR_BLAST_MAX_AGE_SEC: float = 8.0
+const AIR_BLAST_MIN_ENV: float = 0.01
+const DEFAULT_GRASS_ENHANCED: bool = false
+const DEFAULT_GRASS_DENSITY: float = 0.65
+const DEFAULT_GRASS_BLADE_HEIGHT_PX: float = 3.0
+const DEFAULT_GRASS_BEND_GAIN: float = 1.0
+const DEFAULT_WIND_VEC_XY: Vector2 = Vector2.ZERO
+const DEFAULT_WIND_GUST_STRENGTH: float = 0.35
+const DEFAULT_WIND_GUST_FREQ: float = 0.65
+const DEFAULT_ANIMATE_AIR_FIELD: bool = true
+const FOLIAGE_STATE_KEYS: PackedStringArray = [
+	"grass_enhanced",
+	"grass_density",
+	"grass_blade_height_px",
+	"grass_bend_gain",
+	"wind_vec_xy",
+	"wind_gust_strength",
+	"wind_gust_freq",
+]
+
 const BIOME_PRESETS: Dictionary = {
 	"temperate": {
 		"c0": Vector3(0.32, 0.46, 0.24),
@@ -268,6 +291,57 @@ const BIOME_PRESETS: Dictionary = {
 		_wake_dirty = true
 		_request_redraw()
 
+@export_group("Foliage & Air Field (v1.6.5)")
+@export var grass_enhanced: bool = DEFAULT_GRASS_ENHANCED:
+	set(value):
+		grass_enhanced = value
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 1.0, 0.02) var grass_density: float = DEFAULT_GRASS_DENSITY:
+	set(value):
+		grass_density = clampf(value if is_finite(value) else DEFAULT_GRASS_DENSITY, 0.0, 1.0)
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+@export_range(1.0, 6.0, 0.25) var grass_blade_height_px: float = DEFAULT_GRASS_BLADE_HEIGHT_PX:
+	set(value):
+		grass_blade_height_px = clampf(value if is_finite(value) else DEFAULT_GRASS_BLADE_HEIGHT_PX, 1.0, 6.0)
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 3.0, 0.05) var grass_bend_gain: float = DEFAULT_GRASS_BEND_GAIN:
+	set(value):
+		grass_bend_gain = clampf(value if is_finite(value) else DEFAULT_GRASS_BEND_GAIN, 0.0, 3.0)
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+@export var wind_vec_xy: Vector2 = DEFAULT_WIND_VEC_XY:
+	set(value):
+		var wx: float = clampf(value.x, -12.0, 12.0) if is_finite(value.x) else DEFAULT_WIND_VEC_XY.x
+		var wy: float = clampf(value.y, -12.0, 12.0) if is_finite(value.y) else DEFAULT_WIND_VEC_XY.y
+		wind_vec_xy = Vector2(wx, wy)
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+@export_range(0.0, 3.0, 0.05) var wind_gust_strength: float = DEFAULT_WIND_GUST_STRENGTH:
+	set(value):
+		wind_gust_strength = clampf(value if is_finite(value) else DEFAULT_WIND_GUST_STRENGTH, 0.0, 3.0)
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+@export_range(0.05, 4.0, 0.05) var wind_gust_freq: float = DEFAULT_WIND_GUST_FREQ:
+	set(value):
+		wind_gust_freq = clampf(value if is_finite(value) else DEFAULT_WIND_GUST_FREQ, 0.05, 4.0)
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+@export var animate_air_field: bool = DEFAULT_ANIMATE_AIR_FIELD:
+	set(value):
+		animate_air_field = value
+		_sync_air_field_uniforms()
+		_request_redraw()
+
 @export_group("")
 
 # Map state (CPU source of truth)
@@ -351,6 +425,17 @@ var _wake_trail_tex: ImageTexture = null
 var _wake_vram_bytes: int = 0
 var _wake_dirty: bool = false
 
+# v1.6.5 F1: Zero-VRAM unified air force field state (uniform arrays only, +0 B VRAM)
+var _air_time_sec: float = 0.0
+var _rotor_sources: Dictionary = {}
+var _rotor_ranked_ids: Array[String] = []
+var _rotor_active_count: int = 0
+var _rotor_pos_alt_str: PackedVector4Array = PackedVector4Array()
+var _rotor_rad_ge_ph: PackedVector4Array = PackedVector4Array()
+var _blast_waves: Array[Dictionary] = []
+var _blast_pos_age_pow: PackedVector4Array = PackedVector4Array()
+var _blast_spd_wid_dec: PackedVector4Array = PackedVector4Array()
+
 var _shader: Shader = null
 var _material: ShaderMaterial = null
 var _draw_rect: Rect2 = Rect2(-640.0, -360.0, 1280.0, 720.0)
@@ -375,11 +460,20 @@ func _init() -> void:
 	_wake_params.fill(Vector4.ZERO)
 	_wake_meta.resize(WAKE_MAX_ACTIVE)
 	_wake_meta.fill(Vector4.ZERO)
+	_rotor_pos_alt_str.resize(AIR_MAX_ROTORS)
+	_rotor_pos_alt_str.fill(Vector4.ZERO)
+	_rotor_rad_ge_ph.resize(AIR_MAX_ROTORS)
+	_rotor_rad_ge_ph.fill(Vector4.ZERO)
+	_blast_pos_age_pow.resize(AIR_MAX_BLASTS)
+	_blast_pos_age_pow.fill(Vector4.ZERO)
+	_blast_spd_wid_dec.resize(AIR_MAX_BLASTS)
+	_blast_spd_wid_dec.fill(Vector4.ZERO)
 	_ensure_material()
 
 
 func _exit_tree() -> void:
 	clear_water_wakes(true)
+	clear_air_field()
 
 
 func _enter_tree() -> void:
@@ -404,6 +498,8 @@ func _process(delta: float) -> void:
 		flush_tactical_textures()
 	if not _wake_sources.is_empty():
 		step_water_wakes(delta)
+	if grass_enhanced or wind_vec_xy != Vector2.ZERO or not _rotor_sources.is_empty() or not _blast_waves.is_empty():
+		step_air_field(delta)
 	_update_draw_rect(false)
 
 
@@ -449,6 +545,7 @@ func _ensure_material() -> void:
 		_push_rings_to_material()
 		_push_wakes_to_material()
 		_sync_water_uniforms()
+		_sync_air_field_uniforms()
 	elif material != _material:
 		material = _material
 
@@ -749,6 +846,300 @@ static func compute_water_wave_offset(world_xy: Vector2, time_sec: float, amp: f
 func sample_water_wave_z(world_xy: Vector2, time_sec: float = -1.0) -> float:
 	var t: float = (_time_sec if animate_water else 0.0) if time_sec < 0.0 else time_sec
 	return _water_level_z + compute_water_wave_offset(world_xy, t, water_wave_amp)
+
+
+# ---- v1.6.5 F1: Zero-VRAM Unified Air Force Field & Interactive Pixel Grass ----
+
+static func _deterministic_phase_from_id(id: String) -> float:
+	var h: int = 2166136261
+	var bytes: PackedByteArray = id.to_utf8_buffer()
+	for b in bytes:
+		h = ((h ^ int(b)) * 16777619) & 0x7fffffff
+	return float(h % 6283) / 1000.0
+
+
+## Exact ground-effect multiplier: 1.0 at alt == 0, strictly decreasing with altitude.
+static func compute_rotor_ground_effect(alt_vox: float, ge_height_vox: float) -> float:
+	var alt: float = maxf(0.0, alt_vox) if is_finite(alt_vox) else 0.0
+	var h: float = maxf(0.5, ge_height_vox) if is_finite(ge_height_vox) else 28.0
+	var ratio: float = alt / h
+	return 1.0 / (1.0 + ratio * ratio)
+
+
+func _reset_foliage_defaults() -> void:
+	grass_enhanced = DEFAULT_GRASS_ENHANCED
+	grass_density = DEFAULT_GRASS_DENSITY
+	grass_blade_height_px = DEFAULT_GRASS_BLADE_HEIGHT_PX
+	grass_bend_gain = DEFAULT_GRASS_BEND_GAIN
+	wind_vec_xy = DEFAULT_WIND_VEC_XY
+	wind_gust_strength = DEFAULT_WIND_GUST_STRENGTH
+	wind_gust_freq = DEFAULT_WIND_GUST_FREQ
+
+
+func _is_foliage_default() -> bool:
+	return (
+		grass_enhanced == DEFAULT_GRASS_ENHANCED
+		and is_equal_approx(grass_density, DEFAULT_GRASS_DENSITY)
+		and is_equal_approx(grass_blade_height_px, DEFAULT_GRASS_BLADE_HEIGHT_PX)
+		and is_equal_approx(grass_bend_gain, DEFAULT_GRASS_BEND_GAIN)
+		and wind_vec_xy.is_equal_approx(DEFAULT_WIND_VEC_XY)
+		and is_equal_approx(wind_gust_strength, DEFAULT_WIND_GUST_STRENGTH)
+		and is_equal_approx(wind_gust_freq, DEFAULT_WIND_GUST_FREQ)
+	)
+
+
+func _rebuild_air_field_packed() -> void:
+	if _rotor_pos_alt_str.size() != AIR_MAX_ROTORS:
+		_rotor_pos_alt_str.resize(AIR_MAX_ROTORS)
+	if _rotor_rad_ge_ph.size() != AIR_MAX_ROTORS:
+		_rotor_rad_ge_ph.resize(AIR_MAX_ROTORS)
+	_rotor_pos_alt_str.fill(Vector4.ZERO)
+	_rotor_rad_ge_ph.fill(Vector4.ZERO)
+	_rotor_ranked_ids.clear()
+
+	var ranked: Array[Dictionary] = []
+	for id_k in _rotor_sources.keys():
+		var s: Dictionary = _rotor_sources[id_k]
+		var eff_strength: float = maxf(0.0, float(s["strength"])) * compute_rotor_ground_effect(float(s["alt_vox"]), float(s["ge_height_vox"]))
+		ranked.append({
+			"id": str(s["id"]),
+			"eff_strength": eff_strength,
+			"src": s,
+		})
+	ranked.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var ea: float = float(a["eff_strength"])
+		var eb: float = float(b["eff_strength"])
+		if ea != eb:
+			return ea > eb
+		return str(a["id"]) < str(b["id"])
+	)
+
+	_rotor_active_count = mini(ranked.size(), AIR_MAX_ROTORS)
+	for i in range(_rotor_active_count):
+		var s: Dictionary = ranked[i]["src"] as Dictionary
+		var rpos: Vector2 = s["world_xy"]
+		_rotor_pos_alt_str[i] = Vector4(rpos.x, rpos.y, float(s["alt_vox"]), float(s["strength"]))
+		_rotor_rad_ge_ph[i] = Vector4(float(s["radius_vox"]), float(s["ge_height_vox"]), float(s["phase_off"]), 0.0)
+		_rotor_ranked_ids.append(str(s["id"]))
+
+	if _blast_pos_age_pow.size() != AIR_MAX_BLASTS:
+		_blast_pos_age_pow.resize(AIR_MAX_BLASTS)
+	if _blast_spd_wid_dec.size() != AIR_MAX_BLASTS:
+		_blast_spd_wid_dec.resize(AIR_MAX_BLASTS)
+	_blast_pos_age_pow.fill(Vector4.ZERO)
+	_blast_spd_wid_dec.fill(Vector4.ZERO)
+
+	var bcnt: int = mini(_blast_waves.size(), AIR_MAX_BLASTS)
+	for i in range(bcnt):
+		var b: Dictionary = _blast_waves[i]
+		var bpos: Vector2 = b["world_xy"]
+		_blast_pos_age_pow[i] = Vector4(bpos.x, bpos.y, float(b["age_sec"]), float(b["power"]))
+		_blast_spd_wid_dec[i] = Vector4(float(b["speed_vox_s"]), float(b["ring_width_vox"]), float(b["decay_rate"]), 0.0)
+
+
+func _sync_air_field_uniforms() -> void:
+	if _material == null:
+		return
+	if _rotor_pos_alt_str.size() != AIR_MAX_ROTORS:
+		_rotor_pos_alt_str.resize(AIR_MAX_ROTORS)
+		_rotor_pos_alt_str.fill(Vector4.ZERO)
+	if _rotor_rad_ge_ph.size() != AIR_MAX_ROTORS:
+		_rotor_rad_ge_ph.resize(AIR_MAX_ROTORS)
+		_rotor_rad_ge_ph.fill(Vector4.ZERO)
+	if _blast_pos_age_pow.size() != AIR_MAX_BLASTS:
+		_blast_pos_age_pow.resize(AIR_MAX_BLASTS)
+		_blast_pos_age_pow.fill(Vector4.ZERO)
+	if _blast_spd_wid_dec.size() != AIR_MAX_BLASTS:
+		_blast_spd_wid_dec.resize(AIR_MAX_BLASTS)
+		_blast_spd_wid_dec.fill(Vector4.ZERO)
+	_material.set_shader_parameter("grass_enhanced", grass_enhanced)
+	_material.set_shader_parameter("grass_density", clampf(grass_density, 0.0, 1.0))
+	_material.set_shader_parameter("grass_blade_height_px", clampf(grass_blade_height_px, 1.0, 6.0))
+	_material.set_shader_parameter("grass_bend_gain", clampf(grass_bend_gain, 0.0, 3.0))
+	_material.set_shader_parameter("u_air_time_sec", _air_time_sec)
+	_material.set_shader_parameter("u_wind_vec_xy", wind_vec_xy)
+	_material.set_shader_parameter("u_wind_gust_strength", clampf(wind_gust_strength, 0.0, 3.0))
+	_material.set_shader_parameter("u_wind_gust_freq", clampf(wind_gust_freq, 0.05, 4.0))
+	_material.set_shader_parameter("u_rotor_count", mini(_rotor_active_count, AIR_MAX_ROTORS))
+	_material.set_shader_parameter("u_rotor_pos_alt_str", _rotor_pos_alt_str)
+	_material.set_shader_parameter("u_rotor_rad_ge_ph", _rotor_rad_ge_ph)
+	_material.set_shader_parameter("u_blast_count", mini(_blast_waves.size(), AIR_MAX_BLASTS))
+	_material.set_shader_parameter("u_blast_pos_age_pow", _blast_pos_age_pow)
+	_material.set_shader_parameter("u_blast_spd_wid_dec", _blast_spd_wid_dec)
+
+
+## Register or update a rotor downwash source. Rejects empty/whitespace id or NaN/Inf.
+func register_rotor_downwash_source(
+	id: String,
+	world_xy: Vector2,
+	alt_vox: float,
+	strength: float,
+	radius_vox: float = 42.0,
+	ge_height_vox: float = 28.0
+) -> bool:
+	var clean_id: String = id.strip_edges()
+	if clean_id.is_empty():
+		return false
+	if (
+		not is_finite(world_xy.x)
+		or not is_finite(world_xy.y)
+		or not is_finite(alt_vox)
+		or not is_finite(strength)
+		or not is_finite(radius_vox)
+		or not is_finite(ge_height_vox)
+	):
+		return false
+	_rotor_sources[clean_id] = {
+		"id": clean_id,
+		"world_xy": world_xy,
+		"alt_vox": maxf(0.0, alt_vox),
+		"strength": maxf(0.0, strength),
+		"radius_vox": maxf(1.0, radius_vox),
+		"ge_height_vox": maxf(0.5, ge_height_vox),
+		"phase_off": _deterministic_phase_from_id(clean_id),
+	}
+	_rebuild_air_field_packed()
+	_sync_air_field_uniforms()
+	_request_redraw()
+	return true
+
+
+## Remove a rotor downwash source and re-rank remaining sources immediately.
+func unregister_rotor_downwash_source(id: String) -> void:
+	var clean_id: String = id.strip_edges()
+	if _rotor_sources.erase(clean_id):
+		_rebuild_air_field_packed()
+		_sync_air_field_uniforms()
+		_request_redraw()
+
+
+## Trigger an expanding radial blast shockwave ring (max 8 active, evicts oldest).
+func trigger_blast_shockwave(
+	world_xy: Vector2,
+	power: float = 4.0,
+	speed_vox_s: float = 95.0,
+	ring_width_vox: float = 14.0,
+	decay_rate: float = 1.65
+) -> bool:
+	if (
+		not is_finite(world_xy.x)
+		or not is_finite(world_xy.y)
+		or not is_finite(power)
+		or not is_finite(speed_vox_s)
+		or not is_finite(ring_width_vox)
+		or not is_finite(decay_rate)
+	):
+		return false
+	if power <= 0.0:
+		return false
+	if _blast_waves.size() >= AIR_MAX_BLASTS:
+		_blast_waves.pop_front()
+	_blast_waves.append({
+		"world_xy": world_xy,
+		"age_sec": 0.0,
+		"power": power,
+		"speed_vox_s": maxf(1.0, speed_vox_s),
+		"ring_width_vox": maxf(1.0, ring_width_vox),
+		"decay_rate": maxf(0.0, decay_rate),
+	})
+	_rebuild_air_field_packed()
+	_sync_air_field_uniforms()
+	_request_redraw()
+	return true
+
+
+## Advance air field time and active blast rings, expiring faded shockwaves.
+func step_air_field(delta: float) -> void:
+	var dt: float = clampf(delta if is_finite(delta) else 0.0, 0.0, 0.25)
+	if animate_air_field:
+		_air_time_sec += dt
+	if not _blast_waves.is_empty():
+		var kept: Array[Dictionary] = []
+		for b in _blast_waves:
+			var new_age: float = float(b["age_sec"]) + dt
+			var decay: float = maxf(0.0, float(b["decay_rate"]))
+			if new_age <= AIR_BLAST_MAX_AGE_SEC and exp(-new_age * decay) >= AIR_BLAST_MIN_ENV:
+				b["age_sec"] = new_age
+				kept.append(b)
+		_blast_waves = kept
+	_rebuild_air_field_packed()
+	_sync_air_field_uniforms()
+	if _loaded and (grass_enhanced or not _rotor_sources.is_empty() or not _blast_waves.is_empty()):
+		queue_redraw()
+
+
+## Clear all rotor downwash sources and blast rings and reset air field time to 0.
+func clear_air_field() -> void:
+	_rotor_sources.clear()
+	_rotor_ranked_ids.clear()
+	_rotor_active_count = 0
+	_blast_waves.clear()
+	_air_time_sec = 0.0
+	_rebuild_air_field_packed()
+	_sync_air_field_uniforms()
+	_request_redraw()
+
+
+## Return air field manager diagnostics (0 B VRAM — uniform arrays only).
+func get_air_field_stats() -> Dictionary:
+	return {
+		"rotor_count": mini(_rotor_active_count, AIR_MAX_ROTORS),
+		"blast_count": mini(_blast_waves.size(), AIR_MAX_BLASTS),
+		"ranked_rotor_ids": _rotor_ranked_ids.duplicate(),
+		"air_time_sec": _air_time_sec,
+		"grass_enhanced": grass_enhanced,
+		"wind_vec_xy": wind_vec_xy,
+	}
+
+
+## Exact CPU mirror of shader eval_air_force_xy (uses _air_time_sec when time_sec < 0.0).
+func sample_air_force_xy(world_xy: Vector2, time_sec: float = -1.0, phase_seed: float = 0.0) -> Vector2:
+	if not is_finite(world_xy.x) or not is_finite(world_xy.y):
+		return Vector2.ZERO
+	var t: float = _air_time_sec if (not is_finite(time_sec) or time_sec < 0.0) else time_sec
+	var ps: float = phase_seed if is_finite(phase_seed) else 0.0
+	var ph: float = world_xy.x * 0.045 + world_xy.y * 0.031 + ps * TAU
+	var gust: float = 1.0 + wind_gust_strength * (
+		0.65 * sin(t * wind_gust_freq * TAU - ph)
+		+ 0.35 * sin(t * wind_gust_freq * 11.7 + ph * 1.37)
+	)
+	var force: Vector2 = wind_vec_xy * maxf(0.0, gust)
+
+	var rcnt: int = mini(_rotor_active_count, AIR_MAX_ROTORS)
+	for i in range(rcnt):
+		var p: Vector4 = _rotor_pos_alt_str[i]
+		var rg: Vector4 = _rotor_rad_ge_ph[i]
+		var strength: float = maxf(0.0, p.w)
+		if strength <= 0.0:
+			continue
+		var ge: float = compute_rotor_ground_effect(p.z, rg.y)
+		var safe_r: float = maxf(1.0, rg.x)
+		var d := Vector2(world_xy.x - p.x, world_xy.y - p.y)
+		var dist: float = d.length()
+		var gauss: float = exp(-(dist * dist) / (safe_r * safe_r))
+		var center_damp: float = smoothstep(0.0, 2.0, dist)
+		var rad_dir: Vector2 = (d / dist) if dist > 1e-4 else Vector2.ZERO
+		var flutter: float = 1.0 + 0.22 * sin(t * 34.0 + dist * 0.65 + ps * 12.5663706 + rg.z)
+		force += rad_dir * (strength * ge * gauss * center_damp * flutter)
+
+	var bcnt: int = mini(_blast_waves.size(), AIR_MAX_BLASTS)
+	for i in range(bcnt):
+		var bp: Vector4 = _blast_pos_age_pow[i]
+		var bs: Vector4 = _blast_spd_wid_dec[i]
+		var power: float = maxf(0.0, bp.w)
+		if power <= 0.0:
+			continue
+		var age: float = maxf(0.0, bp.z)
+		var d := Vector2(world_xy.x - bp.x, world_xy.y - bp.y)
+		var dist: float = d.length()
+		var ring_r: float = age * maxf(1.0, bs.x)
+		var dr: float = (dist - ring_r) / maxf(1.0, bs.y)
+		var env: float = exp(-(dr * dr)) * exp(-age * maxf(0.0, bs.z))
+		var center_damp: float = smoothstep(0.0, 1.5, dist)
+		var rad_dir: Vector2 = (d / dist) if dist > 1e-4 else Vector2.ZERO
+		force += rad_dir * (power * env * center_damp)
+
+	return force
 
 
 # ---- v1.6.4 W3: Sailed-Path Turning Wake Manager ----
@@ -1599,6 +1990,7 @@ func _sync_all_uniforms() -> void:
 	_sync_camera_uniforms()
 	_sync_lighting_uniforms()
 	_sync_water_uniforms()
+	_sync_air_field_uniforms()
 	if _loaded:
 		_sync_grid_uniforms()
 	else:
@@ -1760,6 +2152,7 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	set_fow_enabled(false)
 	clear_tactical_rings()
 	clear_water_wakes(true)
+	clear_air_field()
 
 	var hw_bytes: PackedByteArray = _height_wet_buf.to_byte_array()
 	var splat_bytes: PackedByteArray = raw_s.duplicate()
@@ -1820,6 +2213,7 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	_sync_biome_uniforms(_biome_colors)
 	_sync_lighting_uniforms()
 	_sync_water_uniforms()
+	_sync_air_field_uniforms()
 	_sync_camera_uniforms()
 	_request_redraw()
 	return {
@@ -1871,7 +2265,7 @@ func is_flooded(wx: float, wy: float) -> bool:
 
 
 ## Deform terrain in-place with a crater bowl, subtle rim, scorch mark, and local river BFS flood.
-func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vox: float = 1.5) -> Dictionary:
+func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vox: float = 1.5, emit_shockwave: bool = false) -> Dictionary:
 	if (
 		not _loaded
 		or _heights.is_empty()
@@ -2052,6 +2446,8 @@ func carve_crater(world_xy: Vector2, radius_vox: float, depth_vox: float, rim_vo
 		"depth_vox": depth_vox,
 		"rim_vox": rim_vox,
 	})
+	if emit_shockwave:
+		trigger_blast_shockwave(world_xy, maxf(1.5, radius_vox * 0.22), 95.0, maxf(8.0, radius_vox * 0.65), 1.65)
 	return {
 		"ok": true,
 		"breached_water": breached_water,
@@ -2207,6 +2603,16 @@ func get_terrain_shader_binding() -> Dictionary:
 		"water_wave_amp": water_wave_amp,
 		"water_enhanced": water_enhanced,
 		"water_shallow_rgb": preset["water_shallow"],
+		"air_time_sec": _air_time_sec,
+		"wind_vec_xy": wind_vec_xy,
+		"wind_gust_strength": wind_gust_strength,
+		"wind_gust_freq": wind_gust_freq,
+		"rotor_count": mini(_rotor_active_count, AIR_MAX_ROTORS),
+		"rotor_pos_alt_str": _rotor_pos_alt_str.duplicate(),
+		"rotor_rad_ge_ph": _rotor_rad_ge_ph.duplicate(),
+		"blast_count": mini(_blast_waves.size(), AIR_MAX_BLASTS),
+		"blast_pos_age_pow": _blast_pos_age_pow.duplicate(),
+		"blast_spd_wid_dec": _blast_spd_wid_dec.duplicate(),
 	}
 
 
@@ -2476,6 +2882,16 @@ func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
 			"bed_refraction_strength": bed_refraction_strength,
 			"wave_amp": water_wave_amp,
 			"trail_budget": wake_trail_budget,
+		}
+	if not _is_foliage_default():
+		out["foliage"] = {
+			"grass_enhanced": grass_enhanced,
+			"grass_density": grass_density,
+			"grass_blade_height_px": grass_blade_height_px,
+			"grass_bend_gain": grass_bend_gain,
+			"wind_vec_xy": [wind_vec_xy.x, wind_vec_xy.y],
+			"wind_gust_strength": wind_gust_strength,
+			"wind_gust_freq": wind_gust_freq,
 		}
 	return out
 
@@ -2891,6 +3307,80 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 			w_trail_budget = int(tbf)
 		has_water = true
 
+	var has_foliage: bool = false
+	var f_grass_enhanced: bool = DEFAULT_GRASS_ENHANCED
+	var f_grass_density: float = DEFAULT_GRASS_DENSITY
+	var f_grass_blade_height_px: float = DEFAULT_GRASS_BLADE_HEIGHT_PX
+	var f_grass_bend_gain: float = DEFAULT_GRASS_BEND_GAIN
+	var f_wind_vec_xy: Vector2 = DEFAULT_WIND_VEC_XY
+	var f_wind_gust_strength: float = DEFAULT_WIND_GUST_STRENGTH
+	var f_wind_gust_freq: float = DEFAULT_WIND_GUST_FREQ
+	if state.has("foliage"):
+		var fol_v: Variant = state["foliage"]
+		if typeof(fol_v) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "foliage must be a dictionary"}
+		var fd: Dictionary = fol_v as Dictionary
+		for fk in fd.keys():
+			if typeof(fk) != TYPE_STRING or not FOLIAGE_STATE_KEYS.has(fk as String):
+				return {"ok": false, "error": "foliage contains unknown key: %s" % str(fk)}
+		if fd.has("grass_enhanced"):
+			if typeof(fd["grass_enhanced"]) != TYPE_BOOL:
+				return {"ok": false, "error": "foliage.grass_enhanced must be a boolean"}
+			f_grass_enhanced = fd["grass_enhanced"] as bool
+		if fd.has("grass_density"):
+			var gd_v: Variant = fd["grass_density"]
+			if not _is_finite_num(gd_v):
+				return {"ok": false, "error": "foliage.grass_density must be a finite number"}
+			var gdf: float = float(gd_v)
+			if gdf < 0.0 or gdf > 1.0:
+				return {"ok": false, "error": "foliage.grass_density out of range [0.0..1.0]"}
+			f_grass_density = gdf
+		if fd.has("grass_blade_height_px"):
+			var gh_v: Variant = fd["grass_blade_height_px"]
+			if not _is_finite_num(gh_v):
+				return {"ok": false, "error": "foliage.grass_blade_height_px must be a finite number"}
+			var ghf: float = float(gh_v)
+			if ghf < 1.0 or ghf > 6.0:
+				return {"ok": false, "error": "foliage.grass_blade_height_px out of range [1.0..6.0]"}
+			f_grass_blade_height_px = ghf
+		if fd.has("grass_bend_gain"):
+			var gb_v: Variant = fd["grass_bend_gain"]
+			if not _is_finite_num(gb_v):
+				return {"ok": false, "error": "foliage.grass_bend_gain must be a finite number"}
+			var gbf: float = float(gb_v)
+			if gbf < 0.0 or gbf > 3.0:
+				return {"ok": false, "error": "foliage.grass_bend_gain out of range [0.0..3.0]"}
+			f_grass_bend_gain = gbf
+		if fd.has("wind_vec_xy"):
+			var wv_v: Variant = fd["wind_vec_xy"]
+			if typeof(wv_v) != TYPE_ARRAY or (wv_v as Array).size() != 2:
+				return {"ok": false, "error": "foliage.wind_vec_xy must be a 2-element numeric array"}
+			var wva: Array = wv_v as Array
+			if not _is_finite_num(wva[0]) or not _is_finite_num(wva[1]):
+				return {"ok": false, "error": "foliage.wind_vec_xy entries must be finite numbers"}
+			var wvx: float = float(wva[0])
+			var wvy: float = float(wva[1])
+			if wvx < -12.0 or wvx > 12.0 or wvy < -12.0 or wvy > 12.0:
+				return {"ok": false, "error": "foliage.wind_vec_xy out of range [-12.0..12.0]"}
+			f_wind_vec_xy = Vector2(wvx, wvy)
+		if fd.has("wind_gust_strength"):
+			var wg_v: Variant = fd["wind_gust_strength"]
+			if not _is_finite_num(wg_v):
+				return {"ok": false, "error": "foliage.wind_gust_strength must be a finite number"}
+			var wgf: float = float(wg_v)
+			if wgf < 0.0 or wgf > 3.0:
+				return {"ok": false, "error": "foliage.wind_gust_strength out of range [0.0..3.0]"}
+			f_wind_gust_strength = wgf
+		if fd.has("wind_gust_freq"):
+			var wf_v: Variant = fd["wind_gust_freq"]
+			if not _is_finite_num(wf_v):
+				return {"ok": false, "error": "foliage.wind_gust_freq must be a finite number"}
+			var wff: float = float(wf_v)
+			if wff < 0.05 or wff > 4.0:
+				return {"ok": false, "error": "foliage.wind_gust_freq out of range [0.05..4.0]"}
+			f_wind_gust_freq = wff
+		has_foliage = true
+
 	var resolved_map_path: String = ""
 	if not map_path_val.is_empty():
 		var is_abs: bool = (
@@ -2940,6 +3430,7 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		set_fow_enabled(false)
 		clear_tactical_rings()
 		clear_water_wakes(true)
+		clear_air_field()
 		if _fow_buf.size() != n:
 			_fow_buf.resize(n)
 		_fow_buf.fill(0)
@@ -2968,6 +3459,8 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 
 	if not has_water:
 		_reset_water_defaults()
+	if not has_foliage:
+		_reset_foliage_defaults()
 
 	# --- Phase 3: Apply state overrides, sync uniforms, replay craters ---
 	if has_biome:
@@ -3026,6 +3519,15 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		bed_refraction_strength = w_bed_refraction_strength
 		water_wave_amp = w_wave_amp
 		wake_trail_budget = w_trail_budget
+
+	if has_foliage:
+		grass_enhanced = f_grass_enhanced
+		grass_density = f_grass_density
+		grass_blade_height_px = f_grass_blade_height_px
+		grass_bend_gain = f_grass_bend_gain
+		wind_vec_xy = f_wind_vec_xy
+		wind_gust_strength = f_wind_gust_strength
+		wind_gust_freq = f_wind_gust_freq
 
 	_sync_all_uniforms()
 	_request_redraw()

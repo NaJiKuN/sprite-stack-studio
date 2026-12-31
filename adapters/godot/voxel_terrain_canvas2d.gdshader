@@ -75,6 +75,22 @@ uniform vec4 u_wake_params[8];      // x = speed, y = half_len, z = half_w, w = 
 uniform vec4 u_wake_meta[8];        // x = pt_count, y = fade_alpha, z = lifetime_sec, w = reserved
 uniform sampler2D u_wake_trail_tex : filter_nearest, repeat_disable;
 
+// v1.6.5 F1: Zero-VRAM unified air force field & interactive pixel grass
+uniform bool grass_enhanced = false;
+uniform float grass_density = 0.65;
+uniform float grass_blade_height_px = 3.0;
+uniform float grass_bend_gain = 1.0;
+uniform float u_air_time_sec = 0.0;
+uniform vec2 u_wind_vec_xy = vec2(0.0);
+uniform float u_wind_gust_strength = 0.35;
+uniform float u_wind_gust_freq = 0.65;
+uniform int u_rotor_count = 0;
+uniform vec4 u_rotor_pos_alt_str[4];
+uniform vec4 u_rotor_rad_ge_ph[4];
+uniform int u_blast_count = 0;
+uniform vec4 u_blast_pos_age_pow[8];
+uniform vec4 u_blast_spd_wid_dec[8];
+
 // Biome palette
 uniform vec3 biome_c0 = vec3(0.62, 0.52, 0.37);          // Primary ground
 uniform vec3 biome_c1 = vec3(0.32, 0.44, 0.24);          // Secondary ground
@@ -357,6 +373,66 @@ vec4 eval_water_wake(vec2 hit_w, vec2 wp_s, float t_w) {
 	}
 
 	return vec4(arm_foam, stern_wash, collar_foam, local_flux);
+}
+
+// v1.6.5 F1: Unified zero-VRAM air force field (CPU parity: VoxelTerrainCanvas2D.sample_air_force_xy)
+vec2 eval_air_force_xy(vec2 wxy, float t_air, float phase_seed) {
+	const float TAU_F = 6.28318530718;
+	float ph = wxy.x * 0.045 + wxy.y * 0.031 + phase_seed * TAU_F;
+	float gust = 1.0 + u_wind_gust_strength * (
+		0.65 * sin(t_air * u_wind_gust_freq * TAU_F - ph)
+		+ 0.35 * sin(t_air * u_wind_gust_freq * 11.7 + ph * 1.37)
+	);
+	vec2 force = u_wind_vec_xy * max(0.0, gust);
+
+	int rcnt = clamp(u_rotor_count, 0, 4);
+	for (int i = 0; i < 4; i++) {
+		if (i >= rcnt) {
+			break;
+		}
+		vec4 p = u_rotor_pos_alt_str[i];
+		vec4 rg = u_rotor_rad_ge_ph[i];
+		float strength = max(0.0, p.w);
+		if (strength <= 0.0) {
+			continue;
+		}
+		float alt = max(0.0, p.z);
+		float ge_h = max(0.5, rg.y);
+		float ratio = alt / ge_h;
+		float ge = 1.0 / (1.0 + ratio * ratio);
+		float safe_r = max(1.0, rg.x);
+		vec2 d = wxy - p.xy;
+		float dist = length(d);
+		float gauss = exp(-(dist * dist) / (safe_r * safe_r));
+		float center_damp = smoothstep(0.0, 2.0, dist);
+		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+		float flutter = 1.0 + 0.22 * sin(t_air * 34.0 + dist * 0.65 + phase_seed * 12.5663706 + rg.z);
+		force += rad_dir * (strength * ge * gauss * center_damp * flutter);
+	}
+
+	int bcnt = clamp(u_blast_count, 0, 8);
+	for (int i = 0; i < 8; i++) {
+		if (i >= bcnt) {
+			break;
+		}
+		vec4 bp = u_blast_pos_age_pow[i];
+		vec4 bs = u_blast_spd_wid_dec[i];
+		float power = max(0.0, bp.w);
+		if (power <= 0.0) {
+			continue;
+		}
+		float age = max(0.0, bp.z);
+		vec2 d = wxy - bp.xy;
+		float dist = length(d);
+		float ring_r = age * max(1.0, bs.x);
+		float dr = (dist - ring_r) / max(1.0, bs.y);
+		float env = exp(-(dr * dr)) * exp(-age * max(0.0, bs.z));
+		float center_damp = smoothstep(0.0, 1.5, dist);
+		vec2 rad_dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+		force += rad_dir * (power * env * center_damp);
+	}
+
+	return force;
 }
 
 // ---- Coordinate & map sampling helpers ----
@@ -689,6 +765,7 @@ void fragment() {
 	float slope_mag = 0.0;
 	float wall_n_blend = 0.0;
 	bool water_tilt_active = false;
+	bool grass_tilt_active = false;
 	float local_max_h = hit_z;
 	if (!is_water) {
 		float eps = max(1.0, cell_size_vox * 0.25);
@@ -902,11 +979,12 @@ void fragment() {
 		}
 
 		// v1.6.0 U3: 2-bit packed vehicle/unit tread marks on soil/snow/sand only (skip water, cliffs & roads)
+		float tread_val = 0.0;
 		if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
-			float tread = sample_tread_at(hit_w);
-			if (tread > 0.01) {
+			tread_val = sample_tread_at(hit_w);
+			if (tread_val > 0.01) {
 				vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
-				albedo = mix(albedo, tread_col, clamp(tread * 0.72, 0.0, 0.72));
+				albedo = mix(albedo, tread_col, clamp(tread_val * 0.72, 0.0, 0.72));
 			}
 		}
 
@@ -915,6 +993,94 @@ void fragment() {
 		if (scorch > 0.01) {
 			vec3 char_col = vec3(0.09, 0.08, 0.07);
 			albedo = mix(albedo, char_col, clamp(scorch * 0.85, 0.0, 0.88));
+		}
+
+		// v1.6.5 F1: Interactive pixel-art grass blades & unified air-field deflection (0 B VRAM, +0 DC)
+		if (grass_enhanced && !is_cliff_face && sp.r > 0.35 && sp.b <= 0.35 && scorch <= 0.15) {
+			float flatten = clamp(tread_val * 1.15, 0.0, 1.0);
+			float stand = 1.0 - flatten * 0.85;
+			float blade_h = clamp(grass_blade_height_px, 1.0, 6.0);
+			float gain = clamp(grass_bend_gain, 0.0, 3.0);
+			float active_thr = 1.0 - clamp(grass_density, 0.0, 1.0);
+			float max_bend = blade_h * 0.95 + 0.5;
+			vec2 base_air = eval_air_force_xy(hit_w, u_air_time_sec, 0.0);
+			vec2 up_dir = vec2(-sin_y, -cos_y);
+			vec2 sun_opp = (length(sun_dir_world.xy) > 1e-4) ? -normalize(sun_dir_world.xy) : vec2(-0.7071, 0.7071);
+
+			vec2 tuft_cell = floor(wp_s / 3.0);
+			bool hit_blade = false;
+			bool hit_shadow = false;
+			float best_u = -1.0;
+			float best_var = 0.0;
+			vec2 best_bend = vec2(0.0);
+
+			for (int dy = -1; dy <= 1; dy++) {
+				for (int dx = -1; dx <= 1; dx++) {
+					vec2 nc = tuft_cell + vec2(float(dx), float(dy));
+					float nh = hash21(nc + vec2(3.17, 7.91));
+					if (nh < active_thr) {
+						continue;
+					}
+					vec2 anchor = nc * 3.0 + vec2(
+						0.5 + floor(hash21(nc + vec2(11.3, 2.7)) * 2.0),
+						0.5 + floor(hash21(nc + vec2(5.1, 13.9)) * 2.0)
+					);
+					float gust_var = 1.0 + 0.18 * u_wind_gust_strength * sin(u_air_time_sec * u_wind_gust_freq * 6.2831853 + nc.x * 0.71 + nc.y * 0.53 + nh * 6.2831853);
+					vec2 air_f = base_air * gust_var;
+					vec2 raw_bend = air_f * (0.28 * gain * stand * (blade_h / 3.0));
+					float blen = length(raw_bend);
+					vec2 bend_px = (blen > max_bend && blen > 1e-4) ? (raw_bend * (max_bend / blen)) : raw_bend;
+
+					float eff_h = max(0.6, blade_h * (0.65 + 0.45 * hash21(nc + vec2(29.1, 1.3))) * stand);
+					float upright_h = eff_h * clamp(1.0 - length(bend_px) / max(1.0, blade_h * 1.45), 0.22, 1.0);
+					vec2 tip_off = up_dir * (upright_h * 0.65) + bend_px;
+					vec2 rel = (wp_s + vec2(0.5)) - anchor;
+
+					vec2 sh_px = floor(anchor + sun_opp * 0.8 + bend_px * 0.25);
+					if (all(equal(wp_s, sh_px))) {
+						hit_shadow = true;
+					}
+
+					float seg_l2 = dot(tip_off, tip_off);
+					float u = (seg_l2 > 1e-4) ? clamp(dot(rel, tip_off) / seg_l2, 0.0, 1.0) : 0.0;
+					vec2 closest = tip_off * u;
+					float d_px = length(rel - closest);
+					if (d_px <= 0.62 && u > best_u) {
+						hit_blade = true;
+						best_u = u;
+						best_var = nh;
+						best_bend = bend_px;
+					}
+				}
+			}
+
+			if (hit_shadow && !hit_blade) {
+				albedo *= mix(0.76, 0.90, flatten);
+			}
+			if (hit_blade) {
+				vec3 g_root = mix(biome_c0, biome_c1, 0.45) * 0.74;
+				vec3 g_mid = mix(biome_c0 * 0.92, biome_c1 * 1.08, 0.55);
+				vec3 g_tip = clamp(mix(biome_c0, biome_c1, 0.50) * 1.28 + vec3(0.03, 0.05, 0.01), 0.0, 1.0);
+				vec3 blade_col = (best_u < 0.5)
+					? mix(g_root, g_mid, best_u * 2.0)
+					: mix(g_mid, g_tip, (best_u - 0.5) * 2.0);
+				blade_col = clamp(blade_col + (best_var - 0.5) * 0.08, 0.0, 1.0);
+				if (flatten > 0.01) {
+					vec3 crushed_col = mix(blade_col * 0.58, strata_dark_rgb, 0.40);
+					blade_col = mix(blade_col, crushed_col, flatten * 0.85);
+				}
+				albedo = mix(albedo, blade_col, clamp(0.78 + 0.20 * best_u, 0.0, 0.98));
+
+				vec2 g_tilt = best_bend * (0.09 * best_u * stand);
+				float gt_len = length(g_tilt);
+				if (gt_len > 0.14) {
+					g_tilt *= (0.14 / gt_len);
+				}
+				if (gt_len > 1e-4) {
+					n_w = normalize(vec3(g_tilt, 1.0));
+					grass_tilt_active = true;
+				}
+			}
 		}
 	}
 
@@ -1034,7 +1200,7 @@ void fragment() {
 		float nrz = n_w.z;
 		vec3 wall_cam_n = normalize(vec3(nrx, nry * squash_y, max(0.15, nry * cos_p + nrz * squash_y)));
 		NORMAL = normalize(mix(vec3(0.0, 0.0, 1.0), wall_cam_n, wall_n_blend));
-	} else if (water_tilt_active) {
+	} else if (water_tilt_active || grass_tilt_active) {
 		float nrx = n_w.x * cos_y - n_w.y * sin_y;
 		float nry = n_w.x * sin_y + n_w.y * cos_y;
 		float nrz = n_w.z;

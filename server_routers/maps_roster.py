@@ -566,6 +566,11 @@ def _validate_vst2d_optional_sections(obj: dict[str, Any]) -> None:
                 obj.pop("water", None)
             else:
                 obj["water"] = engine_tileset.validate_vst2d_water(obj["water"])
+        if "foliage" in obj:
+            if obj["foliage"] is None:
+                obj.pop("foliage", None)
+            else:
+                obj["foliage"] = engine_tileset.validate_vst2d_foliage(obj["foliage"])
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
