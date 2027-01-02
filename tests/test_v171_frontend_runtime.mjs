@@ -6,7 +6,7 @@
  *    sonic wave & laser beam, vst2d/1 export/import round-trip, shader uniform hygiene.
  * 3. tab_map_roster.js diffLockstepTraces(): identical, diverged unit field, diverged rng_state_u64 hex,
  *    i64 decimal string, no_overlapping_ticks, diverged_before_window.
- * 4. viewer3d_gl.js: strictly 2 top-level static ES imports (?v=286), setViewMode, setDepthBuckets,
+ * 4. viewer3d_gl.js: strictly 2 top-level static ES imports (?v=287), setViewMode, setDepthBuckets,
  *    setPresenterMode, setDeformPreview, postMessage actions, 0 leaked listeners on setActive(false)/dispose().
  */
 
@@ -131,9 +131,9 @@ test("tab_map_roster: diffLockstepTraces handles all 6 forensics cases", async (
   try {
     const src = fs.readFileSync(path.join(REPO_ROOT, "frontend/modules/tab_map_roster.js"), "utf8");
     const rewritten = src
-      .replace('"../i18n.js?v=286"', '"./i18n_stub.mjs"')
-      .replace('"./api_client.js?v=286"', '"./api_stub.mjs"')
-      .replace('"./track_b_editor_gl.js?v=286"', '"./tb_stub.mjs"');
+      .replace('"../i18n.js?v=287"', '"./i18n_stub.mjs"')
+      .replace('"./api_client.js?v=287"', '"./api_stub.mjs"')
+      .replace('"./track_b_editor_gl.js?v=287"', '"./tb_stub.mjs"');
 
     fs.writeFileSync(
       path.join(tmpDir, "i18n_stub.mjs"),
@@ -275,12 +275,12 @@ test("tab_map_roster: diffLockstepTraces handles all 6 forensics cases", async (
   }
 });
 
-test("viewer3d_gl: strictly 2 static ES imports (?v=286), view/deform/presenter API, postMessage & 0 leaked listeners", async () => {
+test("viewer3d_gl: strictly 2 static ES imports (?v=287), view/deform/presenter API, postMessage & 0 leaked listeners", async () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, "frontend/viewer3d_gl.js"), "utf8");
   const imports = [...src.matchAll(/^import\s+[\s\S]*?\s+from\s+"([^"]+)";/gm)].map((m) => m[1]);
   assert.deepEqual(imports, [
-    "/runtime/vsvox_loader.js?v=286",
-    "/runtime/voxel_gl_runtime.js?v=286",
+    "/runtime/vsvox_loader.js?v=287",
+    "/runtime/voxel_gl_runtime.js?v=287",
   ]);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vs_v171_v3d_"));
@@ -293,8 +293,8 @@ test("viewer3d_gl: strictly 2 static ES imports (?v=286), view/deform/presenter 
 
   try {
     const rewritten = src
-      .replace('"/runtime/vsvox_loader.js?v=286"', '"./vsvox_stub.mjs"')
-      .replace('"/runtime/voxel_gl_runtime.js?v=286"', '"./gl_stub.mjs"');
+      .replace('"/runtime/vsvox_loader.js?v=287"', '"./vsvox_stub.mjs"')
+      .replace('"/runtime/voxel_gl_runtime.js?v=287"', '"./gl_stub.mjs"');
     fs.writeFileSync(
       path.join(tmpDir, "vsvox_stub.mjs"),
       "export const createProceduralVsvoxAsset = () => ({ id: 'demo', parts: [] }); export const loadVsvoxFromUrl = async () => ({ id: 'demo', parts: [] });\n"

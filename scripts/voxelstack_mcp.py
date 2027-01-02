@@ -52,10 +52,10 @@ MAX_TOOLS_LIST_BYTES = 14336
 _VALID_BIOMES = frozenset({"temperate", "desert", "arctic", "urban_ruins", "archipelago"})
 _VALID_ROLES = frozenset({"infantry", "vehicle", "aircraft", "building", "any"})
 _VALID_EXPORT_FORMATS = frozenset(
-    {"path_a", "spritesheet", "aseprite", "single_html", "tileset", "map_2d", "terrain_2d"}
+    {"path_a", "spritesheet", "aseprite", "single_html", "tileset", "map_2d", "terrain_2d", "vox", "glb", "package", "apng"}
 )
 _VALID_BUILD_MODES = frozenset(
-    {"csg_plan", "csg_raw", "ply", "import_3d", "import_vox", "import_slices", "refine_ref"}
+    {"csg_plan", "csg_raw", "ply", "import_3d", "import_vox", "import_slices", "refine_ref", "from_png"}
 )
 _VALID_WORLD_ACTIONS = frozenset({"generate_map", "validate_map", "build_roster", "install_sdk"})
 _VALID_SCENE_MODES = frozenset({"headless", "vulkan"})
@@ -100,6 +100,54 @@ class ToolDomainError(Exception):
         super().__init__(message)
         self.valid_values = valid_values
         self.fix_resource = fix_resource
+
+
+_VALID_DIRECTIVES = frozenset({"volume", "walk", "tiles", "effects", "identity"})
+
+TASK_MICRO_DIRECTIVES: dict[str, str] = {
+    "volume": (
+        "VOLUME DIRECTIVE: Verify 7-view sightlines (open hoops/frames/arches), paint surface details via "
+        "`paint_stamp` (never clogs empty air), bridge 1-2 vox gaps via `weld_gaps` before dropping islands, "
+        "and confirm watertight `.glb` (`six_volumes == 6 * occupied_voxels`)."
+    ),
+    "walk": (
+        "WALK DIRECTIVE: Keep shoulder/hip joints attached to torso, enforce >=1 grounded stance foot per frame, "
+        "verify arm-leg counter-swing and half-cycle leg swap, check ablation (`occ_xor > 0`, never recolor-only), "
+        "and lock asymmetric held items to their declared handedness side."
+    ),
+    "tiles": (
+        "TILES DIRECTIVE: Prefer `--autotile-16-verified` for 2-material transitions (monotone 5-pt curve + "
+        "0-seam edge-pair proof + explicit `mask5`/`mask10` diagonal policy) and preserve replicated cardinal "
+        "AO borders on `wang16`/`blob47` voxel tilesets."
+    ),
+    "effects": (
+        "EFFECTS DIRECTIVE: Structure 3-act `vsvfx/1` timing (anticipation -> impact -> dissipate), lock ramps to "
+        "`VFX_RAMPS`, keep behind-ink glow unobstructed, verify `64 px` visual QA (`clip_ok` & clean tail), "
+        "and export lossless 8-bit straight-alpha `APNG` alongside spritesheets."
+    ),
+    "identity": (
+        "IDENTITY DIRECTIVE: Preserve head/torso/leg height bands and palette histogram overlap across front, "
+        "side, back, and iso views; enable `--exterior-outline-only` to protect 1-px openings; thicken thin "
+        "`4x4` thumbnail cues; and enforce `allowed_region_mask` during auto-repair."
+    ),
+}
+
+
+def _resolve_micro_directive(explicit: str | None = None, *, role: str = "any", fmt: str = "") -> dict[str, str] | None:
+    key = str(explicit or "").strip().lower()
+    if key in TASK_MICRO_DIRECTIVES:
+        return {"topic": key, "text": TASK_MICRO_DIRECTIVES[key]}
+    r = str(role or "").strip().lower()
+    f = str(fmt or "").strip().lower()
+    if f in ("tileset", "map_2d", "terrain_2d"):
+        return {"topic": "tiles", "text": TASK_MICRO_DIRECTIVES["tiles"]}
+    if f in ("glb", "vox", "package"):
+        return {"topic": "volume", "text": TASK_MICRO_DIRECTIVES["volume"]}
+    if r == "infantry":
+        return {"topic": "walk", "text": TASK_MICRO_DIRECTIVES["walk"]}
+    if r in ("building", "vehicle"):
+        return {"topic": "volume", "text": TASK_MICRO_DIRECTIVES["volume"]}
+    return None
 
 
 def _read_server_version() -> str:
@@ -487,13 +535,18 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "description": "csg_plan|csg_raw|ply|import_3d|import_vox|import_slices|refine_ref"},
+                    "mode": {"type": "string", "description": "csg_plan|csg_raw|ply|import_3d|import_vox|import_slices|refine_ref|from_png"},
                     "source_path": {"type": "string", "description": "Jailed input path"},
                     "inline_spec_json": {"type": "string", "description": "Inline vscsg/2 or vsply/1 JSON"},
                     "body_plan": {"type": "string", "description": "biped_trooper|quadruped_mech|tracked_hull|vtol_craft|turret_bunker"},
-                    "surface_patterns": {"type": "array", "items": {"type": "string"}, "description": "panel_seams, rivet_trim, bayer_weathering"},
+                    "surface_patterns": {"type": "array", "items": {"type": "string"}, "description": "panel_seams, rivet_trim, bayer_weathering, wood_planks, stone_masonry, roof_tiles, leaf_clusters, cloth_folds, metal_glints"},
                     "ref_path": {"type": "string", "description": "Jailed reference PNG path"},
                     "mode_grid_snap": {"type": "boolean", "description": "Grid-snap on refine_ref (default true)"},
+                    "thickness_profile": {"type": "string", "description": "bevel|rounded for from_png"},
+                    "back_fill": {"type": "string", "description": "plain|mirrored for from_png"},
+                    "weld_gaps": {"type": "integer", "description": "Bridge 1..2 vox gaps (0=off)"},
+                    "animation_clip": {"type": "string", "description": "glTF clip name/idx for import_3d"},
+                    "fps": {"type": "integer", "description": "Clip sampling FPS (default 12)"},
                     "out_dir": {"type": "string", "description": "Jailed output dir"},
                     "asset_id": {"type": "string", "description": "Asset id"},
                     "scale": {"type": "number", "description": "Scale factor (default 1.0)"},
@@ -522,6 +575,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "arcs": {"type": "string", "description": "Clip name for arcs sheet"},
                     "focus": {"type": "string", "description": "Part id for focus sheet"},
                     "changes": {"type": "boolean", "description": "Changed-frame diff sheet"},
+                    "sightlines": {"type": "boolean", "description": "7-view sightline openings"},
+                    "compact_telemetry": {"type": "boolean", "description": "<300-tok ASCII telemetry"},
+                    "identity_check": {"type": "boolean", "description": "Multi-view identity audit"},
+                    "directive": {"type": "string", "description": "volume|walk|tiles|effects|identity"},
                     "include_image": {"type": "boolean", "description": "Include 3x2 PNG (default true)"},
                 },
                 "additionalProperties": False,
@@ -539,6 +596,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "ramp": {"type": "string", "description": "Ramp from 25 VFX_RAMPS"},
                     "frames": {"type": "integer", "description": "Strip frames 4..16 (default 8)"},
                     "emit_gif": {"type": "boolean", "description": "Emit preview GIF"},
+                    "emit_apng": {"type": "boolean", "description": "Emit lossless RGBA APNG"},
                     "include_image": {"type": "boolean", "description": "Include strip PNG (default true)"},
                 },
                 "additionalProperties": False,
@@ -555,6 +613,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "biome": {"type": "string", "description": biome_d},
                     "role": {"type": "string", "description": role_d},
                     "out_path": {"type": "string", "description": "Jailed output path for repaired JSON"},
+                    "allowed_region_mask": {"type": "string", "description": "Jailed mask PNG or 'x0,y0,x1,y1'"},
+                    "weld_gaps": {"type": "boolean", "description": "Smart 6-conn gap weld"},
                     "include_spec": {"type": "boolean", "description": "Include repaired_spec (default false)"},
                     "include_before_after_image": {"type": "boolean", "description": "Include before/after PNG"},
                 },
@@ -579,11 +639,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "craft_export_bundle",
-            "description": "Export path_a, spritesheet, aseprite, single_html, tileset, map_2d, or terrain_2d.",
+            "description": "Export path_a, spritesheet, aseprite, single_html, tileset, map_2d, terrain_2d, vox, glb, package, or apng.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": {"type": "string", "description": "path_a|spritesheet|aseprite|single_html|tileset|map_2d|terrain_2d"},
+                    "format": {"type": "string", "description": "path_a|spritesheet|aseprite|single_html|tileset|map_2d|terrain_2d|vox|glb|package|apng"},
                     "out_dir": {"type": "string", "description": "Jailed output dir"},
                     "source_path": {"type": "string", "description": "Jailed input path (optional for tileset)"},
                     "asset_id": {"type": "string", "description": "Asset id"},
@@ -610,6 +670,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "pixel_scale": {"type": "number", "description": "Terrain 2D scale 1..8"},
                     "state_json_path": {"type": "string", "description": "Jailed vst2d/1 JSON"},
                     "godot_res_dir": {"type": "string", "description": "Godot res:// dir"},
+                    "apng": {"type": "boolean", "description": "Also emit lossless APNG"},
+                    "exterior_outline_only": {"type": "boolean", "description": "Keep interior openings un-outlined"},
+                    "autotile_16_verified": {"type": "boolean", "description": "0-seam 16-corner autotile"},
                     "include_image": {"type": "boolean", "description": "Include preview PNG"},
                 },
                 "required": ["format", "out_dir"],
@@ -839,7 +902,8 @@ def _render_prompt_messages(name: str, args: dict[str, Any]) -> dict[str, Any]:
             f"2. BASELINE: Call `craft_audit_vfx(preset='{preset}', ramp='{ramp}', frames=8)` and visually inspect the contact strip.\n"
             f"3. AUTHOR: Extend or compose a 3-act `vsvfx/1` tree (anticipation -> impact/sustain -> dissipate with `bayer4`/`shrink` fade, `palette_lock: true`, `outline_px <= 2`, peak specks <= 192).\n"
             f"4. REPAIR & COMPARE: Run `craft_auto_repair` on any framing/fade failure and rank variants via `craft_tournament`.\n"
-            f"5. EXPORT & PROVE: Export spritesheet via `craft_export_bundle(format='spritesheet', fps=12, cell_px=64)` and verify in-situ via `scene_headless_capture(vfx_preset=..., mode='headless')`."
+            f"5. EXPORT & PROVE: Export spritesheet via `craft_export_bundle(format='spritesheet', fps=12, cell_px=64)` and verify in-situ via `scene_headless_capture(vfx_preset=..., mode='headless')`.\n"
+            f"{TASK_MICRO_DIRECTIVES['effects']}"
         )
     elif name == "compose_2d_tactical_battlefield":
         biome = str(args["biome"]).strip()
@@ -1118,6 +1182,7 @@ class McpServer:
         asset_id: str,
         base_dir: Path | None = None,
         drop_floating: bool = False,
+        weld_gaps: int = 0,
     ) -> tuple[Path, str, dict[str, Any] | None]:
         from engine import csg_voxel as engine_csg
         from engine import ply_dsl as engine_ply
@@ -1146,6 +1211,7 @@ class McpServer:
                 asset_id=asset_id,
                 ao_strength=ao_strength,
                 drop_floating=drop_floating,
+                weld_gaps=int(weld_gaps),
                 strict=True,
             )
             return Path(built["vsvox_path"]), schema_tag, None
@@ -1156,7 +1222,13 @@ class McpServer:
                 f"Invalid {schema_tag} spec: {(val.get('errors') or [])[:3]}",
                 fix_resource="voxelstack://schemas/vscsg2",
             )
-        bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True, base_dir=base_dir)
+        bundle = engine_csg.compile_csg_spec(
+            spec,
+            drop_floating=drop_floating,
+            strict=True,
+            base_dir=base_dir,
+            weld_gaps=int(weld_gaps),
+        )
         vs_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
             bundle,
             ao_strength=ao_strength,
@@ -1261,6 +1333,9 @@ class McpServer:
         )
         include_image = bool(args.get("include_image", True))
         drop_floating = bool(args.get("drop_floating", False))
+        weld_gaps = int(args.get("weld_gaps", 0))
+        if weld_gaps not in (0, 1, 2):
+            raise ToolDomainError("weld_gaps must be 0, 1, or 2")
         scale = float(args.get("scale", 1.0))
 
         if "out_dir" in args:
@@ -1287,7 +1362,7 @@ class McpServer:
                 overrides["surface_patterns"] = list(args["surface_patterns"])
             spec = engine_csg.build_csg_from_body_plan(bp, overrides=overrides)
             vs_path, schema_tag, bundle = self._compile_spec_to_vsvox(
-                spec, out_dir, asset_id=aid, drop_floating=drop_floating
+                spec, out_dir, asset_id=aid, drop_floating=drop_floating, weld_gaps=weld_gaps
             )
             extra_meta["schema"] = schema_tag
             extra_meta["body_plan"] = bp
@@ -1311,11 +1386,30 @@ class McpServer:
                 spec = _parse_inline_spec(args["inline_spec_json"])
                 aid = _sanitize_id(args.get("asset_id") or str(spec.get("asset_id") or mode))
             vs_path, schema_tag, bundle = self._compile_spec_to_vsvox(
-                spec, out_dir, asset_id=aid, base_dir=base_dir, drop_floating=drop_floating
+                spec, out_dir, asset_id=aid, base_dir=base_dir, drop_floating=drop_floating, weld_gaps=weld_gaps
             )
             extra_meta["schema"] = schema_tag
             lr = engine_inv.render_look_round_strip(str(vs_path), out_dir, asset_id=aid, compiled_bundle=bundle)
             preview_png = Path(lr["strip_path"])
+        elif mode == "from_png":
+            if "source_path" not in args:
+                raise ToolDomainError("mode='from_png' requires 'source_path'")
+            src = self._resolve_safe_path(args["source_path"], must_exist=True)
+            aid = _sanitize_id(args.get("asset_id") or src.stem)
+            from engine import png_extruder as engine_png
+
+            res = engine_png.extrude_png_to_vsvox(
+                src,
+                out_dir,
+                asset_id=aid,
+                thickness_profile=str(args.get("thickness_profile", "rounded")),
+                back_fill=str(args.get("back_fill", "mirrored")),
+                weld_gaps=weld_gaps if weld_gaps in (1, 2) else 1,
+            )
+            vs_path = Path(res["vsvox_path"])
+            lr = engine_inv.render_look_round_strip(str(vs_path), out_dir, asset_id=aid)
+            preview_png = Path(lr["strip_path"])
+            extra_meta["extrude_summary"] = {k: v for k, v in res.items() if k in ("dims_wdz", "voxel_count", "palette_colors", "thickness_profile", "back_fill", "components_6conn_after")}
         elif mode == "import_slices":
             if "source_path" not in args:
                 raise ToolDomainError("mode='import_slices' requires 'source_path'")
@@ -1339,7 +1433,10 @@ class McpServer:
             cli_sub = mode.replace("_", "-")
             cmd = [sys.executable, str(REPO_ROOT / "cli.py"), cli_sub, str(src), "--out", str(out_dir)]
             if mode in ("import_3d", "import_vox"):
-                cmd.extend(["--format", "vsvox"])
+                if mode == "import_3d" and args.get("animation_clip") is not None:
+                    cmd.extend(["--animation-clip", str(args["animation_clip"]), "--fps", str(int(args.get("fps", 12)))])
+                else:
+                    cmd.extend(["--format", "vsvox"])
             elif mode == "refine_ref":
                 if "ref_path" not in args:
                     raise ToolDomainError("mode='refine_ref' requires 'ref_path'")
@@ -1543,6 +1640,36 @@ class McpServer:
         }
         if mqa_summary is not None:
             payload["motion_qa"] = mqa_summary
+        mdir = _resolve_micro_directive(args.get("directive"), role=role)
+        if mdir is not None:
+            payload["micro_directive"] = mdir
+        if bool(args.get("sightlines")) or bool(args.get("compact_telemetry")) or bool(args.get("identity_check")):
+            from engine import spritesheet_exporter as engine_sheet
+            from engine import volumetric_qa as engine_vqa
+            from engine import vsvox as engine_vsvox
+
+            if compiled_bundle is not None and compiled_bundle.get("parts"):
+                vqa_parts = list(compiled_bundle["parts"])
+                vqa_dz = float(compiled_bundle.get("canonical_dz", 1.0))
+            else:
+                dec_v = engine_vsvox.decode_vsvox(vs_path.read_bytes())
+                vqa_parts, _ = engine_sheet.vsvox_decoded_to_compiled_parts(dec_v, frame_idx=0)
+                vqa_dz = float(dec_v.get("canonical_dz", 1.0))
+            if bool(args.get("sightlines")):
+                payload["sightlines"] = engine_vqa.audit_seven_view_sightlines(vqa_parts, canonical_dz=vqa_dz)
+            if bool(args.get("compact_telemetry")):
+                ct = engine_vqa.build_compact_telemetry(vqa_parts)
+                payload["compact_telemetry"] = ct["text"]
+            if bool(args.get("identity_check")):
+                import numpy as np
+
+                view_imgs: dict[str, Any] = {}
+                for vn, yw in (("front", 0.0), ("right", 90.0), ("back", 180.0), ("left", 270.0)):
+                    dda_v = engine_inv.render_parts_orthographic_dda(
+                        vqa_parts, canvas_hw=(48, 48), yaw_deg=yw, elev_deg=0.0, canonical_dz=vqa_dz, screen_center_xy=(24.0, 42.0), shaded=False
+                    )
+                    view_imgs[vn] = np.asarray(dda_v["rgba"], dtype=np.uint8)
+                payload["identity_check"] = engine_mqa.audit_character_identity_consistency(view_imgs)
         next_acts = (
             ["craft_auto_repair(...)"]
             if not payload["ok"]
@@ -1641,6 +1768,11 @@ class McpServer:
             gif_path = work_dir / f"{aid}_vfx.gif"
             gif_res = engine_vfx.render_vfx_gif(compiled, gif_path)
             payload["gif_path"] = str(gif_res.get("gif_path") or gif_path)
+        if bool(args.get("emit_apng", False)):
+            apng_path = work_dir / f"{aid}_vfx.apng"
+            apng_res = engine_vfx.render_vfx_apng(compiled, apng_path)
+            payload["apng_path"] = str(apng_res.get("apng_path") or apng_path)
+        payload["micro_directive"] = {"topic": "effects", "text": TASK_MICRO_DIRECTIVES["effects"]}
 
         return self._make_tool_result(
             payload,
@@ -1682,8 +1814,30 @@ class McpServer:
         else:
             out_path = self._new_work_dir("auto_repair") / f"{aid}.repaired.json"
 
+        allowed_mask: Any = None
+        if args.get("allowed_region_mask"):
+            raw_m = str(args["allowed_region_mask"]).strip()
+            parts_csv = [tok.strip() for tok in raw_m.split(",") if tok.strip()]
+            if len(parts_csv) == 4 and all(p.lstrip("-").isdigit() for p in parts_csv):
+                allowed_mask = [int(p) for p in parts_csv]
+            else:
+                from PIL import Image
+                import numpy as np
+
+                mp = self._resolve_safe_path(raw_m, must_exist=True)
+                with Image.open(mp) as im_m:
+                    arr_m = np.asarray(im_m.convert("L"), dtype=np.uint8)
+                allowed_mask = arr_m >= 128
+
         try:
-            res = auto_repair_spec(spec, biome=biome, role=role, base_dir=base_dir)
+            res = auto_repair_spec(
+                spec,
+                biome=biome,
+                role=role,
+                base_dir=base_dir,
+                allowed_region_mask=allowed_mask,
+                weld_gaps=bool(args.get("weld_gaps", False)),
+            )
         except (ValueError, OSError, KeyError) as exc:
             raise ToolDomainError(f"Auto-repair failed: {exc}") from exc
 
@@ -1800,7 +1954,12 @@ class McpServer:
                         fps = int(args.get("fps", 12))
                         cell_px = int(args.get("cell_px", 64))
                         meta = engine_vfx.export_vfx_spritesheet(
-                            compiled, out_dir, asset_id=aid, fps=fps, cell_px=cell_px
+                            compiled,
+                            out_dir,
+                            asset_id=aid,
+                            fps=fps,
+                            cell_px=cell_px,
+                            emit_apng=bool(args.get("apng", False)),
                         )
                         diff_name = (meta.get("maps") or {}).get("diffuse")
                         if isinstance(diff_name, str):
@@ -1835,6 +1994,8 @@ class McpServer:
                     godot_res_dir=str(args.get("godot_res_dir") or ""),
                     asset_id=aid,
                     hd_subpixel_2x=hd_2x,
+                    emit_apng=bool(args.get("apng", False)),
+                    exterior_outline_only=bool(args.get("exterior_outline_only", False)),
                 )
                 diff_name = (meta.get("maps") or {}).get("diffuse")
                 if isinstance(diff_name, str):
@@ -1849,6 +2010,66 @@ class McpServer:
                     "aseprite_json": str(out_dir / meta["aseprite_json"]) if meta.get("aseprite_json") else None,
                     "loop_seam_audit": meta.get("loop_seam_audit", {}),
                     "preview_png": str(preview_png) if preview_png else None,
+                }
+            elif fmt == "vox":
+                from engine.interop_exporter import export_vsvox_to_vox
+
+                vs_path = _ensure_vsvox()
+                meta = export_vsvox_to_vox(vs_path, out_dir / f"{aid}.vox", asset_id=aid)
+                payload = {"ok": True, "micro_directive": _resolve_micro_directive(fmt="vox"), **meta}
+            elif fmt == "glb":
+                from engine.interop_exporter import export_vsvox_to_glb
+
+                vs_path = _ensure_vsvox()
+                meta = export_vsvox_to_glb(vs_path, out_dir / f"{aid}.glb", asset_id=aid)
+                payload = {"ok": True, "micro_directive": _resolve_micro_directive(fmt="glb"), **meta}
+            elif fmt == "package":
+                from engine.interop_exporter import export_voxel_package
+
+                vs_path = _ensure_vsvox()
+                src_spec = src if (src is not None and src.suffix.lower() == ".json") else None
+                meta = export_voxel_package(
+                    vs_path,
+                    out_dir / f"{aid}_package.zip",
+                    asset_id=aid,
+                    source_spec_path=src_spec,
+                    dirs=int(args.get("dirs", 8)),
+                )
+                payload = {"ok": True, "micro_directive": _resolve_micro_directive(fmt="package"), **meta}
+            elif fmt == "apng":
+                assert src is not None
+                if src.suffix.lower() == ".json":
+                    spec = _parse_inline_spec(src.read_text(encoding="utf-8"), label=src.name)
+                    if str(spec.get("schema") or "") == "vsvfx/1":
+                        from engine import vfx_tree as engine_vfx
+
+                        compiled, rep = engine_vfx.compile_vfx_tree(spec)
+                        if not rep.get("ok") or compiled is None:
+                            raise ToolDomainError(f"vsvfx/1 compile failed: {(rep.get('errors') or [])[:4]}")
+                        apng_res = engine_vfx.render_vfx_apng(
+                            compiled, out_dir / f"{aid}_anim.apng", fps=int(args.get("fps", 12)), cell_px=int(args.get("cell_px", 64))
+                        )
+                        payload = {"ok": True, "format": "apng", "asset_id": aid, **apng_res}
+                        return self._make_tool_result(payload, png_path=None, include_image=False)
+                from engine.spritesheet_exporter import export_vsvox_spritesheet
+
+                vs_path = _ensure_vsvox()
+                meta = export_vsvox_spritesheet(
+                    vs_path,
+                    out_dir,
+                    dirs=int(args.get("dirs", 8)),
+                    shadow=_check_enum(args.get("shadow", "projected"), _VALID_SHADOW_MODES, "shadow"),
+                    outline=int(args.get("outline", 1)),
+                    asset_id=aid,
+                    emit_aseprite_json=False,
+                    emit_apng=True,
+                )
+                payload = {
+                    "ok": True,
+                    "format": "apng",
+                    "asset_id": aid,
+                    "apng_path": str(out_dir / str(meta.get("apng_file") or f"{aid}_anim.apng")),
+                    "sheet_json": str(out_dir / f"{aid}_sheet.json"),
                 }
             elif fmt == "aseprite":
                 from engine.aseprite_importer import export_vsvox_to_aseprite
@@ -1875,9 +2096,19 @@ class McpServer:
                 )
                 payload = {"ok": True, "format": fmt, "presenter": presenter, **meta}
             elif fmt == "tileset":
-                from engine.tileset_exporter import export_voxel_tileset
+                from engine.tileset_exporter import export_verified_autotile_16, export_voxel_tileset
 
                 biome = _check_enum(args.get("biome", "temperate"), _VALID_BIOMES, "biome", fix_resource="voxelstack://catalog/biomes")
+                if bool(args.get("autotile_16_verified", False)):
+                    meta = export_verified_autotile_16(
+                        biome=biome,
+                        out_dir=out_dir,
+                        tile_px=int(args.get("tile_vox", 16)),
+                        name=args.get("asset_id"),
+                    )
+                    preview_png = Path(meta["files"]["atlas"])
+                    payload = {"ok": True, "format": fmt, "biome": biome, "mode": "autotile16_verified", "out_dir": str(out_dir), "tile_count": 16, "seam_proof": meta["seam_proof"], "atlas": meta["files"]["atlas"]}
+                    return self._make_tool_result(payload, png_path=preview_png, include_image=include_image)
                 ts_mode = _check_enum(args.get("mode", "wang16"), _VALID_TILESET_MODES, "mode")
                 tile_vox = int(args.get("tile_vox", 16))
                 floors = int(args.get("floors", 2))

@@ -638,6 +638,18 @@ def _build_import_3d_parser() -> argparse.ArgumentParser:
         default="any",
         help="Asset category for orientation review rules (default: any)",
     )
+    p.add_argument(
+        "--animation-clip",
+        type=str,
+        default=None,
+        help="Optional glTF 2.0 skinned animation clip name or index to sample into a multi-frame .vsvox",
+    )
+    p.add_argument(
+        "--fps",
+        type=float,
+        default=12.0,
+        help="Sampling FPS for --animation-clip (default: 12.0)",
+    )
     return p
 
 
@@ -649,6 +661,39 @@ def _run_import_3d(argv: list[str]) -> int:
     if not bundle_dir.exists():
         print(f"[error] Sculta bundle directory not found: {bundle_dir}", file=sys.stderr)
         return 1
+
+    if getattr(args, "animation_clip", None) is not None:
+        from engine import mesh_voxelizer as engine_mv
+
+        glb_file = bundle_dir
+        if bundle_dir.is_dir():
+            cands = sorted(bundle_dir.glob("*.glb"))
+            if not cands:
+                print(f"[error] No .glb file found inside {bundle_dir} for --animation-clip", file=sys.stderr)
+                return 1
+            glb_file = cands[0]
+        asset_id = _sanitize_id(args.asset_id or glb_file.stem)
+        out_dir = Path(args.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        t0 = time.perf_counter()
+        try:
+            res = engine_mv.voxelize_glb_animation_to_vsvox(
+                glb_file,
+                out_dir,
+                animation_clip=args.animation_clip,
+                fps=float(args.fps),
+                target_max_dim=int(args.slices or 32),
+                asset_id=asset_id,
+            )
+        except (ValueError, OSError, FileNotFoundError, struct.error, EOFError, json.JSONDecodeError) as exc:
+            print(f"[error] import-3d --animation-clip failed: {exc}", file=sys.stderr)
+            return 1
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"[import-3d:anim] {glb_file.name} clip='{res['clip_name']}' -> {res['vsvox_path']} "
+            f"({res['frame_count']} frames @ {res['fps']} fps, {ms:.1f} ms)"
+        )
+        return 0
 
     meta_asset_id = None
     meta_file = bundle_dir / "part_metadata.json"
@@ -1113,6 +1158,8 @@ def _build_build_csg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
     p.add_argument("--kit-dir", type=str, default=None, help="Optional root directory for resolving extends/use relative JSON files")
     p.add_argument("--drop-floating", action="store_true", help="Automatically remove disconnected floating voxel dust")
+    p.add_argument("--weld-gaps", type=int, choices=[0, 1, 2], default=0, help="Deterministically bridge 1- or 2-voxel gaps between 6-connected islands (0=off, default: 0)")
+    p.add_argument("--weld-max-cells", type=int, default=12, help="Max bridge voxels per part for --weld-gaps (default: 12)")
     return p
 
 
@@ -1164,6 +1211,8 @@ def _run_build_csg(argv: list[str]) -> int:
             drop_floating=bool(args.drop_floating),
             strict=True,
             base_dir=base_dir,
+            weld_gaps=int(args.weld_gaps),
+            weld_max_cells=int(args.weld_max_cells),
         )
     except (ValueError, OSError, EOFError) as exc:
         print(f"[error] CSG compile failed: {exc}", file=sys.stderr)
@@ -1299,10 +1348,14 @@ def _build_refine_ref_parser() -> argparse.ArgumentParser:
         prog="cli.py refine-ref",
         description="Refine an imported .glb/.vox/.vsvox asset against a single reference image (Pose -> Carve -> De-Light -> Splitter -> .vsvox).",
     )
-    p.add_argument("model_input", type=str, help="Input .glb, .obj, .vox, or .vsvox file")
-    p.add_argument("--ref", type=str, required=True, help="Reference sprite/concept image (.png/.jpg)")
+    p.add_argument("model_input", type=str, help="Input .glb, .obj, .vox, .vsvox, or .png (with --from-png)")
+    p.add_argument("--ref", type=str, required=False, default=None, help="Reference sprite/concept image (.png/.jpg; optional when --from-png is set)")
     p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    p.add_argument("--from-png", action="store_true", help="Zero-LLM single-PNG silhouette extrusion into .vsvox (Union of Inscribed Balls / bevel)")
+    p.add_argument("--thickness-profile", choices=["bevel", "rounded"], default="rounded", help="Depth profile for --from-png (default: rounded)")
+    p.add_argument("--back-fill", choices=["plain", "mirrored"], default="mirrored", help="Back-face coloring policy for --from-png (default: mirrored)")
+    p.add_argument("--breathing-idle-4f", action="store_true", help="Also emit deterministic 4-frame DP seam-carving breathing idle strip & APNG for --from-png")
     p.add_argument("--split", type=str, default="auto", help="Part splitting AFTER de-lighting: 'auto', 'none', or path to parts.json")
     p.add_argument("--mirror-x", action="store_true", help="Enable per-part stereo-mirror carving around estimated x_sym")
     p.add_argument("--max-carve", type=int, default=2, help="Max surface carve depth in voxels (default: 2)")
@@ -1339,10 +1392,48 @@ def _run_refine_ref(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     src_path = Path(args.model_input).expanduser().resolve()
-    ref_path = Path(args.ref).expanduser().resolve()
     if not src_path.is_file():
         print(f"[error] Model input not found: {src_path}", file=sys.stderr)
         return 1
+
+    if bool(args.from_png):
+        from engine import png_extruder as engine_png
+
+        out_dir = Path(args.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        asset_id = _sanitize_id(args.asset_id or src_path.stem)
+        target_wdz = _parse_target_size_wdz(args.target_size)
+        t_max = max(target_wdz[:2]) if target_wdz is not None else 32
+        t0 = time.perf_counter()
+        try:
+            res = engine_png.extrude_png_to_vsvox(
+                src_path,
+                out_dir,
+                asset_id=asset_id,
+                target_size=int(t_max),
+                thickness_profile=str(args.thickness_profile),
+                back_fill=str(args.back_fill),
+            )
+            if bool(args.breathing_idle_4f):
+                idle_res = engine_png.generate_breathing_idle_4f(src_path, out_dir=out_dir, asset_id=asset_id)
+                res["breathing_idle_4f"] = {
+                    "sheet_path": idle_res["sheet_path"],
+                    "apng_path": idle_res["apng_path"],
+                }
+        except (ValueError, OSError, FileNotFoundError) as exc:
+            print(f"[error] refine-ref --from-png failed: {exc}", file=sys.stderr)
+            return 1
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"[refine-ref:from-png] {src_path.name} -> {res['vsvox_path']} "
+            f"({res['dims_wdz']}, {res['voxel_count']} voxels, profile={res['thickness_profile']}, {ms:.1f} ms)"
+        )
+        return 0
+
+    if not args.ref:
+        print("[error] --ref is required unless --from-png is specified", file=sys.stderr)
+        return 1
+    ref_path = Path(args.ref).expanduser().resolve()
     if not ref_path.is_file():
         print(f"[error] Reference image not found: {ref_path}", file=sys.stderr)
         return 1
@@ -1908,6 +1999,16 @@ def _build_export_spritesheet_parser() -> argparse.ArgumentParser:
         default=True,
         help="Emit standard Aseprite JSON with frame durations, tags, events, and ground_speed (default: enabled)",
     )
+    p.add_argument(
+        "--apng",
+        action="store_true",
+        help="Also emit a lossless 8-bit RGBA animated PNG (.apng) alongside the spritesheet",
+    )
+    p.add_argument(
+        "--exterior-outline-only",
+        action="store_true",
+        help="Restrict silhouette outline to exterior border only so interior windows/hoop openings stay open",
+    )
     return p
 
 
@@ -1946,6 +2047,7 @@ def _run_export_spritesheet(argv: list[str]) -> int:
                 cell_px=int(args.cell_size),
                 num_frames=int(args.frames),
                 emit_aseprite_json=bool(args.aseprite_json),
+                emit_apng=bool(args.apng),
             )
             ms = (time.perf_counter() - t0) * 1000.0
             n_fr = len(meta["animations"]["default"]["frames"])
@@ -1965,6 +2067,8 @@ def _run_export_spritesheet(argv: list[str]) -> int:
             asset_id=args.asset_id,
             emit_aseprite_json=bool(args.aseprite_json),
             hd_subpixel_2x=bool(args.hd_subpixel_2x),
+            emit_apng=bool(args.apng),
+            exterior_outline_only=bool(args.exterior_outline_only),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-spritesheet failed for '{vp.name}': {exc}", file=sys.stderr)
@@ -1993,6 +2097,13 @@ def _build_export_path_a_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
     p.add_argument("--no-dedup", action="store_true", help="Disable 4-map composite slice deduplication (z_remap_lut)")
+    p.add_argument(
+        "--format",
+        choices=["path_a", "vox", "glb", "package"],
+        default="path_a",
+        help="Export target format: path_a (default), vox (MagicaVoxel v150), glb (watertight greedy glTF 2.0), or package (verified voxel-package/1 ZIP)",
+    )
+    p.add_argument("--source-spec", type=str, default=None, help="Optional source vscsg/vsply spec JSON to bundle into --format package")
     return p
 
 
@@ -2005,11 +2116,45 @@ def _run_export_path_a(argv: list[str]) -> int:
     if not vp.is_file():
         print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
         return 1
+    fmt = str(args.format or "path_a").strip().lower()
     scale2x_list: list[float] | None = None
     try:
+        t0 = time.perf_counter()
+        if fmt in ("vox", "glb", "package"):
+            from engine import interop_exporter as engine_interop
+
+            out_dir = Path(args.out).expanduser().resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            aid = _sanitize_id(args.asset_id or vp.stem)
+            if fmt == "vox":
+                meta = engine_interop.export_vsvox_to_vox(vp, out_dir / f"{aid}.vox", asset_id=aid)
+                ms = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[export-path-a:vox] {vp.name} -> {meta['vox_path']} "
+                    f"({meta['voxel_count']} voxels, {meta['palette_colors']} colors, {ms:.1f} ms)"
+                )
+            elif fmt == "glb":
+                meta = engine_interop.export_vsvox_to_glb(vp, out_dir / f"{aid}.glb", asset_id=aid)
+                ms = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[export-path-a:glb] {vp.name} -> {meta['glb_path']} "
+                    f"({meta['tri_count']} tris, watertight six_vol={meta['watertight_proof']['six_volumes']}, {ms:.1f} ms)"
+                )
+            else:
+                meta = engine_interop.export_voxel_package(
+                    vp,
+                    out_dir / f"{aid}_package.zip",
+                    asset_id=aid,
+                    source_spec_path=args.source_spec,
+                )
+                ms = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[export-path-a:package] {vp.name} -> {meta['zip_path']} "
+                    f"({meta['verified_files']} verified files, {ms:.1f} ms)"
+                )
+            return 0
         if args.scale2x_sizes:
             scale2x_list = [float(tok.strip()) for tok in str(args.scale2x_sizes).split(",") if tok.strip()]
-        t0 = time.perf_counter()
         meta = engine_sheet.export_vsvox_to_path_a(
             vp,
             args.out,
@@ -2019,7 +2164,7 @@ def _run_export_path_a(argv: list[str]) -> int:
             scale2x_sizes=scale2x_list,
             hd_subpixel_2x=bool(args.hd_subpixel_2x),
         )
-    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, RuntimeError) as exc:
         print(f"[error] export-path-a failed for '{vp.name}': {exc}", file=sys.stderr)
         return 1
     ms = (time.perf_counter() - t0) * 1000.0
@@ -2071,6 +2216,18 @@ def _build_export_tileset_parser() -> argparse.ArgumentParser:
         help="Optional Godot res:// directory prefix for ExtResource paths (omit for standalone SubResource .tres)",
     )
     p.add_argument("--name", type=str, default=None, help="Optional output asset base name")
+    p.add_argument(
+        "--autotile-16-verified",
+        action="store_true",
+        help="Export a verified 16-corner 2-material autotile atlas with monotone 5-pt curve & 0-seam edge-pair proof",
+    )
+    p.add_argument(
+        "--diagonal-policy",
+        type=str,
+        choices=["bridge_primary", "split_secondary"],
+        default="bridge_primary",
+        help="Diagonal saddle policy for mask5/mask10 in --autotile-16-verified (default: bridge_primary)",
+    )
     return p
 
 
@@ -2078,6 +2235,29 @@ def _run_export_tileset(argv: list[str]) -> int:
     parser = _build_export_tileset_parser()
     args = parser.parse_args(argv)
     from engine import tileset_exporter as engine_tileset
+
+    if bool(args.autotile_16_verified):
+        t0 = time.perf_counter()
+        try:
+            meta = engine_tileset.export_verified_autotile_16(
+                biome=str(args.biome),
+                out_dir=args.out,
+                tile_px=int(args.tile_vox),
+                seed=int(args.seed),
+                diagonal_policy=str(args.diagonal_policy),
+                name=args.name,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"[error] export-tileset --autotile-16-verified failed: {exc}", file=sys.stderr)
+            return 1
+        ms = (time.perf_counter() - t0) * 1000.0
+        sp = meta["seam_proof"]
+        print(
+            f"[export-tileset:autotile16] {meta['biome']} (16 tiles, pairs={sp['pairs_checked']}, "
+            f"seam_mismatches={sp['seam_mismatches']}, policy={meta['diagonal_policy']}) "
+            f"-> {meta['files']['atlas']} ({ms:.1f} ms)"
+        )
+        return 0
     maps_tuple = tuple(m.strip().lower() for m in str(args.maps or "").split(",") if m.strip())
     godot_res_dir = args.godot_res_dir.strip() if isinstance(args.godot_res_dir, str) and args.godot_res_dir.strip() else None
 
@@ -2289,6 +2469,8 @@ def _run_build_ply(argv: list[str]) -> int:
     parser.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
     parser.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
     parser.add_argument("--drop-floating", action="store_true", help="Drop disconnected floating components")
+    parser.add_argument("--weld-gaps", type=int, choices=[0, 1, 2], default=0, help="Deterministically bridge 1- or 2-voxel gaps between 6-connected islands (0=off)")
+    parser.add_argument("--weld-max-cells", type=int, default=12, help="Max bridge voxels per part for --weld-gaps (default: 12)")
     parser.add_argument("--json", action="store_true", help="Print compact JSON output")
     args = parser.parse_args(argv)
 
@@ -2326,6 +2508,8 @@ def _run_build_ply(argv: list[str]) -> int:
             asset_id=asset_id,
             ao_strength=float(preset.get("ao_strength", 0.35)),
             drop_floating=bool(args.drop_floating),
+            weld_gaps=int(args.weld_gaps),
+            weld_max_cells=int(args.weld_max_cells),
             strict=True,
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
@@ -2394,11 +2578,27 @@ def _run_author_check(argv: list[str]) -> int:
     )
     parser.add_argument("--vfx-frames", type=int, default=4, help="Number of frames in vsvfx/1 contact strip (4..16, default: 4)")
     parser.add_argument("--gif", action="store_true", help="Also render animated pure-Pillow GIF preview for vsvfx/1 specs")
+    parser.add_argument("--apng", action="store_true", help="Also render lossless 8-bit RGBA APNG preview for vsvfx/1 specs")
     parser.add_argument(
         "--biome",
         choices=["temperate", "desert", "arctic", "urban_ruins", "archipelago"],
         default=None,
         help="Optional 2D biome palette for advisory aesthetic_qa audit (writes aesthetic_audit.json)",
+    )
+    parser.add_argument(
+        "--sightlines",
+        action="store_true",
+        help="Run 7-view sightline negative-space audit (3 cardinal + 4x 2:1 iso)",
+    )
+    parser.add_argument(
+        "--compact-telemetry",
+        action="store_true",
+        help="Include ultra-compact (<300 tokens) 16x16 ASCII + Z-bands + op visibility telemetry",
+    )
+    parser.add_argument(
+        "--identity-check",
+        action="store_true",
+        help="Run multi-view character identity consistency audit across orthographic views",
     )
     args = parser.parse_args(argv)
 
@@ -2493,6 +2693,10 @@ def _run_author_check(argv: list[str]) -> int:
                         gif_path = out_dir / f"{aid}_vfx.gif"
                         gif_res = engine_vfx.render_vfx_gif(compiled_vfx, gif_path)
                         vfx_out["gif"] = str(gif_res.get("gif_path") or gif_path)
+                    if bool(args.apng):
+                        apng_path = out_dir / f"{aid}_vfx.apng"
+                        apng_res = engine_vfx.render_vfx_apng(compiled_vfx, apng_path)
+                        vfx_out["apng"] = str(apng_res.get("apng_path") or apng_path)
                     vfx_out["vram_bytes"] = int(budget.get("vram_bytes", 0))
                     vfx_out["extra_dc"] = int(budget.get("extra_dc", 0))
                 _emit_author_check_json(vfx_out)
@@ -2624,6 +2828,47 @@ def _run_author_check(argv: list[str]) -> int:
         "diag_codes": diag_codes[:4],
         "repair_hints": repair_hints[:3],
     }
+    if bool(args.sightlines) or bool(args.compact_telemetry) or bool(args.identity_check):
+        from engine import spritesheet_exporter as engine_sheet
+        from engine import volumetric_qa as engine_vqa
+
+        if ac_bundle is not None and ac_bundle.get("parts"):
+            vqa_parts = list(ac_bundle["parts"])
+            vqa_dz = float(ac_bundle.get("canonical_dz", 1.0))
+        else:
+            dec_v = engine_vsvox.decode_vsvox(vs_path.read_bytes())
+            vqa_parts, _ = engine_sheet.vsvox_decoded_to_compiled_parts(dec_v, frame_idx=0)
+            vqa_dz = float(dec_v.get("canonical_dz", 1.0))
+        if bool(args.sightlines):
+            sl = engine_vqa.audit_seven_view_sightlines(vqa_parts, canonical_dz=vqa_dz)
+            summary["sightlines"] = {
+                "total_openings": sl["total_openings"],
+                "views_with_openings": sl["views_with_openings"],
+            }
+        if bool(args.compact_telemetry):
+            ct = engine_vqa.build_compact_telemetry(vqa_parts)
+            (out_dir / f"{aid}_telemetry.txt").write_text(ct["text"] + "\n", encoding="utf-8")
+            summary["compact_telemetry"] = {
+                "chars": ct["chars"],
+                "approx_tokens": ct["approx_tokens"],
+                "path": str(out_dir / f"{aid}_telemetry.txt"),
+            }
+        if bool(args.identity_check):
+            from engine import motion_qa as engine_mqa
+            import numpy as np
+
+            view_imgs: dict[str, Any] = {}
+            for vn, yw in (("front", 0.0), ("right", 90.0), ("back", 180.0), ("left", 270.0)):
+                dda_v = engine_inv.render_parts_orthographic_dda(
+                    vqa_parts, canvas_hw=(48, 48), yaw_deg=yw, elev_deg=0.0, canonical_dz=vqa_dz, screen_center_xy=(24.0, 42.0), shaded=False
+                )
+                view_imgs[vn] = np.asarray(dda_v["rgba"], dtype=np.uint8)
+            id_rep = engine_mqa.audit_character_identity_consistency(view_imgs)
+            summary["identity_check"] = {
+                "ok": id_rep["ok"],
+                "height_spread_ratio": id_rep.get("height_spread_ratio", 0.0),
+                "min_palette_overlap": id_rep.get("min_palette_overlap", 1.0),
+            }
     if isinstance(mqa, dict) and any(
         mqa.get(k) for k in ("ground_speed", "boil", "keep_audit", "clearance", "arcs", "focus", "changes")
     ):

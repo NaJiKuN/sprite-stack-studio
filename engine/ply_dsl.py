@@ -137,6 +137,15 @@ REPAIR_HINTS: dict[str, str] = {
     "UNEVEN_GROUND_SPEED": "Keep grounded foot displacement per frame duration uniform across left and right strides.",
     "LIMB_SELF_INTERSECTION": "Adjust joint pivot, shorten overlapping bone segment, or widen limb lateral offset/stride clearance so limbs do not interpenetrate.",
     "LIMB_TIGHT_CLEARANCE": "Increase lateral gap between neighboring limbs or trim inner faces to improve clearance margin during motion.",
+    "GAP_WELDABLE": "Recompile with --weld-gaps 1 or 2 to bridge short 6-connected island gaps while preserving color/material ownership.",
+    "SIGHTLINE_BLOCKED": "Clear interior voxels or enable --exterior-outline-only so negative-space openings (hoop/frame/arch) stay open across 7 views.",
+    "LOW_MATERIAL_CONTRAST": "Increase RGB separation (L1 >= 70) between adjacent distinct materials so boundaries stay readable at gameplay scale.",
+    "THIN_THUMBNAIL_FEATURE": "Thicken narrow protrusions to >= 4x4 px core support or simplify silhouette details that vanish at thumbnail scale.",
+    "GAIT_BROKEN": "Anchor shoulder/hip joints to torso, keep at least one stance foot grounded per frame, and enforce arm-leg counter-swing + half-cycle swap.",
+    "MOTION_RECOLOR_ONLY": "Animate actual voxel geometry/rig transforms rather than only recoloring static silhouette pixels.",
+    "ONE_FRAME_FLICKER": "Remove isolated <=3x3 single-frame pixel noise or snap fractional motion offsets across adjacent animation frames.",
+    "IDENTITY_DRIFT": "Keep head/torso/leg height proportions and dominant palette histogram consistent across front, side, back, and isometric views.",
+    "PROTECTED_REGION_VIOLATION": "Restrict auto-repair edits strictly inside allowed_region_mask (+1 px margin) without mutating pivot or clip durations.",
 }
 
 
@@ -1453,6 +1462,8 @@ def compile_ply_spec(
     *,
     drop_floating: bool = False,
     strict: bool = True,
+    weld_gaps: int = 0,
+    weld_max_cells: int = 12,
 ) -> dict[str, Any]:
     """Compile a `vsply/1` specification into the same internal bundle format as `csg_voxel.compile_csg_spec()`."""
     val = ply_validate(spec)
@@ -1492,6 +1503,7 @@ def compile_ply_spec(
     root_legend = spec.get("legend")
 
     compiled: list[CompiledCsgPart] = []
+    weld_reports: dict[str, Any] = {}
     pins_by_part: dict[str, dict[str, list[float]]] = {}
     for pid in ordered_ids:
         ps = by_id[pid]
@@ -1507,9 +1519,35 @@ def compile_ply_spec(
             parent_idx=pidx,
             parent_pins=(pins_by_part.get(par_s) if par_s else None),
             ground_to_z0=ground_root,
-            drop_floating=drop_floating,
+            drop_floating=(False if int(weld_gaps) in (1, 2) else drop_floating),
             diagnostics=diagnostics,
         )
+        if cp.occ.any() and int(weld_gaps) in (1, 2):
+            from .csg_voxel import weld_voxel_gaps
+
+            wres = weld_voxel_gaps(
+                cp.occ,
+                cp.rgb,
+                max_gap=int(weld_gaps),
+                max_cells=int(weld_max_cells),
+                tag_ids=cp.color_tag_ids,
+                material_ids=cp.material_ids,
+            )
+            cp.occ = wres["occ"]
+            cp.rgb = wres["rgb"]
+            if wres["tag_ids"] is not None:
+                cp.color_tag_ids = wres["tag_ids"]
+            if wres["material_ids"] is not None:
+                cp.material_ids = wres["material_ids"]
+            cp.floating_components = int(wres["remaining_islands"])
+            weld_reports[pid] = {
+                "components_before": wres["components_before"],
+                "components_after": wres["components_after"],
+                "welded_islands": wres["welded_islands"],
+                "remaining_islands": wres["remaining_islands"],
+                "bridged_coords": wres["bridged_coords"],
+                "detached_origins": wres["detached_origins"],
+            }
         compiled.append(cp)
         pins_by_part[pid] = own_pins
 
@@ -1570,6 +1608,7 @@ def compile_ply_spec(
         "clips": [],
         "socket_deltas": [],
         "attach_deltas": [],
+        "weld_reports": weld_reports,
     }
 
 
@@ -1584,9 +1623,17 @@ def build_vsvox_from_ply(
     has_true_underside: bool = True,
     drop_floating: bool = False,
     strict: bool = True,
+    weld_gaps: int = 0,
+    weld_max_cells: int = 12,
 ) -> dict[str, Any]:
     """Validate, compile, and encode a `vsply/1` spec into `.vsvox` bytes (and optionally write files)."""
-    bundle = compile_ply_spec(spec, drop_floating=drop_floating, strict=strict)
+    bundle = compile_ply_spec(
+        spec,
+        drop_floating=drop_floating,
+        strict=strict,
+        weld_gaps=weld_gaps,
+        weld_max_cells=weld_max_cells,
+    )
     if asset_id:
         bundle["asset_id"] = str(asset_id)
     aid = str(bundle["asset_id"])

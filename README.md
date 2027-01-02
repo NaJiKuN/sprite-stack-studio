@@ -214,7 +214,7 @@ npx github:NaJiKuN/sprite-stack-studio doctor
 
 ### 5. Web Studio, `REST API v2` & Standalone Viewers
 - **Modular FastAPI `/api/v2/*`:** `20` documented endpoints across `csg_ref.py`, `maps_roster.py`, and `spritesheet.py`, guarded by `16 MiB` streaming body limits (`413`) and strict path-traversal rejection.
-- **Live WebGL2 Track B Scene Editor & Studio UI (`track_b_editor_gl.js`, `sw.js v286`):** Topbar workspace switcher (`Craft`, `World & Track B`, `Export & QA`), Unified Telemetry Bar, `Ctrl+K` Command Palette, light/dark `data-theme`, client-side `vssyncforensics/1` Lockstep Diff Viewer, 7-texture GLSL ES 3.00 mirror of `VoxelTerrainCanvas2D` with sculpt brushes, `20`-step `Undo/Redo`, Water Lab, Foliage & Air Lab, Tactical Lab (`u_searchlights[4]`, `vpl_light_steps`, `WAVE_SONIC`/`WAVE_LASER`), `vsvfx/1` PixelFX runtime, and one-click `.zip` export.
+- **Live WebGL2 Track B Scene Editor & Studio UI (`track_b_editor_gl.js`, `sw.js v287`):** Topbar workspace switcher (`Craft`, `World & Track B`, `Export & QA`), Unified Telemetry Bar, `Ctrl+K` Command Palette, light/dark `data-theme`, client-side `vssyncforensics/1` Lockstep Diff Viewer, 7-texture GLSL ES 3.00 mirror of `VoxelTerrainCanvas2D` with sculpt brushes, `20`-step `Undo/Redo`, Water Lab, Foliage & Air Lab, Tactical Lab (`u_searchlights[4]`, `vpl_light_steps`, `WAVE_SONIC`/`WAVE_LASER`), `vsvfx/1` PixelFX runtime, and one-click `.zip` export.
 - **Zero-CORS Standalone HTML Viewers & WebGL2 `v1.6.2` Modes (`voxel_gl_runtime.js` / `export-single-html --view-mode`):** Ship self-contained offline viewers in **WebGL2** (`--mode webgl2`, 5-Mood FX Lab) or **Zero-WebGL Span-RLE Canvas2D** (`--mode canvas2d`, `< 45 KB`), featuring draw-order-invariant **`D24 Depth-Bucket`** (`G4` compositing), **`SPRITE STACK` 6-DOF slice-card mode**, live diagonal **`WIPE`** (`FINAL | SPRITE STACK | NORMALS | VOLUME AO`), and **`window.VoxelViewer.setViewMode(...)`**. Try the live build at [najikun.github.io/sprite-stack-studio](https://najikun.github.io/sprite-stack-studio/).
 
 ---
@@ -321,7 +321,7 @@ VoxelStack Studio ships **`7`** self-contained, progressive-disclosure Agent Ski
 | [`voxelstack-2d-engine`](skills/voxelstack-2d-engine/SKILL.md) | `VoxelTerrainCanvas2D`, `SpriteStack2D`, `SpriteStackBatch2D`, `SpriteStackAngleCache2D`, `PixelPresenter2D`, `vst2d/1`, `template_2d/` | `terrain_canvas2d_api.md`, `sprite_stack_and_batch_api.md`, `presenter_and_template2d.md`, `vst2d_and_export.md` |
 | [`voxelstack-vfx-motion-tactical`](skills/voxelstack-vfx-motion-tactical/SKILL.md) | `vsvfx/1` (`24` presets, `25` ramps), `SpriteStackMotion2D` (`18` classes), Water/Foliage/Searchlights/VPL/Waves & `6` Composability Recipes | `pixelfx_vsvfx1_mastery.md`, `motion_primitives_mastery.md`, `tactical_env_composability.md` |
 | [`voxelstack-godot-path-b`](skills/voxelstack-godot-path-b/SKILL.md) | `VoxelViewportRig`, `VoxelWorldBatch3D`, `HeightMapTerrain`, `VoxelVfxDirector`, `rts_template/`, `.vsrj`/`VSRS v2`, `RtsSyncForensics` | `path_b_runtime_and_vfx.md`, `rts_lockstep_and_factions.md` |
-| [`voxelstack-maps-rosters-web`](skills/voxelstack-maps-rosters-web/SKILL.md) | `vsmap/1`, `vsroster/1`, `/api/v2/*` (`20` routes), `track_b_editor_gl.js` (`v286`), Tactical Lab, Forensics Diff & `window.VoxelViewer` | `rest_api_v2.md`, `maps_rosters_webgl2.md` |
+| [`voxelstack-maps-rosters-web`](skills/voxelstack-maps-rosters-web/SKILL.md) | `vsmap/1`, `vsroster/1`, `/api/v2/*` (`20` routes), `track_b_editor_gl.js` (`v287`), Tactical Lab, Forensics Diff & `window.VoxelViewer` | `rest_api_v2.md`, `maps_rosters_webgl2.md` |
 | [`voxelstack-ai-craft-mcp`](skills/voxelstack-ai-craft-mcp/SKILL.md) | Pure-stdlib MCP `2024-11-05` (`12` tools, `13+4` Resources, `7` Prompts), `studio_introspect`, `22` repair codes & Anti-Goodhart loop | `mcp_trinity_reference.md`, `diagnostic_repair_cookbook.md` |
 
 - **Supported Agents (`8` + `all`):** `antigravity` *(default)*, `claude`, `cursor`, `codex`, `windsurf`, `copilot`, `cline`, `opencode` — across `--scope project` and `--scope global`, `--mode copy` and `--mode symlink`.
@@ -336,7 +336,7 @@ VoxelStack Studio ships **`7`** self-contained, progressive-disclosure Agent Ski
 | :--- | :---: | :---: |
 | Python Unit, API, Pipeline, Anti-Drift & Singularity Suites | `0` failures · `0 ResourceWarning` | **`381 / 381` PASS** |
 | Node.js Math, WebGL2, Water, Foliage, Motion, VFX, UI & Skills/MCP CLI (`node --test`) | `0` failures · `0` external deps | **`82 / 82` PASS** |
-| Frontend & Runtime JS Syntax + `sw.js` Cache | `22/22` `node --check` · `32` `SHELL_URLS` | **`22 / 22` PASS** (`voxelstack-shell-v286`) |
+| Frontend & Runtime JS Syntax + `sw.js` Cache | `22/22` `node --check` · `32` `SHELL_URLS` | **`22 / 22` PASS** (`voxelstack-shell-v287`) |
 | MCP `2024-11-05` Capability Surface (`scripts/voxelstack_mcp.py`) | `12` tools `<= 14 KiB` · `13+4` Resources · `7` Prompts | **`12` tools (`12,311 B`)** · **`13+4` Resources** · **`7` Prompts** |
 | Godot 4.4.1 Modular Gates (`G1–G36`, Headless + Live Vulkan) | `10/10` RD GLSL 450 · `0` leaked RIDs | **PASS** (`orphans_delta = 0`) |
 | Path B 3D RTS Draw Calls & Shadow Atlas Budget | `CombatDC <= 18` · `9/9 <= 4` · `ShdSB <= 13/16` | **`CombatDC = 6–14`** · **`9/9 = 3`** · **`ShdSB = 4/16`** |
@@ -378,7 +378,7 @@ sprite_stack_studio/
 ├── cli.py                              # Headless CLI (22 subcommands: build, import, export, QA, sim-probe, doc-route)
 ├── server.py & server_routers/         # FastAPI Web Studio backend & modular /api/v2/* routers (16 MiB caps)
 ├── engine/                             # Pure-Python compilers (capabilities, doc_router, .vsvox, vscsg/2, rig/IK, spec_kits, motion_qa, vsply/1, .aseprite, vsmap/1, vsroster/1, ST-AN, Track A/B, HTML)
-├── frontend/ & runtime/                # Zero-framework WebGL2 Studio (sw.js v286), Track B editor & standalone runtimes
+├── frontend/ & runtime/                # Zero-framework WebGL2 Studio (sw.js v287), Track B editor & standalone runtimes
 ├── skills/                             # 7 progressive-disclosure AI Agent Skills (<= 140 lines each) + 18 references/*.md
 ├── adapters/blender/                   # Blender .vsvox / Path A export bridge (mesh_voxelizer + smallest-island coloring)
 ├── adapters/godot/                     # Godot 4.3+/4.4+ runtimes & projects:

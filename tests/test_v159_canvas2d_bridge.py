@@ -707,7 +707,7 @@ class TestV159WebStudioV282Contracts(unittest.IsolatedAsyncioTestCase):
     async def test_01_sw_v282_and_all_32_shell_urls_http_200(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v287";', sw_text)
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")

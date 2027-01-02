@@ -6,7 +6,7 @@ Sources of truth: `engine/roster_builder.py` (`REPAIR_HINTS`), `engine/aesthetic
 
 ---
 
-## 1. Complete `22`-Code Diagnostic Repair Map (`REPAIR_HINTS`)
+## 1. Complete `31`-Code Diagnostic Repair Map (`REPAIR_HINTS`)
 
 | Diagnostic Code | Root Cause | Quantitative Trigger | Exact Repair Action |
 | :--- | :--- | :--- | :--- |
@@ -32,6 +32,15 @@ Sources of truth: `engine/roster_builder.py` (`REPAIR_HINTS`), `engine/aesthetic
 | `SIBLING_REST_OVERLAP` | Non-parent/child rest overlap | `> max(32, 35% smaller part)` | Separate sibling parts or reparent nested sub-parts |
 | `THIN_RUN` | 1-vox struts vanish at `45°` | Voxel outside any `2x2` block | Thicken 1-vox walls/struts/barrels to `>= 2x2` voxels |
 | `UNEVEN_GROUND_SPEED` | Asymmetric sliding walk cycle | `uneven > 0.25` (`stride_samples >= 2`) | Keep grounded foot displacement per frame duration uniform across L/R strides |
+| `GAP_WELDABLE` | Short 1-2 vox island gap | Detached 6-conn island within `<= 2` vox | Compile with `--weld-gaps 1` or `2` (or `craft_auto_repair(weld_gaps=True)`) |
+| `SIGHTLINE_BLOCKED` | Interior opening plugged | `0` enclosed openings across 7 views | Clear interior voxels or enable `--exterior-outline-only` on spritesheets |
+| `LOW_MATERIAL_CONTRAST` | Muddy adjacent materials | `L1 RGB < 70` on `>= 50%` shared border | Raise RGB separation (`L1 >= 70`) between distinct adjacent material tags |
+| `THIN_THUMBNAIL_FEATURE` | Sub-4x4 narrow protrusion | Thin area outside `4x4` opening `>= 12%` | Thicken protruding silhouettes to `>= 4x4 px` core support |
+| `GAIT_BROKEN` | Unnatural biped walk cycle | Missing stance, counter-swing, or swap | Anchor shoulder/hip joints, plant 1 foot/frame, enforce arm-leg counter-swing |
+| `MOTION_RECOLOR_ONLY` | Fake recolor animation | `occ_xor == 0 && rgb_delta > 0` | Animate real voxel geometry/rig transforms rather than swapping static colors |
+| `ONE_FRAME_FLICKER` | Stray 1-frame pixel speck | Isolated `<= 3x3` component in 1 frame | Remove transient stray specks or snap fractional motion offsets |
+| `IDENTITY_DRIFT` | Cross-view drift / flip | Height spread `> 15%` or palette `< 0.60` | Keep head/torso/leg ratios, palette overlap, and handedness locked across views |
+| `PROTECTED_REGION_VIOLATION` | Repair edited protected area | Any pixel outside `allowed_region_mask + 1px` | Restrict auto-repair strictly inside `allowed_region_mask` without altering pivot/durations |
 
 ## 2. Quantitative Aesthetic QA, Motion QA & Liveness Bars
 

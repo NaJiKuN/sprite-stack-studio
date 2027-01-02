@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from .distance_field import extract_skin_mask
-from .kitbash import KITBASH_MACRO_TYPES, expand_kitbash_macros
+from .kitbash import ALL_MACRO_TYPES, ARCH_MACRO_TYPES, KITBASH_MACRO_TYPES, expand_kitbash_macros
 from .maps import compute_sdf_normals, compute_voxel_ao
 from .materials import classify_material_ids
 from .palette import get_all_palettes, oklab_to_rgb_u8, parse_hex_palette, rgb_u8_to_oklab, snap_rgb_pts_oklab
@@ -78,8 +78,10 @@ VALID_OP_TYPES = frozenset(
         "revolve",
         "spline_tube",
         "smooth_blend",
+        "paint_stamp",
     }
 )
+VALID_PAINT_STAMP_FACES = frozenset({"front", "back", "left", "right", "top"})
 _SDF_OP_TYPES = frozenset(
     {
         "box",
@@ -801,6 +803,19 @@ def _validate_csg_op(
             errors.append(f"{prefix} requires 'radius' or 'radii'.")
         if "samples" in op and op["samples"] is not None:
             _check_int_field(op["samples"], f"{prefix} samples", errors, min_val=4, max_val=64)
+    elif otype == "paint_stamp":
+        face = str(op.get("face", "front")).strip().lower()
+        if face not in VALID_PAINT_STAMP_FACES:
+            errors.append(
+                f"{prefix} invalid face '{face}'. Valid faces: {sorted(VALID_PAINT_STAMP_FACES)}"
+            )
+        if op.get("pattern") is not None:
+            pat = op["pattern"]
+            if not isinstance(pat, list) or not pat or not all(isinstance(r, str) for r in pat):
+                errors.append(f"{prefix} 'pattern' must be a non-empty list of ASCII row strings.")
+        if op.get("origin") is not None:
+            _check_finite_vec(op["origin"], 2, f"{prefix} origin", errors, max_abs=CSG_MAX_COORD)
+        return False
     elif otype == "smooth_blend":
         _check_finite_num(op.get("k", 2.0), f"{prefix} k", errors, min_val=0.0, max_val=CSG_MAX_EXTENT)
         bmode = str(op.get("blend_mode", "smooth")).strip().lower()
@@ -959,7 +974,7 @@ def csg_validate(spec: dict[str, Any], *, base_dir: str | Path | None = None) ->
             bx0, by0, bz0 = 1e9, 1e9, 1e9
             bx1, by1, bz1 = -1e9, -1e9, -1e9
             for op in ops:
-                if str(op.get("mode", "add")).lower() != "add":
+                if str(op.get("mode", "add")).lower() != "add" or str(op.get("type", "")).lower() == "paint_stamp":
                     continue
                 x0, x1, y0, y1, z0, z1 = _op_bounds_local(op, bool(op.get("mirror_x", False)))
                 bx0, bx1 = min(bx0, x0), max(bx1, x1)
@@ -1072,6 +1087,8 @@ def csg_validate(spec: dict[str, Any], *, base_dir: str | Path | None = None) ->
 
 def _op_bounds_local(op: dict[str, Any], mirror_x: bool) -> tuple[float, float, float, float, float, float]:
     otype = str(op.get("type", "")).lower()
+    if otype == "paint_stamp":
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     if otype in ("box", "chamfer_box", "wedge"):
         x0, y0, z0 = _vec3_f(op["min"])
         x1, y1, z1 = _vec3_f(op["max"])
@@ -1139,6 +1156,19 @@ def _op_bounds_local(op: dict[str, Any], mirror_x: bool) -> tuple[float, float, 
         arr = np.asarray(op["voxels"], dtype=np.float64)
         x0, y0, z0 = float(arr[:, 0].min()), float(arr[:, 1].min()), float(arr[:, 2].min())
         x1, y1, z1 = float(arr[:, 0].max()) + 1.0, float(arr[:, 1].max()) + 1.0, float(arr[:, 2].max()) + 1.0
+    elif otype == "paint_stamp":
+        face = str(op.get("face", "front")).strip().lower()
+        if face not in VALID_PAINT_STAMP_FACES:
+            errors.append(
+                f"{prefix} invalid face '{face}'. Valid faces: {sorted(VALID_PAINT_STAMP_FACES)}"
+            )
+        if op.get("pattern") is not None:
+            pat = op["pattern"]
+            if not isinstance(pat, list) or not pat or not all(isinstance(r, str) for r in pat):
+                errors.append(f"{prefix} 'pattern' must be a non-empty list of ASCII row strings.")
+        if op.get("origin") is not None:
+            _check_finite_vec(op["origin"], 2, f"{prefix} origin", errors, max_abs=CSG_MAX_COORD)
+        return False
     elif otype == "smooth_blend":
         k_val = max(0.0, float(op.get("k", 2.0)))
         pad = float(math.ceil(0.5 * k_val) + 1)
@@ -1448,6 +1478,294 @@ def _mask_to_world_voxel_keys(
     )
 
 
+def _apply_paint_stamp_to_grid(
+    op: dict[str, Any],
+    occ: np.ndarray,
+    rgb: np.ndarray,
+    tag_ids: np.ndarray,
+    tag_names: list[str],
+    tag_to_id: dict[str, int],
+    team: np.ndarray,
+    emissive: np.ndarray,
+    mat_ids: np.ndarray,
+    ix0: int,
+    iy0: int,
+    iz0: int,
+    pid: str,
+) -> int:
+    """Paint the first visible occupied voxel along `face` without ever creating occupancy in empty air."""
+    Z, D, W = occ.shape
+    if not occ.any():
+        return 0
+    face = str(op.get("face", "front")).strip().lower()
+    col = _parse_color_u8(op.get("color"))
+    tname = str(op.get("color_tag") or f"{pid}:stamp:#{col[0]:02x}{col[1]:02x}{col[2]:02x}")
+    tid = tag_to_id.get(tname)
+    if tid is None:
+        tid = len(tag_names)
+        tag_to_id[tname] = tid
+        tag_names.append(tname)
+    has_em = op.get("emissive") is not None
+    em_val = float(max(0.0, min(1.0, float(op.get("emissive", 0.0))))) if has_em else None
+    has_tm = op.get("team") is not None
+    tm_val = float(max(0.0, min(1.0, float(op.get("team", 0.0))))) if has_tm else None
+    has_mat = op.get("material_id") is not None
+    mat_val = int(max(0, min(15, int(op["material_id"])))) if has_mat else None
+
+    # Build 2D stamp mask in (v_row, u_col) where row 0 is top of pattern / highest v
+    pat = op.get("pattern")
+    if isinstance(pat, list) and pat:
+        ph = len(pat)
+        pw = max((len(r) for r in pat), default=0)
+        mask_2d = np.zeros((ph, pw), dtype=bool)
+        for r_i, row_s in enumerate(pat):
+            for c_i, ch in enumerate(row_s):
+                if ch not in (" ", ".", "0"):
+                    mask_2d[r_i, c_i] = True
+    else:
+        sz = op.get("size", [2, 2])
+        if isinstance(sz, (list, tuple)) and len(sz) >= 2:
+            pw = max(1, int(round(float(sz[0]))))
+            ph = max(1, int(round(float(sz[1]))))
+        else:
+            pw = ph = max(1, int(round(float(sz))))
+        mask_2d = np.ones((ph, pw), dtype=bool)
+
+    orig = op.get("origin")
+    # Default origin centers stamp on face
+    if orig is not None:
+        u0 = int(round(float(orig[0])))
+        v0 = int(round(float(orig[1])))
+        origin_world = True
+    else:
+        u0 = 0
+        v0 = 0
+        origin_world = False
+
+    painted = 0
+    ph, pw = mask_2d.shape
+    for r_i in range(ph):
+        for c_i in range(pw):
+            if not mask_2d[r_i, c_i]:
+                continue
+            # r_i=0 is top (highest v) -> v_off = (ph - 1 - r_i)
+            u_off = c_i
+            v_off = (ph - 1) - r_i
+            if face in ("front", "back"):
+                gx = (u0 + u_off - ix0) if origin_world else ((W - pw) // 2 + u_off)
+                gz = (v0 + v_off - iz0) if origin_world else ((Z - ph) // 2 + v_off)
+                if not (0 <= gx < W and 0 <= gz < Z):
+                    continue
+                col_occ = occ[gz, :, gx]
+                if not col_occ.any():
+                    continue
+                gy = int((D - 1) - np.argmax(col_occ[::-1])) if face == "front" else int(np.argmax(col_occ))
+            elif face in ("left", "right"):
+                gy = (u0 + u_off - iy0) if origin_world else ((D - pw) // 2 + u_off)
+                gz = (v0 + v_off - iz0) if origin_world else ((Z - ph) // 2 + v_off)
+                if not (0 <= gy < D and 0 <= gz < Z):
+                    continue
+                row_occ = occ[gz, gy, :]
+                if not row_occ.any():
+                    continue
+                gx = int(np.argmax(row_occ)) if face == "left" else int((W - 1) - np.argmax(row_occ[::-1]))
+            else:  # top
+                gx = (u0 + u_off - ix0) if origin_world else ((W - pw) // 2 + u_off)
+                gy = (v0 + v_off - iy0) if origin_world else ((D - ph) // 2 + v_off)
+                if not (0 <= gx < W and 0 <= gy < D):
+                    continue
+                z_occ = occ[:, gy, gx]
+                if not z_occ.any():
+                    continue
+                gz = int((Z - 1) - np.argmax(z_occ[::-1]))
+
+            rgb[gz, gy, gx] = col
+            tag_ids[gz, gy, gx] = tid
+            if em_val is not None:
+                emissive[gz, gy, gx] = em_val
+            if tm_val is not None:
+                team[gz, gy, gx] = tm_val
+            if mat_val is not None:
+                mat_ids[gz, gy, gx] = mat_val
+            painted += 1
+    return painted
+
+
+def weld_voxel_gaps(
+    occ: np.ndarray,
+    rgb: np.ndarray,
+    *,
+    max_gap: int = 1,
+    max_cells: int = 12,
+    tag_ids: np.ndarray | None = None,
+    material_ids: np.ndarray | None = None,
+    op_index_grid: np.ndarray | None = None,
+    op_tag_ids: np.ndarray | None = None,
+    op_tag_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic 6-connected gap welder with Union-Find shortest Manhattan bridges & origin attribution.
+
+    Bridges short 1- or 2-voxel gaps between disconnected 6-connected islands using the adjacent
+    owner's color/tag/material instead of destructively deleting detached details.
+    """
+    gap_cap = int(max_gap)
+    if gap_cap not in (1, 2):
+        raise ValueError(f"max_gap must be 1 or 2 (got {max_gap!r})")
+    cell_cap = max(1, int(max_cells))
+
+    occ_out = np.asarray(occ, dtype=bool).copy()
+    rgb_out = np.asarray(rgb, dtype=np.uint8).copy()
+    tag_out = np.asarray(tag_ids, dtype=np.int16).copy() if tag_ids is not None else None
+    mat_out = np.asarray(material_ids, dtype=np.int16).copy() if material_ids is not None else None
+    Z, D, W = occ_out.shape
+
+    labels, n_cc = label_connected_components_3d(occ_out, connectivity=6)
+    if n_cc <= 1:
+        return {
+            "occ": occ_out,
+            "rgb": rgb_out,
+            "tag_ids": tag_out,
+            "material_ids": mat_out,
+            "components_before": int(n_cc),
+            "components_after": int(n_cc),
+            "welded_islands": 0,
+            "remaining_islands": 0,
+            "bridged_coords": [],
+            "detached_origins": [],
+        }
+
+    counts = np.bincount(labels.ravel())
+    counts[0] = 0
+    main_cc = int(np.argmax(counts))
+
+    # Record detached_origin attribution for every non-main island BEFORE welding
+    detached_origins: list[dict[str, Any]] = []
+    for cid in range(1, n_cc + 1):
+        if cid == main_cc:
+            continue
+        m_c = labels == cid
+        zz, yy, xx = np.nonzero(m_c)
+        op_idx_val: int | None = None
+        op_tag_val: str | None = None
+        if op_index_grid is not None:
+            vals = op_index_grid[m_c]
+            vals = vals[vals >= 0]
+            if vals.size > 0:
+                u_o, c_o = np.unique(vals, return_counts=True)
+                op_idx_val = int(u_o[int(np.argmax(c_o))])
+        if op_tag_ids is not None and op_tag_names:
+            tvals = op_tag_ids[m_c]
+            tvals = tvals[(tvals >= 0) & (tvals < len(op_tag_names))]
+            if tvals.size > 0:
+                u_t, c_t = np.unique(tvals, return_counts=True)
+                op_tag_val = str(op_tag_names[int(u_t[int(np.argmax(c_t))])])
+        detached_origins.append(
+            {
+                "island_id": int(cid),
+                "voxel_count": int(zz.size),
+                "op_index": op_idx_val,
+                "op_tag": op_tag_val,
+                "bbox_xyz": [int(xx.min()), int(yy.min()), int(zz.min()), int(xx.max()), int(yy.max()), int(zz.max())],
+            }
+        )
+
+    # Enumerate candidate 1-cell and 2-cell Manhattan bridges between distinct 6-connected components
+    # Bridge tuple: (gap_len, bridge_cells_sorted, comp_a, comp_b, owner_voxel_zyx)
+    nbrs6 = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+    candidates: list[tuple[int, tuple[tuple[int, int, int], ...], int, int, tuple[int, int, int]]] = []
+
+    # 1-voxel gaps: empty cell (z,y,x) with >= 2 distinct neighboring components
+    empty_near = np.zeros((Z, D, W), dtype=bool)
+    p = np.pad(occ_out, 1, mode="constant", constant_values=False)
+    empty_near |= p[2:, 1:-1, 1:-1] | p[:-2, 1:-1, 1:-1]
+    empty_near |= p[1:-1, 2:, 1:-1] | p[1:-1, :-2, 1:-1]
+    empty_near |= p[1:-1, 1:-1, 2:] | p[1:-1, 1:-1, :-2]
+    empty_near &= ~occ_out
+
+    ez, ey, ex = np.nonzero(empty_near)
+    adj_comp_at: dict[tuple[int, int, int], list[tuple[int, tuple[int, int, int]]]] = {}
+    for z, y, x in zip(ez.tolist(), ey.tolist(), ex.tolist()):
+        seen_c: dict[int, tuple[int, int, int]] = {}
+        for dz, dy, dx in nbrs6:
+            nz, ny, nx = z + dz, y + dy, x + dx
+            if 0 <= nz < Z and 0 <= ny < D and 0 <= nx < W:
+                lc = int(labels[nz, ny, nx])
+                if lc > 0 and lc not in seen_c:
+                    seen_c[lc] = (nz, ny, nx)
+        if seen_c:
+            items = sorted(seen_c.items(), key=lambda kv: (-int(counts[kv[0]]), kv[0]))
+            adj_comp_at[(z, y, x)] = items
+            if len(items) >= 2:
+                ca, owner_a = items[0]
+                for cb, _ in items[1:]:
+                    candidates.append((1, ((z, y, x),), ca, cb, owner_a))
+
+    # 2-voxel gaps: pairs of 6-adjacent empty cells in `adj_comp_at` touching distinct components
+    if gap_cap >= 2:
+        for (z, y, x), items_a in sorted(adj_comp_at.items()):
+            for dz, dy, dx in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+                nb = (z + dz, y + dy, x + dx)
+                items_b = adj_comp_at.get(nb)
+                if not items_b:
+                    continue
+                for ca, owner_a in items_a:
+                    for cb, _ in items_b:
+                        if ca != cb:
+                            cells = tuple(sorted(((z, y, x), nb)))
+                            candidates.append((2, cells, ca, cb, owner_a))
+
+    # Deterministic Kruskal-style Union-Find bridging (shortest gap first, then lexicographic coords)
+    candidates.sort(key=lambda item: (item[0], item[1], min(item[2], item[3]), max(item[2], item[3])))
+    uf = list(range(n_cc + 1))
+
+    def _find(u: int) -> int:
+        while uf[u] != u:
+            uf[u] = uf[uf[u]]
+            u = uf[u]
+        return u
+
+    bridged_coords: list[list[int]] = []
+    bridged_set: set[tuple[int, int, int]] = set()
+    welded_merges = 0
+
+    for gap_len, cells, ca, cb, owner_zyx in candidates:
+        ra, rb = _find(ca), _find(cb)
+        if ra == rb:
+            continue
+        new_cells = [c for c in cells if c not in bridged_set]
+        if len(bridged_coords) + len(new_cells) > cell_cap:
+            continue
+        oz, oy, ox = owner_zyx
+        owner_col = rgb_out[oz, oy, ox].copy()
+        owner_tag = int(tag_out[oz, oy, ox]) if tag_out is not None else -1
+        owner_mat = int(mat_out[oz, oy, ox]) if mat_out is not None else -1
+        for cz, cy, cx in new_cells:
+            occ_out[cz, cy, cx] = True
+            rgb_out[cz, cy, cx] = owner_col
+            if tag_out is not None:
+                tag_out[cz, cy, cx] = owner_tag
+            if mat_out is not None:
+                mat_out[cz, cy, cx] = owner_mat
+            bridged_set.add((cz, cy, cx))
+            bridged_coords.append([int(cx), int(cy), int(cz)])
+        uf[rb] = ra
+        welded_merges += 1
+
+    _, n_cc_after = label_connected_components_3d(occ_out, connectivity=6)
+    return {
+        "occ": occ_out,
+        "rgb": rgb_out,
+        "tag_ids": tag_out,
+        "material_ids": mat_out,
+        "components_before": int(n_cc),
+        "components_after": int(n_cc_after),
+        "welded_islands": max(0, int(n_cc) - int(n_cc_after)),
+        "remaining_islands": max(0, int(n_cc_after) - 1),
+        "bridged_coords": bridged_coords,
+        "detached_origins": detached_origins,
+    }
+
+
 def compile_csg_part(
     part_spec: dict[str, Any],
     parent_idx: int = -1,
@@ -1455,6 +1773,9 @@ def compile_csg_part(
     drop_floating: bool = False,
     check_floating: bool = True,
     bone_occ_out: dict[str, np.ndarray] | None = None,
+    weld_gaps: int = 0,
+    weld_max_cells: int = 12,
+    weld_report_out: dict[str, Any] | None = None,
 ) -> CompiledCsgPart:
     """Compile a single `vscsg/1` part dict into a tightly bounded dynamic local `(Z, D, W)` grid."""
     pid = str(part_spec["id"])
@@ -1475,7 +1796,7 @@ def compile_csg_part(
     bx0, by0, bz0 = 1e9, 1e9, 1e9
     bx1, by1, bz1 = -1e9, -1e9, -1e9
     for op in proc_ops:
-        if str(op.get("mode", "add")).lower() != "add":
+        if str(op.get("mode", "add")).lower() != "add" or str(op.get("type", "")).lower() == "paint_stamp":
             continue
         op_mir = bool(op.get("mirror_x", False))
         x0, x1, y0, y1, z0, z1 = _op_bounds_local(op, op_mir)
@@ -1524,10 +1845,17 @@ def compile_csg_part(
     team = np.zeros((Z, D, W), dtype=np.float32)
     emissive = np.zeros((Z, D, W), dtype=np.float32)
     mat_ids = np.full((Z, D, W), -1, dtype=np.int16)
+    op_index_grid = np.full((Z, D, W), -1, dtype=np.int16)
+    paint_stamps: list[dict[str, Any]] = []
 
     for oi, op in enumerate(proc_ops):
         otype = str(op.get("type", "")).lower()
         mode = str(op.get("mode", "add")).lower()
+        if otype == "paint_stamp":
+            tpart = str(op.get("target_part") or "").strip()
+            if not tpart or tpart == pid:
+                paint_stamps.append(op)
+            continue
         if otype == "smooth_blend":
             _apply_smooth_blend_to_grid(
                 op,
@@ -1562,6 +1890,7 @@ def compile_csg_part(
             occ[m] = False
             tag_ids[m] = -1
             op_tag_ids[m] = -1
+            op_index_grid[m] = -1
             team[m] = 0.0
             emissive[m] = 0.0
             mat_ids[m] = -1
@@ -1589,6 +1918,7 @@ def compile_csg_part(
             rgb[m] = col
             tag_ids[m] = tid
             op_tag_ids[m] = otid
+            op_index_grid[m] = int(oi)
             team[m] = float(max(0.0, min(1.0, float(op.get("team", 0.0)))))
             emissive[m] = float(max(0.0, min(1.0, float(op.get("emissive", 0.0)))))
             if op.get("material_id") is not None:
@@ -1623,6 +1953,53 @@ def compile_csg_part(
                         b_mask = np.zeros(occ.shape, dtype=bool)
                         bone_occ_out[raw_bn] = b_mask
                     b_mask |= m
+
+    # Post-geometry `paint_stamp` ops: paint ONLY existing occupied surface voxels
+    for stamp_op in paint_stamps:
+        _apply_paint_stamp_to_grid(
+            stamp_op,
+            occ,
+            rgb,
+            tag_ids,
+            tag_names,
+            tag_to_id,
+            team,
+            emissive,
+            mat_ids,
+            ix0,
+            iy0,
+            iz0,
+            pid,
+        )
+
+    # Optional deterministic 6-connected gap welding BEFORE floating drop
+    if occ.any() and int(weld_gaps) in (1, 2):
+        wres = weld_voxel_gaps(
+            occ,
+            rgb,
+            max_gap=int(weld_gaps),
+            max_cells=int(weld_max_cells),
+            tag_ids=tag_ids,
+            material_ids=mat_ids,
+            op_index_grid=op_index_grid,
+            op_tag_ids=op_tag_ids,
+            op_tag_names=op_tag_names,
+        )
+        occ = wres["occ"]
+        rgb = wres["rgb"]
+        if wres["tag_ids"] is not None:
+            tag_ids = wres["tag_ids"]
+        if wres["material_ids"] is not None:
+            mat_ids = wres["material_ids"]
+        if weld_report_out is not None:
+            weld_report_out[pid] = {
+                "components_before": wres["components_before"],
+                "components_after": wres["components_after"],
+                "welded_islands": wres["welded_islands"],
+                "remaining_islands": wres["remaining_islands"],
+                "bridged_coords": wres["bridged_coords"],
+                "detached_origins": wres["detached_origins"],
+            }
 
     # Connected component check (skippable during hot inner fitting loop; always enabled in final compile)
     floating_cnt = 0
@@ -3064,6 +3441,8 @@ def compile_csg_spec(
     drop_floating: bool = False,
     strict: bool = True,
     base_dir: str | Path | None = None,
+    weld_gaps: int = 0,
+    weld_max_cells: int = 12,
 ) -> dict[str, Any]:
     """Validate and compile a complete `vscsg/1` specification (+ optional parametric `clips`)."""
     depth_err = _check_csg_op_depth(spec)
@@ -3232,6 +3611,7 @@ def compile_csg_spec(
     part_bone_occ_by_frame: dict[str, list[dict[str, np.ndarray]]] = {}
 
     compiled: list[CompiledCsgPart] = []
+    weld_reports: dict[str, Any] = {}
     for pid in ordered_ids:
         ps = by_id[pid]
         par = ps.get("parent_id")
@@ -3261,10 +3641,39 @@ def compile_csg_spec(
                     ground_to_z0=ground_root,
                     drop_floating=drop_floating,
                     bone_occ_out=bocc_static,
+                    weld_gaps=int(weld_gaps),
+                    weld_max_cells=int(weld_max_cells),
+                    weld_report_out=weld_reports,
                 )
             )
             if bocc_static:
                 part_bone_occ_by_frame[pid] = [bocc_static]
+
+    # Cross-part `paint_stamp` ops targeting another part_id
+    comp_by_id = {cp.part_id: cp for cp in compiled}
+    for pid in ordered_ids:
+        for op in by_id[pid].get("ops") or []:
+            if not isinstance(op, dict) or str(op.get("type", "")).lower() != "paint_stamp":
+                continue
+            tpart = str(op.get("target_part") or "").strip()
+            if tpart and tpart != pid and tpart in comp_by_id:
+                tgt = comp_by_id[tpart]
+                t_map = {n: i for i, n in enumerate(tgt.color_tag_names)}
+                _apply_paint_stamp_to_grid(
+                    op,
+                    tgt.occ,
+                    tgt.rgb,
+                    tgt.color_tag_ids,
+                    tgt.color_tag_names,
+                    t_map,
+                    tgt.team_mask,
+                    tgt.emissive_mask,
+                    tgt.material_ids,
+                    int(round(-tgt.pivot_xyz[0])),
+                    int(round(-tgt.pivot_xyz[1])),
+                    int(round(-tgt.pivot_xyz[2])),
+                    tgt.part_id,
+                )
 
     resolve_part_world_transforms(compiled, canonical_dz=can_dz)
 
@@ -3453,6 +3862,7 @@ def compile_csg_spec(
     bundle_out: dict[str, Any] = {
         "validation": val,
         "asset_id": str(spec.get("asset_id", "csg_unit")),
+        "weld_reports": weld_reports,
         "canonical_dz": can_dz,
         "default_elev_deg": float(spec.get("default_elev_deg", 42.8)),
         "palette": pal_hex,
@@ -3780,6 +4190,57 @@ def _apply_surface_pattern_to_frame(
         bvals = _BAYER_3D_4X4[zz & 3, yy & 3, xx & 3]  # in (0, 1)
         noise = rng.uniform(-0.008, 0.008, size=zz.size).astype(np.float32)
         delta_l += (bvals - np.float32(0.5)) * np.float32(0.046 * scale) + noise * np.float32(scale)
+
+    # Local voxel-space overhang shadow cue (occupied voxel directly above or stepped out above)
+    Z_dim = occ_b.shape[0]
+    overhang = np.zeros(zz.size, dtype=bool)
+    if Z_dim > 1:
+        has_above = zz + 1 < Z_dim
+        idx_a = np.nonzero(has_above)[0]
+        if idx_a.size > 0:
+            overhang[idx_a] = occ_b[zz[idx_a] + 1, yy[idx_a], xx[idx_a]]
+
+    if "wood_planks" in pat_set:
+        plank_seam = ((zz + oz) % 3 == 0) | (((xx + ox) + ((zz + oz) // 3) * 5) % 9 == 0)
+        grain = (((xx + ox + yy + oy) & 3) == 0) & (~plank_seam)
+        delta_l[plank_seam] -= np.float32(0.044 * scale)
+        delta_l[grain] += np.float32(0.016 * scale)
+        delta_l[overhang] -= np.float32(0.018 * scale)
+
+    if "stone_masonry" in pat_set:
+        course = (zz + oz) // 3
+        mortar_h = (zz + oz) % 3 == 0
+        mortar_v = ((xx + ox + yy + oy + (course & 1) * 3) % 6) == 0
+        mortar = mortar_h | mortar_v
+        delta_l[mortar] -= np.float32(0.046 * scale)
+        stone_var = _BAYER_3D_4X4[(course) & 3, ((xx + ox) // 3) & 3, ((yy + oy) // 3) & 3]
+        delta_l[~mortar] += (stone_var[~mortar] - np.float32(0.5)) * np.float32(0.036 * scale)
+        delta_l[overhang] -= np.float32(0.020 * scale)
+
+    if "roof_tiles" in pat_set:
+        shingle_lip = (zz + oz) % 2 == 0
+        stagger = ((xx + ox + ((zz + oz) & 1) * 2) % 4) == 0
+        delta_l[shingle_lip] += np.float32(0.028 * scale)
+        delta_l[~shingle_lip] -= np.float32(0.026 * scale)
+        delta_l[stagger] -= np.float32(0.022 * scale)
+
+    if "leaf_clusters" in pat_set:
+        # 3D clustered canopy modulation: highlight crown clusters, darken shadowed pockets
+        cluster = _BAYER_3D_4X4[(zz + oz) & 3, (yy + oy) & 3, (xx + ox) & 3]
+        delta_l += (cluster - np.float32(0.45)) * np.float32(0.056 * scale)
+        delta_l[overhang] -= np.float32(0.024 * scale)
+
+    if "cloth_folds" in pat_set:
+        fold_phase = np.sin((xx.astype(np.float32) + np.float32(ox)) * np.float32(0.95) + (yy.astype(np.float32) * np.float32(0.55)))
+        delta_l += fold_phase * np.float32(0.036 * scale)
+        delta_l[overhang] -= np.float32(0.016 * scale)
+
+    if "metal_glints" in pat_set:
+        diag = ((xx + ox - zz - oz) % 7) == 0
+        edge_hi = (~overhang) & (((xx + ox + yy + oy) % 5) == 0)
+        delta_l[diag] += np.float32(0.044 * scale)
+        delta_l[edge_hi] += np.float32(0.022 * scale)
+        delta_l[overhang] -= np.float32(0.022 * scale)
 
     # Leave a small margin inside max_dl before uint8 quantization
     safe_cap = np.float32(max_dl * 0.90)

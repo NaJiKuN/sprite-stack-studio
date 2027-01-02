@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -207,16 +208,68 @@ KITBASH_MACRO_TYPES = frozenset(
     }
 )
 
+# v1.7.2 Architectural & structural macros (kept distinct from KITBASH_MACRO_TYPES to preserve len==6 contract)
+ARCH_MACRO_TYPES = frozenset({"hoop", "beam", "frame", "gable", "arch"})
+ALL_MACRO_TYPES = KITBASH_MACRO_TYPES | ARCH_MACRO_TYPES
+
+
+def _bresenham_6conn_3d(
+    p0: tuple[int, int, int],
+    p1: tuple[int, int, int],
+) -> list[tuple[int, int, int]]:
+    """Generate a strictly 6-connected (face-to-face) 3D voxel path from `p0` to `p1`.
+
+    Every consecutive step modifies exactly one coordinate by ±1 so zero diagonal-only disconnects occur.
+    """
+    x0, y0, z0 = int(p0[0]), int(p0[1]), int(p0[2])
+    x1, y1, z1 = int(p1[0]), int(p1[1]), int(p1[2])
+    dx, dy, dz = abs(x1 - x0), abs(y1 - y0), abs(z1 - z0)
+    sx = 1 if x1 > x0 else (-1 if x1 < x0 else 0)
+    sy = 1 if y1 > y0 else (-1 if y1 < y0 else 0)
+    sz = 1 if z1 > z0 else (-1 if z1 < z0 else 0)
+    total = dx + dy + dz
+    pts: list[tuple[int, int, int]] = [(x0, y0, z0)]
+    if total == 0:
+        return pts
+    cx, cy, cz = x0, y0, z0
+    # DDA-style fractional progress per axis; step the axis farthest behind so every step is 1-axis face-adjacent
+    ex, ey, ez = 0.0, 0.0, 0.0
+    ix = (1.0 / dx) if dx > 0 else 1e9
+    iy = (1.0 / dy) if dy > 0 else 1e9
+    iz = (1.0 / dz) if dz > 0 else 1e9
+    nx = 0.5 * ix if dx > 0 else 1e9
+    ny = 0.5 * iy if dy > 0 else 1e9
+    nz = 0.5 * iz if dz > 0 else 1e9
+    rem_x, rem_y, rem_z = dx, dy, dz
+    for _ in range(total):
+        cand_x = nx if rem_x > 0 else 1e12
+        cand_y = ny if rem_y > 0 else 1e12
+        cand_z = nz if rem_z > 0 else 1e12
+        if cand_x <= cand_y and cand_x <= cand_z:
+            cx += sx
+            rem_x -= 1
+            nx += ix
+        elif cand_y <= cand_z:
+            cy += sy
+            rem_y -= 1
+            ny += iy
+        else:
+            cz += sz
+            rem_z -= 1
+            nz += iz
+        pts.append((cx, cy, cz))
+    return pts
+
 
 def expand_kitbash_op(op: dict[str, Any]) -> list[dict[str, Any]]:
-    """Expand a single high-level `kitbash_*` macro op into deterministic `vscsg/1` primitives.
+    """Expand a single high-level `kitbash_*` or architectural macro op into deterministic `vscsg/1-2` primitives.
 
     Non-macro ops are returned untouched as `[copy.deepcopy(op)]`.
     """
     if not isinstance(op, dict):
         return []
     otype = str(op.get("type", "")).strip().lower()
-    if otype not in KITBASH_MACRO_TYPES:
+    if otype not in ALL_MACRO_TYPES:
         return [copy.deepcopy(op)]
 
     if otype == "kitbash_treads":
@@ -539,6 +592,206 @@ def expand_kitbash_op(op: dict[str, Any]) -> list[dict[str, Any]]:
                 "color": haz_col,
                 "material_id": 14,
                 "tag": "hazard_lintel",
+            },
+        ]
+
+    # ==================== v1.7.2 ARCHITECTURAL MACROS (Clean-Room MIT) ====================
+    if otype == "beam":
+        p0_raw = op.get("p0", [0, 0, 0])
+        p1_raw = op.get("p1", [0, 0, 8])
+        p0 = (int(round(float(p0_raw[0]))), int(round(float(p0_raw[1]))), int(round(float(p0_raw[2]))))
+        p1 = (int(round(float(p1_raw[0]))), int(round(float(p1_raw[1]))), int(round(float(p1_raw[2]))))
+        thick = max(1, min(6, int(round(float(op.get("thickness", 1))))))
+        col = str(op.get("color", "#8a6b48"))
+        mat_id = op.get("material_id", 7)
+        tag = str(op.get("tag", "beam"))
+        mir = bool(op.get("mirror_x", False))
+        pts = _bresenham_6conn_3d(p0, p1)
+        lo = -(thick // 2)
+        hi = lo + thick
+        voxels: list[list[int]] = []
+        seen_v: set[tuple[int, int, int]] = set()
+        for bx, by, bz in pts:
+            for dx in range(lo, hi):
+                for dy in range(lo, hi):
+                    for dz in range(lo, hi):
+                        key = (bx + dx, by + dy, bz + dz)
+                        if key not in seen_v:
+                            seen_v.add(key)
+                            voxels.append([key[0], key[1], key[2]])
+        return [
+            {
+                "type": "voxel_list",
+                "voxels": voxels,
+                "color": col,
+                "material_id": mat_id,
+                "mirror_x": mir,
+                "tag": tag,
+            }
+        ]
+
+    if otype == "hoop":
+        # Exterior handle / bail attached to a solid body with guaranteed negative-space window
+        attach = op.get("attach", [3.0, 0.0, 4.0])
+        ax, ay, az = float(attach[0]), float(attach[1]), float(attach[2])
+        face = str(op.get("face", "right")).strip().lower()
+        out_reach = max(3.0, float(op.get("reach", 4.0)))
+        span = max(4.0, float(op.get("span", 6.0)))
+        thick = max(1.0, min(3.0, float(op.get("thickness", 1.0))))
+        depth = max(1.0, min(4.0, float(op.get("depth", thick))))
+        col = str(op.get("color", "#b87c4a"))
+        mat_id = op.get("material_id", 2)
+        tag = str(op.get("tag", "hoop"))
+        mir = bool(op.get("mirror_x", False))
+        half_s = span * 0.5
+        half_d = depth * 0.5
+        # Ensure interior clearance >= 2 voxels on both axes
+        if face in ("right", "+x"):
+            x0, x1 = ax - 1.0, ax + out_reach
+            return [
+                {"type": "box", "min": [x0, ay - half_d, az + half_s - thick], "max": [x1, ay + half_d, az + half_s], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, ay - half_d, az - half_s], "max": [x1, ay + half_d, az - half_s + thick], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x1 - thick, ay - half_d, az - half_s], "max": [x1, ay + half_d, az + half_s], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            ]
+        if face in ("left", "-x"):
+            x0, x1 = ax - out_reach, ax + 1.0
+            return [
+                {"type": "box", "min": [x0, ay - half_d, az + half_s - thick], "max": [x1, ay + half_d, az + half_s], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, ay - half_d, az - half_s], "max": [x1, ay + half_d, az - half_s + thick], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, ay - half_d, az - half_s], "max": [x0 + thick, ay + half_d, az + half_s], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            ]
+        if face in ("top", "+z"):
+            z0, z1 = az - 1.0, az + out_reach
+            return [
+                {"type": "box", "min": [ax - half_s, ay - half_d, z0], "max": [ax - half_s + thick, ay + half_d, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [ax + half_s - thick, ay - half_d, z0], "max": [ax + half_s, ay + half_d, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [ax - half_s, ay - half_d, z1 - thick], "max": [ax + half_s, ay + half_d, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            ]
+        # front (+y) / back (-y)
+        sign = -1.0 if face in ("back", "-y") else 1.0
+        y0 = min(ay - sign, ay + sign * out_reach)
+        y1 = max(ay - sign, ay + sign * out_reach)
+        y_outer0 = (y1 - thick) if sign > 0 else y0
+        y_outer1 = y1 if sign > 0 else (y0 + thick)
+        return [
+            {"type": "box", "min": [ax - half_d, y0, az + half_s - thick], "max": [ax + half_d, y1, az + half_s], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            {"type": "box", "min": [ax - half_d, y0, az - half_s], "max": [ax + half_d, y1, az - half_s + thick], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            {"type": "box", "min": [ax - half_d, y_outer0, az - half_s], "max": [ax + half_d, y_outer1, az + half_s], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+        ]
+
+    if otype == "frame":
+        mn = op.get("min", [-4.0, -1.0, 0.0])
+        mx = op.get("max", [4.0, 1.0, 8.0])
+        x0, y0, z0 = float(mn[0]), float(mn[1]), float(mn[2])
+        x1, y1, z1 = float(mx[0]), float(mx[1]), float(mx[2])
+        thick = max(1.0, float(op.get("thickness", 1.0)))
+        axis = str(op.get("axis", "y")).strip().lower()
+        col = str(op.get("color", "#6e563f"))
+        mat_id = op.get("material_id", 7)
+        tag = str(op.get("tag", "frame"))
+        mir = bool(op.get("mirror_x", False))
+        if axis == "x":
+            return [
+                {"type": "box", "min": [x0, y0, z0], "max": [x1, y1, z0 + thick], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, y0, z1 - thick], "max": [x1, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, y0, z0], "max": [x1, y0 + thick, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, y1 - thick, z0], "max": [x1, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            ]
+        if axis == "z":
+            return [
+                {"type": "box", "min": [x0, y0, z0], "max": [x1, y0 + thick, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, y1 - thick, z0], "max": [x1, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x0, y0, z0], "max": [x0 + thick, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+                {"type": "box", "min": [x1 - thick, y0, z0], "max": [x1, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            ]
+        return [
+            {"type": "box", "min": [x0, y0, z0], "max": [x1, y1, z0 + thick], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            {"type": "box", "min": [x0, y0, z1 - thick], "max": [x1, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            {"type": "box", "min": [x0, y0, z0], "max": [x0 + thick, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+            {"type": "box", "min": [x1 - thick, y0, z0], "max": [x1, y1, z1], "color": col, "material_id": mat_id, "mirror_x": mir, "tag": tag},
+        ]
+
+    if otype == "gable":
+        mn = op.get("min", [-6.0, -6.0, 6.0])
+        mx = op.get("max", [6.0, 6.0, 12.0])
+        x0, y0, z0 = float(mn[0]), float(mn[1]), float(mn[2])
+        x1, y1, z1 = float(mx[0]), float(mx[1]), float(mx[2])
+        axis = str(op.get("axis", "y")).strip().lower()
+        overhang = max(0.0, float(op.get("overhang", 0.0)))
+        col = str(op.get("color", "#8f4a3c"))
+        mat_id = op.get("material_id", 6)
+        tag = str(op.get("tag", "gable"))
+        steps = max(2, int(round(z1 - z0)))
+        out_ops: list[dict[str, Any]] = []
+        for s in range(steps):
+            frac = float(s) / float(steps)
+            zs0 = z0 + float(s)
+            zs1 = z0 + float(s + 1)
+            if axis == "x":
+                cy = 0.5 * (y0 + y1)
+                hy = max(0.5, 0.5 * (y1 - y0) * (1.0 - frac))
+                out_ops.append(
+                    {
+                        "type": "box",
+                        "min": [x0 - overhang, cy - hy, zs0],
+                        "max": [x1 + overhang, cy + hy, zs1],
+                        "color": col,
+                        "material_id": mat_id,
+                        "tag": tag,
+                    }
+                )
+            else:
+                cx = 0.5 * (x0 + x1)
+                hx = max(0.5, 0.5 * (x1 - x0) * (1.0 - frac))
+                out_ops.append(
+                    {
+                        "type": "box",
+                        "min": [cx - hx, y0 - overhang, zs0],
+                        "max": [cx + hx, y1 + overhang, zs1],
+                        "color": col,
+                        "material_id": mat_id,
+                        "tag": tag,
+                    }
+                )
+        return out_ops
+
+    if otype == "arch":
+        ctr = op.get("center", [0.0, 0.0, 0.0])
+        cx, cy, cz = float(ctr[0]), float(ctr[1]), float(ctr[2])
+        span = max(6.0, float(op.get("span", 10.0)))
+        height = max(6.0, float(op.get("height", 10.0)))
+        depth = max(2.0, float(op.get("depth", 3.0)))
+        thick = max(1.0, min(span * 0.35, float(op.get("thickness", 2.0))))
+        col = str(op.get("color", "#9a9488"))
+        mat_id = op.get("material_id", 6)
+        tag = str(op.get("tag", "arch"))
+        half_w = span * 0.5
+        half_d = depth * 0.5
+        inner_r = max(1.5, half_w - thick)
+        spring_z = cz + max(2.0, height - half_w)
+        # Solid wall box minus arched tunnel (box + cylinder along Y)
+        return [
+            {
+                "type": "box",
+                "min": [cx - half_w, cy - half_d, cz],
+                "max": [cx + half_w, cy + half_d, cz + height],
+                "color": col,
+                "material_id": mat_id,
+                "tag": tag,
+            },
+            {
+                "type": "box",
+                "mode": "subtract",
+                "min": [cx - inner_r, cy - half_d - 1.0, cz - 0.5],
+                "max": [cx + inner_r, cy + half_d + 1.0, spring_z],
+            },
+            {
+                "type": "cylinder",
+                "mode": "subtract",
+                "center": [cx, cy - half_d - 1.0, spring_z],
+                "radius": inner_r,
+                "height": depth + 2.0,
+                "axis": "y",
             },
         ]
 

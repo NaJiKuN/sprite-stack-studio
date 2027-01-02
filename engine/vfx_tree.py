@@ -3788,6 +3788,84 @@ def render_vfx_gif(
     }
 
 
+def render_vfx_apng(
+    compiled: dict[str, Any],
+    out_path: str | Path,
+    *,
+    fps: int = 12,
+    cell_px: int = 64,
+    scale: int = 2,
+) -> dict[str, Any]:
+    """Render a lossless 8-bit straight-alpha RGBA APNG preview (pure Pillow, zero ffmpeg)."""
+    if not isinstance(compiled, dict) or not isinstance(compiled.get("nodes"), list):
+        raise ValueError("compiled must be a compiled vsvfx/1 dict with a nodes list")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fps_i = max(1, min(60, int(fps)))
+    cell_i = max(16, min(256, int(cell_px)))
+    scale_i = max(1, min(8, int(scale)))
+    is_loop = bool(compiled.get("loop", False))
+    nodes_dur = _compute_total_duration(compiled.get("nodes") or [])
+    vis_dur = (
+        float(compiled.get("loop_period_s") or nodes_dur)
+        if is_loop
+        else float((compiled.get("budget") or {}).get("visual_duration_s", nodes_dur))
+    )
+    requested = max(4, min(64, int(round(max(0.05, vis_dur) * fps_i))))
+    frame_dur_ms = max(16, int(round(1000.0 / fps_i)))
+    out_wh = (cell_i * scale_i, cell_i * scale_i)
+
+    frames: list[Image.Image] = []
+    try:
+        for i in range(requested):
+            ts = (
+                (i / float(requested)) * vis_dur
+                if is_loop
+                else (i / float(max(1, requested - 1))) * vis_dur
+            )
+            rgba, _ = _render_frame_rgba(compiled, ts, cell_i, clamp_radius=False)
+            im_1x = Image.fromarray(rgba, mode="RGBA")
+            try:
+                im_scaled = (
+                    im_1x.resize(out_wh, resample=Image.Resampling.NEAREST)
+                    if scale_i > 1
+                    else im_1x.copy()
+                )
+                frames.append(im_scaled)
+            finally:
+                im_1x.close()
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".vfx_apng_", suffix=".png", dir=str(out.parent))
+        os.close(fd)
+        try:
+            frames[0].save(
+                tmp_name,
+                format="PNG",
+                save_all=True,
+                append_images=frames[1:],
+                duration=frame_dur_ms,
+                loop=0,
+                disposal=2,
+                blend=0,
+            )
+            os.replace(tmp_name, out)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+    finally:
+        for fr in frames:
+            fr.close()
+
+    return {
+        "apng_path": str(out),
+        "requested_frames": requested,
+        "saved_frames": len(frames),
+        "size_wh": [out_wh[0], out_wh[1]],
+    }
+
+
 def export_vfx_spritesheet(
     compiled: dict[str, Any],
     out_dir: str | Path,
@@ -3797,6 +3875,7 @@ def export_vfx_spritesheet(
     cell_px: int = 64,
     num_frames: int = 0,
     emit_aseprite_json: bool = True,
+    emit_apng: bool = False,
 ) -> dict[str, Any]:
     """Export a compiled `vsvfx/1` tree to a transparent straight-alpha RGBA spritesheet.
 
@@ -3925,6 +4004,10 @@ def export_vfx_spritesheet(
         "visual_qa": qa,
         "aseprite_json": ase_filename,
     }
+    if emit_apng:
+        apng_name = f"{aid}_anim.apng"
+        render_vfx_apng(compiled, out_path / apng_name, fps=fps_i, cell_px=cell_i, scale=1)
+        sheet_meta["apng_file"] = apng_name
     (out_path / f"{aid}_sheet.json").write_text(
         json.dumps(sheet_meta, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -3968,6 +4051,7 @@ __all__ = [
     "get_all_preset_names",
     "get_vfx_preset",
     "mulberry32_step",
+    "render_vfx_apng",
     "render_vfx_contact_strip",
     "render_vfx_gif",
     "transform_local_angle",

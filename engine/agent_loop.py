@@ -1609,6 +1609,101 @@ def _repair_vfx_spec(original: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _dilate4_mask_1px(mask: np.ndarray) -> np.ndarray:
+    m = np.asarray(mask, dtype=bool)
+    if m.ndim != 2 or m.size == 0:
+        return m.copy()
+    p = np.pad(m, 1, mode="constant", constant_values=False)
+    return p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+
+
+def verify_protected_region_guard(
+    before_rgba: np.ndarray,
+    after_rgba: np.ndarray,
+    allowed_region_mask: np.ndarray | list[int] | tuple[int, int, int, int],
+    *,
+    margin_px: int = 1,
+    before_pivot: tuple[float, ...] | list[float] | None = None,
+    after_pivot: tuple[float, ...] | list[float] | None = None,
+    before_durations: list[float] | None = None,
+    after_durations: list[float] | None = None,
+) -> dict[str, Any]:
+    """Reject any repair mutating >=1 pixel outside `allowed_region_mask (+margin_px)` or altering pivot/durations."""
+    b = np.asarray(before_rgba, dtype=np.uint8)
+    a = np.asarray(after_rgba, dtype=np.uint8)
+    if b.shape != a.shape or b.ndim != 3:
+        return {
+            "ok": False,
+            "code": "PROTECTED_REGION_VIOLATION",
+            "reason": f"frame_shape_changed:{b.shape}->{a.shape}",
+            "violating_pixels": int(max(b.size, a.size) // 4),
+            "repair_hint": engine_ply.get_repair_hint("PROTECTED_REGION_VIOLATION"),
+        }
+    H, W = b.shape[:2]
+    if isinstance(allowed_region_mask, np.ndarray):
+        allow = np.asarray(allowed_region_mask, dtype=bool)
+        if allow.shape != (H, W):
+            raise ValueError(f"allowed_region_mask shape {allow.shape} != frame {(H, W)}")
+    else:
+        x0, y0, x1, y1 = [int(v) for v in allowed_region_mask]
+        allow = np.zeros((H, W), dtype=bool)
+        allow[max(0, y0) : min(H, y1 + 1), max(0, x0) : min(W, x1 + 1)] = True
+
+    eff_allow = allow.copy()
+    for _ in range(max(0, int(margin_px))):
+        eff_allow = _dilate4_mask_1px(eff_allow)
+
+    changed = np.any(b != a, axis=-1)
+    viol = changed & (~eff_allow)
+    viol_count = int(viol.sum())
+
+    reasons: list[str] = []
+    if viol_count > 0:
+        vy, vx = np.nonzero(viol)
+        reasons.append(f"pixels_outside_allowed_region={viol_count}(first=[{int(vx[0])},{int(vy[0])}])")
+
+    if before_pivot is not None and after_pivot is not None:
+        bp = [float(x) for x in before_pivot]
+        ap = [float(x) for x in after_pivot]
+        if len(bp) != len(ap) or any(abs(u - v) > 1e-4 for u, v in zip(bp, ap)):
+            reasons.append(f"pivot_mutated:{bp}->{ap}")
+
+    if before_durations is not None and after_durations is not None:
+        bd = [float(x) for x in before_durations]
+        ad = [float(x) for x in after_durations]
+        if len(bd) != len(ad) or any(abs(u - v) > 1e-4 for u, v in zip(bd, ad)):
+            reasons.append(f"clip_durations_mutated:{bd}->{ad}")
+
+    if reasons:
+        return {
+            "ok": False,
+            "code": "PROTECTED_REGION_VIOLATION",
+            "reason": "; ".join(reasons),
+            "violating_pixels": viol_count,
+            "repair_hint": engine_ply.get_repair_hint("PROTECTED_REGION_VIOLATION"),
+        }
+    return {"ok": True, "violating_pixels": 0, "changed_inside_pixels": int((changed & eff_allow).sum())}
+
+
+def _render_bundle_front_rgba(bundle: dict[str, Any], *, canvas_hw: tuple[int, int] = (48, 48)) -> np.ndarray:
+    """Render a deterministic front orthographic RGBA snapshot for protected-region diffing."""
+    from .inverse_ref import render_parts_orthographic_dda
+
+    parts = bundle.get("parts") or []
+    can_dz = float(bundle.get("canonical_dz", 1.0))
+    H, W = canvas_hw
+    dda = render_parts_orthographic_dda(
+        parts,
+        canvas_hw=(H, W),
+        yaw_deg=0.0,
+        elev_deg=0.0,
+        canonical_dz=can_dz,
+        screen_center_xy=(W * 0.5, H * 0.85),
+        shaded=False,
+    )
+    return np.asarray(dda["rgba"], dtype=np.uint8).copy()
+
+
 def auto_repair_spec(
     spec: dict[str, Any],
     diagnostics_or_report: dict[str, Any] | list[Any] | None = None,
@@ -1616,8 +1711,17 @@ def auto_repair_spec(
     biome: str = "temperate",
     role: str = "any",
     base_dir: str | Path | None = None,
+    allowed_region_mask: np.ndarray | list[int] | tuple[int, int, int, int] | None = None,
+    weld_gaps: bool = False,
 ) -> dict[str, Any]:
-    """Apply deterministic numerical/structural RFC-6902 repairs without mutating caller input."""
+    """Apply deterministic numerical/structural RFC-6902 repairs without mutating caller input.
+
+    Supports optional:
+    - `weld_gaps=True`: prefers deterministic 6-connected gap welding (`weld_voxel_gaps`) by inserting
+      explicit bridge `voxel_list` ops into `vscsg/2` parts before falling back to destructive drop.
+    - `allowed_region_mask`: rejects and rolls back any repair mutating pixels outside the mask (+1 px
+      margin) or mutating root pivots / clip durations, emitting `PROTECTED_REGION_VIOLATION`.
+    """
     if not isinstance(spec, dict):
         raise ValueError(f"spec must be a dict, got {type(spec).__name__}")
     _ = (diagnostics_or_report, biome)  # Accepted for contract parity; repairs derive from live audit.
@@ -1625,7 +1729,107 @@ def auto_repair_spec(
     original = copy.deepcopy(spec)
     if _is_vfx_spec(original):
         return _repair_vfx_spec(original)
-    return _repair_asset_spec(original, role=str(role or "any"), base_dir=base_dir)
+
+    res = _repair_asset_spec(original, role=str(role or "any"), base_dir=base_dir)
+    working = copy.deepcopy(res.get("repaired_spec") or original)
+    patch_log = list(res.get("patch_log") or [])
+    changed = bool(res.get("changed", False))
+
+    # Optional smart topological gap welding BEFORE destructive drop (vscsg/1-2)
+    if weld_gaps and not _is_ply_spec(working):
+        try:
+            wb = engine_csg.compile_csg_spec(working, strict=True, base_dir=base_dir, weld_gaps=2, weld_max_cells=12)
+            wreps = wb.get("weld_reports") or {}
+            raw_parts = working.get("parts") or []
+            p_by_id = {str(p.get("id")): p for p in raw_parts if isinstance(p, dict) and p.get("id")}
+            for pid, rep in wreps.items():
+                coords = rep.get("bridged_coords") or []
+                if not coords or pid not in p_by_id:
+                    continue
+                cp = next((c for c in wb["parts"] if c.part_id == pid), None)
+                if cp is None:
+                    continue
+                px, py, pz = cp.pivot_xyz
+                # Convert bridged grid coords [x, y, z] back to part-local CSG coords
+                local_vox = [
+                    [int(round(c[0] - px)), int(round(c[1] - py)), int(round(c[2] - pz))]
+                    for c in coords
+                ]
+                cx0, cy0, cz0 = coords[0]
+                col_u8 = cp.rgb[cz0, cy0, cx0]
+                col_hex = f"#{int(col_u8[0]):02x}{int(col_u8[1]):02x}{int(col_u8[2]):02x}"
+                bridge_op = {
+                    "type": "voxel_list",
+                    "voxels": local_vox,
+                    "color": col_hex,
+                    "tag": "auto_weld_bridge",
+                }
+                p_by_id[pid].setdefault("ops", []).append(bridge_op)
+                changed = True
+                patch_log.append(
+                    _patch_entry(
+                        "add",
+                        f"/parts/{pid}/ops/-",
+                        None,
+                        bridge_op,
+                        f"Smart 6-conn gap weld: bridged {len(local_vox)} voxel(s) on part '{pid}'",
+                    )
+                )
+            if changed:
+                res["repaired_spec"] = working
+                res["patch_log"] = patch_log
+                res["changed"] = True
+                res["ok"] = True
+                res["after_ok"] = True
+        except Exception:
+            pass
+
+    # Optional Protected-Region Guard (+1 px margin + pivot & clip duration immutability)
+    if allowed_region_mask is not None and changed and not _is_ply_spec(working):
+        b_orig = engine_csg.compile_csg_spec(original, strict=True, base_dir=base_dir)
+        b_new = engine_csg.compile_csg_spec(working, strict=True, base_dir=base_dir)
+        if isinstance(allowed_region_mask, np.ndarray):
+            chw = (int(allowed_region_mask.shape[0]), int(allowed_region_mask.shape[1]))
+        else:
+            chw = (64, 64)
+        img_before = _render_bundle_front_rgba(b_orig, canvas_hw=chw)
+        img_after = _render_bundle_front_rgba(b_new, canvas_hw=chw)
+        piv_b = list(b_orig["parts"][0].pivot_xyz) if b_orig.get("parts") else None
+        piv_a = list(b_new["parts"][0].pivot_xyz) if b_new.get("parts") else None
+        durs_b = [float(c.get("fps", 10.0)) for c in (original.get("clips") or []) if isinstance(c, dict)]
+        durs_a = [float(c.get("fps", 10.0)) for c in (working.get("clips") or []) if isinstance(c, dict)]
+        guard = verify_protected_region_guard(
+            img_before,
+            img_after,
+            allowed_region_mask,
+            margin_px=1,
+            before_pivot=piv_b,
+            after_pivot=piv_a,
+            before_durations=durs_b,
+            after_durations=durs_a,
+        )
+        if not guard["ok"]:
+            return {
+                "ok": False,
+                "schema": res.get("schema"),
+                "changed": False,
+                "before_ok": bool(res.get("before_ok", False)),
+                "after_ok": False,
+                "repaired_spec": original,
+                "patch_log": [],
+                "protected_region_guard": guard,
+                "diagnostics": [
+                    {
+                        "code": "PROTECTED_REGION_VIOLATION",
+                        "severity": "error",
+                        "message": f"Auto-repair rejected by protected-region guard: {guard['reason']}",
+                        "repair_hint": engine_ply.get_repair_hint("PROTECTED_REGION_VIOLATION"),
+                    }
+                ],
+            }
+        res["protected_region_guard"] = guard
+
+    return res
 
 
 __all__ = [
@@ -1636,4 +1840,5 @@ __all__ = [
     "SESSION_SCHEMA",
     "HeadlessCraftSession",
     "auto_repair_spec",
+    "verify_protected_region_guard",
 ]

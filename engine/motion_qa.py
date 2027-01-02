@@ -2526,3 +2526,420 @@ def run_motion_qa_bundle(
             "diagnostics": diagnostics,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# v1.7.2-s3 Motion QA 2.0: Biped Gait, Ablation, Handedness, Flicker & Identity
+# Clean-Room MIT Attribution: Motion & identity QA gates cleanly inspired by
+# `linyshdhhcb/PixelForge` (`v0.3.6`, MIT).
+# ---------------------------------------------------------------------------
+
+
+def audit_biped_walk_gait(
+    rig_frames: list[dict[str, Any]],
+    *,
+    ground_z_tol: float = 1.5,
+    attach_max_dist: float = 6.0,
+) -> dict[str, Any]:
+    """Audit biped walk gait across frame-wise joint positions (`arm_l`, `arm_r`, `leg_l`, `leg_r`, `torso`).
+
+    Each entry in `rig_frames` is a dict mapping bone/part names to `[x, y, z]` world/local positions
+    (and optional `foot_l_z`/`foot_r_z` or `shoulder_l`/`hip_l` attachment positions).
+    Checks:
+    1. Shoulder/hip attachment proximity to torso (`<= attach_max_dist`).
+    2. Grounded stance foot on every frame (`min(leg_l_z, leg_r_z) <= ground_z_tol`).
+    3. Arm-to-leg counter-swing (negative correlation / opposite sign of forward Y offset).
+    4. Half-cycle phase swap (`frame[0]` vs `frame[N // 2]` reverses leading leg).
+    """
+    n = len(rig_frames)
+    if n < 2:
+        return {"ok": True, "frames_checked": n, "failures": [], "diagnostics": []}
+
+    failures: list[str] = []
+    leg_l_y: list[float] = []
+    leg_r_y: list[float] = []
+    arm_l_y: list[float] = []
+    arm_r_y: list[float] = []
+    min_foot_zs: list[float] = []
+    max_attach_err = 0.0
+
+    def _pt(fr: dict[str, Any], *keys: str) -> np.ndarray | None:
+        for k in keys:
+            v = fr.get(k)
+            if isinstance(v, (list, tuple, np.ndarray)) and len(v) >= 3:
+                return np.asarray(v[:3], dtype=np.float64)
+        return None
+
+    for fi, fr in enumerate(rig_frames):
+        torso = _pt(fr, "torso", "chest", "pelvis", "root")
+        ll = _pt(fr, "leg_l", "foot_l")
+        lr = _pt(fr, "leg_r", "foot_r")
+        al = _pt(fr, "arm_l", "hand_l")
+        ar = _pt(fr, "arm_r", "hand_r")
+
+        if torso is not None:
+            for jname in ("shoulder_l", "shoulder_r", "hip_l", "hip_r"):
+                jp = _pt(fr, jname)
+                if jp is not None:
+                    d = float(np.linalg.norm(jp - torso))
+                    max_attach_err = max(max_attach_err, d)
+                    if d > float(attach_max_dist):
+                        failures.append(f"frame_{fi}:{jname}_detached({d:.2f}>{attach_max_dist:.1f})")
+
+        if ll is not None and lr is not None:
+            ty = float(torso[1]) if torso is not None else 0.0
+            leg_l_y.append(float(ll[1]) - ty)
+            leg_r_y.append(float(lr[1]) - ty)
+            fz_l = float(fr.get("foot_l_z", ll[2]))
+            fz_r = float(fr.get("foot_r_z", lr[2]))
+            mz = min(fz_l, fz_r)
+            min_foot_zs.append(mz)
+            if mz > float(ground_z_tol):
+                failures.append(f"frame_{fi}:no_grounded_stance_foot(min_z={mz:.2f})")
+
+        if al is not None and ar is not None:
+            ty = float(torso[1]) if torso is not None else 0.0
+            arm_l_y.append(float(al[1]) - ty)
+            arm_r_y.append(float(ar[1]) - ty)
+
+    # Counter-swing check: arm_l moves opposite leg_l, arm_r moves opposite leg_r
+    counter_swing_ok = True
+    if len(leg_l_y) == len(arm_l_y) and len(leg_l_y) >= 2:
+        ll_arr = np.asarray(leg_l_y, dtype=np.float64) - float(np.mean(leg_l_y))
+        al_arr = np.asarray(arm_l_y, dtype=np.float64) - float(np.mean(arm_l_y))
+        lr_arr = np.asarray(leg_r_y, dtype=np.float64) - float(np.mean(leg_r_y))
+        ar_arr = np.asarray(arm_r_y, dtype=np.float64) - float(np.mean(arm_r_y))
+        if float(np.linalg.norm(ll_arr)) > 1e-4 and float(np.linalg.norm(al_arr)) > 1e-4:
+            corr_l = float(np.dot(ll_arr, al_arr) / (np.linalg.norm(ll_arr) * np.linalg.norm(al_arr)))
+            if corr_l > -0.15:
+                counter_swing_ok = False
+                failures.append(f"counter_swing_left_broken(corr={corr_l:.2f})")
+        if float(np.linalg.norm(lr_arr)) > 1e-4 and float(np.linalg.norm(ar_arr)) > 1e-4:
+            corr_r = float(np.dot(lr_arr, ar_arr) / (np.linalg.norm(lr_arr) * np.linalg.norm(ar_arr)))
+            if corr_r > -0.15:
+                counter_swing_ok = False
+                failures.append(f"counter_swing_right_broken(corr={corr_r:.2f})")
+
+    # Half-cycle swap check: leg lead flips between frame 0 and frame N // 2
+    half_swap_ok = True
+    if len(leg_l_y) >= 4:
+        mid = len(leg_l_y) // 2
+        lead_0 = leg_l_y[0] - leg_r_y[0]
+        lead_m = leg_l_y[mid] - leg_r_y[mid]
+        if abs(lead_0) > 0.25 and abs(lead_m) > 0.25:
+            if (lead_0 * lead_m) >= 0.0:
+                half_swap_ok = False
+                failures.append(f"half_cycle_swap_missing(lead0={lead_0:.2f},lead_mid={lead_m:.2f})")
+        elif max(abs(a - b) for a, b in zip(leg_l_y, leg_r_y)) < 0.25:
+            half_swap_ok = False
+            failures.append("zero_leg_stride_separation")
+
+    diagnostics: list[dict[str, Any]] = []
+    if failures:
+        diagnostics.append(
+            _make_diag(
+                "GAIT_BROKEN",
+                f"Biped walk gait failed {len(failures)} check(s): {', '.join(failures[:4])}",
+                severity="warning",
+                failures=failures,
+            )
+        )
+
+    return _json_safe(
+        {
+            "ok": len(failures) == 0,
+            "frames_checked": n,
+            "max_attach_err": round(max_attach_err, 4),
+            "counter_swing_ok": counter_swing_ok,
+            "half_cycle_swap_ok": half_swap_ok,
+            "failures": failures,
+            "diagnostics": diagnostics,
+        }
+    )
+
+
+def audit_primary_motion_ablation(
+    frames_full_rgba: list[np.ndarray],
+    frames_frozen_rgba: list[np.ndarray],
+    frames_without_rgba: list[np.ndarray] | None = None,
+    *,
+    part_id: str = "primary_part",
+    alpha_threshold: int = 128,
+) -> dict[str, Any]:
+    """Prove animated part undergoes real geometric displacement rather than recolor-only pixel swapping.
+
+    Compares `frames_full_rgba` against a `frozen` baseline (target part pinned to frame 0) and optional
+    `without` baseline (target part removed). Emits `MOTION_RECOLOR_ONLY` if RGB pixels change across
+    frames while silhouette occupancy XOR against `frozen` stays 0.
+    """
+    n = min(len(frames_full_rgba), len(frames_frozen_rgba))
+    if n < 2:
+        return {"ok": True, "part_id": part_id, "occ_xor_total": 0, "rgb_delta_total": 0, "diagnostics": []}
+
+    occ_xor_total = 0
+    rgb_delta_total = 0
+    without_delta_total = 0
+
+    for i in range(n):
+        f_full = np.asarray(frames_full_rgba[i], dtype=np.uint8)
+        f_froz = np.asarray(frames_frozen_rgba[i], dtype=np.uint8)
+        m_full = f_full[..., 3] >= int(alpha_threshold)
+        m_froz = f_froz[..., 3] >= int(alpha_threshold)
+        occ_xor_total += int(np.logical_xor(m_full, m_froz).sum())
+        both = m_full & m_froz
+        if both.any():
+            rgb_diff = np.any(f_full[both, :3] != f_froz[both, :3], axis=-1)
+            rgb_delta_total += int(rgb_diff.sum())
+        if frames_without_rgba is not None and i < len(frames_without_rgba):
+            m_wo = np.asarray(frames_without_rgba[i], dtype=np.uint8)[..., 3] >= int(alpha_threshold)
+            without_delta_total += int(np.logical_xor(m_full, m_wo).sum())
+
+    recolor_only = (occ_xor_total == 0) and (rgb_delta_total > 0)
+    diagnostics: list[dict[str, Any]] = []
+    if recolor_only:
+        diagnostics.append(
+            _make_diag(
+                "MOTION_RECOLOR_ONLY",
+                f"Part '{part_id}' changed {rgb_delta_total} RGB pixels vs frozen baseline with 0 silhouette displacement (recolor-only fake motion).",
+                severity="warning",
+                part_id=part_id,
+                occ_xor_total=occ_xor_total,
+                rgb_delta_total=rgb_delta_total,
+            )
+        )
+
+    return _json_safe(
+        {
+            "ok": not recolor_only,
+            "part_id": part_id,
+            "frames_checked": n,
+            "occ_xor_total": int(occ_xor_total),
+            "rgb_delta_total": int(rgb_delta_total),
+            "without_presence_px": int(without_delta_total),
+            "recolor_only": recolor_only,
+            "diagnostics": diagnostics,
+        }
+    )
+
+
+def audit_handedness_side_lock(
+    part_centroids_by_frame: list[dict[str, list[float] | tuple[float, float, float]]],
+    *,
+    side_part_id: str,
+    torso_part_id: str = "torso",
+    expected_side: str = "right",
+    min_offset: float = 0.25,
+) -> dict[str, Any]:
+    """Verify an asymmetric held item stays consistently locked to its declared side (`right` = +X, `left` = -X)."""
+    exp = str(expected_side or "right").strip().lower()
+    if exp not in ("left", "right"):
+        raise ValueError(f"expected_side must be 'left' or 'right', got {expected_side!r}")
+    sign = 1.0 if exp == "right" else -1.0
+
+    violating_frames: list[int] = []
+    signed_offsets: list[float] = []
+    for fi, fr in enumerate(part_centroids_by_frame):
+        sp = fr.get(side_part_id)
+        if sp is None:
+            continue
+        tp = fr.get(torso_part_id, (0.0, 0.0, 0.0))
+        dx = float(sp[0]) - float(tp[0])
+        signed_offsets.append(round(dx, 4))
+        if (dx * sign) < float(min_offset):
+            violating_frames.append(fi)
+
+    ok = len(violating_frames) == 0 and len(signed_offsets) > 0
+    diagnostics: list[dict[str, Any]] = []
+    if not ok and violating_frames:
+        diagnostics.append(
+            _make_diag(
+                "IDENTITY_DRIFT",
+                f"Handedness side-lock broken for '{side_part_id}' (expected {exp}): flipped on frame(s) {violating_frames[:6]}.",
+                severity="warning",
+                part_id=side_part_id,
+                expected_side=exp,
+                violating_frames=violating_frames,
+            )
+        )
+
+    return _json_safe(
+        {
+            "ok": ok,
+            "side_part_id": side_part_id,
+            "expected_side": exp,
+            "signed_offsets": signed_offsets,
+            "violating_frames": violating_frames,
+            "diagnostics": diagnostics,
+        }
+    )
+
+
+def detect_one_frame_flicker(
+    frames_rgba: list[np.ndarray],
+    *,
+    loop: bool = True,
+    alpha_threshold: int = 128,
+    max_box_dim: int = 3,
+) -> dict[str, Any]:
+    """Detect isolated <=3x3 pixel specks that appear in frame `t` only (absent in both `t-1` and `t+1`)."""
+    from .png_extruder import label_connected_components_2d
+
+    n = len(frames_rgba)
+    if n < 3:
+        return {"ok": True, "frames_checked": n, "flickers": [], "diagnostics": []}
+
+    masks = [(np.asarray(f, dtype=np.uint8)[..., 3] >= int(alpha_threshold)) for f in frames_rgba]
+    flickers: list[dict[str, Any]] = []
+    t_range = range(n) if loop else range(1, n - 1)
+    for t in t_range:
+        prev_m = masks[(t - 1) % n]
+        cur_m = masks[t]
+        next_m = masks[(t + 1) % n]
+        # Pixels present ONLY in frame t (absent in both neighbors)
+        transient = cur_m & (~prev_m) & (~next_m)
+        if not transient.any():
+            continue
+        # Only flag components isolated from the persistent core (not touching prev_m | next_m via 8-nbr)
+        persist = prev_m | next_m
+        p_per = np.pad(persist, 1, mode="constant", constant_values=False)
+        near_persist = (
+            p_per[:-2, :-2] | p_per[:-2, 1:-1] | p_per[:-2, 2:]
+            | p_per[1:-1, :-2] | p_per[1:-1, 1:-1] | p_per[1:-1, 2:]
+            | p_per[2:, :-2] | p_per[2:, 1:-1] | p_per[2:, 2:]
+        )
+        labels, n_cc = label_connected_components_2d(transient, connectivity=8)
+        for cid in range(1, n_cc + 1):
+            cm = labels == cid
+            if (cm & near_persist).any():
+                continue
+            ys, xs = np.nonzero(cm)
+            w = int(xs.max() - xs.min() + 1)
+            h = int(ys.max() - ys.min() + 1)
+            if w <= int(max_box_dim) and h <= int(max_box_dim):
+                flickers.append(
+                    {
+                        "frame": int(t),
+                        "area": int(ys.size),
+                        "bounds": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
+                    }
+                )
+
+    diagnostics: list[dict[str, Any]] = []
+    if flickers:
+        diagnostics.append(
+            _make_diag(
+                "ONE_FRAME_FLICKER",
+                f"Detected {len(flickers)} isolated <=3x3 one-frame flicker speck(s) (first at frame {flickers[0]['frame']} {flickers[0]['bounds']}).",
+                severity="warning",
+                flicker_count=len(flickers),
+                first_flicker=flickers[0],
+            )
+        )
+
+    return _json_safe(
+        {
+            "ok": len(flickers) == 0,
+            "frames_checked": n,
+            "flickers": flickers[:16],
+            "diagnostics": diagnostics,
+        }
+    )
+
+
+def audit_character_identity_consistency(
+    view_frames_rgba: dict[str, np.ndarray],
+    *,
+    alpha_threshold: int = 128,
+    max_height_spread_ratio: float = 0.15,
+    min_palette_overlap: float = 0.60,
+) -> dict[str, Any]:
+    """Audit character identity coherence across multiple views (`front`, `right`, `back`, `left`, `iso_*`).
+
+    Checks:
+    1. Vertical silhouette height consistency (`(max_h - min_h) / median_h <= max_height_spread_ratio`).
+    2. Head / torso / leg third-band mass proportions across views.
+    3. Quantized 4-bit RGB palette histogram intersection (`>= min_palette_overlap` between every view pair).
+    """
+    if len(view_frames_rgba) < 2:
+        return {"ok": True, "views_checked": len(view_frames_rgba), "failures": [], "diagnostics": []}
+
+    heights: dict[str, int] = {}
+    band_ratios: dict[str, tuple[float, float, float]] = {}
+    hists: dict[str, np.ndarray] = {}
+
+    for vname, raw in sorted(view_frames_rgba.items()):
+        arr = np.asarray(raw, dtype=np.uint8)
+        fg = arr[..., 3] >= int(alpha_threshold)
+        if not fg.any():
+            continue
+        ys, _ = np.nonzero(fg)
+        y0, y1 = int(ys.min()), int(ys.max())
+        vh = max(1, y1 - y0 + 1)
+        heights[vname] = vh
+
+        # 3 vertical bands: head [0..30%), torso [30..65%), legs [65..100%]
+        crop_fg = fg[y0 : y1 + 1, :]
+        b1 = max(1, int(round(vh * 0.30)))
+        b2 = max(b1 + 1, int(round(vh * 0.65)))
+        tot = float(max(1, int(crop_fg.sum())))
+        band_ratios[vname] = (
+            float(crop_fg[:b1].sum()) / tot,
+            float(crop_fg[b1:b2].sum()) / tot,
+            float(crop_fg[b2:].sum()) / tot,
+        )
+
+        # 4x4x4 = 64-bin quantized RGB color histogram
+        pts = arr[fg, :3]
+        bins = ((pts[:, 0] >> 6).astype(np.int32) << 4) | ((pts[:, 1] >> 6).astype(np.int32) << 2) | (pts[:, 2] >> 6).astype(np.int32)
+        h_vec = np.bincount(bins, minlength=64).astype(np.float64)
+        h_vec /= max(1.0, float(h_vec.sum()))
+        hists[vname] = h_vec
+
+    names = sorted(heights.keys())
+    if len(names) < 2:
+        return {"ok": True, "views_checked": len(names), "failures": [], "diagnostics": []}
+
+    failures: list[str] = []
+    h_vals = [heights[k] for k in names]
+    med_h = float(statistics.median(h_vals))
+    height_spread = (float(max(h_vals) - min(h_vals)) / max(1.0, med_h))
+    if height_spread > float(max_height_spread_ratio):
+        failures.append(f"height_spread={height_spread:.3f}>{max_height_spread_ratio:.2f}")
+
+    min_pal_ov = 1.0
+    worst_pair: tuple[str, str] | None = None
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            va, vb = names[i], names[j]
+            ov = float(np.minimum(hists[va], hists[vb]).sum())
+            if ov < min_pal_ov:
+                min_pal_ov = ov
+                worst_pair = (va, vb)
+    if min_pal_ov < float(min_palette_overlap):
+        failures.append(f"palette_overlap={min_pal_ov:.3f}<{min_palette_overlap:.2f}({worst_pair})")
+
+    diagnostics: list[dict[str, Any]] = []
+    if failures:
+        diagnostics.append(
+            _make_diag(
+                "IDENTITY_DRIFT",
+                f"Character identity drift across {len(names)} views: {', '.join(failures)}",
+                severity="warning",
+                height_spread=round(height_spread, 4),
+                min_palette_overlap=round(min_pal_ov, 4),
+                failures=failures,
+            )
+        )
+
+    return _json_safe(
+        {
+            "ok": len(failures) == 0,
+            "views_checked": len(names),
+            "heights": heights,
+            "height_spread_ratio": round(height_spread, 4),
+            "min_palette_overlap": round(min_pal_ov, 4),
+            "band_ratios": {k: [round(x, 3) for x in v] for k, v in band_ratios.items()},
+            "failures": failures,
+            "diagnostics": diagnostics,
+        }
+    )

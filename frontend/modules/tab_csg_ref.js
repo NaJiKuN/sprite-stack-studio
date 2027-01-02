@@ -2,7 +2,7 @@
  * VoxelStack Studio v1.5.6 — CSG Builder, Mode Grid-Snap Refine & Look-Round 6-Pass Strip Tab
  */
 
-import { t, applyI18nToContainer } from "../i18n.js?v=286";
+import { t, applyI18nToContainer } from "../i18n.js?v=287";
 import {
   csgBuild,
   plyBuild,
@@ -13,7 +13,7 @@ import {
   buildFormData,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=286";
+} from "./api_client.js?v=287";
 
 const BODY_PLANS = [
   { id: "biped_trooper", label: "Biped Trooper (Infantry)" },
@@ -237,6 +237,103 @@ function applyI18nSafe(root) {
     const k = el.getAttribute("data-i18n-title");
     if (k && el.getAttribute("title") === k) el.setAttribute("title", el.dataset.i18nTitleFallback || "");
   });
+}
+
+/**
+ * v1.7.2 Non-Destructive Region Recolor Preview (`RegionPreview`) — pure ESM state & Canvas2D helpers.
+ * Uses Canvas2D `source-atop` compositing on a scratch buffer so original pixels are never mutated.
+ */
+export function createRegionPreviewState(width = 64, height = 64, sliceCount = 1) {
+  const w = Math.max(1, Math.floor(Number(width) || 64));
+  const h = Math.max(1, Math.floor(Number(height) || 64));
+  const sc = Math.max(1, Math.floor(Number(sliceCount) || 1));
+  const rw = Math.max(1, Math.min(w, Math.floor(w * 0.4)));
+  const rh = Math.max(1, Math.min(h, Math.floor(h * 0.4)));
+  return {
+    width: w,
+    height: h,
+    sliceCount: sc,
+    sliceIndex: 0,
+    rect: {
+      x: Math.floor((w - rw) / 2),
+      y: Math.floor((h - rh) / 2),
+      w: rw,
+      h: rh
+    },
+    color: "#38bdf8",
+    opacity: 0.55
+  };
+}
+
+export function clampRegionRect(rect, width, height) {
+  const maxW = Math.max(1, Math.floor(Number(width) || 1));
+  const maxH = Math.max(1, Math.floor(Number(height) || 1));
+  let x = Math.floor(Number(rect?.x) || 0);
+  let y = Math.floor(Number(rect?.y) || 0);
+  let w = Math.max(1, Math.floor(Number(rect?.w) || 1));
+  let h = Math.max(1, Math.floor(Number(rect?.h) || 1));
+  w = Math.min(w, maxW);
+  h = Math.min(h, maxH);
+  x = Math.max(0, Math.min(maxW - w, x));
+  y = Math.max(0, Math.min(maxH - h, y));
+  return { x, y, w, h };
+}
+
+export function stepRegionSelectionKey(state, key, shiftKey = false) {
+  if (!state || typeof state !== "object") return state;
+  const next = {
+    ...state,
+    rect: { ...(state.rect || { x: 0, y: 0, w: 1, h: 1 }) }
+  };
+  const k = String(key || "");
+  if (k === "[" || k === "PageUp") {
+    next.sliceIndex = (next.sliceIndex - 1 + next.sliceCount) % next.sliceCount;
+    return next;
+  }
+  if (k === "]" || k === "PageDown") {
+    next.sliceIndex = (next.sliceIndex + 1) % next.sliceCount;
+    return next;
+  }
+  if (shiftKey) {
+    if (k === "ArrowRight") next.rect.w += 1;
+    else if (k === "ArrowLeft") next.rect.w = Math.max(1, next.rect.w - 1);
+    else if (k === "ArrowDown") next.rect.h += 1;
+    else if (k === "ArrowUp") next.rect.h = Math.max(1, next.rect.h - 1);
+    else return next;
+    // Clamp resize without shifting anchor x,y outside bounds
+    next.rect.w = Math.max(1, Math.min(next.width - next.rect.x, next.rect.w));
+    next.rect.h = Math.max(1, Math.min(next.height - next.rect.y, next.rect.h));
+    return next;
+  }
+  if (k === "ArrowRight") next.rect.x += 1;
+  else if (k === "ArrowLeft") next.rect.x -= 1;
+  else if (k === "ArrowDown") next.rect.y += 1;
+  else if (k === "ArrowUp") next.rect.y -= 1;
+  else return next;
+  next.rect = clampRegionRect(next.rect, next.width, next.height);
+  return next;
+}
+
+export function applyRegionRecolorPreview(ctx, baseSource, rect, colorHex = "#38bdf8", opacity = 0.55) {
+  if (!ctx || !baseSource) return { ok: false, composite: null };
+  const w = Number(baseSource.width) || 64;
+  const h = Number(baseSource.height) || 64;
+  const r = clampRegionRect(rect, w, h);
+  const alpha = Math.max(0, Math.min(1, Number(opacity) || 0.55));
+  ctx.save();
+  ctx.clearRect(0, 0, w, h);
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1.0;
+  ctx.drawImage(baseSource, 0, 0);
+  ctx.beginPath();
+  ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.clip();
+  ctx.globalCompositeOperation = "source-atop";
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = String(colorHex || "#38bdf8");
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  ctx.restore();
+  return { ok: true, composite: "source-atop", rect: r, color: String(colorHex || "#38bdf8"), opacity: alpha };
 }
 
 function fmtPatchValue(v) {
@@ -629,6 +726,34 @@ export function initCsgRefTab(container, ctx = {}) {
               <div class="v153-gauge-top"><span>5. Stack Angles Audit (28° &amp; 42.8°)</span><span class="v153-badge">--</span></div>
               <div class="v153-gauge-val">--</div>
               <div class="v153-gauge-sub">Low-angle gap ratio @ 28°, recommended sub-draws &amp; 42.8° silhouette fill</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="v153-card" id="v172-region-preview-card">
+          <header class="v153-card-head">
+            <span class="v153-card-title" data-i18n="reg_prev_title">Region Recolor Preview (Non-Destructive)</span>
+            <span class="v153-pass-legend" id="v172-reg-coords">[0, 0, 24×24]</span>
+          </header>
+          <div class="v153-row v153-row-3">
+            <label class="v153-field">
+              <span data-i18n="reg_prev_color">Tint Color</span>
+              <input id="v172-reg-color" class="cad-input" type="color" value="#38bdf8" />
+            </label>
+            <label class="v153-field">
+              <span data-i18n="reg_prev_opacity">Opacity</span>
+              <input id="v172-reg-opacity" class="cad-input" type="range" min="0.1" max="1" step="0.05" value="0.55" />
+            </label>
+            <label class="v153-field">
+              <span data-i18n="reg_prev_slice">Slice / Frame</span>
+              <input id="v172-reg-slice" class="cad-input" type="number" min="0" max="63" step="1" value="0" />
+            </label>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;margin-top:6px;">
+            <canvas id="v172-reg-canvas" width="96" height="96" tabindex="0" style="width:144px;height:144px;image-rendering:pixelated;border:1px solid rgba(148,163,184,0.35);border-radius:4px;cursor:crosshair;background:#0e1116;"></canvas>
+            <div class="v153-stack" style="flex:1;">
+              <div class="v153-gauge-sub" data-i18n="reg_prev_hint">Drag mouse or Arrow keys (Shift+Arrow resize, [ / ] slice step)</div>
+              <button id="v172-reg-reset" class="btn btn-sm" type="button" data-i18n="reg_prev_reset">Reset</button>
             </div>
           </div>
         </section>
@@ -1076,6 +1201,7 @@ export function initCsgRefTab(container, ctx = {}) {
         stripWrap.innerHTML = `
           <img class="v153-strip-img" src="${esc(stripSrc)}" alt="Look-Round 6-Pass Strip" />
         `;
+        loadRegionPreviewImage(stripSrc);
       }
       renderAuditGauges(res.audit || {});
       notify(`Look-Round strip rendered (${res.asset_id || "asset"}).`, "info");
@@ -1086,10 +1212,120 @@ export function initCsgRefTab(container, ctx = {}) {
     }
   });
 
+  // v1.7.2 Non-Destructive RegionPreview Controller (mouse drag + Arrow/Shift+Arrow + [ / ] slice)
+  const regCanvas = container.querySelector("#v172-reg-canvas");
+  const regColorEl = container.querySelector("#v172-reg-color");
+  const regOpacityEl = container.querySelector("#v172-reg-opacity");
+  const regSliceEl = container.querySelector("#v172-reg-slice");
+  const regCoordsEl = container.querySelector("#v172-reg-coords");
+  const regResetBtn = container.querySelector("#v172-reg-reset");
+  let regState = createRegionPreviewState(96, 96, 6);
+  let regSourceCanvas = null;
+  let regDragOrigin = null;
+
+  function ensureRegSourceCanvas() {
+    if (regSourceCanvas) return regSourceCanvas;
+    if (typeof document === "undefined") return null;
+    const off = document.createElement("canvas");
+    off.width = regState.width;
+    off.height = regState.height;
+    const octx = off.getContext("2d");
+    if (octx) {
+      octx.fillStyle = "#4b6278";
+      octx.fillRect(16, 16, 64, 64);
+      octx.fillStyle = "#94a3b8";
+      octx.fillRect(28, 24, 40, 28);
+    }
+    regSourceCanvas = off;
+    return regSourceCanvas;
+  }
+
+  function renderRegionPreview() {
+    if (!regCanvas) return;
+    const ctx = regCanvas.getContext("2d");
+    const src = ensureRegSourceCanvas();
+    if (!ctx || !src) return;
+    applyRegionRecolorPreview(ctx, src, regState.rect, regState.color, regState.opacity);
+    ctx.save();
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(regState.rect.x + 0.5, regState.rect.y + 0.5, Math.max(1, regState.rect.w - 1), Math.max(1, regState.rect.h - 1));
+    ctx.restore();
+    if (regCoordsEl) {
+      regCoordsEl.textContent = `[${regState.rect.x}, ${regState.rect.y}, ${regState.rect.w}×${regState.rect.h}] #${regState.sliceIndex}`;
+    }
+    if (regSliceEl) regSliceEl.value = String(regState.sliceIndex);
+  }
+
+  function loadRegionPreviewImage(srcUrl) {
+    if (typeof Image === "undefined" || !srcUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      const off = ensureRegSourceCanvas();
+      if (!off) return;
+      const octx = off.getContext("2d");
+      if (!octx) return;
+      octx.clearRect(0, 0, off.width, off.height);
+      const cellW = Math.max(1, Math.floor(img.width / 6));
+      const sx = (regState.sliceIndex % 6) * cellW;
+      octx.imageSmoothingEnabled = false;
+      octx.drawImage(img, sx, 0, cellW, img.height, 0, 0, off.width, off.height);
+      renderRegionPreview();
+    };
+    img.src = srcUrl;
+  }
+
+  if (regCanvas) {
+    const toCanvasXY = (ev) => {
+      const br = regCanvas.getBoundingClientRect();
+      const x = Math.floor(((ev.clientX - br.left) / Math.max(1, br.width)) * regState.width);
+      const y = Math.floor(((ev.clientY - br.top) / Math.max(1, br.height)) * regState.height);
+      return { x: Math.max(0, Math.min(regState.width - 1, x)), y: Math.max(0, Math.min(regState.height - 1, y)) };
+    };
+    regCanvas.addEventListener("pointerdown", (ev) => {
+      regCanvas.focus();
+      regDragOrigin = toCanvasXY(ev);
+      regState.rect = clampRegionRect({ x: regDragOrigin.x, y: regDragOrigin.y, w: 1, h: 1 }, regState.width, regState.height);
+      renderRegionPreview();
+    });
+    regCanvas.addEventListener("pointermove", (ev) => {
+      if (!regDragOrigin) return;
+      const cur = toCanvasXY(ev);
+      const x0 = Math.min(regDragOrigin.x, cur.x);
+      const y0 = Math.min(regDragOrigin.y, cur.y);
+      const w = Math.abs(cur.x - regDragOrigin.x) + 1;
+      const h = Math.abs(cur.y - regDragOrigin.y) + 1;
+      regState.rect = clampRegionRect({ x: x0, y: y0, w, h }, regState.width, regState.height);
+      renderRegionPreview();
+    });
+    window.addEventListener("pointerup", () => { regDragOrigin = null; });
+    regCanvas.addEventListener("keydown", (ev) => {
+      if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "[", "]", "PageUp", "PageDown"].includes(ev.key)) {
+        ev.preventDefault();
+        regState = stepRegionSelectionKey(regState, ev.key, Boolean(ev.shiftKey));
+        renderRegionPreview();
+      }
+    });
+  }
+  regColorEl?.addEventListener("input", () => { regState.color = regColorEl.value; renderRegionPreview(); });
+  regOpacityEl?.addEventListener("input", () => { regState.opacity = Number(regOpacityEl.value) || 0.55; renderRegionPreview(); });
+  regSliceEl?.addEventListener("change", () => {
+    regState.sliceIndex = Math.max(0, Math.min(regState.sliceCount - 1, Math.floor(Number(regSliceEl.value) || 0)));
+    renderRegionPreview();
+  });
+  regResetBtn?.addEventListener("click", () => {
+    regState = createRegionPreviewState(regState.width, regState.height, regState.sliceCount);
+    renderRegionPreview();
+  });
+  renderRegionPreview();
+
   return {
     setAssetPath(p) {
       const el = container.querySelector("#v153-lr-path");
       if (el && p) el.value = p;
+    },
+    getRegionPreviewState() {
+      return { ...regState, rect: { ...regState.rect } };
     }
   };
 }

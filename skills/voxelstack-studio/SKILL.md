@@ -85,7 +85,7 @@ python3 cli.py doc-route <topic> [--schema-json]
 | `adapters/godot/rts_template/` | Frozen lockstep baseline (`Lockstep Hash = 3592460399058673855`) |
 | `verify_g29_v160.gd..g36_v170.gd` | Frozen Godot regression gates (`G1-G36` green) |
 | `cli.py` & REST API | Exact **`22`** dispatched subcommands · exact **`20`** `/api/v2/*` routes |
-| `frontend/` & `runtime/` | Exact **`22`** JS files · `sw.js` cache **`voxelstack-shell-v286`** (`32` `SHELL_URLS`) |
+| `frontend/` & `runtime/` | Exact **`22`** JS files · `sw.js` cache **`voxelstack-shell-v287`** (`32` `SHELL_URLS`) |
 | `skills/*/SKILL.md` | Every `SKILL.md <= 140` lines · every reference `<= 220` lines · intra-skill links only |
 
 ## 5. Self-Verification Protocol

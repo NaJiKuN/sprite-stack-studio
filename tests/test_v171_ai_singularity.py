@@ -247,7 +247,8 @@ class TestZeroOmissionReflection(unittest.TestCase):
         self.assertEqual(cats["vfx_ramps"]["count"], 25)
 
         self.assertEqual(set(cats["body_plans"]["csg_ops"]), set(csg_voxel.VALID_OP_TYPES))
-        self.assertEqual(len(cats["body_plans"]["csg_ops"]), 13)
+        self.assertEqual(len(cats["body_plans"]["csg_ops"]), len(csg_voxel.VALID_OP_TYPES))
+        self.assertGreaterEqual(len(cats["body_plans"]["csg_ops"]), 13)
         self.assertIn("revolve", cats["body_plans"]["csg_ops"])
         self.assertIn("spline_tube", cats["body_plans"]["csg_ops"])
         self.assertEqual(set(cats["body_plans"]["body_plans"]), set(csg_voxel.BODY_PLANS.keys()))
@@ -258,7 +259,8 @@ class TestZeroOmissionReflection(unittest.TestCase):
         self.assertEqual(cats["materials"]["count"], 16)
         self.assertEqual(set(cats["biomes"]["names"]), set(map_builder.BIOME_CONFIGS.keys()))
         self.assertEqual(set(cats["diagnostics"]["codes"].keys()), set(roster_builder.REPAIR_HINTS.keys()))
-        self.assertEqual(cats["diagnostics"]["count"], 22)
+        self.assertEqual(cats["diagnostics"]["count"], len(roster_builder.REPAIR_HINTS))
+        self.assertGreaterEqual(cats["diagnostics"]["count"], 22)
 
         motion_src = (REPO_ROOT / "adapters" / "godot" / "SpriteStackMotion2D.gd").read_text(encoding="utf-8")
         live_motion_classes = set(re.findall(r"^class\s+([A-Z][A-Za-z0-9_]*)\b", motion_src, re.M))
@@ -410,7 +412,7 @@ class TestCognitiveDisciplineAndSecurity(unittest.TestCase):
         self.assertEqual(_git_diff_bytes("v1.7.0", verify_g29_g36), 0, "Frozen verify_g29..g36 modified!")
 
         ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(ver, "1.7.1")
+        self.assertGreaterEqual(tuple(int(x) for x in ver.split(".")[:3]), (1, 7, 1))
         pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         mkt = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))

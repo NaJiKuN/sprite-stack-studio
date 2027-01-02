@@ -1,4 +1,4 @@
-# Closed-Loop `author-check`, `aesthetic_qa`, `G5` & `22` Repair Hints
+# Closed-Loop `author-check`, `aesthetic_qa`, `G5` & `31` Repair Hints
 
 Sources of truth: `cli.py`, `engine/aesthetic_qa.py`, `engine/agent_loop.py`, `engine/inverse_ref.py`, `engine/motion_qa.py`, `engine/ply_dsl.py`, `engine/roster_builder.py`, `engine/spritesheet_exporter.py`.
 
@@ -36,7 +36,7 @@ When given `vsply/1` or `vscsg/1-2` JSON, `author-check` compiles `.vsvox` first
 | `aircraft` | `>= 1` part with `caster_layer_default == 1` (`AIRCRAFT_MISSING_LAYER1`) | Missing `has_true_underside` (`AIRCRAFT_NO_UNDERSIDE`) |
 | `building` | — | `total_skin > 58,000` (promotes to RGBA8 / 2x VRAM), `BUILDING_RGBA8` |
 
-## 4. Complete `22`-Code Diagnostic Repair Map (`REPAIR_HINTS`)
+## 4. Complete `31`-Code Diagnostic Repair Map (`REPAIR_HINTS`)
 
 | Diagnostic Code | Root Cause | Exact Repair |
 | :--- | :--- | :--- |
@@ -62,6 +62,15 @@ When given `vsply/1` or `vscsg/1-2` JSON, `author-check` compiles `.vsvox` first
 | `SIBLING_REST_OVERLAP` | Non-parent/child overlap `> max(32, 35%)` | Separate sibling parts or reparent nested sub-parts |
 | `THIN_RUN` | Occupied voxels not in any `2x2` block | Thicken 1-vox walls/struts/barrels to `>= 2x2` so they hold at `45°` |
 | `UNEVEN_GROUND_SPEED` | Grounded foot displacement `uneven > 0.25` | Keep grounded foot displacement per frame duration uniform across L/R strides |
+| `GAP_WELDABLE` | Detached island within `1-2` vox gap | Recompile with `--weld-gaps 1|2` instead of destructive `--drop-floating` |
+| `SIGHTLINE_BLOCKED` | Expected `hoop`/`frame`/`arch` opening plugged | Clear opening voxels or enable `--exterior-outline-only` |
+| `LOW_MATERIAL_CONTRAST` | Adjacent materials `L1 RGB < 70` on `>= 50%` | Increase RGB separation (`L1 >= 70`) between distinct adjacent material tags |
+| `THIN_THUMBNAIL_FEATURE` | Narrow protrusion outside `4x4` core | Thicken narrow protrusions to `>= 4x4 px` core support |
+| `GAIT_BROKEN` | Walk missing stance/counter-swing/swap | Anchor joints to torso, ground 1 foot/frame, enforce arm-leg counter-swing |
+| `MOTION_RECOLOR_ONLY` | Color swap on frozen silhouette (`occ_xor == 0`) | Animate real voxel geometry/rig transforms rather than recoloring static pixels |
+| `ONE_FRAME_FLICKER` | Isolated `<= 3x3` pixel speck in 1 frame | Remove transient single-frame specks or snap fractional offsets |
+| `IDENTITY_DRIFT` | Cross-view height/palette/handedness drift | Keep head/torso/leg ratios, palette overlap, and handedness locked across views |
+| `PROTECTED_REGION_VIOLATION` | Auto-repair mutated outside mask `+ 1 px` | Confine repair inside `allowed_region_mask` and preserve root pivot/durations |
 
 ## 5. `G5 Multi-Cue Visual Diff`, Convex `AO` Guard & Blender Bridge
 

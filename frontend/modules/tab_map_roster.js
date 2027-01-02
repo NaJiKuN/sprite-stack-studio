@@ -2,7 +2,7 @@
  * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { t, applyI18nToContainer } from "../i18n.js?v=286";
+import { t, applyI18nToContainer } from "../i18n.js?v=287";
 import {
   mapsGenerate,
   mapsValidate,
@@ -14,7 +14,7 @@ import {
   simProbe,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=286";
+} from "./api_client.js?v=287";
 import {
   TrackBEditorGL,
   DEFAULT_WATER_STATE,
@@ -31,7 +31,7 @@ import {
   validateVplLightSteps,
   validateWaterState,
   validateFoliageState
-} from "./track_b_editor_gl.js?v=286";
+} from "./track_b_editor_gl.js?v=287";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
