@@ -2004,6 +2004,11 @@ def _build_export_spritesheet_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also emit a lossless 8-bit RGBA animated PNG (.apng) alongside the spritesheet",
     )
+    p.add_argument(
+        "--exterior-outline-only",
+        action="store_true",
+        help="Restrict silhouette outline to exterior border only so interior windows/hoop openings stay open",
+    )
     return p
 
 
@@ -2063,6 +2068,7 @@ def _run_export_spritesheet(argv: list[str]) -> int:
             emit_aseprite_json=bool(args.aseprite_json),
             hd_subpixel_2x=bool(args.hd_subpixel_2x),
             emit_apng=bool(args.apng),
+            exterior_outline_only=bool(args.exterior_outline_only),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-spritesheet failed for '{vp.name}': {exc}", file=sys.stderr)
@@ -2210,6 +2216,18 @@ def _build_export_tileset_parser() -> argparse.ArgumentParser:
         help="Optional Godot res:// directory prefix for ExtResource paths (omit for standalone SubResource .tres)",
     )
     p.add_argument("--name", type=str, default=None, help="Optional output asset base name")
+    p.add_argument(
+        "--autotile-16-verified",
+        action="store_true",
+        help="Export a verified 16-corner 2-material autotile atlas with monotone 5-pt curve & 0-seam edge-pair proof",
+    )
+    p.add_argument(
+        "--diagonal-policy",
+        type=str,
+        choices=["bridge_primary", "split_secondary"],
+        default="bridge_primary",
+        help="Diagonal saddle policy for mask5/mask10 in --autotile-16-verified (default: bridge_primary)",
+    )
     return p
 
 
@@ -2217,6 +2235,29 @@ def _run_export_tileset(argv: list[str]) -> int:
     parser = _build_export_tileset_parser()
     args = parser.parse_args(argv)
     from engine import tileset_exporter as engine_tileset
+
+    if bool(args.autotile_16_verified):
+        t0 = time.perf_counter()
+        try:
+            meta = engine_tileset.export_verified_autotile_16(
+                biome=str(args.biome),
+                out_dir=args.out,
+                tile_px=int(args.tile_vox),
+                seed=int(args.seed),
+                diagonal_policy=str(args.diagonal_policy),
+                name=args.name,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"[error] export-tileset --autotile-16-verified failed: {exc}", file=sys.stderr)
+            return 1
+        ms = (time.perf_counter() - t0) * 1000.0
+        sp = meta["seam_proof"]
+        print(
+            f"[export-tileset:autotile16] {meta['biome']} (16 tiles, pairs={sp['pairs_checked']}, "
+            f"seam_mismatches={sp['seam_mismatches']}, policy={meta['diagonal_policy']}) "
+            f"-> {meta['files']['atlas']} ({ms:.1f} ms)"
+        )
+        return 0
     maps_tuple = tuple(m.strip().lower() for m in str(args.maps or "").split(",") if m.strip())
     godot_res_dir = args.godot_res_dir.strip() if isinstance(args.godot_res_dir, str) and args.godot_res_dir.strip() else None
 
@@ -2544,6 +2585,21 @@ def _run_author_check(argv: list[str]) -> int:
         default=None,
         help="Optional 2D biome palette for advisory aesthetic_qa audit (writes aesthetic_audit.json)",
     )
+    parser.add_argument(
+        "--sightlines",
+        action="store_true",
+        help="Run 7-view sightline negative-space audit (3 cardinal + 4x 2:1 iso)",
+    )
+    parser.add_argument(
+        "--compact-telemetry",
+        action="store_true",
+        help="Include ultra-compact (<300 tokens) 16x16 ASCII + Z-bands + op visibility telemetry",
+    )
+    parser.add_argument(
+        "--identity-check",
+        action="store_true",
+        help="Run multi-view character identity consistency audit across orthographic views",
+    )
     args = parser.parse_args(argv)
 
     src = Path(args.source).expanduser().resolve()
@@ -2772,6 +2828,47 @@ def _run_author_check(argv: list[str]) -> int:
         "diag_codes": diag_codes[:4],
         "repair_hints": repair_hints[:3],
     }
+    if bool(args.sightlines) or bool(args.compact_telemetry) or bool(args.identity_check):
+        from engine import spritesheet_exporter as engine_sheet
+        from engine import volumetric_qa as engine_vqa
+
+        if ac_bundle is not None and ac_bundle.get("parts"):
+            vqa_parts = list(ac_bundle["parts"])
+            vqa_dz = float(ac_bundle.get("canonical_dz", 1.0))
+        else:
+            dec_v = engine_vsvox.decode_vsvox(vs_path.read_bytes())
+            vqa_parts, _ = engine_sheet.vsvox_decoded_to_compiled_parts(dec_v, frame_idx=0)
+            vqa_dz = float(dec_v.get("canonical_dz", 1.0))
+        if bool(args.sightlines):
+            sl = engine_vqa.audit_seven_view_sightlines(vqa_parts, canonical_dz=vqa_dz)
+            summary["sightlines"] = {
+                "total_openings": sl["total_openings"],
+                "views_with_openings": sl["views_with_openings"],
+            }
+        if bool(args.compact_telemetry):
+            ct = engine_vqa.build_compact_telemetry(vqa_parts)
+            (out_dir / f"{aid}_telemetry.txt").write_text(ct["text"] + "\n", encoding="utf-8")
+            summary["compact_telemetry"] = {
+                "chars": ct["chars"],
+                "approx_tokens": ct["approx_tokens"],
+                "path": str(out_dir / f"{aid}_telemetry.txt"),
+            }
+        if bool(args.identity_check):
+            from engine import motion_qa as engine_mqa
+            import numpy as np
+
+            view_imgs: dict[str, Any] = {}
+            for vn, yw in (("front", 0.0), ("right", 90.0), ("back", 180.0), ("left", 270.0)):
+                dda_v = engine_inv.render_parts_orthographic_dda(
+                    vqa_parts, canvas_hw=(48, 48), yaw_deg=yw, elev_deg=0.0, canonical_dz=vqa_dz, screen_center_xy=(24.0, 42.0), shaded=False
+                )
+                view_imgs[vn] = np.asarray(dda_v["rgba"], dtype=np.uint8)
+            id_rep = engine_mqa.audit_character_identity_consistency(view_imgs)
+            summary["identity_check"] = {
+                "ok": id_rep["ok"],
+                "height_spread_ratio": id_rep.get("height_spread_ratio", 0.0),
+                "min_palette_overlap": id_rep.get("min_palette_overlap", 1.0),
+            }
     if isinstance(mqa, dict) and any(
         mqa.get(k) for k in ("ground_speed", "boil", "keep_audit", "clearance", "arcs", "focus", "changes")
     ):

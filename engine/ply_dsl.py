@@ -137,6 +137,15 @@ REPAIR_HINTS: dict[str, str] = {
     "UNEVEN_GROUND_SPEED": "Keep grounded foot displacement per frame duration uniform across left and right strides.",
     "LIMB_SELF_INTERSECTION": "Adjust joint pivot, shorten overlapping bone segment, or widen limb lateral offset/stride clearance so limbs do not interpenetrate.",
     "LIMB_TIGHT_CLEARANCE": "Increase lateral gap between neighboring limbs or trim inner faces to improve clearance margin during motion.",
+    "GAP_WELDABLE": "Recompile with --weld-gaps 1 or 2 to bridge short 6-connected island gaps while preserving color/material ownership.",
+    "SIGHTLINE_BLOCKED": "Clear interior voxels or enable --exterior-outline-only so negative-space openings (hoop/frame/arch) stay open across 7 views.",
+    "LOW_MATERIAL_CONTRAST": "Increase RGB separation (L1 >= 70) between adjacent distinct materials so boundaries stay readable at gameplay scale.",
+    "THIN_THUMBNAIL_FEATURE": "Thicken narrow protrusions to >= 4x4 px core support or simplify silhouette details that vanish at thumbnail scale.",
+    "GAIT_BROKEN": "Anchor shoulder/hip joints to torso, keep at least one stance foot grounded per frame, and enforce arm-leg counter-swing + half-cycle swap.",
+    "MOTION_RECOLOR_ONLY": "Animate actual voxel geometry/rig transforms rather than only recoloring static silhouette pixels.",
+    "ONE_FRAME_FLICKER": "Remove isolated <=3x3 single-frame pixel noise or snap fractional motion offsets across adjacent animation frames.",
+    "IDENTITY_DRIFT": "Keep head/torso/leg height proportions and dominant palette histogram consistent across front, side, back, and isometric views.",
+    "PROTECTED_REGION_VIOLATION": "Restrict auto-repair edits strictly inside allowed_region_mask (+1 px margin) without mutating pivot or clip durations.",
 }
 
 

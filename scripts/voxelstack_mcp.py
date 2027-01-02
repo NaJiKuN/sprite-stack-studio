@@ -527,6 +527,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "arcs": {"type": "string", "description": "Clip name for arcs sheet"},
                     "focus": {"type": "string", "description": "Part id for focus sheet"},
                     "changes": {"type": "boolean", "description": "Changed-frame diff sheet"},
+                    "sightlines": {"type": "boolean", "description": "7-view sightline openings"},
+                    "compact_telemetry": {"type": "boolean", "description": "<300-tok ASCII telemetry"},
+                    "identity_check": {"type": "boolean", "description": "Multi-view identity audit"},
+                    "directive": {"type": "string", "description": "volume|walk|tiles|effects|identity"},
                     "include_image": {"type": "boolean", "description": "Include 3x2 PNG (default true)"},
                 },
                 "additionalProperties": False,
@@ -561,6 +565,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "biome": {"type": "string", "description": biome_d},
                     "role": {"type": "string", "description": role_d},
                     "out_path": {"type": "string", "description": "Jailed output path for repaired JSON"},
+                    "allowed_region_mask": {"type": "string", "description": "Jailed mask PNG or 'x0,y0,x1,y1'"},
+                    "weld_gaps": {"type": "boolean", "description": "Smart 6-conn gap weld"},
                     "include_spec": {"type": "boolean", "description": "Include repaired_spec (default false)"},
                     "include_before_after_image": {"type": "boolean", "description": "Include before/after PNG"},
                 },
@@ -617,6 +623,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "state_json_path": {"type": "string", "description": "Jailed vst2d/1 JSON"},
                     "godot_res_dir": {"type": "string", "description": "Godot res:// dir"},
                     "apng": {"type": "boolean", "description": "Also emit lossless APNG"},
+                    "exterior_outline_only": {"type": "boolean", "description": "Keep interior openings un-outlined"},
+                    "autotile_16_verified": {"type": "boolean", "description": "0-seam 16-corner autotile"},
                     "include_image": {"type": "boolean", "description": "Include preview PNG"},
                 },
                 "required": ["format", "out_dir"],
@@ -1583,6 +1591,33 @@ class McpServer:
         }
         if mqa_summary is not None:
             payload["motion_qa"] = mqa_summary
+        if bool(args.get("sightlines")) or bool(args.get("compact_telemetry")) or bool(args.get("identity_check")):
+            from engine import spritesheet_exporter as engine_sheet
+            from engine import volumetric_qa as engine_vqa
+            from engine import vsvox as engine_vsvox
+
+            if compiled_bundle is not None and compiled_bundle.get("parts"):
+                vqa_parts = list(compiled_bundle["parts"])
+                vqa_dz = float(compiled_bundle.get("canonical_dz", 1.0))
+            else:
+                dec_v = engine_vsvox.decode_vsvox(vs_path.read_bytes())
+                vqa_parts, _ = engine_sheet.vsvox_decoded_to_compiled_parts(dec_v, frame_idx=0)
+                vqa_dz = float(dec_v.get("canonical_dz", 1.0))
+            if bool(args.get("sightlines")):
+                payload["sightlines"] = engine_vqa.audit_seven_view_sightlines(vqa_parts, canonical_dz=vqa_dz)
+            if bool(args.get("compact_telemetry")):
+                ct = engine_vqa.build_compact_telemetry(vqa_parts)
+                payload["compact_telemetry"] = ct["text"]
+            if bool(args.get("identity_check")):
+                import numpy as np
+
+                view_imgs: dict[str, Any] = {}
+                for vn, yw in (("front", 0.0), ("right", 90.0), ("back", 180.0), ("left", 270.0)):
+                    dda_v = engine_inv.render_parts_orthographic_dda(
+                        vqa_parts, canvas_hw=(48, 48), yaw_deg=yw, elev_deg=0.0, canonical_dz=vqa_dz, screen_center_xy=(24.0, 42.0), shaded=False
+                    )
+                    view_imgs[vn] = np.asarray(dda_v["rgba"], dtype=np.uint8)
+                payload["identity_check"] = engine_mqa.audit_character_identity_consistency(view_imgs)
         next_acts = (
             ["craft_auto_repair(...)"]
             if not payload["ok"]
@@ -1726,8 +1761,30 @@ class McpServer:
         else:
             out_path = self._new_work_dir("auto_repair") / f"{aid}.repaired.json"
 
+        allowed_mask: Any = None
+        if args.get("allowed_region_mask"):
+            raw_m = str(args["allowed_region_mask"]).strip()
+            parts_csv = [tok.strip() for tok in raw_m.split(",") if tok.strip()]
+            if len(parts_csv) == 4 and all(p.lstrip("-").isdigit() for p in parts_csv):
+                allowed_mask = [int(p) for p in parts_csv]
+            else:
+                from PIL import Image
+                import numpy as np
+
+                mp = self._resolve_safe_path(raw_m, must_exist=True)
+                with Image.open(mp) as im_m:
+                    arr_m = np.asarray(im_m.convert("L"), dtype=np.uint8)
+                allowed_mask = arr_m >= 128
+
         try:
-            res = auto_repair_spec(spec, biome=biome, role=role, base_dir=base_dir)
+            res = auto_repair_spec(
+                spec,
+                biome=biome,
+                role=role,
+                base_dir=base_dir,
+                allowed_region_mask=allowed_mask,
+                weld_gaps=bool(args.get("weld_gaps", False)),
+            )
         except (ValueError, OSError, KeyError) as exc:
             raise ToolDomainError(f"Auto-repair failed: {exc}") from exc
 
@@ -1885,6 +1942,7 @@ class McpServer:
                     asset_id=aid,
                     hd_subpixel_2x=hd_2x,
                     emit_apng=bool(args.get("apng", False)),
+                    exterior_outline_only=bool(args.get("exterior_outline_only", False)),
                 )
                 diff_name = (meta.get("maps") or {}).get("diffuse")
                 if isinstance(diff_name, str):
@@ -1985,9 +2043,19 @@ class McpServer:
                 )
                 payload = {"ok": True, "format": fmt, "presenter": presenter, **meta}
             elif fmt == "tileset":
-                from engine.tileset_exporter import export_voxel_tileset
+                from engine.tileset_exporter import export_verified_autotile_16, export_voxel_tileset
 
                 biome = _check_enum(args.get("biome", "temperate"), _VALID_BIOMES, "biome", fix_resource="voxelstack://catalog/biomes")
+                if bool(args.get("autotile_16_verified", False)):
+                    meta = export_verified_autotile_16(
+                        biome=biome,
+                        out_dir=out_dir,
+                        tile_px=int(args.get("tile_vox", 16)),
+                        name=args.get("asset_id"),
+                    )
+                    preview_png = Path(meta["files"]["atlas"])
+                    payload = {"ok": True, "format": fmt, "biome": biome, "mode": "autotile16_verified", "out_dir": str(out_dir), "tile_count": 16, "seam_proof": meta["seam_proof"], "atlas": meta["files"]["atlas"]}
+                    return self._make_tool_result(payload, png_path=preview_png, include_image=include_image)
                 ts_mode = _check_enum(args.get("mode", "wang16"), _VALID_TILESET_MODES, "mode")
                 tile_vox = int(args.get("tile_vox", 16))
                 floors = int(args.get("floors", 2))

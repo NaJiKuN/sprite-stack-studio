@@ -3110,3 +3110,210 @@ def export_vsmap_to_canvas2d_bundle(
         "state_json": state_dict,
         "metadata": metadata,
     }
+
+
+# ---------------------------------------------------------------------------
+# v1.7.2-s3 Verified 16-Corner 2-Material Autotile (0-Seam Edge-Pair Proof)
+# Clean-Room MIT Attribution: 16-corner monotone 5-point transition boundary +
+# exhaustive edge-pair seam proof cleanly inspired by `linyshdhhcb/PixelForge` (`v0.3.6`, MIT).
+# ---------------------------------------------------------------------------
+
+AUTOTILE_16_SCHEMA = "voxelstack-autotile16/1"
+_CORNER_NW = 1
+_CORNER_NE = 2
+_CORNER_SE = 4
+_CORNER_SW = 8
+
+# Deterministic monotone 5-point transition curve along normalized u in [0..1]
+# Endpoints (0.0, 0.5) and (1.0, 0.5) guarantee every opposite edge meets at exact midpoint!
+_AUTOTILE_CURVE_5PT: tuple[tuple[float, float], ...] = (
+    (0.00, 0.50),
+    (0.25, 0.44),
+    (0.50, 0.40),
+    (0.75, 0.44),
+    (1.00, 0.50),
+)
+
+
+def _eval_monotone_5pt_curve(t: float) -> float:
+    """Evaluate symmetric 5-point piecewise-linear boundary curve on t in [0, 1]."""
+    tc = max(0.0, min(1.0, float(t)))
+    pts = _AUTOTILE_CURVE_5PT
+    for i in range(len(pts) - 1):
+        u0, v0 = pts[i]
+        u1, v1 = pts[i + 1]
+        if tc <= u1 + 1e-12:
+            a = (tc - u0) / max(1e-9, u1 - u0)
+            return v0 + a * (v1 - v0)
+    return pts[-1][1]
+
+
+def _corner_mask_material_grid(
+    mask: int,
+    tile_px: int,
+    *,
+    diagonal_policy: str = "bridge_primary",
+) -> np.ndarray:
+    """Generate a `(tile_px, tile_px)` uint8 binary material map (`1`=primary, `0`=secondary) for mask `0..15`.
+
+    Corner bit layout: `NW=1, NE=2, SE=4, SW=8`.
+    Guarantees exact 1-px edge-class identity on every shared horizontal/vertical edge across all 16 masks!
+    """
+    m = int(mask) & 0xF
+    s = max(8, int(tile_px))
+    nw = 1.0 if (m & _CORNER_NW) else 0.0
+    ne = 1.0 if (m & _CORNER_NE) else 0.0
+    se = 1.0 if (m & _CORNER_SE) else 0.0
+    sw = 1.0 if (m & _CORNER_SW) else 0.0
+
+    # Pixel centers in [0, 1] with exact endpoint symmetry: u[0]=0, u[s-1]=1 when s>=2
+    u = np.linspace(0.0, 1.0, s, dtype=np.float64)[None, :]  # (1, s) X: 0=W, 1=E
+    v = np.linspace(0.0, 1.0, s, dtype=np.float64)[:, None]  # (s, 1) Y: 0=N, 1=S
+
+    # Bilinear corner field; on every border edge (u in {0,1} or v in {0,1}) depends ONLY on that edge's 2 corners!
+    bilin = (1.0 - u) * (1.0 - v) * nw + u * (1.0 - v) * ne + u * v * se + (1.0 - u) * v * sw
+
+    # Modulate interior transition with monotone 5-point curve (vanishes identically to 0 on all 4 borders!)
+    border_blend = (4.0 * u * (1.0 - u)) * (4.0 * v * (1.0 - v))  # 0 on edges, 1 at center
+    curve_shift = np.array([_eval_monotone_5pt_curve(float(x)) - 0.5 for x in u[0]], dtype=np.float64)[None, :]
+    field = bilin + 0.35 * border_blend * curve_shift
+
+    # Explicit diagonal saddle policy for mask 5 (NW|SE) and mask 10 (NE|SW)
+    if m in (_CORNER_NW | _CORNER_SE, _CORNER_NE | _CORNER_SW):
+        pol = str(diagonal_policy or "bridge_primary").strip().lower()
+        if pol == "bridge_primary":
+            field = field + 0.08 * border_blend
+        elif pol == "split_secondary":
+            field = field - 0.08 * border_blend
+        else:
+            raise ValueError(f"Invalid diagonal_policy {diagonal_policy!r}; expected 'bridge_primary' or 'split_secondary'")
+
+    return (field >= 0.5).astype(np.uint8)
+
+
+def verify_autotile_16_seams(material_tiles: list[np.ndarray]) -> dict[str, Any]:
+    """Exhaustively prove 0-seam edge agreement across all compatible adjacent pairs of the 16 corner masks."""
+    if len(material_tiles) != 16:
+        raise ValueError(f"Expected 16 material tiles, got {len(material_tiles)}")
+
+    mismatches: list[dict[str, Any]] = []
+    pairs_checked = 0
+
+    for ma in range(16):
+        ta = np.asarray(material_tiles[ma])
+        for mb in range(16):
+            tb = np.asarray(material_tiles[mb])
+            # Horizontal adjacency (A on West, B on East): A's (NE, SE) == B's (NW, SW)
+            if bool(ma & _CORNER_NE) == bool(mb & _CORNER_NW) and bool(ma & _CORNER_SE) == bool(mb & _CORNER_SW):
+                pairs_checked += 1
+                diff_h = int(np.sum(ta[:, -1] != tb[:, 0]))
+                if diff_h > 0:
+                    mismatches.append({"axis": "EW", "mask_a": ma, "mask_b": mb, "diff_px": diff_h})
+            # Vertical adjacency (A on North, B on South): A's (SW, SE) == B's (NW, NE)
+            if bool(ma & _CORNER_SW) == bool(mb & _CORNER_NW) and bool(ma & _CORNER_SE) == bool(mb & _CORNER_NE):
+                pairs_checked += 1
+                diff_v = int(np.sum(ta[-1, :] != tb[0, :]))
+                if diff_v > 0:
+                    mismatches.append({"axis": "NS", "mask_a": ma, "mask_b": mb, "diff_px": diff_v})
+
+    return {
+        "ok": len(mismatches) == 0,
+        "pairs_checked": int(pairs_checked),
+        "seam_mismatches": len(mismatches),
+        "mismatches": mismatches[:16],
+    }
+
+
+def export_verified_autotile_16(
+    biome: str,
+    out_dir: str | os.PathLike[str],
+    *,
+    tile_px: int = 16,
+    seed: int = 42,
+    diagonal_policy: str = "bridge_primary",
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Generate a 16-corner 2-material autotile atlas with exact 0-seam edge-pair proof."""
+    b_key = str(biome or "temperate").strip().lower()
+    if b_key not in BIOME_CONFIGS:
+        raise ValueError(f"Unsupported biome {biome!r}. Supported: {list(SUPPORTED_BIOMES)}")
+    s = max(8, min(64, int(tile_px)))
+    pol = str(diagonal_policy or "bridge_primary").strip().lower()
+    if pol not in ("bridge_primary", "split_secondary"):
+        raise ValueError(f"diagonal_policy must be 'bridge_primary' or 'split_secondary', got {diagonal_policy!r}")
+
+    pal = _biome_palette(b_key)
+    c_pri = pal["ground"]
+    c_sec = pal["road"]
+    c_edge = pal["cliff_dark"]
+
+    mat_tiles = [_corner_mask_material_grid(m, s, diagonal_policy=pol) for m in range(16)]
+    seam_proof = verify_autotile_16_seams(mat_tiles)
+    if not seam_proof["ok"]:
+        raise RuntimeError(f"Autotile-16 seam proof failed: {seam_proof['mismatches']}")
+
+    # Deterministic tileable micro-texture noise strictly period-locked at edges so border RGB matches too
+    rng = np.random.default_rng(int(seed))
+    noise_2d = rng.integers(-6, 7, size=(s, s), dtype=np.int16)
+    noise_2d[0, :] = 0
+    noise_2d[-1, :] = 0
+    noise_2d[:, 0] = 0
+    noise_2d[:, -1] = 0
+
+    cols, rows = 4, 4
+    atlas = np.zeros((rows * s, cols * s, 4), dtype=np.uint8)
+    rgb_tiles: list[np.ndarray] = []
+    for m in range(16):
+        mt = mat_tiles[m]
+        tile_rgb = np.where(mt[..., None] == 1, c_pri[None, None, :], c_sec[None, None, :]).astype(np.int16)
+        # Subtle interior transition rim (never touches 1-px outer border!)
+        p_mt = np.pad(mt, 1, mode="edge")
+        is_trans = (mt == 1) & ((p_mt[:-2, 1:-1] == 0) | (p_mt[2:, 1:-1] == 0) | (p_mt[1:-1, :-2] == 0) | (p_mt[1:-1, 2:] == 0))
+        is_trans[0, :] = False
+        is_trans[-1, :] = False
+        is_trans[:, 0] = False
+        is_trans[:, -1] = False
+        tile_rgb = np.where(is_trans[..., None], (tile_rgb * 3 + c_edge[None, None, :].astype(np.int16)) // 4, tile_rgb)
+        tile_rgb = np.clip(tile_rgb + noise_2d[..., None], 0, 255).astype(np.uint8)
+        rgb_tiles.append(tile_rgb)
+
+        r, c = divmod(m, cols)
+        atlas[r * s : (r + 1) * s, c * s : (c + 1) * s, :3] = tile_rgb
+        atlas[r * s : (r + 1) * s, c * s : (c + 1) * s, 3] = 255
+
+    # Also verify RGB border exact equality across all compatible edge pairs!
+    rgb_seam_proof = verify_autotile_16_seams([t[:, :, 0].astype(np.int32) * 65536 + t[:, :, 1].astype(np.int32) * 256 + t[:, :, 2].astype(np.int32) for t in rgb_tiles])
+    if not rgb_seam_proof["ok"]:
+        raise RuntimeError(f"Autotile-16 RGB seam proof failed: {rgb_seam_proof['mismatches']}")
+
+    out_path = Path(out_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+    ts_name = _safe_name(name or f"{b_key}_autotile16", fallback="autotile16")
+    atlas_file = out_path / f"{ts_name}_atlas.png"
+    meta_file = out_path / f"{ts_name}.json"
+
+    im = Image.fromarray(atlas, mode="RGBA")
+    try:
+        im.save(atlas_file, format="PNG")
+    finally:
+        im.close()
+
+    meta: dict[str, Any] = {
+        "ok": True,
+        "schema": AUTOTILE_16_SCHEMA,
+        "biome": b_key,
+        "mode": "autotile16_verified",
+        "tile_count": 16,
+        "tile_size_px": [s, s],
+        "atlas_size_px": [cols * s, rows * s],
+        "diagonal_policy": pol,
+        "curve_5pt": [list(pt) for pt in _AUTOTILE_CURVE_5PT],
+        "seam_proof": seam_proof,
+        "rgb_seam_proof": rgb_seam_proof,
+        "files": {
+            "atlas": str(atlas_file),
+            "manifest": str(meta_file),
+        },
+    }
+    meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return meta

@@ -341,15 +341,29 @@ def _compute_unified_sheet_bounds(
     return (W_out, H_out, cx_px, cy_px)
 
 
-def _apply_outline_2d(fg_mask: np.ndarray, mode: int) -> np.ndarray:
-    """Return boolean mask of 4-neighbor (`mode==1`) or 8-neighbor (`mode>=2`) silhouette border."""
+def _apply_outline_2d(
+    fg_mask: np.ndarray,
+    mode: int,
+    *,
+    exterior_only: bool = False,
+) -> np.ndarray:
+    """Return boolean mask of 4-neighbor (`mode==1`) or 8-neighbor (`mode>=2`) silhouette border.
+
+    When `exterior_only=True`, restricts the outline strictly to transparent pixels 4-connected to the
+    outer canvas boundary so interior windows, balconies, and `hoop` negative-space openings never plug.
+    """
     if mode <= 0 or not fg_mask.any():
         return np.zeros_like(fg_mask, dtype=bool)
     p = np.pad(fg_mask, 1, mode="constant", constant_values=False)
     dil = p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
     if mode >= 2:
         dil |= p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
-    return dil & (~fg_mask)
+    out = dil & (~fg_mask)
+    if exterior_only and out.any():
+        from .volumetric_qa import exterior_sky_flood_fill_2d
+
+        out &= exterior_sky_flood_fill_2d(fg_mask)
+    return out
 
 
 def _build_godot4_frames_tres(
@@ -683,6 +697,7 @@ def export_vsvox_spritesheet(
     motion_meta: dict[str, Any] | None = None,
     hd_subpixel_2x: bool = False,
     emit_apng: bool = False,
+    exterior_outline_only: bool = False,
 ) -> dict[str, Any]:
     """Export a `.vsvox` asset to a multi-direction, multi-clip 2D spritesheet + Godot 4 `.tres` + loop-seam audit."""
     if not isinstance(dirs, int) or isinstance(dirs, bool) or not (1 <= dirs <= 128):
@@ -927,7 +942,9 @@ def export_vsvox_spritesheet(
                     sh2 &= ~fg2
                     sh2, _ = _close_interior_pinholes_n4(sh2)
 
-                    out_border = _apply_outline_2d(fg2, outline_mode)
+                    out_border = _apply_outline_2d(
+                        fg2, outline_mode, exterior_only=bool(exterior_outline_only)
+                    )
                     sh_draw = sh2 & (~fg2) & (~out_border)
                     if sh_draw.any():
                         cell_rgba[sh_draw] = (0, 0, 0, int(max(1, min(255, shadow_alpha))))
@@ -981,7 +998,9 @@ def export_vsvox_spritesheet(
                     depth_cells[(d_idx, fi)] = (fg_mask.copy(), d_vals.copy())
 
                 # Ground shadow pass behind body (origin_bias=0.0 on ground plane z=0)
-                out_border = _apply_outline_2d(fg_mask, outline_mode)
+                out_border = _apply_outline_2d(
+                    fg_mask, outline_mode, exterior_only=bool(exterior_outline_only)
+                )
                 bg_mask = (~fg_mask) & (~out_border)
                 if shadow_mode == "projected" and bg_mask.any():
                     g_pts = np.stack((ground_wx[bg_mask], ground_wy[bg_mask], np.zeros(int(bg_mask.sum()), dtype=np.float64)), axis=-1)
