@@ -12,7 +12,7 @@ Covers:
    `scripts/headless_scene_critic.py:evaluate_static_frame_liveness()`, real `10/10`
    `scripts/mutation_gate_audit.py --json`, Clean-Room MIT 8-file + manifest attribution,
    automated Anti-GPL / Anti-OpenTS scanner, dynamic `>= 1.7.0` release parity, protected
-   ecosystem counts, `v285` cache hygiene, and dual-registered `verify_g36_v170.gd`.
+   ecosystem counts, `v286` cache hygiene, and dual-registered `verify_g36_v170.gd`.
 
 Run:
     python3 -W error::ResourceWarning -m unittest -v tests/test_v170_tactile_mastery.py
@@ -803,7 +803,7 @@ class TestC2Vst2dParityAndShaderBudgetsV170(unittest.TestCase):
 
 
 class TestC4ForensicsConformanceMutationAndReleaseV170(unittest.TestCase):
-    """C4 forensics, static-frame liveness, real 10/10 mutation audit, MIT/GPL, v285 & v1.7.0."""
+    """C4 forensics, static-frame liveness, real 10/10 mutation audit, MIT/GPL, v286 & v1.7.0."""
 
     def test_c4_lockstep_forensics_identical_and_all_7_subsystems(self) -> None:
         base_a = _wrap_trace([_make_base_trace_entry(0), _make_base_trace_entry(1)])
@@ -975,7 +975,7 @@ class TestC4ForensicsConformanceMutationAndReleaseV170(unittest.TestCase):
         parsed = tuple(int(x) for x in ver_txt.split("."))
         self.assertGreaterEqual(parsed, (1, 7, 0), f"Expected version >= 1.7.0, got {ver_txt}")
 
-    def test_c4_protected_counts_v285_and_g36_dual_registration(self) -> None:
+    def test_c4_protected_counts_v286_and_g36_dual_registration(self) -> None:
         # 22 CLI subcommands
         cli_text = CLI_PY.read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r'raw_argv\[0\]\s*==\s*"([^"]+)"', cli_text)), 22)
@@ -1005,9 +1005,9 @@ class TestC4ForensicsConformanceMutationAndReleaseV170(unittest.TestCase):
         # 13 doc_router topics
         self.assertEqual(len(doc_router.DOC_ROUTE_TOPICS), 13)
 
-        # 32 SHELL_URLS + voxelstack-shell-v285 + ZERO "v284" / "?v=284" in frontend/ (NEVER bare "284")
+        # 32 SHELL_URLS + voxelstack-shell-v286 + ZERO "v284" / "?v=284" in frontend/ (NEVER bare "284")
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v285";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
         shell_m = re.search(r"const SHELL_URLS\s*=\s*\[(.*?)\];", sw_text, flags=re.DOTALL)
         self.assertIsNotNone(shell_m)
         assert shell_m is not None

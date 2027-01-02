@@ -7,30 +7,30 @@
  * Plus Unified Layer Assembly, Structural-Sharing Undo/Redo, and Sculta 3D GLB support.
  */
 
-import { applyI18nToContainer, getLang, setLang, t } from "./i18n.js?v=285";
-import { SpriteStackViewport } from "./viewer3d.js?v=285";
-import { FourViewInspector } from "./editor4view.js?v=285";
-import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=285";
+import { applyI18nToContainer, getLang, setLang, t } from "./i18n.js?v=286";
+import { SpriteStackViewport } from "./viewer3d.js?v=286";
+import { FourViewInspector } from "./editor4view.js?v=286";
+import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=286";
 import {
   renderLayerKitbashControls,
   fetchKitbashItems,
   renderKitbashList,
   stampKitbashItem
-} from "./kitbash_module.js?v=285";
+} from "./kitbash_module.js?v=286";
 import {
   fetchPalettesLibrary,
   initPaletteControls,
   syncPaletteControls
-} from "./palette_module.js?v=285";
-import { initDesktopUx } from "./desktop_ux_module.js?v=285";
-import { createAtlasInspectorController } from "./atlas_inspector.js?v=285";
-import { createSliceEditorController } from "./slice_editor.js?v=285";
-import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=285";
-import { MaterialBrushController } from "./material_module.js?v=285";
-import { safeAssetUrl } from "./modules/api_client.js?v=285";
-import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=285";
-import { initMapRosterTab } from "./modules/tab_map_roster.js?v=285";
-import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=285";
+} from "./palette_module.js?v=286";
+import { initDesktopUx } from "./desktop_ux_module.js?v=286";
+import { createAtlasInspectorController } from "./atlas_inspector.js?v=286";
+import { createSliceEditorController } from "./slice_editor.js?v=286";
+import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=286";
+import { MaterialBrushController } from "./material_module.js?v=286";
+import { safeAssetUrl } from "./modules/api_client.js?v=286";
+import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=286";
+import { initMapRosterTab } from "./modules/tab_map_roster.js?v=286";
+import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=286";
 
 let pathBViewport = null;
 let materialBrushCtrl = null;
@@ -9473,6 +9473,15 @@ function initStudioV153Drawer() {
     }
   }
 
+  function syncMapActive() {
+    mapApi?.setActive?.(!drawer.hidden && activeTab === "maps");
+  }
+
+  function setOpen(isOpen) {
+    switchWorkspace(isOpen ? lastModuleWs : "asset");
+    syncMapActive();
+  }
+
   function switchWorkspace(ws) {
     const next = VALID_WS.has(ws) ? ws : "asset";
     activeWorkspace = next;
@@ -9508,7 +9517,7 @@ function initStudioV153Drawer() {
       if (panel) panel.hidden = key !== activeTab;
     }
 
-    mapApi?.setActive?.(isModule && activeTab === "maps");
+    syncMapActive();
     syncSplitPreviewUI();
     renderUnifiedTelemetry();
   }
@@ -9518,7 +9527,10 @@ function initStudioV153Drawer() {
   });
 
   tabBtns.forEach((btn) => {
-    btn.addEventListener("click", () => switchWorkspace(btn.dataset.v153Tab || "csg"));
+    btn.addEventListener("click", () => {
+      switchWorkspace(btn.dataset.v153Tab || "csg");
+      syncMapActive();
+    });
   });
 
   splitBtn?.addEventListener("click", () => {
@@ -9527,10 +9539,10 @@ function initStudioV153Drawer() {
   });
 
   toggleBtn?.addEventListener("click", () => {
-    switchWorkspace(activeWorkspace === "asset" ? lastModuleWs : "asset");
+    setOpen(activeWorkspace === "asset");
   });
 
-  closeBtn?.addEventListener("click", () => switchWorkspace("asset"));
+  closeBtn?.addEventListener("click", () => setOpen(false));
 
   window.addEventListener("voxelstack:langchange", () => {
     if (mounted) applyI18nToContainer(drawer);

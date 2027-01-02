@@ -12,8 +12,8 @@
  * - Bit-exact GPU Offline Snapshot (2xRGBA8 PNG) downloader
  */
 
-import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=285";
-import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=285";
+import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=286";
+import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=286";
 
 const TOD_PRESETS = {
   studio: { sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, hueShiftStrength: 0.18, bloomStrength: 0.35, groundTheme: 0 },
@@ -523,7 +523,7 @@ export class VoxelPathBStudioController {
     const loop = Boolean(this.rootEl?.querySelector("#pb-vfx-loop")?.checked);
     try {
       if (!this._vfxModPromise) {
-        this._vfxModPromise = import("/runtime/sprite_stack_runtime.js?v=285");
+        this._vfxModPromise = import("/runtime/sprite_stack_runtime.js?v=286");
       }
       const mod = await this._vfxModPromise;
       if (seq !== this._vfxPlaySeq || !this.active) return;

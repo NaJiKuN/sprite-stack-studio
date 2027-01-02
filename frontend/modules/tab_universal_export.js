@@ -8,7 +8,7 @@
  * 5. 2D Voxel Tileset (Wang-16 / Blob-47 multi-map atlas + Godot 4.4 TileSet ZIP)
  */
 
-import { t, applyI18nToContainer } from "../i18n.js?v=285";
+import { t, applyI18nToContainer } from "../i18n.js?v=286";
 import {
   exportSpritesheet,
   exportPathA,
@@ -17,7 +17,7 @@ import {
   exportTileset,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=285";
+} from "./api_client.js?v=286";
 
 function esc(val) {
   return String(val ?? "")
@@ -83,7 +83,7 @@ export function initUniversalExportTab(container, ctx = {}) {
     <div class="v153-export-shell">
       <div class="v153-export-top">
         <label class="v153-field v153-field-grow">
-          <span data-i18n="exp_source_path">Source .vsvox Asset Path</span>
+          <span data-i18n="exp_lbl_asset_path">Source .vsvox Asset Path</span>
           <input id="v153-exp-path" class="cad-input" type="text" value="adapters/godot/vertical_slice/assets/trooper.vsvox" />
         </label>
         <label class="v153-field v153-field-md">
@@ -148,7 +148,7 @@ export function initUniversalExportTab(container, ctx = {}) {
       <section class="v153-card" id="v153-exp-pane-path_a" hidden>
         <div class="v153-row">
           <label class="v153-field v153-field-sm">
-            <span data-i18n="exp_scale">Export Scale</span>
+            <span data-i18n="exp_lbl_scales">Export Scale</span>
             <input id="v153-pa-scale" class="cad-input" type="number" step="0.25" min="0.25" max="4.0" value="1.0" />
           </label>
           <label class="v153-field v153-field-md">
@@ -187,7 +187,7 @@ export function initUniversalExportTab(container, ctx = {}) {
       <section class="v153-card" id="v153-exp-pane-single_html" hidden>
         <div class="v153-row">
           <label class="v153-field v153-field-grow">
-            <span data-i18n="exp_html_title">Viewer Title (optional)</span>
+            <span data-i18n="exp_lbl_title">Viewer Title (optional)</span>
             <input id="v153-html-title" class="cad-input" type="text" placeholder="VoxelStack Standalone Viewer" data-i18n-placeholder="exp_html_title_ph" />
           </label>
           <label class="v153-field v153-field-md">
@@ -198,7 +198,7 @@ export function initUniversalExportTab(container, ctx = {}) {
             </select>
           </label>
           <label class="v153-field v153-field-sm">
-            <span data-i18n="exp_presenter">Presenter</span>
+            <span data-i18n="exp_presenter_mode">Presenter</span>
             <select id="v153-html-presenter" class="cad-select">
               <option value="nearest" selected>nearest</option>
               <option value="sharp_bilinear">sharp_bilinear</option>
@@ -231,7 +231,7 @@ export function initUniversalExportTab(container, ctx = {}) {
             <span id="v153-vv-seek-val" class="v153-mono">0.00s</span>
           </label>
           <label class="v153-inline-ctrl">
-            <span data-i18n="exp_presenter">Presenter</span>
+            <span data-i18n="exp_presenter_mode">Presenter</span>
             <select id="v153-vv-presenter" class="cad-select">
               <option value="nearest" selected>nearest</option>
               <option value="sharp_bilinear">sharp_bilinear</option>
@@ -248,7 +248,7 @@ export function initUniversalExportTab(container, ctx = {}) {
             <input id="v153-vv-cursor-light" class="cad-check" type="checkbox" checked />
             <span data-i18n="exp_vv_cursor_light">Cursor Light</span>
           </label>
-          <button id="v153-vv-metrics-btn" class="btn btn-xs" type="button" data-i18n="exp_vv_metrics">Refresh Metrics</button>
+          <button id="v153-vv-metrics-btn" class="btn btn-xs" type="button" data-i18n="exp_btn_refresh_metrics">Refresh Metrics</button>
         </div>
 
         <div class="v153-iframe-wrap" id="v153-html-frame-wrap">

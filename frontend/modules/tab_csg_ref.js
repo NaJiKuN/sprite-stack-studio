@@ -2,7 +2,7 @@
  * VoxelStack Studio v1.5.6 — CSG Builder, Mode Grid-Snap Refine & Look-Round 6-Pass Strip Tab
  */
 
-import { t, applyI18nToContainer } from "../i18n.js?v=285";
+import { t, applyI18nToContainer } from "../i18n.js?v=286";
 import {
   csgBuild,
   plyBuild,
@@ -13,7 +13,7 @@ import {
   buildFormData,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=285";
+} from "./api_client.js?v=286";
 
 const BODY_PLANS = [
   { id: "biped_trooper", label: "Biped Trooper (Infantry)" },
@@ -265,10 +265,10 @@ function renderAestheticCardHtml(aes) {
     <div id="v153-ac-aesthetic-card" class="v153-diag-card" style="margin-top:8px;">
       <div class="v153-res-row" style="justify-content:space-between;">
         <div>
-          <strong data-i18n="csg_aesthetic_title">${esc(tr("csg_aesthetic_title", "Aesthetic QA (v1.6.9)"))}</strong>
+          <strong data-i18n="csg_aqa_title">${esc(tr("csg_aqa_title", "Aesthetic QA (v1.6.9)"))}</strong>
           <span class="v153-badge v153-badge-info">${esc(aes.biome || "temperate")}</span>
         </div>
-        ${badgeHtml(ok, tr("csg_pass", "PASS"), tr("csg_warn", "WARN"))}
+        ${badgeHtml(ok, tr("csg_aqa_pass", "PASS"), tr("csg_warn", "WARN"))}
       </div>
       <div style="display:flex;align-items:center;gap:8px;margin:6px 0;">
         <div style="flex:1;height:8px;background:rgba(148,163,184,0.18);border-radius:4px;overflow:hidden;">
@@ -349,11 +349,11 @@ function renderSelfRepairCardHtml(sr) {
         beforeSrc || afterSrc
           ? `<div class="v153-row" style="gap:8px;margin-top:6px;">
               <div style="flex:1;min-width:0;">
-                <div class="v153-mini-lbl" data-i18n="csg_before_strip">${esc(tr("csg_before_strip", "Before"))}</div>
+                <div class="v153-mini-lbl" data-i18n="csg_aqa_before">${esc(tr("csg_aqa_before", "Before"))}</div>
                 ${beforeSrc ? `<img class="v153-strip-img" style="width:100%;" src="${esc(beforeSrc)}" alt="Before Repair Strip" />` : `<div class="v153-empty-hint">--</div>`}
               </div>
               <div style="flex:1;min-width:0;">
-                <div class="v153-mini-lbl" data-i18n="csg_after_strip">${esc(tr("csg_after_strip", "After"))}</div>
+                <div class="v153-mini-lbl" data-i18n="csg_aqa_after">${esc(tr("csg_aqa_after", "After"))}</div>
                 ${afterSrc ? `<img class="v153-strip-img" style="width:100%;" src="${esc(afterSrc)}" alt="After Repair Strip" />` : `<div class="v153-empty-hint">--</div>`}
               </div>
             </div>`
@@ -427,7 +427,7 @@ export function initCsgRefTab(container, ctx = {}) {
       <div class="v153-col">
         <section class="v153-card">
           <header class="v153-card-head">
-            <span class="v153-card-title" data-i18n="csg_builder_title">CSG Builder (BODY_PLANS &amp; vscsg/2)</span>
+            <span class="v153-card-title" data-i18n="csg_title">CSG Builder (BODY_PLANS &amp; vscsg/2)</span>
             <div class="seg-group seg-group-xs" id="v153-csg-mode">
               <button class="seg-btn active" type="button" data-csg-mode="plan" data-i18n="csg_mode_plan">Body Plan</button>
               <button class="seg-btn" type="button" data-csg-mode="raw" data-i18n="csg_mode_raw">Raw vscsg/2</button>
@@ -438,24 +438,24 @@ export function initCsgRefTab(container, ctx = {}) {
           <div id="v153-csg-plan-pane" class="v153-stack">
             <div class="v153-row">
               <label class="v153-field">
-                <span data-i18n="csg_body_plan">Body Plan</span>
+                <span data-i18n="csg_lbl_plan">Body Plan</span>
                 <select id="v153-body-plan" class="cad-select">
                   ${BODY_PLANS.map((p) => `<option value="${p.id}">${esc(p.label)}</option>`).join("")}
                 </select>
               </label>
               <label class="v153-field">
-                <span data-i18n="csg_asset_id">Asset ID (optional)</span>
+                <span data-i18n="csg_lbl_asset_id">Asset ID (optional)</span>
                 <input id="v153-csg-asset-id" class="cad-input" type="text" placeholder="auto from plan" data-i18n-placeholder="csg_asset_id_ph" />
               </label>
             </div>
 
             <div class="v153-row">
               <label class="v153-field">
-                <span data-i18n="csg_scale">Scale</span>
+                <span data-i18n="csg_lbl_scale">Scale</span>
                 <input id="v153-csg-scale" class="cad-input" type="number" step="0.1" min="0.25" max="4.0" value="1.0" />
               </label>
               <label class="v153-field">
-                <span data-i18n="csg_seed">Pattern Seed</span>
+                <span data-i18n="csg_lbl_seed">Pattern Seed</span>
                 <input id="v153-csg-seed" class="cad-input" type="number" step="1" min="0" max="99999" value="1" />
               </label>
             </div>
@@ -489,7 +489,7 @@ export function initCsgRefTab(container, ctx = {}) {
 
           <div class="v153-row" style="margin-top:6px;">
             <label class="v153-field v153-field-sm">
-              <span data-i18n="csg_biome_lbl">Biome (Aesthetic QA)</span>
+              <span data-i18n="csg_lbl_biome">Biome (Aesthetic QA)</span>
               <select id="v153-ac-biome" class="cad-select">
                 <option value="">None</option>
                 <option value="temperate">temperate</option>
@@ -507,7 +507,7 @@ export function initCsgRefTab(container, ctx = {}) {
 
           <div class="v153-actions">
             <button id="v153-btn-csg-build" class="btn btn-primary btn-sm" type="button" data-i18n="csg_btn_build">Build CSG (.vsvox)</button>
-            <button id="v153-btn-ply-build" class="btn btn-primary btn-sm" type="button" hidden data-i18n="csg_btn_ply_build">Build PLY (.vsvox)</button>
+            <button id="v153-btn-ply-build" class="btn btn-primary btn-sm" type="button" hidden data-i18n="csg_btn_build_ply">Build PLY (.vsvox)</button>
             <button id="v153-btn-author-check" class="btn btn-teal btn-sm" type="button" data-i18n="csg_btn_author_check">Run Author-Check</button>
             <button id="v153-btn-validate-asset" class="btn btn-sm" type="button" data-i18n="csg_btn_validate">Validate Asset</button>
             <select id="v153-validate-role" class="cad-select v153-inline-select" title="Validation role" data-i18n-title="csg_role_tip">
@@ -529,7 +529,7 @@ export function initCsgRefTab(container, ctx = {}) {
             <span class="v153-card-title" data-i18n="csg_ref_title">Inverse Ref Refine &amp; Mode Grid-Snap</span>
             <label class="v153-check">
               <input id="v153-ref-grid-snap" class="cad-check" type="checkbox" checked />
-              <span data-i18n="csg_grid_snap">Mode Grid-Snap</span>
+              <span data-i18n="csg_ref_grid_snap">Mode Grid-Snap</span>
             </label>
           </header>
 
@@ -547,24 +547,24 @@ export function initCsgRefTab(container, ctx = {}) {
 
             <div class="v153-row v153-row-3">
               <label class="v153-field">
-                <span data-i18n="csg_art_scale">Art Scale (0 = auto)</span>
+                <span data-i18n="csg_ref_scale">Art Scale (0 = auto)</span>
                 <input id="v153-ref-scale" class="cad-input" type="number" min="0" max="16" step="1" value="0" />
               </label>
               <label class="v153-field">
-                <span data-i18n="csg_yaw">Yaw (°)</span>
+                <span data-i18n="csg_ref_yaw">Yaw (°)</span>
                 <input id="v153-ref-yaw" class="cad-input" type="number" step="5" value="45" />
               </label>
               <label class="v153-field">
-                <span data-i18n="csg_elev">Elev (°)</span>
+                <span data-i18n="csg_ref_elev">Elev (°)</span>
                 <input id="v153-ref-elev" class="cad-input" type="number" step="0.5" value="42.8" />
               </label>
             </div>
 
             <div class="v153-actions">
-              <button id="v153-btn-ref-refine" class="btn btn-teal btn-sm" type="button" data-i18n="csg_btn_refine">Run Refine + Grid-Snap</button>
+              <button id="v153-btn-ref-refine" class="btn btn-teal btn-sm" type="button" data-i18n="csg_btn_ref_refine">Run Refine + Grid-Snap</button>
               <label class="v153-check">
                 <input id="v153-ref-mirror-x" class="cad-check" type="checkbox" checked />
-                <span data-i18n="csg_mirror_x">Mirror X</span>
+                <span data-i18n="csg_ref_mirror_x">Mirror X</span>
               </label>
             </div>
           </div>
@@ -587,11 +587,11 @@ export function initCsgRefTab(container, ctx = {}) {
               <input id="v153-lr-path" class="cad-input" type="text" value="adapters/godot/vertical_slice/assets/grizzly_v2.vsvox" />
             </label>
             <label class="v153-field v153-field-sm">
-              <span data-i18n="csg_yaw">Yaw (°)</span>
+              <span data-i18n="csg_lr_yaw">Yaw (°)</span>
               <input id="v153-lr-yaw" class="cad-input" type="number" step="5" value="45" />
             </label>
             <label class="v153-field v153-field-sm">
-              <span data-i18n="csg_elev">Elev (°)</span>
+              <span data-i18n="csg_lr_elev">Elev (°)</span>
               <input id="v153-lr-elev" class="cad-input" type="number" step="0.5" value="42.8" />
             </label>
           </div>

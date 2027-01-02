@@ -2,7 +2,7 @@
  * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
-import { t, applyI18nToContainer } from "../i18n.js?v=285";
+import { t, applyI18nToContainer } from "../i18n.js?v=286";
 import {
   mapsGenerate,
   mapsValidate,
@@ -14,7 +14,7 @@ import {
   simProbe,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=285";
+} from "./api_client.js?v=286";
 import {
   TrackBEditorGL,
   DEFAULT_WATER_STATE,
@@ -31,7 +31,7 @@ import {
   validateVplLightSteps,
   validateWaterState,
   validateFoliageState
-} from "./track_b_editor_gl.js?v=285";
+} from "./track_b_editor_gl.js?v=286";
 
 const SIM_FACTION_PRESETS = [
   { id: "vanguard,synapse", label: "1v1: Vanguard vs Synapse" },
@@ -612,11 +612,9 @@ function buildSampleDesyncTraces() {
         },
         details: {
           units: {
-            units: {
-              "42": {
-                hash: "aaaa000000000042",
-                fields: { uid: 42, alive: true, x_q10: 12288, y_q10: 8192, hp_q10: 92160, cargo_i64: "9007199254740993" }
-              }
+            "42": {
+              hash: "aaaa000000000042",
+              fields: { uid: 42, alive: true, x_q10: 12288, y_q10: 8192, hp_q10: 92160, cargo_i64: "9007199254740993" }
             }
           },
           rng: { sim_tick: 121, rng_state_u64: "0xdeadbeef00000001" }
@@ -643,11 +641,9 @@ function buildSampleDesyncTraces() {
         },
         details: {
           units: {
-            units: {
-              "42": {
-                hash: "bbbb000000000042",
-                fields: { uid: 42, alive: true, x_q10: 12352, y_q10: 8192, hp_q10: 89088, cargo_i64: "9007199254740994" }
-              }
+            "42": {
+              hash: "bbbb000000000042",
+              fields: { uid: 42, alive: true, x_q10: 12352, y_q10: 8192, hp_q10: 89088, cargo_i64: "9007199254740994" }
             }
           },
           rng: { sim_tick: 121, rng_state_u64: "0xdeadbeef00000009" }
@@ -686,17 +682,17 @@ export function initMapRosterTab(container, ctx = {}) {
       <div class="v153-col">
         <section class="v153-card v153-card-stretch">
           <header class="v153-card-head">
-            <span class="v153-card-title" data-i18n="map_card_title">Multi-Biome RTS Map Generator &amp; Validator</span>
+            <span class="v153-card-title" data-i18n="map_gen_title">Multi-Biome RTS Map Generator &amp; Validator</span>
             <span class="v153-mono">vsmap/1 · Q22.10</span>
           </header>
 
           <div class="v153-row">
             <label class="v153-field">
-              <span data-i18n="map_name">Map Name</span>
+              <span data-i18n="map_lbl_name">Map Name</span>
               <input id="v153-map-name" class="cad-input" type="text" value="skirmish_valley" />
             </label>
             <label class="v153-field">
-              <span data-i18n="map_biome">Biome</span>
+              <span data-i18n="map_lbl_biome">Biome</span>
               <select id="v153-map-biome" class="cad-select">
                 ${BIOME_OPTIONS.map((b) => `<option value="${b.id}">${esc(b.label)}</option>`).join("")}
               </select>
@@ -705,15 +701,15 @@ export function initMapRosterTab(container, ctx = {}) {
 
           <div class="v153-row v153-row-4">
             <label class="v153-field">
-              <span data-i18n="map_players">Players</span>
+              <span data-i18n="map_lbl_players">Players</span>
               <input id="v153-map-players" class="cad-input" type="number" min="2" max="8" step="2" value="2" />
             </label>
             <label class="v153-field">
-              <span data-i18n="map_seed">Seed</span>
+              <span data-i18n="map_lbl_seed">Seed</span>
               <input id="v153-map-seed" class="cad-input" type="number" min="0" max="999999" value="42" />
             </label>
             <label class="v153-field">
-              <span data-i18n="map_grid_size">Grid Size</span>
+              <span data-i18n="map_lbl_grid">Grid Size</span>
               <select id="v153-map-grid" class="cad-select">
                 <option value="129" selected>129×129</option>
                 <option value="257">257×257</option>
@@ -721,32 +717,32 @@ export function initMapRosterTab(container, ctx = {}) {
               </select>
             </label>
             <label class="v153-field">
-              <span data-i18n="map_cell_size">Cell Size</span>
+              <span data-i18n="map_lbl_cell">Cell Size</span>
               <input id="v153-map-cell" class="cad-input" type="number" step="1" min="4" max="32" value="8" />
             </label>
           </div>
 
           <div class="v153-row v153-row-3">
             <label class="v153-field">
-              <span data-i18n="map_2d_mode">2D Tileset Mode</span>
+              <span data-i18n="map_lbl_mode_2d">2D Tileset Mode</span>
               <select id="v153-map2d-mode" class="cad-select">
                 <option value="wang16" selected>Wang 16</option>
                 <option value="blob47">Blob 47</option>
               </select>
             </label>
             <label class="v153-field">
-              <span data-i18n="map_2d_tile_vox">2D Tile Vox (8–32)</span>
+              <span data-i18n="map_lbl_tile_vox">2D Tile Vox (8–32)</span>
               <input id="v153-map2d-tile-vox" class="cad-input" type="number" min="8" max="32" step="1" value="16" />
             </label>
             <label class="v153-field">
-              <span data-i18n="map_2d_elev">2D Elev (°)</span>
+              <span data-i18n="map_lbl_elev">2D Elev (°)</span>
               <input id="v153-map2d-elev" class="cad-input" type="number" min="15" max="90" step="0.01" value="42.8" />
             </label>
           </div>
 
           <div class="v153-actions">
-            <button id="v153-btn-map-gen" class="btn btn-primary btn-sm" type="button" data-i18n="map_btn_generate">Generate Map</button>
-            <button id="v153-btn-map-val" class="btn btn-teal btn-sm" type="button" data-i18n="map_btn_validate">Validate Map</button>
+            <button id="v153-btn-map-gen" class="btn btn-primary btn-sm" type="button" data-i18n="map_btn_gen">Generate Map</button>
+            <button id="v153-btn-map-val" class="btn btn-teal btn-sm" type="button" data-i18n="map_btn_val">Validate Map</button>
             <button id="v153-btn-map-exp2d" class="btn btn-sm" type="button" data-i18n="map_btn_exp2d">Export 2D TileMapLayer</button>
           </div>
 
@@ -756,23 +752,23 @@ export function initMapRosterTab(container, ctx = {}) {
 
           <div class="v153-row v153-row-3">
             <label class="v153-field">
-              <span data-i18n="tb_yaw">Yaw (&deg;)</span>
+              <span data-i18n="tb_lbl_yaw">Yaw (&deg;)</span>
               <input id="v153-trackb-yaw" class="cad-input" type="number" min="0" max="360" step="0.5" value="35.0" />
             </label>
             <label class="v153-field">
-              <span data-i18n="tb_pitch">Pitch (&deg;)</span>
+              <span data-i18n="tb_lbl_pitch">Pitch (&deg;)</span>
               <input id="v153-trackb-pitch" class="cad-input" type="number" min="15" max="80" step="0.1" value="42.8" />
             </label>
             <label class="v153-field">
-              <span data-i18n="tb_pixel_scale">Pixel Scale (1&ndash;8)</span>
+              <span data-i18n="tb_lbl_pixel_scale">Pixel Scale (1&ndash;8)</span>
               <input id="v153-trackb-pixel-scale" class="cad-input" type="number" min="1" max="8" step="0.5" value="2.0" />
             </label>
           </div>
 
           <div class="v153-actions">
-            <button id="v153-btn-map-exp-canvas2d" class="btn btn-teal btn-sm" type="button" data-i18n="tb_btn_exp_live">Export 2D Live Terrain (Track B)</button>
-            <button id="v153-btn-trackb-dl-state" class="btn btn-sm" type="button" data-i18n="tb_btn_dl_state">Download vst2d/1 JSON</button>
-            <button id="v153-btn-trackb-load-state" class="btn btn-sm" type="button" data-i18n="tb_btn_load_state">Load vst2d/1 JSON</button>
+            <button id="v153-btn-map-exp-canvas2d" class="btn btn-teal btn-sm" type="button" data-i18n="map_btn_exp_canvas2d">Export 2D Live Terrain (Track B)</button>
+            <button id="v153-btn-trackb-dl-state" class="btn btn-sm" type="button" data-i18n="map_btn_dl_vst2d">Download vst2d/1 JSON</button>
+            <button id="v153-btn-trackb-load-state" class="btn btn-sm" type="button" data-i18n="map_btn_load_vst2d">Load vst2d/1 JSON</button>
             <input id="v153-trackb-file-input" type="file" accept=".json,application/json" hidden />
           </div>
 
@@ -849,7 +845,7 @@ export function initMapRosterTab(container, ctx = {}) {
       <!-- FULL WIDTH: Interactive Track B Live WebGL2 Canvas Editor -->
       <section class="v153-card v153-span-full" id="v153-trackb-editor-card">
         <header class="v153-card-head">
-          <span class="v153-card-title" data-i18n="tb_card_title">Interactive Track B Live WebGL2 Canvas</span>
+          <span class="v153-card-title" data-i18n="tb_title">Interactive Track B Live WebGL2 Canvas</span>
           <span class="v153-mono" id="v153-trackb-readout">No map loaded · yaw=35.0° pitch=42.8° scale=2.0×</span>
         </header>
 
@@ -942,7 +938,7 @@ export function initMapRosterTab(container, ctx = {}) {
         </div>
 
         <div class="v153-row" id="v153-trackb-tactical-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
-          <span class="v153-mini-lbl" style="align-self:center;margin:0;" data-i18n="tact_lab_title">Tactical Lab (v1.7.0)</span>
+          <span class="v153-mini-lbl" style="align-self:center;margin:0;" data-i18n="tact_title">Tactical Lab (v1.7.0)</span>
           <button id="v153-tb-sl-add" class="btn btn-sm" type="button" data-i18n="tact_sl_add">+ Searchlight</button>
           <label class="v153-field" style="width:92px;">
             <span data-i18n="tact_sl_slot">Slot</span>
@@ -972,8 +968,8 @@ export function initMapRosterTab(container, ctx = {}) {
               ${VPL_LIGHT_STEP_OPTIONS.map((v) => `<option value="${v}">${v === 0 ? "0 (Off)" : v}</option>`).join("")}
             </select>
           </label>
-          <button id="v153-tb-test-sonic" class="btn btn-teal btn-sm" type="button" data-i18n="tact_test_sonic">Test WAVE_SONIC</button>
-          <button id="v153-tb-test-laser" class="btn btn-sm" type="button" data-i18n="tact_test_laser">Test WAVE_LASER</button>
+          <button id="v153-tb-test-sonic" class="btn btn-teal btn-sm" type="button" data-i18n="tact_sonic_wave">Test WAVE_SONIC</button>
+          <button id="v153-tb-test-laser" class="btn btn-sm" type="button" data-i18n="tact_laser_beam">Test WAVE_LASER</button>
         </div>
 
         <div id="v153-trackb-gl-wrap" style="width:100%;height:380px;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:#0e1116;overflow:hidden;"></div>
@@ -1024,15 +1020,15 @@ export function initMapRosterTab(container, ctx = {}) {
 
         <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;">
           <label class="v153-field v153-field-grow">
-            <span data-i18n="for_trace_a">Trace A (.json)</span>
+            <span data-i18n="for_baseline">Trace A (.json)</span>
             <input id="v153-for-file-a" class="cad-input" type="file" accept=".json,application/json" />
           </label>
           <label class="v153-field v153-field-grow">
-            <span data-i18n="for_trace_b">Trace B (.json)</span>
+            <span data-i18n="for_candidate">Trace B (.json)</span>
             <input id="v153-for-file-b" class="cad-input" type="file" accept=".json,application/json" />
           </label>
           <div class="v153-actions" style="margin:0;">
-            <button id="v153-btn-for-diff" class="btn btn-primary btn-sm" type="button" data-i18n="for_btn_compare">Compare Traces</button>
+            <button id="v153-btn-for-diff" class="btn btn-primary btn-sm" type="button" data-i18n="for_run_diff">Compare Traces</button>
             <button id="v153-btn-for-sample" class="btn btn-teal btn-sm" type="button" data-i18n="for_btn_sample">Load Sample Desync</button>
           </div>
         </div>

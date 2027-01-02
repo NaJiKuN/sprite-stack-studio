@@ -657,8 +657,8 @@ export class VoxelGLRenderer {
             )
 
             rewritten = (
-                src.replace('"/runtime/vsvox_loader.js?v=285"', '"./vsvox_loader_stub.mjs"')
-                .replace('"/runtime/voxel_gl_runtime.js?v=285"', '"./voxel_gl_runtime_stub.mjs"')
+                src.replace('"/runtime/vsvox_loader.js?v=286"', '"./vsvox_loader_stub.mjs"')
+                .replace('"/runtime/voxel_gl_runtime.js?v=286"', '"./voxel_gl_runtime_stub.mjs"')
             )
             self.assertIn("./vsvox_loader_stub.mjs", rewritten)
             self.assertIn("./voxel_gl_runtime_stub.mjs", rewritten)
@@ -888,7 +888,7 @@ console.log("VIEWER3D_GL_OK");
     def test_frontend_sw_v282_atomic_cache_consistency_and_asgi_200(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v285";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
 
         frontend_dir = ROOT / "frontend"
         stale_hits: list[str] = []
@@ -903,7 +903,7 @@ console.log("VIEWER3D_GL_OK");
         for rel in EXPECTED_V284_FILES:
             fpath = frontend_dir / rel
             self.assertTrue(fpath.is_file(), f"Missing expected frontend file: {fpath}")
-            self.assertIn("?v=285", fpath.read_text(encoding="utf-8"), f"Expected ?v=285 in frontend/{rel}")
+            self.assertIn("?v=286", fpath.read_text(encoding="utf-8"), f"Expected ?v=286 in frontend/{rel}")
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")
