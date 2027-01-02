@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<html lang="ar" dir="rtl" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -12,29 +12,11 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
   <link rel="apple-touch-icon" href="icons/icon-192.png" />
-  <title>VoxelStack Studio v1.5.6</title>
+  <title>VoxelStack Studio v1.7.0</title>
   <link rel="stylesheet" href="styles.css?v=285" />
-  <style>
-    .v153-badge-error { background: var(--status-red-soft); color: var(--status-red); border-color: rgba(224, 82, 82, 0.5); }
-    .v153-badge-info { background: var(--accent-teal-soft); color: var(--accent-teal); border-color: rgba(56, 178, 172, 0.45); }
-    .v153-diag-list { display: flex; flex-direction: column; gap: 6px; }
-    .v153-diag-card { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-xs); padding: 7px 9px; display: flex; flex-direction: column; gap: 4px; }
-    .v153-diag-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .v153-diag-code { font-family: var(--font-mono); font-size: 11px; color: var(--ink-primary); font-weight: 600; }
-    .v153-diag-msg { font-size: var(--text-sm); color: var(--ink-secondary); }
-    .v153-repair-hint { background: rgba(56, 178, 172, 0.09); border-inline-start: 2px solid var(--accent-teal); padding: 4px 8px; border-radius: var(--radius-xs); font-size: var(--text-sm); color: var(--ink-primary); }
-    .v153-repair-hint strong { color: var(--accent-teal); }
-    .v153-metric-strip { display: flex; flex-wrap: wrap; gap: 6px; }
-    .v153-metric-pill { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-xs); padding: 2px 7px; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-secondary); }
-    .v153-metric-pill.is-pass { border-color: rgba(56, 183, 120, 0.4); }
-    .v153-metric-pill.is-warn { border-color: rgba(229, 155, 50, 0.5); color: var(--accent-amber); }
-    .v153-ac-strip { max-height: 160px; object-fit: contain; }
-    .v153-span-full { grid-column: 1 / -1; }
-    .v153-section-lbl { font-size: var(--text-sm); font-weight: 600; color: var(--ink-muted); margin-top: 2px; }
-  </style>
 </head>
 <body>
-  <div class="app-shell" data-mobile-sheet="none" data-sculta-no-4view="false">
+  <div class="app-shell" data-mobile-sheet="none" data-sculta-no-4view="false" data-workspace="asset" data-split-preview="false">
     <!-- ==================== TOP COMMAND BAR ==================== -->
     <header class="topbar">
       <div class="topbar-group topbar-brand-group">
@@ -55,6 +37,13 @@
           <span class="asset-name" id="active-asset-name">اختر أصلاً للبدء</span>
           <span class="asset-dims" id="active-asset-dims"></span>
         </div>
+      </div>
+
+      <div class="seg-group studio-ws-switcher topbar-order-ws" id="studio-workspace-switcher" role="tablist" aria-label="Studio Workspaces">
+        <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-workspace="asset" data-i18n="ws_asset">استوديو الأصول</button>
+        <button class="seg-btn" type="button" role="tab" aria-selected="false" data-workspace="csg" data-i18n="ws_csg">مسبك CSG / PLY</button>
+        <button class="seg-btn" type="button" role="tab" aria-selected="false" data-workspace="maps" data-i18n="ws_maps">العالم وTrack B</button>
+        <button class="seg-btn" type="button" role="tab" aria-selected="false" data-workspace="export" data-i18n="ws_export">التصدير الشامل والفحص</button>
       </div>
 
       <div class="seg-group topbar-order-stage" id="workspace-mode-tabs" role="tablist" aria-label="Workspace Layout">
@@ -93,7 +82,7 @@
 
         <div class="split-btn-wrap topbar-order-save-split" id="save-export-split">
           <button id="btn-topbar-save-main" class="btn btn-teal btn-sm split-btn-main" type="button" data-shortcut="Ctrl+S" data-i18n-title="save_proj_tip">
-            <span data-i18n="btn_save_short">حفظ</span>
+            <span data-i18n="btn_save_proj">حفظ .ssproj</span>
             <span class="save-dirty-dot" id="save-dirty-dot" aria-hidden="true"></span>
           </button>
           <button id="btn-export-menu-toggle" class="btn btn-teal btn-sm split-btn-caret" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="export-menu" data-i18n-title="export_menu_tip">▾</button>
@@ -103,9 +92,11 @@
           </div>
         </div>
 
-        <button id="btn-save-proj" class="btn btn-teal btn-sm topbar-order-save" type="button" data-i18n="btn_save_proj">حفظ .ssproj</button>
-        <button id="btn-batch-modal" class="btn btn-sm topbar-order-batch" type="button" data-i18n="btn_batch" data-i18n-title="btn_batch_title" title="التصدير الدفعي للأصول">تصدير دفعي</button>
-        <button id="btn-export-zip" class="btn btn-sm topbar-order-export" type="button" data-i18n="btn_export_zip">تصدير ZIP</button>
+        <div class="topbar-compat-hidden" hidden aria-hidden="true">
+          <button id="btn-save-proj" class="btn btn-teal btn-sm topbar-order-save" type="button" hidden data-i18n="btn_save_proj">حفظ .ssproj</button>
+          <button id="btn-batch-modal" class="btn btn-sm topbar-order-batch" type="button" hidden data-i18n="btn_batch" data-i18n-title="btn_batch_title" title="التصدير الدفعي للأصول">تصدير دفعي</button>
+          <button id="btn-export-zip" class="btn btn-sm topbar-order-export" type="button" hidden data-i18n="btn_export_zip">تصدير ZIP</button>
+        </div>
         <button id="btn-tray-inspect-atlas" class="btn btn-sm mobile-only" type="button" data-i18n="btn_inspect_atlas_short" data-i18n-title="btn_inspect_atlas_tip" title="معاينة ورقة الأطلس الحية مع الشبكة والهامش والهدر">الأطلس ⊞</button>
         <button id="btn-pwa-install" class="btn btn-sm btn-pwa-install topbar-order-install" type="button" data-i18n-title="btn_pwa_install_tip" title="تثبيت الأداة كتطبيق على جهازك">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -137,9 +128,9 @@
           </button>
         </div>
         <button id="btn-bake" class="btn btn-primary btn-sm topbar-order-bake" type="button" data-shortcut="Ctrl+Enter" data-i18n="btn_bake" data-i18n-title="btn_bake_title" title="خبز نهائي بدقة 1.0×">خبز 1.0×</button>
-        <button id="btn-studio-v153" class="btn btn-sm btn-studio-v153 topbar-order-v153" type="button" aria-expanded="false" aria-controls="studio-v153-drawer" title="Studio v1.5.6 — CSG/Look-Round, RTS Maps/Roster, Universal Export">
+        <button id="btn-studio-v153" class="btn btn-sm btn-studio-v153 topbar-order-v153" type="button" hidden aria-hidden="true" aria-expanded="false" aria-controls="studio-v153-drawer" title="VoxelStack Studio v1.7.0">
           <span class="v153-dot" aria-hidden="true"></span>
-          <span>v1.5.6</span>
+          <span>v1.7.0</span>
         </button>
         <div class="topbar-sep topbar-order-sep"></div>
         <div class="topbar-menu-wrap topbar-order-desktop-more" id="desktop-more-wrap">
@@ -153,6 +144,8 @@
       </div>
     </header>
 
+    <!-- ==================== HYBRID DOCKED STUDIO WORKSPACE ROW ==================== -->
+    <div class="studio-main-row" id="studio-main-row">
     <!-- ==================== 3-COLUMN STUDIO WORKSPACE ==================== -->
     <main class="workspace">
       <!-- START SIDEBAR (RIGHT in RTL): Asset Library + Multi-Region 3D Parts -->
@@ -1498,6 +1491,64 @@
       </aside>
     </main>
 
+    <!-- ==================== STUDIO v1.7.0 DOCKED HYBRID WORKSPACE ==================== -->
+    <section id="studio-v153-drawer" class="v153-drawer" role="region" aria-label="VoxelStack Studio v1.7.0 Workspace" hidden>
+      <header class="v153-drawer-head">
+        <div class="v153-drawer-brand">
+          <span class="v153-dot" aria-hidden="true"></span>
+          <span class="v153-drawer-title" data-i18n="ws_drawer_title">VoxelStack Studio v1.7.0</span>
+          <span class="v153-drawer-sub" data-i18n="ws_drawer_sub">CSG / PLY · العالم وTrack B · التصدير الشامل والفحص</span>
+        </div>
+        <div class="seg-group" id="v153-main-tabs" role="tablist" aria-label="VoxelStack Studio v1.7.0 Modules">
+          <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-v153-tab="csg" data-i18n="ws_csg">مسبك CSG / PLY</button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-v153-tab="maps" data-i18n="ws_maps">العالم وTrack B</button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-v153-tab="export" data-i18n="ws_export">التصدير الشامل والفحص</button>
+        </div>
+        <div class="v153-drawer-actions">
+          <button id="btn-v153-split-preview" class="btn btn-sm v153-split-btn" type="button" aria-pressed="false" data-i18n="ws_split_preview" data-i18n-title="ws_split_preview_tip" title="إبقاء منفذ العرض 3D/2D ظاهراً بجانب مساحة العمل">معاينة منقسمة</button>
+          <button id="btn-studio-v153-close" class="btn btn-ghost btn-icon btn-sm" type="button" data-i18n-title="ws_close" aria-label="Return to Asset Studio" title="العودة لاستوديو الأصول">✕</button>
+        </div>
+      </header>
+      <div class="v153-drawer-body">
+        <div id="v153-panel-csg" class="v153-tab-panel"></div>
+        <div id="v153-panel-maps" class="v153-tab-panel" hidden></div>
+        <div id="v153-panel-export" class="v153-tab-panel" hidden></div>
+      </div>
+    </section>
+    </div>
+
+    <!-- ==================== PERSISTENT UNIFIED TELEMETRY BAR (v1.7.0) ==================== -->
+    <footer id="unified-telemetry-bar" class="utb-bar" role="status" aria-live="off" aria-label="Unified Telemetry Bar">
+      <div class="utb-group utb-group-start">
+        <span class="utb-pill">
+          <span class="utb-lbl" data-i18n="utb_dc">السحوبات</span>
+          <strong id="utb-dc" class="utb-val">—</strong>
+        </span>
+        <span class="utb-pill utb-pill-vram">
+          <span class="utb-lbl" data-i18n="utb_vram">VRAM</span>
+          <span class="utb-meter" aria-hidden="true"><span id="utb-vram-bar" class="utb-meter-fill" style="width:0%"></span></span>
+          <strong id="utb-vram" class="utb-val">0 / 262,144 B</strong>
+        </span>
+        <span class="utb-pill">
+          <span class="utb-lbl" data-i18n="utb_shadow_sb">ظلال SB</span>
+          <strong id="utb-shadow-sb" class="utb-val">0 / 16 SB</strong>
+        </span>
+        <span class="utb-pill">
+          <span class="utb-lbl" data-i18n="utb_presenter">العارض</span>
+          <strong id="utb-presenter" class="utb-val">2× · Nearest</strong>
+        </span>
+      </div>
+      <div class="utb-group utb-group-end">
+        <button id="btn-open-cmdk" class="utb-btn" type="button" data-i18n-title="cmdk_open_tip" title="فتح لوحة الأوامر (Ctrl+K)">
+          <span data-i18n="utb_cmdk">لوحة الأوامر</span>
+          <kbd class="utb-kbd">Ctrl+K</kbd>
+        </button>
+        <button id="btn-theme-toggle" class="utb-btn" type="button" aria-pressed="false" data-i18n-title="utb_theme_tip" title="تبديل المظهر (داكن / تباين عالٍ)">
+          <span id="utb-theme-label" data-i18n="utb_theme_dark">داكن</span>
+        </button>
+      </div>
+    </footer>
+
     <!-- Mobile Bottom Sheet Backdrop & Bottom Navigation Dock -->
     <div class="mobile-sheet-backdrop mobile-only" id="mobile-sheet-backdrop"></div>
 
@@ -1991,27 +2042,26 @@
     </div>
   </div>
 
-  <!-- ==================== STUDIO v1.5.6 MODULAR DRAWER ==================== -->
-  <aside id="studio-v153-drawer" class="v153-drawer" role="dialog" aria-label="VoxelStack Studio v1.5.6 Workspace" hidden>
-    <header class="v153-drawer-head">
-      <div class="v153-drawer-brand">
-        <span class="v153-dot" aria-hidden="true"></span>
-        <span class="v153-drawer-title">Studio v1.5.6</span>
-        <span class="v153-drawer-sub">CSG · Look-Round · RTS Maps/Roster · Universal Export</span>
+  <!-- ==================== COMMAND PALETTE DIALOG (v1.7.0) ==================== -->
+  <div class="modal-backdrop cmdk-backdrop" id="command-palette-dialog" role="dialog" aria-modal="true" aria-labelledby="cmdk-dialog-title" hidden>
+    <div class="cmdk-box">
+      <h2 id="cmdk-dialog-title" class="sr-only" data-i18n="cmdk_title">لوحة الأوامر</h2>
+      <div class="cmdk-input-row">
+        <svg class="cmdk-search-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input id="cmdk-input" class="cmdk-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="cmdk-list" autocomplete="off" spellcheck="false" data-i18n-placeholder="cmdk_placeholder" placeholder="ابحث عن مساحة عمل أو أصل أو أمر..." />
+        <button id="cmdk-close" class="cmdk-esc-btn" type="button" aria-label="Close">Esc</button>
       </div>
-      <div class="seg-group" id="v153-main-tabs" role="tablist" aria-label="Studio v1.5.6 Modules">
-        <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-v153-tab="csg">CSG &amp; Look-Round</button>
-        <button class="seg-btn" type="button" role="tab" aria-selected="false" data-v153-tab="maps">Maps &amp; Roster</button>
-        <button class="seg-btn" type="button" role="tab" aria-selected="false" data-v153-tab="export">Universal Export</button>
-      </div>
-      <button id="btn-studio-v153-close" class="btn btn-ghost btn-icon btn-sm" type="button" aria-label="Close Studio v1.5.6">✕</button>
-    </header>
-    <div class="v153-drawer-body">
-      <div id="v153-panel-csg" class="v153-tab-panel"></div>
-      <div id="v153-panel-maps" class="v153-tab-panel" hidden></div>
-      <div id="v153-panel-export" class="v153-tab-panel" hidden></div>
+      <div id="cmdk-list" class="cmdk-list" role="listbox" aria-label="Commands"></div>
+      <footer class="cmdk-footer">
+        <span class="cmdk-hint"><kbd class="utb-kbd">↑↓</kbd> <span data-i18n="cmdk_hint_nav">تنقّل</span></span>
+        <span class="cmdk-hint"><kbd class="utb-kbd">Enter</kbd> <span data-i18n="cmdk_hint_run">تنفيذ</span></span>
+        <span class="cmdk-hint"><kbd class="utb-kbd">Esc</kbd> <span data-i18n="cmdk_hint_close">إغلاق</span></span>
+      </footer>
     </div>
-  </aside>
+  </div>
 
   <!-- Toast Notification Stack -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
