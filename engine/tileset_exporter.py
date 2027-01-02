@@ -1932,6 +1932,7 @@ _CANVAS2D_BUNDLE_SHADERS: tuple[str, ...] = (
     "voxel_terrain_canvas2d.gdshader",
     "sprite_stack.gdshader",
     "sprite_stack_fast.gdshader",
+    "pixel_presenter_2d.gdshader",
 )
 
 

@@ -1,5 +1,6 @@
 // VoxelStack Studio v1.0 — Ground, 1-DC EntityID+Depth Outline, NEAREST Upscale & Dual-Kawase Emissive Bloom
 // Implements Gates 3.3, 3.4 & 4.3 of the frozen contract (v1.0-rc2).
+// Clean-Room MIT presenter composite pattern inspired by sp00nznet/tiberiansun-recomp (MIT).
 
 // @STAGE: FULLSCREEN_VERT
 #version 300 es
@@ -223,21 +224,93 @@ uniform int uInspectMode; // 0=final, 1=shadow_rg, 2=depth, 3=entity_id
 uniform int uViewMode;
 uniform float uWipeOffset;
 uniform vec2 uArtSize;
+uniform int uPresenterMode; // 0=nearest, 1=sharp_bilinear, 2=integer, 3=crt_subtle
+uniform vec2 uDisplaySize;
+uniform float uCrtStrength;
 
 void main() {
+    if (uPresenterMode == 0) {
+        if (uInspectMode == 1) {
+            vec2 sm = texture(uShadowMask, vUv).rg;
+            oColor = vec4(sm.r, sm.g, 0.0, 1.0);
+            return;
+        }
+        if (uInspectMode == 2) {
+            float d = texture(uDepthTex, vUv).r;
+            oColor = vec4(vec3(1.0 - d), 1.0);
+            return;
+        }
+        if (uInspectMode == 3) {
+            ivec2 sz = textureSize(uEntityIdTex, 0);
+            ivec2 px = clamp(ivec2(vUv * vec2(sz)), ivec2(0), sz - ivec2(1));
+            uint eid = texelFetch(uEntityIdTex, px, 0).r;
+            if (eid == 0u) { oColor = vec4(0.06, 0.07, 0.09, 1.0); return; }
+            if (eid == 255u) { oColor = vec4(0.18, 0.91, 0.42, 1.0); return; }
+            float h = fract(float(eid) * 0.6180339887);
+            vec3 col = clamp(abs(fract(h + vec3(0.0, 2.0/3.0, 1.0/3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+            oColor = vec4(col * 0.85 + 0.15, 1.0);
+            return;
+        }
+
+        vec3 art = texture(uArtColorTex, vUv).rgb;
+        float effBloom = (uViewMode == 2 || uViewMode == 3) ? 0.0 : uBloomStrength;
+        if (uViewMode == 4) {
+            vec2 safeArt = max(vec2(1.0), uArtSize);
+            vec2 artPx = floor(vUv * safeArt);
+            vec2 artUv = (artPx + 0.5) / safeArt;
+            float diag = fract(artUv.x * 0.75 + (1.0 - artUv.y) * 0.25 + uWipeOffset);
+            if (diag >= 0.50) {
+                effBloom = 0.0;
+            }
+            vec2 artUvNextX = (artPx + vec2(1.5, 0.5)) / safeArt;
+            vec2 artUvNextY = (artPx + vec2(0.5, 1.5)) / safeArt;
+            float dX = fract(artUvNextX.x * 0.75 + (1.0 - artUvNextX.y) * 0.25 + uWipeOffset);
+            float dY = fract(artUvNextY.x * 0.75 + (1.0 - artUvNextY.y) * 0.25 + uWipeOffset);
+            int b0 = int(floor(diag * 4.0));
+            int bX = int(floor(dX * 4.0));
+            int bY = int(floor(dY * 4.0));
+            if (b0 != bX || b0 != bY) {
+                oColor = vec4(0.95, 0.97, 1.0, 1.0);
+                return;
+            }
+        }
+        vec3 bloom = texture(uBloomTex, vUv).rgb * effBloom;
+        oColor = vec4(clamp(art + bloom, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    vec2 safeArt = max(vec2(1.0), uArtSize);
+    vec2 safeDisp = max(vec2(1.0), uDisplaySize);
+    vec2 dispTop = vec2(gl_FragCoord.x, safeDisp.y - gl_FragCoord.y);
+    vec2 scaleXY = safeDisp / safeArt;
+    float fitS = min(scaleXY.x, scaleXY.y);
+    float s = fitS;
+    if (uPresenterMode == 2) {
+        float sInt = floor(fitS);
+        s = (sInt >= 1.0) ? sInt : fitS;
+    }
+    vec2 rectSz = max(vec2(1.0), floor(safeArt * s + vec2(0.5)));
+    vec2 rectPos = floor((safeDisp - rectSz) * 0.5);
+    vec2 uvTop = (dispTop - rectPos) / rectSz;
+    if (uvTop.x < 0.0 || uvTop.x > 1.0 || uvTop.y < 0.0 || uvTop.y > 1.0) {
+        oColor = vec4(0.03, 0.04, 0.055, 1.0);
+        return;
+    }
+
+    vec2 glUv = vec2(uvTop.x, 1.0 - uvTop.y);
     if (uInspectMode == 1) {
-        vec2 sm = texture(uShadowMask, vUv).rg;
+        vec2 sm = texture(uShadowMask, glUv).rg;
         oColor = vec4(sm.r, sm.g, 0.0, 1.0);
         return;
     }
     if (uInspectMode == 2) {
-        float d = texture(uDepthTex, vUv).r;
+        float d = texture(uDepthTex, glUv).r;
         oColor = vec4(vec3(1.0 - d), 1.0);
         return;
     }
     if (uInspectMode == 3) {
         ivec2 sz = textureSize(uEntityIdTex, 0);
-        ivec2 px = clamp(ivec2(vUv * vec2(sz)), ivec2(0), sz - ivec2(1));
+        ivec2 px = clamp(ivec2(glUv * vec2(sz)), ivec2(0), sz - ivec2(1));
         uint eid = texelFetch(uEntityIdTex, px, 0).r;
         if (eid == 0u) { oColor = vec4(0.06, 0.07, 0.09, 1.0); return; }
         if (eid == 255u) { oColor = vec4(0.18, 0.91, 0.42, 1.0); return; }
@@ -247,11 +320,25 @@ void main() {
         return;
     }
 
-    vec3 art = texture(uArtColorTex, vUv).rgb;
+    ivec2 artSz = max(textureSize(uArtColorTex, 0), ivec2(1, 1));
+    vec2 texel = glUv * vec2(artSz);
+    vec2 p = texel - vec2(0.5);
+    vec2 p0 = floor(p);
+    vec2 f = p - p0;
+    vec2 fw = clamp(vec2(artSz) / max(rectSz, vec2(1.0)), vec2(1e-5), vec2(1.0));
+    vec2 w = clamp((f - vec2(0.5)) / fw + vec2(0.5), vec2(0.0), vec2(1.0));
+    ivec2 maxI = artSz - ivec2(1);
+    ivec2 i0 = clamp(ivec2(p0), ivec2(0), maxI);
+    ivec2 i1 = clamp(ivec2(p0) + ivec2(1), ivec2(0), maxI);
+    vec3 c00 = texelFetch(uArtColorTex, ivec2(i0.x, i0.y), 0).rgb;
+    vec3 c10 = texelFetch(uArtColorTex, ivec2(i1.x, i0.y), 0).rgb;
+    vec3 c01 = texelFetch(uArtColorTex, ivec2(i0.x, i1.y), 0).rgb;
+    vec3 c11 = texelFetch(uArtColorTex, ivec2(i1.x, i1.y), 0).rgb;
+    vec3 art = mix(mix(c00, c10, w.x), mix(c01, c11, w.x), w.y);
+
     float effBloom = (uViewMode == 2 || uViewMode == 3) ? 0.0 : uBloomStrength;
     if (uViewMode == 4) {
-        vec2 safeArt = max(vec2(1.0), uArtSize);
-        vec2 artPx = floor(vUv * safeArt);
+        vec2 artPx = floor(glUv * safeArt);
         vec2 artUv = (artPx + 0.5) / safeArt;
         float diag = fract(artUv.x * 0.75 + (1.0 - artUv.y) * 0.25 + uWipeOffset);
         if (diag >= 0.50) {
@@ -269,6 +356,24 @@ void main() {
             return;
         }
     }
-    vec3 bloom = texture(uBloomTex, vUv).rgb * effBloom;
-    oColor = vec4(clamp(art + bloom, 0.0, 1.0), 1.0);
+    vec3 bloom = texture(uBloomTex, glUv).rgb * effBloom;
+    vec3 outCol = clamp(art + bloom, 0.0, 1.0);
+    if (uPresenterMode == 3) {
+        float scaleY = rectSz.y / max(safeArt.y, 1.0);
+        float scanFade = smoothstep(1.0, 2.0, scaleY);
+        float scanWave = 0.5 - 0.5 * cos((uvTop.y * safeArt.y) * 6.28318530718);
+        float scanMul = 1.0 - clamp(uCrtStrength, 0.0, 0.5) * scanFade * scanWave;
+        float ms = 0.07;
+        float pxCol = mod(floor(dispTop.x), 3.0);
+        vec3 mask = vec3(1.0 - ms, 1.0 - ms, 1.0 + ms * 0.5);
+        if (pxCol < 0.5) {
+            mask = vec3(1.0 + ms * 0.5, 1.0 - ms, 1.0 - ms);
+        } else if (pxCol < 1.5) {
+            mask = vec3(1.0 - ms, 1.0 + ms * 0.5, 1.0 - ms);
+        }
+        vec2 vOff = (uvTop - vec2(0.5)) * 2.0;
+        float vig = 1.0 - 0.12 * clamp(dot(vOff, vOff) * 0.5, 0.0, 1.0);
+        outCol = clamp(outCol * scanMul * mask * vig, 0.0, 1.0);
+    }
+    oColor = vec4(outCol, 1.0);
 }

@@ -971,6 +971,7 @@ def _run_install_sdk(argv: list[str]) -> int:
         "sprite_stack.gdshader",
         "sprite_stack_fast.gdshader",
         "voxel_terrain_canvas2d.gdshader",
+        "pixel_presenter_2d.gdshader",
     )
     if any((path_a_src_dir / fname).is_file() for fname in path_a_files):
         path_a_dst_dir.mkdir(parents=True, exist_ok=True)
@@ -1897,6 +1898,11 @@ def _build_export_spritesheet_parser() -> argparse.ArgumentParser:
     p.add_argument("--cell-size", type=int, default=64, help="Square frame cell size in px for vsvfx/1 VFX spritesheets (default: 64)")
     p.add_argument("--frames", type=int, default=0, help="Explicit frame count override for vsvfx/1 VFX spritesheets (0 = auto from fps)")
     p.add_argument(
+        "--hd-subpixel-2x",
+        action="store_true",
+        help="Bake true 2x HD spritesheet using symmetric 4-pass quarter-pixel 3D DDA (not supported for vsvfx/1 JSON)",
+    )
+    p.add_argument(
         "--aseprite-json",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1918,6 +1924,9 @@ def _run_export_spritesheet(argv: list[str]) -> int:
     t0 = time.perf_counter()
     try:
         if vp.suffix.lower() == ".json":
+            if bool(args.hd_subpixel_2x):
+                print("[error] --hd-subpixel-2x is only supported for .vsvox inputs, not vsvfx/1 JSON specs.", file=sys.stderr)
+                return 1
             from engine import vfx_tree as engine_vfx
 
             spec = json.loads(vp.read_text(encoding="utf-8"))
@@ -1955,6 +1964,7 @@ def _run_export_spritesheet(argv: list[str]) -> int:
             godot_res_dir=str(args.godot_res_dir or ""),
             asset_id=args.asset_id,
             emit_aseprite_json=bool(args.aseprite_json),
+            hd_subpixel_2x=bool(args.hd_subpixel_2x),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-spritesheet failed for '{vp.name}': {exc}", file=sys.stderr)
@@ -1976,6 +1986,11 @@ def _build_export_path_a_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
     p.add_argument("--scale", type=float, default=1.0, help="Horizontal export scale (default: 1.0)")
     p.add_argument("--scale2x-sizes", type=str, default=None, help="Optional comma-separated crisp Scale2x (EPX) variant sizes, e.g. '1.5,2'")
+    p.add_argument(
+        "--hd-subpixel-2x",
+        action="store_true",
+        help="Emit symmetric 4-pass 3D-normal + z±1-guided @2x HD Path-A variant (always includes 2x)",
+    )
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
     p.add_argument("--no-dedup", action="store_true", help="Disable 4-map composite slice deduplication (z_remap_lut)")
     return p
@@ -2002,6 +2017,7 @@ def _run_export_path_a(argv: list[str]) -> int:
             asset_id=args.asset_id,
             dedup_slices=(not bool(args.no_dedup)),
             scale2x_sizes=scale2x_list,
+            hd_subpixel_2x=bool(args.hd_subpixel_2x),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-path-a failed for '{vp.name}': {exc}", file=sys.stderr)
@@ -2850,6 +2866,12 @@ def _build_export_single_html_parser() -> argparse.ArgumentParser:
         default="final",
         help="Initial view mode for standalone HTML viewer (default: final)",
     )
+    p.add_argument(
+        "--presenter",
+        choices=["nearest", "sharp_bilinear", "integer", "crt_subtle"],
+        default="nearest",
+        help="Pixel presenter scaling mode for standalone HTML viewer (default: nearest)",
+    )
     return p
 
 
@@ -2874,6 +2896,7 @@ def _run_export_single_html(argv: list[str]) -> int:
             mode=str(args.mode),
             turntable_steps=int(args.steps),
             view_mode=str(args.view_mode),
+            presenter=str(args.presenter),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-single-html failed for '{vp.name}': {exc}", file=sys.stderr)

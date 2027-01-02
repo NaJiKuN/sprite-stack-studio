@@ -77,6 +77,23 @@ var _batch: Node2D = null
 var _camera_rig: Camera2D = null
 var _hud: CanvasLayer = null
 
+const PRESENTER_MODES: Dictionary = {
+	"nearest": 0,
+	"sharp_bilinear": 1,
+	"integer": 2,
+	"crt_subtle": 3,
+}
+
+var _presenter_mode: int = 0
+var _presenter_src_size: Vector2i = Vector2i(640, 360)
+var _presenter_saved_pixel_scale: float = 2.0
+var _presenter_viewport: SubViewport = null
+var _presenter_mirror_cam: Camera2D = null
+var _presenter_layer: CanvasLayer = null
+var _presenter_rect: TextureRect = null
+var _presenter_material: ShaderMaterial = null
+var _presenter_shader: Shader = null
+
 var _current_map_name: String = DEFAULT_MAP_NAME
 var _fow_enabled: bool = true
 var _xray_enabled: bool = true
@@ -219,6 +236,7 @@ func _exit_tree() -> void:
 		if _batch.has_method("clear_swarm_batch"):
 			_batch.call("clear_swarm_batch")
 	_selected_ids.clear()
+	_teardown_presenter_nodes(false, false)
 
 
 func _process(delta: float) -> void:
@@ -230,8 +248,295 @@ func _process(delta: float) -> void:
 func _on_camera_changed(_center_vs: Vector2, _yaw_deg: float, _pitch_deg: float, _pixel_scale: float) -> void:
 	if not _initialized:
 		return
+	if _presenter_viewport != null and is_instance_valid(_presenter_viewport):
+		_sync_presenter_mirror_camera()
+		_update_presenter_uniforms()
 	_sync_scene()
 	_update_hud_status()
+
+
+static func resolve_presenter_mode(mode_name_or_int: Variant) -> int:
+	if mode_name_or_int is int:
+		var m: int = int(mode_name_or_int)
+		return m if (m >= 0 and m <= 3) else 0
+	if mode_name_or_int is float:
+		var mf: int = int(floor(float(mode_name_or_int) + 0.5))
+		return mf if (mf >= 0 and mf <= 3) else 0
+	var s: String = str(mode_name_or_int).strip_edges().to_lower().replace("-", "_")
+	return int(PRESENTER_MODES.get(s, 0))
+
+
+static func compute_present_rect(src_size: Vector2, disp_size: Vector2, mode: int) -> Rect2:
+	return _CameraRigScript.compute_present_rect(src_size, disp_size, mode)
+
+
+static func screen_to_game_px(screen_xy: Vector2, src_size: Vector2, disp_size: Vector2, mode: int) -> Dictionary:
+	return _CameraRigScript.screen_to_game_px(screen_xy, src_size, disp_size, mode)
+
+
+static func game_to_screen_px(game_px: Vector2, src_size: Vector2, disp_size: Vector2, mode: int) -> Vector2:
+	return _CameraRigScript.game_to_screen_px(game_px, src_size, disp_size, mode)
+
+
+func get_presenter_mode() -> int:
+	return _presenter_mode
+
+
+func get_presenter_src_size() -> Vector2i:
+	return _presenter_src_size
+
+
+func _get_presenter_disp_size() -> Vector2:
+	if is_inside_tree() and get_viewport() != null:
+		var vs: Vector2 = get_viewport().get_visible_rect().size
+		if vs.x > 0.0 and vs.y > 0.0:
+			return vs
+	return Vector2(1280.0, 720.0)
+
+
+func _update_presenter_uniforms() -> void:
+	if _presenter_material == null:
+		return
+	var disp_sz: Vector2 = _get_presenter_disp_size()
+	_presenter_material.set_shader_parameter("presenter_mode", _presenter_mode)
+	_presenter_material.set_shader_parameter("src_size_px", Vector2(_presenter_src_size))
+	_presenter_material.set_shader_parameter("dst_size_px", disp_sz)
+
+
+func _sync_presenter_mirror_camera() -> void:
+	if _presenter_mirror_cam == null or not is_instance_valid(_presenter_mirror_cam):
+		return
+	if _camera_rig != null and is_instance_valid(_camera_rig):
+		_presenter_mirror_cam.position = _camera_rig.position
+		_presenter_mirror_cam.offset = _camera_rig.offset
+		_presenter_mirror_cam.zoom = _camera_rig.zoom
+	_presenter_mirror_cam.enabled = true
+	if _presenter_mirror_cam.is_inside_tree():
+		_presenter_mirror_cam.make_current()
+
+
+func _snapshot_terrain_dynamic_state() -> Dictionary:
+	var snap: Dictionary = {"wakes": [], "rotors": [], "blasts": [], "air_time": 0.0}
+	if _terrain == null or not is_instance_valid(_terrain):
+		return snap
+	var wakes_v: Variant = _terrain.get("_wake_sources")
+	if wakes_v is Dictionary:
+		var wakes_d: Dictionary = wakes_v as Dictionary
+		for wk in wakes_d.keys():
+			var entry_v: Variant = wakes_d[wk]
+			if entry_v is Dictionary:
+				snap["wakes"].append((entry_v as Dictionary).duplicate(true))
+	var rotors_v: Variant = _terrain.get("_rotor_sources")
+	if rotors_v is Dictionary:
+		var rotors_d: Dictionary = rotors_v as Dictionary
+		for rk in rotors_d.keys():
+			var r_entry: Variant = rotors_d[rk]
+			if r_entry is Dictionary:
+				snap["rotors"].append((r_entry as Dictionary).duplicate(true))
+	var blasts_v: Variant = _terrain.get("_blast_waves")
+	if blasts_v is Array:
+		for bv in (blasts_v as Array):
+			if bv is Dictionary:
+				snap["blasts"].append((bv as Dictionary).duplicate(true))
+	var at_v: Variant = _terrain.get("_air_time_sec")
+	if at_v != null:
+		snap["air_time"] = float(at_v)
+	return snap
+
+
+func _restore_terrain_dynamic_state(snap: Dictionary) -> void:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return
+	if _terrain.has_method("register_water_wake_source"):
+		for wv in (snap.get("wakes", []) as Array):
+			if wv is Dictionary:
+				var wd: Dictionary = wv as Dictionary
+				_terrain.call(
+					"register_water_wake_source",
+					str(wd.get("id", "")),
+					wd.get("world_xy", Vector2.ZERO) as Vector2,
+					wd.get("dir_xy", Vector2.RIGHT) as Vector2,
+					float(wd.get("speed", 0.0)),
+					float(wd.get("half_len", 8.0)),
+					float(wd.get("half_w", 4.0)),
+					bool(wd.get("reserved", false))
+				)
+	if _terrain.has_method("register_rotor_downwash_source"):
+		for rv in (snap.get("rotors", []) as Array):
+			if rv is Dictionary:
+				var rd: Dictionary = rv as Dictionary
+				_terrain.call(
+					"register_rotor_downwash_source",
+					str(rd.get("id", "")),
+					rd.get("world_xy", Vector2.ZERO) as Vector2,
+					float(rd.get("alt_vox", 0.0)),
+					float(rd.get("strength", 0.0)),
+					float(rd.get("radius_vox", 42.0)),
+					float(rd.get("ge_height_vox", 28.0)),
+					float(rd.get("flutter_amp", 0.22))
+				)
+	var blasts_snap: Array = snap.get("blasts", []) as Array
+	if not blasts_snap.is_empty():
+		var restored_blasts: Array[Dictionary] = []
+		for bv in blasts_snap:
+			if bv is Dictionary:
+				restored_blasts.append((bv as Dictionary).duplicate(true))
+		_terrain.set("_blast_waves", restored_blasts)
+	_terrain.set("_air_time_sec", float(snap.get("air_time", 0.0)))
+	if _terrain.has_method("step_air_field"):
+		_terrain.call("step_air_field", 0.0)
+
+
+func _reparent_scene_nodes(new_parent: Node, restore_dynamic: bool = true) -> void:
+	if new_parent == null or not is_instance_valid(new_parent):
+		return
+	var snap: Dictionary = _snapshot_terrain_dynamic_state() if restore_dynamic else {}
+	if _terrain != null and is_instance_valid(_terrain):
+		var tp: Node = _terrain.get_parent()
+		if tp != new_parent:
+			if tp != null:
+				tp.remove_child(_terrain)
+			new_parent.add_child(_terrain)
+	if _batch != null and is_instance_valid(_batch):
+		var bp: Node = _batch.get_parent()
+		if bp != new_parent:
+			if bp != null:
+				bp.remove_child(_batch)
+			new_parent.add_child(_batch)
+	if restore_dynamic:
+		_register_tree_swarm()
+		_restore_terrain_dynamic_state(snap)
+
+
+func _teardown_presenter_nodes(reparent_to_self: bool, restore_dynamic: bool = true) -> void:
+	var had_vp: bool = (_presenter_viewport != null and is_instance_valid(_presenter_viewport))
+	if reparent_to_self and had_vp:
+		_reparent_scene_nodes(self, restore_dynamic)
+	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("set_presenter_context"):
+		_camera_rig.call("set_presenter_context", 0, Vector2.ZERO, null, null)
+	if _presenter_rect != null and is_instance_valid(_presenter_rect):
+		var rp: Node = _presenter_rect.get_parent()
+		if rp != null:
+			rp.remove_child(_presenter_rect)
+		_presenter_rect.free()
+	_presenter_rect = null
+	if _presenter_layer != null and is_instance_valid(_presenter_layer):
+		var lp: Node = _presenter_layer.get_parent()
+		if lp != null:
+			lp.remove_child(_presenter_layer)
+		_presenter_layer.free()
+	_presenter_layer = null
+	if _presenter_mirror_cam != null and is_instance_valid(_presenter_mirror_cam):
+		var cp: Node = _presenter_mirror_cam.get_parent()
+		if cp != null:
+			cp.remove_child(_presenter_mirror_cam)
+		_presenter_mirror_cam.free()
+	_presenter_mirror_cam = null
+	if _presenter_viewport != null and is_instance_valid(_presenter_viewport):
+		var vp_p: Node = _presenter_viewport.get_parent()
+		if vp_p != null:
+			vp_p.remove_child(_presenter_viewport)
+		_presenter_viewport.free()
+	_presenter_viewport = null
+	_presenter_material = null
+	_presenter_shader = null
+	if reparent_to_self:
+		if had_vp and _terrain != null and is_instance_valid(_terrain):
+			_terrain.set("pixel_scale", _presenter_saved_pixel_scale)
+		if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.is_inside_tree():
+			_camera_rig.enabled = true
+			_camera_rig.make_current()
+	elif had_vp:
+		if _terrain != null and not is_instance_valid(_terrain):
+			_terrain = null
+		if _batch != null and not is_instance_valid(_batch):
+			_batch = null
+
+
+func set_presenter_mode(mode_name_or_int: Variant, src_size: Vector2i = Vector2i.ZERO) -> int:
+	var mode: int = resolve_presenter_mode(mode_name_or_int)
+	if mode == 0:
+		_presenter_mode = 0
+		_teardown_presenter_nodes(true)
+		if _initialized:
+			_sync_scene()
+			_update_hud_status()
+		return 0
+
+	var disp_sz: Vector2 = _get_presenter_disp_size()
+	var eff_src: Vector2i = src_size
+	if eff_src.x <= 0 or eff_src.y <= 0:
+		var ps: int = maxi(1, int(floor(float(_camera_rig.get("pixel_scale")) + 0.5))) if _camera_rig != null else 2
+		eff_src = Vector2i(maxi(1, int(floor(disp_sz.x / float(ps)))), maxi(1, int(floor(disp_sz.y / float(ps)))))
+	_presenter_src_size = eff_src
+	_presenter_mode = mode
+
+	if _presenter_viewport == null or not is_instance_valid(_presenter_viewport):
+		if _terrain != null and is_instance_valid(_terrain):
+			_presenter_saved_pixel_scale = float(_terrain.get("pixel_scale"))
+		if _presenter_shader == null:
+			var shader_path: String = _sdk_2d_dir.path_join("pixel_presenter_2d.gdshader")
+			_presenter_shader = load(shader_path) as Shader
+			if _presenter_shader == null:
+				push_error("[Game2DController] Failed to load pixel_presenter_2d.gdshader from: %s" % shader_path)
+				_presenter_mode = 0
+				return 0
+
+		_presenter_viewport = SubViewport.new()
+		_presenter_viewport.name = "PresenterSubViewport2D"
+		_presenter_viewport.size = _presenter_src_size
+		_presenter_viewport.disable_3d = true
+		_presenter_viewport.transparent_bg = false
+		_presenter_viewport.handle_input_locally = false
+		_presenter_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+		add_child(_presenter_viewport)
+
+		_presenter_mirror_cam = Camera2D.new()
+		_presenter_mirror_cam.name = "PresenterMirrorCamera2D"
+		_presenter_mirror_cam.enabled = true
+		_presenter_viewport.add_child(_presenter_mirror_cam)
+
+		_presenter_material = ShaderMaterial.new()
+		_presenter_material.shader = _presenter_shader
+
+		_presenter_layer = CanvasLayer.new()
+		_presenter_layer.name = "PresenterCanvasLayer2D"
+		_presenter_layer.layer = 5
+		add_child(_presenter_layer)
+
+		_presenter_rect = TextureRect.new()
+		_presenter_rect.name = "PresenterTextureRect2D"
+		_presenter_rect.texture = _presenter_viewport.get_texture()
+		_presenter_rect.material = _presenter_material
+		_presenter_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_presenter_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		_presenter_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		_presenter_rect.stretch_mode = TextureRect.STRETCH_SCALE
+		_presenter_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_presenter_layer.add_child(_presenter_rect)
+
+		_reparent_scene_nodes(_presenter_viewport)
+		if _terrain != null and is_instance_valid(_terrain):
+			_terrain.set("pixel_scale", 1.0)
+	else:
+		_presenter_viewport.size = _presenter_src_size
+		if _terrain != null and is_instance_valid(_terrain):
+			_terrain.set("pixel_scale", 1.0)
+
+	_sync_presenter_mirror_camera()
+	_update_presenter_uniforms()
+	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("set_presenter_context"):
+		_camera_rig.call("set_presenter_context", _presenter_mode, Vector2(_presenter_src_size), _presenter_viewport, _presenter_mirror_cam)
+	if _initialized:
+		_sync_scene()
+		_update_hud_status()
+	return _presenter_mode
+
+
+func pick_world_pos(screen_pos: Vector2) -> Vector3:
+	if _camera_rig == null or not is_instance_valid(_camera_rig):
+		return Vector3.ZERO
+	return _camera_rig.call("pick_world_pos", screen_pos) as Vector3
 
 
 func _on_hud_map_selected(map_name: String) -> void:
@@ -605,12 +910,11 @@ func _spawn_initial_units() -> void:
 		_selected_ids = [str(_units[0]["id"])]
 
 
-func _spawn_trees() -> void:
-	_trees.clear()
-	if _batch == null or not _batch.has_method("register_swarm_asset"):
-		return
+func _register_tree_swarm() -> bool:
+	if _batch == null or not is_instance_valid(_batch) or not _batch.has_method("register_swarm_asset"):
+		return false
 	var pine_manifest: String = _resolve_asset_manifest("pine_tree")
-	var cam_ps: float = float(_camera_rig.get("pixel_scale")) if _camera_rig != null else 2.0
+	var cam_ps: float = 1.0 if (_presenter_viewport != null and is_instance_valid(_presenter_viewport)) else (float(_camera_rig.get("pixel_scale")) if _camera_rig != null else 2.0)
 	var cam_yaw: float = float(_camera_rig.get("orbit_deg")) if _camera_rig != null else 0.0
 	var cam_pitch: float = float(_camera_rig.get("pitch_deg")) if _camera_rig != null else 42.8
 	var sun_az: float = float(_terrain.get("sun_az_deg")) if _terrain != null else 315.0
@@ -628,6 +932,13 @@ func _spawn_trees() -> void:
 	}))
 	if err != OK:
 		push_error("[Game2DController] Failed to register pine_tree swarm (err=%d)" % err)
+		return false
+	return true
+
+
+func _spawn_trees() -> void:
+	_trees.clear()
+	if not _register_tree_swarm():
 		return
 
 	var placed_xy: Array[Vector2] = []
@@ -742,6 +1053,10 @@ func _push_transient_lights() -> void:
 func _sync_scene() -> void:
 	if _terrain == null or _batch == null:
 		return
+	if _presenter_viewport != null and is_instance_valid(_presenter_viewport):
+		_terrain.set("pixel_scale", 1.0)
+		_sync_presenter_mirror_camera()
+		_update_presenter_uniforms()
 	var unit_specs: Array[Dictionary] = []
 	for u in _units:
 		var uxy: Vector2 = u["world_xy"] as Vector2
@@ -1064,6 +1379,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if event is InputEventMouseMotion:
 		var mm: InputEventMouseMotion = event as InputEventMouseMotion
+		if _presenter_mode != 0 and _presenter_viewport != null and is_instance_valid(_presenter_viewport):
+			var mapped_m: Dictionary = screen_to_game_px(mm.position, Vector2(_presenter_src_size), _get_presenter_disp_size(), _presenter_mode)
+			if not bool(mapped_m.get("in_bounds", false)):
+				return
 		var wp: Vector3 = _camera_rig.call("pick_world_pos", mm.position) as Vector3
 		_last_cursor_world_xy = Vector2(wp.x, wp.y)
 		_has_cursor_world = true
@@ -1071,6 +1390,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		var mb: InputEventMouseButton = event as InputEventMouseButton
 		if not mb.pressed:
 			return
+		if _presenter_mode != 0 and _presenter_viewport != null and is_instance_valid(_presenter_viewport):
+			var mapped_b: Dictionary = screen_to_game_px(mb.position, Vector2(_presenter_src_size), _get_presenter_disp_size(), _presenter_mode)
+			if not bool(mapped_b.get("in_bounds", false)):
+				return
 		var wp: Vector3 = _camera_rig.call("pick_world_pos", mb.position) as Vector3
 		var wxy := Vector2(wp.x, wp.y)
 		_last_cursor_world_xy = wxy
