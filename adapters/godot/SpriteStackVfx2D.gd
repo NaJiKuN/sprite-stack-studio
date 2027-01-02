@@ -3339,3 +3339,100 @@ static func create_instance(
 	ground_origin_local_px: Vector2 = Vector2.ZERO,
 ) -> RefCounted:
 	return VfxInstance.new(compiled, origin_local_px, yaw_rad, ground_origin_local_px)
+
+
+# ---- v1.7.0 C2: Opt-in Tactical Wave Bridge (`vswave/1` — distinct from `vsvfx/1`) ----
+
+static func build_sonic_wave_spec(
+	origin_xy: Vector2,
+	dir_xy: Vector2,
+	speed_vox_s: float = 140.0,
+	max_range_vox: float = 180.0,
+	half_width_vox: float = 14.0,
+	refract_amp_vox: float = 5.0,
+	color: Color = Color(0.55, 0.92, 1.0),
+) -> Dictionary:
+	var d_safe: Vector2 = dir_xy
+	if not is_finite(d_safe.x) or not is_finite(d_safe.y) or d_safe.length_squared() <= 1e-8:
+		d_safe = Vector2(1.0, 0.0)
+	else:
+		d_safe = d_safe.normalized()
+	return {
+		"schema": "vswave/1",
+		"kind": "sonic_refract",
+		"origin_xy": origin_xy,
+		"dir_xy": d_safe,
+		"speed_vox_s": maxf(1.0, speed_vox_s if is_finite(speed_vox_s) else 140.0),
+		"max_range_vox": maxf(1.0, max_range_vox if is_finite(max_range_vox) else 180.0),
+		"half_width_vox": maxf(2.0, half_width_vox if is_finite(half_width_vox) else 14.0),
+		"refract_amp_vox": maxf(0.0, refract_amp_vox if is_finite(refract_amp_vox) else 5.0),
+		"color": color,
+	}
+
+
+static func build_laser_beam_spec(
+	p0_xy: Vector2,
+	p1_xy: Vector2,
+	duration_s: float = 0.35,
+	core_w: float = 1.8,
+	halo_w: float = 5.5,
+	color: Color = Color(1.0, 0.22, 0.18),
+) -> Dictionary:
+	var eff_core: float = maxf(0.25, core_w if is_finite(core_w) else 1.8)
+	var eff_halo: float = maxf(eff_core + 0.5, halo_w if is_finite(halo_w) else 5.5)
+	return {
+		"schema": "vswave/1",
+		"kind": "laser_beam",
+		"p0_xy": p0_xy,
+		"p1_xy": p1_xy,
+		"duration_s": maxf(0.01, duration_s if is_finite(duration_s) else 0.35),
+		"core_w": eff_core,
+		"halo_w": eff_halo,
+		"color": color,
+	}
+
+
+static func spawn_tactical_wave_on_terrain(terrain: Node2D, wave_spec: Dictionary) -> String:
+	if terrain == null or not is_instance_valid(terrain):
+		return ""
+	if str(wave_spec.get("schema", "")) != "vswave/1":
+		return ""
+	var kind: String = str(wave_spec.get("kind", ""))
+	if kind == "sonic_refract":
+		if not terrain.has_method("trigger_sonic_wave"):
+			return ""
+		var orig_v: Variant = wave_spec.get("origin_xy", Vector2.ZERO)
+		var dir_v: Variant = wave_spec.get("dir_xy", Vector2(1.0, 0.0))
+		if not (orig_v is Vector2) or not (dir_v is Vector2):
+			return ""
+		var col_v: Variant = wave_spec.get("color", Color(0.55, 0.92, 1.0))
+		var col: Color = (col_v as Color) if col_v is Color else Color(0.55, 0.92, 1.0)
+		return str(terrain.call(
+			"trigger_sonic_wave",
+			orig_v as Vector2,
+			dir_v as Vector2,
+			float(wave_spec.get("speed_vox_s", 140.0)),
+			float(wave_spec.get("max_range_vox", 180.0)),
+			float(wave_spec.get("half_width_vox", 14.0)),
+			float(wave_spec.get("refract_amp_vox", 5.0)),
+			col
+		))
+	elif kind == "laser_beam":
+		if not terrain.has_method("trigger_laser_beam"):
+			return ""
+		var p0_v: Variant = wave_spec.get("p0_xy", Vector2.ZERO)
+		var p1_v: Variant = wave_spec.get("p1_xy", Vector2.ZERO)
+		if not (p0_v is Vector2) or not (p1_v is Vector2):
+			return ""
+		var col_v: Variant = wave_spec.get("color", Color(1.0, 0.22, 0.18))
+		var col: Color = (col_v as Color) if col_v is Color else Color(1.0, 0.22, 0.18)
+		return str(terrain.call(
+			"trigger_laser_beam",
+			p0_v as Vector2,
+			p1_v as Vector2,
+			float(wave_spec.get("duration_s", 0.35)),
+			float(wave_spec.get("core_w", 1.8)),
+			float(wave_spec.get("halo_w", 5.5)),
+			col
+		))
+	return ""

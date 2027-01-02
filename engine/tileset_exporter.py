@@ -1912,6 +1912,11 @@ VST2D_MAX_WORLD_XY = 8192.0
 VST2D_MAX_WORLD_Z = 512.0
 VST2D_MAX_LIGHT_RADIUS = 512.0
 VST2D_MAX_LIGHT_INTENSITY = 4.0
+VST2D_MAX_SEARCHLIGHTS = 4
+VST2D_MAX_SEARCHLIGHT_RANGE = 512.0
+VST2D_MAX_SEARCHLIGHT_INTENSITY = 4.0
+VST2D_MAX_SEARCHLIGHT_ORBIT = 512.0
+VST2D_MAX_VPL_LIGHT_STEPS = 32
 VST2D_MAX_RING_RADIUS = 512.0
 VST2D_MAX_RING_WIDTH = 32.0
 
@@ -2080,6 +2085,171 @@ def validate_vst2d_point_lights(raw_lights: Any) -> list[dict[str, Any]]:
             else 1.0
         )
         out.append({"pos_vs": pos, "radius_vox": rad, "color": col, "intensity": inten})
+    return out
+
+
+VST2D_SEARCHLIGHT_KEYS: frozenset[str] = frozenset({
+    "id",
+    "origin_vox",
+    "target_xy",
+    "cone_rad",
+    "range_vox",
+    "color",
+    "intensity",
+    "behavior_mode",
+    "sweep_amp_rad",
+    "sweep_speed",
+    "orbit_radius_vox",
+    "phase",
+})
+
+
+def validate_vst2d_searchlights(raw_lights: Any) -> list[dict[str, Any]]:
+    """Validate optional `vst2d/1` `searchlights` array (strict JSON parity with VoxelTerrainCanvas2D.gd)."""
+    if not isinstance(raw_lights, list):
+        raise ValueError("state['searchlights'] must be a list")
+    if len(raw_lights) > VST2D_MAX_SEARCHLIGHTS:
+        raise ValueError(f"state['searchlights'] exceeds max count ({VST2D_MAX_SEARCHLIGHTS})")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_lights):
+        if not isinstance(item, dict):
+            raise ValueError(f"searchlights[{idx}] must be a dict")
+        unknown = set(item.keys()) - VST2D_SEARCHLIGHT_KEYS
+        if unknown:
+            raise ValueError(
+                f"searchlights[{idx}] contains unknown key(s): {sorted(unknown, key=str)}"
+            )
+        lid = item.get("id")
+        if not isinstance(lid, str) or not _SAFE_UNIT_NAME_RE.fullmatch(lid):
+            raise ValueError(
+                f"searchlights[{idx}].id must match ^[A-Za-z0-9_-]{{1,64}}$ (got {lid!r})"
+            )
+        if "origin_vox" not in item:
+            raise ValueError(f"searchlights[{idx}].origin_vox is required")
+        orig = _req_json_vec(item["origin_vox"], f"searchlights[{idx}].origin_vox", lengths=(3,))
+        if abs(orig[0]) > VST2D_MAX_WORLD_XY or abs(orig[1]) > VST2D_MAX_WORLD_XY:
+            raise ValueError(
+                f"searchlights[{idx}].origin_vox xy must satisfy |xy| <= {VST2D_MAX_WORLD_XY}"
+            )
+        if abs(orig[2]) > VST2D_MAX_WORLD_Z:
+            raise ValueError(
+                f"searchlights[{idx}].origin_vox z must satisfy |z| <= {VST2D_MAX_WORLD_Z}"
+            )
+        if "target_xy" not in item:
+            raise ValueError(f"searchlights[{idx}].target_xy is required")
+        tgt = _req_json_vec(item["target_xy"], f"searchlights[{idx}].target_xy", lengths=(2,))
+        if abs(tgt[0]) > VST2D_MAX_WORLD_XY or abs(tgt[1]) > VST2D_MAX_WORLD_XY:
+            raise ValueError(
+                f"searchlights[{idx}].target_xy must satisfy |xy| <= {VST2D_MAX_WORLD_XY}"
+            )
+        cone_rad = (
+            _req_finite_float(
+                item["cone_rad"],
+                f"searchlights[{idx}].cone_rad",
+                min_val=0.02,
+                max_val=1.35,
+            )
+            if "cone_rad" in item
+            else 0.35
+        )
+        range_vox = (
+            _req_finite_float(
+                item["range_vox"],
+                f"searchlights[{idx}].range_vox",
+                min_val=0.0,
+                max_val=VST2D_MAX_SEARCHLIGHT_RANGE,
+                exclusive_min=True,
+            )
+            if "range_vox" in item
+            else 160.0
+        )
+        col = (
+            _req_json_vec(
+                item["color"],
+                f"searchlights[{idx}].color",
+                lengths=(3,),
+                min_val=0.0,
+                max_val=1.0,
+            )
+            if "color" in item
+            else [1.0, 0.96, 0.78]
+        )
+        intensity = (
+            _req_finite_float(
+                item["intensity"],
+                f"searchlights[{idx}].intensity",
+                min_val=0.0,
+                max_val=VST2D_MAX_SEARCHLIGHT_INTENSITY,
+            )
+            if "intensity" in item
+            else 1.25
+        )
+        behavior_mode = (
+            _req_int_range(
+                item["behavior_mode"],
+                f"searchlights[{idx}].behavior_mode",
+                min_val=0,
+                max_val=3,
+            )
+            if "behavior_mode" in item
+            else 0
+        )
+        sweep_amp_rad = (
+            _req_finite_float(
+                item["sweep_amp_rad"],
+                f"searchlights[{idx}].sweep_amp_rad",
+                min_val=0.0,
+                max_val=math.pi,
+            )
+            if "sweep_amp_rad" in item
+            else 0.45
+        )
+        sweep_speed = (
+            _req_finite_float(
+                item["sweep_speed"],
+                f"searchlights[{idx}].sweep_speed",
+                min_val=-16.0,
+                max_val=16.0,
+            )
+            if "sweep_speed" in item
+            else 1.1
+        )
+        orbit_radius_vox = (
+            _req_finite_float(
+                item["orbit_radius_vox"],
+                f"searchlights[{idx}].orbit_radius_vox",
+                min_val=0.0,
+                max_val=VST2D_MAX_SEARCHLIGHT_ORBIT,
+            )
+            if "orbit_radius_vox" in item
+            else 0.0
+        )
+        phase = (
+            _req_finite_float(
+                item["phase"],
+                f"searchlights[{idx}].phase",
+                min_val=-64.0,
+                max_val=64.0,
+            )
+            if "phase" in item
+            else 0.0
+        )
+        out.append(
+            {
+                "id": lid,
+                "origin_vox": orig,
+                "target_xy": tgt,
+                "cone_rad": cone_rad,
+                "range_vox": range_vox,
+                "color": col,
+                "intensity": intensity,
+                "behavior_mode": behavior_mode,
+                "sweep_amp_rad": sweep_amp_rad,
+                "sweep_speed": sweep_speed,
+                "orbit_radius_vox": orbit_radius_vox,
+                "phase": phase,
+            }
+        )
     return out
 
 
@@ -2463,6 +2633,15 @@ def _build_validated_vst2d_state(
             )
         if "animate_water" in lgt:
             state["lighting"]["animate_water"] = _req_bool(lgt["animate_water"], "lighting.animate_water")
+        if "vpl_light_steps" in lgt:
+            vpl_steps = _req_int_range(
+                lgt["vpl_light_steps"],
+                "lighting.vpl_light_steps",
+                min_val=0,
+                max_val=VST2D_MAX_VPL_LIGHT_STEPS,
+            )
+            if vpl_steps != 0:
+                state["lighting"]["vpl_light_steps"] = vpl_steps
 
     if "occlusion" in state_overrides and state_overrides["occlusion"] is not None:
         occ = state_overrides["occlusion"]
@@ -2532,6 +2711,11 @@ def _build_validated_vst2d_state(
         validated_lights = validate_vst2d_point_lights(state_overrides["point_lights"])
         if validated_lights:
             state["point_lights"] = validated_lights
+
+    if "searchlights" in state_overrides and state_overrides["searchlights"] is not None:
+        validated_searchlights = validate_vst2d_searchlights(state_overrides["searchlights"])
+        if validated_searchlights:
+            state["searchlights"] = validated_searchlights
 
     if "tactical" in state_overrides and state_overrides["tactical"] is not None:
         validated_tactical = validate_vst2d_tactical(state_overrides["tactical"])

@@ -31,6 +31,20 @@ const PYR_B1: int = 8
 const PYR_B2: int = 4 # 4 L1 blocks = 32 cells
 const PYR_MARGIN: float = 0.05
 
+# v1.7.0 C2: Unified Searchlights, Tactical Waves & Chroma-Preserving VPL constants
+const MAX_SEARCHLIGHTS: int = 4
+const SEARCHLIGHT_STATIC: int = 0
+const SEARCHLIGHT_SWEEP: int = 1
+const SEARCHLIGHT_CIRCLE: int = 2
+const SEARCHLIGHT_FOLLOW: int = 3
+const MAX_SEARCHLIGHT_RANGE_VOX: float = 512.0
+const MAX_SEARCHLIGHT_INTENSITY: float = 4.0
+const MAX_SEARCHLIGHT_ORBIT_VOX: float = 512.0
+const MAX_TACTICAL_WAVES: int = 4
+const TACTICAL_WAVE_SONIC: int = 1
+const TACTICAL_WAVE_LASER: int = 2
+const DEFAULT_VPL_LIGHT_STEPS: int = 0
+
 # v1.6.4 W1: Enhanced water defaults (single source of truth for exports, export omission, & import reset)
 const DEFAULT_WATER_ENHANCED: bool = false
 const DEFAULT_WATER_LAYERS_MASK: int = 63
@@ -209,6 +223,12 @@ const BIOME_PRESETS: Dictionary = {
 		_sync_lighting_uniforms()
 		_request_redraw()
 
+@export_range(0, 32, 1) var vpl_light_steps: int = DEFAULT_VPL_LIGHT_STEPS:
+	set(value):
+		vpl_light_steps = clampi(value, 0, 32)
+		_sync_vpl_uniforms()
+		_request_redraw()
+
 @export var animate_water: bool = true:
 	set(value):
 		animate_water = value
@@ -374,6 +394,21 @@ var _point_lights: Array = []
 var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
 var _point_light_col_int: PackedVector4Array = PackedVector4Array()
 
+# v1.7.0 C2: Unified Searchlights & Tactical Ground Waves (+0 B VRAM, +0 DC)
+var _searchlights: Array[Dictionary] = []
+var _searchlight_base_targets: Array[Vector2] = []
+var _searchlight_live_targets: Array[Vector2] = []
+var _searchlight_count: int = 0
+var _searchlight_origin_cone: PackedVector4Array = PackedVector4Array()
+var _searchlight_target_range: PackedVector4Array = PackedVector4Array()
+var _searchlight_col_int: PackedVector4Array = PackedVector4Array()
+var _tactical_waves: Array[Dictionary] = []
+var _tactical_wave_count: int = 0
+var _tactical_wave_p0_p1: PackedVector4Array = PackedVector4Array()
+var _tactical_wave_params: PackedVector4Array = PackedVector4Array()
+var _tactical_wave_col_int: PackedVector4Array = PackedVector4Array()
+var _tactical_wave_seq: int = 0
+
 # v1.6.0 U3: Tactical Layer state (R8 FoW + 2-bit packed treads + vector rings)
 var _fow_enabled: bool = false
 var _tread_enabled: bool = true
@@ -450,6 +485,18 @@ func _init() -> void:
 	_point_light_pos_rad.fill(Vector4.ZERO)
 	_point_light_col_int.resize(MAX_POINT_LIGHTS)
 	_point_light_col_int.fill(Vector4.ZERO)
+	_searchlight_origin_cone.resize(MAX_SEARCHLIGHTS)
+	_searchlight_origin_cone.fill(Vector4.ZERO)
+	_searchlight_target_range.resize(MAX_SEARCHLIGHTS)
+	_searchlight_target_range.fill(Vector4.ZERO)
+	_searchlight_col_int.resize(MAX_SEARCHLIGHTS)
+	_searchlight_col_int.fill(Vector4.ZERO)
+	_tactical_wave_p0_p1.resize(MAX_TACTICAL_WAVES)
+	_tactical_wave_p0_p1.fill(Vector4.ZERO)
+	_tactical_wave_params.resize(MAX_TACTICAL_WAVES)
+	_tactical_wave_params.fill(Vector4.ZERO)
+	_tactical_wave_col_int.resize(MAX_TACTICAL_WAVES)
+	_tactical_wave_col_int.fill(Vector4.ZERO)
 	_ring_pos_rad_w.resize(MAX_TACTICAL_RINGS)
 	_ring_pos_rad_w.fill(Vector4.ZERO)
 	_ring_col_style.resize(MAX_TACTICAL_RINGS)
@@ -474,6 +521,7 @@ func _init() -> void:
 func _exit_tree() -> void:
 	clear_water_wakes(true)
 	clear_air_field()
+	clear_tactical_waves()
 
 
 func _enter_tree() -> void:
@@ -500,6 +548,10 @@ func _process(delta: float) -> void:
 		step_water_wakes(delta)
 	if grass_enhanced or wind_vec_xy != Vector2.ZERO or not _rotor_sources.is_empty() or not _blast_waves.is_empty():
 		step_air_field(delta)
+	if not _searchlights.is_empty():
+		step_searchlights(delta)
+	if not _tactical_waves.is_empty():
+		step_tactical_waves(delta)
 	_update_draw_rect(false)
 
 
@@ -542,6 +594,9 @@ func _ensure_material() -> void:
 			_material.shader = _shader
 		material = _material
 		_push_point_lights_to_material()
+		_push_searchlights_to_material()
+		_push_tactical_waves_to_material()
+		_sync_vpl_uniforms()
 		_push_rings_to_material()
 		_push_wakes_to_material()
 		_sync_water_uniforms()
@@ -791,6 +846,568 @@ func _sync_lighting_uniforms() -> void:
 	_material.set_shader_parameter("animate_water", animate_water)
 	_material.set_shader_parameter("time_sec", _time_sec)
 	_push_point_lights_to_material()
+	_push_searchlights_to_material()
+	_sync_vpl_uniforms()
+
+
+func _sync_vpl_uniforms() -> void:
+	if _material == null:
+		return
+	_material.set_shader_parameter("vpl_light_steps", clampi(vpl_light_steps, 0, 32))
+
+
+# ---- v1.7.0 C2: Unified Searchlights (STATIC / SWEEP / CIRCLE / FOLLOW) ----
+
+func _push_searchlights_to_material() -> void:
+	if _material == null:
+		return
+	if _searchlight_origin_cone.size() != MAX_SEARCHLIGHTS:
+		_searchlight_origin_cone.resize(MAX_SEARCHLIGHTS)
+		_searchlight_origin_cone.fill(Vector4.ZERO)
+	if _searchlight_target_range.size() != MAX_SEARCHLIGHTS:
+		_searchlight_target_range.resize(MAX_SEARCHLIGHTS)
+		_searchlight_target_range.fill(Vector4.ZERO)
+	if _searchlight_col_int.size() != MAX_SEARCHLIGHTS:
+		_searchlight_col_int.resize(MAX_SEARCHLIGHTS)
+		_searchlight_col_int.fill(Vector4.ZERO)
+	_material.set_shader_parameter("u_searchlight_count", mini(_searchlight_count, MAX_SEARCHLIGHTS))
+	_material.set_shader_parameter("u_searchlight_origin_cone", _searchlight_origin_cone)
+	_material.set_shader_parameter("u_searchlight_target_range", _searchlight_target_range)
+	_material.set_shader_parameter("u_searchlight_col_int", _searchlight_col_int)
+
+
+func _rebuild_searchlight_packed() -> void:
+	_searchlight_origin_cone.resize(MAX_SEARCHLIGHTS)
+	_searchlight_target_range.resize(MAX_SEARCHLIGHTS)
+	_searchlight_col_int.resize(MAX_SEARCHLIGHTS)
+	var cnt: int = mini(_searchlights.size(), MAX_SEARCHLIGHTS)
+	_searchlight_count = cnt
+	for i in range(MAX_SEARCHLIGHTS):
+		if i < cnt:
+			var entry: Dictionary = _searchlights[i]
+			var orig: Array = entry["origin_vox"]
+			var live: Vector2 = _searchlight_live_targets[i] if i < _searchlight_live_targets.size() else Vector2(float(entry["target_xy"][0]), float(entry["target_xy"][1]))
+			var col: Array = entry["color"]
+			_searchlight_origin_cone[i] = Vector4(float(orig[0]), float(orig[1]), float(orig[2]), float(entry["cone_rad"]))
+			_searchlight_target_range[i] = Vector4(live.x, live.y, float(entry["range_vox"]), float(entry["behavior_mode"]))
+			_searchlight_col_int[i] = Vector4(float(col[0]), float(col[1]), float(col[2]), float(entry["intensity"]))
+		else:
+			_searchlight_origin_cone[i] = Vector4.ZERO
+			_searchlight_target_range[i] = Vector4.ZERO
+			_searchlight_col_int[i] = Vector4.ZERO
+
+
+static func _validate_searchlight_entry(raw: Variant, idx: int, strict_json: bool = false) -> Dictionary:
+	if typeof(raw) != TYPE_DICTIONARY:
+		return {"ok": false, "error": "searchlight entry must be a dictionary"}
+	var d: Dictionary = raw as Dictionary
+	var lid: String = "sl_%d" % idx
+	if d.has("id"):
+		var id_v: Variant = d["id"]
+		if typeof(id_v) != TYPE_STRING or not _is_safe_unit_name(id_v as String):
+			return {"ok": false, "error": "id must match ^[A-Za-z0-9_-]{1,64}$"}
+		lid = id_v as String
+	elif strict_json:
+		return {"ok": false, "error": "id is required"}
+
+	var orig_v: Variant = d.get("origin_vox", null)
+	var ox: float = 0.0
+	var oy: float = 0.0
+	var oz: float = 24.0
+	if not strict_json and orig_v is Vector3:
+		var ov: Vector3 = orig_v as Vector3
+		if not (is_finite(ov.x) and is_finite(ov.y) and is_finite(ov.z)):
+			return {"ok": false, "error": "origin_vox entries must be finite numbers"}
+		ox = ov.x
+		oy = ov.y
+		oz = ov.z
+	elif typeof(orig_v) == TYPE_ARRAY and (orig_v as Array).size() == 3:
+		var oa: Array = orig_v as Array
+		if not _is_finite_num(oa[0]) or not _is_finite_num(oa[1]) or not _is_finite_num(oa[2]):
+			return {"ok": false, "error": "origin_vox entries must be finite numbers"}
+		ox = float(oa[0])
+		oy = float(oa[1])
+		oz = float(oa[2])
+	else:
+		return {"ok": false, "error": "origin_vox must be a 3-element numeric array" if strict_json else "origin_vox must be a Vector3 or 3-element numeric array"}
+	if absf(ox) > MAX_WORLD_COORD or absf(oy) > MAX_WORLD_COORD:
+		return {"ok": false, "error": "origin_vox xy out of bounds [-8192..8192]"}
+	if absf(oz) > MAX_Z_COORD:
+		return {"ok": false, "error": "origin_vox z out of bounds [-512..512]"}
+
+	var tgt_v: Variant = d.get("target_xy", null)
+	var tx: float = ox + 64.0
+	var ty: float = oy
+	if not strict_json and tgt_v is Vector2:
+		var tv: Vector2 = tgt_v as Vector2
+		if not (is_finite(tv.x) and is_finite(tv.y)):
+			return {"ok": false, "error": "target_xy entries must be finite numbers"}
+		tx = tv.x
+		ty = tv.y
+	elif typeof(tgt_v) == TYPE_ARRAY and (tgt_v as Array).size() == 2:
+		var ta: Array = tgt_v as Array
+		if not _is_finite_num(ta[0]) or not _is_finite_num(ta[1]):
+			return {"ok": false, "error": "target_xy entries must be finite numbers"}
+		tx = float(ta[0])
+		ty = float(ta[1])
+	else:
+		return {"ok": false, "error": "target_xy must be a 2-element numeric array" if strict_json else "target_xy must be a Vector2 or 2-element numeric array"}
+	if absf(tx) > MAX_WORLD_COORD or absf(ty) > MAX_WORLD_COORD:
+		return {"ok": false, "error": "target_xy out of bounds [-8192..8192]"}
+
+	var cone_rad: float = 0.35
+	if d.has("cone_rad"):
+		if not _is_finite_num(d["cone_rad"]):
+			return {"ok": false, "error": "cone_rad must be a finite number"}
+		cone_rad = float(d["cone_rad"])
+		if cone_rad < 0.02 or cone_rad > 1.35:
+			return {"ok": false, "error": "cone_rad out of range [0.02..1.35]"}
+
+	var range_vox: float = 160.0
+	if d.has("range_vox"):
+		if not _is_finite_num(d["range_vox"]):
+			return {"ok": false, "error": "range_vox must be a finite number"}
+		range_vox = float(d["range_vox"])
+		if range_vox <= 0.0 or range_vox > MAX_SEARCHLIGHT_RANGE_VOX:
+			return {"ok": false, "error": "range_vox out of range (0.0..512.0]"}
+
+	var col_v: Variant = d.get("color", null)
+	var cr: float = 1.0
+	var cg: float = 0.96
+	var cb: float = 0.78
+	if not strict_json and col_v is Color:
+		var cv: Color = col_v as Color
+		if not (is_finite(cv.r) and is_finite(cv.g) and is_finite(cv.b)):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = cv.r
+		cg = cv.g
+		cb = cv.b
+	elif typeof(col_v) == TYPE_ARRAY and (col_v as Array).size() == 3:
+		var ca: Array = col_v as Array
+		if not _is_finite_num(ca[0]) or not _is_finite_num(ca[1]) or not _is_finite_num(ca[2]):
+			return {"ok": false, "error": "color entries must be finite numbers"}
+		cr = float(ca[0])
+		cg = float(ca[1])
+		cb = float(ca[2])
+	elif d.has("color"):
+		return {"ok": false, "error": "color must be a 3-element numeric array" if strict_json else "color must be a Color or 3-element numeric array"}
+	if cr < 0.0 or cr > 1.0 or cg < 0.0 or cg > 1.0 or cb < 0.0 or cb > 1.0:
+		return {"ok": false, "error": "color components out of range [0.0..1.0]"}
+
+	var inten: float = 1.25
+	if d.has("intensity"):
+		if not _is_finite_num(d["intensity"]):
+			return {"ok": false, "error": "intensity must be a finite number"}
+		inten = float(d["intensity"])
+		if inten < 0.0 or inten > MAX_SEARCHLIGHT_INTENSITY:
+			return {"ok": false, "error": "intensity out of range [0.0..4.0]"}
+
+	var bmode: int = SEARCHLIGHT_STATIC
+	if d.has("behavior_mode"):
+		if not _is_finite_num(d["behavior_mode"]):
+			return {"ok": false, "error": "behavior_mode must be an integer in [0..3]"}
+		var bf: float = float(d["behavior_mode"])
+		if floor(bf) != bf or bf < 0.0 or bf > 3.0:
+			return {"ok": false, "error": "behavior_mode must be an integer in [0..3]"}
+		bmode = int(bf)
+
+	var sweep_amp: float = 0.45
+	if d.has("sweep_amp_rad"):
+		if not _is_finite_num(d["sweep_amp_rad"]):
+			return {"ok": false, "error": "sweep_amp_rad must be a finite number"}
+		sweep_amp = float(d["sweep_amp_rad"])
+		if sweep_amp < 0.0 or sweep_amp > PI:
+			return {"ok": false, "error": "sweep_amp_rad out of range [0.0..PI]"}
+
+	var sweep_spd: float = 1.1
+	if d.has("sweep_speed"):
+		if not _is_finite_num(d["sweep_speed"]):
+			return {"ok": false, "error": "sweep_speed must be a finite number"}
+		sweep_spd = float(d["sweep_speed"])
+		if sweep_spd < -16.0 or sweep_spd > 16.0:
+			return {"ok": false, "error": "sweep_speed out of range [-16.0..16.0]"}
+
+	var orbit_r: float = 0.0
+	if d.has("orbit_radius_vox"):
+		if not _is_finite_num(d["orbit_radius_vox"]):
+			return {"ok": false, "error": "orbit_radius_vox must be a finite number"}
+		orbit_r = float(d["orbit_radius_vox"])
+		if orbit_r < 0.0 or orbit_r > MAX_SEARCHLIGHT_ORBIT_VOX:
+			return {"ok": false, "error": "orbit_radius_vox out of range [0.0..512.0]"}
+
+	var phase: float = 0.0
+	if d.has("phase"):
+		if not _is_finite_num(d["phase"]):
+			return {"ok": false, "error": "phase must be a finite number"}
+		phase = float(d["phase"])
+		if phase < -64.0 or phase > 64.0:
+			return {"ok": false, "error": "phase out of range [-64.0..64.0]"}
+
+	return {
+		"ok": true,
+		"dict": {
+			"id": lid,
+			"origin_vox": [ox, oy, oz],
+			"target_xy": [tx, ty],
+			"cone_rad": cone_rad,
+			"range_vox": range_vox,
+			"color": [cr, cg, cb],
+			"intensity": inten,
+			"behavior_mode": bmode,
+			"sweep_amp_rad": sweep_amp,
+			"sweep_speed": sweep_spd,
+			"orbit_radius_vox": orbit_r,
+			"phase": phase,
+		},
+	}
+
+
+## Set up to 4 unified searchlights shared between terrain, units, and swarms.
+func set_searchlights(lights: Array) -> void:
+	var canonical: Array[Dictionary] = []
+	var base_tgts: Array[Vector2] = []
+	var live_tgts: Array[Vector2] = []
+	for i in range(lights.size()):
+		if canonical.size() >= MAX_SEARCHLIGHTS:
+			break
+		var check: Dictionary = _validate_searchlight_entry(lights[i], canonical.size(), false)
+		if bool(check["ok"]):
+			var entry: Dictionary = check["dict"] as Dictionary
+			var ta: Array = entry["target_xy"] as Array
+			var tv := Vector2(float(ta[0]), float(ta[1]))
+			canonical.append(entry)
+			base_tgts.append(tv)
+			live_tgts.append(tv)
+	_searchlights = canonical
+	_searchlight_base_targets = base_tgts
+	_searchlight_live_targets = live_tgts
+	_rebuild_searchlight_packed()
+	_push_searchlights_to_material()
+	_request_redraw()
+
+
+func clear_searchlights() -> void:
+	_searchlights.clear()
+	_searchlight_base_targets.clear()
+	_searchlight_live_targets.clear()
+	_rebuild_searchlight_packed()
+	_push_searchlights_to_material()
+	_request_redraw()
+
+
+func get_searchlights() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for entry in _searchlights:
+		out.append(entry.duplicate(true))
+	return out
+
+
+func set_searchlight_follow_target(id: String, target_xy: Vector2) -> bool:
+	if id.is_empty() or not is_finite(target_xy.x) or not is_finite(target_xy.y):
+		return false
+	if absf(target_xy.x) > MAX_WORLD_COORD or absf(target_xy.y) > MAX_WORLD_COORD:
+		return false
+	for i in range(_searchlights.size()):
+		if str(_searchlights[i]["id"]) == id:
+			_searchlights[i]["target_xy"] = [target_xy.x, target_xy.y]
+			_searchlight_base_targets[i] = target_xy
+			_searchlight_live_targets[i] = target_xy
+			_rebuild_searchlight_packed()
+			_push_searchlights_to_material()
+			_request_redraw()
+			return true
+	return false
+
+
+func step_searchlights(dt: float) -> void:
+	if _searchlights.is_empty() or not is_finite(dt) or dt <= 0.0:
+		return
+	var safe_dt: float = clampf(dt, 0.0, 0.25)
+	var moved: bool = false
+	for i in range(_searchlights.size()):
+		var entry: Dictionary = _searchlights[i]
+		var bmode: int = int(entry["behavior_mode"])
+		if bmode != SEARCHLIGHT_SWEEP and bmode != SEARCHLIGHT_CIRCLE:
+			continue
+		var spd: float = float(entry["sweep_speed"])
+		var ph: float = float(entry["phase"]) + spd * safe_dt
+		if absf(ph) > TAU * 4.0:
+			ph = fmod(ph, TAU)
+		entry["phase"] = ph
+		var orig_a: Array = entry["origin_vox"] as Array
+		var orig_xy := Vector2(float(orig_a[0]), float(orig_a[1]))
+		var base_t: Vector2 = _searchlight_base_targets[i]
+		if bmode == SEARCHLIGHT_SWEEP:
+			var rel: Vector2 = base_t - orig_xy
+			var rlen: float = rel.length()
+			if rlen > 1e-4:
+				var ang: float = rel.angle() + sin(ph) * float(entry["sweep_amp_rad"])
+				_searchlight_live_targets[i] = orig_xy + Vector2(cos(ang), sin(ang)) * rlen
+				moved = true
+		elif bmode == SEARCHLIGHT_CIRCLE:
+			var orbit_r: float = float(entry["orbit_radius_vox"])
+			if orbit_r <= 0.001:
+				orbit_r = maxf(16.0, base_t.distance_to(orig_xy) * 0.45)
+			_searchlight_live_targets[i] = base_t + Vector2(cos(ph), sin(ph)) * orbit_r
+			moved = true
+	if moved:
+		_rebuild_searchlight_packed()
+		_push_searchlights_to_material()
+		queue_redraw()
+
+
+func get_searchlights_packed() -> Dictionary:
+	return {
+		"count": mini(_searchlight_count, MAX_SEARCHLIGHTS),
+		"origin_cone": _searchlight_origin_cone.duplicate(),
+		"target_range": _searchlight_target_range.duplicate(),
+		"col_int": _searchlight_col_int.duplicate(),
+	}
+
+
+func sync_searchlights_to_batch(batch_or_units: Variant) -> void:
+	if batch_or_units == null:
+		return
+	var packed: Dictionary = get_searchlights_packed()
+	var cnt: int = int(packed["count"])
+	var oc: PackedVector4Array = packed["origin_cone"]
+	var tr: PackedVector4Array = packed["target_range"]
+	var ci: PackedVector4Array = packed["col_int"]
+	if batch_or_units is Object and is_instance_valid(batch_or_units) and (batch_or_units as Object).has_method("set_searchlights"):
+		(batch_or_units as Object).call("set_searchlights", cnt, oc, tr, ci)
+	elif batch_or_units is Array:
+		for item in (batch_or_units as Array):
+			if item is Object and is_instance_valid(item) and (item as Object).has_method("set_searchlights"):
+				(item as Object).call("set_searchlights", cnt, oc, tr, ci)
+
+
+## Exact CPU mirror of GPU 2D searchlight cone + range + pool hot-spot reveal test.
+func query_searchlight_reveal(world_xy: Vector2, respect_fow: bool = false) -> Dictionary:
+	var light_ids: Array[String] = []
+	if not is_finite(world_xy.x) or not is_finite(world_xy.y):
+		return {"revealed": false, "strength": 0.0, "light_ids": light_ids}
+	if respect_fow and _fow_enabled and get_fow_state(world_xy) < 2:
+		return {"revealed": false, "strength": 0.0, "light_ids": light_ids}
+	var total_strength: float = 0.0
+	var cnt: int = mini(_searchlights.size(), MAX_SEARCHLIGHTS)
+	for i in range(cnt):
+		var entry: Dictionary = _searchlights[i]
+		var inten: float = float(entry["intensity"])
+		if inten <= 0.001:
+			continue
+		var orig_a: Array = entry["origin_vox"] as Array
+		var orig_xy := Vector2(float(orig_a[0]), float(orig_a[1]))
+		var cone_rad: float = clampf(float(entry["cone_rad"]), 0.02, 1.35)
+		var range_vox: float = maxf(1.0, float(entry["range_vox"]))
+		var live_t: Vector2 = _searchlight_live_targets[i] if i < _searchlight_live_targets.size() else Vector2(float(entry["target_xy"][0]), float(entry["target_xy"][1]))
+		var to_tgt: Vector2 = live_t - orig_xy
+		var t_len: float = to_tgt.length()
+		if t_len <= 1e-4:
+			continue
+		var dir_2d: Vector2 = to_tgt / t_len
+		var rel_xy: Vector2 = world_xy - orig_xy
+		var dist_xy: float = rel_xy.length()
+		if dist_xy > range_vox:
+			continue
+		var cone_w: float = 1.0
+		if dist_xy > 1e-4:
+			var ang_cos: float = (rel_xy / dist_xy).dot(dir_2d)
+			var cos_outer: float = cos(cone_rad)
+			var cos_inner: float = cos(cone_rad * 0.72)
+			cone_w = smoothstep(cos_outer, cos_inner, ang_cos)
+		var r_t: float = 1.0 - (dist_xy / range_vox)
+		var beam_att: float = cone_w * r_t * (0.45 + 0.55 * r_t)
+		var pool_d_along: float = minf(t_len, range_vox)
+		var pool_center: Vector2 = orig_xy + dir_2d * pool_d_along
+		var pool_r: float = maxf(4.0, pool_d_along * tan(cone_rad))
+		var pool_dist: float = world_xy.distance_to(pool_center)
+		var pool_w: float = smoothstep(pool_r, pool_r * 0.25, pool_dist)
+		var beam_or_pool: float = maxf(beam_att, pool_w * 0.85)
+		if beam_or_pool > 0.0001:
+			light_ids.append(str(entry["id"]))
+			total_strength += beam_or_pool * inten
+	var revealed: bool = not light_ids.is_empty()
+	return {
+		"revealed": revealed,
+		"strength": clampf(total_strength, 0.0, 4.0) if revealed else 0.0,
+		"light_ids": light_ids,
+	}
+
+
+# ---- v1.7.0 C2: FoW-Safe Tactical Ground Waves (SONIC_REFRACT & LASER_BEAM) ----
+
+func _push_tactical_waves_to_material() -> void:
+	if _material == null:
+		return
+	if _tactical_wave_p0_p1.size() != MAX_TACTICAL_WAVES:
+		_tactical_wave_p0_p1.resize(MAX_TACTICAL_WAVES)
+		_tactical_wave_p0_p1.fill(Vector4.ZERO)
+	if _tactical_wave_params.size() != MAX_TACTICAL_WAVES:
+		_tactical_wave_params.resize(MAX_TACTICAL_WAVES)
+		_tactical_wave_params.fill(Vector4.ZERO)
+	if _tactical_wave_col_int.size() != MAX_TACTICAL_WAVES:
+		_tactical_wave_col_int.resize(MAX_TACTICAL_WAVES)
+		_tactical_wave_col_int.fill(Vector4.ZERO)
+	_material.set_shader_parameter("u_tactical_wave_count", mini(_tactical_wave_count, MAX_TACTICAL_WAVES))
+	_material.set_shader_parameter("u_tactical_wave_p0_p1", _tactical_wave_p0_p1)
+	_material.set_shader_parameter("u_tactical_wave_params", _tactical_wave_params)
+	_material.set_shader_parameter("u_tactical_wave_col_int", _tactical_wave_col_int)
+
+
+func _rebuild_tactical_waves_packed() -> void:
+	_tactical_wave_p0_p1.resize(MAX_TACTICAL_WAVES)
+	_tactical_wave_params.resize(MAX_TACTICAL_WAVES)
+	_tactical_wave_col_int.resize(MAX_TACTICAL_WAVES)
+	var cnt: int = mini(_tactical_waves.size(), MAX_TACTICAL_WAVES)
+	_tactical_wave_count = cnt
+	for i in range(MAX_TACTICAL_WAVES):
+		if i < cnt:
+			var w: Dictionary = _tactical_waves[i]
+			var kind: int = int(w["kind"])
+			var col: Color = w["color"]
+			if kind == TACTICAL_WAVE_SONIC:
+				var orig: Vector2 = w["origin_xy"]
+				var dir: Vector2 = w["dir_xy"]
+				var dist: float = float(w["dist_vox"])
+				var max_r: float = maxf(1.0, float(w["max_range_vox"]))
+				var fade: float = clampf((max_r - dist) / maxf(1.0, max_r * 0.25), 0.0, 1.0)
+				_tactical_wave_p0_p1[i] = Vector4(orig.x, orig.y, dir.x, dir.y)
+				_tactical_wave_params[i] = Vector4(float(TACTICAL_WAVE_SONIC), dist, float(w["half_width_vox"]), float(w["refract_amp_vox"]) * fade)
+				_tactical_wave_col_int[i] = Vector4(col.r, col.g, col.b, clampf(col.a, 0.0, 1.0) * fade)
+			else:
+				var p0: Vector2 = w["p0_xy"]
+				var p1: Vector2 = w["p1_xy"]
+				var dur: float = maxf(0.01, float(w["duration_s"]))
+				var fade: float = clampf(1.0 - float(w["age_s"]) / dur, 0.0, 1.0)
+				_tactical_wave_p0_p1[i] = Vector4(p0.x, p0.y, p1.x, p1.y)
+				_tactical_wave_params[i] = Vector4(float(TACTICAL_WAVE_LASER), float(w["core_w"]), float(w["halo_w"]), fade)
+				_tactical_wave_col_int[i] = Vector4(col.r, col.g, col.b, clampf(col.a, 0.0, 1.0))
+		else:
+			_tactical_wave_p0_p1[i] = Vector4.ZERO
+			_tactical_wave_params[i] = Vector4.ZERO
+			_tactical_wave_col_int[i] = Vector4.ZERO
+
+
+func trigger_sonic_wave(
+	origin_xy: Vector2,
+	dir_xy: Vector2,
+	speed_vox_s: float = 140.0,
+	max_range_vox: float = 180.0,
+	half_width_vox: float = 14.0,
+	refract_amp_vox: float = 5.0,
+	color: Color = Color(0.55, 0.92, 1.0)
+) -> String:
+	if (
+		not is_finite(origin_xy.x)
+		or not is_finite(origin_xy.y)
+		or not is_finite(dir_xy.x)
+		or not is_finite(dir_xy.y)
+		or not is_finite(speed_vox_s)
+		or not is_finite(max_range_vox)
+		or not is_finite(half_width_vox)
+		or not is_finite(refract_amp_vox)
+	):
+		return ""
+	if speed_vox_s <= 0.0 or max_range_vox <= 0.0 or dir_xy.length_squared() <= 1e-8:
+		return ""
+	if _tactical_waves.size() >= MAX_TACTICAL_WAVES:
+		_tactical_waves.pop_front()
+	_tactical_wave_seq += 1
+	var wid: String = "wave_sonic_%d" % _tactical_wave_seq
+	_tactical_waves.append({
+		"id": wid,
+		"kind": TACTICAL_WAVE_SONIC,
+		"origin_xy": origin_xy,
+		"dir_xy": dir_xy.normalized(),
+		"dist_vox": 0.0,
+		"speed_vox_s": speed_vox_s,
+		"max_range_vox": max_range_vox,
+		"half_width_vox": maxf(2.0, half_width_vox),
+		"refract_amp_vox": maxf(0.0, refract_amp_vox),
+		"color": color,
+	})
+	_rebuild_tactical_waves_packed()
+	_push_tactical_waves_to_material()
+	_request_redraw()
+	return wid
+
+
+func trigger_laser_beam(
+	p0_xy: Vector2,
+	p1_xy: Vector2,
+	duration_s: float = 0.35,
+	core_w: float = 1.8,
+	halo_w: float = 5.5,
+	color: Color = Color(1.0, 0.22, 0.18)
+) -> String:
+	if (
+		not is_finite(p0_xy.x)
+		or not is_finite(p0_xy.y)
+		or not is_finite(p1_xy.x)
+		or not is_finite(p1_xy.y)
+		or not is_finite(duration_s)
+		or not is_finite(core_w)
+		or not is_finite(halo_w)
+	):
+		return ""
+	if duration_s <= 0.0 or core_w <= 0.0:
+		return ""
+	if _tactical_waves.size() >= MAX_TACTICAL_WAVES:
+		_tactical_waves.pop_front()
+	_tactical_wave_seq += 1
+	var wid: String = "wave_laser_%d" % _tactical_wave_seq
+	_tactical_waves.append({
+		"id": wid,
+		"kind": TACTICAL_WAVE_LASER,
+		"p0_xy": p0_xy,
+		"p1_xy": p1_xy,
+		"age_s": 0.0,
+		"duration_s": duration_s,
+		"core_w": maxf(0.25, core_w),
+		"halo_w": maxf(maxf(0.25, core_w) + 0.5, halo_w),
+		"color": color,
+	})
+	_rebuild_tactical_waves_packed()
+	_push_tactical_waves_to_material()
+	_request_redraw()
+	return wid
+
+
+func step_tactical_waves(dt: float) -> void:
+	if _tactical_waves.is_empty() or not is_finite(dt) or dt <= 0.0:
+		return
+	var safe_dt: float = clampf(dt, 0.0, 0.25)
+	var kept: Array[Dictionary] = []
+	for w in _tactical_waves:
+		var kind: int = int(w["kind"])
+		if kind == TACTICAL_WAVE_SONIC:
+			var nd: float = float(w["dist_vox"]) + float(w["speed_vox_s"]) * safe_dt
+			if nd < float(w["max_range_vox"]):
+				w["dist_vox"] = nd
+				kept.append(w)
+		else:
+			var na: float = float(w["age_s"]) + safe_dt
+			if na < float(w["duration_s"]):
+				w["age_s"] = na
+				kept.append(w)
+	_tactical_waves = kept
+	_rebuild_tactical_waves_packed()
+	_push_tactical_waves_to_material()
+	queue_redraw()
+
+
+func clear_tactical_waves() -> void:
+	_tactical_waves.clear()
+	_rebuild_tactical_waves_packed()
+	_push_tactical_waves_to_material()
+	_request_redraw()
+
+
+func get_active_tactical_waves() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for w in _tactical_waves:
+		out.append(w.duplicate(true))
+	return out
 
 
 func _sync_water_uniforms() -> void:
@@ -2105,6 +2722,9 @@ func _sync_all_uniforms() -> void:
 	_sync_lighting_uniforms()
 	_sync_water_uniforms()
 	_sync_air_field_uniforms()
+	_push_searchlights_to_material()
+	_push_tactical_waves_to_material()
+	_sync_vpl_uniforms()
 	if _loaded:
 		_sync_grid_uniforms()
 	else:
@@ -2263,6 +2883,9 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 	_crater_count = 0
 	_source_map_path = ""
 	clear_point_lights()
+	clear_searchlights()
+	clear_tactical_waves()
+	vpl_light_steps = DEFAULT_VPL_LIGHT_STEPS
 	set_fow_enabled(false)
 	clear_tactical_rings()
 	clear_water_wakes(true)
@@ -2315,6 +2938,8 @@ func load_vsmap_dict(data: Dictionary) -> Dictionary:
 			shading_bands = int(ld["shading_bands"])
 		if ld.has("hue_shift_strength"):
 			hue_shift_strength = float(ld["hue_shift_strength"])
+		if ld.has("vpl_light_steps") and _is_finite_num(ld["vpl_light_steps"]):
+			vpl_light_steps = clampi(int(ld["vpl_light_steps"]), 0, 32)
 
 	var bcols: Dictionary = {}
 	var bcols_raw: Variant = data.get("biome_colors", {})
@@ -2727,6 +3352,11 @@ func get_terrain_shader_binding() -> Dictionary:
 		"blast_count": mini(_blast_waves.size(), AIR_MAX_BLASTS),
 		"blast_pos_age_pow": _blast_pos_age_pow.duplicate(),
 		"blast_spd_wid_dec": _blast_spd_wid_dec.duplicate(),
+		"searchlight_count": mini(_searchlight_count, MAX_SEARCHLIGHTS),
+		"searchlight_origin_cone": _searchlight_origin_cone.duplicate(),
+		"searchlight_target_range": _searchlight_target_range.duplicate(),
+		"searchlight_col_int": _searchlight_col_int.duplicate(),
+		"vpl_light_steps": vpl_light_steps,
 	}
 
 
@@ -2804,6 +3434,9 @@ func sync_batch_2d(batch: Node2D, units: Array = [], swarm_specs: Dictionary = {
 	if batch.has_method("set_terrain_binding"):
 		batch.call("set_terrain_binding", binding)
 	sync_point_lights_to_batch(batch)
+	sync_searchlights_to_batch(batch)
+	if batch.has_method("set_vpl_light_steps"):
+		batch.call("set_vpl_light_steps", vpl_light_steps)
 	if batch.has_method("update_swarm_camera_and_sun"):
 		batch.call(
 			"update_swarm_camera_and_sun",
@@ -2980,6 +3613,10 @@ func export_scene_state_dict(units_meta: Array[Dictionary] = []) -> Dictionary:
 	}
 	if not _point_lights.is_empty():
 		out["point_lights"] = _point_lights.duplicate(true)
+	if not _searchlights.is_empty():
+		out["searchlights"] = get_searchlights()
+	if vpl_light_steps != 0:
+		(out["lighting"] as Dictionary)["vpl_light_steps"] = vpl_light_steps
 	if _fow_enabled or not _tactical_rings.is_empty():
 		out["tactical"] = {
 			"fow_enabled": _fow_enabled,
@@ -3123,6 +3760,8 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 	var lit_hue_val: float = hue_shift_strength
 	var has_lit_water: bool = false
 	var lit_water_val: bool = animate_water
+	var has_lit_vpl: bool = false
+	var lit_vpl_val: int = DEFAULT_VPL_LIGHT_STEPS
 	if state.has("lighting"):
 		var lit_v: Variant = state["lighting"]
 		if typeof(lit_v) != TYPE_DICTIONARY:
@@ -3176,6 +3815,15 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 				return {"ok": false, "error": "lighting.animate_water must be a boolean"}
 			has_lit_water = true
 			lit_water_val = aw_v as bool
+		if ld.has("vpl_light_steps"):
+			var vpl_v: Variant = ld["vpl_light_steps"]
+			if not _is_finite_num(vpl_v):
+				return {"ok": false, "error": "lighting.vpl_light_steps must be an integer in [0..32]"}
+			var vpl_f: float = float(vpl_v)
+			if floor(vpl_f) != vpl_f or vpl_f < 0.0 or vpl_f > 32.0:
+				return {"ok": false, "error": "lighting.vpl_light_steps must be an integer in [0..32]"}
+			has_lit_vpl = true
+			lit_vpl_val = int(vpl_f)
 
 	var has_occ_enabled: bool = false
 	var occ_enabled_val: bool = unit_occlusion_enabled
@@ -3306,6 +3954,20 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 			if not bool(pl_check["ok"]):
 				return {"ok": false, "error": "point_lights[%d]: %s" % [i, str(pl_check["error"])]}
 			validated_point_lights.append(pl_check["dict"])
+
+	var validated_searchlights: Array = []
+	if state.has("searchlights"):
+		var sl_v: Variant = state["searchlights"]
+		if typeof(sl_v) != TYPE_ARRAY:
+			return {"ok": false, "error": "searchlights must be an array"}
+		var sl_arr: Array = sl_v as Array
+		if sl_arr.size() > MAX_SEARCHLIGHTS:
+			return {"ok": false, "error": "searchlights exceeds max count (%d)" % MAX_SEARCHLIGHTS}
+		for i in range(sl_arr.size()):
+			var sl_check: Dictionary = _validate_searchlight_entry(sl_arr[i], i, true)
+			if not bool(sl_check["ok"]):
+				return {"ok": false, "error": "searchlights[%d]: %s" % [i, str(sl_check["error"])]}
+			validated_searchlights.append(sl_check["dict"])
 
 	var has_tactical: bool = false
 	var tact_fow_val: bool = false
@@ -3541,6 +4203,9 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		_crater_log.clear()
 		_crater_count = 0
 		clear_point_lights()
+		clear_searchlights()
+		clear_tactical_waves()
+		vpl_light_steps = DEFAULT_VPL_LIGHT_STEPS
 		set_fow_enabled(false)
 		clear_tactical_rings()
 		clear_water_wakes(true)
@@ -3606,6 +4271,10 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		hue_shift_strength = lit_hue_val
 	if has_lit_water:
 		animate_water = lit_water_val
+	if has_lit_vpl:
+		vpl_light_steps = lit_vpl_val
+	elif not reloaded_map:
+		vpl_light_steps = DEFAULT_VPL_LIGHT_STEPS
 	if has_occ_enabled:
 		unit_occlusion_enabled = occ_enabled_val
 	if has_occ_alpha:
@@ -3615,6 +4284,11 @@ func import_scene_state_dict(state: Dictionary, reload_map_if_needed: bool = tru
 		set_point_lights(validated_point_lights)
 	elif not reloaded_map:
 		clear_point_lights()
+
+	if not validated_searchlights.is_empty():
+		set_searchlights(validated_searchlights)
+	elif not reloaded_map:
+		clear_searchlights()
 
 	if has_tactical:
 		set_fow_enabled(tact_fow_val)

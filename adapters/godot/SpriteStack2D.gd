@@ -191,6 +191,20 @@ enum RenderMode {
 		shading_bands = clampi(value, 0, 8)
 		_update_part_shader_uniforms()
 
+## Chroma-preserving classic VPL stepped diffuse lighting (0 = disabled, 2..32 steps).
+## Scoped to RenderMode.SINGLE_QUAD_FAST (`sprite_stack_fast.gdshader`).
+@export_range(0, 32, 1) var vpl_light_steps: int = 0:
+	set(value):
+		var nv: int = clampi(value, 0, 32)
+		if vpl_light_steps == nv:
+			return
+		vpl_light_steps = nv
+		for p in _parts:
+			var fast_mat: ShaderMaterial = p.get("fast_material", null)
+			if fast_mat != null:
+				fast_mat.set_shader_parameter("vpl_light_steps", vpl_light_steps)
+		_mark_dirty()
+
 @export_range(0.0, 1.0, 0.01) var hue_shift_strength: float = 0.0:
 	set(value):
 		if not is_finite(value):
@@ -1241,6 +1255,10 @@ var _terrain_conforming_shadows: bool = true
 var _point_light_count: int = 0
 var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
 var _point_light_col_int: PackedVector4Array = PackedVector4Array()
+var _searchlight_count: int = 0
+var _searchlight_origin_cone: PackedVector4Array = PackedVector4Array()
+var _searchlight_target_range: PackedVector4Array = PackedVector4Array()
+var _searchlight_col_int: PackedVector4Array = PackedVector4Array()
 
 # Dirty-pose CPU sleep signature
 var _pose_sig_i64: int = 0
@@ -1261,6 +1279,12 @@ func _init() -> void:
 	_point_light_pos_rad.fill(Vector4.ZERO)
 	_point_light_col_int.resize(16)
 	_point_light_col_int.fill(Vector4.ZERO)
+	_searchlight_origin_cone.resize(4)
+	_searchlight_origin_cone.fill(Vector4.ZERO)
+	_searchlight_target_range.resize(4)
+	_searchlight_target_range.fill(Vector4.ZERO)
+	_searchlight_col_int.resize(4)
+	_searchlight_col_int.fill(Vector4.ZERO)
 
 
 func _ready() -> void:
@@ -1486,6 +1510,17 @@ func set_terrain_binding(binding: Dictionary) -> void:
 			var wsc: Color = ws_v as Color
 			if is_finite(wsc.r) and is_finite(wsc.g) and is_finite(wsc.b):
 				_water_shallow_rgb = Vector3(wsc.r, wsc.g, wsc.b)
+	if binding.has("searchlight_count") or binding.has("searchlight_origin_cone") or binding.has("searchlight_target_range") or binding.has("searchlight_col_int"):
+		var sl_cnt: int = int(_safe_finite_float(binding.get("searchlight_count", _searchlight_count), float(_searchlight_count)))
+		var sl_oc_v: Variant = binding.get("searchlight_origin_cone", _searchlight_origin_cone)
+		var sl_tr_v: Variant = binding.get("searchlight_target_range", _searchlight_target_range)
+		var sl_ci_v: Variant = binding.get("searchlight_col_int", _searchlight_col_int)
+		var sl_oc: PackedVector4Array = (sl_oc_v as PackedVector4Array) if (sl_oc_v is PackedVector4Array) else _searchlight_origin_cone
+		var sl_tr: PackedVector4Array = (sl_tr_v as PackedVector4Array) if (sl_tr_v is PackedVector4Array) else _searchlight_target_range
+		var sl_ci: PackedVector4Array = (sl_ci_v as PackedVector4Array) if (sl_ci_v is PackedVector4Array) else _searchlight_col_int
+		set_searchlights(sl_cnt, sl_oc, sl_tr, sl_ci)
+	if binding.has("vpl_light_steps"):
+		set_vpl_light_steps(int(_safe_finite_float(binding.get("vpl_light_steps", vpl_light_steps), float(vpl_light_steps))))
 
 	var new_enabled: bool = bool(binding.get("enabled", false))
 	_terrain_binding_enabled = new_enabled
@@ -1581,6 +1616,49 @@ func set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: 
 			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
 			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
 			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+
+
+func _push_searchlights_to_material(fm: ShaderMaterial) -> void:
+	if fm == null:
+		return
+	fm.set_shader_parameter("u_searchlight_count", _searchlight_count)
+	fm.set_shader_parameter("u_searchlight_origin_cone", _searchlight_origin_cone)
+	fm.set_shader_parameter("u_searchlight_target_range", _searchlight_target_range)
+	fm.set_shader_parameter("u_searchlight_col_int", _searchlight_col_int)
+
+
+func set_searchlights(
+	count: int,
+	origin_cone: PackedVector4Array,
+	target_range: PackedVector4Array,
+	col_int: PackedVector4Array
+) -> void:
+	_searchlight_count = clampi(mini(count, mini(origin_cone.size(), mini(target_range.size(), col_int.size()))), 0, 4)
+	if _searchlight_origin_cone.size() != 4:
+		_searchlight_origin_cone.resize(4)
+	if _searchlight_target_range.size() != 4:
+		_searchlight_target_range.resize(4)
+	if _searchlight_col_int.size() != 4:
+		_searchlight_col_int.resize(4)
+	for i in range(4):
+		if i < _searchlight_count:
+			var oc: Vector4 = origin_cone[i]
+			var tr: Vector4 = target_range[i]
+			var ci: Vector4 = col_int[i]
+			_searchlight_origin_cone[i] = oc if (is_finite(oc.x) and is_finite(oc.y) and is_finite(oc.z) and is_finite(oc.w)) else Vector4.ZERO
+			_searchlight_target_range[i] = tr if (is_finite(tr.x) and is_finite(tr.y) and is_finite(tr.z) and is_finite(tr.w)) else Vector4.ZERO
+			_searchlight_col_int[i] = ci if (is_finite(ci.x) and is_finite(ci.y) and is_finite(ci.z) and is_finite(ci.w)) else Vector4.ZERO
+		else:
+			_searchlight_origin_cone[i] = Vector4.ZERO
+			_searchlight_target_range[i] = Vector4.ZERO
+			_searchlight_col_int[i] = Vector4.ZERO
+	for p in _parts:
+		_push_searchlights_to_material(p.get("fast_material", null))
+	_mark_dirty()
+
+
+func set_vpl_light_steps(steps: int) -> void:
+	vpl_light_steps = clampi(steps, 0, 32)
 
 
 func get_root_part_id() -> String:
@@ -4510,6 +4588,8 @@ func _update_part_shader_uniforms() -> void:
 			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
 			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
 			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+			_push_searchlights_to_material(fast_mat)
+			fast_mat.set_shader_parameter("vpl_light_steps", vpl_light_steps)
 			fast_mat.set_shader_parameter("ghost_opacity", ghost_opacity)
 			fast_mat.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 			fast_mat.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
@@ -5192,6 +5272,7 @@ func _compute_pose_sig() -> int:
 		altitude_vox, _pose_alt_vox, pixel_snap_motion, pixel_snap_step,
 		_pose_xy_scale, _collapse_active, _collapse_elapsed,
 		(_hit_flash_amount > 0.0001), ceili(_hit_flash_amount * 1000.0), _hit_flash_rgb,
+		vpl_light_steps, _searchlight_count, _searchlight_origin_cone, _searchlight_target_range, _searchlight_col_int,
 	]
 	h = hash([h, state, _recoil_by_part, _part_visibility, _part_angles, _part_deform_scales, _part_follow_through_yaws, _part_actuator_states])
 	return h
@@ -5847,6 +5928,8 @@ func _sync_fast_part_uniforms(
 		fm.set_shader_parameter("u_point_light_count", _point_light_count)
 		fm.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
 		fm.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+		_push_searchlights_to_material(fm)
+		fm.set_shader_parameter("vpl_light_steps", vpl_light_steps)
 		fm.set_shader_parameter("ghost_opacity", ghost_opacity)
 		fm.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 		fm.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)

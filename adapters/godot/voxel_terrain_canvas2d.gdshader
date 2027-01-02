@@ -42,6 +42,19 @@ uniform int u_point_light_count = 0; // 0..16
 uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
 uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
 
+// v1.7.0 C2: Unified Searchlights & Chroma-Preserving VPL (shared contract across terrain & units)
+uniform int u_searchlight_count = 0; // 0..4
+uniform vec4 u_searchlight_origin_cone[4];   // xyz = world_origin_vox, w = cone_half_rad
+uniform vec4 u_searchlight_target_range[4];  // xy = live_target_xy, z = range_vox, w = mode_flags
+uniform vec4 u_searchlight_col_int[4];       // rgb = sRGB color, a = intensity
+uniform int vpl_light_steps = 0;             // 0 = disabled default, 2..32
+
+// v1.7.0 C2: FoW-Safe Tactical Ground Waves (SONIC_REFRACT & LASER_BEAM)
+uniform int u_tactical_wave_count = 0; // 0..4
+uniform vec4 u_tactical_wave_p0_p1[4];   // xy = origin_xy, zw = dir_xy (SONIC) or end_xy (LASER)
+uniform vec4 u_tactical_wave_params[4];  // x = kind (1=SONIC_REFRACT, 2=LASER_BEAM), y = dist/core_w, z = half_w/halo_w, w = amp/fade
+uniform vec4 u_tactical_wave_col_int[4]; // rgb = sRGB, a = intensity
+
 // v1.6.0.2 P1: 2-level conservative max-height pyramid accelerator
 uniform bool use_height_pyramid = false;
 uniform sampler2D pyr_l1_tex : filter_nearest, repeat_disable;
@@ -200,6 +213,64 @@ vec3 eval_unified_point_lights(vec3 world_pos, vec3 n_world, int bands, float di
 			att_norm = floor(clamp(att_norm, 0.0, 1.0) * float(bands) + dither) / float(bands);
 		}
 		acc += ci.rgb * (att_norm * ci.a);
+	}
+	return acc;
+}
+
+// v1.7.0 C2: Unified Searchlights (single quantization site: NO vpl_steps param)
+vec3 eval_searchlights(vec3 world_pos, vec3 n_world) {
+	int cnt = clamp(u_searchlight_count, 0, 4);
+	if (cnt <= 0) {
+		return vec3(0.0);
+	}
+	vec3 acc = vec3(0.0);
+	for (int i = 0; i < 4; i++) {
+		if (i >= cnt) {
+			break;
+		}
+		vec4 oc = u_searchlight_origin_cone[i];
+		vec4 tr = u_searchlight_target_range[i];
+		vec4 ci = u_searchlight_col_int[i];
+		if (ci.a <= 0.001) {
+			continue;
+		}
+		vec2 orig_xy = oc.xy;
+		float cone_rad = clamp(oc.w, 0.02, 1.35);
+		float range_vox = max(1.0, tr.z);
+		vec2 to_tgt = tr.xy - orig_xy;
+		float t_len = length(to_tgt);
+		if (t_len <= 1e-4) {
+			continue;
+		}
+		vec2 dir_2d = to_tgt / t_len;
+		vec2 rel_xy = world_pos.xy - orig_xy;
+		float dist_xy = length(rel_xy);
+		if (dist_xy > range_vox) {
+			continue;
+		}
+		float cone_w = 1.0;
+		if (dist_xy > 1e-4) {
+			float ang_cos = dot(rel_xy / dist_xy, dir_2d);
+			float cos_outer = cos(cone_rad);
+			float cos_inner = cos(cone_rad * 0.72);
+			cone_w = smoothstep(cos_outer, cos_inner, ang_cos);
+		}
+		float r_t = 1.0 - (dist_xy / range_vox);
+		float beam_att = cone_w * r_t * (0.45 + 0.55 * r_t);
+		float pool_d_along = min(t_len, range_vox);
+		vec2 pool_center = orig_xy + dir_2d * pool_d_along;
+		float pool_r = max(4.0, pool_d_along * tan(cone_rad));
+		float pool_dist = length(world_pos.xy - pool_center);
+		float pool_w = smoothstep(pool_r, pool_r * 0.25, pool_dist);
+		float beam_or_pool = max(beam_att, pool_w * 0.85);
+		if (beam_or_pool <= 0.0001) {
+			continue;
+		}
+		vec3 to_l = oc.xyz - world_pos;
+		float l3_len = length(to_l);
+		vec3 l_dir = (l3_len > 1e-4) ? (to_l / l3_len) : vec3(0.0, 0.0, 1.0);
+		float ndl = max(0.18, dot(n_world, l_dir));
+		acc += ci.rgb * (beam_or_pool * ndl * ci.a);
 	}
 	return acc;
 }
@@ -791,8 +862,114 @@ void fragment() {
 	}
 	bool is_cliff_face = (!is_water) && (slope_mag >= 0.45);
 
+	// v1.7.0 C2: Hoist FoW evaluation BEFORE WAVE_SONIC and lighting (zero SHROUD/EXPLORED leaks!)
+	bool fow_is_vis = true;
+	bool fow_is_exp = true;
+	if (fow_enabled) {
+		vec2 fv = sample_fow_presplit(hit_w);
+		float d_fow = bayer4x4(art_ipx);
+		fow_is_vis = fv.y >= d_fow;
+		fow_is_exp = fv.x >= d_fow;
+	}
+
 	// Pixel-art snapped XY strictly for surface grain, road pebbles, and wave streaks
 	vec2 wp_s = floor(snap_xy(hit_w) / max(0.5, voxel_snap_xy));
+
+	// v1.7.0 C2: WAVE_SONIC (kind == 1) ramp-safe ground refraction (strictly gated on fow_is_vis)
+	vec2 shade_w = hit_w;
+	vec3 sonic_shimmer_col = vec3(0.0);
+	float sonic_shimmer_amt = 0.0;
+	if (u_tactical_wave_count > 0 && fow_is_vis) {
+		vec2 sonic_disp = vec2(0.0);
+		int wcnt_t = clamp(u_tactical_wave_count, 0, 4);
+		for (int wi = 0; wi < 4; wi++) {
+			if (wi >= wcnt_t) {
+				break;
+			}
+			vec4 wpar = u_tactical_wave_params[wi];
+			int wkind = int(floor(wpar.x + 0.5));
+			if (wkind != 1) {
+				continue;
+			}
+			vec4 wp01 = u_tactical_wave_p0_p1[wi];
+			vec4 wci = u_tactical_wave_col_int[wi];
+			if (wci.a <= 0.001) {
+				continue;
+			}
+			vec2 orig_xy = wp01.xy;
+			vec2 raw_dir = wp01.zw;
+			float d_len = length(raw_dir);
+			if (d_len <= 1e-4) {
+				continue;
+			}
+			vec2 dir_xy = raw_dir / d_len;
+			vec2 perp_xy = vec2(-dir_xy.y, dir_xy.x);
+			float front_d = wpar.y;
+			float band_hw = max(2.0, wpar.z);
+			float amp = wpar.w;
+			if (amp <= 0.001) {
+				continue;
+			}
+			vec2 rel = hit_w - orig_xy;
+			float along = dot(rel, dir_xy);
+			float across = dot(rel, perp_xy);
+			float band_u = (along - front_d) / band_hw;
+			if (abs(band_u) > 1.0) {
+				continue;
+			}
+			float lat_lim = max(band_hw * 2.0, front_d * 0.45 + band_hw);
+			if (abs(across) > lat_lim) {
+				continue;
+			}
+			float h_orig = sample_height_wet_raw(orig_xy).x;
+			if (h_orig <= -1e4) {
+				continue;
+			}
+			float hm1 = sample_height_wet_raw(mix(orig_xy, hit_w, 0.33)).x;
+			float hm2 = sample_height_wet_raw(mix(orig_xy, hit_w, 0.67)).x;
+			float b1 = (hm1 > -1e4) ? max(0.0, hm1 - mix(h_orig, hit_z, 0.33)) : 0.0;
+			float b2 = (hm2 > -1e4) ? max(0.0, hm2 - mix(h_orig, hit_z, 0.67)) : 0.0;
+			float ramp_pass = smoothstep(10.0, 2.5, max(b1, b2));
+			float cliff_pass = (1.0 - wall_n_blend) * ramp_pass;
+			if (cliff_pass <= 0.001) {
+				continue;
+			}
+			float band_env = smoothstep(1.0, 0.0, abs(band_u));
+			float lat_env = smoothstep(lat_lim, lat_lim * 0.45, abs(across));
+			float env = band_env * lat_env * cliff_pass;
+			float osc = sin(band_u * 6.2831853);
+			sonic_disp += dir_xy * (osc * amp * env);
+			float shim = smoothstep(0.35, 0.98, abs(osc)) * env * wci.a;
+			if (shim > sonic_shimmer_amt) {
+				sonic_shimmer_amt = shim;
+				sonic_shimmer_col = wci.rgb;
+			}
+		}
+		if (length(sonic_disp) > 1e-4) {
+			vec2 refr_w = snap_xy(hit_w + sonic_disp);
+			bool refr_ok = uv_in_bounds(world_to_uv(refr_w));
+			if (refr_ok && fow_enabled) {
+				if (sample_fow_presplit(refr_w).y < 0.5) {
+					refr_ok = false;
+				}
+			}
+			if (refr_ok) {
+				vec2 hw_r = sample_height_wet_raw(refr_w);
+				if (hw_r.x <= -1e4) {
+					refr_ok = false;
+				} else {
+					bool r_is_water = (hw_r.y >= 0.5 && hw_r.x < water_level_z);
+					if (r_is_water != is_water || abs(hw_r.x - hit_z) > 4.0) {
+						refr_ok = false;
+					}
+				}
+			}
+			if (refr_ok) {
+				shade_w = refr_w;
+			}
+		}
+	}
+	vec2 shade_wp_s = floor(snap_xy(shade_w) / max(0.5, voxel_snap_xy));
 
 	// Base albedo
 	vec3 albedo = biome_c0;
@@ -802,11 +979,11 @@ void fragment() {
 			albedo = mix(water_shallow_rgb, water_deep_rgb, depth_t);
 			float t_w = animate_water ? time_sec : 0.0;
 			// Flowing horizontal pixel-art wave streaks (no polka-dot grid)
-			float flow = sin(wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(wp_s.x * 0.07 - t_w * 0.6) * 0.9;
-			float w1 = sin(wp_s.y * 0.42 + flow - t_w * 1.8);
-			float w2 = sin(wp_s.y * 0.22 - wp_s.x * 0.06 + t_w * 1.2);
+			float flow = sin(shade_wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(shade_wp_s.x * 0.07 - t_w * 0.6) * 0.9;
+			float w1 = sin(shade_wp_s.y * 0.42 + flow - t_w * 1.8);
+			float w2 = sin(shade_wp_s.y * 0.22 - shade_wp_s.x * 0.06 + t_w * 1.2);
 			float ripple = w1 * 0.65 + w2 * 0.35;
-			float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(wp_s.x * 0.25), floor(wp_s.y * 0.5))));
+			float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(shade_wp_s.x * 0.25), floor(shade_wp_s.y * 0.5))));
 			if (glint > 0.5) {
 				albedo = mix(albedo, foam_rgb, 0.28);
 			} else if (ripple > 0.58) {
@@ -815,7 +992,7 @@ void fragment() {
 				albedo *= 0.92;
 			}
 			// Shore foam band near water_level_z - h_water
-			float foam_edge = 1.9 + 0.5 * sin(wp_s.y * 0.45 + wp_s.x * 0.25 + t_w * 2.2);
+			float foam_edge = 1.9 + 0.5 * sin(shade_wp_s.y * 0.45 + shade_wp_s.x * 0.25 + t_w * 2.2);
 			if (water_depth < foam_edge) {
 				float f_amt = smoothstep(foam_edge, 0.2, water_depth);
 				albedo = mix(albedo, foam_rgb, 0.72 * f_amt);
@@ -830,10 +1007,10 @@ void fragment() {
 			if ((water_layers_mask & 1) != 0 && bed_refraction_strength > 0.001) {
 				float shore_fade = smoothstep(0.0, 2.5, water_depth);
 				vec2 refr_off = vec2(
-					sin(wp_s.y * 0.24 + t_w * 1.9),
-					cos(wp_s.x * 0.21 - t_w * 1.5)
+					sin(shade_wp_s.y * 0.24 + t_w * 1.9),
+					cos(shade_wp_s.x * 0.21 - t_w * 1.5)
 				) * (bed_refraction_strength * 2.4 * shore_fade);
-				vec2 bed_w = hit_w + refr_off;
+				vec2 bed_w = shade_w + refr_off;
 				vec2 hw_bed = sample_height_wet_raw(bed_w);
 				if (hw_bed.x > -1e4 && hw_bed.y >= 0.5 && hw_bed.x < water_level_z) {
 					vec4 sp_bed = sample_splat_at(bed_w);
@@ -853,7 +1030,7 @@ void fragment() {
 			// L2 (bit 1): Warped Voronoi Caustics (shallow water only)
 			if ((water_layers_mask & 2) != 0 && water_depth < 12.0 && caustics_strength > 0.001) {
 				float ca_mask = smoothstep(12.0, 1.0, water_depth) * smoothstep(0.0, 0.8, water_depth);
-				float ca_val = warped_voronoi_caustics(wp_s, t_w);
+				float ca_val = warped_voronoi_caustics(shade_wp_s, t_w);
 				vec3 ca_col = clamp(mix(water_shallow_rgb * 1.45, foam_rgb, 0.45), 0.0, 1.0);
 				albedo = mix(albedo, ca_col, clamp(ca_val * ca_mask * caustics_strength, 0.0, 0.85));
 			}
@@ -861,7 +1038,7 @@ void fragment() {
 			// L6 (bit 5) pre-pass: evaluate wake contribution so wake_flux can boost Layer 3 wavelets (0 fetches when off/idle)
 			vec4 wake_val = vec4(0.0);
 			if ((water_layers_mask & 32) != 0 && u_wake_count > 0) {
-				wake_val = eval_water_wake(hit_w, wp_s, t_w);
+				wake_val = eval_water_wake(shade_w, shade_wp_s, t_w);
 			}
 
 			// L3 (bit 2): Quantized Pixel Wavelets
@@ -870,17 +1047,17 @@ void fragment() {
 			vec2 wavelet_grad = vec2(0.0);
 			if (has_wavelets) {
 				float eff_ripple = clamp(ripple_strength * (1.0 + wake_val.w * 0.85), 0.0, 1.5);
-				float w_a = sin(wp_s.x * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50;
-				float w_b = sin(-wp_s.x * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32;
-				float w_c = cos(wp_s.x * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+				float w_a = sin(shade_wp_s.x * 0.28 + shade_wp_s.y * 0.14 - t_w * 1.75) * 0.50;
+				float w_b = sin(-shade_wp_s.x * 0.19 + shade_wp_s.y * 0.36 + t_w * 1.35) * 0.32;
+				float w_c = cos(shade_wp_s.x * 0.43 - shade_wp_s.y * 0.29 - t_w * 2.40) * 0.18;
 				wavelet_h = crush(clamp(0.5 + 0.5 * (w_a + w_b + w_c), 0.0, 1.0), ql);
 
-				float w_ax = sin((wp_s.x + 1.0) * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50
-					+ sin(-(wp_s.x + 1.0) * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32
-					+ cos((wp_s.x + 1.0) * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
-				float w_ay = sin(wp_s.x * 0.28 + (wp_s.y + 1.0) * 0.14 - t_w * 1.75) * 0.50
-					+ sin(-wp_s.x * 0.19 + (wp_s.y + 1.0) * 0.36 + t_w * 1.35) * 0.32
-					+ cos(wp_s.x * 0.43 - (wp_s.y + 1.0) * 0.29 - t_w * 2.40) * 0.18;
+				float w_ax = sin((shade_wp_s.x + 1.0) * 0.28 + shade_wp_s.y * 0.14 - t_w * 1.75) * 0.50
+					+ sin(-(shade_wp_s.x + 1.0) * 0.19 + shade_wp_s.y * 0.36 + t_w * 1.35) * 0.32
+					+ cos((shade_wp_s.x + 1.0) * 0.43 - shade_wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+				float w_ay = sin(shade_wp_s.x * 0.28 + (shade_wp_s.y + 1.0) * 0.14 - t_w * 1.75) * 0.50
+					+ sin(-shade_wp_s.x * 0.19 + (shade_wp_s.y + 1.0) * 0.36 + t_w * 1.35) * 0.32
+					+ cos(shade_wp_s.x * 0.43 - (shade_wp_s.y + 1.0) * 0.29 - t_w * 2.40) * 0.18;
 				float wx_q = crush(clamp(0.5 + 0.5 * w_ax, 0.0, 1.0), ql);
 				float wy_q = crush(clamp(0.5 + 0.5 * w_ay, 0.0, 1.0), ql);
 				wavelet_grad = vec2(wavelet_h - wx_q, wavelet_h - wy_q);
@@ -893,8 +1070,8 @@ void fragment() {
 
 			// L4 (bit 3): Concentric Shore Lapping Rings
 			if ((water_layers_mask & 8) != 0 && shore_foam_rings > 0.01) {
-				float wobble = sin(wp_s.y * 0.33 + wp_s.x * 0.27 + t_w * 2.1) * 0.38
-					+ cos(wp_s.x * 0.19 - wp_s.y * 0.23 - t_w * 1.4) * 0.24;
+				float wobble = sin(shade_wp_s.y * 0.33 + shade_wp_s.x * 0.27 + t_w * 2.1) * 0.38
+					+ cos(shade_wp_s.x * 0.19 - shade_wp_s.y * 0.23 - t_w * 1.4) * 0.24;
 				float shore_d = max(0.0, water_depth + wobble);
 				float ring_span = max(2.2, shore_foam_rings * 1.85);
 				float rim = smoothstep(1.45, 0.25, water_depth + wobble * 0.5);
@@ -916,10 +1093,10 @@ void fragment() {
 				float wg_len = length(wavelet_grad);
 				float sun_align = (wg_len > 1e-4)
 					? clamp(0.5 + 0.5 * dot(wavelet_grad / wg_len, s_dir), 0.0, 1.0)
-					: (0.55 + 0.45 * sin(dot(wp_s, s_dir) * 0.22 - t_w * 2.2));
-				float crest_src = has_wavelets ? wavelet_h : (0.5 + 0.5 * eval_water_wave_z(hit_w, t_w, 1.0));
-				float sparkle_cell = hash21(floor(wp_s * 0.5) + vec2(floor(t_w * 2.5), floor(t_w * 1.7)));
-				float pulse = 0.5 + 0.5 * sin(t_w * 3.8 + wp_s.x * 0.37 - wp_s.y * 0.29);
+					: (0.55 + 0.45 * sin(dot(shade_wp_s, s_dir) * 0.22 - t_w * 2.2));
+				float crest_src = has_wavelets ? wavelet_h : (0.5 + 0.5 * eval_water_wave_z(shade_w, t_w, 1.0));
+				float sparkle_cell = hash21(floor(shade_wp_s * 0.5) + vec2(floor(t_w * 2.5), floor(t_w * 1.7)));
+				float pulse = 0.5 + 0.5 * sin(t_w * 3.8 + shade_wp_s.x * 0.37 - shade_wp_s.y * 0.29);
 				float crest_gate = smoothstep(0.60, 0.86, crest_src);
 				float glint_mask = step(0.82, sparkle_cell) * step(0.45, pulse) * crest_gate * smoothstep(0.35, 0.90, sun_align);
 				albedo = mix(albedo, mix(foam_rgb, vec3(1.0, 0.98, 0.92), 0.65), glint_mask * (0.45 + 0.50 * pulse));
@@ -944,15 +1121,15 @@ void fragment() {
 			}
 		}
 	} else {
-		vec4 sp = sample_splat_at(hit_w);
+		vec4 sp = sample_splat_at(shade_w);
 		float wsum = sp.r + sp.g + sp.b + sp.a;
 		vec3 ground_col = biome_c0;
 		if (wsum > 0.001) {
 			ground_col = (biome_c0 * sp.r + biome_c1 * sp.g + biome_c2 * sp.b + biome_c3 * sp.a) / wsum;
 		}
 		// Subtle deterministic world-snapped grain + soft macro tone variation
-		float grain = (hash21(wp_s) - 0.5) * 0.032;
-		float macro = (sin(wp_s.x * 0.09) * cos(wp_s.y * 0.09)) * 0.025;
+		float grain = (hash21(shade_wp_s) - 0.5) * 0.032;
+		float macro = (sin(shade_wp_s.x * 0.09) * cos(shade_wp_s.y * 0.09)) * 0.025;
 		ground_col = clamp(ground_col + grain + macro, 0.0, 1.0);
 
 		if (is_cliff_face) {
@@ -974,7 +1151,7 @@ void fragment() {
 			albedo = ground_col;
 			// Crisp road edge accent when B channel dominates
 			if (sp.b > 0.35) {
-				float pebble = (hash21(wp_s + vec2(9.1, 3.7)) - 0.5) * 0.05;
+				float pebble = (hash21(shade_wp_s + vec2(9.1, 3.7)) - 0.5) * 0.05;
 				albedo = clamp(mix(albedo, biome_c2, 0.65) + pebble, 0.0, 1.0);
 			}
 		}
@@ -982,7 +1159,7 @@ void fragment() {
 		// v1.6.0 U3: 2-bit packed vehicle/unit tread marks on soil/snow/sand only (skip water, cliffs & roads)
 		float tread_val = 0.0;
 		if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
-			tread_val = sample_tread_at(hit_w);
+			tread_val = sample_tread_at(shade_w);
 			if (tread_val > 0.01) {
 				vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
 				albedo = mix(albedo, tread_col, clamp(tread_val * 0.72, 0.0, 0.72));
@@ -990,13 +1167,14 @@ void fragment() {
 		}
 
 		// Scorch / crater darkening from scorch_tex
-		float scorch = sample_scorch_at(hit_w);
+		float scorch = sample_scorch_at(shade_w);
 		if (scorch > 0.01) {
 			vec3 char_col = vec3(0.09, 0.08, 0.07);
 			albedo = mix(albedo, char_col, clamp(scorch * 0.85, 0.0, 0.88));
 		}
 
 		// v1.6.5 F1: Interactive pixel-art grass blades & unified air-field deflection (0 B VRAM, +0 DC)
+		// (3x3 blade search stays strictly anchored on unshifted hit_w / wp_s)
 		if (grass_enhanced && !is_cliff_face && sp.r > 0.35 && sp.b <= 0.35 && scorch <= 0.15) {
 			float flatten = clamp(tread_val * 1.15, 0.0, 1.0);
 			float stand = 1.0 - flatten * 0.85;
@@ -1110,15 +1288,38 @@ void fragment() {
 		}
 	}
 
+	bool use_vpl = (vpl_light_steps >= 2);
+	int eff_bands = use_vpl ? 0 : shading_bands;
+
 	float ndotl_lit = ndotl * (1.0 - shadow_occ * clamp(shadow_strength, 0.0, 1.0));
-	if (shading_bands > 1) {
+	if (eff_bands > 1) {
 		float dither_px = bayer4x4(art_ipx);
-		ndotl_lit = quantize_light_scalar(ndotl_lit, shading_bands, dither_px);
+		ndotl_lit = quantize_light_scalar(ndotl_lit, eff_bands, dither_px);
 	}
 
 	float wall_amb = mix(1.0, 0.86, wall_n_blend);
 	float sun_mul = (0.62 + 0.52 * ndotl_lit) * wall_amb;
 	vec3 rgb = albedo * sun_mul;
+
+	// v1.7.0 C2: Chroma-preserving classic VPL stepped lighting (bypasses Bayer dither when >= 2)
+	if (use_vpl) {
+		vec3 pt_light = vec3(0.0);
+		vec3 sl_light = vec3(0.0);
+		if (fow_is_vis) {
+			if (u_point_light_count > 0) {
+				pt_light = eval_unified_point_lights(vec3(hit_w, hit_z), n_w, 0, 0.0);
+			}
+			if (u_searchlight_count > 0) {
+				sl_light = eval_searchlights(vec3(hit_w, hit_z), n_w);
+			}
+		}
+		vec3 lit = vec3(sun_mul) + (pt_light + sl_light);
+		float lum = dot(lit, vec3(0.299, 0.587, 0.114));
+		float half_s = float(vpl_light_steps) * 0.5;
+		float q = floor(clamp(lum, 0.0, 2.0) * half_s + 0.5) / half_s;
+		lit *= (q / max(1e-4, lum));
+		rgb = albedo * lit;
+	}
 
 	// Oklab ΔL=0 Hue-Shift (matching sprite_stack_fast.gdshader)
 	if (hue_shift_strength > 0.001) {
@@ -1135,21 +1336,17 @@ void fragment() {
 		rgb = oklab_to_srgb(ok);
 	}
 
-	// v1.6.0 U3: Evaluate FoW before point lights so SHROUD/EXPLORED zero out dynamic light contribution
-	bool fow_is_vis = true;
-	bool fow_is_exp = true;
-	if (fow_enabled) {
-		vec2 fv = sample_fow_presplit(hit_w);
-		float d_fow = bayer4x4(art_ipx);
-		fow_is_vis = fv.y >= d_fow;
-		fow_is_exp = fv.x >= d_fow;
-	}
-
-	// v1.6.0 U1: Unified Dynamic Point Lights (after Oklab ΔL=0; NORMAL output below stays intact for PointLight2D)
-	if (u_point_light_count > 0 && fow_is_vis) {
-		float pt_dither = (shading_bands > 1) ? bayer4x4(art_ipx) : 0.0;
-		vec3 pt_light = eval_unified_point_lights(vec3(hit_w, hit_z), n_w, shading_bands, pt_dither);
-		rgb += albedo * pt_light;
+	// v1.6.0 U1 / v1.7.0 C2: Unified Dynamic Point Lights & Searchlights (default vpl_light_steps < 2 path verbatim)
+	if (!use_vpl && fow_is_vis) {
+		if (u_point_light_count > 0) {
+			float pt_dither = (shading_bands > 1) ? bayer4x4(art_ipx) : 0.0;
+			vec3 pt_light = eval_unified_point_lights(vec3(hit_w, hit_z), n_w, shading_bands, pt_dither);
+			rgb += albedo * pt_light;
+		}
+		if (u_searchlight_count > 0) {
+			vec3 sl_light = eval_searchlights(vec3(hit_w, hit_z), n_w);
+			rgb += albedo * sl_light;
+		}
 	}
 
 	// v1.6.0 U3: FoW tint applied AFTER lighting & Oklab (SHROUD ~0.14x cool dark; EXPLORED ~0.52x cool blue-tinted)
@@ -1187,6 +1384,49 @@ void fragment() {
 				}
 				if (draw_px) {
 					rgb = mix(rgb, rci.rgb, clamp(r_alpha, 0.0, 1.0));
+				}
+			}
+		}
+	}
+
+	// v1.7.0 C2: Sonic wave rim shimmer & WAVE_LASER (kind == 2), strictly gated on fow_is_vis
+	if (fow_is_vis) {
+		if (sonic_shimmer_amt > 0.001) {
+			rgb = mix(rgb, mix(rgb, sonic_shimmer_col, 0.65) + sonic_shimmer_col * 0.25, clamp(sonic_shimmer_amt * 0.55, 0.0, 0.85));
+		}
+		if (u_tactical_wave_count > 0) {
+			vec2 q_w = snap_xy(hit_w);
+			int wcnt_l = clamp(u_tactical_wave_count, 0, 4);
+			for (int wi = 0; wi < 4; wi++) {
+				if (wi >= wcnt_l) {
+					break;
+				}
+				vec4 wpar = u_tactical_wave_params[wi];
+				int wkind = int(floor(wpar.x + 0.5));
+				if (wkind != 2) {
+					continue;
+				}
+				vec4 wp01 = u_tactical_wave_p0_p1[wi];
+				vec4 wci = u_tactical_wave_col_int[wi];
+				float fade = clamp(wpar.w, 0.0, 1.0);
+				if (fade <= 0.001 || wci.a <= 0.001) {
+					continue;
+				}
+				vec2 p0 = wp01.xy;
+				vec2 p1 = wp01.zw;
+				vec2 seg = p1 - p0;
+				float seg_l2 = dot(seg, seg);
+				float u = (seg_l2 > 1e-4) ? clamp(dot(q_w - p0, seg) / seg_l2, 0.0, 1.0) : 0.0;
+				float d = length(q_w - (p0 + seg * u));
+				float core_w = max(0.25, wpar.y);
+				float halo_w = max(core_w + 0.5, wpar.z);
+				if (d <= core_w) {
+					vec3 core_col = mix(wci.rgb, vec3(1.0, 0.98, 0.96), 0.78);
+					rgb = mix(rgb, core_col, clamp(fade * wci.a, 0.0, 1.0));
+				} else if (d <= halo_w) {
+					float ht = 1.0 - (d - core_w) / max(1e-4, halo_w - core_w);
+					float h_step = floor(clamp(ht, 0.0, 1.0) * 3.0 + 0.5) / 3.0;
+					rgb = mix(rgb, wci.rgb, clamp(h_step * 0.65 * fade * wci.a, 0.0, 0.85));
 				}
 			}
 		}
