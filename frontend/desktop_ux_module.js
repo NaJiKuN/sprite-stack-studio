@@ -19,6 +19,7 @@ const LS_DISPLAY_PREFS = "vs.displayPrefs";
 const LS_SPLIT_RATIO = "vs.splitRatio";
 const LS_SECTIONS = "vs.sections";
 const LAYOUT_SIZES_KEY = "vs.layoutSizes";
+const LS_THEME = "vs_studio_theme";
 
 const DEFAULT_SPLIT_RATIO = 0.65;
 const MIN_CENTER_W = 420;
@@ -1614,9 +1615,319 @@ export function initDesktopUx({
     });
   }
 
-  // ==================== 8. CONTEXTUAL SHORTCUTS & ESC STACK ====================
+  // ==================== 8. THEME PERSISTENCE & COMMAND PALETTE (v1.7.0) ====================
+
+  const themeToggleBtn = document.getElementById("btn-theme-toggle");
+  const themeLabelEl = document.getElementById("utb-theme-label");
+  const cmdkDialog = document.getElementById("command-palette-dialog");
+  const cmdkInput = document.getElementById("cmdk-input");
+  const cmdkList = document.getElementById("cmdk-list");
+  const cmdkCloseBtn = document.getElementById("cmdk-close");
+  const cmdkOpenBtn = document.getElementById("btn-open-cmdk");
+
+  let cmdkOpener = null;
+  let cmdkItems = [];
+  let cmdkActiveIdx = 0;
+
+  function normalizeTheme(theme) {
+    return theme === "high-contrast" ? "high-contrast" : "dark";
+  }
+
+  function getTheme() {
+    try {
+      const stored = localStorage.getItem(LS_THEME);
+      if (stored === "high-contrast" || stored === "dark") return stored;
+    } catch (_) {}
+    return normalizeTheme(document.documentElement.dataset.theme);
+  }
+
+  function syncThemeButton() {
+    const active = normalizeTheme(document.documentElement.dataset.theme || getTheme());
+    const isHc = active === "high-contrast";
+    if (themeToggleBtn) {
+      themeToggleBtn.setAttribute("aria-pressed", isHc ? "true" : "false");
+    }
+    if (themeLabelEl) {
+      const key = isHc ? "utb_theme_hc" : "utb_theme_dark";
+      themeLabelEl.dataset.i18n = key;
+      themeLabelEl.textContent = t(key);
+    }
+  }
+
+  function setTheme(theme) {
+    const next = normalizeTheme(theme);
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem(LS_THEME, next);
+    } catch (_) {}
+    syncThemeButton();
+    return next;
+  }
+
+  function initTheme() {
+    let initial = "dark";
+    try {
+      const saved = localStorage.getItem(LS_THEME);
+      if (saved === "high-contrast" || saved === "dark") initial = saved;
+    } catch (_) {}
+    setTheme(initial);
+    themeToggleBtn?.addEventListener("click", () => {
+      setTheme(getTheme() === "high-contrast" ? "dark" : "high-contrast");
+    });
+    window.addEventListener("voxelstack:langchange", () => syncThemeButton());
+  }
+
+  function isCommandPaletteOpen() {
+    return Boolean(cmdkDialog && !cmdkDialog.hidden);
+  }
+
+  function focusTrackBSection(selectors) {
+    const nav = window.__voxelStudioNav;
+    nav?.switchWorkspace?.("maps");
+    requestAnimationFrame(() => {
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (el) {
+          el.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          el.focus?.({ preventScroll: true });
+          break;
+        }
+      }
+    });
+  }
+
+  function buildCommandItems() {
+    const nav = window.__voxelStudioNav || {};
+    const items = [];
+
+    const add = (id, group, label, meta, searchExtra, run) => {
+      items.push({ id, group, label, meta, search: `${label} ${meta} ${group} ${searchExtra || ""}`.toLowerCase(), run });
+    };
+
+    const gWs = t("cmdk_grp_workspaces");
+    add("ws-asset", gWs, t("ws_asset"), "Asset", "asset studio viewport sprite 3d 4view استوديو الأصول", () => nav.switchWorkspace?.("asset"));
+    add("ws-csg", gWs, t("ws_csg"), "CSG/PLY", "csg ply forge look-round aesthetic_qa مسبك", () => nav.switchWorkspace?.("csg"));
+    add("ws-maps", gWs, t("ws_maps"), "Track B", "world maps roster terrain track b العالم خرائط", () => nav.switchWorkspace?.("maps"));
+    add("ws-export", gWs, t("ws_export"), "Export/QA", "universal export aseprite html tileset presenter التصدير الشامل", () => nav.switchWorkspace?.("export"));
+
+    const gRender = t("cmdk_grp_render");
+    add("path-a", gRender, t("cmdk_cmd_path_a"), "Path A", "path a classic 2d z-stack", () => nav.setPathMode?.("path_a"));
+    add("path-b", gRender, t("cmdk_cmd_path_b"), "Path B", "path b webgl2 hybrid gl", () => nav.setPathMode?.("path_b"));
+
+    const gVm = t("cmdk_grp_viewmode");
+    add("vm-final", gVm, t("cmdk_cmd_vm_final"), "final", "viewmode final lit نهائي", () => nav.setViewMode?.("final"));
+    add("vm-stack", gVm, t("cmdk_cmd_vm_sprite_stack"), "sprite_stack", "viewmode sprite stack slices تكديس", () => nav.setViewMode?.("sprite_stack"));
+    add("vm-norm", gVm, t("cmdk_cmd_vm_normals"), "normals", "viewmode normals normal نورمال", () => nav.setViewMode?.("normals"));
+    add("vm-ao", gVm, t("cmdk_cmd_vm_volume_ao"), "volume_ao", "viewmode volume ao occlusion حجمي", () => nav.setViewMode?.("volume_ao"));
+    add("vm-wipe", gVm, t("cmdk_cmd_vm_wipe"), "wipe", "viewmode wipe compare مسح", () => nav.setViewMode?.("wipe"));
+
+    const gPres = t("cmdk_grp_presenter");
+    add("pres-nearest", gPres, `${t("utb_presenter")}: ${t("utb_pres_nearest")}`, "Nearest", "presenter nearest pixel أقرب جار", () => nav.setPresenterMode?.("nearest"));
+    add("pres-sb", gPres, `${t("utb_presenter")}: ${t("utb_pres_sharp_bilinear")}`, "Sharp-Bilinear", "presenter sharp bilinear", () => nav.setPresenterMode?.("sharp-bilinear"));
+    add("pres-int", gPres, `${t("utb_presenter")}: ${t("utb_pres_integer")}`, "Integer", "presenter integer scale عددي", () => nav.setPresenterMode?.("integer"));
+    add("pres-crt", gPres, `${t("utb_presenter")}: ${t("utb_pres_crt_subtle")}`, "CRT Subtle", "presenter crt subtle scanline", () => nav.setPresenterMode?.("crt-subtle"));
+
+    const gTools = t("cmdk_grp_tools");
+    add("tool-tactical", gTools, t("cmdk_cmd_tactical_lab"), "Track B", "tactical lab searchlight sonic laser burrow jumpjet vpl مختبر التكتيك", () =>
+      focusTrackBSection(["#v153-trackb-tactical-lab", "#v153-tactical-lab", "#v153-panel-maps .v153-card"])
+    );
+    add("tool-forensics", gTools, t("cmdk_cmd_forensics"), "Forensics", "lockstep forensics diff sim-probe hash divergence تزامن", () =>
+      focusTrackBSection(["#v153-forensics-panel", "#v153-lockstep-forensics", "#v153-btn-sim-probe"])
+    );
+
+    const gAct = t("cmdk_grp_actions");
+    add("act-bake", gAct, t("btn_bake"), "Ctrl+Enter", "bake 1.0 production خبز", () => document.getElementById("btn-bake")?.click());
+    add("act-save", gAct, t("btn_save_proj"), "Ctrl+S", "save project ssproj حفظ", () => document.getElementById("btn-save-proj")?.click());
+    add("act-zip", gAct, t("btn_export_zip"), "ZIP", "export zip bundle تصدير", () => document.getElementById("btn-export-zip")?.click());
+    add("act-lang", gAct, t("cmdk_cmd_toggle_lang"), getLang() === "ar" ? "AR→EN" : "EN→AR", "language arabic english لغة عربي انجليزي", () => {
+      document.getElementById(getLang() === "ar" ? "lang-en" : "lang-ar")?.click();
+    });
+    add("act-theme", gAct, t("cmdk_cmd_toggle_theme"), getTheme() === "high-contrast" ? "HC→Dark" : "Dark→HC", "theme dark high contrast مظهر داكن تباين", () => {
+      setTheme(getTheme() === "high-contrast" ? "dark" : "high-contrast");
+    });
+    add("act-keys", gAct, t("cmdk_cmd_shortcuts"), "?", "keyboard shortcuts help اختصارات", () => openShortcuts(cmdkOpener));
+
+    const assets = typeof nav.getAssets === "function" ? nav.getAssets() : [];
+    const gAssets = t("cmdk_grp_assets");
+    for (const a of assets || []) {
+      if (!a?.asset_id) continue;
+      const display = (getLang() === "en" ? a.name_en || a.name : a.name_ar || a.name) || a.asset_id;
+      add(`asset-${a.asset_id}`, gAssets, display, a.asset_id, `${a.name || ""} ${a.name_ar || ""} ${a.name_en || ""} ${a.category || ""} ${a.faction || ""}`, () => {
+        nav.selectAssetById?.(a.asset_id);
+      });
+    }
+
+    return items;
+  }
+
+  function renderCommandList(query = "") {
+    if (!cmdkList) return;
+    const q = String(query || "").trim().toLowerCase();
+    const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+    const all = buildCommandItems();
+    cmdkItems = terms.length ? all.filter((it) => terms.every((tm) => it.search.includes(tm))) : all;
+
+    cmdkList.textContent = "";
+    if (cmdkItems.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "cmdk-empty";
+      empty.textContent = t("cmdk_empty");
+      cmdkList.appendChild(empty);
+      cmdkActiveIdx = -1;
+      cmdkInput?.removeAttribute("aria-activedescendant");
+      return;
+    }
+
+    cmdkActiveIdx = clamp(cmdkActiveIdx, 0, cmdkItems.length - 1);
+    let lastGroup = "";
+    cmdkItems.forEach((it, idx) => {
+      if (it.group !== lastGroup) {
+        lastGroup = it.group;
+        const gEl = document.createElement("div");
+        gEl.className = "cmdk-group-lbl";
+        gEl.textContent = it.group;
+        cmdkList.appendChild(gEl);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = `cmdk-opt-${idx}`;
+      btn.className = `cmdk-item${idx === cmdkActiveIdx ? " is-active" : ""}`;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === cmdkActiveIdx ? "true" : "false");
+
+      const lbl = document.createElement("span");
+      lbl.className = "cmdk-item-label";
+      lbl.textContent = it.label;
+
+      const meta = document.createElement("span");
+      meta.className = "cmdk-item-meta";
+      meta.textContent = it.meta;
+
+      btn.appendChild(lbl);
+      btn.appendChild(meta);
+
+      btn.addEventListener("pointerenter", () => {
+        setActiveCmdkIndex(idx, false);
+      });
+      btn.addEventListener("click", () => {
+        executeCmdkIndex(idx);
+      });
+      cmdkList.appendChild(btn);
+    });
+    cmdkInput?.setAttribute("aria-activedescendant", `cmdk-opt-${cmdkActiveIdx}`);
+  }
+
+  function setActiveCmdkIndex(nextIdx, scroll = true) {
+    if (!cmdkItems.length) return;
+    cmdkActiveIdx = ((nextIdx % cmdkItems.length) + cmdkItems.length) % cmdkItems.length;
+    cmdkList?.querySelectorAll(".cmdk-item").forEach((el, idx) => {
+      const active = idx === cmdkActiveIdx;
+      el.classList.toggle("is-active", active);
+      el.setAttribute("aria-selected", active ? "true" : "false");
+      if (active && scroll) {
+        el.scrollIntoView?.({ block: "nearest" });
+      }
+    });
+    cmdkInput?.setAttribute("aria-activedescendant", `cmdk-opt-${cmdkActiveIdx}`);
+  }
+
+  function executeCmdkIndex(idx) {
+    const item = cmdkItems[idx];
+    if (!item) return;
+    closeCommandPalette({ restoreFocus: false });
+    try {
+      item.run?.();
+    } catch (err) {
+      console.error("Command palette action failed:", err);
+    }
+  }
+
+  function openCommandPalette(openerEl = null) {
+    if (!cmdkDialog) return;
+    if (!isCommandPaletteOpen()) {
+      cmdkOpener =
+        openerEl && openerEl !== document.body
+          ? openerEl
+          : document.activeElement && document.activeElement !== document.body
+            ? document.activeElement
+            : cmdkOpenBtn;
+    }
+    setExportMenuOpen(false);
+    setMoreMenuOpen(false);
+    cmdkDialog.hidden = false;
+    cmdkActiveIdx = 0;
+    if (cmdkInput) {
+      cmdkInput.value = "";
+      cmdkInput.setAttribute("aria-expanded", "true");
+    }
+    renderCommandList("");
+    requestAnimationFrame(() => cmdkInput?.focus?.());
+  }
+
+  function closeCommandPalette({ restoreFocus = true } = {}) {
+    if (!isCommandPaletteOpen()) return false;
+    cmdkDialog.hidden = true;
+    cmdkInput?.setAttribute("aria-expanded", "false");
+    if (restoreFocus) {
+      const target = cmdkOpener && cmdkOpener.isConnected ? cmdkOpener : cmdkOpenBtn;
+      target?.focus?.();
+    }
+    return true;
+  }
+
+  function initCommandPalette() {
+    cmdkOpenBtn?.addEventListener("click", () => openCommandPalette(cmdkOpenBtn));
+    cmdkCloseBtn?.addEventListener("click", () => closeCommandPalette({ restoreFocus: true }));
+    cmdkDialog?.addEventListener("click", (e) => {
+      if (e.target === cmdkDialog) closeCommandPalette({ restoreFocus: true });
+    });
+
+    cmdkInput?.addEventListener("input", () => {
+      cmdkActiveIdx = 0;
+      renderCommandList(cmdkInput.value);
+    });
+
+    cmdkInput?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveCmdkIndex(cmdkActiveIdx + 1, true);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveCmdkIndex(cmdkActiveIdx - 1, true);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        executeCmdkIndex(cmdkActiveIdx);
+      }
+    });
+
+    // Highest priority capture handler for Ctrl+K/Cmd+K and Escape over Command Palette
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        const mod = e.ctrlKey || e.metaKey;
+        if (mod && !e.altKey && String(e.key || "").toLowerCase() === "k") {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (isCommandPaletteOpen()) closeCommandPalette({ restoreFocus: true });
+          else openCommandPalette(document.activeElement);
+          return;
+        }
+        if (e.key === "Escape" && isCommandPaletteOpen()) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          closeCommandPalette({ restoreFocus: true });
+        }
+      },
+      true
+    );
+  }
+
+  // ==================== 9. CONTEXTUAL SHORTCUTS & ESC STACK ====================
 
   function closeTopLayer() {
+    if (closeCommandPalette({ restoreFocus: true })) {
+      return true;
+    }
     if (inspector?.cancelActiveShape?.()) {
       return true;
     }
@@ -1834,6 +2145,8 @@ export function initDesktopUx({
 
   // ==================== BOOTSTRAP ====================
 
+  initTheme();
+  initCommandPalette();
   initViewportPanels();
   initDisplayPrefs();
   initPlaybackBar();
@@ -1855,6 +2168,11 @@ export function initDesktopUx({
     applyDisplayPrefs,
     closeTopLayer,
     openShortcuts,
-    refreshSearch
+    refreshSearch,
+    getTheme,
+    setTheme,
+    syncThemeButton,
+    openCommandPalette,
+    closeCommandPalette
   };
 }

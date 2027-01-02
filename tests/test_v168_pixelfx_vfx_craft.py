@@ -46,7 +46,7 @@ Covers:
 7. Ecosystem contract & release guards:
    - `VERSION == "1.6.8"`, `package.json` & `.claude-plugin/{plugin,marketplace}.json`
      (both `metadata.version` & `plugins[0].version`) == `"1.6.8"`.
-   - `sw.js` `v285` (`32` `SHELL_URLS`) & `0` `"v283"` / `"?v=283"` in `frontend/`
+   - `sw.js` `v286` (`32` `SHELL_URLS`) & `0` `"v283"` / `"?v=283"` in `frontend/`
      (never bare `"283"`).
    - `22` CLI subcommands, `22` JS files, `16` skill `.md` files.
    - `SpriteStackVfx2D.*` symbol anti-drift check on
@@ -963,7 +963,7 @@ class TestGifSpritesheetAndCliV168(unittest.TestCase):
 
 
 class TestEcosystemContractsV168(unittest.TestCase):
-    """VERSION 1.6.8, v285 SW cache, counts, unified_2d_api anti-drift & dual-registered G34."""
+    """VERSION 1.6.8, v286 SW cache, counts, unified_2d_api anti-drift & dual-registered G34."""
 
     def test_release_version_cache_counts_skill_symbols_and_g34_registration(self) -> None:
         # 1. VERSION, package.json, plugin.json, marketplace.json (both metadata & plugins[0]) parity >= 1.6.8
@@ -978,9 +978,9 @@ class TestEcosystemContractsV168(unittest.TestCase):
         parsed = tuple(int(x) for x in ver_txt.split("."))
         self.assertGreaterEqual(parsed, (1, 6, 8), f"Expected version >= 1.6.8, got {ver_txt}")
 
-        # 2. sw.js v285 (32 SHELL_URLS) & 0 "v283" / "?v=283" in frontend/ (NEVER bare "283"!)
+        # 2. sw.js v286 (32 SHELL_URLS) & 0 "v283" / "?v=283" in frontend/ (NEVER bare "283"!)
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v285";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
         shell_match = re.search(r"const SHELL_URLS\s*=\s*\[(.*?)\];", sw_text, flags=re.DOTALL)
         self.assertIsNotNone(shell_match)
         shell_urls = re.findall(r'"([^"]+)"', shell_match.group(1))

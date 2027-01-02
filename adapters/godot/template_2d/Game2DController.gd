@@ -71,6 +71,10 @@ var _sdk_2d_dir: String = ""
 var _terrain_script: Script = null
 var _batch_script: Script = null
 var _stack_script: Script = null
+var _motion_script: Script = null
+var _burrow_class: Script = null
+var _jumpjet_class: Script = null
+var _override_stack_class: Script = null
 
 var _terrain: Node2D = null
 var _batch: Node2D = null
@@ -101,10 +105,16 @@ var _enhanced_water: bool = false
 var _foliage_wind_enabled: bool = false
 var _beacon_jet_enabled: bool = false
 var _crater_tool_active: bool = false
+var _searchlight_demo_enabled: bool = false
+var _vpl_light_steps: int = 0
 var _initialized: bool = false
 
 var _units: Array[Dictionary] = []
 var _selected_ids: Array[String] = []
+var _burrow_bodies: Dictionary = {}
+var _jumpjet_bodies: Dictionary = {}
+var _override_stacks: Dictionary = {}
+var _override_tokens: Dictionary = {}
 var _trees: Array[Dictionary] = []
 var _rotor_demo: Variant = null
 var _fixed_wing_craft: Variant = null
@@ -155,9 +165,14 @@ func _ready() -> void:
 	_terrain_script = load(_sdk_2d_dir.path_join("VoxelTerrainCanvas2D.gd")) as Script
 	_batch_script = load(_sdk_2d_dir.path_join("SpriteStackBatch2D.gd")) as Script
 	_stack_script = load(_sdk_2d_dir.path_join("SpriteStack2D.gd")) as Script
-	if _terrain_script == null or _batch_script == null or _stack_script == null:
+	_motion_script = load(_sdk_2d_dir.path_join("SpriteStackMotion2D.gd")) as Script
+	if _terrain_script == null or _batch_script == null or _stack_script == null or _motion_script == null:
 		push_error("[Game2DController] Failed to load 2D SDK scripts from: %s" % _sdk_2d_dir)
 		return
+	var motion_consts: Dictionary = _motion_script.get_script_constant_map()
+	_burrow_class = motion_consts.get("SubterraneanBurrow2D", null) as Script
+	_jumpjet_class = motion_consts.get("JumpjetBody2D", null) as Script
+	_override_stack_class = motion_consts.get("LocomotionOverrideStack2D", null) as Script
 
 	_fow_enabled = start_with_fow
 	_xray_enabled = start_with_xray
@@ -191,6 +206,10 @@ func _ready() -> void:
 	_hud.call("sync_rotor_button", false)
 	_hud.call("sync_beacon_button", false)
 	_hud.call("sync_crater_tool_button", _crater_tool_active)
+	_hud.call("sync_presenter_mode", _presenter_mode)
+	_hud.call("sync_searchlight_button", _searchlight_demo_enabled)
+	_hud.call("sync_vpl_steps", _vpl_light_steps)
+	_hud.call("sync_burrow_button", false)
 	_hud.connect("fow_toggled", set_fow_enabled)
 	_hud.connect("xray_toggled", set_xray_enabled)
 	_hud.connect("water_toggled", set_enhanced_water)
@@ -203,6 +222,14 @@ func _ready() -> void:
 	_hud.connect("vfx_preset_pressed", func() -> void: trigger_vfx_preset_cycle())
 	_hud.connect("quicksave_requested", func() -> void: quicksave())
 	_hud.connect("quickload_requested", func() -> void: quickload())
+	_hud.connect("presenter_mode_selected", func(mode_name: String) -> void: set_presenter_mode(mode_name))
+	_hud.connect("searchlight_toggled", set_searchlight_demo_enabled)
+	_hud.connect("vpl_steps_selected", set_vpl_light_steps)
+	_hud.connect("sonic_wave_requested", func() -> void: trigger_demo_sonic_wave())
+	_hud.connect("laser_beam_requested", func() -> void: trigger_demo_laser_beam())
+	_hud.connect("burrow_toggled", func(on: bool) -> void: set_selected_burrow_enabled(on))
+	_hud.connect("jumpjet_requested", func() -> void: trigger_selected_jumpjet())
+	_hud.connect("minimap_pan_requested", _on_minimap_pan_requested)
 
 	_initialized = true
 	load_map(initial_map_name)
@@ -215,13 +242,21 @@ func _exit_tree() -> void:
 	set_process_unhandled_input(false)
 	_initialized = false
 	_transient_lights.clear()
+	_clear_all_unit_motion()
 	_clear_all_unit_fx()
 	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("clear_trauma_kick"):
 		_camera_rig.call("clear_trauma_kick")
 	set_beacon_jet_demo_enabled(false)
 	despawn_rotor_demo_craft()
 	_clear_all_trooper_brushes()
+	_searchlight_demo_enabled = false
 	if _terrain != null and is_instance_valid(_terrain):
+		if _terrain.has_method("clear_searchlights"):
+			_terrain.call("clear_searchlights")
+		if _terrain.has_method("sync_searchlights_to_batch"):
+			_terrain.call("sync_searchlights_to_batch", _batch)
+		if _terrain.has_method("clear_tactical_waves"):
+			_terrain.call("clear_tactical_waves")
 		if _terrain.has_method("clear_air_field"):
 			_terrain.call("clear_air_field")
 		if _terrain.has_method("clear_water_wakes"):
@@ -236,7 +271,13 @@ func _exit_tree() -> void:
 		if _batch.has_method("clear_swarm_batch"):
 			_batch.call("clear_swarm_batch")
 	_selected_ids.clear()
+	if _hud != null and is_instance_valid(_hud) and _hud.has_method("clear_minimap_texture"):
+		_hud.call("clear_minimap_texture")
 	_teardown_presenter_nodes(false, false)
+	_burrow_class = null
+	_jumpjet_class = null
+	_override_stack_class = null
+	_motion_script = null
 
 
 func _process(delta: float) -> void:
@@ -530,6 +571,8 @@ func set_presenter_mode(mode_name_or_int: Variant, src_size: Vector2i = Vector2i
 	if _initialized:
 		_sync_scene()
 		_update_hud_status()
+	if _hud != null and is_instance_valid(_hud) and _hud.has_method("sync_presenter_mode"):
+		_hud.call("sync_presenter_mode", _presenter_mode)
 	return _presenter_mode
 
 
@@ -571,6 +614,7 @@ func _clear_all_trooper_brushes() -> void:
 
 
 func _clear_units() -> void:
+	_clear_all_unit_motion()
 	_clear_all_trooper_brushes()
 	for u in _units:
 		var node: Node2D = u.get("node", null) as Node2D
@@ -778,7 +822,15 @@ func load_map(map_name: String) -> bool:
 		_camera_rig.call("clear_trauma_kick")
 	set_beacon_jet_demo_enabled(false)
 	despawn_rotor_demo_craft()
+	_searchlight_demo_enabled = false
+	_clear_all_unit_motion()
 	_clear_all_trooper_brushes()
+	if _terrain.has_method("clear_searchlights"):
+		_terrain.call("clear_searchlights")
+	if _terrain.has_method("sync_searchlights_to_batch"):
+		_terrain.call("sync_searchlights_to_batch", _batch)
+	if _terrain.has_method("clear_tactical_waves"):
+		_terrain.call("clear_tactical_waves")
 	if _terrain.has_method("clear_air_field"):
 		_terrain.call("clear_air_field")
 	if _terrain.has_method("clear_water_wakes"):
@@ -815,6 +867,7 @@ func load_map(map_name: String) -> bool:
 
 	_reveal_all_friendly_fow(true)
 	_rebuild_tactical_rings()
+	_rebuild_minimap_terrain()
 	_sync_scene()
 	if _hud != null:
 		_hud.call("sync_map_selector", _current_map_name)
@@ -824,6 +877,10 @@ func load_map(map_name: String) -> bool:
 		_hud.call("sync_foliage_button", _foliage_wind_enabled)
 		_hud.call("sync_rotor_button", false)
 		_hud.call("sync_beacon_button", false)
+		_hud.call("sync_presenter_mode", _presenter_mode)
+		_hud.call("sync_searchlight_button", _searchlight_demo_enabled)
+		_hud.call("sync_vpl_steps", _vpl_light_steps)
+		_hud.call("sync_burrow_button", false)
 		_hud.call("set_status_message", "Loaded %s" % _current_map_name)
 	_update_hud_status()
 	return true
@@ -1060,7 +1117,7 @@ func _sync_scene() -> void:
 	var unit_specs: Array[Dictionary] = []
 	for u in _units:
 		var uxy: Vector2 = u["world_xy"] as Vector2
-		var wz: float = _sample_unit_surface_z(u, uxy)
+		var wz: float = _sample_unit_surface_z(u, uxy) + float(u.get("jumpjet_alt_vox", 0.0)) + float(u.get("override_alt_vox", 0.0))
 		u["world_z"] = wz
 		unit_specs.append({
 			"node": u["node"],
@@ -1119,6 +1176,13 @@ func _update_hud_status() -> void:
 		crater_cnt,
 		_selected_ids.size()
 	)
+	var sel_state: Dictionary = get_selected_unit_hud_state()
+	if _hud.has_method("update_selected_unit_card"):
+		_hud.call("update_selected_unit_card", sel_state)
+	if _hud.has_method("sync_burrow_button"):
+		_hud.call("sync_burrow_button", int(sel_state.get("burrow_raw_state", 0)) != 0)
+	if _hud.has_method("update_minimap"):
+		_hud.call("update_minimap", get_minimap_snapshot())
 
 
 func step_simulation(dt: float, step_wakes: bool = true) -> void:
@@ -1321,6 +1385,18 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 					fnode.call("emit_contrail_dot", tail_off, Color(0.92, 0.96, 1.0, 0.88), 2.0, 0.65)
 				fd["contrail_cooldown"] = c_cd
 
+	if _terrain != null and is_instance_valid(_terrain):
+		if _searchlight_demo_enabled:
+			if _terrain.has_method("step_searchlights"):
+				_terrain.call("step_searchlights", step_dt)
+			if _terrain.has_method("sync_searchlights_to_batch"):
+				_terrain.call("sync_searchlights_to_batch", _batch)
+		if _terrain.has_method("step_tactical_waves"):
+			_terrain.call("step_tactical_waves", step_dt)
+
+	if _step_unit_motion(step_dt, bounds):
+		any_moved = true
+
 	# Guard wake, air-field, and unit FX/hit-state stepping: in SceneTree, nodes step themselves at 1.0x.
 	if step_wakes:
 		if _terrain != null and is_instance_valid(_terrain):
@@ -1369,7 +1445,8 @@ func step_simulation(dt: float, step_wakes: bool = true) -> void:
 
 	_sync_scene()
 	_hud_refresh_accum += step_dt
-	if any_moved or _hud_refresh_accum >= 0.15:
+	var hud_interval: float = 0.05 if _searchlight_demo_enabled else 0.15
+	if any_moved or _hud_refresh_accum >= hud_interval:
 		_hud_refresh_accum = 0.0
 		_update_hud_status()
 
@@ -2041,6 +2118,633 @@ func set_crater_tool_active(active: bool) -> void:
 		_hud.call("set_status_message", "Crater tool ON (LMB to fire)" if _crater_tool_active else "Crater tool OFF")
 
 
+# --- v1.7.1 Tactical HUD, Minimap, Searchlights, Waves & Motion Controls ---
+
+static func _burrow_state_label(raw_state: int) -> String:
+	match raw_state:
+		0:
+			return "SURFACE"
+		1, 2:
+			return "BURROWING"
+		3:
+			return "UNDERGROUND"
+		4, 5, 6:
+			return "EMERGING"
+		_:
+			return "SURFACE"
+
+
+static func _override_kind_name(kind: int, params: Dictionary = {}) -> String:
+	var tag_s: String = str(params.get("tag", "")).strip_edges()
+	if not tag_s.is_empty():
+		return tag_s
+	match kind:
+		1:
+			return "shove_spin"
+		2:
+			return "magnetic_pull"
+		3:
+			return "airlift_carry"
+		4:
+			return "emp_stall"
+		_:
+			return "NONE"
+
+
+func _get_unit_dict_by_id(unit_id: String) -> Dictionary:
+	for u in _units:
+		if str(u["id"]) == unit_id:
+			return u
+	return {}
+
+
+func _get_selected_lead_unit(fallback_first: bool = false) -> Dictionary:
+	for sid in _selected_ids:
+		var ud: Dictionary = _get_unit_dict_by_id(sid)
+		if not ud.is_empty():
+			return ud
+	if fallback_first and not _units.is_empty():
+		return _units[0]
+	return {}
+
+
+func _ensure_unit_motion(u: Dictionary) -> void:
+	var uid: String = str(u["id"])
+	if not _burrow_bodies.has(uid) and _burrow_class != null:
+		var b: RefCounted = _burrow_class.new() as RefCounted
+		if b != null:
+			b.call("reset", u["world_xy"] as Vector2, deg_to_rad(float(u["heading_deg"])))
+			var unode: Node2D = u.get("node", null) as Node2D
+			if unode != null and is_instance_valid(unode):
+				b.call("sync_height_from_stack", unode)
+			_burrow_bodies[uid] = b
+	if not _jumpjet_bodies.has(uid) and _jumpjet_class != null:
+		var jj: RefCounted = _jumpjet_class.new() as RefCounted
+		if jj != null:
+			jj.call("reset", u["world_xy"] as Vector2, deg_to_rad(float(u["heading_deg"])))
+			_jumpjet_bodies[uid] = jj
+	if not _override_stacks.has(uid) and _override_stack_class != null:
+		var st: RefCounted = _override_stack_class.new() as RefCounted
+		if st != null:
+			_override_stacks[uid] = st
+
+
+func _pop_unit_override_token(uid: String, token_key: String) -> void:
+	if not _override_tokens.has(uid):
+		return
+	var tokens: Dictionary = _override_tokens[uid] as Dictionary
+	if not tokens.has(token_key):
+		return
+	var oid: int = int(tokens[token_key])
+	tokens.erase(token_key)
+	_override_tokens[uid] = tokens
+	if _override_stacks.has(uid):
+		var st: RefCounted = _override_stacks[uid] as RefCounted
+		if st != null and st.has_method("pop_override"):
+			st.call("pop_override", oid)
+
+
+func _push_unit_override_token(uid: String, token_key: String, kind: int, priority: int, params: Dictionary) -> void:
+	if not _override_stacks.has(uid):
+		return
+	var st: RefCounted = _override_stacks[uid] as RefCounted
+	if st == null:
+		return
+	var tokens: Dictionary = (_override_tokens.get(uid, {}) as Dictionary)
+	if tokens.has(token_key):
+		var existing_id: int = int(tokens[token_key])
+		if st.has_method("update_override_params") and bool(st.call("update_override_params", existing_id, params)):
+			return
+		tokens.erase(token_key)
+	if st.has_method("push_override"):
+		var oid: int = int(st.call("push_override", kind, priority, 0.0, params))
+		if oid >= 0:
+			tokens[token_key] = oid
+			_override_tokens[uid] = tokens
+
+
+func _clear_all_unit_motion() -> void:
+	for uid in _jumpjet_bodies.keys():
+		var jj: RefCounted = _jumpjet_bodies[uid] as RefCounted
+		if jj != null and jj.has_method("unregister_thruster_wash"):
+			jj.call("unregister_thruster_wash")
+	_burrow_bodies.clear()
+	_jumpjet_bodies.clear()
+	_override_stacks.clear()
+	_override_tokens.clear()
+	for u in _units:
+		u["jumpjet_alt_vox"] = 0.0
+		u["override_alt_vox"] = 0.0
+		var unode: Node2D = u.get("node", null) as Node2D
+		if unode != null and is_instance_valid(unode):
+			unode.set("clip_z_offset", 0.0)
+			if unode.has_method("clear_pose_layer"):
+				unode.call("clear_pose_layer", "burrow")
+				unode.call("clear_pose_layer", "jumpjet")
+				unode.call("clear_pose_layer", "loco_override")
+
+
+func _step_unit_motion(step_dt: float, bounds: Vector2) -> bool:
+	var any_moved: bool = false
+	var h_cb := func(wx: float, wy: float) -> float:
+		return _sample_ground_z(Vector2(wx, wy))
+	for u in _units:
+		var uid: String = str(u["id"])
+		var unode: Node2D = u.get("node", null) as Node2D
+		if unode == null or not is_instance_valid(unode):
+			continue
+		var root_pid: String = str(u.get("root_part_id", ""))
+		var u_moved: bool = false
+
+		if _burrow_bodies.has(uid):
+			var b: RefCounted = _burrow_bodies[uid] as RefCounted
+			if b != null:
+				var prev_bstate: int = int(b.get("state"))
+				var prev_bpos: Vector2 = b.get("pos_xy") as Vector2
+				if prev_bstate != 0:
+					var b_snap: Dictionary = b.call("step", step_dt) as Dictionary
+					var new_bpos: Vector2 = b_snap.get("pos_xy", prev_bpos) as Vector2
+					new_bpos.x = clampf(new_bpos.x, -bounds.x + 16.0, bounds.x - 16.0)
+					new_bpos.y = clampf(new_bpos.y, -bounds.y + 16.0, bounds.y - 16.0)
+					u["world_xy"] = new_bpos
+					u["heading_deg"] = fposmod(rad_to_deg(float(b_snap.get("heading_rad", 0.0))), 360.0)
+					if not root_pid.is_empty() and unode.has_method("set_part_angle_deg"):
+						unode.call("set_part_angle_deg", root_pid, float(u["heading_deg"]))
+					b.call("apply_to_stack", unode, "burrow")
+					if int(b_snap.get("state", 0)) == 0:
+						_pop_unit_override_token(uid, "burrow")
+					u_moved = true
+
+		if _jumpjet_bodies.has(uid):
+			var jj: RefCounted = _jumpjet_bodies[uid] as RefCounted
+			if jj != null:
+				var prev_jstate: int = int(jj.get("state"))
+				if prev_jstate != 0:
+					var j_snap: Dictionary = jj.call("step", step_dt, h_cb) as Dictionary
+					var new_jpos: Vector2 = j_snap.get("pos_xy", u["world_xy"] as Vector2) as Vector2
+					new_jpos.x = clampf(new_jpos.x, -bounds.x + 16.0, bounds.x - 16.0)
+					new_jpos.y = clampf(new_jpos.y, -bounds.y + 16.0, bounds.y - 16.0)
+					var alt_j: float = float(j_snap.get("altitude_vox", 0.0))
+					u["world_xy"] = new_jpos
+					u["jumpjet_alt_vox"] = alt_j
+					u["heading_deg"] = fposmod(rad_to_deg(float(j_snap.get("heading_rad", 0.0))), 360.0)
+					if not root_pid.is_empty() and unode.has_method("set_part_angle_deg"):
+						unode.call("set_part_angle_deg", root_pid, float(u["heading_deg"]))
+					jj.call("apply_to_stack", unode, "jumpjet")
+					if _terrain != null and is_instance_valid(_terrain) and jj.has_method("sync_thruster_wash"):
+						jj.call("sync_thruster_wash", _terrain, "jj_wash_%s" % uid)
+					if int(j_snap.get("state", 0)) == 0:
+						u["jumpjet_alt_vox"] = 0.0
+						_pop_unit_override_token(uid, "jumpjet")
+					u_moved = true
+				elif float(u.get("jumpjet_alt_vox", 0.0)) > 0.0:
+					u["jumpjet_alt_vox"] = 0.0
+					_pop_unit_override_token(uid, "jumpjet")
+
+		if _override_stacks.has(uid):
+			var st: RefCounted = _override_stacks[uid] as RefCounted
+			if st != null and bool(st.call("has_active_override")):
+				var active_ov: Dictionary = st.call("get_active_override") as Dictionary
+				var ov_params: Dictionary = (active_ov.get("params", {}) as Dictionary)
+				var is_managed_tag: bool = not str(ov_params.get("tag", "")).is_empty()
+				var base_st: Dictionary = {
+					"pos_xy": u["world_xy"] as Vector2,
+					"heading_rad": deg_to_rad(float(u["heading_deg"])),
+					"ground_z": _sample_ground_z(u["world_xy"] as Vector2),
+					"altitude_vox": float(u.get("jumpjet_alt_vox", 0.0)),
+					"shear_xy": Vector2.ZERO,
+					"squash_z": 1.0,
+				}
+				var ov_res: Dictionary = st.call("step", base_st, step_dt) as Dictionary
+				if bool(ov_res.get("override_active", false)):
+					if not is_managed_tag:
+						var o_pos: Vector2 = ov_res.get("pos_xy", u["world_xy"] as Vector2) as Vector2
+						u["world_xy"] = Vector2(
+							clampf(o_pos.x, -bounds.x + 16.0, bounds.x - 16.0),
+							clampf(o_pos.y, -bounds.y + 16.0, bounds.y - 16.0)
+						)
+						u["heading_deg"] = fposmod(rad_to_deg(float(ov_res.get("heading_rad", 0.0))), 360.0)
+						u["override_alt_vox"] = float(ov_res.get("alt_vox_delta", 0.0))
+						st.call("apply_to_stack", unode, "loco_override")
+						u_moved = true
+					else:
+						u["override_alt_vox"] = 0.0
+				else:
+					u["override_alt_vox"] = 0.0
+					st.call("apply_to_stack", unode, "loco_override")
+			elif float(u.get("override_alt_vox", 0.0)) != 0.0:
+				u["override_alt_vox"] = 0.0
+
+		if u_moved:
+			any_moved = true
+	return any_moved
+
+
+func _on_minimap_pan_requested(world_xy: Vector2) -> void:
+	if _camera_rig == null or not is_instance_valid(_camera_rig):
+		return
+	var bounds: Vector2 = _get_terrain_bounds()
+	var target := Vector2(
+		clampf(world_xy.x, -bounds.x, bounds.x),
+		clampf(world_xy.y, -bounds.y, bounds.y)
+	)
+	_camera_rig.call(
+		"set_camera_state",
+		target,
+		float(_camera_rig.get("orbit_deg")),
+		float(_camera_rig.get("pitch_deg")),
+		float(_camera_rig.get("pixel_scale"))
+	)
+
+
+func _rebuild_minimap_terrain() -> void:
+	if _hud == null or not is_instance_valid(_hud) or _terrain == null or not is_instance_valid(_terrain):
+		return
+	if not _hud.has_method("setup_minimap_terrain"):
+		return
+	const MM_SIZE: int = 64
+	var bounds: Vector2 = _get_terrain_bounds()
+	var img := Image.create(MM_SIZE, MM_SIZE, false, Image.FORMAT_RGBA8)
+	var has_water: bool = false
+	var wl_z: float = -900.0
+	var wl_v: Variant = _terrain.get("_water_level_z")
+	if wl_v != null and is_finite(float(wl_v)):
+		wl_z = float(wl_v)
+		has_water = wl_z > -900.0
+	var min_h: float = 1e9
+	var max_h: float = -1e9
+	var heights := PackedFloat32Array()
+	heights.resize(MM_SIZE * MM_SIZE)
+	var flooded := PackedByteArray()
+	flooded.resize(MM_SIZE * MM_SIZE)
+	var can_check_flood: bool = has_water and _terrain.has_method("is_flooded")
+	for py in range(MM_SIZE):
+		var v: float = (float(py) + 0.5) / float(MM_SIZE)
+		var wy: float = lerpf(-bounds.y, bounds.y, v)
+		for px in range(MM_SIZE):
+			var u: float = (float(px) + 0.5) / float(MM_SIZE)
+			var wx: float = lerpf(-bounds.x, bounds.x, u)
+			var h: float = _sample_ground_z(Vector2(wx, wy))
+			var idx: int = py * MM_SIZE + px
+			heights[idx] = h
+			var is_fl: bool = can_check_flood and bool(_terrain.call("is_flooded", wx, wy))
+			flooded[idx] = 1 if is_fl else 0
+			if not is_fl:
+				if h < min_h:
+					min_h = h
+				if h > max_h:
+					max_h = h
+	var h_span: float = maxf(1.0, max_h - min_h)
+	for py in range(MM_SIZE):
+		for px in range(MM_SIZE):
+			var idx: int = py * MM_SIZE + px
+			var h: float = heights[idx]
+			var col: Color
+			if flooded[idx] != 0:
+				var depth: float = clampf((wl_z - h) / 14.0, 0.0, 1.0)
+				col = Color(0.08, 0.25, 0.45, 1.0).lerp(Color(0.04, 0.12, 0.26, 1.0), depth)
+			else:
+				var t: float = clampf((h - min_h) / h_span, 0.0, 1.0)
+				var hl: float = heights[py * MM_SIZE + maxi(0, px - 1)]
+				var hu: float = heights[maxi(0, py - 1) * MM_SIZE + px]
+				var shade: float = clampf(0.88 + ((h - hl) + (h - hu)) * 0.035, 0.65, 1.22)
+				var base := Color(0.15, 0.24, 0.19, 1.0).lerp(Color(0.46, 0.48, 0.42, 1.0), t)
+				col = Color(clampf(base.r * shade, 0.0, 1.0), clampf(base.g * shade, 0.0, 1.0), clampf(base.b * shade, 0.0, 1.0), 1.0)
+			img.set_pixel(px, py, col)
+	_hud.call("setup_minimap_terrain", img, bounds)
+
+
+func get_selected_unit_hud_state() -> Dictionary:
+	var u: Dictionary = _get_selected_lead_unit(false)
+	if u.is_empty():
+		return {
+			"has_selection": false,
+			"selected_count": 0,
+			"id": "",
+			"kind": "",
+			"world_xy": Vector2.ZERO,
+			"altitude_vox": 0.0,
+			"burrow_state": "SURFACE",
+			"burrow_raw_state": 0,
+			"clip_z_offset": 0.0,
+			"override_name": "NONE",
+			"override_active": false,
+		}
+	var uid: String = str(u["id"])
+	var unode: Node2D = u.get("node", null) as Node2D
+	var raw_burrow: int = 0
+	if _burrow_bodies.has(uid):
+		var b: RefCounted = _burrow_bodies[uid] as RefCounted
+		if b != null:
+			raw_burrow = int(b.get("state"))
+	var alt_vox: float = float(u.get("jumpjet_alt_vox", 0.0)) + float(u.get("override_alt_vox", 0.0))
+	var clip_z: float = float(unode.get("clip_z_offset")) if (unode != null and is_instance_valid(unode)) else 0.0
+	var ov_name: String = "NONE"
+	var ov_active: bool = false
+	if _override_stacks.has(uid):
+		var st: RefCounted = _override_stacks[uid] as RefCounted
+		if st != null and bool(st.call("has_active_override")):
+			var ao: Dictionary = st.call("get_active_override") as Dictionary
+			ov_active = true
+			ov_name = _override_kind_name(int(ao.get("kind", 0)), ao.get("params", {}) as Dictionary)
+	return {
+		"has_selection": true,
+		"selected_count": _selected_ids.size(),
+		"id": uid,
+		"kind": str(u.get("kind", "")),
+		"world_xy": u["world_xy"] as Vector2,
+		"altitude_vox": maxf(0.0, alt_vox),
+		"burrow_state": _burrow_state_label(raw_burrow),
+		"burrow_raw_state": raw_burrow,
+		"clip_z_offset": maxf(0.0, clip_z),
+		"override_name": ov_name,
+		"override_active": ov_active,
+	}
+
+
+func get_minimap_snapshot() -> Dictionary:
+	var bounds: Vector2 = _get_terrain_bounds()
+	var unit_markers: Array[Dictionary] = []
+	for u in _units:
+		var uid: String = str(u["id"])
+		var raw_b: int = 0
+		if _burrow_bodies.has(uid):
+			var b: RefCounted = _burrow_bodies[uid] as RefCounted
+			if b != null:
+				raw_b = int(b.get("state"))
+		unit_markers.append({
+			"id": uid,
+			"kind": str(u.get("kind", "")),
+			"world_xy": u["world_xy"] as Vector2,
+			"selected": _selected_ids.has(uid),
+			"burrow_state": _burrow_state_label(raw_b),
+			"altitude_vox": float(u.get("jumpjet_alt_vox", 0.0)),
+		})
+	if _rotor_demo is Dictionary:
+		var rd: Dictionary = _rotor_demo as Dictionary
+		unit_markers.append({
+			"id": str(rd.get("id", ROTOR_DEMO_ID)),
+			"kind": "rotor",
+			"world_xy": rd.get("world_xy", Vector2.ZERO) as Vector2,
+			"selected": false,
+			"burrow_state": "SURFACE",
+			"altitude_vox": float(rd.get("alt_vox", 0.0)),
+		})
+	if _fixed_wing_craft is Dictionary:
+		var fd: Dictionary = _fixed_wing_craft as Dictionary
+		unit_markers.append({
+			"id": str(fd.get("id", FIXED_WING_DEMO_ID)),
+			"kind": "jet",
+			"world_xy": fd.get("world_xy", Vector2.ZERO) as Vector2,
+			"selected": false,
+			"burrow_state": "SURFACE",
+			"altitude_vox": float(fd.get("alt_vox", 0.0)),
+		})
+
+	var sl_markers: Array[Dictionary] = []
+	if _terrain != null and is_instance_valid(_terrain) and _terrain.has_method("get_searchlights_packed"):
+		var packed: Dictionary = _terrain.call("get_searchlights_packed") as Dictionary
+		var cnt: int = int(packed.get("count", 0))
+		var oc: PackedVector4Array = packed.get("origin_cone", PackedVector4Array())
+		var tr: PackedVector4Array = packed.get("target_range", PackedVector4Array())
+		var ci: PackedVector4Array = packed.get("col_int", PackedVector4Array())
+		for i in range(mini(cnt, mini(oc.size(), mini(tr.size(), ci.size())))):
+			sl_markers.append({
+				"origin_xy": Vector2(oc[i].x, oc[i].y),
+				"target_xy": Vector2(tr[i].x, tr[i].y),
+				"cone_rad": oc[i].w,
+				"range_vox": tr[i].z,
+				"color": Color(ci[i].x, ci[i].y, ci[i].z, 1.0),
+			})
+
+	var cam_center := Vector2.ZERO
+	var cam_rect := Rect2()
+	if _camera_rig != null and is_instance_valid(_camera_rig):
+		var cv: Variant = _camera_rig.get("center_vs")
+		if cv is Vector2:
+			cam_center = cv as Vector2
+		var disp_sz: Vector2 = _get_presenter_disp_size()
+		var ps: float = maxf(1.0, float(_camera_rig.get("pixel_scale")))
+		var pitch_rad: float = deg_to_rad(clampf(float(_camera_rig.get("pitch_deg")), 15.0, 80.0))
+		var half_w: float = disp_sz.x / (2.0 * ps)
+		var half_h: float = disp_sz.y / (2.0 * ps * maxf(0.25, sin(pitch_rad)))
+		cam_rect = Rect2(cam_center - Vector2(half_w, half_h), Vector2(half_w * 2.0, half_h * 2.0))
+
+	return {
+		"bounds_half": bounds,
+		"units": unit_markers,
+		"searchlights": sl_markers,
+		"camera_center_vs": cam_center,
+		"camera_rect_world": cam_rect,
+	}
+
+
+func set_searchlight_demo_enabled(enabled: bool) -> void:
+	_searchlight_demo_enabled = enabled
+	if _terrain != null and is_instance_valid(_terrain):
+		if enabled:
+			var anchor: Vector2 = (_units[0]["world_xy"] as Vector2) if not _units.is_empty() else Vector2(-96.0, -48.0)
+			var lights: Array[Dictionary] = [
+				{
+					"id": "sl_demo_0",
+					"origin_vox": [anchor.x - 90.0, anchor.y - 70.0, 38.0],
+					"target_xy": [anchor.x + 24.0, anchor.y + 12.0],
+					"cone_rad": 0.34,
+					"range_vox": 220.0,
+					"color": [1.0, 0.92, 0.68],
+					"intensity": 2.0,
+					"behavior_mode": 1,
+					"sweep_amp_rad": 0.52,
+					"sweep_speed": 0.9,
+					"phase": 0.0,
+				},
+				{
+					"id": "sl_demo_1",
+					"origin_vox": [anchor.x + 110.0, anchor.y - 60.0, 42.0],
+					"target_xy": [anchor.x + 16.0, anchor.y + 20.0],
+					"cone_rad": 0.28,
+					"range_vox": 190.0,
+					"color": [0.45, 0.85, 1.0],
+					"intensity": 1.7,
+					"behavior_mode": 2,
+					"orbit_radius_vox": 58.0,
+					"sweep_speed": 1.2,
+					"phase": 1.2,
+				},
+			]
+			if _terrain.has_method("set_searchlights"):
+				_terrain.call("set_searchlights", lights)
+		else:
+			if _terrain.has_method("clear_searchlights"):
+				_terrain.call("clear_searchlights")
+		if _terrain.has_method("sync_searchlights_to_batch"):
+			_terrain.call("sync_searchlights_to_batch", _batch)
+	if _hud != null and is_instance_valid(_hud):
+		if _hud.has_method("sync_searchlight_button"):
+			_hud.call("sync_searchlight_button", _searchlight_demo_enabled)
+		_hud.call("set_status_message", "Searchlights ON" if _searchlight_demo_enabled else "Searchlights OFF")
+	_update_hud_status()
+
+
+func set_vpl_light_steps(steps: int) -> void:
+	_vpl_light_steps = clampi(steps, 0, 32)
+	if _terrain != null and is_instance_valid(_terrain):
+		_terrain.set("vpl_light_steps", _vpl_light_steps)
+	if _hud != null and is_instance_valid(_hud):
+		if _hud.has_method("sync_vpl_steps"):
+			_hud.call("sync_vpl_steps", _vpl_light_steps)
+		_hud.call("set_status_message", "VPL light steps: %d" % _vpl_light_steps)
+
+
+func trigger_demo_sonic_wave() -> Dictionary:
+	if _terrain == null or not is_instance_valid(_terrain) or not _terrain.has_method("trigger_sonic_wave"):
+		return {"ok": false, "error": "terrain lacks trigger_sonic_wave"}
+	var u: Dictionary = _get_selected_lead_unit(true)
+	if u.is_empty():
+		return {"ok": false, "error": "no unit available"}
+	var origin: Vector2 = u["world_xy"] as Vector2
+	var dir := Vector2(cos(deg_to_rad(float(u["heading_deg"]))), sin(deg_to_rad(float(u["heading_deg"]))))
+	if _has_cursor_world and _last_cursor_world_xy.distance_to(origin) > 4.0:
+		dir = (_last_cursor_world_xy - origin).normalized()
+	var wid: String = str(_terrain.call("trigger_sonic_wave", origin, dir, 145.0, 200.0, 15.0, 5.5, Color(0.55, 0.92, 1.0)))
+	if _hud != null and is_instance_valid(_hud):
+		_hud.call("set_status_message", "Sonic wave: %s" % wid)
+	return {"ok": not wid.is_empty(), "id": wid, "origin_xy": origin, "dir_xy": dir}
+
+
+func trigger_demo_laser_beam() -> Dictionary:
+	if _terrain == null or not is_instance_valid(_terrain) or not _terrain.has_method("trigger_laser_beam"):
+		return {"ok": false, "error": "terrain lacks trigger_laser_beam"}
+	var u: Dictionary = _get_selected_lead_unit(true)
+	if u.is_empty():
+		return {"ok": false, "error": "no unit available"}
+	var p0: Vector2 = u["world_xy"] as Vector2
+	var dir := Vector2(cos(deg_to_rad(float(u["heading_deg"]))), sin(deg_to_rad(float(u["heading_deg"]))))
+	var p1: Vector2 = _last_cursor_world_xy if (_has_cursor_world and _last_cursor_world_xy.distance_to(p0) > 8.0) else (p0 + dir * 130.0)
+	var wid: String = str(_terrain.call("trigger_laser_beam", p0, p1, 0.45, 2.0, 6.0, Color(1.0, 0.24, 0.18)))
+	if _hud != null and is_instance_valid(_hud):
+		_hud.call("set_status_message", "Laser beam: %s" % wid)
+	return {"ok": not wid.is_empty(), "id": wid, "p0_xy": p0, "p1_xy": p1}
+
+
+func set_selected_burrow_enabled(enabled: bool) -> Dictionary:
+	var u: Dictionary = _get_selected_lead_unit(true)
+	if u.is_empty():
+		return {"ok": false, "error": "no unit available"}
+	var uid: String = str(u["id"])
+	if _selected_ids.is_empty():
+		_selected_ids = [uid]
+	_ensure_unit_motion(u)
+	if not _burrow_bodies.has(uid):
+		return {"ok": false, "error": "motion script unavailable"}
+	var b: RefCounted = _burrow_bodies[uid] as RefCounted
+	var unode: Node2D = u.get("node", null) as Node2D
+	if unode == null or not is_instance_valid(unode):
+		return {"ok": false, "error": "unit node invalid"}
+	var cur_xy: Vector2 = u["world_xy"] as Vector2
+	var hrad: float = deg_to_rad(float(u["heading_deg"]))
+	var bounds: Vector2 = _get_terrain_bounds()
+	if enabled:
+		# Reset any active jumpjet so burrow clip_z_offset does not fight airborne altitude.
+		if _jumpjet_bodies.has(uid):
+			var jj: RefCounted = _jumpjet_bodies[uid] as RefCounted
+			if jj != null and int(jj.get("state")) != 0:
+				jj.call("reset", cur_xy, hrad)
+				jj.call("apply_to_stack", unode, "jumpjet")
+				u["jumpjet_alt_vox"] = 0.0
+				_pop_unit_override_token(uid, "jumpjet")
+		b.call("sync_height_from_stack", unode)
+		if int(b.get("state")) == 0:
+			b.call("reset", cur_xy, hrad)
+		var tgt: Vector2 = cur_xy + Vector2(cos(hrad), sin(hrad)) * 48.0
+		if _has_cursor_world and _last_cursor_world_xy.distance_to(cur_xy) >= 16.0:
+			tgt = _last_cursor_world_xy
+		tgt.x = clampf(tgt.x, -bounds.x + 16.0, bounds.x - 16.0)
+		tgt.y = clampf(tgt.y, -bounds.y + 16.0, bounds.y - 16.0)
+		b.call("command_burrow_to", tgt)
+		u["has_target"] = false
+		_push_unit_override_token(uid, "burrow", 4, 20, {"tag": "burrow", "jitter_amp_px": 0.0, "squash_z": 1.0})
+	else:
+		b.call("command_abort")
+	b.call("apply_to_stack", unode, "burrow")
+	var b_state: int = int(b.get("state"))
+	if b_state == 0:
+		_pop_unit_override_token(uid, "burrow")
+	_sync_scene()
+	_update_hud_status()
+	if _hud != null and is_instance_valid(_hud):
+		if _hud.has_method("sync_burrow_button"):
+			_hud.call("sync_burrow_button", b_state != 0)
+		_hud.call("set_status_message", "Burrow %s: %s (%s)" % ["ON" if enabled else "ABORT", uid, _burrow_state_label(b_state)])
+	return {
+		"ok": true,
+		"unit_id": uid,
+		"enabled": enabled,
+		"burrow_state": _burrow_state_label(b_state),
+		"clip_z_offset": float(unode.get("clip_z_offset")),
+	}
+
+
+func trigger_selected_jumpjet(target_xy: Vector2 = Vector2.INF) -> Dictionary:
+	var u: Dictionary = _get_selected_lead_unit(true)
+	if u.is_empty():
+		return {"ok": false, "error": "no unit available"}
+	var uid: String = str(u["id"])
+	if _selected_ids.is_empty():
+		_selected_ids = [uid]
+	_ensure_unit_motion(u)
+	if not _jumpjet_bodies.has(uid):
+		return {"ok": false, "error": "motion script unavailable"}
+	var jj: RefCounted = _jumpjet_bodies[uid] as RefCounted
+	var unode: Node2D = u.get("node", null) as Node2D
+	if unode == null or not is_instance_valid(unode):
+		return {"ok": false, "error": "unit node invalid"}
+	var cur_xy: Vector2 = u["world_xy"] as Vector2
+	var hrad: float = deg_to_rad(float(u["heading_deg"]))
+	var bounds: Vector2 = _get_terrain_bounds()
+
+	# Clear any active burrow so jumpjet launches cleanly from the surface.
+	if _burrow_bodies.has(uid):
+		var b: RefCounted = _burrow_bodies[uid] as RefCounted
+		if b != null and int(b.get("state")) != 0:
+			b.call("reset", cur_xy, hrad)
+			b.call("apply_to_stack", unode, "burrow")
+			_pop_unit_override_token(uid, "burrow")
+
+	var has_explicit: bool = is_finite(target_xy.x) and is_finite(target_xy.y)
+	var goal_xy: Vector2 = cur_xy
+	if not has_explicit and int(jj.get("state")) != 0:
+		jj.call("command_land")
+		if _hud != null and is_instance_valid(_hud):
+			_hud.call("set_status_message", "Jumpjet landing: %s" % uid)
+	else:
+		if has_explicit:
+			goal_xy = target_xy
+		elif _has_cursor_world and _last_cursor_world_xy.distance_to(cur_xy) >= 12.0:
+			goal_xy = _last_cursor_world_xy
+		else:
+			goal_xy = cur_xy + Vector2(cos(hrad), sin(hrad)) * 84.0
+		goal_xy.x = clampf(goal_xy.x, -bounds.x + 16.0, bounds.x - 16.0)
+		goal_xy.y = clampf(goal_xy.y, -bounds.y + 16.0, bounds.y - 16.0)
+		if int(jj.get("state")) == 0:
+			jj.call("reset", cur_xy, hrad)
+		jj.call("command_fly_to", goal_xy)
+		u["has_target"] = false
+		_push_unit_override_token(uid, "jumpjet", 3, 30, {"tag": "jumpjet", "carrier_xy": cur_xy, "carrier_alt_vox": float(jj.get("altitude_vox")), "sway_amp_px": 0.0})
+		if _hud != null and is_instance_valid(_hud):
+			_hud.call("set_status_message", "Jumpjet -> (%.0f, %.0f): %s" % [goal_xy.x, goal_xy.y, uid])
+	jj.call("apply_to_stack", unode, "jumpjet")
+	_sync_scene()
+	_update_hud_status()
+	return {
+		"ok": true,
+		"unit_id": uid,
+		"state": int(jj.get("state")),
+		"target_xy": goal_xy,
+		"altitude_vox": float(jj.get("altitude_vox")),
+	}
+
+
 func quicksave(path: String = "") -> Dictionary:
 	if _terrain == null or not is_instance_valid(_terrain):
 		return {"ok": false, "error": "terrain missing"}
@@ -2117,10 +2821,16 @@ func quickload(path: String = "") -> Dictionary:
 						u["world_z"] = _sample_ground_z(nxy)
 
 	set_beacon_jet_demo_enabled(false)
+	_clear_all_unit_motion()
 	_clear_all_unit_fx()
 	if _camera_rig != null and is_instance_valid(_camera_rig) and _camera_rig.has_method("clear_trauma_kick"):
 		_camera_rig.call("clear_trauma_kick")
 	_clear_all_trooper_brushes()
+	if _terrain.has_method("get_searchlights"):
+		_searchlight_demo_enabled = not (_terrain.call("get_searchlights") as Array).is_empty()
+	var vpl_v: Variant = _terrain.get("vpl_light_steps")
+	if vpl_v != null:
+		_vpl_light_steps = int(vpl_v)
 	if bool(res.get("reloaded_map", false)):
 		if _terrain.has_method("clear_water_wakes"):
 			_terrain.call("clear_water_wakes", true)
@@ -2130,7 +2840,13 @@ func quickload(path: String = "") -> Dictionary:
 			if _hud != null and _hud.has_method("sync_map_selector"):
 				_hud.call("sync_map_selector", _current_map_name)
 		_spawn_trees()
+	_rebuild_minimap_terrain()
 
+	if _hud != null:
+		_hud.call("sync_presenter_mode", _presenter_mode)
+		_hud.call("sync_searchlight_button", _searchlight_demo_enabled)
+		_hud.call("sync_vpl_steps", _vpl_light_steps)
+		_hud.call("sync_burrow_button", false)
 	_transient_lights.clear()
 	_push_transient_lights()
 	_reveal_all_friendly_fow(true)

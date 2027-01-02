@@ -12,8 +12,8 @@
  * - Bit-exact GPU Offline Snapshot (2xRGBA8 PNG) downloader
  */
 
-import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=285";
-import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=285";
+import { createProceduralVsvoxAsset, loadVsvoxFromUrl } from "/runtime/vsvox_loader.js?v=286";
+import { VoxelGLRenderer } from "/runtime/voxel_gl_runtime.js?v=286";
 
 const TOD_PRESETS = {
   studio: { sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, hueShiftStrength: 0.18, bloomStrength: 0.35, groundTheme: 0 },
@@ -23,10 +23,45 @@ const TOD_PRESETS = {
   "cyber-night": { sunAzDeg: 215, sunElevDeg: 40, sunColor: [0.22, 0.32, 0.52], ambientColor: [0.10, 0.14, 0.23], shadowStrength: 0.42, hueShiftStrength: 0.42, bloomStrength: 0.85, groundTheme: 3 },
 };
 
+const VIEW_MODES = ["final", "sprite_stack", "normals", "volume_ao", "wipe"];
+const PRESENTER_MODES = ["nearest", "sharp_bilinear", "integer", "crt_subtle"];
+const VFX_PRESET_NAMES = [
+  "armor_hit_spark", "artillery_explosion", "blood_splat", "building_collapse_dust",
+  "cannon_muzzle", "chain_lightning", "coin_pickup", "ember_drift",
+  "emp_pulse", "fire_torch", "frost_nova", "heal_aura",
+  "laser_beam", "lava_bubble", "leaf_gust", "level_up_burst",
+  "melee_slash", "poison_cloud", "portal_vortex", "rain_splashes",
+  "shadow_dash", "shield_break", "steam_vent", "water_impact",
+];
+const VFX_RAMP_NAMES = [
+  "fire", "ember", "lava", "smoke", "dust",
+  "ice", "water", "electric", "volt", "poison",
+  "holy", "heal", "arcane", "shadow", "blood",
+  "earth", "stone", "gold", "leaf", "neon",
+  "cyber", "plasma", "frost", "acid", "steam",
+];
+
 function resolveMoodKey(moodName) {
   const raw = String(moodName || "studio").toLowerCase();
   const key = raw === "night" ? "cyber-night" : raw;
   return Object.prototype.hasOwnProperty.call(TOD_PRESETS, key) ? key : "studio";
+}
+
+function resolveViewModeKey(mode) {
+  const s = String(mode ?? "final").trim().toLowerCase().replace(/-/g, "_");
+  if (s === "1" || s === "stack" || s === "sprite_stack") return "sprite_stack";
+  if (s === "2" || s === "normal" || s === "normals") return "normals";
+  if (s === "3" || s === "ao" || s === "volume_ao") return "volume_ao";
+  if (s === "4" || s === "diagonal_wipe" || s === "wipe") return "wipe";
+  return "final";
+}
+
+function resolvePresenterModeKey(mode) {
+  const s = String(mode ?? "nearest").trim().toLowerCase().replace(/-/g, "_");
+  if (s === "1" || s === "sharp_bilinear") return "sharp_bilinear";
+  if (s === "2" || s === "integer") return "integer";
+  if (s === "3" || s === "crt_subtle") return "crt_subtle";
+  return "nearest";
 }
 
 export class VoxelPathBStudioController {
@@ -41,6 +76,12 @@ export class VoxelPathBStudioController {
     this._animT = 0;
     this._fps = 0;
     this._lastDustTiltDeg = 0;
+    this._lastTelemetryTs = 0;
+    this._domCleanups = [];
+    this._vfxModPromise = null;
+    this._vfxMod = null;
+    this._vfxPlayer = null;
+    this._vfxPlaySeq = 0;
 
     this.state = {
       camYawRad: 0.6,
@@ -56,6 +97,14 @@ export class VoxelPathBStudioController {
       tod: "studio",
       debugTint: false,
       inspectMode: 0, // 0=final, 1=shadow_rg, 2=depth, 3=entity_id
+      viewMode: "final",
+      wipeOffset: 0,
+      depthBuckets: false,
+      presenterMode: "nearest",
+      clipZOffset: 0,
+      shearX: 0,
+      shearY: 0,
+      curvedSoftInk: false,
       outlineMode: 1,
       cutawayZ: -1,
       restackSpacing: 1.0,
@@ -88,6 +137,10 @@ export class VoxelPathBStudioController {
       else if (msg.action === "setCursorLight") this._voxelViewerApi.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
       else if (msg.action === "triggerFire") this._voxelViewerApi.triggerFire();
       else if (msg.action === "setDustPreview") this._voxelViewerApi.setDustPreview(msg.value);
+      else if (msg.action === "setViewMode") this._voxelViewerApi.setViewMode(msg.value);
+      else if (msg.action === "setDepthBuckets") this._voxelViewerApi.setDepthBuckets(msg.value);
+      else if (msg.action === "setPresenterMode") this._voxelViewerApi.setPresenterMode(msg.value);
+      else if (msg.action === "setDeformPreview") this._voxelViewerApi.setDeformPreview(msg.value);
       if (ev.source && typeof ev.source.postMessage === "function") {
         ev.source.postMessage({ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: this._voxelViewerApi.getMetrics() }, "*");
       }
@@ -107,6 +160,12 @@ export class VoxelPathBStudioController {
     canvas.id = "vp-pathb-canvas";
     canvas.style.cssText = "width:100%;height:100%;display:block;cursor:grab;image-rendering:pixelated;";
     root.appendChild(canvas);
+
+    const vfxOverlay = document.createElement("canvas");
+    vfxOverlay.id = "pb-vfx-overlay";
+    vfxOverlay.style.cssText =
+      "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;image-rendering:pixelated;";
+    root.appendChild(vfxOverlay);
 
     // Compact Tiberian Worlds Telemetry + 6-DOF Controls HUD
     const hud = document.createElement("div");
@@ -188,10 +247,71 @@ export class VoxelPathBStudioController {
           <button id="pb-btn-cursor-light" type="button" style="flex:1;background:#78350f;border:1px solid #f59e0b;color:#fef3c7;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Cursor Light: ON</button>
           <button id="pb-btn-dust-tilt" type="button" style="flex:1;background:#1e293b;border:1px solid #3b4656;color:#cbd5e1;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Dust/Tilt: Off</button>
         </div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;">
+          <select id="pb-view-mode" style="flex:1;background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10.5px;">
+            ${VIEW_MODES.map((m) => `<option value="${m}">${m}</option>`).join("")}
+          </select>
+          <select id="pb-presenter-mode" style="flex:1;background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10.5px;">
+            ${PRESENTER_MODES.map((m) => `<option value="${m}">${m}</option>`).join("")}
+          </select>
+        </div>
+        <label id="pb-wipe-wrap" hidden style="display:none;justify-content:space-between;align-items:center;gap:6px;">
+          <span>Wipe</span>
+          <input id="pb-wipe-offset" type="range" min="0" max="1" step="0.02" value="0" style="flex:1;" />
+          <span id="pb-wipe-offset-v" style="min-width:34px;text-align:right;">0.00</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:10px;color:#cbd5e1;">
+          <input id="pb-depth-buckets" type="checkbox" />
+          <span>Depth Buckets (D24)</span>
+        </label>
         <div style="display:flex;gap:4px;">
           <button id="pb-btn-import-slices" type="button" style="flex:1;background:#312e81;border:1px solid #818cf8;color:#e0e7ff;border-radius:4px;padding:3px 5px;font-size:10px;cursor:pointer;">Import 2D Slices → .vsvox</button>
           <input id="pb-input-slices" type="file" multiple accept=".png,.zip,image/png,application/zip" style="display:none;" />
         </div>
+        <details id="pb-deform-lab" style="border-top:1px solid #2b3442;padding-top:5px;">
+          <summary style="cursor:pointer;color:#93c5fd;font-size:10.5px;user-select:none;">Deform &amp; Motion</summary>
+          <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">
+            <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <span>Burrow Z</span>
+              <input id="pb-burrow-clip" type="range" min="0" max="24" step="1" value="0" style="flex:1;" />
+              <span id="pb-burrow-clip-v" style="min-width:28px;text-align:right;">0</span>
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <span>Shear X</span>
+              <input id="pb-shear-x" type="range" min="-10" max="10" step="0.5" value="0" style="flex:1;" />
+              <span id="pb-shear-x-v" style="min-width:28px;text-align:right;">0</span>
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <span>Shear Y</span>
+              <input id="pb-shear-y" type="range" min="-10" max="10" step="0.5" value="0" style="flex:1;" />
+              <span id="pb-shear-y-v" style="min-width:28px;text-align:right;">0</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:10px;color:#cbd5e1;">
+              <input id="pb-curved-soft-ink" type="checkbox" />
+              <span>Curved Soft Ink (8n)</span>
+            </label>
+          </div>
+        </details>
+        <details id="pb-vfx-lab" style="border-top:1px solid #2b3442;padding-top:5px;">
+          <summary style="cursor:pointer;color:#fbbf24;font-size:10.5px;user-select:none;">PixelFX / vsvfx/1</summary>
+          <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">
+            <select id="pb-vfx-preset" style="background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10px;">
+              ${VFX_PRESET_NAMES.map((p) => `<option value="${p}">${p}</option>`).join("")}
+            </select>
+            <select id="pb-vfx-ramp" style="background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10px;">
+              <option value="default">default</option>
+              ${VFX_RAMP_NAMES.map((r) => `<option value="${r}">${r}</option>`).join("")}
+            </select>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button id="pb-vfx-play" type="button" style="flex:1;background:#78350f;border:1px solid #f59e0b;color:#fef3c7;border-radius:4px;padding:2px 6px;font-size:10px;cursor:pointer;">Play VFX</button>
+              <label style="display:flex;align-items:center;gap:3px;font-size:10px;color:#cbd5e1;">
+                <input id="pb-vfx-loop" type="checkbox" />
+                <span>Loop</span>
+              </label>
+              <button id="pb-vfx-clear" type="button" style="background:#1e293b;border:1px solid #3b4656;color:#cbd5e1;border-radius:4px;padding:2px 6px;font-size:10px;cursor:pointer;">Clear</button>
+            </div>
+          </div>
+        </details>
         <div id="pb-anim-bar" hidden style="border-top:1px solid #2b3442;padding-top:6px;display:flex;flex-direction:column;gap:4px;">
           <div style="display:flex;align-items:center;gap:4px;">
             <select id="pb-clip-sel" style="flex:1;background:#11161d;border:1px solid #334155;color:#e2e8f0;border-radius:4px;padding:2px 4px;font-size:10.5px;"></select>
@@ -210,19 +330,38 @@ export class VoxelPathBStudioController {
 
     this.rootEl = root;
     this.canvas = canvas;
+    this.vfxOverlay = vfxOverlay;
     this._bindEvents();
   }
 
+  _listen(target, type, fn, opts) {
+    if (!target || typeof target.addEventListener !== "function") return;
+    target.addEventListener(type, fn, opts);
+    this._domCleanups.push(() => {
+      if (typeof target.removeEventListener === "function") {
+        target.removeEventListener(type, fn, opts);
+      }
+    });
+  }
+
+  _unbindDomEvents() {
+    while (this._domCleanups.length > 0) {
+      const cleanup = this._domCleanups.pop();
+      try { cleanup(); } catch (_) {}
+    }
+  }
+
   _bindEvents() {
+    this._unbindDomEvents();
     let dragging = false, lastX = 0, lastY = 0;
-    this.canvas.addEventListener("pointerdown", (e) => {
+    this._listen(this.canvas, "pointerdown", (e) => {
       dragging = true;
       lastX = e.clientX;
       lastY = e.clientY;
-      this.canvas.setPointerCapture(e.pointerId);
+      this.canvas.setPointerCapture?.(e.pointerId);
       this.canvas.style.cursor = "grabbing";
     });
-    this.canvas.addEventListener("pointermove", (e) => {
+    this._listen(this.canvas, "pointermove", (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const artW = Math.max(32, Math.ceil(this.canvas.width / this.state.pixelScale));
       const artH = Math.max(32, Math.ceil(this.canvas.height / this.state.pixelScale));
@@ -243,77 +382,96 @@ export class VoxelPathBStudioController {
       this.state.isTurning = false;
       this.canvas.style.cursor = "grab";
     };
-    this.canvas.addEventListener("pointerup", endDrag);
-    this.canvas.addEventListener("pointercancel", endDrag);
-    this.canvas.addEventListener("wheel", (e) => {
+    this._listen(this.canvas, "pointerup", endDrag);
+    this._listen(this.canvas, "pointercancel", endDrag);
+    this._listen(this.canvas, "wheel", (e) => {
       e.preventDefault();
       this.state.pixelScale = Math.max(1, Math.min(6, this.state.pixelScale + (e.deltaY < 0 ? 1 : -1)));
     }, { passive: false });
 
-    const q = (id) => this.rootEl.querySelector(`#${id}`);
-    q("pb-pitch").addEventListener("input", (e) => {
+    const q = (id) => this.rootEl?.querySelector(`#${id}`) || null;
+    this._listen(q("pb-pitch"), "input", (e) => {
       this.state.slopePitchDeg = Number(e.target.value);
-      q("pb-pitch-v").textContent = `${this.state.slopePitchDeg}°`;
+      const lbl = q("pb-pitch-v");
+      if (lbl) lbl.textContent = `${this.state.slopePitchDeg}°`;
     });
-    q("pb-roll").addEventListener("input", (e) => {
+    this._listen(q("pb-roll"), "input", (e) => {
       this.state.slopeRollDeg = Number(e.target.value);
-      q("pb-roll-v").textContent = `${this.state.slopeRollDeg}°`;
+      const lbl = q("pb-roll-v");
+      if (lbl) lbl.textContent = `${this.state.slopeRollDeg}°`;
     });
-    q("pb-cutz").addEventListener("input", (e) => {
+    this._listen(q("pb-cutz"), "input", (e) => {
       const v = Number(e.target.value);
       this.state.cutawayZ = v;
-      q("pb-cutz-v").textContent = v < 0 ? "Off" : `Z${v}`;
+      const lbl = q("pb-cutz-v");
+      if (lbl) lbl.textContent = v < 0 ? "Off" : `Z${v}`;
     });
-    q("pb-restack").addEventListener("input", (e) => {
+    this._listen(q("pb-restack"), "input", (e) => {
       this.state.restackSpacing = Number(e.target.value);
-      q("pb-restack-v").textContent = this.state.restackSpacing.toFixed(2);
+      const lbl = q("pb-restack-v");
+      if (lbl) lbl.textContent = this.state.restackSpacing.toFixed(2);
     });
-    q("pb-tod").addEventListener("change", (e) => { this.state.tod = resolveMoodKey(e.target.value); });
-    q("pb-inspect").addEventListener("change", (e) => { this.state.inspectMode = Number(e.target.value); });
-    q("pb-btn-tint").addEventListener("click", (e) => {
+    this._listen(q("pb-tod"), "change", (e) => { this.state.tod = resolveMoodKey(e.target.value); });
+    this._listen(q("pb-inspect"), "change", (e) => { this.state.inspectMode = Number(e.target.value); });
+    this._listen(q("pb-view-mode"), "change", (e) => { this.setViewMode(e.target.value); });
+    this._listen(q("pb-wipe-offset"), "input", (e) => {
+      this.state.wipeOffset = Math.max(0, Math.min(1, Number(e.target.value) || 0));
+      const lbl = q("pb-wipe-offset-v");
+      if (lbl) lbl.textContent = this.state.wipeOffset.toFixed(2);
+      this._renderImmediate();
+    });
+    this._listen(q("pb-depth-buckets"), "change", (e) => { this.setDepthBuckets(Boolean(e.target.checked)); });
+    this._listen(q("pb-presenter-mode"), "change", (e) => { this.setPresenterMode(e.target.value); });
+    this._listen(q("pb-burrow-clip"), "input", (e) => { this.setDeformPreview({ clipZOffset: Number(e.target.value) }); });
+    this._listen(q("pb-shear-x"), "input", (e) => { this.setDeformPreview({ shearX: Number(e.target.value) }); });
+    this._listen(q("pb-shear-y"), "input", (e) => { this.setDeformPreview({ shearY: Number(e.target.value) }); });
+    this._listen(q("pb-curved-soft-ink"), "change", (e) => { this.setDeformPreview({ curvedSoftInk: Boolean(e.target.checked) }); });
+    this._listen(q("pb-vfx-play"), "click", () => { this._playVfxPreview(); });
+    this._listen(q("pb-vfx-clear"), "click", () => { this._clearVfxOverlay(); });
+    this._listen(q("pb-btn-tint"), "click", (e) => {
       this.state.debugTint = !this.state.debugTint;
       e.target.textContent = this.state.debugTint ? "Tint: Cyan/Amb" : "Tint: Off";
       e.target.style.borderColor = this.state.debugTint ? "#38e8ff" : "#3b4656";
     });
-    q("pb-btn-spring").addEventListener("click", (e) => {
+    this._listen(q("pb-btn-spring"), "click", (e) => {
       const order = ["off", "micro", "heavy"];
       const next = order[(order.indexOf(this.state.springMode) + 1) % order.length];
       this.state.springMode = next;
       e.target.textContent = next === "off" ? "Spring: Off" : (next === "micro" ? "Spring ±0.2°" : "Spring ±12°");
     });
-    q("pb-btn-orbit").addEventListener("click", (e) => {
+    this._listen(q("pb-btn-orbit"), "click", (e) => {
       this.state.autoOrbit = !this.state.autoOrbit;
       e.target.style.borderColor = this.state.autoOrbit ? "#e59b32" : "#3b4656";
     });
-    q("pb-btn-team").addEventListener("click", (e) => {
+    this._listen(q("pb-btn-team"), "click", (e) => {
       this.state.teamPreset = (this.state.teamPreset + 1) % 4;
       const labels = ["Team: Off", "Team: Cyan", "Team: Red", "Team: Gold"];
       const cols = ["#3b4656", "#38e8ff", "#ef4444", "#eab308"];
       e.target.textContent = labels[this.state.teamPreset];
       e.target.style.borderColor = cols[this.state.teamPreset];
     });
-    q("pb-btn-fire").addEventListener("click", () => {
+    this._listen(q("pb-btn-fire"), "click", () => {
       this.state.recoilT = 0.001;
       this.state.muzzleFlash = 1.0;
     });
-    q("pb-btn-gunship").addEventListener("click", (e) => {
+    this._listen(q("pb-btn-gunship"), "click", (e) => {
       this.state.flyGunship = !this.state.flyGunship;
       e.target.style.borderColor = this.state.flyGunship ? "#2ee86c" : "#38bdf8";
     });
-    q("pb-btn-cursor-light").addEventListener("click", () => {
+    this._listen(q("pb-btn-cursor-light"), "click", () => {
       this.state.cursorLight = !this.state.cursorLight;
       this._syncCursorLightBtn();
     });
-    q("pb-btn-dust-tilt").addEventListener("click", () => {
+    this._listen(q("pb-btn-dust-tilt"), "click", () => {
       this.state.dustPreview = !this.state.dustPreview;
       this._syncDustTiltBtn();
     });
-    q("pb-btn-snap").addEventListener("click", () => this.downloadOfflineSnapshot());
-    q("pb-btn-import-slices").addEventListener("click", () => {
+    this._listen(q("pb-btn-snap"), "click", () => this.downloadOfflineSnapshot());
+    this._listen(q("pb-btn-import-slices"), "click", () => {
       const inp = q("pb-input-slices");
       if (inp) { inp.value = ""; inp.click(); }
     });
-    q("pb-input-slices").addEventListener("change", async (e) => {
+    this._listen(q("pb-input-slices"), "change", async (e) => {
       const files = Array.from(e.target.files || []);
       if (files.length === 0) return;
       const fd = new FormData();
@@ -327,17 +485,17 @@ export class VoxelPathBStudioController {
         console.warn("2D Slice import failed:", err);
       }
     });
-    q("pb-clip-sel").addEventListener("change", (e) => {
+    this._listen(q("pb-clip-sel"), "change", (e) => {
       this.state.activeClip = e.target.value;
       this.state.clipTime = 0;
       this.state.manualFrameIdx = null;
     });
-    q("pb-clip-play").addEventListener("click", (e) => {
+    this._listen(q("pb-clip-play"), "click", (e) => {
       this.state.clipPlaying = !this.state.clipPlaying;
       if (this.state.clipPlaying) this.state.manualFrameIdx = null;
       e.target.textContent = this.state.clipPlaying ? "Pause" : "Play";
     });
-    q("pb-clip-frame").addEventListener("input", (e) => {
+    this._listen(q("pb-clip-frame"), "input", (e) => {
       this.state.clipPlaying = false;
       this.state.manualFrameIdx = Number(e.target.value);
       const pbBtn = q("pb-clip-play");
@@ -345,6 +503,120 @@ export class VoxelPathBStudioController {
       const fv = q("pb-clip-frame-v");
       if (fv) fv.textContent = `${this.state.manualFrameIdx}/${this.state.maxFrames}`;
     });
+  }
+
+  _clearVfxOverlay() {
+    this._vfxPlaySeq += 1;
+    this._vfxPlayer = null;
+    const ov = this.vfxOverlay;
+    if (!ov || typeof ov.getContext !== "function") return;
+    const ctx2d = ov.getContext("2d");
+    if (ctx2d && typeof ctx2d.clearRect === "function") {
+      ctx2d.clearRect(0, 0, ov.width || 0, ov.height || 0);
+    }
+  }
+
+  async _playVfxPreview() {
+    const seq = ++this._vfxPlaySeq;
+    const preset = this.rootEl?.querySelector("#pb-vfx-preset")?.value || VFX_PRESET_NAMES[0];
+    const ramp = this.rootEl?.querySelector("#pb-vfx-ramp")?.value || "default";
+    const loop = Boolean(this.rootEl?.querySelector("#pb-vfx-loop")?.checked);
+    try {
+      if (!this._vfxModPromise) {
+        this._vfxModPromise = import("/runtime/sprite_stack_runtime.js?v=286");
+      }
+      const mod = await this._vfxModPromise;
+      if (seq !== this._vfxPlaySeq || !this.active) return;
+      this._vfxMod = mod;
+      const spec = {
+        extends: preset,
+        ...(ramp && ramp !== "default" ? { ramp_preset: ramp } : {}),
+        ...(loop ? { loop: true, act: null } : {}),
+      };
+      const compiledRes = mod.compileVfxTree(spec);
+      if (!compiledRes?.ok || !compiledRes.compiled) {
+        console.warn("PixelFX compile failed:", compiledRes?.report?.errors);
+        return;
+      }
+      this._vfxPlayer = new mod.VfxTreePlayer2D(compiledRes.compiled, { originX: 0, originY: 0 });
+    } catch (err) {
+      this._vfxModPromise = null;
+      console.warn("PixelFX preview failed:", err);
+    }
+  }
+
+  setPresenterMode(mode) {
+    const key = resolvePresenterModeKey(mode);
+    this.state.presenterMode = key;
+    const sel = this.rootEl?.querySelector("#pb-presenter-mode");
+    if (sel) sel.value = key;
+    this._renderImmediate();
+    this._emitTelemetry(null, true);
+    return key;
+  }
+
+  setViewMode(mode) {
+    const key = resolveViewModeKey(mode);
+    this.state.viewMode = key;
+    const sel = this.rootEl?.querySelector("#pb-view-mode");
+    if (sel) sel.value = key;
+    const wipeWrap = this.rootEl?.querySelector("#pb-wipe-wrap");
+    if (wipeWrap) {
+      const showWipe = key === "wipe";
+      wipeWrap.hidden = !showWipe;
+      wipeWrap.style.display = showWipe ? "flex" : "none";
+    }
+    this._renderImmediate();
+    this._emitTelemetry(null, true);
+    return key;
+  }
+
+  setDepthBuckets(on) {
+    const val = Boolean(on);
+    this.state.depthBuckets = val;
+    const chk = this.rootEl?.querySelector("#pb-depth-buckets");
+    if (chk) chk.checked = val;
+    this._renderImmediate();
+    return val;
+  }
+
+  setDeformPreview(opts = {}) {
+    if (opts && typeof opts === "object") {
+      if (opts.clipZOffset !== undefined && Number.isFinite(Number(opts.clipZOffset))) {
+        this.state.clipZOffset = Math.max(0, Math.min(24, Number(opts.clipZOffset)));
+        const el = this.rootEl?.querySelector("#pb-burrow-clip");
+        if (el) el.value = String(this.state.clipZOffset);
+        const lbl = this.rootEl?.querySelector("#pb-burrow-clip-v");
+        if (lbl) lbl.textContent = String(this.state.clipZOffset);
+      }
+      if (opts.shearX !== undefined && Number.isFinite(Number(opts.shearX))) {
+        this.state.shearX = Math.max(-10, Math.min(10, Number(opts.shearX)));
+        const el = this.rootEl?.querySelector("#pb-shear-x");
+        if (el) el.value = String(this.state.shearX);
+        const lbl = this.rootEl?.querySelector("#pb-shear-x-v");
+        if (lbl) lbl.textContent = String(this.state.shearX);
+      }
+      if (opts.shearY !== undefined && Number.isFinite(Number(opts.shearY))) {
+        this.state.shearY = Math.max(-10, Math.min(10, Number(opts.shearY)));
+        const el = this.rootEl?.querySelector("#pb-shear-y");
+        if (el) el.value = String(this.state.shearY);
+        const lbl = this.rootEl?.querySelector("#pb-shear-y-v");
+        if (lbl) lbl.textContent = String(this.state.shearY);
+      }
+      if (opts.curvedSoftInk !== undefined) {
+        this.state.curvedSoftInk = Boolean(opts.curvedSoftInk);
+        this.state.outlineMode = this.state.curvedSoftInk ? 2 : 1;
+        const el = this.rootEl?.querySelector("#pb-curved-soft-ink");
+        if (el) el.checked = this.state.curvedSoftInk;
+      }
+    }
+    this._renderImmediate();
+    return {
+      clipZOffset: this.state.clipZOffset,
+      shearX: this.state.shearX,
+      shearY: this.state.shearY,
+      curvedSoftInk: this.state.curvedSoftInk,
+    };
   }
 
   async ensureInit() {
@@ -519,6 +791,18 @@ export class VoxelPathBStudioController {
         ctrl._renderImmediate();
         return ctrl.state.dustPreview;
       },
+      setViewMode(mode) {
+        return ctrl.setViewMode(mode);
+      },
+      setDepthBuckets(on) {
+        return ctrl.setDepthBuckets(on);
+      },
+      setPresenterMode(mode) {
+        return ctrl.setPresenterMode(mode);
+      },
+      setDeformPreview(opts) {
+        return ctrl.setDeformPreview(opts);
+      },
       getMetrics() {
         const clips = (ctrl._activeDec?.clips || []).map((c) => c.id);
         const upAsset = ctrl.renderer?._uploadedAssets?.get(ctrl.assetId);
@@ -535,10 +819,15 @@ export class VoxelPathBStudioController {
           cursorLight: ctrl.state.cursorLight,
           dustPreview: ctrl.state.dustPreview,
           muzzleFlash: Number(ctrl.state.muzzleFlash.toFixed(3)),
+          viewMode: ctrl.state.viewMode,
+          depthBuckets: Boolean(ctrl.state.depthBuckets),
+          presenterMode: ctrl.state.presenterMode,
         };
       },
       dispose() {
         ctrl.setActive(false);
+        ctrl._unbindDomEvents();
+        ctrl._clearVfxOverlay();
         if (ctrl.renderer && typeof ctrl.renderer.dispose === "function") {
           ctrl.renderer.dispose();
         }
@@ -553,6 +842,7 @@ export class VoxelPathBStudioController {
     if (!this.active) {
       if (this._raf) cancelAnimationFrame(this._raf);
       this._raf = 0;
+      this._clearVfxOverlay();
       window.removeEventListener("message", this._onWindowMessage);
       if (window.VoxelViewer === this._voxelViewerApi) {
         try {
@@ -562,6 +852,9 @@ export class VoxelPathBStudioController {
         }
       }
       return;
+    }
+    if (this._domCleanups.length === 0) {
+      this._bindEvents();
     }
     window.VoxelViewer = this._voxelViewerApi;
     window.removeEventListener("message", this._onWindowMessage);
@@ -606,6 +899,10 @@ export class VoxelPathBStudioController {
 
     let effPitchDeg = this.state.slopePitchDeg;
     let effRollDeg = this.state.slopeRollDeg;
+    if (this.state.shearX !== 0 || this.state.shearY !== 0) {
+      effPitchDeg += this.state.shearY * 1.5;
+      effRollDeg += this.state.shearX * 1.5;
+    }
     if (this.state.springMode === "micro") {
       effPitchDeg += Math.sin(this._animT * 7.5) * 0.20;
       effRollDeg += Math.cos(this._animT * 6.2) * 0.18;
@@ -669,7 +966,7 @@ export class VoxelPathBStudioController {
         assetId: this.assetId,
         x: 0,
         y: 0,
-        z: 0,
+        z: this.state.clipZOffset > 0 ? -this.state.clipZOffset : 0,
         yawRad: 0,
         pitchRad: effPitchDeg * deg,
         rollRad: effRollDeg * deg,
@@ -773,11 +1070,63 @@ export class VoxelPathBStudioController {
         socketLights: true,
         debugTint: this.state.debugTint,
         inspectMode: this.state.inspectMode,
+        viewMode: this.state.viewMode,
+        wipeOffset: this.state.wipeOffset,
+        depthBuckets: this.state.depthBuckets,
+        presenterMode: this.state.presenterMode,
       },
       dtSec: dt,
     });
 
+    if (this._vfxPlayer && this._vfxMod && this.vfxOverlay && typeof this.vfxOverlay.getContext === "function") {
+      if (this.vfxOverlay.width !== cw || this.vfxOverlay.height !== ch) {
+        this.vfxOverlay.width = cw;
+        this.vfxOverlay.height = ch;
+      }
+      const ctx2d = this.vfxOverlay.getContext("2d");
+      if (ctx2d) {
+        this._vfxPlayer.step(dt);
+        ctx2d.clearRect(0, 0, cw, ch);
+        if (this._vfxPlayer.isFinished()) {
+          this._vfxPlayer = null;
+        } else {
+          this._vfxMod.drawVfxTree2D(
+            ctx2d,
+            this._vfxPlayer,
+            Math.round(cw * 0.5),
+            Math.round(ch * 0.5),
+            this.state.pixelScale,
+            "all"
+          );
+        }
+      }
+    }
+
     this._updateHud(tel);
+  }
+
+  _emitTelemetry(tel, force = false) {
+    if (typeof CustomEvent !== "function" || typeof window.dispatchEvent !== "function") return;
+    const now = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+    if (!force && now - this._lastTelemetryTs < 100) return;
+    this._lastTelemetryTs = now;
+    const lru = this.renderer?.atlasLRU?.getTelemetry?.();
+    const sbs = lru?.pageSuperBlocks?.[0];
+    const usedSb = Array.isArray(sbs) ? sbs.filter((v) => v > 0).length : 0;
+    window.dispatchEvent(
+      new CustomEvent("voxelstack:telemetry", {
+        detail: {
+          source: "path_b",
+          drawCalls: tel?.drawCallsTotal ?? 0,
+          shadowSB: usedSb,
+          shadowCapSB: Array.isArray(sbs) ? sbs.length : 16,
+          artRes: tel?.artRes || [0, 0],
+          pixelScale: this.state.pixelScale,
+          presenterMode: this.state.presenterMode,
+          viewMode: this.state.viewMode,
+        },
+      })
+    );
   }
 
   _updateHud(tel) {
@@ -821,6 +1170,7 @@ export class VoxelPathBStudioController {
     if (dustBadge && !dustBadge.hidden) {
       dustBadge.textContent = `Dust/Tilt OPRT-8: ${this._lastDustTiltDeg.toFixed(1)}° / 6.5°`;
     }
+    this._emitTelemetry(tel);
   }
 
   downloadOfflineSnapshot() {

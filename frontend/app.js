@@ -7,33 +7,214 @@
  * Plus Unified Layer Assembly, Structural-Sharing Undo/Redo, and Sculta 3D GLB support.
  */
 
-import { getLang, setLang, t } from "./i18n.js?v=285";
-import { SpriteStackViewport } from "./viewer3d.js?v=285";
-import { FourViewInspector } from "./editor4view.js?v=285";
-import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=285";
+import { applyI18nToContainer, getLang, setLang, t } from "./i18n.js?v=286";
+import { SpriteStackViewport } from "./viewer3d.js?v=286";
+import { FourViewInspector } from "./editor4view.js?v=286";
+import { initFootprintControls, syncFootprintControls } from "./footprint_module.js?v=286";
 import {
   renderLayerKitbashControls,
   fetchKitbashItems,
   renderKitbashList,
   stampKitbashItem
-} from "./kitbash_module.js?v=285";
+} from "./kitbash_module.js?v=286";
 import {
   fetchPalettesLibrary,
   initPaletteControls,
   syncPaletteControls
-} from "./palette_module.js?v=285";
-import { initDesktopUx } from "./desktop_ux_module.js?v=285";
-import { createAtlasInspectorController } from "./atlas_inspector.js?v=285";
-import { createSliceEditorController } from "./slice_editor.js?v=285";
-import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=285";
-import { MaterialBrushController } from "./material_module.js?v=285";
-import { safeAssetUrl } from "./modules/api_client.js?v=285";
-import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=285";
-import { initMapRosterTab } from "./modules/tab_map_roster.js?v=285";
-import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=285";
+} from "./palette_module.js?v=286";
+import { initDesktopUx } from "./desktop_ux_module.js?v=286";
+import { createAtlasInspectorController } from "./atlas_inspector.js?v=286";
+import { createSliceEditorController } from "./slice_editor.js?v=286";
+import { VoxelPathBStudioController } from "./viewer3d_gl.js?v=286";
+import { MaterialBrushController } from "./material_module.js?v=286";
+import { safeAssetUrl } from "./modules/api_client.js?v=286";
+import { initCsgRefTab } from "./modules/tab_csg_ref.js?v=286";
+import { initMapRosterTab } from "./modules/tab_map_roster.js?v=286";
+import { initUniversalExportTab } from "./modules/tab_universal_export.js?v=286";
 
 let pathBViewport = null;
 let materialBrushCtrl = null;
+let studioWorkspaceCtrl = null;
+
+const telemetryState = {
+  pathA: { drawCalls: null, pixelScale: null },
+  pathB: { drawCalls: null, shadowSB: null, artRes: null, pixelScale: null, presenterMode: null, viewMode: null },
+  trackB: { drawCalls: null, vramBytes: null, vramCapBytes: 262144, pixelScale: null },
+  roster: { shadowSB: null, shadowCapSB: 16 },
+  activeSource: "path_a",
+  activePresenterMode: "nearest",
+  activeViewMode: "final",
+  activePixelScale: 2
+};
+
+function normalizePresenterMode(mode) {
+  const m = String(mode || "").trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (m === "sharp-bilinear" || m === "sharp" || m === "bilinear") return "sharp-bilinear";
+  if (m === "integer" || m === "int") return "integer";
+  if (m === "crt-subtle" || m === "crt") return "crt-subtle";
+  return "nearest";
+}
+
+function formatPresenterModeLabel(mode) {
+  const norm = normalizePresenterMode(mode);
+  const keyMap = {
+    "nearest": "utb_pres_nearest",
+    "sharp-bilinear": "utb_pres_sharp_bilinear",
+    "integer": "utb_pres_integer",
+    "crt-subtle": "utb_pres_crt_subtle"
+  };
+  return t(keyMap[norm] || "utb_pres_nearest");
+}
+
+function renderUnifiedTelemetry() {
+  const dcEl = document.getElementById("utb-dc");
+  const vramEl = document.getElementById("utb-vram");
+  const vramBarEl = document.getElementById("utb-vram-bar");
+  const vramPillEl = vramEl?.closest(".utb-pill");
+  const sbEl = document.getElementById("utb-shadow-sb");
+  const sbPillEl = sbEl?.closest(".utb-pill");
+  const presEl = document.getElementById("utb-presenter");
+
+  const activeWs = state.activeWorkspace || "asset";
+  let dcVal = null;
+  if (activeWs === "maps" && telemetryState.trackB.drawCalls != null) {
+    dcVal = telemetryState.trackB.drawCalls;
+  } else if (telemetryState.activeSource === "path_b" && telemetryState.pathB.drawCalls != null) {
+    dcVal = telemetryState.pathB.drawCalls;
+  } else if (telemetryState.activeSource === "track_b" && telemetryState.trackB.drawCalls != null) {
+    dcVal = telemetryState.trackB.drawCalls;
+  } else {
+    dcVal = telemetryState.pathA.drawCalls ?? telemetryState.pathB.drawCalls ?? telemetryState.trackB.drawCalls;
+  }
+  if (dcEl) {
+    dcEl.textContent = dcVal != null && Number.isFinite(Number(dcVal)) ? Number(dcVal).toLocaleString("en-US") : "—";
+  }
+
+  const vramBytes = Math.max(0, Number(telemetryState.trackB.vramBytes ?? 0) || 0);
+  const vramCap = Math.max(1, Number(telemetryState.trackB.vramCapBytes ?? 262144) || 262144);
+  const vramPct = Math.min(100, (vramBytes / vramCap) * 100);
+  if (vramEl) {
+    vramEl.textContent = `${Math.round(vramBytes).toLocaleString("en-US")} / ${Math.round(vramCap).toLocaleString("en-US")} B`;
+  }
+  if (vramBarEl) {
+    vramBarEl.style.width = `${vramPct.toFixed(1)}%`;
+    vramBarEl.classList.toggle("is-over", vramBytes > vramCap);
+    vramBarEl.classList.toggle("is-warn", vramBytes <= vramCap && vramPct >= 80);
+  }
+  if (vramPillEl) {
+    vramPillEl.classList.toggle("is-over", vramBytes > vramCap);
+    vramPillEl.classList.toggle("is-warn", vramBytes <= vramCap && vramPct >= 80);
+  }
+
+  const sbVal = telemetryState.roster.shadowSB ?? telemetryState.pathB.shadowSB ?? 0;
+  const sbCap = Math.max(1, Number(telemetryState.roster.shadowCapSB ?? 16) || 16);
+  const sbNum = Math.max(0, Number(sbVal) || 0);
+  if (sbEl) {
+    sbEl.textContent = `${Math.round(sbNum).toLocaleString("en-US")} / ${Math.round(sbCap).toLocaleString("en-US")} SB`;
+  }
+  if (sbPillEl) {
+    sbPillEl.classList.toggle("is-over", sbNum > sbCap);
+    sbPillEl.classList.toggle("is-warn", sbNum <= sbCap && sbNum / sbCap >= 0.8);
+  }
+
+  const scaleVal =
+    (activeWs === "maps" && telemetryState.trackB.pixelScale != null ? telemetryState.trackB.pixelScale : null) ??
+    (telemetryState.activeSource === "path_b" && telemetryState.pathB.pixelScale != null ? telemetryState.pathB.pixelScale : null) ??
+    telemetryState.activePixelScale ??
+    telemetryState.pathA.pixelScale ??
+    2;
+  const scaleNum = Number(scaleVal);
+  const scaleStr = Number.isFinite(scaleNum) && scaleNum > 0
+    ? (Number.isInteger(scaleNum) ? `${scaleNum}×` : `${scaleNum.toFixed(1)}×`)
+    : "—";
+  if (presEl) {
+    presEl.textContent = `${scaleStr} · ${formatPresenterModeLabel(telemetryState.activePresenterMode)}`;
+  }
+}
+
+function mergeTelemetry(detail) {
+  if (!detail || typeof detail !== "object") return;
+  const src = String(detail.source || "");
+  if (src === "path_a") {
+    telemetryState.activeSource = "path_a";
+    if (detail.drawCalls != null && Number.isFinite(Number(detail.drawCalls))) telemetryState.pathA.drawCalls = Number(detail.drawCalls);
+    if (detail.pixelScale != null && Number.isFinite(Number(detail.pixelScale))) {
+      telemetryState.pathA.pixelScale = Number(detail.pixelScale);
+      telemetryState.activePixelScale = Number(detail.pixelScale);
+    }
+  } else if (src === "path_b") {
+    telemetryState.activeSource = "path_b";
+    if (detail.drawCalls != null && Number.isFinite(Number(detail.drawCalls))) telemetryState.pathB.drawCalls = Number(detail.drawCalls);
+    if (detail.shadowSB != null && Number.isFinite(Number(detail.shadowSB))) telemetryState.pathB.shadowSB = Number(detail.shadowSB);
+    if (Array.isArray(detail.artRes)) telemetryState.pathB.artRes = detail.artRes;
+    if (detail.pixelScale != null && Number.isFinite(Number(detail.pixelScale))) {
+      telemetryState.pathB.pixelScale = Number(detail.pixelScale);
+      telemetryState.activePixelScale = Number(detail.pixelScale);
+    }
+    if (detail.presenterMode) telemetryState.activePresenterMode = normalizePresenterMode(detail.presenterMode);
+    if (detail.viewMode) telemetryState.activeViewMode = String(detail.viewMode);
+  } else if (src === "track_b") {
+    telemetryState.activeSource = "track_b";
+    if (detail.drawCalls != null && Number.isFinite(Number(detail.drawCalls))) telemetryState.trackB.drawCalls = Number(detail.drawCalls);
+    if (detail.vramBytes != null && Number.isFinite(Number(detail.vramBytes))) telemetryState.trackB.vramBytes = Number(detail.vramBytes);
+    if (detail.vramCapBytes != null && Number.isFinite(Number(detail.vramCapBytes))) telemetryState.trackB.vramCapBytes = Number(detail.vramCapBytes);
+    if (detail.pixelScale != null && Number.isFinite(Number(detail.pixelScale))) {
+      telemetryState.trackB.pixelScale = Number(detail.pixelScale);
+    }
+  } else if (src === "roster") {
+    if (detail.shadowSB != null && Number.isFinite(Number(detail.shadowSB))) telemetryState.roster.shadowSB = Number(detail.shadowSB);
+    if (detail.shadowCapSB != null && Number.isFinite(Number(detail.shadowCapSB))) telemetryState.roster.shadowCapSB = Number(detail.shadowCapSB);
+  } else {
+    if (detail.vramBytes != null && Number.isFinite(Number(detail.vramBytes))) telemetryState.trackB.vramBytes = Number(detail.vramBytes);
+    if (detail.vramCapBytes != null && Number.isFinite(Number(detail.vramCapBytes))) telemetryState.trackB.vramCapBytes = Number(detail.vramCapBytes);
+    if (detail.shadowSB != null && Number.isFinite(Number(detail.shadowSB))) telemetryState.roster.shadowSB = Number(detail.shadowSB);
+    if (detail.shadowCapSB != null && Number.isFinite(Number(detail.shadowCapSB))) telemetryState.roster.shadowCapSB = Number(detail.shadowCapSB);
+    if (detail.presenterMode) telemetryState.activePresenterMode = normalizePresenterMode(detail.presenterMode);
+    if (detail.viewMode) telemetryState.activeViewMode = String(detail.viewMode);
+    if (detail.pixelScale != null && Number.isFinite(Number(detail.pixelScale))) telemetryState.activePixelScale = Number(detail.pixelScale);
+  }
+  renderUnifiedTelemetry();
+}
+
+function setLivePresenterMode(mode) {
+  const norm = normalizePresenterMode(mode);
+  telemetryState.activePresenterMode = norm;
+  state.livePresenterMode = norm;
+  pathBViewport?.setPresenterMode?.(norm);
+  renderUnifiedTelemetry();
+  return norm;
+}
+
+async function setPathMode(mode) {
+  const next = mode === "path_b" ? "path_b" : "path_a";
+  state.renderPath = next;
+  document.querySelectorAll("#vp-render-path [data-render-path]").forEach((b) =>
+    b.classList.toggle("active", b.getAttribute("data-render-path") === next)
+  );
+  await pathBViewport?.setActive?.(next === "path_b");
+  telemetryState.activeSource = next;
+  renderUnifiedTelemetry();
+}
+
+function setViewMode(mode) {
+  const norm = String(mode || "final").trim().toLowerCase();
+  telemetryState.activeViewMode = norm;
+  if (state.renderPath === "path_b") {
+    pathBViewport?.setViewMode?.(norm);
+  }
+  const pathAMap = {
+    final: "final",
+    normals: "normal",
+    normal: "normal",
+    diffuse: "diffuse",
+    emissive: "emissive",
+    team: "team"
+  };
+  if (pathAMap[norm]) {
+    setMapMode(pathAMap[norm]);
+  }
+  renderUnifiedTelemetry();
+}
 
 // Fallback default preset matching engine/presets.py contract
 const DEFAULT_PIPELINE_PRESET = {
@@ -557,6 +738,9 @@ const state = {
   autoFitRequestSeq: 0,
   isBuilding: false,
   stageMode: "split",
+  activeWorkspace: "asset",
+  renderPath: "path_a",
+  livePresenterMode: "nearest",
   desktopFocusView: "all",
   prevStageModeBeforeExpand: "split",
   fullStageExpanded: false,
@@ -7253,6 +7437,8 @@ function bindAllEvents() {
     desktopUx?.syncInsets?.();
     updateViewportInsets();
     desktopUx?.refreshSearch?.();
+    desktopUx?.syncThemeButton?.();
+    renderUnifiedTelemetry();
     setMapMode(state.mapMode || "final");
     sliceEditor?.syncToolbarUI?.();
     if (state.partsPaneView === "kitbash") {
@@ -7456,6 +7642,10 @@ function bindAllEvents() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      const cmdkDialog = document.getElementById("command-palette-dialog");
+      if (cmdkDialog && !cmdkDialog.hidden) {
+        return;
+      }
       const customPresetModal = document.getElementById("custom-preset-modal");
       if (customPresetModal?.classList.contains("open")) {
         e.preventDefault();
@@ -8862,6 +9052,17 @@ async function init() {
       onTelemetry: (str) => {
         const el = document.getElementById("vp-telemetry");
         if (el) el.textContent = str;
+        const mScale = String(str || "").match(/INT\s+(\d+(?:\.\d+)?)×/i);
+        if (mScale) {
+          const parsed = Number(mScale[1]);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            telemetryState.pathA.pixelScale = parsed;
+            if (state.renderPath !== "path_b") {
+              telemetryState.activePixelScale = parsed;
+            }
+            renderUnifiedTelemetry();
+          }
+        }
       },
       onLayerDrag: handleViewportLayerDrag,
       onPivotDrag: handleViewportPivotDrag,
@@ -8874,10 +9075,7 @@ async function init() {
   document.querySelectorAll("#vp-render-path [data-render-path]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const mode = btn.getAttribute("data-render-path");
-      document.querySelectorAll("#vp-render-path [data-render-path]").forEach((b) =>
-        b.classList.toggle("active", b === btn)
-      );
-      await pathBViewport.setActive(mode === "path_b");
+      await setPathMode(mode);
     });
   });
   materialBrushCtrl = new MaterialBrushController(document.getElementById("material-lut-swatches"));
@@ -9120,7 +9318,37 @@ async function init() {
   syncZRailUI();
   updateViewportPanelBadges();
   updateViewportInsets();
-  initStudioV153Drawer();
+  window.addEventListener("voxelstack:telemetry", (ev) => mergeTelemetry(ev.detail));
+  renderUnifiedTelemetry();
+  studioWorkspaceCtrl = initStudioV153Drawer();
+  window.__voxelStudioNav = {
+    switchWorkspace: (ws) => studioWorkspaceCtrl?.switchWorkspace?.(ws),
+    setTheme: (theme) => desktopUx?.setTheme?.(theme),
+    openCommandPalette: (opener) => desktopUx?.openCommandPalette?.(opener),
+    getAssets: () =>
+      Array.isArray(state.library)
+        ? state.library.map((it) => ({
+            asset_id: it.asset_id,
+            name: it.name,
+            name_ar: it.name_ar,
+            name_en: it.name_en,
+            category: it.category,
+            faction: it.faction
+          }))
+        : [],
+    selectAssetById: async (assetId, opts = null) => {
+      const found = state.library.find((x) => x.asset_id === assetId);
+      if (!found) return false;
+      if (!opts?.keepWorkspace && state.activeWorkspace !== "asset") {
+        studioWorkspaceCtrl?.switchWorkspace?.("asset");
+      }
+      await selectAsset(found);
+      return true;
+    },
+    setPresenterMode: setLivePresenterMode,
+    setViewMode,
+    setPathMode
+  };
 
   // Initialize mobile-first viewport priority on <=1024px without altering >1024px desktop defaults
   const fourviewGrid = document.getElementById("fourview-grid");
@@ -9184,77 +9412,146 @@ async function init() {
 }
 
 function initStudioV153Drawer() {
+  const appShell = document.querySelector(".app-shell");
   const toggleBtn = document.getElementById("btn-studio-v153");
   const drawer = document.getElementById("studio-v153-drawer");
   const closeBtn = document.getElementById("btn-studio-v153-close");
-  if (!toggleBtn || !drawer) return;
+  const splitBtn = document.getElementById("btn-v153-split-preview");
+  const wsBtns = document.querySelectorAll("#studio-workspace-switcher [data-workspace]");
+  if (!drawer || !appShell) return null;
 
+  const VALID_WS = new Set(["asset", "csg", "maps", "export"]);
   let mounted = false;
   let csgApi = null;
   let mapApi = null;
   let exportApi = null;
+  let activeWorkspace = "asset";
   let activeTab = "csg";
+  let lastModuleWs = "csg";
+  let splitPreview = false;
 
-  const ctx = {
-    showToast,
-    setActiveVsvoxPath(p) {
-      if (!p) return;
-      csgApi?.setAssetPath?.(p);
-      exportApi?.setAssetPath?.(p);
-    }
-  };
-
-  function syncMapActive() {
-    mapApi?.setActive?.(!drawer.hidden && activeTab === "maps");
-  }
-
-  function ensureMounted() {
-    if (mounted) return;
-    mounted = true;
-    csgApi = initCsgRefTab(document.getElementById("v153-panel-csg"), ctx);
-    mapApi = initMapRosterTab(document.getElementById("v153-panel-maps"), ctx);
-    exportApi = initUniversalExportTab(document.getElementById("v153-panel-export"), ctx);
-  }
-
-  function setOpen(isOpen) {
-    if (isOpen) ensureMounted();
-    drawer.hidden = !isOpen;
-    toggleBtn.setAttribute("aria-expanded", String(isOpen));
-    toggleBtn.classList.toggle("active", isOpen);
-    syncMapActive();
-  }
-
-  toggleBtn.addEventListener("click", () => setOpen(drawer.hidden));
-  closeBtn?.addEventListener("click", () => setOpen(false));
-
-  const tabBtns = drawer.querySelectorAll("#v153-main-tabs [data-v153-tab]");
   const panels = {
     csg: document.getElementById("v153-panel-csg"),
     maps: document.getElementById("v153-panel-maps"),
     export: document.getElementById("v153-panel-export")
   };
+  const tabBtns = drawer.querySelectorAll("#v153-main-tabs [data-v153-tab]");
+
+  function ensureMounted() {
+    if (mounted) return;
+    mounted = true;
+    const ctx = {
+      showToast,
+      setActiveVsvoxPath(p) {
+        if (!p) return;
+        csgApi?.setAssetPath?.(p);
+        exportApi?.setAssetPath?.(p);
+      },
+      setLivePresenterMode,
+      switchWorkspace
+    };
+    csgApi = initCsgRefTab(panels.csg, ctx);
+    mapApi = initMapRosterTab(panels.maps, ctx);
+    exportApi = initUniversalExportTab(panels.export, ctx);
+    applyI18nToContainer(drawer);
+  }
+
+  function syncSplitPreviewUI() {
+    const allowed = activeWorkspace === "csg" || activeWorkspace === "export";
+    const effective = allowed && splitPreview;
+    appShell.dataset.splitPreview = effective ? "true" : "false";
+    if (splitBtn) {
+      splitBtn.hidden = !allowed;
+      splitBtn.classList.toggle("active", effective);
+      splitBtn.setAttribute("aria-pressed", effective ? "true" : "false");
+    }
+    if (effective || activeWorkspace === "asset") {
+      requestAnimationFrame(() => {
+        scheduleCanvasSync();
+        pathBViewport?.resize?.();
+      });
+    }
+  }
+
+  function syncMapActive() {
+    mapApi?.setActive?.(!drawer.hidden && activeTab === "maps");
+  }
+
+  function setOpen(isOpen) {
+    switchWorkspace(isOpen ? lastModuleWs : "asset");
+    syncMapActive();
+  }
+
+  function switchWorkspace(ws) {
+    const next = VALID_WS.has(ws) ? ws : "asset";
+    activeWorkspace = next;
+    state.activeWorkspace = next;
+    appShell.dataset.workspace = next;
+
+    const isModule = next !== "asset";
+    if (isModule) {
+      ensureMounted();
+      activeTab = next;
+      lastModuleWs = next;
+    }
+
+    drawer.hidden = !isModule;
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", String(isModule));
+      toggleBtn.classList.toggle("active", isModule);
+    }
+
+    wsBtns.forEach((b) => {
+      const active = b.dataset.workspace === next;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+
+    tabBtns.forEach((b) => {
+      const active = b.dataset.v153Tab === activeTab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+
+    for (const [key, panel] of Object.entries(panels)) {
+      if (panel) panel.hidden = key !== activeTab;
+    }
+
+    syncMapActive();
+    syncSplitPreviewUI();
+    renderUnifiedTelemetry();
+  }
+
+  wsBtns.forEach((btn) => {
+    btn.addEventListener("click", () => switchWorkspace(btn.dataset.workspace || "asset"));
+  });
 
   tabBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
-      const target = btn.dataset.v153Tab || "csg";
-      activeTab = target;
-      tabBtns.forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", String(active));
-      });
-      for (const [key, panel] of Object.entries(panels)) {
-        if (panel) panel.hidden = key !== target;
-      }
+      switchWorkspace(btn.dataset.v153Tab || "csg");
       syncMapActive();
     });
   });
 
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && !drawer.hidden) {
-      setOpen(false);
-    }
+  splitBtn?.addEventListener("click", () => {
+    splitPreview = !splitPreview;
+    syncSplitPreviewUI();
   });
+
+  toggleBtn?.addEventListener("click", () => {
+    setOpen(activeWorkspace === "asset");
+  });
+
+  closeBtn?.addEventListener("click", () => setOpen(false));
+
+  window.addEventListener("voxelstack:langchange", () => {
+    if (mounted) applyI18nToContainer(drawer);
+    renderUnifiedTelemetry();
+    desktopUx?.syncThemeButton?.();
+  });
+
+  switchWorkspace("asset");
+  return { switchWorkspace };
 }
 
 document.addEventListener("DOMContentLoaded", init);

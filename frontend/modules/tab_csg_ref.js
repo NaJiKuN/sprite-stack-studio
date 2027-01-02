@@ -2,6 +2,7 @@
  * VoxelStack Studio v1.5.6 — CSG Builder, Mode Grid-Snap Refine & Look-Round 6-Pass Strip Tab
  */
 
+import { t, applyI18nToContainer } from "../i18n.js?v=286";
 import {
   csgBuild,
   plyBuild,
@@ -12,7 +13,7 @@ import {
   buildFormData,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=285";
+} from "./api_client.js?v=286";
 
 const BODY_PLANS = [
   { id: "biped_trooper", label: "Biped Trooper (Infantry)" },
@@ -204,6 +205,186 @@ function severityBadgeHtml(severity) {
   return `<span class="${cls}">${esc(sev)}</span>`;
 }
 
+function tr(key, fallback, vars = null) {
+  if (typeof t !== "function") return fallback;
+  const v = t(key, vars);
+  return v && v !== key ? v : fallback;
+}
+
+function applyI18nSafe(root) {
+  if (!root) return;
+  root.querySelectorAll("[data-i18n]").forEach((el) => {
+    if (el.dataset.i18nFallback === undefined) el.dataset.i18nFallback = el.textContent;
+  });
+  root.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    if (el.dataset.i18nPhFallback === undefined) el.dataset.i18nPhFallback = el.getAttribute("placeholder") || "";
+  });
+  root.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    if (el.dataset.i18nTitleFallback === undefined) el.dataset.i18nTitleFallback = el.getAttribute("title") || "";
+  });
+  if (typeof applyI18nToContainer === "function") {
+    applyI18nToContainer(root);
+  }
+  root.querySelectorAll("[data-i18n]").forEach((el) => {
+    const k = el.getAttribute("data-i18n");
+    if (k && el.textContent === k) el.textContent = el.dataset.i18nFallback || "";
+  });
+  root.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    const k = el.getAttribute("data-i18n-placeholder");
+    if (k && el.getAttribute("placeholder") === k) el.setAttribute("placeholder", el.dataset.i18nPhFallback || "");
+  });
+  root.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    const k = el.getAttribute("data-i18n-title");
+    if (k && el.getAttribute("title") === k) el.setAttribute("title", el.dataset.i18nTitleFallback || "");
+  });
+}
+
+function fmtPatchValue(v) {
+  if (v === undefined) return "--";
+  if (v === null) return "null";
+  if (typeof v === "object") {
+    try { return JSON.stringify(v); } catch (_) { return String(v); }
+  }
+  return String(v);
+}
+
+function renderAestheticCardHtml(aes) {
+  if (!aes || typeof aes !== "object") return "";
+  const score = Math.max(0, Math.min(100, Number(aes.aesthetic_score) || 0));
+  const ok = Boolean(aes.ok);
+  const g1x = aes.gameplay_1x_legibility || {};
+  const vh = aes.value_hierarchy || {};
+  const sil = aes.silhouette_complexity || {};
+  const bc = aes.biome_contrast_de || {};
+  const hints = Array.isArray(aes.repair_hints) ? aes.repair_hints : [];
+  const barColor = score >= 80 ? "#10b981" : (score >= 60 ? "#f59e0b" : "#ef4444");
+  const silFill = sil.vfill3d_core != null ? fmtNum(sil.vfill3d_core, 3) : fmtNum(sil.bbox_fill_2d_open, 3);
+  const silLabel = sil.vfill3d_core != null ? "vfill3d" : "fill2d";
+
+  return `
+    <div id="v153-ac-aesthetic-card" class="v153-diag-card" style="margin-top:8px;">
+      <div class="v153-res-row" style="justify-content:space-between;">
+        <div>
+          <strong data-i18n="csg_aqa_title">${esc(tr("csg_aqa_title", "Aesthetic QA (v1.6.9)"))}</strong>
+          <span class="v153-badge v153-badge-info">${esc(aes.biome || "temperate")}</span>
+        </div>
+        ${badgeHtml(ok, tr("csg_aqa_pass", "PASS"), tr("csg_warn", "WARN"))}
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;margin:6px 0;">
+        <div style="flex:1;height:8px;background:rgba(148,163,184,0.18);border-radius:4px;overflow:hidden;">
+          <div style="width:${score.toFixed(1)}%;height:100%;background:${barColor};"></div>
+        </div>
+        <span class="v153-mono" style="min-width:56px;text-align:right;font-weight:600;">${score.toFixed(1)}/100</span>
+      </div>
+      <div class="v153-gauges-grid">
+        <div class="v153-gauge-card">
+          <div class="v153-gauge-top"><span data-i18n="csg_aes_1x">${esc(tr("csg_aes_1x", "Readability 1×"))}</span>${badgeHtml(Boolean(g1x.gameplay_1x_ok))}</div>
+          <div class="v153-gauge-val">${esc(g1x.fg_1x_px ?? "--")} px · ret ${fmtPct(g1x.mass_retention, 0)}</div>
+          <div class="v153-gauge-sub">cc=${fmtPct(g1x.largest_cc_ratio, 0)} · accent=${esc(g1x.accent_px_1x ?? "--")} px</div>
+        </div>
+        <div class="v153-gauge-card">
+          <div class="v153-gauge-top"><span data-i18n="csg_aes_value">${esc(tr("csg_aes_value", "Value Hierarchy"))}</span>${badgeHtml(Boolean(vh.value_hierarchy_ok))}</div>
+          <div class="v153-gauge-val">L-span ${fmtNum(vh.l_span, 3)}</div>
+          <div class="v153-gauge-sub">D/M/L ${fmtPct(vh.dark_pct, 0)}/${fmtPct(vh.mid_pct, 0)}/${fmtPct(vh.light_pct, 0)} · confetti ${fmtPct(vh.confetti_ratio, 0)}</div>
+        </div>
+        <div class="v153-gauge-card">
+          <div class="v153-gauge-top"><span data-i18n="csg_aes_sil">${esc(tr("csg_aes_sil", "Silhouette"))}</span>${badgeHtml(Boolean(sil.silhouette_ok))}</div>
+          <div class="v153-gauge-val">${silLabel} ${silFill}</div>
+          <div class="v153-gauge-sub">${sil.brick_flagged ? "Boring Brick flagged" : "Expressive massing"} · sol ${fmtNum(sil.sol_34_op ?? sil.sol_open, 3)}</div>
+        </div>
+        <div class="v153-gauge-card">
+          <div class="v153-gauge-top"><span data-i18n="csg_aes_biome">${esc(tr("csg_aes_biome", "Biome Contrast"))}</span>${badgeHtml(Boolean(bc.biome_contrast_ok))}</div>
+          <div class="v153-gauge-val">ΔE ${fmtNum(bc.weighted_de, 3)}</div>
+          <div class="v153-gauge-sub">p25 ${fmtNum(bc.p25_de, 3)} · ${esc(bc.c0_hex || "--")}/${esc(bc.c1_hex || "--")}</div>
+        </div>
+      </div>
+      ${
+        hints.length
+          ? `<div class="v153-repair-hint" style="margin-top:6px;">
+              <strong data-i18n="csg_repair_hints">${esc(tr("csg_repair_hints", "Repair Hints"))}:</strong>
+              <ul style="margin:4px 0 0;padding-inline-start:18px;">
+                ${hints.map((h) => `<li>${esc(h)}</li>`).join("")}
+              </ul>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderSelfRepairCardHtml(sr) {
+  if (!sr || typeof sr !== "object") return "";
+  const applied = Boolean(sr.applied);
+  const beforeOk = Boolean(sr.before_ok);
+  const afterOk = Boolean(sr.after_ok);
+  const patches = Array.isArray(sr.patches) ? sr.patches : [];
+  const bScore = sr.before_score != null ? Number(sr.before_score) : NaN;
+  const aScore = sr.after_score != null ? Number(sr.after_score) : NaN;
+  const hasDelta = Number.isFinite(bScore) && Number.isFinite(aScore);
+  const delta = hasDelta ? aScore - bScore : NaN;
+  const deltaText = hasDelta
+    ? `${bScore.toFixed(1)} → ${aScore.toFixed(1)} (${delta >= 0 ? "+" : ""}${delta.toFixed(1)})`
+    : `${Number.isFinite(bScore) ? bScore.toFixed(1) : "--"} → ${Number.isFinite(aScore) ? aScore.toFixed(1) : "--"}`;
+  const deltaCls = hasDelta && delta > 0 ? "v153-badge-pass" : (hasDelta && delta < 0 ? "v153-badge-error" : "v153-badge-info");
+  const beforeSrc = toPngDataUrl(sr.before_strip_png_b64);
+  const afterSrc = toPngDataUrl(sr.after_strip_png_b64);
+  const hasSpec = sr.repaired_spec && typeof sr.repaired_spec === "object";
+
+  return `
+    <div id="v153-ac-repair-card" class="v153-diag-card" style="margin-top:8px;">
+      <div class="v153-res-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong data-i18n="csg_self_repair_title">${esc(tr("csg_self_repair_title", "Self-Repair Before / After"))}</strong>
+          ${badgeHtml(applied, tr("csg_applied", "APPLIED"), tr("csg_noop", "NO-OP"))}
+          <span class="v153-badge ${afterOk ? "v153-badge-pass" : "v153-badge-warn"}">${beforeOk ? "OK" : "FAIL"} → ${afterOk ? "OK" : "FAIL"}</span>
+          <span class="v153-badge ${deltaCls}">${esc(deltaText)}</span>
+        </div>
+        ${
+          hasSpec
+            ? `<button id="v153-ac-apply-repair" class="btn btn-xs btn-teal" type="button" data-i18n="csg_apply_repaired">${esc(tr("csg_apply_repaired", "Apply Repaired Spec"))}</button>`
+            : ""
+        }
+      </div>
+      ${
+        beforeSrc || afterSrc
+          ? `<div class="v153-row" style="gap:8px;margin-top:6px;">
+              <div style="flex:1;min-width:0;">
+                <div class="v153-mini-lbl" data-i18n="csg_aqa_before">${esc(tr("csg_aqa_before", "Before"))}</div>
+                ${beforeSrc ? `<img class="v153-strip-img" style="width:100%;" src="${esc(beforeSrc)}" alt="Before Repair Strip" />` : `<div class="v153-empty-hint">--</div>`}
+              </div>
+              <div style="flex:1;min-width:0;">
+                <div class="v153-mini-lbl" data-i18n="csg_aqa_after">${esc(tr("csg_aqa_after", "After"))}</div>
+                ${afterSrc ? `<img class="v153-strip-img" style="width:100%;" src="${esc(afterSrc)}" alt="After Repair Strip" />` : `<div class="v153-empty-hint">--</div>`}
+              </div>
+            </div>`
+          : ""
+      }
+      ${
+        patches.length
+          ? `<table class="v153-table" style="margin-top:6px;">
+              <thead>
+                <tr><th>op</th><th>path</th><th>before</th><th>after</th><th>reason</th></tr>
+              </thead>
+              <tbody>
+                ${patches
+                  .map(
+                    (p) => `<tr>
+                      <td class="v153-mono">${esc(p?.op || "--")}</td>
+                      <td class="v153-mono">${esc(p?.path || "--")}</td>
+                      <td class="v153-mono">${esc(fmtPatchValue(p?.before))}</td>
+                      <td class="v153-mono">${esc(fmtPatchValue(p?.after))}</td>
+                      <td>${esc(p?.reason || "")}</td>
+                    </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>`
+          : `<div class="v153-empty-hint" data-i18n="csg_no_patches">${esc(tr("csg_no_patches", "No structural patches required."))}</div>`
+      }
+    </div>
+  `;
+}
+
 function renderDiagnosticCardsHtml(diagnostics) {
   const list = Array.isArray(diagnostics) ? diagnostics : [];
   if (!list.length) return "";
@@ -246,41 +427,41 @@ export function initCsgRefTab(container, ctx = {}) {
       <div class="v153-col">
         <section class="v153-card">
           <header class="v153-card-head">
-            <span class="v153-card-title">CSG Builder (BODY_PLANS &amp; vscsg/2)</span>
+            <span class="v153-card-title" data-i18n="csg_title">CSG Builder (BODY_PLANS &amp; vscsg/2)</span>
             <div class="seg-group seg-group-xs" id="v153-csg-mode">
-              <button class="seg-btn active" type="button" data-csg-mode="plan">Body Plan</button>
-              <button class="seg-btn" type="button" data-csg-mode="raw">Raw vscsg/2</button>
-              <button class="seg-btn" type="button" data-csg-mode="ply">vsply/1 Slices</button>
+              <button class="seg-btn active" type="button" data-csg-mode="plan" data-i18n="csg_mode_plan">Body Plan</button>
+              <button class="seg-btn" type="button" data-csg-mode="raw" data-i18n="csg_mode_raw">Raw vscsg/2</button>
+              <button class="seg-btn" type="button" data-csg-mode="ply" data-i18n="csg_mode_ply">vsply/1 Slices</button>
             </div>
           </header>
 
           <div id="v153-csg-plan-pane" class="v153-stack">
             <div class="v153-row">
               <label class="v153-field">
-                <span>Body Plan</span>
+                <span data-i18n="csg_lbl_plan">Body Plan</span>
                 <select id="v153-body-plan" class="cad-select">
                   ${BODY_PLANS.map((p) => `<option value="${p.id}">${esc(p.label)}</option>`).join("")}
                 </select>
               </label>
               <label class="v153-field">
-                <span>Asset ID (optional)</span>
-                <input id="v153-csg-asset-id" class="cad-input" type="text" placeholder="auto from plan" />
+                <span data-i18n="csg_lbl_asset_id">Asset ID (optional)</span>
+                <input id="v153-csg-asset-id" class="cad-input" type="text" placeholder="auto from plan" data-i18n-placeholder="csg_asset_id_ph" />
               </label>
             </div>
 
             <div class="v153-row">
               <label class="v153-field">
-                <span>Scale</span>
+                <span data-i18n="csg_lbl_scale">Scale</span>
                 <input id="v153-csg-scale" class="cad-input" type="number" step="0.1" min="0.25" max="4.0" value="1.0" />
               </label>
               <label class="v153-field">
-                <span>Pattern Seed</span>
+                <span data-i18n="csg_lbl_seed">Pattern Seed</span>
                 <input id="v153-csg-seed" class="cad-input" type="number" step="1" min="0" max="99999" value="1" />
               </label>
             </div>
 
             <div class="v153-check-row">
-              <span class="v153-mini-lbl">Surface Patterns:</span>
+              <span class="v153-mini-lbl" data-i18n="csg_surface_patterns">Surface Patterns:</span>
               ${SURFACE_PATTERNS.map(
                 (pat) => `
                   <label class="v153-check">
@@ -294,24 +475,42 @@ export function initCsgRefTab(container, ctx = {}) {
 
           <div id="v153-csg-raw-pane" class="v153-stack" hidden>
             <label class="v153-field">
-              <span>Raw vscsg/2 JSON Spec</span>
+              <span data-i18n="csg_raw_json_lbl">Raw vscsg/2 JSON Spec</span>
               <textarea id="v153-csg-raw-json" class="cad-input v153-code-area" rows="8">${esc(DEFAULT_VSCSG_SNIPPET)}</textarea>
             </label>
           </div>
 
           <div id="v153-csg-ply-pane" class="v153-stack" hidden>
             <label class="v153-field">
-              <span>Declarative vsply/1 Slice Spec (JSON)</span>
+              <span data-i18n="csg_ply_json_lbl">Declarative vsply/1 Slice Spec (JSON)</span>
               <textarea id="v153-ply-raw-json" class="cad-input v153-code-area" rows="11">${esc(DEFAULT_VSPLY_SNIPPET)}</textarea>
             </label>
           </div>
 
+          <div class="v153-row" style="margin-top:6px;">
+            <label class="v153-field v153-field-md">
+              <span data-i18n="csg_lbl_biome">Biome (Aesthetic QA)</span>
+              <select id="v153-ac-biome" class="cad-select">
+                <option value="">None</option>
+                <option value="temperate">temperate</option>
+                <option value="desert">desert</option>
+                <option value="arctic">arctic</option>
+                <option value="urban_ruins">urban_ruins</option>
+                <option value="archipelago">archipelago</option>
+              </select>
+            </label>
+            <label class="v153-check v153-check-align">
+              <input id="v153-ac-auto-repair" class="cad-check" type="checkbox" />
+              <span data-i18n="csg_auto_repair_lbl">Auto-Repair Before/After</span>
+            </label>
+          </div>
+
           <div class="v153-actions">
-            <button id="v153-btn-csg-build" class="btn btn-primary btn-sm" type="button">Build CSG (.vsvox)</button>
-            <button id="v153-btn-ply-build" class="btn btn-primary btn-sm" type="button" hidden>Build PLY (.vsvox)</button>
-            <button id="v153-btn-author-check" class="btn btn-teal btn-sm" type="button">Run Author-Check</button>
-            <button id="v153-btn-validate-asset" class="btn btn-sm" type="button">Validate Asset</button>
-            <select id="v153-validate-role" class="cad-select v153-inline-select" title="Validation role">
+            <button id="v153-btn-csg-build" class="btn btn-primary btn-sm" type="button" data-i18n="csg_btn_build">Build CSG (.vsvox)</button>
+            <button id="v153-btn-ply-build" class="btn btn-primary btn-sm" type="button" hidden data-i18n="csg_btn_build_ply">Build PLY (.vsvox)</button>
+            <button id="v153-btn-author-check" class="btn btn-teal btn-sm" type="button" data-i18n="csg_btn_author_check">Run Author-Check</button>
+            <button id="v153-btn-validate-asset" class="btn btn-sm" type="button" data-i18n="csg_btn_validate">Validate Asset</button>
+            <select id="v153-validate-role" class="cad-select v153-inline-select" title="Validation role" data-i18n-title="csg_role_tip">
               <option value="any">role: any</option>
               <option value="infantry">infantry</option>
               <option value="vehicle">vehicle</option>
@@ -327,45 +526,45 @@ export function initCsgRefTab(container, ctx = {}) {
 
         <section class="v153-card">
           <header class="v153-card-head">
-            <span class="v153-card-title">Inverse Ref Refine &amp; Mode Grid-Snap</span>
+            <span class="v153-card-title" data-i18n="csg_ref_title">Inverse Ref Refine &amp; Mode Grid-Snap</span>
             <label class="v153-check">
               <input id="v153-ref-grid-snap" class="cad-check" type="checkbox" checked />
-              <span>Mode Grid-Snap</span>
+              <span data-i18n="csg_ref_grid_snap">Mode Grid-Snap</span>
             </label>
           </header>
 
           <div class="v153-stack">
             <div class="v153-row">
               <label class="v153-field">
-                <span>Reference Image (PNG/WEBP)</span>
+                <span data-i18n="csg_ref_file">Reference Image (PNG/WEBP)</span>
                 <input id="v153-ref-file" class="cad-input" type="file" accept="image/png,image/jpeg,image/webp" />
               </label>
               <label class="v153-field">
-                <span>Or Reference Path</span>
+                <span data-i18n="csg_ref_path">Or Reference Path</span>
                 <input id="v153-ref-path" class="cad-input" type="text" placeholder="uploads/ref.png" />
               </label>
             </div>
 
             <div class="v153-row v153-row-3">
               <label class="v153-field">
-                <span>Art Scale (0 = auto)</span>
+                <span data-i18n="csg_ref_scale">Art Scale (0 = auto)</span>
                 <input id="v153-ref-scale" class="cad-input" type="number" min="0" max="16" step="1" value="0" />
               </label>
               <label class="v153-field">
-                <span>Yaw (°)</span>
+                <span data-i18n="csg_ref_yaw">Yaw (°)</span>
                 <input id="v153-ref-yaw" class="cad-input" type="number" step="5" value="45" />
               </label>
               <label class="v153-field">
-                <span>Elev (°)</span>
+                <span data-i18n="csg_ref_elev">Elev (°)</span>
                 <input id="v153-ref-elev" class="cad-input" type="number" step="0.5" value="42.8" />
               </label>
             </div>
 
             <div class="v153-actions">
-              <button id="v153-btn-ref-refine" class="btn btn-teal btn-sm" type="button">Run Refine + Grid-Snap</button>
+              <button id="v153-btn-ref-refine" class="btn btn-teal btn-sm" type="button" data-i18n="csg_btn_ref_refine">Run Refine + Grid-Snap</button>
               <label class="v153-check">
                 <input id="v153-ref-mirror-x" class="cad-check" type="checkbox" checked />
-                <span>Mirror X</span>
+                <span data-i18n="csg_ref_mirror_x">Mirror X</span>
               </label>
             </div>
           </div>
@@ -378,31 +577,31 @@ export function initCsgRefTab(container, ctx = {}) {
       <div class="v153-col">
         <section class="v153-card v153-card-stretch">
           <header class="v153-card-head">
-            <span class="v153-card-title">Look-Round 6-Pass Strip &amp; 5-Metric Audit</span>
-            <span class="v153-pass-legend">Albedo · Normal · Depth · Emissive · AO-Light · Final</span>
+            <span class="v153-card-title" data-i18n="csg_lr_title">Look-Round 6-Pass Strip &amp; 5-Metric Audit</span>
+            <span class="v153-pass-legend" data-i18n="csg_lr_legend">Albedo · Normal · Depth · Emissive · AO-Light · Final</span>
           </header>
 
           <div class="v153-row">
             <label class="v153-field v153-field-grow">
-              <span>.vsvox Path (or leave blank to use Raw CSG JSON)</span>
+              <span data-i18n="csg_lr_path">.vsvox Path (or leave blank to use Raw CSG JSON)</span>
               <input id="v153-lr-path" class="cad-input" type="text" value="adapters/godot/vertical_slice/assets/grizzly_v2.vsvox" />
             </label>
             <label class="v153-field v153-field-sm">
-              <span>Yaw (°)</span>
+              <span data-i18n="csg_lr_yaw">Yaw (°)</span>
               <input id="v153-lr-yaw" class="cad-input" type="number" step="5" value="45" />
             </label>
             <label class="v153-field v153-field-sm">
-              <span>Elev (°)</span>
+              <span data-i18n="csg_lr_elev">Elev (°)</span>
               <input id="v153-lr-elev" class="cad-input" type="number" step="0.5" value="42.8" />
             </label>
           </div>
 
           <div class="v153-actions">
-            <button id="v153-btn-look-round" class="btn btn-primary btn-sm" type="button">Render Look-Round 6-Pass Strip</button>
+            <button id="v153-btn-look-round" class="btn btn-primary btn-sm" type="button" data-i18n="csg_btn_look_round">Render Look-Round 6-Pass Strip</button>
           </div>
 
           <div class="v153-strip-stage" id="v153-lr-strip-wrap">
-            <div class="v153-empty-hint">Run Look-Round to inspect 1× native &amp; 4× NEAREST 6-pass strip</div>
+            <div class="v153-empty-hint" data-i18n="csg_lr_empty">Run Look-Round to inspect 1× native &amp; 4× NEAREST 6-pass strip</div>
           </div>
 
           <div class="v153-gauges-grid" id="v153-lr-gauges">
@@ -437,6 +636,14 @@ export function initCsgRefTab(container, ctx = {}) {
     </div>
   `;
 
+  applyI18nSafe(container);
+  if (container.__csgLangHandler) {
+    window.removeEventListener("voxelstack:langchange", container.__csgLangHandler);
+  }
+  const onLangChange = () => applyI18nSafe(container);
+  container.__csgLangHandler = onLangChange;
+  window.addEventListener("voxelstack:langchange", onLangChange);
+
   let csgMode = "plan";
   const modeBtns = container.querySelectorAll("#v153-csg-mode [data-csg-mode]");
   const planPane = container.querySelector("#v153-csg-plan-pane");
@@ -445,16 +652,18 @@ export function initCsgRefTab(container, ctx = {}) {
   const btnBuild = container.querySelector("#v153-btn-csg-build");
   const btnPlyBuild = container.querySelector("#v153-btn-ply-build");
 
+  function setCsgMode(nextMode) {
+    csgMode = nextMode || "plan";
+    modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.csgMode === csgMode));
+    planPane.hidden = csgMode !== "plan";
+    rawPane.hidden = csgMode !== "raw";
+    plyPane.hidden = csgMode !== "ply";
+    btnBuild.hidden = csgMode === "ply";
+    btnPlyBuild.hidden = csgMode !== "ply";
+  }
+
   modeBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      csgMode = btn.dataset.csgMode || "plan";
-      modeBtns.forEach((b) => b.classList.toggle("active", b === btn));
-      planPane.hidden = csgMode !== "plan";
-      rawPane.hidden = csgMode !== "raw";
-      plyPane.hidden = csgMode !== "ply";
-      btnBuild.hidden = csgMode === "ply";
-      btnPlyBuild.hidden = csgMode !== "ply";
-    });
+    btn.addEventListener("click", () => setCsgMode(btn.dataset.csgMode || "plan"));
   });
 
   // Build CSG
@@ -586,7 +795,11 @@ export function initCsgRefTab(container, ctx = {}) {
   const authorCheckResult = container.querySelector("#v153-author-check-result");
   btnAuthorCheck.addEventListener("click", async () => {
     const role = container.querySelector("#v153-validate-role").value;
+    const biome = container.querySelector("#v153-ac-biome")?.value.trim() || "";
+    const autoRepair = Boolean(container.querySelector("#v153-ac-auto-repair")?.checked);
     let payload = { role };
+    if (biome) payload.biome = biome;
+    if (autoRepair) payload.auto_repair = true;
 
     if (csgMode === "ply") {
       try {
@@ -651,10 +864,27 @@ export function initCsgRefTab(container, ctx = {}) {
               </div>`
             : ""
         }
-        ${diags.length ? renderDiagnosticCardsHtml(diags) : (res.ok ? `<div class="v153-empty-hint">No diagnostic issues reported.</div>` : "")}
+        ${res.aesthetic_audit ? renderAestheticCardHtml(res.aesthetic_audit) : ""}
+        ${res.self_repair ? renderSelfRepairCardHtml(res.self_repair) : ""}
+        ${diags.length ? renderDiagnosticCardsHtml(diags) : (res.ok ? `<div class="v153-empty-hint" data-i18n="csg_no_diags">${esc(tr("csg_no_diags", "No diagnostic issues reported."))}</div>` : "")}
         ${errs.length ? `<div class="v153-msg-err">${errs.map((e) => esc(e)).join(" | ")}</div>` : ""}
         ${warns.length ? `<div class="v153-msg-warn">${warns.map((w) => esc(w)).join(" | ")}</div>` : ""}
       `;
+      applyI18nSafe(authorCheckResult);
+      const applyBtn = authorCheckResult.querySelector("#v153-ac-apply-repair");
+      if (applyBtn && res.self_repair?.repaired_spec) {
+        applyBtn.addEventListener("click", () => {
+          const repSpec = res.self_repair.repaired_spec;
+          const isPly = repSpec.schema === "vsply/1" || csgMode === "ply";
+          const targetSel = isPly ? "#v153-ply-raw-json" : "#v153-csg-raw-json";
+          const textarea = container.querySelector(targetSel);
+          if (textarea) {
+            textarea.value = JSON.stringify(repSpec, null, 2);
+            setCsgMode(isPly ? "ply" : "raw");
+            notify(tr("csg_repaired_applied", "Applied repaired spec to editor."), "info");
+          }
+        });
+      }
       notify(
         `Author-check ${res.ok ? "PASS" : "WARN"} (${res.asset_id || "asset"}).`,
         res.ok ? "info" : "warn"
