@@ -3380,6 +3380,10 @@ func sync_sprite_stack_units(units: Array[Dictionary], per_pixel_terrain_binding
 			var wz: float = sample_height(wxy.x, wxy.y)
 			if _water_level_z > NO_WATER_Z and is_flooded(wxy.x, wxy.y):
 				wz = _water_level_z
+			if bool(entry.get("use_pose_alt", false)) and node.has_method("get_composed_pose"):
+				var pose_d: Variant = node.call("get_composed_pose")
+				if pose_d is Dictionary:
+					wz += maxf(0.0, float((pose_d as Dictionary).get("alt_vox", 0.0)))
 			wpos = Vector3(wxy.x, wxy.y, wz)
 		else:
 			wpos = Vector3.ZERO

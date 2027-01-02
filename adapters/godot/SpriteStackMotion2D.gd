@@ -1564,3 +1564,993 @@ class Actuator2D extends RefCounted:
 			"locked_open": locked_open,
 			"locked_closed": locked_closed,
 		}
+
+
+## ---------------------------------------------------------------------------
+## 12. SubterraneanBurrow2D — 7-State Ground-Plane Burrowing State Machine
+## ---------------------------------------------------------------------------
+class SubterraneanBurrow2D extends RefCounted:
+	const STATE_SURFACE: int = 0
+	const STATE_TURNING: int = 1
+	const STATE_DIGGING_IN: int = 2
+	const STATE_SUBTERRANEAN: int = 3
+	const STATE_ASCENDING: int = 4
+	const STATE_EMERGING: int = 5
+	const STATE_ABORTING: int = 6
+
+	var unit_height_vox: float = 18.0
+	var dive_speed_vox_s: float = 22.0
+	var emerge_speed_vox_s: float = 34.0
+	var subterranean_speed_vox_s: float = 48.0
+	var turn_rate_rad_s: float = 4.5
+	var max_pitch_shear_px: float = 5.5
+	var dirt_trail_interval_s: float = 0.14
+	var ascend_pre_depth_ratio: float = 0.15
+	var ascend_duration_s: float = 0.18
+
+	var state: int = STATE_SURFACE
+	var pos_xy: Vector2 = Vector2.ZERO
+	var target_xy: Vector2 = Vector2.ZERO
+	var heading_rad: float = 0.0
+	var desired_heading_rad: float = 0.0
+	var burrow_depth_vox: float = 0.0
+	var clip_z_offset: float = 0.0
+	var pitch_shear_xy: Vector2 = Vector2.ZERO
+	var squash_z: float = 1.0
+	var hidden_body: bool = false
+
+	var _trail_timer: float = 0.0
+	var _ascend_timer: float = 0.0
+	var _pending_events: Array[Dictionary] = []
+	var _travel_active: bool = false
+	var _travel_start_xy: Vector2 = Vector2.ZERO
+	var _travel_dir: Vector2 = Vector2.RIGHT
+	var _travel_elapsed_s: float = 0.0
+
+	func reset(p_pos_xy: Vector2 = Vector2.ZERO, p_heading_rad: float = 0.0) -> void:
+		state = STATE_SURFACE
+		pos_xy = _Math.safe_v2(p_pos_xy, Vector2.ZERO)
+		target_xy = pos_xy
+		heading_rad = _Math.safe_f(p_heading_rad, 0.0)
+		desired_heading_rad = heading_rad
+		burrow_depth_vox = 0.0
+		clip_z_offset = 0.0
+		pitch_shear_xy = Vector2.ZERO
+		squash_z = 1.0
+		hidden_body = false
+		_trail_timer = 0.0
+		_ascend_timer = 0.0
+		_pending_events.clear()
+		_travel_active = false
+		_travel_start_xy = pos_xy
+		_travel_dir = Vector2(cos(heading_rad), sin(heading_rad))
+		_travel_elapsed_s = 0.0
+
+	func sync_height_from_stack(stack: Node2D) -> float:
+		if stack != null and is_instance_valid(stack) and stack.has_method("get_effective_stack_height_vox"):
+			var h_var: Variant = stack.call("get_effective_stack_height_vox")
+			if h_var is int or h_var is float:
+				var h: float = float(h_var)
+				if is_finite(h) and h > 0.0:
+					unit_height_vox = h
+		return unit_height_vox
+
+	func command_burrow_to(p_target_xy: Vector2) -> bool:
+		if not (is_finite(p_target_xy.x) and is_finite(p_target_xy.y)):
+			return false
+		var dist: float = pos_xy.distance_to(p_target_xy)
+		if not is_finite(dist) or dist <= 1e-4:
+			return false
+		target_xy = p_target_xy
+		desired_heading_rad = (p_target_xy - pos_xy).angle()
+		if state == STATE_SURFACE or state == STATE_TURNING:
+			state = STATE_TURNING
+		elif state == STATE_SUBTERRANEAN:
+			heading_rad = desired_heading_rad
+			_travel_active = false
+		elif state == STATE_ABORTING:
+			state = STATE_DIGGING_IN
+		elif state == STATE_EMERGING:
+			state = STATE_DIGGING_IN
+		return true
+
+	func command_abort() -> void:
+		match state:
+			STATE_SURFACE:
+				return
+			STATE_TURNING:
+				state = STATE_SURFACE
+				target_xy = pos_xy
+				desired_heading_rad = heading_rad
+				burrow_depth_vox = 0.0
+				clip_z_offset = 0.0
+				pitch_shear_xy = Vector2.ZERO
+				squash_z = 1.0
+				hidden_body = false
+				_trail_timer = 0.0
+				_ascend_timer = 0.0
+			STATE_DIGGING_IN:
+				state = STATE_ABORTING
+				target_xy = pos_xy
+				hidden_body = false
+			STATE_SUBTERRANEAN:
+				target_xy = pos_xy
+				state = STATE_ASCENDING
+				_ascend_timer = 0.0
+				_pending_events.append({
+					"type": "emerge_tremor",
+					"pos_xy": pos_xy,
+					"heading_rad": heading_rad,
+				})
+			STATE_ASCENDING, STATE_EMERGING, STATE_ABORTING:
+				return
+
+	func _snapshot(events: Array[Dictionary]) -> Dictionary:
+		return {
+			"state": state,
+			"pos_xy": pos_xy,
+			"heading_rad": heading_rad,
+			"burrow_depth_vox": burrow_depth_vox,
+			"clip_z_offset": clip_z_offset,
+			"pitch_shear_xy": pitch_shear_xy,
+			"squash_z": squash_z,
+			"hidden_body": hidden_body,
+			"events": events,
+		}
+
+	func step(dt: float) -> Dictionary:
+		var safe_dt: float = clampf(_Math.safe_f(dt, 0.0), 0.0, 0.25)
+		if safe_dt <= 0.0:
+			var empty_events: Array[Dictionary] = []
+			return _snapshot(empty_events)
+
+		var events: Array[Dictionary] = []
+		if not _pending_events.is_empty():
+			events.append_array(_pending_events)
+			_pending_events.clear()
+
+		var base_h: float = maxf(1.0, _Math.safe_f(unit_height_vox, 18.0))
+		var safe_dive: float = maxf(1e-4, _Math.safe_f(dive_speed_vox_s, 22.0))
+		var safe_emerge: float = maxf(1e-4, _Math.safe_f(emerge_speed_vox_s, 34.0))
+		var safe_spd: float = maxf(1e-4, _Math.safe_f(subterranean_speed_vox_s, 48.0))
+		var safe_turn: float = maxf(1e-4, _Math.safe_f(turn_rate_rad_s, 4.5))
+		var safe_max: float = maxf(0.0, _Math.safe_f(max_pitch_shear_px, 5.5))
+		var safe_interval: float = maxf(1e-4, _Math.safe_f(dirt_trail_interval_s, 0.14))
+		var safe_pre_ratio: float = clampf(_Math.safe_f(ascend_pre_depth_ratio, 0.15), 0.0, 0.5)
+		var safe_asc_dur: float = maxf(0.0, _Math.safe_f(ascend_duration_s, 0.18))
+
+		var rem: float = safe_dt
+		var guard: int = 0
+		while rem > 1e-9 and guard < 16:
+			guard += 1
+			match state:
+				STATE_SURFACE:
+					burrow_depth_vox = 0.0
+					clip_z_offset = 0.0
+					pitch_shear_xy = Vector2.ZERO
+					squash_z = 1.0
+					hidden_body = false
+					rem = 0.0
+
+				STATE_TURNING:
+					var diff: float = wrapf(desired_heading_rad - heading_rad, -PI, PI)
+					var abs_diff: float = absf(diff)
+					if abs_diff <= 1e-6:
+						heading_rad = desired_heading_rad
+						state = STATE_DIGGING_IN
+						events.append({
+							"type": "dig_dust",
+							"pos_xy": pos_xy,
+							"heading_rad": heading_rad,
+						})
+					else:
+						var t_need_turn: float = abs_diff / safe_turn
+						if rem >= t_need_turn:
+							heading_rad = desired_heading_rad
+							rem -= t_need_turn
+							state = STATE_DIGGING_IN
+							events.append({
+								"type": "dig_dust",
+								"pos_xy": pos_xy,
+								"heading_rad": heading_rad,
+							})
+						else:
+							heading_rad = wrapf(heading_rad + signf(diff) * safe_turn * rem, -PI, PI)
+							rem = 0.0
+
+				STATE_DIGGING_IN:
+					hidden_body = false
+					var eff_sq_d: float = clampf(_Math.safe_f(squash_z, 1.0), 0.85, 1.0)
+					var full_depth: float = base_h * maxf(1.0, eff_sq_d)
+					var rem_d: float = maxf(0.0, full_depth - burrow_depth_vox)
+					var t_need_dig: float = rem_d / safe_dive
+					if rem >= t_need_dig:
+						burrow_depth_vox = full_depth
+						clip_z_offset = full_depth
+						pitch_shear_xy = Vector2.ZERO
+						squash_z = 1.0
+						hidden_body = true
+						_trail_timer = 0.0
+						_travel_active = false
+						rem -= t_need_dig
+						state = STATE_SUBTERRANEAN
+					else:
+						burrow_depth_vox = minf(full_depth, burrow_depth_vox + safe_dive * rem)
+						var prog_d: float = clampf(burrow_depth_vox / maxf(1e-4, full_depth), 0.0, 1.0)
+						clip_z_offset = burrow_depth_vox
+						squash_z = clampf(1.0 - 0.08 * sin(prog_d * PI), 0.85, 1.0)
+						var fwd_d := Vector2(cos(heading_rad), sin(heading_rad))
+						pitch_shear_xy = _Math.safe_v2(
+							fwd_d * (safe_max * sin(prog_d * PI * 0.5)),
+							Vector2.ZERO
+						).limit_length(safe_max)
+						rem = 0.0
+
+				STATE_SUBTERRANEAN:
+					hidden_body = true
+					pitch_shear_xy = Vector2.ZERO
+					squash_z = 1.0
+					if not _travel_active:
+						var init_to_tgt: Vector2 = target_xy - pos_xy
+						var init_dist: float = init_to_tgt.length()
+						_travel_start_xy = pos_xy
+						_travel_elapsed_s = 0.0
+						_travel_dir = (init_to_tgt / init_dist) if init_dist > 1e-9 else Vector2(cos(heading_rad), sin(heading_rad))
+						_travel_active = true
+					var total_dist: float = _travel_start_xy.distance_to(target_xy)
+					var traveled: float = safe_spd * _travel_elapsed_s
+					var rem_dist: float = maxf(0.0, total_dist - traveled)
+					if rem_dist <= 1e-9:
+						pos_xy = target_xy
+						_travel_active = false
+						state = STATE_ASCENDING
+						_ascend_timer = 0.0
+						events.append({
+							"type": "emerge_tremor",
+							"pos_xy": pos_xy,
+							"heading_rad": heading_rad,
+						})
+					else:
+						heading_rad = _travel_dir.angle()
+						var t_need_sub: float = rem_dist / safe_spd
+						var step_t: float = minf(rem, t_need_sub)
+						var t_left: float = step_t
+						var ev_guard: int = 0
+						while t_left > 1e-12 and ev_guard < 64:
+							ev_guard += 1
+							var to_emit: float = safe_interval - _trail_timer
+							if to_emit <= 1e-12:
+								_trail_timer -= safe_interval
+								if _trail_timer < 0.0:
+									_trail_timer = 0.0
+								pos_xy = _travel_start_xy + _travel_dir * (safe_spd * _travel_elapsed_s)
+								events.append({
+									"type": "surface_dirt_trail",
+									"pos_xy": pos_xy,
+									"heading_rad": heading_rad,
+								})
+								continue
+							if t_left + 1e-12 >= to_emit:
+								var dt_ev: float = minf(t_left, to_emit)
+								_travel_elapsed_s += dt_ev
+								pos_xy = _travel_start_xy + _travel_dir * (safe_spd * _travel_elapsed_s)
+								_trail_timer = (_trail_timer + dt_ev) - safe_interval
+								if _trail_timer < 0.0:
+									_trail_timer = 0.0
+								t_left -= dt_ev
+								events.append({
+									"type": "surface_dirt_trail",
+									"pos_xy": pos_xy,
+									"heading_rad": heading_rad,
+								})
+							else:
+								_travel_elapsed_s += t_left
+								pos_xy = _travel_start_xy + _travel_dir * (safe_spd * _travel_elapsed_s)
+								_trail_timer += t_left
+								t_left = 0.0
+						if rem >= t_need_sub:
+							pos_xy = target_xy
+							_travel_active = false
+							rem -= t_need_sub
+							state = STATE_ASCENDING
+							_ascend_timer = 0.0
+							events.append({
+								"type": "emerge_tremor",
+								"pos_xy": pos_xy,
+								"heading_rad": heading_rad,
+							})
+						else:
+							rem = 0.0
+
+				STATE_ASCENDING:
+					hidden_body = true
+					pitch_shear_xy = Vector2.ZERO
+					squash_z = 1.0
+					var pre_depth: float = base_h * safe_pre_ratio
+					var t_need_asc: float = maxf(0.0, safe_asc_dur - _ascend_timer)
+					if rem >= t_need_asc:
+						_ascend_timer = safe_asc_dur
+						rem -= t_need_asc
+						burrow_depth_vox = base_h
+						clip_z_offset = base_h
+						hidden_body = false
+						state = STATE_EMERGING
+						events.append({
+							"type": "emerge_dust_burst",
+							"pos_xy": pos_xy,
+							"heading_rad": heading_rad,
+						})
+					else:
+						_ascend_timer += rem
+						var p_asc: float = clampf(_ascend_timer / maxf(1e-4, safe_asc_dur), 0.0, 1.0)
+						burrow_depth_vox = lerpf(base_h, base_h - pre_depth, p_asc)
+						clip_z_offset = burrow_depth_vox
+						rem = 0.0
+
+				STATE_EMERGING:
+					hidden_body = false
+					var t_need_em: float = maxf(0.0, burrow_depth_vox) / safe_emerge
+					if rem >= t_need_em:
+						burrow_depth_vox = 0.0
+						clip_z_offset = 0.0
+						pitch_shear_xy = Vector2.ZERO
+						squash_z = 1.0
+						hidden_body = false
+						rem -= t_need_em
+						state = STATE_SURFACE
+					else:
+						burrow_depth_vox = maxf(0.0, burrow_depth_vox - safe_emerge * rem)
+						var prog_e: float = clampf(burrow_depth_vox / base_h, 0.0, 1.0)
+						clip_z_offset = burrow_depth_vox
+						squash_z = clampf(1.0 - 0.08 * sin(prog_e * PI), 0.85, 1.0)
+						var fwd_e := Vector2(cos(heading_rad), sin(heading_rad))
+						pitch_shear_xy = _Math.safe_v2(
+							-fwd_e * (safe_max * sin(prog_e * PI * 0.5)),
+							Vector2.ZERO
+						).limit_length(safe_max)
+						rem = 0.0
+
+				STATE_ABORTING:
+					hidden_body = false
+					var t_need_ab: float = maxf(0.0, burrow_depth_vox) / safe_emerge
+					if rem >= t_need_ab:
+						burrow_depth_vox = 0.0
+						clip_z_offset = 0.0
+						pitch_shear_xy = Vector2.ZERO
+						squash_z = 1.0
+						hidden_body = false
+						rem -= t_need_ab
+						state = STATE_SURFACE
+					else:
+						burrow_depth_vox = maxf(0.0, burrow_depth_vox - safe_emerge * rem)
+						var prog_a: float = clampf(burrow_depth_vox / base_h, 0.0, 1.0)
+						clip_z_offset = burrow_depth_vox
+						squash_z = clampf(1.0 - 0.06 * sin(prog_a * PI), 0.85, 1.0)
+						var fwd_a := Vector2(cos(heading_rad), sin(heading_rad))
+						pitch_shear_xy = _Math.safe_v2(
+							fwd_a * (safe_max * sin(prog_a * PI * 0.5)),
+							Vector2.ZERO
+						).limit_length(safe_max)
+						rem = 0.0
+
+		return _snapshot(events)
+
+	func apply_to_stack(stack: Node2D, tag: String = "burrow") -> void:
+		if stack == null or not is_instance_valid(stack):
+			return
+		# FoW-safe: NEVER touch stack.visible.
+		if state == STATE_SURFACE and burrow_depth_vox <= 1e-6 and not hidden_body:
+			if stack.has_method("clear_pose_layer"):
+				stack.call("clear_pose_layer", tag)
+		else:
+			if stack.has_method("set_pose_layer"):
+				stack.call("set_pose_layer", tag, pitch_shear_xy, squash_z, 0.0, 0.0, 1.0, false, false)
+		stack.set("clip_z_offset", 128.0 if hidden_body else maxf(0.0, _Math.safe_f(clip_z_offset, 0.0)))
+
+
+## ---------------------------------------------------------------------------
+## 13. JumpjetBody2D — 5-State Terrain-Bound AGL Jumpjet Locomotion
+## ---------------------------------------------------------------------------
+class JumpjetBody2D extends RefCounted:
+	const STATE_GROUNDED: int = 0
+	const STATE_ASCENDING: int = 1
+	const STATE_HOVERING: int = 2
+	const STATE_CRUISING: int = 3
+	const STATE_DESCENDING: int = 4
+
+	var cruise_alt_vox: float = 26.0
+	var ascent_speed_vox_s: float = 30.0
+	var descent_speed_vox_s: float = 24.0
+	var cruise_speed_vox_s: float = 68.0
+	var turn_rate_rad_s: float = 6.0
+	var hover_bob_amp_vox: float = 1.25
+	var hover_bob_hz: float = 1.15
+	var max_shear_px: float = 5.5
+	var thruster_radius_vox: float = 24.0
+	var ge_height_vox: float = 26.0
+	var wash_gain: float = 1.8
+
+	var state: int = STATE_GROUNDED
+	var pos_xy: Vector2 = Vector2.ZERO
+	var vel_xy: Vector2 = Vector2.ZERO
+	var target_xy: Vector2 = Vector2.ZERO
+	var heading_rad: float = 0.0
+	var ground_z: float = 0.0
+	var altitude_vox: float = 0.0
+	var shear_xy: Vector2 = Vector2.ZERO
+	var squash_z: float = 1.0
+	var thruster_strength: float = 0.0
+	var ground_effect_factor: float = 0.0
+
+	var _base_alt_vox: float = 0.0
+	var _bob_phase_s: float = 0.0
+	var _has_pending_fly_target: bool = false
+	var _cruise_active: bool = false
+	var _cruise_start_xy: Vector2 = Vector2.ZERO
+	var _cruise_dir: Vector2 = Vector2.RIGHT
+	var _cruise_elapsed_s: float = 0.0
+	var _wash_terrain_ref: WeakRef = null
+	var _wash_registered_id: String = ""
+
+	func _notification(what: int) -> void:
+		if what == NOTIFICATION_PREDELETE:
+			# Inline cleanup: Godot 4.4.1 tears down self-method dispatch during RefCounted PREDELETE.
+			if _wash_terrain_ref != null:
+				var old_terrain: Variant = _wash_terrain_ref.get_ref()
+				if old_terrain != null and is_instance_valid(old_terrain) and not _wash_registered_id.is_empty():
+					if old_terrain.has_method("unregister_rotor_downwash_source"):
+						old_terrain.call("unregister_rotor_downwash_source", _wash_registered_id)
+			_wash_terrain_ref = null
+			_wash_registered_id = ""
+
+	func reset(p_pos_xy: Vector2 = Vector2.ZERO, p_heading_rad: float = 0.0) -> void:
+		unregister_thruster_wash()
+		state = STATE_GROUNDED
+		pos_xy = _Math.safe_v2(p_pos_xy, Vector2.ZERO)
+		vel_xy = Vector2.ZERO
+		target_xy = pos_xy
+		heading_rad = _Math.safe_f(p_heading_rad, 0.0)
+		ground_z = 0.0
+		altitude_vox = 0.0
+		_base_alt_vox = 0.0
+		_bob_phase_s = 0.0
+		shear_xy = Vector2.ZERO
+		squash_z = 1.0
+		thruster_strength = 0.0
+		ground_effect_factor = 0.0
+		_has_pending_fly_target = false
+		_cruise_active = false
+		_cruise_start_xy = pos_xy
+		_cruise_dir = Vector2(cos(heading_rad), sin(heading_rad))
+		_cruise_elapsed_s = 0.0
+
+	func command_takeoff() -> void:
+		if state == STATE_GROUNDED or state == STATE_DESCENDING:
+			state = STATE_ASCENDING
+			_has_pending_fly_target = false
+
+	func command_fly_to(p_target_xy: Vector2) -> bool:
+		if not (is_finite(p_target_xy.x) and is_finite(p_target_xy.y)):
+			return false
+		var dist: float = pos_xy.distance_to(p_target_xy)
+		if not is_finite(dist) or dist <= 1e-4:
+			return false
+		target_xy = p_target_xy
+		_has_pending_fly_target = true
+		_cruise_active = false
+		if state == STATE_GROUNDED or state == STATE_DESCENDING:
+			state = STATE_ASCENDING
+		elif state == STATE_HOVERING:
+			state = STATE_CRUISING
+		return true
+
+	func command_land() -> void:
+		_has_pending_fly_target = false
+		if state != STATE_GROUNDED:
+			state = STATE_DESCENDING
+
+	func _snapshot() -> Dictionary:
+		var agl: float = maxf(0.0, _Math.safe_f(altitude_vox, 0.0))
+		var gz: float = _Math.safe_f(ground_z, 0.0)
+		return {
+			"state": state,
+			"pos_xy": pos_xy,
+			"vel_xy": vel_xy,
+			"heading_rad": heading_rad,
+			"ground_z": gz,
+			"altitude_vox": agl,
+			"shadow_altitude_vox": agl,
+			"world_pos": Vector3(pos_xy.x, pos_xy.y, gz + agl),
+			"shear_xy": shear_xy,
+			"squash_z": squash_z,
+			"thruster_strength": thruster_strength,
+			"thruster_radius_vox": maxf(1.0, _Math.safe_f(thruster_radius_vox, 24.0)),
+			"ground_effect_factor": ground_effect_factor,
+		}
+
+	func step(dt: float, height_fn: Callable = Callable()) -> Dictionary:
+		if height_fn.is_valid():
+			ground_z = _Math.eval_height(height_fn, pos_xy.x, pos_xy.y, ground_z)
+		var safe_dt: float = clampf(_Math.safe_f(dt, 0.0), 0.0, 0.25)
+		if safe_dt <= 0.0:
+			return _snapshot()
+
+		var safe_cruise_alt: float = maxf(0.0, _Math.safe_f(cruise_alt_vox, 26.0))
+		var safe_asc: float = maxf(1e-4, _Math.safe_f(ascent_speed_vox_s, 30.0))
+		var safe_desc: float = maxf(1e-4, _Math.safe_f(descent_speed_vox_s, 24.0))
+		var safe_cruise: float = maxf(1e-4, _Math.safe_f(cruise_speed_vox_s, 68.0))
+		var safe_turn: float = maxf(1e-4, _Math.safe_f(turn_rate_rad_s, 6.0))
+		var safe_bob_amp: float = maxf(0.0, _Math.safe_f(hover_bob_amp_vox, 1.25))
+		var safe_bob_hz: float = maxf(0.0, _Math.safe_f(hover_bob_hz, 1.15))
+		var safe_max: float = maxf(0.0, _Math.safe_f(max_shear_px, 5.5))
+		var safe_ge: float = maxf(0.5, _Math.safe_f(ge_height_vox, 26.0))
+		var safe_wg: float = maxf(0.0, _Math.safe_f(wash_gain, 1.8))
+
+		var prev_vel_xy: Vector2 = vel_xy
+		var yaw_rate_est: float = 0.0
+		var rem: float = safe_dt
+		var guard: int = 0
+		while rem > 1e-9 and guard < 16:
+			guard += 1
+			match state:
+				STATE_GROUNDED:
+					_base_alt_vox = 0.0
+					altitude_vox = 0.0
+					vel_xy = Vector2.ZERO
+					rem = 0.0
+
+				STATE_ASCENDING:
+					vel_xy = Vector2.ZERO
+					var rem_alt: float = maxf(0.0, safe_cruise_alt - _base_alt_vox)
+					var t_need_asc: float = rem_alt / safe_asc
+					if rem >= t_need_asc:
+						_base_alt_vox = safe_cruise_alt
+						rem -= t_need_asc
+						state = STATE_CRUISING if _has_pending_fly_target else STATE_HOVERING
+					else:
+						_base_alt_vox += safe_asc * rem
+						rem = 0.0
+
+				STATE_HOVERING:
+					vel_xy = Vector2.ZERO
+					_base_alt_vox = safe_cruise_alt
+					_bob_phase_s = fposmod(_bob_phase_s + rem, 10000.0)
+					rem = 0.0
+
+				STATE_CRUISING:
+					_base_alt_vox = safe_cruise_alt
+					if not _cruise_active:
+						var init_to_tgt: Vector2 = target_xy - pos_xy
+						var init_dist: float = init_to_tgt.length()
+						_cruise_start_xy = pos_xy
+						_cruise_elapsed_s = 0.0
+						_cruise_dir = (init_to_tgt / init_dist) if init_dist > 1e-9 else Vector2(cos(heading_rad), sin(heading_rad))
+						_cruise_active = true
+					var total_cr_dist: float = _cruise_start_xy.distance_to(target_xy)
+					var rem_cr_dist: float = maxf(0.0, total_cr_dist - safe_cruise * _cruise_elapsed_s)
+					if rem_cr_dist <= 1e-9:
+						pos_xy = target_xy
+						vel_xy = Vector2.ZERO
+						_has_pending_fly_target = false
+						_cruise_active = false
+						state = STATE_HOVERING
+					else:
+						var desired_h: float = _cruise_dir.angle()
+						var diff_h: float = wrapf(desired_h - heading_rad, -PI, PI)
+						var max_step_h: float = safe_turn * rem
+						var turn_step: float = clampf(diff_h, -max_step_h, max_step_h)
+						heading_rad = wrapf(heading_rad + turn_step, -PI, PI)
+						yaw_rate_est = turn_step / maxf(1e-6, rem)
+						var t_need_cr: float = rem_cr_dist / safe_cruise
+						if rem >= t_need_cr:
+							pos_xy = target_xy
+							vel_xy = _cruise_dir * safe_cruise
+							rem -= t_need_cr
+							_has_pending_fly_target = false
+							_cruise_active = false
+							state = STATE_HOVERING
+						else:
+							_cruise_elapsed_s += rem
+							pos_xy = _cruise_start_xy + _cruise_dir * (safe_cruise * _cruise_elapsed_s)
+							vel_xy = _cruise_dir * safe_cruise
+							rem = 0.0
+
+				STATE_DESCENDING:
+					vel_xy = Vector2.ZERO
+					var t_need_desc: float = maxf(0.0, _base_alt_vox) / safe_desc
+					if rem >= t_need_desc:
+						_base_alt_vox = 0.0
+						altitude_vox = 0.0
+						_bob_phase_s = 0.0
+						_has_pending_fly_target = false
+						rem -= t_need_desc
+						state = STATE_GROUNDED
+					else:
+						_base_alt_vox = maxf(0.0, _base_alt_vox - safe_desc * rem)
+						rem = 0.0
+
+		var bob_vox: float = sin(_bob_phase_s * safe_bob_hz * TAU) * safe_bob_amp if state == STATE_HOVERING else 0.0
+		altitude_vox = maxf(0.0, _base_alt_vox + bob_vox)
+		if height_fn.is_valid():
+			ground_z = _Math.eval_height(height_fn, pos_xy.x, pos_xy.y, ground_z)
+
+		if state == STATE_GROUNDED:
+			shear_xy = Vector2.ZERO
+			squash_z = 1.0
+			ground_effect_factor = 0.0
+			thruster_strength = 0.0
+			if not _wash_registered_id.is_empty():
+				unregister_thruster_wash()
+		else:
+			var fwd := Vector2(cos(heading_rad), sin(heading_rad))
+			var rgt := Vector2(-fwd.y, fwd.x)
+			var fwd_spd: float = vel_xy.dot(fwd)
+			var accel_est: float = (vel_xy - prev_vel_xy).dot(fwd) / maxf(1e-6, safe_dt)
+			var pitch_lean: float = clampf(fwd_spd / safe_cruise, 0.0, 1.0) * 0.65 * safe_max + clampf(accel_est * 0.008, -0.35, 0.35) * safe_max
+			var bank_lean: float = clampf(yaw_rate_est / safe_turn, -1.0, 1.0) * 0.55 * safe_max
+			shear_xy = _Math.safe_v2(fwd * pitch_lean + rgt * bank_lean, Vector2.ZERO).limit_length(safe_max)
+			squash_z = 1.08 if state == STATE_ASCENDING else (0.94 if state == STATE_DESCENDING else 1.0)
+			ground_effect_factor = clampf(1.0 - altitude_vox / safe_ge, 0.0, 1.0)
+			var state_mul: float = 1.25 if state == STATE_ASCENDING else (0.75 if state == STATE_DESCENDING else 1.0)
+			thruster_strength = safe_wg * state_mul * (0.4 + 0.6 * ground_effect_factor)
+
+		return _snapshot()
+
+	func apply_to_stack(stack: Node2D, tag: String = "jumpjet") -> void:
+		if stack == null or not is_instance_valid(stack):
+			return
+		if state == STATE_GROUNDED and altitude_vox <= 1e-6:
+			if stack.has_method("clear_pose_layer"):
+				stack.call("clear_pose_layer", tag)
+		else:
+			if stack.has_method("set_pose_layer"):
+				stack.call("set_pose_layer", tag, shear_xy, squash_z, 0.0, maxf(0.0, altitude_vox), 1.0, false, false)
+
+	func unregister_thruster_wash() -> void:
+		if _wash_terrain_ref != null:
+			var old_terrain: Variant = _wash_terrain_ref.get_ref()
+			if old_terrain != null and is_instance_valid(old_terrain) and not _wash_registered_id.is_empty():
+				if old_terrain.has_method("unregister_rotor_downwash_source"):
+					old_terrain.call("unregister_rotor_downwash_source", _wash_registered_id)
+		_wash_terrain_ref = null
+		_wash_registered_id = ""
+
+	func sync_thruster_wash(terrain: Node2D, source_id: String) -> bool:
+		var clean_id: String = source_id.strip_edges()
+		if _wash_terrain_ref != null:
+			var old_terrain: Variant = _wash_terrain_ref.get_ref()
+			if old_terrain != null and is_instance_valid(old_terrain) and not _wash_registered_id.is_empty():
+				if old_terrain != terrain or _wash_registered_id != clean_id:
+					if old_terrain.has_method("unregister_rotor_downwash_source"):
+						old_terrain.call("unregister_rotor_downwash_source", _wash_registered_id)
+					_wash_terrain_ref = null
+					_wash_registered_id = ""
+		if terrain == null or not is_instance_valid(terrain) or clean_id.is_empty():
+			return false
+		if state == STATE_GROUNDED or thruster_strength <= 1e-4:
+			unregister_thruster_wash()
+			return false
+		if not terrain.has_method("register_rotor_downwash_source"):
+			return false
+		var ok: bool = bool(terrain.call(
+			"register_rotor_downwash_source",
+			clean_id,
+			pos_xy,
+			maxf(0.0, altitude_vox),
+			thruster_strength,
+			maxf(1.0, _Math.safe_f(thruster_radius_vox, 24.0)),
+			maxf(0.5, _Math.safe_f(ge_height_vox, 26.0)),
+			0.25
+		))
+		if ok:
+			_wash_terrain_ref = weakref(terrain)
+			_wash_registered_id = clean_id
+		return ok
+
+
+## ---------------------------------------------------------------------------
+## 14. LocomotionOverrideStack2D — Priority Stack (Piggyback Pattern)
+## ---------------------------------------------------------------------------
+class LocomotionOverrideStack2D extends RefCounted:
+	const KIND_SHOVE_SPIN: int = 1
+	const KIND_MAGNETIC_PULL: int = 2
+	const KIND_AIRLIFT_CARRY: int = 3
+	const KIND_EMP_STALL: int = 4
+	const MAX_STACK_DEPTH: int = 8
+
+	var max_shear_px: float = 5.5
+
+	var _entries: Array[Dictionary] = []
+	var _next_id: int = 1
+	var _next_seq: int = 1
+	var _kin_active: bool = false
+	var _kin_pos_xy: Vector2 = Vector2.ZERO
+	var _kin_heading_rad: float = 0.0
+	var _kin_alt_delta: float = 0.0
+	var _kin_ground_z: float = 0.0
+	var _kin_shear_xy: Vector2 = Vector2.ZERO
+	var _kin_squash_z: float = 1.0
+
+	func push_override(kind: int, priority: int, duration_s: float, params: Dictionary = {}) -> int:
+		if kind != KIND_SHOVE_SPIN and kind != KIND_MAGNETIC_PULL and kind != KIND_AIRLIFT_CARRY and kind != KIND_EMP_STALL:
+			return -1
+		if is_nan(duration_s):
+			return -1
+		var is_inf_dur: bool = (duration_s <= 0.0 or is_inf(duration_s))
+		if _entries.size() >= MAX_STACK_DEPTH:
+			var evict_idx: int = 0
+			for i in range(1, _entries.size()):
+				var cur_p: int = int(_entries[i]["priority"])
+				var best_p: int = int(_entries[evict_idx]["priority"])
+				if cur_p < best_p or (cur_p == best_p and int(_entries[i]["seq"]) < int(_entries[evict_idx]["seq"])):
+					evict_idx = i
+			if priority < int(_entries[evict_idx]["priority"]):
+				return -1
+			_entries.remove_at(evict_idx)
+		var oid: int = _next_id
+		_next_id += 1
+		var oseq: int = _next_seq
+		_next_seq += 1
+		var entry: Dictionary = {
+			"id": oid,
+			"kind": kind,
+			"priority": priority,
+			"duration_s": 0.0 if is_inf_dur else duration_s,
+			"remaining_s": 0.0 if is_inf_dur else duration_s,
+			"infinite": is_inf_dur,
+			"seq": oseq,
+			"params": params.duplicate(true),
+			"age_s": 0.0,
+		}
+		_entries.append(entry)
+		return oid
+
+	func update_override_params(override_id: int, params: Dictionary) -> bool:
+		for i in range(_entries.size()):
+			if int(_entries[i]["id"]) == override_id:
+				var p: Dictionary = _entries[i]["params"]
+				for k in params.keys():
+					var v: Variant = params[k]
+					if v is Dictionary:
+						p[k] = (v as Dictionary).duplicate(true)
+					elif v is Array:
+						p[k] = (v as Array).duplicate(true)
+					else:
+						p[k] = v
+				_entries[i]["params"] = p
+				return true
+		return false
+
+	func pop_override(override_id: int) -> bool:
+		for i in range(_entries.size()):
+			if int(_entries[i]["id"]) == override_id:
+				_entries.remove_at(i)
+				if _entries.is_empty():
+					_kin_active = false
+					_kin_shear_xy = Vector2.ZERO
+					_kin_squash_z = 1.0
+					_kin_alt_delta = 0.0
+				return true
+		return false
+
+	func clear_overrides() -> void:
+		_entries.clear()
+		_kin_active = false
+		_kin_shear_xy = Vector2.ZERO
+		_kin_squash_z = 1.0
+		_kin_alt_delta = 0.0
+
+	func has_active_override() -> bool:
+		return not _entries.is_empty()
+
+	func _winner_idx() -> int:
+		if _entries.is_empty():
+			return -1
+		var best: int = 0
+		for i in range(1, _entries.size()):
+			var cur_p: int = int(_entries[i]["priority"])
+			var best_p: int = int(_entries[best]["priority"])
+			if cur_p > best_p or (cur_p == best_p and int(_entries[i]["seq"]) > int(_entries[best]["seq"])):
+				best = i
+		return best
+
+	func get_active_override() -> Dictionary:
+		var idx: int = _winner_idx()
+		if idx < 0:
+			return {}
+		var e: Dictionary = _entries[idx]
+		return {
+			"id": int(e["id"]),
+			"kind": int(e["kind"]),
+			"priority": int(e["priority"]),
+			"duration_s": float(e["duration_s"]),
+			"remaining_s": float(e["remaining_s"]),
+			"infinite": bool(e["infinite"]),
+			"age_s": float(e["age_s"]),
+			"params": (e["params"] as Dictionary).duplicate(true),
+		}
+
+	func step(base_state: Dictionary, dt: float) -> Dictionary:
+		var bp_var: Variant = base_state.get("pos_xy", Vector2.ZERO)
+		var base_pos: Vector2 = _Math.safe_v2(bp_var as Vector2, Vector2.ZERO) if bp_var is Vector2 else Vector2.ZERO
+		var base_heading: float = _Math.safe_f(float(base_state.get("heading_rad", 0.0)), 0.0)
+		var base_gz: float = _Math.safe_f(float(base_state.get("ground_z", 0.0)), 0.0)
+		var base_alt: float = maxf(0.0, _Math.safe_f(float(base_state.get("altitude_vox", 0.0)), 0.0))
+		var bs_var: Variant = base_state.get("shear_xy", Vector2.ZERO)
+		var base_shear: Vector2 = _Math.safe_v2(bs_var as Vector2, Vector2.ZERO) if bs_var is Vector2 else Vector2.ZERO
+		var base_squash: float = _Math.safe_f(float(base_state.get("squash_z", 1.0)), 1.0)
+
+		var safe_dt: float = clampf(_Math.safe_f(dt, 0.0), 0.0, 0.25)
+		if safe_dt <= 0.0:
+			var cur_idx: int = _winner_idx()
+			if cur_idx < 0:
+				return {
+					"override_active": false,
+					"active_kind": 0,
+					"active_id": -1,
+					"suppress_base_locomotion": false,
+					"pos_xy": base_pos,
+					"heading_rad": base_heading,
+					"shear_xy": base_shear,
+					"squash_z": base_squash,
+					"alt_vox_delta": 0.0,
+					"ground_z": base_gz,
+					"world_pos": Vector3(base_pos.x, base_pos.y, base_gz + base_alt),
+					"stack_depth": 0,
+				}
+			var cw: Dictionary = _entries[cur_idx]
+			return {
+				"override_active": true,
+				"active_kind": int(cw["kind"]),
+				"active_id": int(cw["id"]),
+				"suppress_base_locomotion": true,
+				"pos_xy": _kin_pos_xy if _kin_active else base_pos,
+				"heading_rad": _kin_heading_rad if _kin_active else base_heading,
+				"shear_xy": _kin_shear_xy if _kin_active else Vector2.ZERO,
+				"squash_z": _kin_squash_z if _kin_active else 1.0,
+				"alt_vox_delta": _kin_alt_delta if _kin_active else 0.0,
+				"ground_z": _kin_ground_z if _kin_active else base_gz,
+				"world_pos": Vector3(
+					(_kin_pos_xy if _kin_active else base_pos).x,
+					(_kin_pos_xy if _kin_active else base_pos).y,
+					base_gz + base_alt + (_kin_alt_delta if _kin_active else 0.0)
+				),
+				"stack_depth": _entries.size(),
+			}
+
+		var i: int = _entries.size() - 1
+		while i >= 0:
+			var e: Dictionary = _entries[i]
+			e["age_s"] = float(e["age_s"]) + safe_dt
+			if not bool(e["infinite"]):
+				var rem_e: float = float(e["remaining_s"]) - safe_dt
+				if rem_e <= 1e-9:
+					_entries.remove_at(i)
+					i -= 1
+					continue
+				e["remaining_s"] = rem_e
+			_entries[i] = e
+			i -= 1
+
+		var w_idx: int = _winner_idx()
+		if w_idx < 0:
+			_kin_active = false
+			_kin_pos_xy = base_pos
+			_kin_heading_rad = base_heading
+			_kin_ground_z = base_gz
+			_kin_alt_delta = 0.0
+			_kin_shear_xy = Vector2.ZERO
+			_kin_squash_z = 1.0
+			return {
+				"override_active": false,
+				"active_kind": 0,
+				"active_id": -1,
+				"suppress_base_locomotion": false,
+				"pos_xy": base_pos,
+				"heading_rad": base_heading,
+				"shear_xy": base_shear,
+				"squash_z": base_squash,
+				"alt_vox_delta": 0.0,
+				"ground_z": base_gz,
+				"world_pos": Vector3(base_pos.x, base_pos.y, base_gz + base_alt),
+				"stack_depth": 0,
+			}
+
+		if not _kin_active:
+			_kin_active = true
+			_kin_pos_xy = base_pos
+			_kin_heading_rad = base_heading
+			_kin_ground_z = base_gz
+			_kin_alt_delta = 0.0
+			_kin_shear_xy = Vector2.ZERO
+			_kin_squash_z = 1.0
+
+		_kin_ground_z = base_gz
+		var w: Dictionary = _entries[w_idx]
+		var w_kind: int = int(w["kind"])
+		var p: Dictionary = w["params"]
+		var age: float = float(w["age_s"])
+		var safe_max: float = maxf(0.0, _Math.safe_f(max_shear_px, 5.5))
+
+		match w_kind:
+			KIND_SHOVE_SPIN:
+				var pv: Variant = p.get("vel_xy", Vector2.ZERO)
+				var v_shove: Vector2 = _Math.safe_v2(pv as Vector2, Vector2.ZERO) if pv is Vector2 else Vector2.ZERO
+				var spin_r: float = _Math.safe_f(float(p.get("spin_rad_s", 8.0)), 8.0)
+				var drag: float = maxf(0.0, _Math.safe_f(float(p.get("drag", 2.5)), 2.5))
+				var sgain: float = maxf(0.0, _Math.safe_f(float(p.get("shear_gain", 0.06)), 0.06))
+				var drag_k: float = exp(-drag * age)
+				_kin_pos_xy += v_shove * (drag_k * safe_dt)
+				_kin_heading_rad = wrapf(_kin_heading_rad + spin_r * drag_k * safe_dt, -PI, PI)
+				_kin_alt_delta = 0.0
+				_kin_shear_xy = _Math.safe_v2(v_shove * (drag_k * sgain), Vector2.ZERO).limit_length(safe_max)
+				_kin_squash_z = 1.0
+
+			KIND_MAGNETIC_PULL:
+				var pa: Variant = p.get("anchor_xy", _kin_pos_xy)
+				var anchor: Vector2 = _Math.safe_v2(pa as Vector2, _kin_pos_xy) if pa is Vector2 else _kin_pos_xy
+				var pull_spd: float = maxf(0.0, _Math.safe_f(float(p.get("pull_speed_vox_s", 52.0)), 52.0))
+				var spin_m: float = _Math.safe_f(float(p.get("spin_rad_s", 2.0)), 2.0)
+				var lift_m: float = maxf(0.0, _Math.safe_f(float(p.get("lift_alt_vox", 6.0)), 6.0))
+				var dist: float = _kin_pos_xy.distance_to(anchor)
+				if dist <= 1e-4:
+					_kin_pos_xy = anchor
+					_kin_shear_xy = Vector2.ZERO
+				else:
+					var dir: Vector2 = (anchor - _kin_pos_xy) / dist
+					_kin_pos_xy = _kin_pos_xy.move_toward(anchor, pull_spd * safe_dt)
+					_kin_shear_xy = _Math.safe_v2(dir * minf(safe_max, pull_spd * 0.06), Vector2.ZERO).limit_length(safe_max)
+				_kin_heading_rad = wrapf(_kin_heading_rad + spin_m * safe_dt, -PI, PI)
+				_kin_alt_delta = lift_m
+				_kin_squash_z = 1.0
+
+			KIND_AIRLIFT_CARRY:
+				var pc: Variant = p.get("carrier_xy", _kin_pos_xy)
+				var carrier_xy: Vector2 = _Math.safe_v2(pc as Vector2, _kin_pos_xy) if pc is Vector2 else _kin_pos_xy
+				var carrier_alt: float = maxf(0.0, _Math.safe_f(float(p.get("carrier_alt_vox", 28.0)), 28.0))
+				var sway_amp: float = maxf(0.0, _Math.safe_f(float(p.get("sway_amp_px", 2.4)), 2.4))
+				var sway_hz: float = maxf(0.0, _Math.safe_f(float(p.get("sway_hz", 0.9)), 0.9))
+				_kin_pos_xy = carrier_xy
+				_kin_alt_delta = carrier_alt
+				if p.has("carrier_heading_rad"):
+					_kin_heading_rad = _Math.safe_f(float(p["carrier_heading_rad"]), _kin_heading_rad)
+				var sway_ph: float = age * sway_hz * TAU
+				var rgt := Vector2(-sin(_kin_heading_rad), cos(_kin_heading_rad))
+				_kin_shear_xy = _Math.safe_v2(rgt * (sin(sway_ph) * sway_amp), Vector2.ZERO).limit_length(safe_max)
+				_kin_squash_z = 1.0
+
+			KIND_EMP_STALL:
+				var j_amp: float = maxf(0.0, _Math.safe_f(float(p.get("jitter_amp_px", 1.2)), 1.2))
+				var j_hz: float = maxf(0.0, _Math.safe_f(float(p.get("jitter_hz", 24.0)), 24.0))
+				var j_ph: float = age * j_hz * TAU
+				_kin_shear_xy = _Math.safe_v2(
+					Vector2(sin(j_ph), cos(j_ph * 1.37)) * j_amp,
+					Vector2.ZERO
+				).limit_length(safe_max)
+				_kin_alt_delta = 0.0
+				_kin_squash_z = clampf(_Math.safe_f(float(p.get("squash_z", 0.94)), 0.94), 0.5, 1.5)
+
+		return {
+			"override_active": true,
+			"active_kind": w_kind,
+			"active_id": int(w["id"]),
+			"suppress_base_locomotion": true,
+			"pos_xy": _kin_pos_xy,
+			"heading_rad": _kin_heading_rad,
+			"shear_xy": _kin_shear_xy,
+			"squash_z": _kin_squash_z,
+			"alt_vox_delta": _kin_alt_delta,
+			"ground_z": base_gz,
+			"world_pos": Vector3(_kin_pos_xy.x, _kin_pos_xy.y, base_gz + base_alt + _kin_alt_delta),
+			"stack_depth": _entries.size(),
+		}
+
+	func apply_to_stack(stack: Node2D, tag: String = "loco_override") -> void:
+		if stack == null or not is_instance_valid(stack):
+			return
+		if not has_active_override():
+			if stack.has_method("clear_pose_layer"):
+				stack.call("clear_pose_layer", tag)
+		else:
+			if stack.has_method("set_pose_layer"):
+				stack.call("set_pose_layer", tag, _kin_shear_xy, _kin_squash_z, 0.0, _kin_alt_delta, 1.0, false, false)

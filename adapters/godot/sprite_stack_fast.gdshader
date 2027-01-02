@@ -136,6 +136,7 @@ uniform float deform_wave_anchor_z = 0.0;
 uniform float part_deform_scale = 1.0;
 uniform vec2 part_deform_base_offset_xy = vec2(0.0);
 uniform float altitude_vox = 0.0;
+uniform float clip_z_offset = 0.0;
 
 // v1.6.2 M1: Opt-in 2D surface aesthetics (default false -> 0 px diff)
 uniform bool curved_soft_ink = false;
@@ -605,6 +606,8 @@ void fragment() {
 	float eff_wl = terrain_binding_enabled ? terrain_water_level_z : water_level_z_local;
 	float z_to_y_px = native_eff_step / max(1e-4, z_phys_step * safe_uws);
 	float z_water_offset_px = (eff_wl - eff_unit_world.z) * z_to_y_px;
+	float eff_clip_z = (clip_z_offset > 0.0001) ? clip_z_offset : 0.0;
+	float clip_shift_px = eff_clip_z * (native_eff_step / max(1e-4, z_phys_step));
 	vec2 surf_world_xy = eff_unit_world.xy;
 
 	// Per -1 Z step delta in slice-local pixel space for safe tight-box ray-AABB skipping
@@ -682,7 +685,12 @@ void fragment() {
 		int guard = 0;
 		while (z_out <= loop_hi && guard < 512) {
 			guard += 1;
-			float z_vox_abs = eff_unit_world.z + float(z_out) * z_phys_step * safe_uws;
+			float z_phys_r = float(z_out) * z_phys_step;
+			if (eff_clip_z > 0.0 && z_phys_r < eff_clip_z) {
+				z_out += has_deform ? 1 : step_stride;
+				continue;
+			}
+			float z_vox_abs = eff_unit_world.z + (z_phys_r - eff_clip_z) * safe_uws;
 			if (z_vox_abs < eff_wl - 0.05) {
 				z_out += has_deform ? 1 : step_stride;
 				continue;
@@ -712,7 +720,7 @@ void fragment() {
 
 			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z_src);
 			vec2 rel;
-			float z_y = float(z_out) * native_eff_step;
+			float z_y = float(z_out) * native_eff_step - clip_shift_px;
 			if (has_deform) {
 				float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 				vec2 unit_xy = vec2(refl_px.x - kin.x, (refl_px.y - kin.y + 2.0 * z_water_offset_px - z_y) / safe_squash);
@@ -756,8 +764,11 @@ void fragment() {
 			float z_min_eff = min(terrain_z_min_vox, terrain_z_max_vox);
 			float u_min = (eff_unit_world.z - z_max_eff - 0.5) / safe_uws;
 			float u_max = (eff_unit_world.z - z_min_eff + 0.5) / safe_uws;
-			float s_min = float(z_lo) * z_phys_step;
-			float s_max = float(z_hi) * z_phys_step;
+			float s_max = float(z_hi) * z_phys_step - eff_clip_z;
+			if (eff_clip_z > 0.0 && s_max < 0.0) {
+				discard;
+			}
+			float s_min = (eff_clip_z > 0.0) ? max(0.0, float(z_lo) * z_phys_step - eff_clip_z) : float(z_lo) * z_phys_step;
 			vec2 p_scr = v_local_px - vec2(part_rx_ry.x, part_rx_ry.y * safe_squash);
 
 			float len_d = length(v_drop);
@@ -894,6 +905,9 @@ void fragment() {
 		int guard = 0;
 		while (z_out >= loop_lo && guard < 512) {
 			guard += 1;
+			if (eff_clip_z > 0.0 && float(z_out) * z_phys_step < eff_clip_z) {
+				break;
+			}
 			int z_src = z_out;
 			float z_src_f = float(z_out);
 			if (has_deform) {
@@ -919,7 +933,7 @@ void fragment() {
 				continue;
 			}
 
-			float z_phys = float(z_out) * z_phys_step;
+			float z_phys = float(z_out) * z_phys_step - eff_clip_z;
 			float dz_above_g = (eff_unit_world.z + z_phys * safe_uws) - h_g;
 			if (dz_above_g < -0.5) {
 				break;
@@ -988,6 +1002,9 @@ void fragment() {
 		int guard = 0;
 		while (z_out >= loop_lo && guard < 512) {
 			guard += 1;
+			if (eff_clip_z > 0.0 && float(z_out) * z_phys_step < eff_clip_z) {
+				break;
+			}
 			int z_src = z_out;
 			float z_src_f = float(z_out);
 			if (has_deform) {
@@ -1018,7 +1035,7 @@ void fragment() {
 			vec2 rel;
 			if (shadow_only_pass) {
 				float alt_sh = (!terrain_binding_enabled && !use_conforming_shadow && altitude_vox > 0.001) ? altitude_vox : 0.0;
-				float z_phys = float(z_out) * z_phys_step + alt_sh;
+				float z_phys = float(z_out) * z_phys_step - eff_clip_z + alt_sh;
 				if (has_deform) {
 					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 					float sh_zx = z_phys * shadow_k.x;
@@ -1040,7 +1057,7 @@ void fragment() {
 					rel = vec2(v_local_px.x - draw_x, (v_local_px.y - draw_y) / safe_squash);
 				}
 			} else {
-				float z_y = float(z_out) * native_eff_step;
+				float z_y = float(z_out) * native_eff_step - clip_shift_px;
 				if (has_deform) {
 					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 					vec2 unit_xy = vec2(v_local_px.x - kin.x, (v_local_px.y - kin.y + z_y) / safe_squash);
@@ -1084,12 +1101,12 @@ void fragment() {
 		}
 	}
 
-	float hit_world_z = float(hit_z_out) * z_phys_step;
+	float hit_world_z = float(hit_z_out) * z_phys_step - eff_clip_z;
 	vec2 hit_world_xy = eff_unit_world.xy;
 	float hit_world_z_abs = eff_unit_world.z + hit_world_z * safe_uws;
 	if (!shadow_only_pass && (terrain_binding_enabled || u_point_light_count > 0 || u_searchlight_count > 0)) {
 		float rx_hit = v_local_px.x * safe_uws;
-		float ry_hit = (v_local_px.y + float(hit_z_out) * native_eff_step) * safe_uws / safe_squash;
+		float ry_hit = (v_local_px.y + float(hit_z_out) * native_eff_step - clip_shift_px) * safe_uws / safe_squash;
 		hit_world_xy = eff_unit_world.xy + vec2(rx_hit * cy_t + ry_hit * sy_t, -rx_hit * sy_t + ry_hit * cy_t);
 	}
 
@@ -1167,7 +1184,7 @@ void fragment() {
 
 		// v1.5.5: Pusher BODY dithered cutout window (reads unit standing behind tall stacks)
 		if (pusher_cutout_enabled) {
-			float slice_lift = float(hit_local_z + eff_z_offset) * native_eff_step;
+			float slice_lift = float(hit_local_z + eff_z_offset) * native_eff_step - clip_shift_px;
 			float up_from_feet = pusher_local_xy.y - v_local_px.y;
 			if (slice_lift > up_from_feet + 3.0) {
 				vec2 body_center = pusher_local_xy - vec2(0.0, pusher_body_up);
