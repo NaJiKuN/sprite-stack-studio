@@ -488,7 +488,7 @@ export function initCsgRefTab(container, ctx = {}) {
           </div>
 
           <div class="v153-row" style="margin-top:6px;">
-            <label class="v153-field v153-field-sm">
+            <label class="v153-field v153-field-md">
               <span data-i18n="csg_lbl_biome">Biome (Aesthetic QA)</span>
               <select id="v153-ac-biome" class="cad-select">
                 <option value="">None</option>
