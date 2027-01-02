@@ -56,6 +56,15 @@ export const MANIFEST_SCHEMA = "voxelstack-skills-manifest/1";
 
 const VALID_SCOPES = new Set(["project", "global"]);
 const VALID_MODES = new Set(["copy", "symlink"]);
+const MCP_CLIENT_TARGETS = Object.freeze({
+  antigravity: ".antigravity/mcp.json",
+  claude: ".mcp.json",
+  cursor: ".cursor/mcp.json",
+  codex: ".codex/mcp.json",
+  generic: "voxelstack-mcp.json",
+});
+const MCP_CLIENT_NAMES = Object.freeze(Object.keys(MCP_CLIENT_TARGETS));
+const VALID_CAPABILITY_DETAILS = new Set(["index", "contract", "full"]);
 const NPX_CACHE_RE = /(?:^|[/\\])_npx(?:[/\\]|$)/;
 const FORBIDDEN_DOC_TOKENS = ["file://", "/tmp/", "/root/"];
 const MD_LINK_RE = /\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
@@ -742,13 +751,15 @@ function removeExistingEntry(targetPath) {
 
 function formatHelp() {
   return [
-    "voxelstack-skills — VoxelStack Studio Agent Skills CLI",
+    "voxelstack-skills — VoxelStack Studio Agent Skills & MCP CLI",
     "",
     "Usage:",
     "  voxelstack-skills list [--json]",
     "  voxelstack-skills install [options]",
     "  voxelstack-skills uninstall [options]",
     "  voxelstack-skills doctor [options]",
+    "  voxelstack-skills mcp-config [options]",
+    "  voxelstack-skills capabilities [options]",
     "",
     "Options:",
     `  --agent <list|all>      Comma-separated agents or 'all' (default: antigravity)`,
@@ -756,6 +767,13 @@ function formatHelp() {
     "  --scope <project|global> Install scope (default: project)",
     "  --skills <all|list>     'all' or comma-separated skill names (default: all)",
     "  --mode <copy|symlink>   Install mode for install (default: copy)",
+    `  --client <name>         MCP client for mcp-config (${MCP_CLIENT_NAMES.join("|")}; default: antigravity)`,
+    "  --repo <dir>            VoxelStack Studio repo path (must contain scripts/voxelstack_mcp.py)",
+    "  --allow-dir <dir>       Allowlisted workspace path(s) for MCP server (comma-separated)",
+    "  --write                 Write/merge generated MCP config into the client config file",
+    "  --domain <name>         Capability domain for capabilities (default: all)",
+    "  --detail <level>        Capability detail: index|contract|full (default: index)",
+    "  --query <text>          Optional substring filter for capabilities",
     "  --cwd <dir>             Project root directory (default: current directory)",
     "  --dry-run               Preview actions without modifying the filesystem",
     "  --force                 Override unmanaged targets, _npx symlink, or self-collision guards",
@@ -776,7 +794,14 @@ function parseCliArgs(rawArgv) {
   }
 
   const command = argv[0];
-  const validCommands = new Set(["list", "install", "uninstall", "doctor"]);
+  const validCommands = new Set([
+    "list",
+    "install",
+    "uninstall",
+    "doctor",
+    "mcp-config",
+    "capabilities",
+  ]);
   if (!validCommands.has(command)) {
     throw new CliError(`Unknown command: "${command}". Use --help to see available commands.`, 2);
   }
@@ -797,9 +822,23 @@ function parseCliArgs(rawArgv) {
     ]),
     uninstall: new Set(["agent", "scope", "skills", "cwd", "dry-run", "json", "help"]),
     doctor: new Set(["agent", "scope", "cwd", "json", "help"]),
+    "mcp-config": new Set(["client", "repo", "allow-dir", "write", "cwd", "json", "help"]),
+    capabilities: new Set(["domain", "detail", "query", "repo", "cwd", "json", "help"]),
   };
 
-  const valueFlags = new Set(["agent", "scope", "skills", "mode", "cwd"]);
+  const valueFlags = new Set([
+    "agent",
+    "scope",
+    "skills",
+    "mode",
+    "cwd",
+    "client",
+    "repo",
+    "allow-dir",
+    "domain",
+    "detail",
+    "query",
+  ]);
   const allowed = allowedFlagsByCmd[command];
   const flags = {};
 
@@ -1545,6 +1584,12 @@ function handleDoctor(flags, packageRoot, packageVersion, io) {
     : safeLstat(path.join(packageRoot, "cli.py")) !== null
       ? path.join(packageRoot, "cli.py")
       : null;
+  const studioRoot = cliPyPath ? path.dirname(cliPyPath) : null;
+  const mcpServerPath = studioRoot ? path.join(studioRoot, "scripts", "voxelstack_mcp.py") : null;
+  const capabilitiesPyPath = studioRoot ? path.join(studioRoot, "engine", "capabilities.py") : null;
+  const mcpServerFound = Boolean(mcpServerPath && isFileFollowingSymlinks(mcpServerPath));
+  const capabilitiesFound = Boolean(capabilitiesPyPath && isFileFollowingSymlinks(capabilitiesPyPath));
+  const mcpReady = Boolean(python3.available && mcpServerFound && capabilitiesFound);
   const versionFilePath = cwdCliPy
     ? path.join(cwd, "VERSION")
     : path.join(packageRoot, "VERSION");
@@ -1570,6 +1615,9 @@ function handleDoctor(flags, packageRoot, packageVersion, io) {
       python3,
       godot,
       cliPyFound: cliPyPath !== null,
+      mcpServerFound,
+      capabilitiesFound,
+      mcpReady,
       versionFile,
       versionMatch,
       npxCache: isRunningFromNpxCache(packageRoot),
@@ -1591,6 +1639,9 @@ function handleDoctor(flags, packageRoot, packageVersion, io) {
   io.stdout(`Node.js: v${process.versions.node} (${envOk ? "ok" : "need >=18"})\n`);
   io.stdout(`Python 3: ${python3.available ? python3.version : "not found"}\n`);
   io.stdout(`Godot: ${godot.available ? godot.version : "not found"}\n`);
+  io.stdout(
+    `MCP Server: ${mcpReady ? "ready" : mcpServerFound ? "present (python3/capabilities missing)" : "not in local repo"}\n`
+  );
   if (versionMatch === false) {
     io.stdout(`VERSION mismatch: ${versionFile} != ${packageVersion}\n`);
   }
@@ -1615,6 +1666,280 @@ function handleDoctor(flags, packageRoot, packageVersion, io) {
   }
 
   return ok ? 0 : 1;
+}
+
+function hasPathTraversalSegment(rawPath) {
+  if (typeof rawPath !== "string" || rawPath.includes("\0")) {
+    return true;
+  }
+  return rawPath.split(/[/\\]+/).some((seg) => seg === "..");
+}
+
+function resolveValidatedStudioRepo(rawRepo, cwd, packageRoot, { required = true } = {}) {
+  let candidate;
+  if (rawRepo !== undefined) {
+    const trimmed = String(rawRepo).trim();
+    if (!trimmed) {
+      throw new CliError('Flag "--repo" cannot be empty.', 2);
+    }
+    if (hasPathTraversalSegment(trimmed)) {
+      throw new CliError(`Refusing unsafe "--repo" path containing traversal or NUL: "${trimmed}".`, 2);
+    }
+    if (NPX_CACHE_RE.test(trimmed)) {
+      throw new CliError(
+        `Refusing ephemeral _npx cache path as "--repo": "${trimmed}". Point --repo to a persistent VoxelStack Studio clone.`,
+        2
+      );
+    }
+    candidate = path.resolve(cwd, trimmed);
+  } else {
+    const cwdMcp = path.join(cwd, "scripts", "voxelstack_mcp.py");
+    const pkgMcp = path.join(packageRoot, "scripts", "voxelstack_mcp.py");
+    if (isFileFollowingSymlinks(cwdMcp) && !NPX_CACHE_RE.test(cwd)) {
+      candidate = cwd;
+    } else if (isFileFollowingSymlinks(pkgMcp) && !isRunningFromNpxCache(packageRoot)) {
+      candidate = packageRoot;
+    } else if (!required) {
+      return null;
+    } else {
+      throw new CliError(
+        "Could not locate a VoxelStack Studio repository containing scripts/voxelstack_mcp.py. Pass --repo <studio_dir>."
+      );
+    }
+  }
+
+  const realCandidate = safeRealpath(candidate) || candidate;
+  if (NPX_CACHE_RE.test(realCandidate) || NPX_CACHE_RE.test(candidate)) {
+    throw new CliError(
+      `Refusing ephemeral _npx cache directory as Studio repo: "${realCandidate}". Pass --repo <persistent_studio_dir>.`,
+      2
+    );
+  }
+  const mcpScript = path.join(realCandidate, "scripts", "voxelstack_mcp.py");
+  if (!isFileFollowingSymlinks(mcpScript)) {
+    if (!required && rawRepo === undefined) {
+      return null;
+    }
+    throw new CliError(
+      `Studio repo "${realCandidate}" does not contain scripts/voxelstack_mcp.py.`
+    );
+  }
+  return {
+    repoDir: realCandidate,
+    mcpScript,
+    capabilitiesScript: path.join(realCandidate, "engine", "capabilities.py"),
+  };
+}
+
+function parseAllowDirsFlag(rawValue, cwd) {
+  if (rawValue === undefined) {
+    return [];
+  }
+  const parts = String(rawValue)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new CliError('Flag "--allow-dir" cannot be empty.', 2);
+  }
+  const resolved = [];
+  const seen = new Set();
+  for (const raw of parts) {
+    if (hasPathTraversalSegment(raw)) {
+      throw new CliError(`Refusing unsafe "--allow-dir" path containing traversal or NUL: "${raw}".`, 2);
+    }
+    const abs = path.resolve(cwd, raw);
+    const real = safeRealpath(abs) || abs;
+    if (!seen.has(real)) {
+      seen.add(real);
+      resolved.push(real);
+    }
+  }
+  return resolved;
+}
+
+function handleMcpConfig(flags, packageRoot, packageVersion, io) {
+  const client = flags.client === undefined ? "antigravity" : String(flags.client).trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(MCP_CLIENT_TARGETS, client)) {
+    throw new CliError(
+      `Unknown MCP client "${client}". Valid clients: ${MCP_CLIENT_NAMES.join(", ")}.`,
+      2
+    );
+  }
+  const cwd = parseCwdFlag(flags.cwd);
+  const studio = resolveValidatedStudioRepo(flags.repo, cwd, packageRoot, { required: true });
+  const allowDirs = parseAllowDirsFlag(flags["allow-dir"], cwd);
+  const shouldWrite = Boolean(flags.write);
+
+  const serverArgs = [studio.mcpScript];
+  for (const dir of allowDirs) {
+    serverArgs.push("--allow-dir", dir);
+  }
+
+  const serverEntry = {
+    command: "python3",
+    args: serverArgs,
+  };
+  if (allowDirs.length > 0) {
+    serverEntry.env = {
+      VOXELSTACK_MCP_ALLOWED_DIRS: allowDirs.join(path.delimiter),
+    };
+  }
+
+  const configObject = {
+    mcpServers: {
+      "voxelstack-studio": serverEntry,
+    },
+  };
+
+  const targetConfigPath = path.join(cwd, MCP_CLIENT_TARGETS[client]);
+  let wrote = false;
+
+  if (shouldWrite) {
+    let merged = { mcpServers: {} };
+    const existingStat = safeLstat(targetConfigPath);
+    if (existingStat !== null) {
+      if (!existingStat.isFile()) {
+        throw new CliError(`Refusing to overwrite non-file MCP config path: "${targetConfigPath}".`);
+      }
+      try {
+        const parsed = JSON.parse(fs.readFileSync(targetConfigPath, "utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Root JSON must be an object");
+        }
+        merged = { ...parsed };
+        if (merged.mcpServers && (typeof merged.mcpServers !== "object" || Array.isArray(merged.mcpServers))) {
+          throw new Error("Existing mcpServers field must be a JSON object");
+        }
+        merged.mcpServers = { ...(merged.mcpServers || {}) };
+      } catch (err) {
+        throw new CliError(`Cannot merge into existing "${targetConfigPath}": ${err.message}`);
+      }
+    }
+    merged.mcpServers["voxelstack-studio"] = serverEntry;
+    fs.mkdirSync(path.dirname(targetConfigPath), { recursive: true });
+    fs.writeFileSync(targetConfigPath, JSON.stringify(merged, null, 2) + "\n", "utf8");
+    wrote = true;
+  }
+
+  const payload = {
+    ok: true,
+    packageVersion,
+    client,
+    repoDir: studio.repoDir,
+    mcpScript: studio.mcpScript,
+    allowDirs,
+    targetConfigPath,
+    wrote,
+    config: configObject,
+  };
+
+  if (flags.json) {
+    io.stdout(JSON.stringify(payload, null, 2) + "\n");
+    return 0;
+  }
+
+  io.stdout(`VoxelStack Studio MCP Config (${client}, v${packageVersion})\n`);
+  io.stdout(`Server: ${studio.mcpScript}\n`);
+  io.stdout(`Target: ${targetConfigPath}${wrote ? " (written)" : " (preview; pass --write to save)"}\n\n`);
+  io.stdout(JSON.stringify(configObject, null, 2) + "\n");
+  return 0;
+}
+
+function handleCapabilities(flags, packageRoot, packageVersion, io) {
+  const domain = flags.domain === undefined ? "all" : String(flags.domain).trim();
+  const detail = flags.detail === undefined ? "index" : String(flags.detail).trim();
+  const query = flags.query === undefined ? "" : String(flags.query).trim();
+  if (!domain) {
+    throw new CliError('Flag "--domain" cannot be empty.', 2);
+  }
+  if (!VALID_CAPABILITY_DETAILS.has(detail)) {
+    throw new CliError(`Invalid detail "${detail}". Valid values: index, contract, full.`, 2);
+  }
+
+  const cwd = parseCwdFlag(flags.cwd);
+  const studio = resolveValidatedStudioRepo(flags.repo, cwd, packageRoot, {
+    required: flags.repo !== undefined,
+  });
+
+  if (studio && isFileFollowingSymlinks(studio.capabilitiesScript)) {
+    const pyCode = [
+      "import json, sys",
+      "from engine.capabilities import query_capabilities",
+      "domain, detail, q = sys.argv[1], sys.argv[2], sys.argv[3] or None",
+      "print(json.dumps(query_capabilities(domain=domain, detail=detail, query=q)))",
+    ].join("; ");
+    const res = spawnSync("python3", ["-c", pyCode, domain, detail, query], {
+      cwd: studio.repoDir,
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    if (!res.error && res.status === 0 && (res.stdout || "").trim()) {
+      let data;
+      try {
+        data = JSON.parse(res.stdout.trim());
+      } catch (err) {
+        throw new CliError(`Failed to parse capabilities JSON from python3: ${err.message}`);
+      }
+      if (data && data.error) {
+        throw new CliError(String(data.error), 2);
+      }
+      if (flags.json) {
+        io.stdout(JSON.stringify({ ok: true, mode: "studio_live", repoDir: studio.repoDir, capabilities: data }, null, 2) + "\n");
+        return 0;
+      }
+      io.stdout(`VoxelStack Studio Live Capabilities (v${data.version || packageVersion}, domain=${domain}, detail=${detail})\n`);
+      if (data.counts) {
+        io.stdout(
+          "Counts: " +
+            Object.entries(data.counts)
+              .map(([k, v]) => `${k}=${v}`)
+              .join(", ") +
+            "\n"
+        );
+      }
+      if (Array.isArray(data.domains)) {
+        io.stdout(`Domains: ${data.domains.join(", ")}\n`);
+      }
+      if (Array.isArray(data.schemas)) {
+        io.stdout(`Schemas: ${data.schemas.join(", ")}\n`);
+      }
+      return 0;
+    }
+    if (flags.repo !== undefined) {
+      throw new CliError(
+        `Failed to query live capabilities via python3 in "${studio.repoDir}": ${(res.stderr || res.error?.message || "unknown error").trim()}`
+      );
+    }
+  }
+
+  // Standalone packaged fallback (e.g., running from npm/npx cache outside the Studio repo).
+  const skills = discoverSkills(packageRoot).map((s) => ({
+    name: s.name,
+    lines: s.lines,
+    references: s.references,
+    description: s.description,
+  }));
+  const standalonePayload = {
+    ok: true,
+    mode: "packaged_standalone",
+    packageVersion,
+    domain,
+    detail,
+    skillsCount: skills.length,
+    skills,
+    mcpSetupHint: "Run 'voxelstack-skills mcp-config --repo <studio_dir>' to wire the 12-tool live MCP server.",
+  };
+  if (flags.json) {
+    io.stdout(JSON.stringify(standalonePayload, null, 2) + "\n");
+    return 0;
+  }
+  io.stdout(`VoxelStack Skills Packaged Manifest (v${packageVersion}, standalone mode — ${skills.length} skills)\n`);
+  for (const s of skills) {
+    io.stdout(`  - ${s.name} (${s.lines}L, ${s.references} refs)\n`);
+  }
+  io.stdout(`${standalonePayload.mcpSetupHint}\n`);
+  return 0;
 }
 
 export function runCli(
@@ -1651,6 +1976,12 @@ export function runCli(
     }
     if (command === "doctor") {
       return handleDoctor(flags, packageRoot, packageVersion, io);
+    }
+    if (command === "mcp-config") {
+      return handleMcpConfig(flags, packageRoot, packageVersion, io);
+    }
+    if (command === "capabilities") {
+      return handleCapabilities(flags, packageRoot, packageVersion, io);
     }
     throw new CliError(`Unknown command: "${command}".`, 2);
   } catch (err) {
