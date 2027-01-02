@@ -2,6 +2,7 @@
  * VoxelStack Studio v1.5.6 — Multi-Biome RTS Map Generator/Validator & Dual-Atlas Roster Tab
  */
 
+import { t, applyI18nToContainer } from "../i18n.js?v=285";
 import {
   mapsGenerate,
   mapsValidate,
@@ -18,11 +19,16 @@ import {
   TrackBEditorGL,
   DEFAULT_WATER_STATE,
   DEFAULT_FOLIAGE_STATE,
+  MAX_SEARCHLIGHTS,
+  SEARCHLIGHT_MODES,
+  VPL_LIGHT_STEP_OPTIONS,
   normalizeTrackBBiome,
   validateCraterEntry,
   validatePointLights,
+  validateSearchlights,
   validateTactical,
   validateUnitEntry,
+  validateVplLightSteps,
   validateWaterState,
   validateFoliageState
 } from "./track_b_editor_gl.js?v=285";
@@ -94,6 +100,564 @@ function badgeHtml(ok, passText = "PASS", warnText = "WARN") {
   return `<span class="${cls}">${esc(ok ? passText : warnText)}</span>`;
 }
 
+function tr(key, fallback, vars = null) {
+  const out = typeof t === "function" ? t(key, vars) : key;
+  return !out || out === key ? fallback : out;
+}
+
+function emitTelemetry(detail) {
+  if (typeof window === "undefined" || typeof CustomEvent !== "function" || typeof window.dispatchEvent !== "function") {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent("voxelstack:telemetry", { detail }));
+}
+
+// ==================== Client-Side Lockstep Forensics Diff (vssyncforensics/1) ====================
+// Exact parity with scripts/lockstep_forensics.py:diff_traces() — zero REST routes.
+
+const FORENSICS_SCHEMA = "vssyncforensics/1";
+
+const FORENSICS_SUBSYSTEMS = Object.freeze([
+  "units",
+  "projectiles",
+  "build_queues",
+  "resources",
+  "craters",
+  "flow_meta",
+  "rng"
+]);
+
+const FORENSICS_UNIT_FIELDS = Object.freeze([
+  "uid",
+  "alive",
+  "x_q10",
+  "y_q10",
+  "z_q10",
+  "vx_q10",
+  "vy_q10",
+  "tx_q10",
+  "ty_q10",
+  "layer_id",
+  "span_id",
+  "hp_q10",
+  "yaw_bam",
+  "turret_bam",
+  "tilt_pitch_bam",
+  "tilt_roll_bam",
+  "tilt_vp_q10",
+  "tilt_vr_q10",
+  "reload_ticks",
+  "suppression_q10",
+  "reveal_ticks",
+  "anim_tick",
+  "order_type",
+  "hold_fire",
+  "cargo_i64",
+  "harvest_target_id",
+  "ability_cd_ticks",
+  "emp_stun_ticks",
+  "overcharge_ticks",
+  "smoke_ticks"
+]);
+
+const FORENSICS_PROJ_FIELDS = Object.freeze([
+  "pid",
+  "kind",
+  "faction",
+  "shooter_uid",
+  "target_uid",
+  "target_layer",
+  "x0_q10",
+  "y0_q10",
+  "z0_q10",
+  "tx_q10",
+  "ty_q10",
+  "tz_q10",
+  "x_q10",
+  "y_q10",
+  "z_q10",
+  "vx_q10",
+  "vy_q10",
+  "vz_q10",
+  "speed_q10",
+  "arc_h_q10",
+  "turn_blend_q10",
+  "t_elapsed",
+  "t_total",
+  "ttl_ticks",
+  "damage_q10",
+  "splash_r_cells",
+  "blast_p_q10",
+  "crater_r_q10"
+]);
+
+const FORENSICS_I64_FIELDS = new Set([
+  "credits_i64",
+  "harvest_income_total_i64",
+  "power_gen_i64",
+  "power_drain_i64",
+  "remaining_i64",
+  "cargo_i64"
+]);
+
+const FORENSICS_U64_FIELDS = new Set([
+  "rng_state_u64",
+  "dirty_sector_mask_u64"
+]);
+
+const STRICT_INT_RE = /^[+-]?\d+$/;
+
+function normHex64(v) {
+  if (typeof v === "bigint") {
+    return BigInt.asUintN(64, v).toString(16).padStart(16, "0");
+  }
+  if (typeof v === "number" && Number.isFinite(v)) {
+    return BigInt.asUintN(64, BigInt(Math.trunc(v))).toString(16).padStart(16, "0");
+  }
+  let s = String(v ?? "").trim().toLowerCase();
+  if (s.startsWith("0x")) s = s.slice(2);
+  return s ? s.padStart(16, "0") : "";
+}
+
+function normCmpStr(v, fieldName = "") {
+  if (v === null || v === undefined) return "null";
+  if (FORENSICS_U64_FIELDS.has(fieldName)) return normHex64(v);
+  if (FORENSICS_I64_FIELDS.has(fieldName)) {
+    if (typeof v === "boolean") return v ? "1" : "0";
+    if (typeof v === "bigint") return v.toString(10);
+    if (typeof v === "number" && Number.isFinite(v)) return String(Math.trunc(v));
+    return String(v).trim();
+  }
+  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "bigint") return v.toString(10);
+  if (typeof v === "number" && Number.isFinite(v)) return String(Math.trunc(v));
+  if (Array.isArray(v)) return `[${v.map((x) => String(x)).join(",")}]`;
+  return String(v);
+}
+
+function sortedUnionKeys(da, db) {
+  const keys = new Set([
+    ...Object.keys(da && typeof da === "object" ? da : {}),
+    ...Object.keys(db && typeof db === "object" ? db : {})
+  ]);
+  return Array.from(keys).sort((a, b) => {
+    const aInt = STRICT_INT_RE.test(a);
+    const bInt = STRICT_INT_RE.test(b);
+    if (aInt && bInt) {
+      const ba = BigInt(a);
+      const bb = BigInt(b);
+      return ba < bb ? -1 : ba > bb ? 1 : 0;
+    }
+    if (aInt !== bInt) return aInt ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
+function collectFieldDiffs(fa, fb, orderedKeys) {
+  const aObj = fa && typeof fa === "object" ? fa : {};
+  const bObj = fb && typeof fb === "object" ? fb : {};
+  const diffs = [];
+  const seen = new Set();
+  for (let i = 0; i < orderedKeys.length; i++) {
+    const k = orderedKeys[i];
+    seen.add(k);
+    const hasA = Object.prototype.hasOwnProperty.call(aObj, k);
+    const hasB = Object.prototype.hasOwnProperty.call(bObj, k);
+    const va = aObj[k];
+    const vb = bObj[k];
+    if (hasA !== hasB || normCmpStr(va, k) !== normCmpStr(vb, k)) {
+      diffs.push({ field: k, value_a: hasA ? va : undefined, value_b: hasB ? vb : undefined });
+    }
+  }
+  const extraSet = new Set([...Object.keys(aObj), ...Object.keys(bObj)]);
+  const extra = Array.from(extraSet).filter((k) => !seen.has(k)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (let i = 0; i < extra.length; i++) {
+    const k = extra[i];
+    const hasA = Object.prototype.hasOwnProperty.call(aObj, k);
+    const hasB = Object.prototype.hasOwnProperty.call(bObj, k);
+    const va = aObj[k];
+    const vb = bObj[k];
+    if (hasA !== hasB || normCmpStr(va, k) !== normCmpStr(vb, k)) {
+      diffs.push({ field: k, value_a: hasA ? va : undefined, value_b: hasB ? vb : undefined });
+    }
+  }
+  return diffs;
+}
+
+function pinpointSubsystem(sub, detA, detB) {
+  const emptyRes = { entity_kind: "global", entity_id: "", field_diffs: [] };
+  if (!detA || !detB || typeof detA !== "object" || typeof detB !== "object") {
+    return emptyRes;
+  }
+  const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+  if (sub === "units") {
+    const ua = detA.units && typeof detA.units === "object" ? detA.units : {};
+    const ub = detB.units && typeof detB.units === "object" ? detB.units : {};
+    for (const k of sortedUnionKeys(ua, ub)) {
+      if (hasOwn(ua, k) !== hasOwn(ub, k)) {
+        return {
+          entity_kind: "unit",
+          entity_id: k,
+          field_diffs: [{ field: "present", value_a: hasOwn(ua, k), value_b: hasOwn(ub, k) }]
+        };
+      }
+      const ea = ua[k] || {};
+      const eb = ub[k] || {};
+      if (normHex64(ea.hash) !== normHex64(eb.hash)) {
+        return {
+          entity_kind: "unit",
+          entity_id: k,
+          field_diffs: collectFieldDiffs(ea.fields || {}, eb.fields || {}, FORENSICS_UNIT_FIELDS)
+        };
+      }
+    }
+  } else if (sub === "projectiles") {
+    const pa = detA.projectiles && typeof detA.projectiles === "object" ? detA.projectiles : {};
+    const pb = detB.projectiles && typeof detB.projectiles === "object" ? detB.projectiles : {};
+    for (const k of sortedUnionKeys(pa, pb)) {
+      if (hasOwn(pa, k) !== hasOwn(pb, k)) {
+        return {
+          entity_kind: "projectile",
+          entity_id: k,
+          field_diffs: [{ field: "present", value_a: hasOwn(pa, k), value_b: hasOwn(pb, k) }]
+        };
+      }
+      const ea = pa[k] || {};
+      const eb = pb[k] || {};
+      if (normHex64(ea.hash) !== normHex64(eb.hash)) {
+        return {
+          entity_kind: "projectile",
+          entity_id: k,
+          field_diffs: collectFieldDiffs(ea.fields || {}, eb.fields || {}, FORENSICS_PROJ_FIELDS)
+        };
+      }
+    }
+    const lenA = Object.keys(pa).length;
+    const lenB = Object.keys(pb).length;
+    if (lenA !== lenB) {
+      return {
+        entity_kind: "global",
+        entity_id: "projectiles",
+        field_diffs: [{ field: "count", value_a: lenA, value_b: lenB }]
+      };
+    }
+  } else if (sub === "build_queues") {
+    const ba = detA.build_queues && typeof detA.build_queues === "object" ? detA.build_queues : {};
+    const bb = detB.build_queues && typeof detB.build_queues === "object" ? detB.build_queues : {};
+    for (const k of sortedUnionKeys(ba, bb)) {
+      if (hasOwn(ba, k) !== hasOwn(bb, k)) {
+        return {
+          entity_kind: "unit",
+          entity_id: k,
+          field_diffs: [{ field: "present", value_a: hasOwn(ba, k), value_b: hasOwn(bb, k) }]
+        };
+      }
+      const ea = ba[k] || {};
+      const eb = bb[k] || {};
+      if (normHex64(ea.hash) !== normHex64(eb.hash)) {
+        return {
+          entity_kind: "unit",
+          entity_id: k,
+          field_diffs: collectFieldDiffs(ea.fields || {}, eb.fields || {}, ["uid", "build_progress_ticks", "build_queue"])
+        };
+      }
+    }
+  } else if (sub === "resources") {
+    const ra = detA.resources && typeof detA.resources === "object" ? detA.resources : {};
+    const rb = detB.resources && typeof detB.resources === "object" ? detB.resources : {};
+    const nfA = Math.trunc(Number(ra.num_factions ?? 0));
+    const nfB = Math.trunc(Number(rb.num_factions ?? 0));
+    if (nfA !== nfB) {
+      return {
+        entity_kind: "global",
+        entity_id: "resources",
+        field_diffs: [{ field: "num_factions", value_a: nfA, value_b: nfB }]
+      };
+    }
+    const faMap = ra.factions && typeof ra.factions === "object" ? ra.factions : {};
+    const fbMap = rb.factions && typeof rb.factions === "object" ? rb.factions : {};
+    const fFields = ["credits_i64", "harvest_income_total_i64", "power_gen_i64", "power_drain_i64", "low_power_u8", "tech_tier"];
+    for (const k of sortedUnionKeys(faMap, fbMap)) {
+      if (hasOwn(faMap, k) !== hasOwn(fbMap, k)) {
+        return {
+          entity_kind: "faction",
+          entity_id: k,
+          field_diffs: [{ field: "present", value_a: hasOwn(faMap, k), value_b: hasOwn(fbMap, k) }]
+        };
+      }
+      const fea = faMap[k] || {};
+      const feb = fbMap[k] || {};
+      if (normHex64(fea.hash) !== normHex64(feb.hash)) {
+        return {
+          entity_kind: "faction",
+          entity_id: k,
+          field_diffs: collectFieldDiffs(fea.fields || {}, feb.fields || {}, fFields)
+        };
+      }
+    }
+    const rna = ra.resource_nodes && typeof ra.resource_nodes === "object" ? ra.resource_nodes : {};
+    const rnb = rb.resource_nodes && typeof rb.resource_nodes === "object" ? rb.resource_nodes : {};
+    for (const k of sortedUnionKeys(rna, rnb)) {
+      if (hasOwn(rna, k) !== hasOwn(rnb, k)) {
+        return {
+          entity_kind: "resource_node",
+          entity_id: k,
+          field_diffs: [{ field: "present", value_a: hasOwn(rna, k), value_b: hasOwn(rnb, k) }]
+        };
+      }
+      const rea = rna[k] || {};
+      const reb = rnb[k] || {};
+      if (normHex64(rea.hash) !== normHex64(reb.hash)) {
+        return {
+          entity_kind: "resource_node",
+          entity_id: k,
+          field_diffs: collectFieldDiffs(rea.fields || {}, reb.fields || {}, ["id", "remaining_i64"])
+        };
+      }
+    }
+  } else if (sub === "craters") {
+    const ca = detA.craters && typeof detA.craters === "object" ? detA.craters : {};
+    const cb = detB.craters && typeof detB.craters === "object" ? detB.craters : {};
+    for (const cname of ["vert_h_q10", "brick_solid_mask_u16"]) {
+      const ma = ca[cname] && typeof ca[cname] === "object" ? ca[cname] : {};
+      const mb = cb[cname] && typeof cb[cname] === "object" ? cb[cname] : {};
+      for (const k of sortedUnionKeys(ma, mb)) {
+        if (hasOwn(ma, k) !== hasOwn(mb, k) || normCmpStr(ma[k], cname) !== normCmpStr(mb[k], cname)) {
+          return {
+            entity_kind: "terrain_cell",
+            entity_id: k,
+            field_diffs: [{ field: cname, value_a: ma[k], value_b: mb[k] }]
+          };
+        }
+      }
+    }
+  } else if (sub === "flow_meta") {
+    const fma = detA.flow_meta && typeof detA.flow_meta === "object" ? detA.flow_meta : {};
+    const fmb = detB.flow_meta && typeof detB.flow_meta === "object" ? detB.flow_meta : {};
+    const scalarKeys = [
+      "_nav_ver",
+      "active_blast_count",
+      "touched_blast_nodes_size",
+      "dirty_sector_mask_u64",
+      "_sector_rr_cursor"
+    ];
+    const sDiffs = collectFieldDiffs(fma, fmb, scalarKeys).filter((d) => d.field !== "shadow_mask_u8");
+    if (sDiffs.length > 0) {
+      return { entity_kind: "global", entity_id: "flow_meta", field_diffs: sDiffs };
+    }
+    const sma = fma.shadow_mask_u8 && typeof fma.shadow_mask_u8 === "object" ? fma.shadow_mask_u8 : {};
+    const smb = fmb.shadow_mask_u8 && typeof fmb.shadow_mask_u8 === "object" ? fmb.shadow_mask_u8 : {};
+    for (const k of sortedUnionKeys(sma, smb)) {
+      if (hasOwn(sma, k) !== hasOwn(smb, k) || normCmpStr(sma[k], "shadow_mask_u8") !== normCmpStr(smb[k], "shadow_mask_u8")) {
+        return {
+          entity_kind: "terrain_cell",
+          entity_id: k,
+          field_diffs: [{ field: "shadow_mask_u8", value_a: sma[k], value_b: smb[k] }]
+        };
+      }
+    }
+  } else if (sub === "rng") {
+    const ga = detA.rng && typeof detA.rng === "object" ? detA.rng : {};
+    const gb = detB.rng && typeof detB.rng === "object" ? detB.rng : {};
+    const rDiffs = collectFieldDiffs(ga, gb, ["sim_tick", "_next_uid", "_next_proj_id", "rng_state_u64"]);
+    if (rDiffs.length > 0) {
+      return { entity_kind: "global", entity_id: "rng", field_diffs: rDiffs };
+    }
+  }
+  return emptyRes;
+}
+
+function entriesByTick(trace) {
+  const out = new Map();
+  const entries = trace && typeof trace === "object" ? trace.entries : null;
+  if (Array.isArray(entries)) {
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e && typeof e === "object" && !Array.isArray(e)) {
+        const rawTk = e.tick === undefined || e.tick === null ? -1 : Number(e.tick);
+        out.set(Number.isFinite(rawTk) ? Math.trunc(rawTk) : -1, e);
+      }
+    }
+  }
+  return out;
+}
+
+export function diffLockstepTraces(traceA, traceB) {
+  const mapA = entriesByTick(traceA);
+  const mapB = entriesByTick(traceB);
+  const commonTicks = [];
+  for (const tk of mapA.keys()) {
+    if (mapB.has(tk)) commonTicks.push(tk);
+  }
+  commonTicks.sort((a, b) => a - b);
+
+  if (commonTicks.length === 0) {
+    if (mapA.size === 0 && mapB.size === 0) {
+      return {
+        schema: FORENSICS_SCHEMA,
+        diverged: false,
+        status: "identical",
+        reason: "empty_traces",
+        truncated_before_divergence: false,
+        first_divergent_tick: -1,
+        total_hash_a: "",
+        total_hash_b: "",
+        divergent_subsystems: [],
+        first_subsystem: "",
+        entity_kind: "",
+        entity_id: "",
+        field_diffs: []
+      };
+    }
+    return {
+      schema: FORENSICS_SCHEMA,
+      diverged: true,
+      status: "no_overlapping_ticks",
+      reason: "no_overlapping_ticks",
+      truncated_before_divergence: false,
+      first_divergent_tick: -1,
+      total_hash_a: "",
+      total_hash_b: "",
+      divergent_subsystems: [],
+      first_subsystem: "",
+      entity_kind: "global",
+      entity_id: "",
+      field_diffs: []
+    };
+  }
+
+  const earliestCommon = commonTicks[0];
+  const droppedAny = (Number(traceA?.dropped_ticks ?? 0) || 0) > 0 || (Number(traceB?.dropped_ticks ?? 0) || 0) > 0;
+
+  for (let i = 0; i < commonTicks.length; i++) {
+    const tk = commonTicks[i];
+    const ea = mapA.get(tk);
+    const eb = mapB.get(tk);
+    const ha = normHex64(ea.total_hash);
+    const hb = normHex64(eb.total_hash);
+    const pa = ea.parts && typeof ea.parts === "object" ? ea.parts : {};
+    const pb = eb.parts && typeof eb.parts === "object" ? eb.parts : {};
+    const divSubs = FORENSICS_SUBSYSTEMS.filter((sub) => normHex64(pa[sub]) !== normHex64(pb[sub]));
+    if (ha !== hb || divSubs.length > 0) {
+      const truncated = tk === earliestCommon && droppedAny;
+      const firstSub = divSubs.length > 0 ? divSubs[0] : "total";
+      const pin = pinpointSubsystem(firstSub, ea.details || {}, eb.details || {});
+      return {
+        schema: FORENSICS_SCHEMA,
+        diverged: true,
+        status: truncated ? "diverged_before_window" : "diverged",
+        reason: truncated ? "diverged_before_window" : "hash_mismatch",
+        truncated_before_divergence: truncated,
+        first_divergent_tick: tk,
+        total_hash_a: ha,
+        total_hash_b: hb,
+        divergent_subsystems: divSubs,
+        first_subsystem: firstSub,
+        entity_kind: String(pin.entity_kind || "global"),
+        entity_id: String(pin.entity_id || ""),
+        field_diffs: Array.isArray(pin.field_diffs) ? pin.field_diffs : []
+      };
+    }
+  }
+
+  return {
+    schema: FORENSICS_SCHEMA,
+    diverged: false,
+    status: "identical",
+    reason: "",
+    truncated_before_divergence: false,
+    first_divergent_tick: -1,
+    total_hash_a: "",
+    total_hash_b: "",
+    divergent_subsystems: [],
+    first_subsystem: "",
+    entity_kind: "",
+    entity_id: "",
+    field_diffs: []
+  };
+}
+
+function buildSampleDesyncTraces() {
+  const sharedEntry = {
+    tick: 120,
+    total_hash: "00000000a1b2c3d4",
+    parts: {
+      units: "0000000000001001",
+      projectiles: "0000000000002002",
+      build_queues: "0000000000003003",
+      resources: "0000000000004004",
+      craters: "0000000000005005",
+      flow_meta: "0000000000006006",
+      rng: "0000000000007007"
+    },
+    details: {}
+  };
+  const traceA = {
+    schema: FORENSICS_SCHEMA,
+    dropped_ticks: 0,
+    entries: [
+      sharedEntry,
+      {
+        tick: 121,
+        total_hash: "1122334455667788",
+        parts: {
+          units: "aaaa000000000001",
+          projectiles: "0000000000002002",
+          build_queues: "0000000000003003",
+          resources: "0000000000004004",
+          craters: "0000000000005005",
+          flow_meta: "0000000000006006",
+          rng: "cafe000000000001"
+        },
+        details: {
+          units: {
+            units: {
+              "42": {
+                hash: "aaaa000000000042",
+                fields: { uid: 42, alive: true, x_q10: 12288, y_q10: 8192, hp_q10: 92160, cargo_i64: "9007199254740993" }
+              }
+            }
+          },
+          rng: { sim_tick: 121, rng_state_u64: "0xdeadbeef00000001" }
+        }
+      }
+    ]
+  };
+  const traceB = {
+    schema: FORENSICS_SCHEMA,
+    dropped_ticks: 0,
+    entries: [
+      sharedEntry,
+      {
+        tick: 121,
+        total_hash: "1122334455667799",
+        parts: {
+          units: "bbbb000000000002",
+          projectiles: "0000000000002002",
+          build_queues: "0000000000003003",
+          resources: "0000000000004004",
+          craters: "0000000000005005",
+          flow_meta: "0000000000006006",
+          rng: "cafe000000000009"
+        },
+        details: {
+          units: {
+            units: {
+              "42": {
+                hash: "bbbb000000000042",
+                fields: { uid: 42, alive: true, x_q10: 12352, y_q10: 8192, hp_q10: 89088, cargo_i64: "9007199254740994" }
+              }
+            }
+          },
+          rng: { sim_tick: 121, rng_state_u64: "0xdeadbeef00000009" }
+        }
+      }
+    ]
+  };
+  return { traceA, traceB };
+}
+
 export function initMapRosterTab(container, ctx = {}) {
   if (!container) return null;
 
@@ -103,6 +667,8 @@ export function initMapRosterTab(container, ctx = {}) {
   let loadedTrackBCraters = [];
   let loadedTrackBUnits = [];
   let loadedTrackBPointLights = [];
+  let loadedTrackBSearchlights = [];
+  let loadedTrackBVplSteps = 0;
   let loadedTrackBTactical = null;
   let loadedTrackBWater = null;
   let loadedTrackBFoliage = null;
@@ -120,17 +686,17 @@ export function initMapRosterTab(container, ctx = {}) {
       <div class="v153-col">
         <section class="v153-card v153-card-stretch">
           <header class="v153-card-head">
-            <span class="v153-card-title">Multi-Biome RTS Map Generator &amp; Validator</span>
+            <span class="v153-card-title" data-i18n="map_card_title">Multi-Biome RTS Map Generator &amp; Validator</span>
             <span class="v153-mono">vsmap/1 · Q22.10</span>
           </header>
 
           <div class="v153-row">
             <label class="v153-field">
-              <span>Map Name</span>
+              <span data-i18n="map_name">Map Name</span>
               <input id="v153-map-name" class="cad-input" type="text" value="skirmish_valley" />
             </label>
             <label class="v153-field">
-              <span>Biome</span>
+              <span data-i18n="map_biome">Biome</span>
               <select id="v153-map-biome" class="cad-select">
                 ${BIOME_OPTIONS.map((b) => `<option value="${b.id}">${esc(b.label)}</option>`).join("")}
               </select>
@@ -139,15 +705,15 @@ export function initMapRosterTab(container, ctx = {}) {
 
           <div class="v153-row v153-row-4">
             <label class="v153-field">
-              <span>Players</span>
+              <span data-i18n="map_players">Players</span>
               <input id="v153-map-players" class="cad-input" type="number" min="2" max="8" step="2" value="2" />
             </label>
             <label class="v153-field">
-              <span>Seed</span>
+              <span data-i18n="map_seed">Seed</span>
               <input id="v153-map-seed" class="cad-input" type="number" min="0" max="999999" value="42" />
             </label>
             <label class="v153-field">
-              <span>Grid Size</span>
+              <span data-i18n="map_grid_size">Grid Size</span>
               <select id="v153-map-grid" class="cad-select">
                 <option value="129" selected>129×129</option>
                 <option value="257">257×257</option>
@@ -155,33 +721,33 @@ export function initMapRosterTab(container, ctx = {}) {
               </select>
             </label>
             <label class="v153-field">
-              <span>Cell Size</span>
+              <span data-i18n="map_cell_size">Cell Size</span>
               <input id="v153-map-cell" class="cad-input" type="number" step="1" min="4" max="32" value="8" />
             </label>
           </div>
 
           <div class="v153-row v153-row-3">
             <label class="v153-field">
-              <span>2D Tileset Mode</span>
+              <span data-i18n="map_2d_mode">2D Tileset Mode</span>
               <select id="v153-map2d-mode" class="cad-select">
                 <option value="wang16" selected>Wang 16</option>
                 <option value="blob47">Blob 47</option>
               </select>
             </label>
             <label class="v153-field">
-              <span>2D Tile Vox (8–32)</span>
+              <span data-i18n="map_2d_tile_vox">2D Tile Vox (8–32)</span>
               <input id="v153-map2d-tile-vox" class="cad-input" type="number" min="8" max="32" step="1" value="16" />
             </label>
             <label class="v153-field">
-              <span>2D Elev (°)</span>
+              <span data-i18n="map_2d_elev">2D Elev (°)</span>
               <input id="v153-map2d-elev" class="cad-input" type="number" min="15" max="90" step="0.01" value="42.8" />
             </label>
           </div>
 
           <div class="v153-actions">
-            <button id="v153-btn-map-gen" class="btn btn-primary btn-sm" type="button">Generate Map</button>
-            <button id="v153-btn-map-val" class="btn btn-teal btn-sm" type="button">Validate Map</button>
-            <button id="v153-btn-map-exp2d" class="btn btn-sm" type="button">Export 2D TileMapLayer</button>
+            <button id="v153-btn-map-gen" class="btn btn-primary btn-sm" type="button" data-i18n="map_btn_generate">Generate Map</button>
+            <button id="v153-btn-map-val" class="btn btn-teal btn-sm" type="button" data-i18n="map_btn_validate">Validate Map</button>
+            <button id="v153-btn-map-exp2d" class="btn btn-sm" type="button" data-i18n="map_btn_exp2d">Export 2D TileMapLayer</button>
           </div>
 
           <div class="v153-mini-lbl" style="border-top: 1px solid var(--border-subtle); padding-top: 8px; margin-top: 2px;">
@@ -190,23 +756,23 @@ export function initMapRosterTab(container, ctx = {}) {
 
           <div class="v153-row v153-row-3">
             <label class="v153-field">
-              <span>Yaw (&deg;)</span>
+              <span data-i18n="tb_yaw">Yaw (&deg;)</span>
               <input id="v153-trackb-yaw" class="cad-input" type="number" min="0" max="360" step="0.5" value="35.0" />
             </label>
             <label class="v153-field">
-              <span>Pitch (&deg;)</span>
+              <span data-i18n="tb_pitch">Pitch (&deg;)</span>
               <input id="v153-trackb-pitch" class="cad-input" type="number" min="15" max="80" step="0.1" value="42.8" />
             </label>
             <label class="v153-field">
-              <span>Pixel Scale (1&ndash;8)</span>
+              <span data-i18n="tb_pixel_scale">Pixel Scale (1&ndash;8)</span>
               <input id="v153-trackb-pixel-scale" class="cad-input" type="number" min="1" max="8" step="0.5" value="2.0" />
             </label>
           </div>
 
           <div class="v153-actions">
-            <button id="v153-btn-map-exp-canvas2d" class="btn btn-teal btn-sm" type="button">Export 2D Live Terrain (Track B)</button>
-            <button id="v153-btn-trackb-dl-state" class="btn btn-sm" type="button">Download vst2d/1 JSON</button>
-            <button id="v153-btn-trackb-load-state" class="btn btn-sm" type="button">Load vst2d/1 JSON</button>
+            <button id="v153-btn-map-exp-canvas2d" class="btn btn-teal btn-sm" type="button" data-i18n="tb_btn_exp_live">Export 2D Live Terrain (Track B)</button>
+            <button id="v153-btn-trackb-dl-state" class="btn btn-sm" type="button" data-i18n="tb_btn_dl_state">Download vst2d/1 JSON</button>
+            <button id="v153-btn-trackb-load-state" class="btn btn-sm" type="button" data-i18n="tb_btn_load_state">Load vst2d/1 JSON</button>
             <input id="v153-trackb-file-input" type="file" accept=".json,application/json" hidden />
           </div>
 
@@ -283,23 +849,24 @@ export function initMapRosterTab(container, ctx = {}) {
       <!-- FULL WIDTH: Interactive Track B Live WebGL2 Canvas Editor -->
       <section class="v153-card v153-span-full" id="v153-trackb-editor-card">
         <header class="v153-card-head">
-          <span class="v153-card-title">Interactive Track B Live WebGL2 Canvas</span>
+          <span class="v153-card-title" data-i18n="tb_card_title">Interactive Track B Live WebGL2 Canvas</span>
           <span class="v153-mono" id="v153-trackb-readout">No map loaded · yaw=35.0° pitch=42.8° scale=2.0×</span>
         </header>
 
         <div class="v153-actions" style="flex-wrap:wrap;gap:6px;align-items:center;">
-          <button id="v153-trackb-load-map-btn" class="btn btn-teal btn-sm" type="button">Load Map into WebGL2</button>
+          <button id="v153-trackb-load-map-btn" class="btn btn-teal btn-sm" type="button" data-i18n="tb_btn_load_map">Load Map into WebGL2</button>
           <span class="v153-mono" style="opacity:0.55;">|</span>
           <div class="seg-group" id="v153-trackb-tools" role="group" aria-label="Track B Editor Tool">
-            <button class="seg-btn active" type="button" data-tb-tool="orbit">Orbit</button>
-            <button class="seg-btn" type="button" data-tb-tool="raise">Raise</button>
-            <button class="seg-btn" type="button" data-tb-tool="lower">Lower</button>
-            <button class="seg-btn" type="button" data-tb-tool="smooth">Smooth</button>
-            <button class="seg-btn" type="button" data-tb-tool="flatten">Flatten</button>
-            <button class="seg-btn" type="button" data-tb-tool="road">Paint Road</button>
-            <button class="seg-btn" type="button" data-tb-tool="crater">Crater</button>
-            <button class="seg-btn" type="button" data-tb-tool="prop">Place Prop</button>
-            <button class="seg-btn" type="button" data-tb-tool="light">Place Light</button>
+            <button class="seg-btn active" type="button" data-tb-tool="orbit" data-i18n="tb_tool_orbit">Orbit</button>
+            <button class="seg-btn" type="button" data-tb-tool="raise" data-i18n="tb_tool_raise">Raise</button>
+            <button class="seg-btn" type="button" data-tb-tool="lower" data-i18n="tb_tool_lower">Lower</button>
+            <button class="seg-btn" type="button" data-tb-tool="smooth" data-i18n="tb_tool_smooth">Smooth</button>
+            <button class="seg-btn" type="button" data-tb-tool="flatten" data-i18n="tb_tool_flatten">Flatten</button>
+            <button class="seg-btn" type="button" data-tb-tool="road" data-i18n="tb_tool_road">Paint Road</button>
+            <button class="seg-btn" type="button" data-tb-tool="crater" data-i18n="tb_tool_crater">Crater</button>
+            <button class="seg-btn" type="button" data-tb-tool="prop" data-i18n="tb_tool_prop">Place Prop</button>
+            <button class="seg-btn" type="button" data-tb-tool="light" data-i18n="tb_tool_light">Place Light</button>
+            <button class="seg-btn" type="button" data-tb-tool="searchlight" data-i18n="tact_tool_searchlight">Searchlight</button>
           </div>
         </div>
 
@@ -374,6 +941,41 @@ export function initMapRosterTab(container, ctx = {}) {
           </label>
         </div>
 
+        <div class="v153-row" id="v153-trackb-tactical-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
+          <span class="v153-mini-lbl" style="align-self:center;margin:0;" data-i18n="tact_lab_title">Tactical Lab (v1.7.0)</span>
+          <button id="v153-tb-sl-add" class="btn btn-sm" type="button" data-i18n="tact_sl_add">+ Searchlight</button>
+          <label class="v153-field" style="width:92px;">
+            <span data-i18n="tact_sl_slot">Slot</span>
+            <select id="v153-tb-sl-sel" class="cad-select" disabled>
+              <option value="-1">None</option>
+            </select>
+          </label>
+          <label class="v153-field" style="width:104px;">
+            <span data-i18n="tact_sl_mode">Mode</span>
+            <select id="v153-tb-sl-mode" class="cad-select" disabled>
+              ${SEARCHLIGHT_MODES.map((m) => `<option value="${m}">${esc(m)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="v153-field" style="width:92px;">
+            <span data-i18n="tact_sl_cone">Cone Half (&deg;)</span>
+            <input id="v153-tb-sl-cone" class="cad-input" type="number" min="2" max="77" step="1" value="20" disabled />
+          </label>
+          <label class="v153-field" style="width:92px;">
+            <span data-i18n="tact_sl_range">Range (vox)</span>
+            <input id="v153-tb-sl-range" class="cad-input" type="number" min="8" max="512" step="4" value="160" disabled />
+          </label>
+          <button id="v153-tb-sl-del" class="btn btn-sm" type="button" disabled data-i18n="tact_sl_remove">Remove</button>
+          <span class="v153-mono" style="opacity:0.45;align-self:center;">|</span>
+          <label class="v153-field" style="width:94px;">
+            <span data-i18n="tact_vpl_steps">VPL Steps</span>
+            <select id="v153-tb-vpl-steps" class="cad-select">
+              ${VPL_LIGHT_STEP_OPTIONS.map((v) => `<option value="${v}">${v === 0 ? "0 (Off)" : v}</option>`).join("")}
+            </select>
+          </label>
+          <button id="v153-tb-test-sonic" class="btn btn-teal btn-sm" type="button" data-i18n="tact_test_sonic">Test WAVE_SONIC</button>
+          <button id="v153-tb-test-laser" class="btn btn-sm" type="button" data-i18n="tact_test_laser">Test WAVE_LASER</button>
+        </div>
+
         <div id="v153-trackb-gl-wrap" style="width:100%;height:380px;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:#0e1116;overflow:hidden;"></div>
         <div class="v153-mono" style="font-size:10.5px;color:var(--ink-muted);">
           Drag: Orbit / Sculpt &middot; Right-Drag: Orbit &middot; Middle / Shift+Drag: Pan &middot; Wheel: Scale (1&ndash;8&times;) &middot; Alt+Click: Delete Prop/Light
@@ -415,6 +1017,27 @@ export function initMapRosterTab(container, ctx = {}) {
         </div>
 
         <div id="v153-sim-result" class="v153-result-box" hidden></div>
+
+        <div class="v153-mini-lbl" style="border-top: 1px solid var(--border-subtle); padding-top: 8px; margin-top: 6px;" data-i18n="for_title">
+          Lockstep Forensics &middot; Client-Side Trace Diff Viewer (vssyncforensics/1)
+        </div>
+
+        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;">
+          <label class="v153-field v153-field-grow">
+            <span data-i18n="for_trace_a">Trace A (.json)</span>
+            <input id="v153-for-file-a" class="cad-input" type="file" accept=".json,application/json" />
+          </label>
+          <label class="v153-field v153-field-grow">
+            <span data-i18n="for_trace_b">Trace B (.json)</span>
+            <input id="v153-for-file-b" class="cad-input" type="file" accept=".json,application/json" />
+          </label>
+          <div class="v153-actions" style="margin:0;">
+            <button id="v153-btn-for-diff" class="btn btn-primary btn-sm" type="button" data-i18n="for_btn_compare">Compare Traces</button>
+            <button id="v153-btn-for-sample" class="btn btn-teal btn-sm" type="button" data-i18n="for_btn_sample">Load Sample Desync</button>
+          </div>
+        </div>
+
+        <div id="v153-for-result" class="v153-result-box" hidden></div>
       </section>
     </div>
   `;
@@ -630,23 +1253,112 @@ export function initMapRosterTab(container, ctx = {}) {
   const btnTrackBRedo = container.querySelector("#v153-trackb-redo");
   const btnTrackBDelSel = container.querySelector("#v153-trackb-del-sel");
   const btnTrackBExportSculpted = container.querySelector("#v153-trackb-export-sculpted");
+  const btnSlAdd = container.querySelector("#v153-tb-sl-add");
+  const selSlSlot = container.querySelector("#v153-tb-sl-sel");
+  const selSlMode = container.querySelector("#v153-tb-sl-mode");
+  const inpSlCone = container.querySelector("#v153-tb-sl-cone");
+  const inpSlRange = container.querySelector("#v153-tb-sl-range");
+  const btnSlDel = container.querySelector("#v153-tb-sl-del");
+  const selVplSteps = container.querySelector("#v153-tb-vpl-steps");
+  const btnTestSonic = container.querySelector("#v153-tb-test-sonic");
+  const btnTestLaser = container.querySelector("#v153-tb-test-laser");
+
+  const i18nFallbacks = new Map();
+  container.querySelectorAll("[data-i18n]").forEach((el) => {
+    i18nFallbacks.set(el, el.textContent);
+  });
+  function applyTabI18n() {
+    if (typeof applyI18nToContainer === "function") {
+      try {
+        applyI18nToContainer(container);
+      } catch (_) {
+        // Ignore if shared helper is unavailable in standalone checks
+      }
+    }
+    container.querySelectorAll("[data-i18n]").forEach((el) => {
+      const key = el.getAttribute("data-i18n");
+      el.textContent = tr(key, i18nFallbacks.get(el) || key);
+    });
+  }
+  const onLangChange = () => {
+    applyTabI18n();
+    updateTrackBReadout();
+  };
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("voxelstack:langchange", onLangChange);
+  }
+  applyTabI18n();
 
   function isFiniteNum(v) {
     return typeof v === "number" && Number.isFinite(v);
   }
 
+  function cloneTrackBSearchlights(list) {
+    return list.map((s) => ({
+      ...s,
+      origin_vox: [...s.origin_vox],
+      target_xy: [...s.target_xy],
+      color: [...s.color]
+    }));
+  }
+
+  function syncTacticalControls() {
+    const list = editor ? editor.state.searchlights : loadedTrackBSearchlights;
+    const selIdx = editor ? editor.state.selectedSearchlightIndex : (list.length > 0 ? 0 : -1);
+    if (selSlSlot) {
+      if (list.length === 0) {
+        selSlSlot.innerHTML = `<option value="-1">None</option>`;
+        selSlSlot.disabled = true;
+      } else {
+        selSlSlot.innerHTML = list
+          .map((s, i) => `<option value="${i}"${i === selIdx ? " selected" : ""}>SL${i + 1}: ${esc(s.id)}</option>`)
+          .join("");
+        selSlSlot.disabled = false;
+      }
+    }
+    const activeSl = selIdx >= 0 && selIdx < list.length ? list[selIdx] : null;
+    if (selSlMode) {
+      selSlMode.disabled = !activeSl;
+      if (activeSl) selSlMode.value = SEARCHLIGHT_MODES[activeSl.behavior_mode] || "STATIC";
+    }
+    if (inpSlCone) {
+      inpSlCone.disabled = !activeSl;
+      if (activeSl) inpSlCone.value = String(Math.round((activeSl.cone_rad * 180) / Math.PI));
+    }
+    if (inpSlRange) {
+      inpSlRange.disabled = !activeSl;
+      if (activeSl) inpSlRange.value = String(Math.round(activeSl.range_vox));
+    }
+    if (btnSlDel) btnSlDel.disabled = !activeSl;
+    if (btnSlAdd) btnSlAdd.disabled = list.length >= MAX_SEARCHLIGHTS;
+    if (selVplSteps) {
+      const curVpl = editor ? editor.state.vplLightSteps : loadedTrackBVplSteps;
+      const valStr = String(curVpl);
+      if (!Array.from(selVplSteps.options).some((o) => o.value === valStr)) {
+        const opt = document.createElement("option");
+        opt.value = valStr;
+        opt.textContent = valStr;
+        selVplSteps.appendChild(opt);
+      }
+      selVplSteps.value = valStr;
+    }
+  }
+
   function updateTrackBReadout() {
     if (!trackBReadout) return;
     if (!editor || !editor.hasLoadedMap()) {
+      const ps = Number(trackBScaleInput.value) || 2.0;
       trackBReadout.textContent = `No map loaded · yaw=${fmtNum(trackBYawInput.value, 1)}° pitch=${fmtNum(trackBPitchInput.value, 1)}° scale=${fmtNum(trackBScaleInput.value, 1)}×`;
       if (btnTrackBUndo) { btnTrackBUndo.disabled = true; btnTrackBUndo.textContent = "Undo (0)"; }
       if (btnTrackBRedo) { btnTrackBRedo.disabled = true; btnTrackBRedo.textContent = "Redo (0)"; }
+      emitTelemetry({ source: "track_b", drawCalls: 0, vramBytes: 0, vramCapBytes: 262144, pixelScale: ps });
       return;
     }
     const st = editor.state;
-    const vramKb = (st.getVramStats().totalBytes / 1024).toFixed(1);
+    const vramBytes = st.getVramStats().totalBytes;
+    const vramKb = (vramBytes / 1024).toFixed(1);
     const dirtyTag = st.sculptDirty ? " · sculpted" : "";
-    trackBReadout.textContent = `${st.biome} ${st.gw}×${st.gd} · yaw=${fmtNum(st.yawDeg, 1)}° pitch=${fmtNum(st.pitchDeg, 1)}° scale=${fmtNum(st.pixelScale, 1)}× · props=${st.props.length} lights=${st.pointLights.length} · ${vramKb} KB${dirtyTag}`;
+    trackBReadout.textContent = `${st.biome} ${st.gw}×${st.gd} · yaw=${fmtNum(st.yawDeg, 1)}° pitch=${fmtNum(st.pitchDeg, 1)}° scale=${fmtNum(st.pixelScale, 1)}× · props=${st.props.length} lights=${st.pointLights.length} sl=${st.searchlights.length} vpl=${st.vplLightSteps} · ${vramKb} KB${dirtyTag}`;
     if (btnTrackBUndo) {
       btnTrackBUndo.disabled = st.undoStack.length === 0;
       btnTrackBUndo.textContent = `Undo (${st.undoStack.length})`;
@@ -655,6 +1367,7 @@ export function initMapRosterTab(container, ctx = {}) {
       btnTrackBRedo.disabled = st.redoStack.length === 0;
       btnTrackBRedo.textContent = `Redo (${st.redoStack.length})`;
     }
+    emitTelemetry({ source: "track_b", drawCalls: 1, vramBytes, vramCapBytes: 262144, pixelScale: st.pixelScale });
   }
 
   function syncEditorControlsFromState() {
@@ -672,6 +1385,7 @@ export function initMapRosterTab(container, ctx = {}) {
     if (trackBWaterWipe) trackBWaterWipe.value = String(Math.round(st.waterWipeX * 100));
     syncFoliageControlsFromDict(st.getFoliageStateDict());
     if (trackBRotorDemo) trackBRotorDemo.checked = Boolean(st.rotorDemoEnabled);
+    syncTacticalControls();
     updateTrackBReadout();
   }
 
@@ -765,6 +1479,8 @@ export function initMapRosterTab(container, ctx = {}) {
     const st = editor.state;
     loadedTrackBUnits = cloneTrackBUnits(st.props);
     loadedTrackBPointLights = st.pointLights.map((l) => ({ ...l, pos_vs: [...l.pos_vs], color: [...l.color] }));
+    loadedTrackBSearchlights = cloneTrackBSearchlights(st.searchlights);
+    loadedTrackBVplSteps = st.vplLightSteps;
     const rings = st.rings.map((r) => ({ ...r, pos_xy: [...r.pos_xy], color: [...r.color] }));
     loadedTrackBTactical = (st.fowEnabled || rings.length > 0)
       ? { fow_enabled: Boolean(st.fowEnabled), rings }
@@ -776,6 +1492,8 @@ export function initMapRosterTab(container, ctx = {}) {
     loadedTrackBCraters = [];
     loadedTrackBUnits = [];
     loadedTrackBPointLights = [];
+    loadedTrackBSearchlights = [];
+    loadedTrackBVplSteps = 0;
     loadedTrackBTactical = null;
     loadedTrackBWater = null;
     loadedTrackBFoliage = null;
@@ -788,10 +1506,14 @@ export function initMapRosterTab(container, ctx = {}) {
     if (editor) {
       editor.state.resetWaterDefaults();
       editor.state.resetFoliageDefaults();
+      editor.state.clearSearchlights();
+      editor.state.clearTacticalWaves();
+      editor.state.setVplLightSteps(0);
       editor.state.waterWipeX = 0.0;
       editor.setDemoWakeEnabled(false);
       editor.setRotorDemoEnabled(false);
     }
+    syncTacticalControls();
     updateTrackBReadout();
   }
 
@@ -829,8 +1551,9 @@ export function initMapRosterTab(container, ctx = {}) {
       updateTrackBReadout();
     },
     onStateChange(kind) {
-      if (kind === "props_changed" || kind === "lights_changed" || kind === "undo" || kind === "redo") {
+      if (kind === "props_changed" || kind === "lights_changed" || kind === "searchlights_changed" || kind === "undo" || kind === "redo") {
         syncEntitiesFromEditor();
+        syncTacticalControls();
       }
       updateTrackBReadout();
     },
@@ -988,8 +1711,111 @@ export function initMapRosterTab(container, ctx = {}) {
       syncEntitiesFromEditor();
       editor.requestRender();
       updateTrackBReadout();
+    } else if (st.selectedSearchlightIndex >= 0 && st.selectedSearchlightIndex < st.searchlights.length) {
+      st.pushUndo();
+      st.removeSearchlight(st.selectedSearchlightIndex);
+      syncEntitiesFromEditor();
+      syncTacticalControls();
+      editor.requestRender();
+      updateTrackBReadout();
     } else {
-      notify("Select a prop or light first (or Alt+Click one).", "warn");
+      notify("Select a prop, light, or searchlight first (or Alt+Click one).", "warn");
+    }
+  });
+
+  // Tactical Lab (v1.7.0) controls: Searchlights, VPL Steps, WAVE_SONIC & WAVE_LASER
+  btnSlAdd?.addEventListener("click", () => {
+    if (!editor) return;
+    if (editor.hasLoadedMap()) editor.state.pushUndo();
+    const res = editor.state.addSearchlight({});
+    if (!res.ok) {
+      notify(res.error, "warn");
+      return;
+    }
+    loadedTrackBSearchlights = cloneTrackBSearchlights(editor.state.searchlights);
+    syncTacticalControls();
+    editor.requestRender();
+    updateTrackBReadout();
+  });
+
+  selSlSlot?.addEventListener("change", () => {
+    if (!editor) return;
+    const idx = Number(selSlSlot.value);
+    editor.state.selectedSearchlightIndex = Number.isInteger(idx) ? idx : -1;
+    syncTacticalControls();
+    editor.requestRender();
+  });
+
+  function updateSelectedSearchlightPatch(patch) {
+    if (!editor) return;
+    const idx = editor.state.selectedSearchlightIndex;
+    if (idx < 0 || idx >= editor.state.searchlights.length) return;
+    const res = editor.state.updateSearchlight(idx, patch);
+    if (!res.ok) {
+      notify(res.error, "warn");
+      return;
+    }
+    loadedTrackBSearchlights = cloneTrackBSearchlights(editor.state.searchlights);
+    editor.requestRender();
+    updateTrackBReadout();
+  }
+
+  selSlMode?.addEventListener("change", () => {
+    const modeIdx = SEARCHLIGHT_MODES.indexOf(selSlMode.value);
+    if (modeIdx >= 0) updateSelectedSearchlightPatch({ behavior_mode: modeIdx });
+  });
+  inpSlCone?.addEventListener("change", () => {
+    const deg = Number(inpSlCone.value);
+    if (!Number.isFinite(deg)) return;
+    const coneRad = Math.max(0.02, Math.min(1.35, (deg * Math.PI) / 180.0));
+    updateSelectedSearchlightPatch({ cone_rad: Number(coneRad.toFixed(4)) });
+  });
+  inpSlRange?.addEventListener("change", () => {
+    const rng = Number(inpSlRange.value);
+    if (!Number.isFinite(rng)) return;
+    updateSelectedSearchlightPatch({ range_vox: Math.max(8, Math.min(512, rng)) });
+  });
+  btnSlDel?.addEventListener("click", () => {
+    if (!editor) return;
+    const idx = editor.state.selectedSearchlightIndex;
+    if (idx < 0 || idx >= editor.state.searchlights.length) return;
+    if (editor.hasLoadedMap()) editor.state.pushUndo();
+    editor.state.removeSearchlight(idx);
+    loadedTrackBSearchlights = cloneTrackBSearchlights(editor.state.searchlights);
+    syncTacticalControls();
+    editor.requestRender();
+    updateTrackBReadout();
+  });
+  selVplSteps?.addEventListener("change", () => {
+    if (!editor) return;
+    const steps = Number(selVplSteps.value);
+    if (!Number.isInteger(steps)) return;
+    loadedTrackBVplSteps = editor.state.setVplLightSteps(steps);
+    editor.requestRender();
+    updateTrackBReadout();
+  });
+  btnTestSonic?.addEventListener("click", () => {
+    if (!editor || !editor.hasLoadedMap()) {
+      notify("Load a map into the live WebGL2 canvas first.", "warn");
+      return;
+    }
+    const st = editor.state;
+    const wid = st.triggerSonicWave([st.centerX - 40, st.centerY], [1, 0]);
+    if (wid) {
+      editor.requestRender();
+      notify(`Triggered ${wid}.`, "info");
+    }
+  });
+  btnTestLaser?.addEventListener("click", () => {
+    if (!editor || !editor.hasLoadedMap()) {
+      notify("Load a map into the live WebGL2 canvas first.", "warn");
+      return;
+    }
+    const st = editor.state;
+    const wid = st.triggerLaserBeam([st.centerX - 60, st.centerY - 25], [st.centerX + 60, st.centerY + 25]);
+    if (wid) {
+      editor.requestRender();
+      notify(`Triggered ${wid}.`, "info");
     }
   });
 
@@ -1057,10 +1883,16 @@ export function initMapRosterTab(container, ctx = {}) {
     const rawBiome = hasEditorMap
       ? editor.state.biome
       : (typeof base.biome === "string" && base.biome ? base.biome : undefined);
+    const baseLighting = base.lighting && typeof base.lighting === "object" ? { ...base.lighting } : {};
+    if (loadedTrackBVplSteps > 0) {
+      baseLighting.vpl_light_steps = loadedTrackBVplSteps;
+    } else {
+      delete baseLighting.vpl_light_steps;
+    }
     const state = {
       ...(rawBiome ? { biome: normalizeTrackBBiome(rawBiome) } : {}),
       ...(base.voxel && typeof base.voxel === "object" ? { voxel: { ...base.voxel } } : {}),
-      ...(base.lighting && typeof base.lighting === "object" ? { lighting: { ...base.lighting } } : {}),
+      ...(Object.keys(baseLighting).length > 0 ? { lighting: baseLighting } : {}),
       ...(base.occlusion && typeof base.occlusion === "object" ? { occlusion: { ...base.occlusion } } : {}),
       camera: {
         ...(base.camera && typeof base.camera === "object" ? { ...base.camera } : {}),
@@ -1081,6 +1913,10 @@ export function initMapRosterTab(container, ctx = {}) {
     const plCheck = validatePointLights(loadedTrackBPointLights);
     if (plCheck.ok && plCheck.value.length > 0) {
       state.point_lights = plCheck.value;
+    }
+    const slCheck = validateSearchlights(loadedTrackBSearchlights);
+    if (slCheck.ok && slCheck.value.length > 0) {
+      state.searchlights = slCheck.value;
     }
     const tacCheck = validateTactical(loadedTrackBTactical);
     if (tacCheck.ok && tacCheck.value) {
@@ -1152,6 +1988,18 @@ export function initMapRosterTab(container, ctx = {}) {
         }
         const plCheck = validatePointLights(res.state_json.point_lights);
         if (plCheck.ok) loadedTrackBPointLights = plCheck.value;
+        const slCheck = validateSearchlights(res.state_json.searchlights);
+        if (slCheck.ok) {
+          loadedTrackBSearchlights = slCheck.value;
+          if (slCheck.value.length > 0) editor?.state.setSearchlights(slCheck.value);
+          else editor?.state.clearSearchlights();
+        }
+        const vplChk = validateVplLightSteps(res.state_json.lighting?.vpl_light_steps);
+        if (vplChk.ok) {
+          loadedTrackBVplSteps = vplChk.value;
+          editor?.state.setVplLightSteps(vplChk.value);
+        }
+        syncTacticalControls();
         const tacCheck = validateTactical(res.state_json.tactical);
         if (tacCheck.ok) loadedTrackBTactical = tacCheck.value;
         if (res.state_json.water !== undefined && res.state_json.water !== null) {
@@ -1358,6 +2206,24 @@ export function initMapRosterTab(container, ctx = {}) {
       notify(`Invalid vst2d/1 point_lights: ${plCheck.error}`, "error");
       return;
     }
+    const slCheck = validateSearchlights(parsed.searchlights);
+    if (!slCheck.ok) {
+      notify(`Invalid vst2d/1 searchlights: ${slCheck.error}`, "error");
+      return;
+    }
+    let nextVplSteps = 0;
+    if (parsed.lighting !== undefined && parsed.lighting !== null) {
+      if (typeof parsed.lighting !== "object" || Array.isArray(parsed.lighting)) {
+        notify("Invalid vst2d/1 lighting object.", "error");
+        return;
+      }
+      const vplChk = validateVplLightSteps(parsed.lighting.vpl_light_steps);
+      if (!vplChk.ok) {
+        notify(`Invalid vst2d/1 ${vplChk.error}`, "error");
+        return;
+      }
+      nextVplSteps = vplChk.value;
+    }
     const tacCheck = validateTactical(parsed.tactical);
     if (!tacCheck.ok) {
       notify(`Invalid vst2d/1 tactical: ${tacCheck.error}`, "error");
@@ -1390,6 +2256,8 @@ export function initMapRosterTab(container, ctx = {}) {
     loadedTrackBCraters = nextCraters;
     loadedTrackBUnits = nextUnits;
     loadedTrackBPointLights = plCheck.value;
+    loadedTrackBSearchlights = slCheck.value;
+    loadedTrackBVplSteps = nextVplSteps;
     loadedTrackBTactical = tacCheck.value;
     loadedTrackBWater = nextWater;
     loadedTrackBFoliage = nextFoliage;
@@ -1408,6 +2276,10 @@ export function initMapRosterTab(container, ctx = {}) {
         rings: loadedTrackBTactical?.rings || [],
         fowEnabled: Boolean(loadedTrackBTactical?.fow_enabled)
       });
+      if (loadedTrackBSearchlights.length > 0) editor.state.setSearchlights(loadedTrackBSearchlights);
+      else editor.state.clearSearchlights();
+      editor.state.setVplLightSteps(loadedTrackBVplSteps);
+      editor.state.clearTacticalWaves();
       if (nextWater) editor.state.applyWaterStateDict(nextWater);
       else editor.state.resetWaterDefaults();
       if (nextFoliage) editor.state.applyFoliageStateDict(nextFoliage);
@@ -1417,6 +2289,9 @@ export function initMapRosterTab(container, ctx = {}) {
       syncEditorControlsFromState();
     } else {
       if (editor) {
+        if (loadedTrackBSearchlights.length > 0) editor.state.setSearchlights(loadedTrackBSearchlights);
+        else editor.state.clearSearchlights();
+        editor.state.setVplLightSteps(loadedTrackBVplSteps);
         if (nextWater) editor.state.applyWaterStateDict(nextWater);
         else editor.state.resetWaterDefaults();
         if (nextFoliage) editor.state.applyFoliageStateDict(nextFoliage);
@@ -1427,6 +2302,7 @@ export function initMapRosterTab(container, ctx = {}) {
       }
       syncWaterControlsFromDict(nextWater || DEFAULT_WATER_STATE);
       syncFoliageControlsFromDict(nextFoliage || DEFAULT_FOLIAGE_STATE);
+      syncTacticalControls();
     }
 
     mapCanvas2dBox.hidden = false;
@@ -1452,6 +2328,9 @@ export function initMapRosterTab(container, ctx = {}) {
     else if (s > effCap * 0.75) barEl.classList.add("is-warn");
     else barEl.classList.add("is-ok");
     textEl.textContent = `${s} steady / ${effCap} SB (LRU peak ${p})`;
+    if (barEl && barEl.id === "v153-sb-shd-bar") {
+      emitTelemetry({ source: "roster", shadowSB: s, shadowCapSB: effCap });
+    }
   }
 
   // Build Roster
@@ -1637,6 +2516,126 @@ export function initMapRosterTab(container, ctx = {}) {
     }
   });
 
+  // Client-Side Lockstep Forensics Trace Diff Viewer
+  const forFileA = container.querySelector("#v153-for-file-a");
+  const forFileB = container.querySelector("#v153-for-file-b");
+  const btnForDiff = container.querySelector("#v153-btn-for-diff");
+  const btnForSample = container.querySelector("#v153-btn-for-sample");
+  const forResultBox = container.querySelector("#v153-for-result");
+  const MAX_TRACE_BYTES = 8 * 1024 * 1024;
+
+  function fmtDiffVal(val) {
+    if (val === undefined) return "(missing)";
+    if (val === null) return "null";
+    if (typeof val === "object") return JSON.stringify(val);
+    return String(val);
+  }
+
+  function renderForensicsDiff(diff, labelA = "Trace A", labelB = "Trace B") {
+    if (!forResultBox || !diff) return;
+    forResultBox.hidden = false;
+    const isOk = !diff.diverged;
+    const statusText = isOk
+      ? "IDENTICAL"
+      : diff.status === "no_overlapping_ticks"
+        ? "NO OVERLAPPING TICKS"
+        : diff.status === "diverged_before_window"
+          ? "DIVERGED BEFORE WINDOW"
+          : "DESYNC";
+    const subs = Array.isArray(diff.divergent_subsystems) ? diff.divergent_subsystems : [];
+    const fieldDiffs = Array.isArray(diff.field_diffs) ? diff.field_diffs : [];
+    const tickInfo = diff.first_divergent_tick >= 0 ? `tick=${diff.first_divergent_tick}` : "tick=--";
+    const hashInfo = diff.diverged && diff.total_hash_a
+      ? ` · A=${diff.total_hash_a} vs B=${diff.total_hash_b}`
+      : "";
+    const entityInfo = diff.entity_kind
+      ? `${diff.entity_kind}${diff.entity_id ? `:${diff.entity_id}` : ""}`
+      : "--";
+
+    forResultBox.innerHTML = `
+      <div class="v153-res-row">
+        ${badgeHtml(isOk, statusText, statusText)}
+        <span class="v153-mono">${esc(tickInfo)}${esc(hashInfo)}</span>
+        <span class="v153-mono" style="opacity:0.7;">${esc(labelA)} vs ${esc(labelB)}</span>
+      </div>
+      ${
+        diff.diverged
+          ? `<div class="v153-res-row" style="flex-wrap:wrap;gap:6px;margin-top:4px;">
+              <span class="v153-mono">Subsystems:</span>
+              ${
+                subs.length
+                  ? subs.map((s) => `<span class="v153-badge ${s === diff.first_subsystem ? "v153-badge-warn" : "v153-badge-info"}">${esc(s)}</span>`).join("")
+                  : `<span class="v153-badge v153-badge-info">${esc(diff.first_subsystem || "none")}</span>`
+              }
+              <span class="v153-mono" style="margin-inline-start:8px;">Entity: <strong>${esc(entityInfo)}</strong></span>
+            </div>`
+          : `<div class="v153-empty-hint">0 divergent ticks (${esc(diff.reason || "exact match")}).</div>`
+      }
+      ${
+        fieldDiffs.length
+          ? `<table class="v153-table">
+              <thead><tr><th>Field</th><th>Trace A</th><th>Trace B</th></tr></thead>
+              <tbody>
+                ${fieldDiffs
+                  .map(
+                    (fd) => `<tr>
+                      <td class="v153-mono">${esc(fd.field)}</td>
+                      <td class="v153-mono">${esc(fmtDiffVal(fd.value_a))}</td>
+                      <td class="v153-mono">${esc(fmtDiffVal(fd.value_b))}</td>
+                    </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>`
+          : ""
+      }
+    `;
+  }
+
+  async function parseTraceFile(file, label) {
+    if (!file) throw new Error(`${label} is required.`);
+    if (file.size > MAX_TRACE_BYTES) throw new Error(`${label} exceeds 8 MB limit.`);
+    const parsed = JSON.parse(await file.text());
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${label} root must be a JSON object.`);
+    }
+    return parsed;
+  }
+
+  btnForDiff?.addEventListener("click", async () => {
+    const fileA = forFileA?.files?.[0];
+    const fileB = forFileB?.files?.[0];
+    if (!fileA || !fileB) {
+      notify("Select both Trace A and Trace B JSON files (or click Load Sample Desync).", "warn");
+      return;
+    }
+    btnForDiff.disabled = true;
+    try {
+      const [traceA, traceB] = await Promise.all([
+        parseTraceFile(fileA, "Trace A"),
+        parseTraceFile(fileB, "Trace B")
+      ]);
+      const diff = diffLockstepTraces(traceA, traceB);
+      renderForensicsDiff(diff, fileA.name, fileB.name);
+      notify(diff.diverged ? `Desync found (${diff.status}).` : "Traces are identical.", diff.diverged ? "warn" : "info");
+    } catch (err) {
+      if (forResultBox) {
+        forResultBox.hidden = false;
+        forResultBox.innerHTML = `<div class="v153-msg-err">Forensics diff failed: ${esc(err.message)}</div>`;
+      }
+      notify(`Forensics diff failed: ${err.message}`, "error");
+    } finally {
+      btnForDiff.disabled = false;
+    }
+  });
+
+  btnForSample?.addEventListener("click", () => {
+    const { traceA, traceB } = buildSampleDesyncTraces();
+    const diff = diffLockstepTraces(traceA, traceB);
+    renderForensicsDiff(diff, "sample_a.json", "sample_b.json");
+    notify("Loaded sample desync diff (tick 121, unit:42).", "info");
+  });
+
   return {
     setActive(flag) {
       const active = Boolean(flag);
@@ -1647,6 +2646,9 @@ export function initMapRosterTab(container, ctx = {}) {
       }
     },
     dispose() {
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("voxelstack:langchange", onLangChange);
+      }
       editor?.dispose();
       editor = null;
     }
