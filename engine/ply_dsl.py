@@ -1453,6 +1453,8 @@ def compile_ply_spec(
     *,
     drop_floating: bool = False,
     strict: bool = True,
+    weld_gaps: int = 0,
+    weld_max_cells: int = 12,
 ) -> dict[str, Any]:
     """Compile a `vsply/1` specification into the same internal bundle format as `csg_voxel.compile_csg_spec()`."""
     val = ply_validate(spec)
@@ -1492,6 +1494,7 @@ def compile_ply_spec(
     root_legend = spec.get("legend")
 
     compiled: list[CompiledCsgPart] = []
+    weld_reports: dict[str, Any] = {}
     pins_by_part: dict[str, dict[str, list[float]]] = {}
     for pid in ordered_ids:
         ps = by_id[pid]
@@ -1507,9 +1510,35 @@ def compile_ply_spec(
             parent_idx=pidx,
             parent_pins=(pins_by_part.get(par_s) if par_s else None),
             ground_to_z0=ground_root,
-            drop_floating=drop_floating,
+            drop_floating=(False if int(weld_gaps) in (1, 2) else drop_floating),
             diagnostics=diagnostics,
         )
+        if cp.occ.any() and int(weld_gaps) in (1, 2):
+            from .csg_voxel import weld_voxel_gaps
+
+            wres = weld_voxel_gaps(
+                cp.occ,
+                cp.rgb,
+                max_gap=int(weld_gaps),
+                max_cells=int(weld_max_cells),
+                tag_ids=cp.color_tag_ids,
+                material_ids=cp.material_ids,
+            )
+            cp.occ = wres["occ"]
+            cp.rgb = wres["rgb"]
+            if wres["tag_ids"] is not None:
+                cp.color_tag_ids = wres["tag_ids"]
+            if wres["material_ids"] is not None:
+                cp.material_ids = wres["material_ids"]
+            cp.floating_components = int(wres["remaining_islands"])
+            weld_reports[pid] = {
+                "components_before": wres["components_before"],
+                "components_after": wres["components_after"],
+                "welded_islands": wres["welded_islands"],
+                "remaining_islands": wres["remaining_islands"],
+                "bridged_coords": wres["bridged_coords"],
+                "detached_origins": wres["detached_origins"],
+            }
         compiled.append(cp)
         pins_by_part[pid] = own_pins
 
@@ -1570,6 +1599,7 @@ def compile_ply_spec(
         "clips": [],
         "socket_deltas": [],
         "attach_deltas": [],
+        "weld_reports": weld_reports,
     }
 
 
@@ -1584,9 +1614,17 @@ def build_vsvox_from_ply(
     has_true_underside: bool = True,
     drop_floating: bool = False,
     strict: bool = True,
+    weld_gaps: int = 0,
+    weld_max_cells: int = 12,
 ) -> dict[str, Any]:
     """Validate, compile, and encode a `vsply/1` spec into `.vsvox` bytes (and optionally write files)."""
-    bundle = compile_ply_spec(spec, drop_floating=drop_floating, strict=strict)
+    bundle = compile_ply_spec(
+        spec,
+        drop_floating=drop_floating,
+        strict=strict,
+        weld_gaps=weld_gaps,
+        weld_max_cells=weld_max_cells,
+    )
     if asset_id:
         bundle["asset_id"] = str(asset_id)
     aid = str(bundle["asset_id"])

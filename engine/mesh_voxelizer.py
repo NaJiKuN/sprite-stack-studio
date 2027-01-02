@@ -2199,3 +2199,530 @@ def synthesize_orthographic_view_bundle(
         had_bg=False,
         raw_bboxes=[(0, 0, W, D), (0, 0, D, H), (0, 0, W, H), (0, 0, W, H)],
     )
+
+
+# ---------------------------------------------------------------------------
+# v1.7.2-s2 Skinned glTF 2.0 Animation Sampler (Pure Python + NumPy, Zero Deps)
+# Clean-Room MIT Attribution: glTF 2.0 skinned animation sampling + LBS 4/8 weights
+# + morph targets cleanly inspired by `linyshdhhcb/PixelForge` (`v0.3.6`, MIT).
+# ---------------------------------------------------------------------------
+
+
+def _quat_slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
+    """Shortest-arc unit quaternion spherical linear interpolation (`[x, y, z, w]`)."""
+    a = np.asarray(q0, dtype=np.float64)
+    b = np.asarray(q1, dtype=np.float64)
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    a = (a / na) if na > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    b = (b / nb) if nb > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    dot = float(np.dot(a, b))
+    if dot < 0.0:
+        b = -b
+        dot = -dot
+    if dot > 0.9995:
+        out = a + float(t) * (b - a)
+        no = float(np.linalg.norm(out))
+        return (out / no) if no > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    dot = max(-1.0, min(1.0, dot))
+    theta = math.acos(dot)
+    sin_t = math.sin(theta)
+    w0 = math.sin((1.0 - float(t)) * theta) / sin_t
+    w1 = math.sin(float(t) * theta) / sin_t
+    out = w0 * a + w1 * b
+    no = float(np.linalg.norm(out))
+    return (out / no) if no > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def _sample_gltf_channel(
+    times: np.ndarray,
+    values: np.ndarray,
+    t: float,
+    interpolation: str,
+    path_name: str,
+) -> np.ndarray:
+    """Sample a glTF 2.0 animation sampler (`STEP`, `LINEAR`, or `CUBICSPLINE`) at timestamp `t`."""
+    n = int(times.shape[0])
+    if n == 0:
+        return np.zeros((1,), dtype=np.float64)
+    interp = str(interpolation or "LINEAR").upper()
+    is_cubic = interp == "CUBICSPLINE"
+    vals = np.asarray(values, dtype=np.float64)
+
+    def _key_val(idx: int) -> np.ndarray:
+        if is_cubic:
+            return vals[idx * 3 + 1]
+        return vals[idx]
+
+    if n == 1 or t <= float(times[0]):
+        out = _key_val(0).copy()
+        if path_name == "rotation":
+            no = float(np.linalg.norm(out))
+            out = (out / no) if no > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        return out
+    if t >= float(times[-1]):
+        out = _key_val(n - 1).copy()
+        if path_name == "rotation":
+            no = float(np.linalg.norm(out))
+            out = (out / no) if no > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        return out
+
+    hi = int(np.searchsorted(times, t, side="right"))
+    lo = max(0, min(n - 2, hi - 1))
+    hi = lo + 1
+    t0 = float(times[lo])
+    t1 = float(times[hi])
+    dt = max(1e-9, t1 - t0)
+    alpha = max(0.0, min(1.0, (t - t0) / dt))
+
+    if interp == "STEP":
+        return _key_val(lo).copy()
+
+    if is_cubic:
+        v0 = vals[lo * 3 + 1]
+        b0 = vals[lo * 3 + 2]
+        a1 = vals[hi * 3 + 0]
+        v1 = vals[hi * 3 + 1]
+        s = alpha
+        s2 = s * s
+        s3 = s2 * s
+        out = (
+            (2.0 * s3 - 3.0 * s2 + 1.0) * v0
+            + dt * (s3 - 2.0 * s2 + s) * b0
+            + (-2.0 * s3 + 3.0 * s2) * v1
+            + dt * (s3 - s2) * a1
+        )
+        if path_name == "rotation":
+            no = float(np.linalg.norm(out))
+            out = (out / no) if no > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        return out
+
+    # LINEAR
+    v0 = _key_val(lo)
+    v1 = _key_val(hi)
+    if path_name == "rotation":
+        return _quat_slerp(v0, v1, alpha)
+    return v0 + alpha * (v1 - v0)
+
+
+def list_glb_animation_clips(glb_path_or_bytes: str | Path | bytes) -> list[dict[str, Any]]:
+    """List available glTF 2.0 animation clips (`index`, `name`, `duration_s`, `channel_count`)."""
+    gltf, bin_chunk, base_dir = _parse_glb_chunks(glb_path_or_bytes)
+    buffers = _read_buffer_bytes(gltf, bin_chunk, base_dir)
+    anims = gltf.get("animations") or []
+    out: list[dict[str, Any]] = []
+    for idx, anim in enumerate(anims):
+        if not isinstance(anim, dict):
+            continue
+        dur = 0.0
+        for smp in anim.get("samplers") or []:
+            if isinstance(smp, dict) and smp.get("input") is not None:
+                ts = _decode_accessor(gltf, buffers, int(smp["input"])).reshape(-1)
+                if ts.size > 0:
+                    dur = max(dur, float(ts.max()))
+        out.append(
+            {
+                "index": idx,
+                "name": str(anim.get("name") or f"clip_{idx}"),
+                "duration_s": round(dur, 4),
+                "channel_count": len(anim.get("channels") or []),
+            }
+        )
+    return out
+
+
+def sample_glb_skinned_frames(
+    glb_path_or_bytes: str | Path | bytes,
+    *,
+    animation_clip: str | int = 0,
+    fps: float = 12.0,
+    max_frames: int = 32,
+) -> dict[str, Any]:
+    """Sample a glTF 2.0 animation clip with full hierarchy, morph targets, and 4/8-weight LBS skinning.
+
+    Returns per-frame world-space triangulated meshes `(verts_Nx3, faces_Mx3, colors_Nx3_u8)` and
+    unified global bounding box across all sampled frames.
+    """
+    gltf, bin_chunk, base_dir = _parse_glb_chunks(glb_path_or_bytes)
+    buffers = _read_buffer_bytes(gltf, bin_chunk, base_dir)
+    anims = gltf.get("animations") or []
+    if not anims:
+        raise ValueError("GLB contains no glTF 2.0 animations[].")
+
+    # Select target animation by index or name
+    sel_idx: int | None = None
+    if isinstance(animation_clip, int) and not isinstance(animation_clip, bool):
+        if 0 <= animation_clip < len(anims):
+            sel_idx = animation_clip
+    else:
+        cname = str(animation_clip).strip()
+        if cname.isdigit() and 0 <= int(cname) < len(anims):
+            sel_idx = int(cname)
+        else:
+            for i, a in enumerate(anims):
+                if isinstance(a, dict) and str(a.get("name") or "").strip().lower() == cname.lower():
+                    sel_idx = i
+                    break
+    if sel_idx is None:
+        avail = [str(a.get("name") or f"clip_{i}") for i, a in enumerate(anims) if isinstance(a, dict)]
+        raise ValueError(f"Animation clip {animation_clip!r} not found. Available: {avail}")
+
+    anim = anims[sel_idx]
+    clip_name = str(anim.get("name") or f"clip_{sel_idx}")
+    nodes = gltf.get("nodes") or []
+    meshes = gltf.get("meshes") or []
+    skins = gltf.get("skins") or []
+    materials = gltf.get("materials") or []
+    n_nodes = len(nodes)
+
+    # Pre-decode samplers for this animation
+    samplers_raw = anim.get("samplers") or []
+    decoded_samplers: list[tuple[np.ndarray, np.ndarray, str]] = []
+    duration_s = 0.0
+    for smp in samplers_raw:
+        ts = _decode_accessor(gltf, buffers, int(smp["input"])).astype(np.float64).reshape(-1)
+        vs = _decode_accessor(gltf, buffers, int(smp["output"])).astype(np.float64)
+        interp = str(smp.get("interpolation") or "LINEAR").upper()
+        if ts.size > 0:
+            duration_s = max(duration_s, float(ts.max()))
+        decoded_samplers.append((ts, vs, interp))
+
+    channels: list[tuple[int, str, int]] = []
+    for ch in anim.get("channels") or []:
+        tgt = ch.get("target") or {}
+        if tgt.get("node") is None or not tgt.get("path"):
+            continue
+        channels.append((int(tgt["node"]), str(tgt["path"]).lower(), int(ch["sampler"])))
+
+    fps_f = max(1.0, min(60.0, float(fps)))
+    n_frames = max(2, min(int(max_frames), max(2, int(round(max(0.05, duration_s) * fps_f)) + 1)))
+    timestamps = np.linspace(0.0, duration_s, n_frames, endpoint=False if duration_s > 0 else True)
+
+    # Decompose base node TRS + morph weights
+    base_trs: list[dict[str, Any]] = []
+    for nd in nodes:
+        t_vec = np.asarray(nd.get("translation", [0.0, 0.0, 0.0]), dtype=np.float64)
+        r_vec = np.asarray(nd.get("rotation", [0.0, 0.0, 0.0, 1.0]), dtype=np.float64)
+        s_vec = np.asarray(nd.get("scale", [1.0, 1.0, 1.0]), dtype=np.float64)
+        m_raw = nd.get("matrix")
+        base_trs.append(
+            {
+                "matrix": np.asarray(m_raw, dtype=np.float64).reshape((4, 4), order="F") if m_raw is not None else None,
+                "translation": t_vec,
+                "rotation": r_vec,
+                "scale": s_vec,
+                "weights": list(nd.get("weights") or []),
+            }
+        )
+
+    # Determine scene root nodes
+    scenes = gltf.get("scenes") or []
+    scene_idx = int(gltf.get("scene", 0))
+    if scenes and 0 <= scene_idx < len(scenes):
+        roots = [int(i) for i in (scenes[scene_idx].get("nodes") or [])]
+    else:
+        child_set = {int(c) for nd in nodes for c in (nd.get("children") or [])}
+        roots = [i for i in range(n_nodes) if i not in child_set]
+
+    # Pre-decode skin inverseBindMatrices
+    skin_ibms: list[np.ndarray] = []
+    for sk in skins:
+        joints = sk.get("joints") or []
+        if sk.get("inverseBindMatrices") is not None:
+            raw_ibm = _decode_accessor(gltf, buffers, int(sk["inverseBindMatrices"])).astype(np.float64)
+            ibms = np.asarray([m.reshape((4, 4), order="F") for m in raw_ibm], dtype=np.float64)
+        else:
+            ibms = np.broadcast_to(np.eye(4, dtype=np.float64), (len(joints), 4, 4)).copy()
+        skin_ibms.append(ibms)
+
+    def _compute_world_matrices(t_sec: float) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        cur_t = [b["translation"].copy() for b in base_trs]
+        cur_r = [b["rotation"].copy() for b in base_trs]
+        cur_s = [b["scale"].copy() for b in base_trs]
+        cur_w = [list(b["weights"]) for b in base_trs]
+        overridden = [False] * n_nodes
+
+        for n_idx, path_name, smp_idx in channels:
+            if not (0 <= n_idx < n_nodes) or not (0 <= smp_idx < len(decoded_samplers)):
+                continue
+            ts, vs, interp = decoded_samplers[smp_idx]
+            val = _sample_gltf_channel(ts, vs, t_sec, interp, path_name)
+            if path_name == "translation":
+                cur_t[n_idx] = val.reshape(3)
+                overridden[n_idx] = True
+            elif path_name == "rotation":
+                cur_r[n_idx] = val.reshape(4)
+                overridden[n_idx] = True
+            elif path_name == "scale":
+                cur_s[n_idx] = val.reshape(3)
+                overridden[n_idx] = True
+            elif path_name == "weights":
+                cur_w[n_idx] = [float(x) for x in val.reshape(-1)]
+
+        local_mats: list[np.ndarray] = []
+        for i in range(n_nodes):
+            if (not overridden[i]) and base_trs[i]["matrix"] is not None:
+                local_mats.append(base_trs[i]["matrix"].copy())
+            else:
+                m_t = np.eye(4, dtype=np.float64)
+                m_t[:3, 3] = cur_t[i]
+                m_r = _quat_to_mat4(cur_r[i].tolist())
+                m_s = np.diag([cur_s[i][0], cur_s[i][1], cur_s[i][2], 1.0])
+                local_mats.append(m_t @ m_r @ m_s)
+
+        world_mats = [np.eye(4, dtype=np.float64) for _ in range(n_nodes)]
+        visited = [False] * n_nodes
+
+        def _dfs(idx: int, parent_m: np.ndarray, depth: int = 0) -> None:
+            if depth > MAX_GLTF_NODE_DEPTH or not (0 <= idx < n_nodes) or visited[idx]:
+                return
+            visited[idx] = True
+            wm = parent_m @ local_mats[idx]
+            world_mats[idx] = wm
+            for ch_i in nodes[idx].get("children") or []:
+                _dfs(int(ch_i), wm, depth + 1)
+
+        ident = np.eye(4, dtype=np.float64)
+        for r_i in roots:
+            _dfs(r_i, ident, 0)
+        for i in range(n_nodes):
+            if not visited[i]:
+                _dfs(i, ident, 0)
+
+        return world_mats, [np.asarray(w, dtype=np.float64) for w in cur_w]
+
+    frames_out: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    all_mins: list[np.ndarray] = []
+    all_maxs: list[np.ndarray] = []
+
+    for t_sec in timestamps:
+        world_mats, node_weights = _compute_world_matrices(float(t_sec))
+        frame_v: list[np.ndarray] = []
+        frame_f: list[np.ndarray] = []
+        frame_c: list[np.ndarray] = []
+        v_off = 0
+
+        for ni, nd in enumerate(nodes):
+            mesh_idx = nd.get("mesh")
+            if mesh_idx is None or not (0 <= int(mesh_idx) < len(meshes)):
+                continue
+            mesh = meshes[int(mesh_idx)]
+            wm = world_mats[ni]
+            skin_idx = nd.get("skin")
+            joint_mats: np.ndarray | None = None
+            if skin_idx is not None and 0 <= int(skin_idx) < len(skins):
+                sk = skins[int(skin_idx)]
+                joints = [int(j) for j in (sk.get("joints") or [])]
+                ibms = skin_ibms[int(skin_idx)]
+                inv_mesh_w = np.linalg.inv(wm) if abs(float(np.linalg.det(wm))) > 1e-12 else np.eye(4)
+                jm_list = [inv_mesh_w @ world_mats[j] @ ibms[k] for k, j in enumerate(joints)]
+                joint_mats = np.asarray(jm_list, dtype=np.float64) if jm_list else None
+
+            mw = node_weights[ni]
+            if mw.size == 0 and mesh.get("weights"):
+                mw = np.asarray(mesh["weights"], dtype=np.float64)
+
+            for prim in mesh.get("primitives") or []:
+                attrs = prim.get("attributes") or {}
+                if "POSITION" not in attrs:
+                    continue
+                pos = _decode_accessor(gltf, buffers, int(attrs["POSITION"])).astype(np.float64)
+                if pos.ndim != 2 or pos.shape[1] != 3 or pos.shape[0] == 0:
+                    continue
+
+                # Morph targets (blend shapes)
+                targets = prim.get("targets") or []
+                for ti, tgt in enumerate(targets):
+                    if ti < mw.size and abs(float(mw[ti])) > 1e-8 and isinstance(tgt, dict) and "POSITION" in tgt:
+                        delta = _decode_accessor(gltf, buffers, int(tgt["POSITION"])).astype(np.float64)
+                        if delta.shape == pos.shape:
+                            pos = pos + float(mw[ti]) * delta
+
+                # Linear Blend Skinning (4 or 8 bone weights)
+                if joint_mats is not None and "JOINTS_0" in attrs and "WEIGHTS_0" in attrs:
+                    j0 = _decode_accessor(gltf, buffers, int(attrs["JOINTS_0"])).astype(np.int64)
+                    w0 = _decode_accessor(gltf, buffers, int(attrs["WEIGHTS_0"])).astype(np.float64)
+                    if "JOINTS_1" in attrs and "WEIGHTS_1" in attrs:
+                        j1 = _decode_accessor(gltf, buffers, int(attrs["JOINTS_1"])).astype(np.int64)
+                        w1 = _decode_accessor(gltf, buffers, int(attrs["WEIGHTS_1"])).astype(np.float64)
+                        j_all = np.concatenate([j0, j1], axis=1)
+                        w_all = np.concatenate([w0, w1], axis=1)
+                    else:
+                        j_all = j0
+                        w_all = w0
+                    w_sum = np.sum(w_all, axis=1, keepdims=True)
+                    w_norm = np.where(w_sum > 1e-8, w_all / np.maximum(w_sum, 1e-8), 0.0)
+                    j_clip = np.clip(j_all, 0, joint_mats.shape[0] - 1)
+                    # Vectorized LBS: M_skin[v] = sum_k w_norm[v, k] * joint_mats[j_clip[v, k]]
+                    m_skin = np.einsum("vk,vkij->vij", w_norm, joint_mats[j_clip])
+                    pos_h = np.concatenate([pos, np.ones((pos.shape[0], 1), dtype=np.float64)], axis=1)
+                    pos = np.einsum("vij,vj->vi", m_skin, pos_h)[:, :3]
+
+                # Transform to world space (glTF Y-up) and convert to VoxelStack Z-up: (x, -z, y)
+                pos_w = (pos @ wm[:3, :3].T) + wm[:3, 3][None, :]
+                pos_vs = np.stack([pos_w[:, 0], -pos_w[:, 2], pos_w[:, 1]], axis=-1).astype(np.float32)
+
+                raw_idx = _decode_accessor(gltf, buffers, int(prim["indices"])) if prim.get("indices") is not None else None
+                faces = _triangulate_primitive_indices(raw_idx, int(pos_vs.shape[0]), int(prim.get("mode", 4)))
+                if faces.shape[0] == 0:
+                    continue
+
+                # Vertex color or material baseColorFactor
+                if "COLOR_0" in attrs:
+                    c_raw = _decode_accessor(gltf, buffers, int(attrs["COLOR_0"])).astype(np.float32)
+                    c_lin = c_raw[:, :3] if c_raw.ndim == 2 and c_raw.shape[1] >= 3 else np.full((pos_vs.shape[0], 3), 0.65, dtype=np.float32)
+                    if c_lin.max() > 1.01:
+                        c_u8 = np.clip(np.round(c_lin), 0, 255).astype(np.uint8)
+                    else:
+                        # Linear -> sRGB u8
+                        c_s = np.where(c_lin <= 0.0031308, c_lin * 12.92, 1.055 * np.power(np.maximum(c_lin, 0.0), 1.0 / 2.4) - 0.055)
+                        c_u8 = np.clip(np.round(np.clip(c_s, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+                else:
+                    rgb_f = (0.65, 0.68, 0.72)
+                    mat_i = prim.get("material")
+                    if mat_i is not None and 0 <= int(mat_i) < len(materials):
+                        bcf = (materials[int(mat_i)].get("pbrMetallicRoughness") or {}).get("baseColorFactor")
+                        if isinstance(bcf, (list, tuple)) and len(bcf) >= 3:
+                            rgb_f = (float(bcf[0]), float(bcf[1]), float(bcf[2]))
+                    c_u8 = np.broadcast_to(
+                        np.clip(np.round(np.asarray(rgb_f, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8),
+                        (pos_vs.shape[0], 3),
+                    ).copy()
+
+                frame_v.append(pos_vs)
+                frame_f.append(faces + v_off)
+                frame_c.append(c_u8)
+                v_off += int(pos_vs.shape[0])
+
+        if not frame_v:
+            raise ValueError(f"Animation frame at t={t_sec:.3f}s produced 0 triangles.")
+        fv = np.concatenate(frame_v, axis=0)
+        ff = np.concatenate(frame_f, axis=0)
+        fc = np.concatenate(frame_c, axis=0)
+        all_mins.append(fv.min(axis=0))
+        all_maxs.append(fv.max(axis=0))
+        frames_out.append((fv, ff, fc))
+
+    global_min = np.min(np.stack(all_mins, axis=0), axis=0)
+    global_max = np.max(np.stack(all_maxs, axis=0), axis=0)
+    return {
+        "clip_name": clip_name,
+        "clip_index": sel_idx,
+        "fps": fps_f,
+        "duration_s": float(duration_s),
+        "frame_count": len(frames_out),
+        "frames": frames_out,
+        "global_min": global_min,
+        "global_max": global_max,
+    }
+
+
+def voxelize_glb_animation_to_vsvox(
+    glb_path: str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    *,
+    animation_clip: str | int = 0,
+    fps: float = 12.0,
+    target_max_dim: int = 32,
+    asset_id: str | None = None,
+    ao_strength: float = 0.35,
+) -> dict[str, Any]:
+    """Sample a skinned/morphed glTF 2.0 animation clip and voxelize all frames into a multi-frame `.vsvox`."""
+    from .csg_voxel import CompiledCsgPart, compiled_csg_to_vsvox_bytes
+    from .vsvox import write_vsvox_file, write_vsvox_manifest
+
+    gp = Path(glb_path).expanduser().resolve()
+    out_path = Path(out_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+    aid = "".join(c if (c.isalnum() or c in ("_", "-")) else "_" for c in str(asset_id or gp.stem)).strip("_") or "anim_glb"
+
+    sampled = sample_glb_skinned_frames(gp, animation_clip=animation_clip, fps=fps)
+    gmin = sampled["global_min"]
+    gmax = sampled["global_max"]
+    span = np.maximum(gmax - gmin, 1e-4)
+    max_span = float(span.max())
+    dim_cap = max(8, min(96, int(target_max_dim)))
+    W = max(4, int(round(dim_cap * float(span[0]) / max_span)))
+    D = max(4, int(round(dim_cap * float(span[1]) / max_span)))
+    Z = max(4, int(round(dim_cap * float(span[2]) / max_span)))
+
+    compiled_frames: list[dict[str, Any]] = []
+    for verts, faces, vcols in sampled["frames"]:
+        occ = voxelize_mesh_to_grid(verts, faces, gmin, gmax, (Z, D, W))
+        # Assign per-voxel color via nearest vertex centroid of each occupied voxel
+        rgb = np.zeros((Z, D, W, 3), dtype=np.uint8)
+        zz, yy, xx = np.nonzero(occ)
+        if zz.size > 0:
+            # Map occupied voxel centers back to mesh world coords
+            vx_c = gmin[0] + (xx.astype(np.float32) + 0.5) * (span[0] / float(W))
+            vy_c = gmin[1] + (yy.astype(np.float32) + 0.5) * (span[1] / float(D))
+            vz_c = gmin[2] + (zz.astype(np.float32) + 0.5) * (span[2] / float(Z))
+            pts = np.stack([vx_c, vy_c, vz_c], axis=-1)
+            # Chunked nearest-vertex color lookup
+            out_cols = np.empty((pts.shape[0], 3), dtype=np.uint8)
+            chunk = 512
+            for i0 in range(0, pts.shape[0], chunk):
+                sub = pts[i0 : i0 + chunk]
+                d2 = np.sum((sub[:, None, :] - verts[None, :, :]) ** 2, axis=2)
+                out_cols[i0 : i0 + chunk] = vcols[np.argmin(d2, axis=1)]
+            rgb[zz, yy, xx] = out_cols
+        compiled_frames.append(
+            {
+                "occ": occ,
+                "rgb": rgb,
+                "team_mask": np.zeros((Z, D, W), dtype=np.float32),
+                "emissive_mask": np.zeros((Z, D, W), dtype=np.float32),
+                "material_ids": np.full((Z, D, W), -1, dtype=np.int16),
+            }
+        )
+
+    f0 = compiled_frames[0]
+    part = CompiledCsgPart(
+        part_id=aid,
+        parent_id=None,
+        parent_idx=-1,
+        occ=f0["occ"],
+        rgb=f0["rgb"],
+        albedo_ao_rgb=None,
+        color_tag_ids=np.zeros((Z, D, W), dtype=np.int16),
+        color_tag_names=[aid],
+        team_mask=f0["team_mask"],
+        emissive_mask=f0["emissive_mask"],
+        material_ids=f0["material_ids"],
+        pivot_xyz=(float(W) * 0.5, float(D) * 0.5, 0.0),
+        attach_xyz=(0.0, 0.0, 0.0),
+        extra_frames=compiled_frames[1:],
+    )
+    clip_id = "".join(c if (c.isalnum() or c in ("_", "-")) else "_" for c in sampled["clip_name"]).strip("_") or "anim"
+    bundle = {
+        "asset_id": aid,
+        "canonical_dz": 1.0,
+        "parts": [part],
+        "sockets": [],
+        "clips": [
+            {
+                "id": clip_id,
+                "start": 0,
+                "count": len(compiled_frames),
+                "fps": float(sampled["fps"]),
+                "loop": True,
+                "shadow_stride": 1,
+            }
+        ],
+    }
+    vs_bytes = compiled_csg_to_vsvox_bytes(
+        bundle, ao_strength=float(ao_strength), precompute_df="on", has_true_underside=True
+    )
+    vs_path = write_vsvox_file(out_path / f"{aid}.vsvox", vs_bytes)
+    manifest = write_vsvox_manifest(vs_path, vs_bytes)
+
+    return {
+        "ok": True,
+        "asset_id": aid,
+        "clip_name": sampled["clip_name"],
+        "fps": float(sampled["fps"]),
+        "frame_count": len(compiled_frames),
+        "dims_wdz": [int(W), int(D), int(Z)],
+        "vsvox_path": str(vs_path),
+        "manifest": manifest,
+    }

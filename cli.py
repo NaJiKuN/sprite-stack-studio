@@ -638,6 +638,18 @@ def _build_import_3d_parser() -> argparse.ArgumentParser:
         default="any",
         help="Asset category for orientation review rules (default: any)",
     )
+    p.add_argument(
+        "--animation-clip",
+        type=str,
+        default=None,
+        help="Optional glTF 2.0 skinned animation clip name or index to sample into a multi-frame .vsvox",
+    )
+    p.add_argument(
+        "--fps",
+        type=float,
+        default=12.0,
+        help="Sampling FPS for --animation-clip (default: 12.0)",
+    )
     return p
 
 
@@ -649,6 +661,39 @@ def _run_import_3d(argv: list[str]) -> int:
     if not bundle_dir.exists():
         print(f"[error] Sculta bundle directory not found: {bundle_dir}", file=sys.stderr)
         return 1
+
+    if getattr(args, "animation_clip", None) is not None:
+        from engine import mesh_voxelizer as engine_mv
+
+        glb_file = bundle_dir
+        if bundle_dir.is_dir():
+            cands = sorted(bundle_dir.glob("*.glb"))
+            if not cands:
+                print(f"[error] No .glb file found inside {bundle_dir} for --animation-clip", file=sys.stderr)
+                return 1
+            glb_file = cands[0]
+        asset_id = _sanitize_id(args.asset_id or glb_file.stem)
+        out_dir = Path(args.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        t0 = time.perf_counter()
+        try:
+            res = engine_mv.voxelize_glb_animation_to_vsvox(
+                glb_file,
+                out_dir,
+                animation_clip=args.animation_clip,
+                fps=float(args.fps),
+                target_max_dim=int(args.slices or 32),
+                asset_id=asset_id,
+            )
+        except (ValueError, OSError, FileNotFoundError, struct.error, EOFError, json.JSONDecodeError) as exc:
+            print(f"[error] import-3d --animation-clip failed: {exc}", file=sys.stderr)
+            return 1
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"[import-3d:anim] {glb_file.name} clip='{res['clip_name']}' -> {res['vsvox_path']} "
+            f"({res['frame_count']} frames @ {res['fps']} fps, {ms:.1f} ms)"
+        )
+        return 0
 
     meta_asset_id = None
     meta_file = bundle_dir / "part_metadata.json"
@@ -1113,6 +1158,8 @@ def _build_build_csg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
     p.add_argument("--kit-dir", type=str, default=None, help="Optional root directory for resolving extends/use relative JSON files")
     p.add_argument("--drop-floating", action="store_true", help="Automatically remove disconnected floating voxel dust")
+    p.add_argument("--weld-gaps", type=int, choices=[0, 1, 2], default=0, help="Deterministically bridge 1- or 2-voxel gaps between 6-connected islands (0=off, default: 0)")
+    p.add_argument("--weld-max-cells", type=int, default=12, help="Max bridge voxels per part for --weld-gaps (default: 12)")
     return p
 
 
@@ -1164,6 +1211,8 @@ def _run_build_csg(argv: list[str]) -> int:
             drop_floating=bool(args.drop_floating),
             strict=True,
             base_dir=base_dir,
+            weld_gaps=int(args.weld_gaps),
+            weld_max_cells=int(args.weld_max_cells),
         )
     except (ValueError, OSError, EOFError) as exc:
         print(f"[error] CSG compile failed: {exc}", file=sys.stderr)
@@ -1299,10 +1348,14 @@ def _build_refine_ref_parser() -> argparse.ArgumentParser:
         prog="cli.py refine-ref",
         description="Refine an imported .glb/.vox/.vsvox asset against a single reference image (Pose -> Carve -> De-Light -> Splitter -> .vsvox).",
     )
-    p.add_argument("model_input", type=str, help="Input .glb, .obj, .vox, or .vsvox file")
-    p.add_argument("--ref", type=str, required=True, help="Reference sprite/concept image (.png/.jpg)")
+    p.add_argument("model_input", type=str, help="Input .glb, .obj, .vox, .vsvox, or .png (with --from-png)")
+    p.add_argument("--ref", type=str, required=False, default=None, help="Reference sprite/concept image (.png/.jpg; optional when --from-png is set)")
     p.add_argument("--out", "-o", type=str, required=True, help="Output directory")
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
+    p.add_argument("--from-png", action="store_true", help="Zero-LLM single-PNG silhouette extrusion into .vsvox (Union of Inscribed Balls / bevel)")
+    p.add_argument("--thickness-profile", choices=["bevel", "rounded"], default="rounded", help="Depth profile for --from-png (default: rounded)")
+    p.add_argument("--back-fill", choices=["plain", "mirrored"], default="mirrored", help="Back-face coloring policy for --from-png (default: mirrored)")
+    p.add_argument("--breathing-idle-4f", action="store_true", help="Also emit deterministic 4-frame DP seam-carving breathing idle strip & APNG for --from-png")
     p.add_argument("--split", type=str, default="auto", help="Part splitting AFTER de-lighting: 'auto', 'none', or path to parts.json")
     p.add_argument("--mirror-x", action="store_true", help="Enable per-part stereo-mirror carving around estimated x_sym")
     p.add_argument("--max-carve", type=int, default=2, help="Max surface carve depth in voxels (default: 2)")
@@ -1339,10 +1392,48 @@ def _run_refine_ref(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     src_path = Path(args.model_input).expanduser().resolve()
-    ref_path = Path(args.ref).expanduser().resolve()
     if not src_path.is_file():
         print(f"[error] Model input not found: {src_path}", file=sys.stderr)
         return 1
+
+    if bool(args.from_png):
+        from engine import png_extruder as engine_png
+
+        out_dir = Path(args.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        asset_id = _sanitize_id(args.asset_id or src_path.stem)
+        target_wdz = _parse_target_size_wdz(args.target_size)
+        t_max = max(target_wdz[:2]) if target_wdz is not None else 32
+        t0 = time.perf_counter()
+        try:
+            res = engine_png.extrude_png_to_vsvox(
+                src_path,
+                out_dir,
+                asset_id=asset_id,
+                target_size=int(t_max),
+                thickness_profile=str(args.thickness_profile),
+                back_fill=str(args.back_fill),
+            )
+            if bool(args.breathing_idle_4f):
+                idle_res = engine_png.generate_breathing_idle_4f(src_path, out_dir=out_dir, asset_id=asset_id)
+                res["breathing_idle_4f"] = {
+                    "sheet_path": idle_res["sheet_path"],
+                    "apng_path": idle_res["apng_path"],
+                }
+        except (ValueError, OSError, FileNotFoundError) as exc:
+            print(f"[error] refine-ref --from-png failed: {exc}", file=sys.stderr)
+            return 1
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"[refine-ref:from-png] {src_path.name} -> {res['vsvox_path']} "
+            f"({res['dims_wdz']}, {res['voxel_count']} voxels, profile={res['thickness_profile']}, {ms:.1f} ms)"
+        )
+        return 0
+
+    if not args.ref:
+        print("[error] --ref is required unless --from-png is specified", file=sys.stderr)
+        return 1
+    ref_path = Path(args.ref).expanduser().resolve()
     if not ref_path.is_file():
         print(f"[error] Reference image not found: {ref_path}", file=sys.stderr)
         return 1
@@ -2337,6 +2428,8 @@ def _run_build_ply(argv: list[str]) -> int:
     parser.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
     parser.add_argument("--preset", type=str, default="armor", help="Preset category (default: armor)")
     parser.add_argument("--drop-floating", action="store_true", help="Drop disconnected floating components")
+    parser.add_argument("--weld-gaps", type=int, choices=[0, 1, 2], default=0, help="Deterministically bridge 1- or 2-voxel gaps between 6-connected islands (0=off)")
+    parser.add_argument("--weld-max-cells", type=int, default=12, help="Max bridge voxels per part for --weld-gaps (default: 12)")
     parser.add_argument("--json", action="store_true", help="Print compact JSON output")
     args = parser.parse_args(argv)
 
@@ -2374,6 +2467,8 @@ def _run_build_ply(argv: list[str]) -> int:
             asset_id=asset_id,
             ao_strength=float(preset.get("ao_strength", 0.35)),
             drop_floating=bool(args.drop_floating),
+            weld_gaps=int(args.weld_gaps),
+            weld_max_cells=int(args.weld_max_cells),
             strict=True,
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:

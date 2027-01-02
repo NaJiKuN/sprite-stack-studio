@@ -55,7 +55,7 @@ _VALID_EXPORT_FORMATS = frozenset(
     {"path_a", "spritesheet", "aseprite", "single_html", "tileset", "map_2d", "terrain_2d", "vox", "glb", "package", "apng"}
 )
 _VALID_BUILD_MODES = frozenset(
-    {"csg_plan", "csg_raw", "ply", "import_3d", "import_vox", "import_slices", "refine_ref"}
+    {"csg_plan", "csg_raw", "ply", "import_3d", "import_vox", "import_slices", "refine_ref", "from_png"}
 )
 _VALID_WORLD_ACTIONS = frozenset({"generate_map", "validate_map", "build_roster", "install_sdk"})
 _VALID_SCENE_MODES = frozenset({"headless", "vulkan"})
@@ -487,13 +487,18 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "description": "csg_plan|csg_raw|ply|import_3d|import_vox|import_slices|refine_ref"},
+                    "mode": {"type": "string", "description": "csg_plan|csg_raw|ply|import_3d|import_vox|import_slices|refine_ref|from_png"},
                     "source_path": {"type": "string", "description": "Jailed input path"},
                     "inline_spec_json": {"type": "string", "description": "Inline vscsg/2 or vsply/1 JSON"},
                     "body_plan": {"type": "string", "description": "biped_trooper|quadruped_mech|tracked_hull|vtol_craft|turret_bunker"},
-                    "surface_patterns": {"type": "array", "items": {"type": "string"}, "description": "panel_seams, rivet_trim, bayer_weathering"},
+                    "surface_patterns": {"type": "array", "items": {"type": "string"}, "description": "panel_seams, rivet_trim, bayer_weathering, wood_planks, stone_masonry, roof_tiles, leaf_clusters, cloth_folds, metal_glints"},
                     "ref_path": {"type": "string", "description": "Jailed reference PNG path"},
                     "mode_grid_snap": {"type": "boolean", "description": "Grid-snap on refine_ref (default true)"},
+                    "thickness_profile": {"type": "string", "description": "bevel|rounded for from_png"},
+                    "back_fill": {"type": "string", "description": "plain|mirrored for from_png"},
+                    "weld_gaps": {"type": "integer", "description": "Bridge 1..2 vox gaps (0=off)"},
+                    "animation_clip": {"type": "string", "description": "glTF clip name/idx for import_3d"},
+                    "fps": {"type": "integer", "description": "Clip sampling FPS (default 12)"},
                     "out_dir": {"type": "string", "description": "Jailed output dir"},
                     "asset_id": {"type": "string", "description": "Asset id"},
                     "scale": {"type": "number", "description": "Scale factor (default 1.0)"},
@@ -1120,6 +1125,7 @@ class McpServer:
         asset_id: str,
         base_dir: Path | None = None,
         drop_floating: bool = False,
+        weld_gaps: int = 0,
     ) -> tuple[Path, str, dict[str, Any] | None]:
         from engine import csg_voxel as engine_csg
         from engine import ply_dsl as engine_ply
@@ -1148,6 +1154,7 @@ class McpServer:
                 asset_id=asset_id,
                 ao_strength=ao_strength,
                 drop_floating=drop_floating,
+                weld_gaps=int(weld_gaps),
                 strict=True,
             )
             return Path(built["vsvox_path"]), schema_tag, None
@@ -1158,7 +1165,13 @@ class McpServer:
                 f"Invalid {schema_tag} spec: {(val.get('errors') or [])[:3]}",
                 fix_resource="voxelstack://schemas/vscsg2",
             )
-        bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True, base_dir=base_dir)
+        bundle = engine_csg.compile_csg_spec(
+            spec,
+            drop_floating=drop_floating,
+            strict=True,
+            base_dir=base_dir,
+            weld_gaps=int(weld_gaps),
+        )
         vs_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
             bundle,
             ao_strength=ao_strength,
@@ -1263,6 +1276,9 @@ class McpServer:
         )
         include_image = bool(args.get("include_image", True))
         drop_floating = bool(args.get("drop_floating", False))
+        weld_gaps = int(args.get("weld_gaps", 0))
+        if weld_gaps not in (0, 1, 2):
+            raise ToolDomainError("weld_gaps must be 0, 1, or 2")
         scale = float(args.get("scale", 1.0))
 
         if "out_dir" in args:
@@ -1289,7 +1305,7 @@ class McpServer:
                 overrides["surface_patterns"] = list(args["surface_patterns"])
             spec = engine_csg.build_csg_from_body_plan(bp, overrides=overrides)
             vs_path, schema_tag, bundle = self._compile_spec_to_vsvox(
-                spec, out_dir, asset_id=aid, drop_floating=drop_floating
+                spec, out_dir, asset_id=aid, drop_floating=drop_floating, weld_gaps=weld_gaps
             )
             extra_meta["schema"] = schema_tag
             extra_meta["body_plan"] = bp
@@ -1313,11 +1329,30 @@ class McpServer:
                 spec = _parse_inline_spec(args["inline_spec_json"])
                 aid = _sanitize_id(args.get("asset_id") or str(spec.get("asset_id") or mode))
             vs_path, schema_tag, bundle = self._compile_spec_to_vsvox(
-                spec, out_dir, asset_id=aid, base_dir=base_dir, drop_floating=drop_floating
+                spec, out_dir, asset_id=aid, base_dir=base_dir, drop_floating=drop_floating, weld_gaps=weld_gaps
             )
             extra_meta["schema"] = schema_tag
             lr = engine_inv.render_look_round_strip(str(vs_path), out_dir, asset_id=aid, compiled_bundle=bundle)
             preview_png = Path(lr["strip_path"])
+        elif mode == "from_png":
+            if "source_path" not in args:
+                raise ToolDomainError("mode='from_png' requires 'source_path'")
+            src = self._resolve_safe_path(args["source_path"], must_exist=True)
+            aid = _sanitize_id(args.get("asset_id") or src.stem)
+            from engine import png_extruder as engine_png
+
+            res = engine_png.extrude_png_to_vsvox(
+                src,
+                out_dir,
+                asset_id=aid,
+                thickness_profile=str(args.get("thickness_profile", "rounded")),
+                back_fill=str(args.get("back_fill", "mirrored")),
+                weld_gaps=weld_gaps if weld_gaps in (1, 2) else 1,
+            )
+            vs_path = Path(res["vsvox_path"])
+            lr = engine_inv.render_look_round_strip(str(vs_path), out_dir, asset_id=aid)
+            preview_png = Path(lr["strip_path"])
+            extra_meta["extrude_summary"] = {k: v for k, v in res.items() if k in ("dims_wdz", "voxel_count", "palette_colors", "thickness_profile", "back_fill", "components_6conn_after")}
         elif mode == "import_slices":
             if "source_path" not in args:
                 raise ToolDomainError("mode='import_slices' requires 'source_path'")
@@ -1341,7 +1376,10 @@ class McpServer:
             cli_sub = mode.replace("_", "-")
             cmd = [sys.executable, str(REPO_ROOT / "cli.py"), cli_sub, str(src), "--out", str(out_dir)]
             if mode in ("import_3d", "import_vox"):
-                cmd.extend(["--format", "vsvox"])
+                if mode == "import_3d" and args.get("animation_clip") is not None:
+                    cmd.extend(["--animation-clip", str(args["animation_clip"]), "--fps", str(int(args.get("fps", 12)))])
+                else:
+                    cmd.extend(["--format", "vsvox"])
             elif mode == "refine_ref":
                 if "ref_path" not in args:
                     raise ToolDomainError("mode='refine_ref' requires 'ref_path'")
