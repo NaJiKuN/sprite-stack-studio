@@ -1484,9 +1484,9 @@ class TestSceneCriticAndReleaseContractsV169(unittest.TestCase):
         )
         self.assertEqual(len(js_files), 22)
 
-        # 32 SHELL_URLS (v284)
+        # 32 SHELL_URLS (v285)
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v284";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v285";', sw_text)
         shell_m = re.search(r"const SHELL_URLS\s*=\s*\[(.*?)\];", sw_text, flags=re.DOTALL)
         self.assertIsNotNone(shell_m)
         assert shell_m is not None

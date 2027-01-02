@@ -1,0 +1,69 @@
+{
+  "schema": "vsconformance/1",
+  "version": "1.7.0",
+  "license": "MIT",
+  "static_frame_liveness": {
+    "min_changed_pixel_ratio": 0.002,
+    "min_luma_delta_u8": 4
+  },
+  "subpixel_2x": {
+    "max_off_palette_pixels": 0,
+    "max_pinholes": 0,
+    "min_iou_vs_gt_2x": 0.995,
+    "max_turret_orbit_px": 0.01
+  },
+  "presenter": {
+    "max_coord_inverse_err_px": 0.0001,
+    "viewports": [
+      [1920, 1080],
+      [2560, 1440],
+      [3840, 2160],
+      [3440, 1440],
+      [1000, 700]
+    ]
+  },
+  "mutation_kill_rate_min": 1.0,
+  "required_mutations": 10,
+  "mutations": [
+    {
+      "id": "M01_MULBERRY32_DRIFT",
+      "expected_code": "ERR_MULBERRY32_PARITY"
+    },
+    {
+      "id": "M02_GROUND_Z_DETACHED",
+      "expected_code": "GROUND_Z_DETACHED"
+    },
+    {
+      "id": "M03_SUBPIXEL_2X_MISALIGN",
+      "expected_code": "ERR_SUBPIXEL_2X_ALIGN"
+    },
+    {
+      "id": "M04_SUBPIXEL_PALETTE_LEAK",
+      "expected_code": "ERR_PALETTE_LEAK"
+    },
+    {
+      "id": "M05_LOCKSTEP_1BIT_DESYNC",
+      "expected_code": "ERR_DESYNC_DETECTED"
+    },
+    {
+      "id": "M06_VFX_HARD_CUT_TAIL",
+      "expected_code": "ERR_VFX_HARD_CUT_TAIL"
+    },
+    {
+      "id": "M07_BURROW_CLIP_VIOLATION",
+      "expected_code": "ERR_BURROW_CLIP_INVARIANT"
+    },
+    {
+      "id": "M08_JUMPJET_SHEAR_OVERFLOW",
+      "expected_code": "ERR_JUMPJET_SHEAR_CEILING"
+    },
+    {
+      "id": "M09_PRESENTER_INVERSE_DRIFT",
+      "expected_code": "ERR_PRESENTER_COORD_DRIFT"
+    },
+    {
+      "id": "M10_STATIC_FRAME_LIVENESS",
+      "expected_code": "ERR_STATIC_FRAME_LIVENESS"
+    }
+  ]
+}

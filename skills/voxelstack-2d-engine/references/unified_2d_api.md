@@ -72,6 +72,7 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
 | `wind_gust_strength` | `float` (`0.0..3.0`, step `0.05`) | `0.35` |
 | `wind_gust_freq` | `float` (`0.05..4.0`, step `0.05`) | `0.65` |
 | `animate_air_field` | `bool` | `true` |
+| `vpl_light_steps` | `int` (`0..32`) | `0` (`v1.7.0` chroma-preserving stepped lighting; `0` disabled, `>= 2` bypasses `shading_bands` Bayer dither) |
 
 ### Public Methods
 
@@ -97,7 +98,7 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
 - `get_point_lights_packed() -> Dictionary`
 - `sync_point_lights_to_batch(batch_or_units: Variant) -> void`
 - `get_terrain_shader_binding() -> Dictionary` — zero-VRAM binding dict (`enabled`, `heights_wet_tex`, `fow_tex`, `fow_enabled`, `map_min_xy`, `map_size_xy`, `grid_dims`, `cell_size_vox`, `z_min_vox`, `z_max_vox`, `voxel_step_z`, `water_level_z`, `cam_yaw_rad`, `xray_enabled`, `xray_color`, `conforming_shadows`, `terrain_pixel_scale`).
-- `sync_sprite_stack_units(units: Array[Dictionary], per_pixel_terrain_binding: bool = true) -> Array[Dictionary]`
+- `sync_sprite_stack_units(units: Array[Dictionary], per_pixel_terrain_binding: bool = true) -> Array[Dictionary]` — entry dict supports optional `use_pose_alt: true` (default `false`) to read vertical lift from `get_composed_pose()`.
 - `sync_batch_2d(batch: Node2D, units: Array = [], swarm_specs: Dictionary = {}) -> Dictionary` — broadcasts terrain binding, point lights, camera/sun, unit sync + FoW visibility, and swarm instance transforms; returns `{ok, units, swarm_counts}`.
 - `set_fow_enabled(enabled: bool) -> void` / `is_fow_enabled() -> bool`
 - `clear_fow(initial_byte: int = 0) -> void`
@@ -136,6 +137,19 @@ Single-draw-call (`1 DC`) raymarched 2D voxel-like terrain with runtime craters,
   - `step_air_field(delta: float) -> void` — clamps `dt` to `[0..0.25]`, expires faded blasts (`age > 8.0` or `exp(-age * decay) < 0.01`).
   - `clear_air_field() -> void` / `get_air_field_stats() -> Dictionary` / `sample_air_force_xy(world_xy: Vector2, time_sec: float = -1.0, phase_seed: float = 0.0) -> Vector2` (exact CPU mirror of shader `eval_air_force_xy`).
 - Optional `vst2d/1` `"foliage"` section (7 validated keys in `FOLIAGE_STATE_KEYS`): `grass_enhanced`, `grass_density`, `grass_blade_height_px`, `grass_bend_gain`, `wind_vec_xy`, `wind_gust_strength`, `wind_gust_freq`. Omitted when all 7 match defaults; atomically validated on import (`Phase 1` reject before mutation, `Phase 2` reset + `clear_air_field()`).
+
+**`v1.7.0` Unified Searchlights, FoW-Safe Tactical Waves & `vpl_light_steps` (`+0 DC`, `0 B` VRAM)**
+- Searchlights (`MAX_SEARCHLIGHTS = 4`, modes `SEARCHLIGHT_STATIC = 0`, `SEARCHLIGHT_SWEEP = 1`, `SEARCHLIGHT_CIRCLE = 2`, `SEARCHLIGHT_FOLLOW = 3`, uniform `u_searchlights` block in shader):
+  - `set_searchlights(lights: Array) -> void` / `clear_searchlights() -> void` / `get_searchlights() -> Array[Dictionary]`
+  - `set_searchlight_follow_target(id: String, target_xy: Vector2) -> bool`
+  - `step_searchlights(dt: float) -> void`
+  - `get_searchlights_packed() -> Dictionary` / `sync_searchlights_to_batch(batch_or_units: Variant) -> void`
+  - `query_searchlight_reveal(world_xy: Vector2, respect_fow: bool = false) -> Dictionary` — exact CPU mirror returning `{revealed, strength, light_ids}`.
+- Tactical ground waves (`MAX_TACTICAL_WAVES = 4`, gated strictly on `fow_is_vis` in shader for zero shroud/explored leak):
+  - `trigger_sonic_wave(origin_xy: Vector2, dir_xy: Vector2, speed_vox_s: float = 140.0, max_range_vox: float = 180.0, half_width_vox: float = 14.0, refract_amp_vox: float = 5.0, color: Color = Color(0.55, 0.92, 1.0)) -> String`
+  - `trigger_laser_beam(p0_xy: Vector2, p1_xy: Vector2, duration_s: float = 0.35, core_w: float = 1.8, halo_w: float = 5.5, color: Color = Color(1.0, 0.22, 0.18)) -> String`
+  - `step_tactical_waves(dt: float) -> void` / `clear_tactical_waves() -> void` / `get_active_tactical_waves() -> Array[Dictionary]`
+- Chroma-preserving stepped lighting: `vpl_light_steps` (`0..32`, omitted from `vst2d/1` `"lighting"` when `0`); optional top-level `vst2d/1` `"searchlights"` omitted when empty.
 
 ---
 
@@ -191,6 +205,8 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 | `rotorcraft_enabled` | `false` | `v1.6.5` `RotorcraftBody2D` coupled pitch/roll & downwash/wake integration |
 | `pixel_snap_motion` | `true` | `v1.6.6` snap `quantize_micro = true` pose layers to art-pixel steps (`pixel_snap_step = 0.5`, range `0.05..4.0`) |
 | `altitude_vox` | `0.0` | `v1.6.6` standalone vertical lift (`0.0` when terrain-bound; lifts stack & offsets flat shadow) |
+| `clip_z_offset` | `0.0` (`0.0..128.0`, step `0.25`) | `v1.7.0` ground-plane slice clip wired across main, shadows, water reflection, quad bounds, sockets & `LegacyPerSlice` |
+| `vpl_light_steps` | `0` (`0..32`) | `v1.7.0` chroma-preserving stepped lighting on `SINGLE_QUAD_FAST` (`0` disabled) |
 
 ### Public Methods
 
@@ -199,6 +215,9 @@ Articulated Path A sprite-stack unit renderer. Uses `sprite_stack_fast.gdshader`
 - `set_terrain_binding(binding: Dictionary) -> void`
 - `set_unit_world_pos(wpos: Vector3) -> void`
 - `set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void`
+- `set_searchlights(count: int, origin_cone: PackedVector4Array, target_range: PackedVector4Array, col_int: PackedVector4Array) -> void` (`v1.7.0`)
+- `set_vpl_light_steps(steps: int) -> void` (`v1.7.0`, clamps `0..32`)
+- `get_effective_stack_height_vox() -> float` (`v1.7.0`, returns effective stack height for burrow calibration)
 - `get_root_part_id() -> String`
 - `set_batch_id_encoding(encode_alpha: bool, uid_5b: int) -> void`
 - `set_external_batch_targets(outline_rid: RID, shadow_rid: RID, eff_scale: float, rebuild_standalone: bool = true) -> void`
@@ -285,6 +304,7 @@ Shared offscreen outline/shadow compositor and Y-banded `MultiMeshInstance2D` sw
 1. `set_terrain_binding(binding: Dictionary) -> void`
 2. `update_swarm_camera_and_sun(yaw_deg: float, pitch_deg: float, sun_az_deg: float, sun_elev_deg: float, pixel_scale: float, terrain_z_min: float, terrain_z_max: float, swarm_key: String = "") -> void`
 3. `set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: PackedVector4Array) -> void`
+   - `v1.7.0` additions: `set_searchlights(count: int, origin_cone: PackedVector4Array, target_range: PackedVector4Array, col_int: PackedVector4Array) -> void` and `set_vpl_light_steps(steps: int) -> void` (synced to existing/late child units and MultiMesh swarms).
 4. `register_swarm_asset(swarm_key: String, manifest_path: String, config: Dictionary = {}) -> Error` — `config` keys: `pixel_scale`, `yaw_deg`, `pitch_deg`, `sun_az_deg`, `sun_elev_deg`, `z_scale`, `shadow_color`, `shading_bands`, `hue_shift_strength`, `self_shadow_strength`, `part_idx`, plus `v1.6.5` `flexible_foliage` (`bool`, default `false`), `max_bend_px` (`0.0` rigid / `12.0` flexible, clamped `0..48` — pads both main & shadow quads), `flex_gain` (`0..6`).
 5. `set_swarm_instances(swarm_key: String, instances: Array) -> void` — accepts `Vector2` or `Dictionary` entries (`pos`, `world_pos`, `flags`, `team_rgb`, `use_team`, `pixel_scale`, `custom_data`). Flag bit `0` = X-Ray, bit `1` = `fow_visible_in_explored`, bit `2` (`4`) = `flexible_foliage` GPU bend (rigid `bit 2 == 0` stays on untouched `0 px` diff path; main, flat shadow, and terrain-conforming shadow bend in lockstep via `eff_deform_shear`/`eff_deform_squash`).
 6. `get_swarm_draw_call_count(swarm_key: String = "") -> int`
@@ -325,6 +345,9 @@ Pure-math, zero-`res://`, zero-VRAM motion library (`11` groups / `15` public cl
 | `9` | `ChainBody2D` | `TOPOLOGY_TRAILING` (max turn + reverse anti-flip) & `TOPOLOGY_TETHERED` (PBD Verlet, wind, `pin_tail`) |
 | `10` | `BallisticHopBody2D` | Parabolic jump/dash/drop-pod/bounce + debris tumble (`angular_vel`, `bounce_friction`) + volume-preserving `xy_scale` |
 | `11a–11d` | `SignalBeacon2D`, `OrganicWave2D`, `OrbitPath2D`, `Actuator2D` | Periodic/scan-pause pulse scheduler; volume-preserving squash + S-wave; 3D elliptical/Lissajous orbit + lag; state-driven `0.0 <-> 1.0` buildings/doors/MCVs |
+| `12` (`v1.7.0`) | `SubterraneanBurrow2D` | 7-state underground burrow (`SURFACE/TURNING/DIGGING_IN/SUBTERRANEAN/ASCENDING/EMERGING/ABORTING`), `command_abort()`, `sync_height_from_stack()`, FoW-safe `clip_z_offset` sinking (never mutates `visible`) |
+| `13` (`v1.7.0`) | `JumpjetBody2D` | 5-state AGL flight (`GROUNDED/ASCENDING/HOVERING/CRUISING/DESCENDING`), radially clamped lean/bank shear, `WeakRef` thruster-wash cleanup on free/grounding |
+| `14` (`v1.7.0`) | `LocomotionOverrideStack2D` | Priority override stack (`MAX_STACK_DEPTH = 8`, 4 kinds: shove-spin, magnetic pull, airlift carry, EMP stall), `update_override_params()`, non-destructive sibling pose-layer preservation |
 
 Bundled in `addons/sprite_stack_2d/` by `cli.py install-sdk` and `export_asset_bundle` (never in `addons/voxel_path_b/`).
 
@@ -342,6 +365,7 @@ Pure-GDScript, zero-`res://`, zero-VRAM (`vram_bytes == 0`, `extra_dc == 0`) dec
   - Loops use monotonic `_elapsed`, staggered particle phase + breathing continuous nodes, `loop_period_s >= 0.05`, and smooth fade-out via `VfxInstance.stop(custom_fade_out_s = -1.0)` while continuing to animate (`is_looping()`, `is_stopping()`).
   - `act` (`windup_s`, `release_s`, `hits[]`, `recovery_s`) strictly supersedes root `game_feel` when `act.hits` is non-empty, is **hard-rejected when `loop: true`** (pass `"act": null` to clear inherited `act`), stable-sorts hits by `t_s`, sets `duration_s = max(visual_duration_s, max_hit_t)`, suppresses future hits when stopping/looping, and emits canonical `kind: "act_hit"` events via `pop_due_events()` (never short-circuiting on `_finished`).
 - **Public API:** `validate_and_compile(spec_or_preset: Variant) -> Dictionary`, `create_instance(...)`, `eval_envelope(env: Dictionary, t: float) -> Dictionary`, `get_preset_names()`, `get_all_preset_names()`, `get_preset(preset_name)`, NaN/Inf/`dt=0`/`dt=100` guarded; fires `start_s == 0.0` triggers synchronously on spawn.
+- **`v1.7.0` Tactical Wave Helpers (`vswave/1` schema):** `build_sonic_wave_spec(origin_xy, dir_xy, ...)` , `build_laser_beam_spec(p0_xy, p1_xy, ...)` , and `spawn_tactical_wave_on_terrain(terrain, wave_spec) -> String`.
 
 ---
 
@@ -349,7 +373,8 @@ Pure-GDScript, zero-`res://`, zero-VRAM (`vram_bytes == 0`, `extra_dc == 0`) dec
 
 Clean-room playable starter attached to `template_2d/Game2DStarterScene.tscn`. Loads SDK scripts dynamically from `["res://addons/sprite_stack_2d", "res://sprite_stack_2d", "res://"]` with zero SDK `class_name` annotations and exact `5` dry units at default boot.
 
-- **`Game2DCameraRig.gd` (`v1.6.7`):** `process_priority = -1`; `add_trauma_kick(dir_screen: Vector2, amplitude_px: float = 3.0, duration_sec: float = 0.16)`, `clear_trauma_kick()`, `step_trauma(delta: float)` snaps `Camera2D.offset` to integer `pixel_scale` multiples, refreshes `force_update_scroll()` + `terrain._update_draw_rect(true)` on offset change, and never mutates `center_vs`.
+- **`Game2DCameraRig.gd` (`v1.6.7` / `v1.7.0`):** `process_priority = -1`; `add_trauma_kick(dir_screen: Vector2, amplitude_px: float = 3.0, duration_sec: float = 0.16)`, `clear_trauma_kick()`, `step_trauma(delta: float)` snaps `Camera2D.offset` to integer `pixel_scale` multiples, refreshes `force_update_scroll()` + `terrain._update_draw_rect(true)` on offset change, and never mutates `center_vs`.
+- **`PixelPresenter2D` (`v1.7.0`, `pixel_presenter_2d.gdshader`):** 4-mode presenter (`0=nearest`, `1=sharp_bilinear`, `2=integer`, `3=crt_subtle`) using manual 4-tap `texelFetch` with analytic `fw` (zero `fwidth`/`dFdx`/`dFdy`) and anti-Moiré CRT scanlines without barrel curvature. Static helpers (on both `Game2DCameraRig.gd` and forwarded on `Game2DController.gd`): `compute_present_rect(src_size, disp_size, mode) -> Rect2`, `screen_to_game_px(screen_xy, src_size, disp_size, mode) -> Dictionary`, and `game_to_screen_px(game_px, src_size, disp_size, mode) -> Vector2`. Lifecycle switcher: `Game2DController.set_presenter_mode(mode_name_or_int, src_size = Vector2i.ZERO) -> int` (default `"nearest"` creates zero `SubViewport`; returning to `0` and `_exit_tree()` free presenter nodes synchronously with `orphans_delta == 0`).
 
 - **Constants:** `MAP_NAMES` (`skirmish_valley`, `urban_ruins`, `arctic_ridge`, `archipelago_straits`, `desert_canyon`), `DEFAULT_MAP_NAME` (`"skirmish_valley"`), `SWARM_KEY_TREES` (`"pine_tree"`), `TREE_COUNT` (`24`), `TREE_SWARM_FLAGS` (`2`), `TREE_SWARM_FLAGS_FLEX` (`6`, `TREE_SWARM_FLAGS | 4`), `RENDER_MODE_SINGLE_QUAD_FAST` (`1`), `TANK_MOVE_SPEED` (`42.0`), `TROOPER_MOVE_SPEED` (`28.0`), `TANK_FOW_RADIUS` (`160.0`), `TROOPER_FOW_RADIUS` (`115.0`), `TANK_RANGE_VOX` (`140.0`), `TROOPER_RANGE_VOX` (`82.0`), `MAX_TRANSIENT_LIGHTS` (`16`), `MUZZLE_FLASH_SEC` (`0.16`), `EXPLOSION_FLASH_SEC` (`0.55`).
 - **Exported properties:** `initial_map_name` (`DEFAULT_MAP_NAME`), `quicksave_path` (`"user://game2d_quicksave.vst2d.json"`), `start_with_fow` (`true`), `start_with_xray` (`true`).

@@ -420,7 +420,7 @@ class TestCrossStackContractsAndEcosystem(unittest.TestCase):
             )
 
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v284";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v285";', sw_text)
         self.assertNotIn("v279", sw_text)
         for fp in sorted(FRONTEND_DIR.rglob("*")):
             if fp.is_file() and fp.suffix in {".js", ".html", ".css", ".webmanifest"}:

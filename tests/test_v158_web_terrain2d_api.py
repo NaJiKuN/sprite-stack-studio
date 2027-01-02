@@ -316,7 +316,7 @@ class TestV158WebTerrain2DApi(unittest.IsolatedAsyncioTestCase):
     async def test_04_frontend_v282_cache_wiring_and_node_check(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v284";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v285";', sw_text)
 
         stale_hits: list[str] = []
         for path in sorted(FRONTEND_DIR.rglob("*")):

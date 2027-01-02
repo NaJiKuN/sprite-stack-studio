@@ -71,9 +71,10 @@ Shared across `CompiledCsgPart[]` and decoded `.vsvox` parts (`engine/ply_dsl.py
 
 ## 6. Lossless Round-Trip Checklist
 
-- `export-path-a` -> `import-slices`: verify `attach_z_phys` is preserved on child parts, `canonical_dz` matches, `z_remap_lut` deduplicates identical 4-map slices, and `ao_strength` defaults to `0.0` when Path A metadata marks AO baked.
+- `export-path-a` -> `import-slices`: verify `attach_z_phys` is preserved on child parts, `canonical_dz` matches, `z_remap_lut` deduplicates identical 4-map slices, and `ao_strength` defaults to `0.0` when Path A metadata marks AO baked. Optional `--hd-subpixel-2x` runs symmetric 4-pass `±0.25` 3D-normal + `z±1`-guided EPX+ refinement (`sizes/<aid>@2x/`, `0` off-palette pixels, `0.000` turret orbit wobble, frame-clamped `slices_per_frame`).
+- `export-spritesheet`: optional `--hd-subpixel-2x` (`.vsvox` inputs only; rejected cleanly on `vsvfx/1` JSON) interleaves 4 symmetric quarter-pixel DDA passes (`±0.25`) with pose-hash memoization, strictly `n4 == 4` interior pinhole closing, and `IoU = 1.0000` on oblique `15°/30°/45°` silhouettes.
 - `export-aseprite` -> `import-slices`: verify hidden `@meta` layer retains `pivot`, `sockets`, `socket_deltas`, `clips`, and `canonical_dz` even if layers are reordered.
-- `export-single-html --mode webgl2|canvas2d`: verify `window.VoxelViewer.setClip()`, `seek()`, `setMood()`, and `getMetrics()` work headlessly with zero external network fetches.
+- `export-single-html --mode webgl2|canvas2d`: verify `window.VoxelViewer.setClip()`, `seek()`, `setMood()`, and `getMetrics()` work headlessly with zero external network fetches. Optional `--presenter` (`nearest|sharp_bilinear|integer|crt_subtle`, default `nearest`) configures the 4-mode `PixelPresenter2D` composite (WebGL2 & `< 45 KB` Canvas2D).
 
 ## 7. `G5 Multi-Cue Visual Diff` (`--ref`), Convex `AO` Guard, Blender Bridge & Pitfalls
 

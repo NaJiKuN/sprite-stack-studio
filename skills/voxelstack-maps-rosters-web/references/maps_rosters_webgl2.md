@@ -65,7 +65,7 @@ Implemented in `frontend/modules/track_b_editor_gl.js` (ES module, Node-importab
 - **Undo/Redo**: `MAX_UNDO_STEPS = 20` with full pyramid rebuild and `u_z_min`/`u_z_max` refresh.
 - **RFC-1950 Transport**: `zlibCompressRfc1950` / `zlibDecompressRfc1950` use concurrent write/read draining (Web Streams `CompressionStream("deflate")` in browser, `node:zlib` in Node) to avoid deadlocks above 64 KB; `bytesToBase64Chunked` uses `BASE64_CHUNK_BYTES = 16384`.
 - **`tab_map_roster.js`**: connects left map/2D/`vst2d/1` panel (enforcing 256 KB limit on imported `vst2d/1` JSON, `yaw_deg`, `pitch_deg` in `15..80`, `pixel_scale` in `1.0..8.0`) and right Dual-Atlas SB gauge + roster builder + `sim/probe` panel.
-- **Service Worker (`frontend/sw.js`)**: `CACHE_NAME = "voxelstack-shell-v284"` (`?v=284`), `32` `SHELL_URLS`, network-first, bypasses non-`GET`, cross-origin, and `/api/`.
+- **Service Worker (`frontend/sw.js`)**: `CACHE_NAME = "voxelstack-shell-v285"` (`?v=285`), `32` `SHELL_URLS`, network-first, bypasses non-`GET`, cross-origin, and `/api/`.
 
 ### `v1.6.4` Water Lab, Turning Wake Parity & `vst2d/1` Validator
 - **`track_b_editor_gl.js` water parity**: mirrors `VoxelTerrainCanvas2D`'s 6-layer pixel water (`water_layers_mask` bitfield `0..63`, `water_quantize_levels` `0..16`, `wake_trail_budget` `20..128`) and curved sailed-path wakes via `validateWaterState(raw)`, `computeWaterWaveOffset(wx, wy, timeSec, amp)`, `rankWaterWakeSources(sources, camCenterXY, maxSlots, reservedSlots)`, `registerWaterWakeSource(id, worldXY, dirXY, speed, halfLen, halfW, reserved)`, `unregisterWaterWakeSource(id)`, `stepWaterWakes(dt)`, and `demoWakeEnabled`.
@@ -88,10 +88,10 @@ Implemented in `frontend/modules/track_b_editor_gl.js` (ES module, Node-importab
 
 ### `v1.6.7` Declarative Pixel VFX (`vsvfx/1`) JS Runtime & Track B Integration
 - **`runtime/sprite_stack_runtime.js` (`0` new JS files -> exact `22` JS files):** exports `BUILTIN_PALETTES` (`144` hex stops), `BUILTIN_VFX_PRESETS` (6 presets), `mulberry32Step` (bit-exact with Python & Godot), `getVfxPreset`, `validateVfxTree`, `compileVfxTree` (Oklab ramp lock + explicit `degraded`/`schema_notes`), `evalVfxEnvelope`, `VfxTreePlayer2D`, and `drawVfxTree2D(ctx, player, cx, cy, pixelScale = 2, zFilter = "all")`.
-- **`frontend/modules/track_b_editor_gl.js` (`sw.js v284`):** imports via Node+browser-safe relative `import { compileVfxTree } from "../../runtime/sprite_stack_runtime.js?v=284";` and exposes `playVfxTree(specOrPreset, worldXY)` routing `shockwave` -> `triggerBlastShockwave()` and `light_pulse` -> transient `pointLights` (`249,418 B` VRAM, `+0` uniforms).
+- **`frontend/modules/track_b_editor_gl.js` (`sw.js v285`):** imports via Node+browser-safe relative `import { compileVfxTree } from "../../runtime/sprite_stack_runtime.js?v=285";` and exposes `playVfxTree(specOrPreset, worldXY)` routing `shockwave` -> `triggerBlastShockwave()` and `light_pulse` -> transient `pointLights` (`249,418 B` VRAM, `+0` uniforms).
 - **Apache-2.0 clean-room inspiration:** `vsvfx/1` declarative schema, 5-stage temporal envelope, and explicit `degraded`/`schema_notes` verification reporting are inspired by `OpenDCAI/GameFactory-3A` (Apache-2.0 — zero copied code or extra deps).
 
-### `v1.6.8` PixelFX Craft JS/Canvas2D Parity (`v284`, `0` New JS)
+### `v1.6.8` PixelFX Craft JS/Canvas2D Parity (`v285`, `0` New JS)
 - **`runtime/sprite_stack_runtime.js` parity (`22` JS files exact, `+0` deps):** exports `VFX_RAMPS` (`25`), integer half-up `fitRamp(ramp, n)`, `VFX_EXTENDED_PRESETS` (`18`: `9` loops + `9` one-shots), `ALL_VFX_PRESETS` (`24`; `BUILTIN_VFX_PRESETS` stays `6`), `getAllVfxPresetNames()`, `VFX_FADE_MODES`, `VFX_EASE_MODES`, `BAYER4`, `bayer4Keep(px, py, alpha)`, `evalVfxEase(mode, t)`, floor-based `vfxCycle(t, periodS)`, 2-octave pure-float64 `vfxLoopNoise(px, py, phase, seed)`, `transformLocalXY()`, and `transformLocalAngle()`.
 - **`VfxTreePlayer2D` & behind-ink `"lighter"` glow in `drawVfxTree2D`:** adds monotonic `_elapsed`, anti-blink loops, `stop()`, `isLooping()`, `isStopping()`, canonical `act_hit` events (superseding `game_feel`, hard-rejected with `loop: true`), pre-dither 4-edge exterior outline for `fade_mode === "bayer4"`, stable `(pi & 3, (pi >> 2) & 3)` on `1×1` specks, single-pass half-up `"shrink"`, and per-z-layer isolated `"lighter"` additive glow strictly behind crisp outlined primitives (preserving `{ saved: 1, restored: 1 }` when `glow_k == 0`).
 - **`TrackBEditorState.playVfxTree` (`track_b_editor_gl.js`):** resolves all `24` presets via `compileVfxTree()`, clamps transient `light_pulse` `ttl` to a finite duration even for `loop: true` (prevents leaking `MAX_POINT_LIGHTS = 16`), and returns read-only `act_summary: { hit_count, peak_kick_px, duration_s }` (`249,418 B` VRAM, `+0` GLSL uniforms).
@@ -114,7 +114,7 @@ Implemented in `engine/html_exporter.py` (zero-CORS classic IIFE `<script>` safe
 
 - **Modes**: `webgl2` (embeds `voxel_dda.glsl`, `voxel_impostor.glsl`, `voxel_post.glsl`, runtime modules, and 10 extracted symbols from `runtime/sprite_stack_runtime.js`) and `canvas2d` (compact <= 254-color palette Span-RLE turntable).
 - **Moods** (both modes): `studio`, `noon`, `dusk`, `desert-haze`, `cyber-night` (`"night"` aliases `"cyber-night"`).
-- **CLI**: `python3 cli.py export-single-html <vsvox_file> --out <viewer.html> --title <str> --mode webgl2|canvas2d --steps 48 --view-mode final|sprite_stack|normals|volume_ao|wipe`
+- **CLI**: `python3 cli.py export-single-html <vsvox_file> --out <viewer.html> --title <str> --mode webgl2|canvas2d --steps 48 --view-mode final|sprite_stack|normals|volume_ao|wipe --presenter nearest|sharp_bilinear|integer|crt_subtle`
 
 ### `window.VoxelViewer` API
 | Method | Modes | Behavior |
@@ -138,6 +138,11 @@ Implemented in `engine/html_exporter.py` (zero-CORS classic IIFE `<script>` safe
 - **Live `SPRITE STACK` (`marchStack`) & Diagonal Wipe (`runtime/shaders/voxel_dda.glsl`, `voxel_post.glsl`):** `uViewMode` (`0=final`, `1=sprite_stack`, `2=normals`, `3=volume_ao`, `4=wipe`), `uStackGap` (default `0.38`), `uWipeOffset`. `marchStack` handles `6-DOF` rays (`dG.z >= 0`, horizontal `|dG.z| < 1e-5`, cutaway `cell.x == 0`), splits `wipe` into 4 bands (`FINAL | SPRITE STACK | NORMALS | VOLUME AO`), disables outlines on modes `1..3` (and masks `wipe` outlines to `FINAL` so `1 px` air gaps stay clean), and quantizes composite wipe seams to art-pixel UV centers with bloom suppressed over `NORMALS`/`VOLUME AO`.
 - **Headless WebGL2 / SwiftShader `gl.finish()` readback pitfall:** Before pixel readbacks (`readPixels`, canvas screenshots, or `G4` parity checks) in headless Chromium/SwiftShader, issue `gl.finish()` after `renderFrame()` and read back within the same frame/tick (or with `preserveDrawingBuffer: true`); otherwise asynchronous tiling returns stale or zeroed pixels even when shaders compiled cleanly.
 
+### `v1.7.0` WebGL2 & Canvas2D `PixelPresenter2D` (`--presenter`)
+- **`runtime/shaders/voxel_post.glsl` (`DISPLAY_COMPOSITE_FRAG`):** adds `uPresenterMode` (`0=nearest`, `1=sharp_bilinear`, `2=integer`, `3=crt_subtle`), `uDisplaySize`, and `uCrtStrength` (`+16 B`, `0` extra samplers). Mode `0` runs verbatim; modes `1..3` compute the letterboxed present rect with `floor(x + 0.5)` and manual 4-tap `texelFetch` with analytic `fw` (zero `fwidth`/`dFdx`/`dFdy`) and anti-Moiré CRT scanlines with zero barrel curvature.
+- **`runtime/voxel_gl_runtime.js` (`0` new JS files):** inline `export function` helpers `computePresentRect(srcW, srcH, dispW, dispH, mode)` and `screenToGamePx(sx, sy, srcW, srcH, dispW, dispH, mode)`, plus optional `opts.presenterMode` (`0..3`) and `opts.artSize` (`[w, h] | null`).
+- **Canvas2D HTML & REST validation:** `export-single-html --presenter` supports both WebGL2 and zero-WebGL Canvas2D (`< 45 KB`); `POST /api/v2/export/single-html` validates `presenter` against `{"nearest", "sharp_bilinear", "integer", "crt_subtle"}` and returns HTTP `400` on invalid values.
+
 ## 6. Lessons (Failure -> Guard -> Gate)
 
 | Failure Mode | Guard | Gate |
@@ -146,4 +151,4 @@ Implemented in `engine/html_exporter.py` (zero-CORS classic IIFE `<script>` safe
 | Static `replayCraters()` spawns spurious shockwaves on reload/undo | Emit `triggerBlastShockwave()` only on live interactive `crater` brush strokes | `G31` / `test_v165_foliage_editor.mjs` |
 | Grass/air textures pushing Track B over `256 KB` VRAM cap | Uniform-only air arrays (`4` rotors, `8` blasts) + reuse `splat_tex`/`tread_tex` (`+0 B` VRAM, `249,418 B`) | `G31-VK` + WebGL2 |
 | Ground-unit brush parting causes fan-like rotor flutter or adds uniforms | Pack `flutterAmp = 0.0` into existing unused `.w` slot of `u_rotor_rad_ge_ph[4]` (`0.22` default for rotors; `+0` uniforms / `+0 B` VRAM) | `G32-CPU` / `test_v166_motion_runtime.mjs` |
-| Root-relative `/runtime/...` import crashes Node ESM tests | Import via relative `../../runtime/sprite_stack_runtime.js?v=284` and update `sw.js` `voxelstack-shell-v284` (`SHELL_URLS == 32`) + all 10 cache-contract tests atomically | `test_v167_vfx_runtime.mjs` / `test_v157–test_v166` |
+| Root-relative `/runtime/...` import crashes Node ESM tests | Import via relative `../../runtime/sprite_stack_runtime.js?v=285` and update `sw.js` `voxelstack-shell-v285` (`SHELL_URLS == 32`) + all 10 cache-contract tests atomically | `test_v167_vfx_runtime.mjs` / `test_v157–test_v166` |
