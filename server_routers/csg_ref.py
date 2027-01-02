@@ -20,6 +20,8 @@ import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from PIL import Image, UnidentifiedImageError
 
+from engine import aesthetic_qa as engine_aes
+from engine import agent_loop as engine_agent
 from engine import csg_voxel as engine_csg
 from engine import distance_field as engine_df
 from engine import doc_router as engine_doc_router
@@ -681,6 +683,87 @@ async def api_v2_llm_author_check(request: Request) -> dict[str, Any]:
         await close_uploads(files)
 
 
+def _compile_spec_to_vsvox(
+    spec: dict[str, Any],
+    out_dir: Path,
+    aid: str,
+    *,
+    ao_strength: float,
+    drop_floating: bool,
+) -> tuple[Path, list[dict[str, Any]]]:
+    schema = str(spec.get("schema") or "vscsg/2")
+    if schema == engine_ply.PLY_SCHEMA:
+        built = engine_ply.build_vsvox_from_ply(
+            spec, out_dir=str(out_dir), asset_id=aid,
+            ao_strength=ao_strength, drop_floating=drop_floating, strict=True,
+        )
+        return Path(built["vsvox_path"]), list(built["diagnostics"])
+    bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True)
+    vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
+        bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
+    )
+    vp = engine_vsvox.write_vsvox_file(out_dir / f"{aid}.vsvox", vsvox_bytes)
+    engine_vsvox.write_vsvox_manifest(vp, vsvox_bytes)
+    return vp, []
+
+
+def _run_self_repair_for_author_check(
+    spec_obj: dict[str, Any],
+    work_dir: Path,
+    aid: str,
+    *,
+    role: str,
+    biome: str | None,
+    yaw_deg: float,
+    elev_deg: float | None,
+    ao_strength: float,
+    drop_floating: bool,
+    before_score: float | None,
+    before_strip_b64: str | None,
+) -> dict[str, Any]:
+    rep = engine_agent.auto_repair_spec(spec_obj, role=role)
+    applied = bool(rep.get("changed", False))
+    repaired_spec = rep.get("repaired_spec")
+    after_ok = bool(rep.get("after_ok", False))
+    after_score: float | None = before_score
+    after_strip_b64: str | None = before_strip_b64
+
+    if applied and isinstance(repaired_spec, dict):
+        repaired_dir = (work_dir / "repaired").resolve()
+        repaired_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            rep_vsvox, _ = _compile_spec_to_vsvox(
+                repaired_spec, repaired_dir, aid,
+                ao_strength=ao_strength, drop_floating=drop_floating,
+            )
+            rep_lr = engine_inv.render_look_round_strip(
+                str(rep_vsvox), repaired_dir, yaw_deg=yaw_deg, elev_deg=elev_deg, asset_id=aid,
+            )
+            after_strip_b64 = png_bytes_to_data_url(Path(rep_lr["strip_path"]).read_bytes())
+            rep_aes = engine_aes.audit_asset_aesthetics(
+                rep_vsvox, biome=(biome or "temperate"), role=role,
+            )
+            after_score = rep_aes["aesthetic_score"]
+        except (*_VSVOX_DECODE_EXCS, OSError, KeyError):
+            after_ok = False
+            after_score = None
+            after_strip_b64 = None
+        finally:
+            shutil.rmtree(repaired_dir, ignore_errors=True)
+
+    return {
+        "applied": applied,
+        "before_ok": bool(rep.get("before_ok", False)),
+        "after_ok": after_ok,
+        "patches": list(rep.get("patch_log") or []),
+        "before_score": before_score,
+        "after_score": after_score,
+        "before_strip_png_b64": before_strip_b64,
+        "after_strip_png_b64": after_strip_b64,
+        "repaired_spec": repaired_spec,
+    }
+
+
 async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
     t0 = time.perf_counter()
     uid = uuid.uuid4().hex[:8]
@@ -697,6 +780,22 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
         )
         assert ao_strength is not None
         drop_floating = parse_bool_field(fields.get("drop_floating"), default=False)
+        auto_repair = parse_bool_field(fields.get("auto_repair"), default=False)
+
+        raw_biome = fields.get("biome")
+        biome: str | None = None
+        if raw_biome is not None:
+            if not isinstance(raw_biome, str):
+                raise HTTPException(status_code=400, detail="Field 'biome' must be a string")
+            biome_key = raw_biome.strip().lower()
+            if biome_key:
+                if biome_key not in engine_aes.BIOME_ALIASES:
+                    valid_biomes = ", ".join(sorted(engine_aes.BIOME_ALIASES.keys()))
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid biome '{raw_biome}'. Expected one of: {valid_biomes}",
+                    )
+                biome = engine_aes.BIOME_ALIASES[biome_key]
 
         vsvox_up = files.get("vsvox_file") or files.get("file")
         vsvox_path_raw = fields.get("vsvox_path")
@@ -709,6 +808,7 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
             spec_raw = fields.get("csg_spec")
         diagnostics: list[dict[str, Any]] = []
         source_schema = "vsvox"
+        spec_for_repair: dict[str, Any] | None = None
 
         if vsvox_up is not None:
             aid = sanitize_id(str(fields.get("asset_id") or Path(str(vsvox_up.filename or "asset")).stem))
@@ -734,6 +834,7 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
             else:
                 raise HTTPException(status_code=400, detail="Provide 'spec', 'vsvox_path', or 'vsvox_file'")
 
+            spec_for_repair = copy.deepcopy(spec)
             source_schema = str(spec.get("schema") or "vscsg/2")
             aid = sanitize_id(str(fields.get("asset_id") or spec.get("asset_id") or "asset"))
             if source_schema == engine_ply.PLY_SCHEMA:
@@ -746,8 +847,7 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
                         h = str(d.get("repair_hint") or "").strip()
                         if h and h not in hints:
                             hints.append(h)
-                    shutil.rmtree(work_dir, ignore_errors=True)
-                    return {
+                    fail_resp: dict[str, Any] = {
                         "ok": False,
                         "asset_id": aid,
                         "source_schema": source_schema,
@@ -757,15 +857,44 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
                         "repair_hints": hints,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                     }
+                    if auto_repair:
+                        fail_resp["self_repair"] = _run_self_repair_for_author_check(
+                            spec_for_repair, work_dir, aid,
+                            role=role, biome=biome, yaw_deg=yaw_deg, elev_deg=elev_deg,
+                            ao_strength=ao_strength, drop_floating=drop_floating,
+                            before_score=None, before_strip_b64=None,
+                        )
+                        fail_resp["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    return fail_resp
                 try:
-                    built = engine_ply.build_vsvox_from_ply(
-                        spec, out_dir=str(work_dir), asset_id=aid,
-                        ao_strength=ao_strength, drop_floating=drop_floating, strict=True,
+                    vsvox_path, diagnostics = _compile_spec_to_vsvox(
+                        spec, work_dir, aid, ao_strength=ao_strength, drop_floating=drop_floating,
                     )
                 except _VSVOX_DECODE_EXCS as exc:
+                    if auto_repair:
+                        sr = _run_self_repair_for_author_check(
+                            spec_for_repair, work_dir, aid,
+                            role=role, biome=biome, yaw_deg=yaw_deg, elev_deg=elev_deg,
+                            ao_strength=ao_strength, drop_floating=drop_floating,
+                            before_score=None, before_strip_b64=None,
+                        )
+                        val_diags = engine_roster.attach_repair_hints(
+                            [{"code": "PLY_BUILD_ERROR", "severity": "error", "message": str(exc)}]
+                        )
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                        return {
+                            "ok": False,
+                            "asset_id": aid,
+                            "source_schema": source_schema,
+                            "errors": [f"PLY build failed: {exc}"],
+                            "warnings": [],
+                            "diagnostics": val_diags,
+                            "repair_hints": [str(d["repair_hint"]) for d in val_diags if d.get("repair_hint")],
+                            "self_repair": sr,
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        }
                     raise HTTPException(status_code=400, detail=f"PLY build failed: {exc}") from exc
-                vsvox_path = Path(built["vsvox_path"])
-                diagnostics = list(built["diagnostics"])
             else:
                 val = engine_csg.csg_validate(spec)
                 if not val["ok"]:
@@ -778,8 +907,7 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
                         h = str(d.get("repair_hint") or "").strip()
                         if h and h not in hints:
                             hints.append(h)
-                    shutil.rmtree(work_dir, ignore_errors=True)
-                    return {
+                    fail_resp = {
                         "ok": False,
                         "asset_id": aid,
                         "source_schema": source_schema,
@@ -789,15 +917,44 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
                         "repair_hints": hints,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                     }
+                    if auto_repair:
+                        fail_resp["self_repair"] = _run_self_repair_for_author_check(
+                            spec_for_repair, work_dir, aid,
+                            role=role, biome=biome, yaw_deg=yaw_deg, elev_deg=elev_deg,
+                            ao_strength=ao_strength, drop_floating=drop_floating,
+                            before_score=None, before_strip_b64=None,
+                        )
+                        fail_resp["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    return fail_resp
                 try:
-                    bundle = engine_csg.compile_csg_spec(spec, drop_floating=drop_floating, strict=True)
-                    vsvox_bytes = engine_csg.compiled_csg_to_vsvox_bytes(
-                        bundle, ao_strength=ao_strength, precompute_df="on", has_true_underside=True,
+                    vsvox_path, diagnostics = _compile_spec_to_vsvox(
+                        spec, work_dir, aid, ao_strength=ao_strength, drop_floating=drop_floating,
                     )
                 except _VSVOX_DECODE_EXCS as exc:
+                    if auto_repair:
+                        sr = _run_self_repair_for_author_check(
+                            spec_for_repair, work_dir, aid,
+                            role=role, biome=biome, yaw_deg=yaw_deg, elev_deg=elev_deg,
+                            ao_strength=ao_strength, drop_floating=drop_floating,
+                            before_score=None, before_strip_b64=None,
+                        )
+                        val_diags = engine_roster.attach_repair_hints(
+                            [{"code": "CSG_BUILD_ERROR", "severity": "error", "message": str(exc)}]
+                        )
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                        return {
+                            "ok": False,
+                            "asset_id": aid,
+                            "source_schema": source_schema,
+                            "errors": [f"CSG build failed: {exc}"],
+                            "warnings": [],
+                            "diagnostics": val_diags,
+                            "repair_hints": [str(d["repair_hint"]) for d in val_diags if d.get("repair_hint")],
+                            "self_repair": sr,
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        }
                     raise HTTPException(status_code=400, detail=f"CSG build failed: {exc}") from exc
-                vsvox_path = engine_vsvox.write_vsvox_file(work_dir / f"{aid}.vsvox", vsvox_bytes)
-                engine_vsvox.write_vsvox_manifest(vsvox_path, vsvox_bytes)
 
         # Always pass the built .vsvox path so look-round runs in `vsvox_ndotl` mode!
         try:
@@ -846,13 +1003,14 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
             if h and h not in repair_hints:
                 repair_hints.append(h)
 
-        return {
+        strip_b64 = png_bytes_to_data_url(strip_bytes)
+        resp: dict[str, Any] = {
             "ok": bool(val_rep.get("ok", False)) and not bool(aud["baked_shadow_audit"]["warning_flagged"]),
             "asset_id": aid,
             "source_schema": source_schema,
             "vsvox_path": str(vsvox_path),
             "strip_path": lr["strip_path"],
-            "strip_png_b64": png_bytes_to_data_url(strip_bytes),
+            "strip_png_b64": strip_b64,
             "audit_path": lr["audit_path"],
             "audit_summary": {
                 "baked_mode": aud["baked_shadow_audit"]["mode"],
@@ -870,6 +1028,31 @@ async def _handle_llm_author_check(fields: dict[str, Any], files: dict[str, Any]
             "warnings": list(aud.get("warnings") or []) + list(val_rep.get("warnings") or []),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
+        aes_score: float | None = None
+        if biome is not None:
+            aes = engine_aes.audit_asset_aesthetics(vsvox_path, biome=biome, role=role)
+            aes_score = aes["aesthetic_score"]
+            resp["aesthetic_audit"] = aes
+            resp["aesthetic_summary"] = aes["summary"]
+
+        if auto_repair and spec_for_repair is not None:
+            if aes_score is None:
+                before_aes = engine_aes.audit_asset_aesthetics(
+                    vsvox_path, biome=(biome or "temperate"), role=role,
+                )
+                aes_score = before_aes["aesthetic_score"]
+            resp["self_repair"] = _run_self_repair_for_author_check(
+                spec_for_repair, work_dir, aid,
+                role=role, biome=biome, yaw_deg=yaw_deg, elev_deg=elev_deg,
+                ao_strength=ao_strength, drop_floating=drop_floating,
+                before_score=aes_score, before_strip_b64=strip_b64,
+            )
+
+        if biome is not None or (auto_repair and spec_for_repair is not None):
+            resp["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        return resp
     except BaseException:
         shutil.rmtree(work_dir, ignore_errors=True)
         raise
