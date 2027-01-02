@@ -8,6 +8,7 @@
  * 5. 2D Voxel Tileset (Wang-16 / Blob-47 multi-map atlas + Godot 4.4 TileSet ZIP)
  */
 
+import { t, applyI18nToContainer } from "../i18n.js?v=285";
 import {
   exportSpritesheet,
   exportPathA,
@@ -32,6 +33,40 @@ function fmtNum(v, digits = 3) {
   return Number.isFinite(n) ? n.toFixed(digits) : "--";
 }
 
+function tr(key, fallback, vars = null) {
+  if (typeof t !== "function") return fallback;
+  const v = t(key, vars);
+  return v && v !== key ? v : fallback;
+}
+
+function applyI18nSafe(root) {
+  if (!root) return;
+  root.querySelectorAll("[data-i18n]").forEach((el) => {
+    if (el.dataset.i18nFallback === undefined) el.dataset.i18nFallback = el.textContent;
+  });
+  root.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    if (el.dataset.i18nPhFallback === undefined) el.dataset.i18nPhFallback = el.getAttribute("placeholder") || "";
+  });
+  root.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    if (el.dataset.i18nTitleFallback === undefined) el.dataset.i18nTitleFallback = el.getAttribute("title") || "";
+  });
+  if (typeof applyI18nToContainer === "function") {
+    applyI18nToContainer(root);
+  }
+  root.querySelectorAll("[data-i18n]").forEach((el) => {
+    const k = el.getAttribute("data-i18n");
+    if (k && el.textContent === k) el.textContent = el.dataset.i18nFallback || "";
+  });
+  root.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    const k = el.getAttribute("data-i18n-placeholder");
+    if (k && el.getAttribute("placeholder") === k) el.setAttribute("placeholder", el.dataset.i18nPhFallback || "");
+  });
+  root.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    const k = el.getAttribute("data-i18n-title");
+    if (k && el.getAttribute("title") === k) el.setAttribute("title", el.dataset.i18nTitleFallback || "");
+  });
+}
+
 function badgeHtml(ok, passText = "PASS", warnText = "WARN") {
   const cls = ok ? "v153-badge v153-badge-pass" : "v153-badge v153-badge-warn";
   return `<span class="${cls}">${esc(ok ? passText : warnText)}</span>`;
@@ -48,28 +83,28 @@ export function initUniversalExportTab(container, ctx = {}) {
     <div class="v153-export-shell">
       <div class="v153-export-top">
         <label class="v153-field v153-field-grow">
-          <span>Source .vsvox Asset Path</span>
+          <span data-i18n="exp_source_path">Source .vsvox Asset Path</span>
           <input id="v153-exp-path" class="cad-input" type="text" value="adapters/godot/vertical_slice/assets/trooper.vsvox" />
         </label>
         <label class="v153-field v153-field-md">
-          <span>Asset ID (optional)</span>
-          <input id="v153-exp-asset-id" class="cad-input" type="text" placeholder="auto from filename" />
+          <span data-i18n="exp_asset_id">Asset ID (optional)</span>
+          <input id="v153-exp-asset-id" class="cad-input" type="text" placeholder="auto from filename" data-i18n-placeholder="exp_asset_id_ph" />
         </label>
       </div>
 
       <div class="seg-group" id="v153-exp-subtabs" role="tablist">
-        <button class="seg-btn active" type="button" data-exp-tab="spritesheet">Spritesheet + Loop-Seam</button>
-        <button class="seg-btn" type="button" data-exp-tab="path_a">Path A (Tight Rect + Articulated)</button>
-        <button class="seg-btn" type="button" data-exp-tab="aseprite">Aseprite (.aseprite)</button>
-        <button class="seg-btn" type="button" data-exp-tab="single_html">Single-File HTML</button>
-        <button class="seg-btn" type="button" data-exp-tab="tileset_2d">2D Voxel Tileset</button>
+        <button class="seg-btn active" type="button" data-exp-tab="spritesheet" data-i18n="exp_tab_spritesheet">Spritesheet + Loop-Seam</button>
+        <button class="seg-btn" type="button" data-exp-tab="path_a" data-i18n="exp_tab_path_a">Path A (Tight Rect + Articulated)</button>
+        <button class="seg-btn" type="button" data-exp-tab="aseprite" data-i18n="exp_tab_aseprite">Aseprite (.aseprite)</button>
+        <button class="seg-btn" type="button" data-exp-tab="single_html" data-i18n="exp_tab_single_html">Single-File HTML</button>
+        <button class="seg-btn" type="button" data-exp-tab="tileset_2d" data-i18n="exp_tab_tileset_2d">2D Voxel Tileset</button>
       </div>
 
       <!-- SUBTAB 1: SPRITESHEET -->
       <section class="v153-card" id="v153-exp-pane-spritesheet">
         <div class="v153-row v153-row-4">
           <label class="v153-field">
-            <span>Directions</span>
+            <span data-i18n="exp_directions">Directions</span>
             <select id="v153-ss-dirs" class="cad-select">
               <option value="8">8 dirs</option>
               <option value="16" selected>16 dirs</option>
@@ -77,7 +112,7 @@ export function initUniversalExportTab(container, ctx = {}) {
             </select>
           </label>
           <label class="v153-field">
-            <span>Shadow</span>
+            <span data-i18n="exp_shadow">Shadow</span>
             <select id="v153-ss-shadow" class="cad-select">
               <option value="projected" selected>projected</option>
               <option value="oval">oval</option>
@@ -85,7 +120,7 @@ export function initUniversalExportTab(container, ctx = {}) {
             </select>
           </label>
           <label class="v153-field">
-            <span>Outline (px)</span>
+            <span data-i18n="exp_outline">Outline (px)</span>
             <input id="v153-ss-outline" class="cad-input" type="number" min="0" max="2" step="1" value="1" />
           </label>
           <label class="v153-field">
@@ -95,14 +130,15 @@ export function initUniversalExportTab(container, ctx = {}) {
         </div>
 
         <div class="v153-check-row">
-          <span class="v153-mini-lbl">--maps Channels:</span>
+          <span class="v153-mini-lbl" data-i18n="exp_maps_channels">--maps Channels:</span>
           <label class="v153-check"><input type="checkbox" class="cad-check" data-ss-map="normal" checked /><span>normal</span></label>
           <label class="v153-check"><input type="checkbox" class="cad-check" data-ss-map="emissive" checked /><span>emissive</span></label>
           <label class="v153-check"><input type="checkbox" class="cad-check" data-ss-map="depth" checked /><span>depth</span></label>
+          <label class="v153-check"><input id="v153-ss-hd2x" type="checkbox" class="cad-check" /><span data-i18n="exp_hd_subpixel_2x">HD Sub-Pixel 2x</span></label>
         </div>
 
         <div class="v153-actions">
-          <button id="v153-btn-exp-ss" class="btn btn-primary btn-sm" type="button">Export Spritesheet + Audit</button>
+          <button id="v153-btn-exp-ss" class="btn btn-primary btn-sm" type="button" data-i18n="exp_btn_ss">Export Spritesheet + Audit</button>
         </div>
 
         <div id="v153-ss-result" class="v153-result-box" hidden></div>
@@ -112,7 +148,7 @@ export function initUniversalExportTab(container, ctx = {}) {
       <section class="v153-card" id="v153-exp-pane-path_a" hidden>
         <div class="v153-row">
           <label class="v153-field v153-field-sm">
-            <span>Export Scale</span>
+            <span data-i18n="exp_scale">Export Scale</span>
             <input id="v153-pa-scale" class="cad-input" type="number" step="0.25" min="0.25" max="4.0" value="1.0" />
           </label>
           <label class="v153-field v153-field-md">
@@ -121,24 +157,28 @@ export function initUniversalExportTab(container, ctx = {}) {
           </label>
           <label class="v153-check v153-check-align">
             <input id="v153-pa-dedup" class="cad-check" type="checkbox" checked />
-            <span>4-Map Dedup (z_remap_lut)</span>
+            <span data-i18n="exp_dedup">4-Map Dedup (z_remap_lut)</span>
+          </label>
+          <label class="v153-check v153-check-align">
+            <input id="v153-pa-hd2x" class="cad-check" type="checkbox" />
+            <span data-i18n="exp_hd_subpixel_2x">HD Sub-Pixel 2x</span>
           </label>
           <label class="v153-check v153-check-align">
             <input id="v153-pa-godot" class="cad-check" type="checkbox" />
-            <span>Include Godot Adapter (SpriteStack2D + Batch2D + AngleCache2D)</span>
+            <span data-i18n="exp_include_godot">Include Godot Adapter (SpriteStack2D + Batch2D + AngleCache2D)</span>
           </label>
         </div>
         <div class="v153-actions">
-          <button id="v153-btn-exp-pa" class="btn btn-primary btn-sm" type="button">Export Articulated Path A</button>
+          <button id="v153-btn-exp-pa" class="btn btn-primary btn-sm" type="button" data-i18n="exp_btn_pa">Export Articulated Path A</button>
         </div>
         <div id="v153-pa-result" class="v153-result-box" hidden></div>
       </section>
 
       <!-- SUBTAB 3: ASEPRITE -->
       <section class="v153-card" id="v153-exp-pane-aseprite" hidden>
-        <p class="v153-hint-p">Exports every voxel part and Z-slice into a native layered <code>.aseprite</code> file with animation clips preserved.</p>
+        <p class="v153-hint-p" data-i18n="exp_ase_hint">Exports every voxel part and Z-slice into a native layered .aseprite file with animation clips preserved.</p>
         <div class="v153-actions">
-          <button id="v153-btn-exp-ase" class="btn btn-primary btn-sm" type="button">Export .aseprite</button>
+          <button id="v153-btn-exp-ase" class="btn btn-primary btn-sm" type="button" data-i18n="exp_btn_ase">Export .aseprite</button>
         </div>
         <div id="v153-ase-result" class="v153-result-box" hidden></div>
       </section>
@@ -147,18 +187,27 @@ export function initUniversalExportTab(container, ctx = {}) {
       <section class="v153-card" id="v153-exp-pane-single_html" hidden>
         <div class="v153-row">
           <label class="v153-field v153-field-grow">
-            <span>Viewer Title (optional)</span>
-            <input id="v153-html-title" class="cad-input" type="text" placeholder="VoxelStack Standalone Viewer" />
+            <span data-i18n="exp_html_title">Viewer Title (optional)</span>
+            <input id="v153-html-title" class="cad-input" type="text" placeholder="VoxelStack Standalone Viewer" data-i18n-placeholder="exp_html_title_ph" />
           </label>
           <label class="v153-field v153-field-md">
-            <span>Mode</span>
+            <span data-i18n="exp_mode">Mode</span>
             <select id="v153-html-mode" class="cad-select">
               <option value="webgl2" selected>WebGL2 (Full DDA + Shaders)</option>
               <option value="canvas2d">Canvas2D (Zero-WebGL Span-RLE)</option>
             </select>
           </label>
+          <label class="v153-field v153-field-sm">
+            <span data-i18n="exp_presenter">Presenter</span>
+            <select id="v153-html-presenter" class="cad-select">
+              <option value="nearest" selected>nearest</option>
+              <option value="sharp_bilinear">sharp_bilinear</option>
+              <option value="integer">integer</option>
+              <option value="crt_subtle">crt_subtle</option>
+            </select>
+          </label>
           <label class="v153-field v153-field-sm" id="v153-html-steps-wrap" hidden>
-            <span>Yaw Steps</span>
+            <span data-i18n="exp_yaw_steps">Yaw Steps</span>
             <select id="v153-html-steps" class="cad-select">
               <option value="32">32</option>
               <option value="48" selected>48</option>
@@ -166,20 +215,29 @@ export function initUniversalExportTab(container, ctx = {}) {
             </select>
           </label>
           <div class="v153-actions v153-actions-bottom">
-            <button id="v153-btn-exp-html" class="btn btn-primary btn-sm" type="button">Export &amp; Preview Single HTML</button>
-            <a id="v153-html-dl" class="btn btn-teal btn-sm" hidden download>Download .html</a>
+            <button id="v153-btn-exp-html" class="btn btn-primary btn-sm" type="button" data-i18n="exp_btn_html">Export &amp; Preview Single HTML</button>
+            <a id="v153-html-dl" class="btn btn-teal btn-sm" hidden download data-i18n="exp_dl_html">Download .html</a>
           </div>
         </div>
 
         <div class="v153-viewer-ctrl-bar" id="v153-html-controls" hidden>
           <label class="v153-inline-ctrl">
-            <span>Clip</span>
+            <span data-i18n="exp_vv_clip">Clip</span>
             <select id="v153-vv-clip" class="cad-select"></select>
           </label>
           <label class="v153-inline-ctrl">
-            <span>Seek (s)</span>
+            <span data-i18n="exp_vv_seek">Seek (s)</span>
             <input id="v153-vv-seek" type="range" min="0" max="2" step="0.05" value="0" />
             <span id="v153-vv-seek-val" class="v153-mono">0.00s</span>
+          </label>
+          <label class="v153-inline-ctrl">
+            <span data-i18n="exp_presenter">Presenter</span>
+            <select id="v153-vv-presenter" class="cad-select">
+              <option value="nearest" selected>nearest</option>
+              <option value="sharp_bilinear">sharp_bilinear</option>
+              <option value="integer">integer</option>
+              <option value="crt_subtle">crt_subtle</option>
+            </select>
           </label>
           <div class="seg-group seg-group-xs" id="v153-vv-moods">
             <button class="seg-btn active" type="button" data-vv-mood="noon">Noon</button>
@@ -188,13 +246,13 @@ export function initUniversalExportTab(container, ctx = {}) {
           </div>
           <label class="v153-check">
             <input id="v153-vv-cursor-light" class="cad-check" type="checkbox" checked />
-            <span>Cursor Light</span>
+            <span data-i18n="exp_vv_cursor_light">Cursor Light</span>
           </label>
-          <button id="v153-vv-metrics-btn" class="btn btn-xs" type="button">Refresh Metrics</button>
+          <button id="v153-vv-metrics-btn" class="btn btn-xs" type="button" data-i18n="exp_vv_metrics">Refresh Metrics</button>
         </div>
 
         <div class="v153-iframe-wrap" id="v153-html-frame-wrap">
-          <div class="v153-empty-hint">Export a Single-File HTML bundle to launch the interactive sandboxed VoxelViewer preview</div>
+          <div class="v153-empty-hint" data-i18n="exp_html_empty">Export a Single-File HTML bundle to launch the interactive sandboxed VoxelViewer preview</div>
         </div>
         <div class="v153-mono v153-metrics-bar" id="v153-vv-metrics" hidden>Metrics: --</div>
       </section>
@@ -203,7 +261,7 @@ export function initUniversalExportTab(container, ctx = {}) {
       <section class="v153-card" id="v153-exp-pane-tileset_2d" hidden>
         <div class="v153-row v153-row-4">
           <label class="v153-field">
-            <span>Biome</span>
+            <span data-i18n="exp_ts_biome">Biome</span>
             <select id="v153-ts2d-biome" class="cad-select">
               <option value="temperate" selected>temperate</option>
               <option value="desert">desert</option>
@@ -213,25 +271,25 @@ export function initUniversalExportTab(container, ctx = {}) {
             </select>
           </label>
           <label class="v153-field">
-            <span>Mode</span>
+            <span data-i18n="exp_mode">Mode</span>
             <select id="v153-ts2d-mode" class="cad-select">
               <option value="wang16" selected>Wang 16</option>
               <option value="blob47">Blob 47</option>
             </select>
           </label>
           <label class="v153-field">
-            <span>Tile Voxel Size (8–32)</span>
+            <span data-i18n="exp_ts_tile_vox">Tile Voxel Size (8–32)</span>
             <input id="v153-ts2d-tile-vox" class="cad-input" type="number" min="8" max="32" step="1" value="16" />
           </label>
           <label class="v153-field">
-            <span>Floors (1–3)</span>
+            <span data-i18n="exp_ts_floors">Floors (1–3)</span>
             <input id="v153-ts2d-floors" class="cad-input" type="number" min="1" max="3" step="1" value="2" />
           </label>
         </div>
 
         <div class="v153-row v153-row-4">
           <label class="v153-field">
-            <span>Elevation Preset</span>
+            <span data-i18n="exp_ts_elev_preset">Elevation Preset</span>
             <select id="v153-ts2d-elev-preset" class="cad-select">
               <option value="42.8" selected>42.8° (SpriteStack2D)</option>
               <option value="48.59">48.59° (4:3 16×12)</option>
@@ -240,29 +298,29 @@ export function initUniversalExportTab(container, ctx = {}) {
             </select>
           </label>
           <label class="v153-field">
-            <span>Elevation Angle (°)</span>
+            <span data-i18n="exp_ts_elev">Elevation Angle (°)</span>
             <input id="v153-ts2d-elev" class="cad-input" type="number" min="15" max="90" step="0.01" value="42.8" />
           </label>
           <label class="v153-field">
-            <span>Angles</span>
+            <span data-i18n="exp_ts_angles">Angles</span>
             <select id="v153-ts2d-angles" class="cad-select">
               <option value="1" selected>1</option>
               <option value="4">4</option>
             </select>
           </label>
           <label class="v153-field">
-            <span>Seed</span>
+            <span data-i18n="exp_ts_seed">Seed</span>
             <input id="v153-ts2d-seed" class="cad-input" type="number" step="1" value="42" />
           </label>
         </div>
 
         <div class="v153-row">
           <label class="v153-field v153-field-grow">
-            <span>Godot res:// Dir (optional)</span>
+            <span data-i18n="exp_ts_godot_dir">Godot res:// Dir (optional)</span>
             <input id="v153-ts2d-godot-dir" class="cad-input" type="text" placeholder="res://assets/tilesets/temperate" />
           </label>
           <div class="v153-check-row v153-check-align">
-            <span class="v153-mini-lbl">Companion Maps:</span>
+            <span class="v153-mini-lbl" data-i18n="exp_ts_maps">Companion Maps:</span>
             <label class="v153-check"><input type="checkbox" class="cad-check" data-ts2d-map="normal" checked /><span>normal</span></label>
             <label class="v153-check"><input type="checkbox" class="cad-check" data-ts2d-map="depth" checked /><span>depth</span></label>
             <label class="v153-check"><input type="checkbox" class="cad-check" data-ts2d-map="ao" checked /><span>ao</span></label>
@@ -270,7 +328,7 @@ export function initUniversalExportTab(container, ctx = {}) {
         </div>
 
         <div class="v153-actions">
-          <button id="v153-btn-exp-ts2d" class="btn btn-primary btn-sm" type="button">Generate 2D Voxel Tileset</button>
+          <button id="v153-btn-exp-ts2d" class="btn btn-primary btn-sm" type="button" data-i18n="exp_btn_ts2d">Generate 2D Voxel Tileset</button>
           <span id="v153-ts2d-status" class="v153-mono"></span>
         </div>
 
@@ -278,6 +336,14 @@ export function initUniversalExportTab(container, ctx = {}) {
       </section>
     </div>
   `;
+
+  applyI18nSafe(container);
+  if (container.__expLangHandler) {
+    window.removeEventListener("voxelstack:langchange", container.__expLangHandler);
+  }
+  const onLangChange = () => applyI18nSafe(container);
+  container.__expLangHandler = onLangChange;
+  window.addEventListener("voxelstack:langchange", onLangChange);
 
   // Sub-tab switching
   const subBtns = container.querySelectorAll("#v153-exp-subtabs [data-exp-tab]");
@@ -315,6 +381,7 @@ export function initUniversalExportTab(container, ctx = {}) {
     const shadow = container.querySelector("#v153-ss-shadow").value;
     const outline = Number(container.querySelector("#v153-ss-outline").value) || 0;
     const godot_res_dir = container.querySelector("#v153-ss-godot-dir").value.trim();
+    const hd_subpixel_2x = Boolean(container.querySelector("#v153-ss-hd2x")?.checked);
     const maps = Array.from(container.querySelectorAll("[data-ss-map]:checked")).map(
       (el) => el.dataset.ssMap
     );
@@ -327,18 +394,21 @@ export function initUniversalExportTab(container, ctx = {}) {
         shadow,
         outline,
         maps,
-        godot_res_dir
+        godot_res_dir,
+        hd_subpixel_2x
       });
 
       const audit = res.loop_seam_audit || res.metadata?.loop_seam_audit || {};
       const auditEntries = Object.entries(audit);
       const ssZipUrl = safeAssetUrl(res.zip_url);
       const sheetSrc = toPngDataUrl(res.sheet_png_b64);
+      const isHd2x = Boolean(res.metadata?.hd_subpixel_2x ?? hd_subpixel_2x);
       ssResult.hidden = false;
       ssResult.innerHTML = `
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "EXPORTED", "ERR")}
           <strong>${esc(res.asset_id || "sheet")}</strong>
+          ${isHd2x ? `<span class="v153-badge v153-badge-pass">HD 2×</span>` : ""}
           <span class="v153-mono">${esc(res.out_dir || "")}</span>
           ${ssZipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(ssZipUrl)}" download>Download ZIP</a>` : ""}
         </div>
@@ -388,6 +458,7 @@ export function initUniversalExportTab(container, ctx = {}) {
     const scale = Number(container.querySelector("#v153-pa-scale").value) || 1.0;
     const scale2x_sizes = container.querySelector("#v153-pa-scale2x").value.trim();
     const dedup_slices = container.querySelector("#v153-pa-dedup").checked;
+    const hd_subpixel_2x = Boolean(container.querySelector("#v153-pa-hd2x")?.checked);
     const include_godot_adapter = container.querySelector("#v153-pa-godot").checked;
 
     btnPa.disabled = true;
@@ -396,9 +467,11 @@ export function initUniversalExportTab(container, ctx = {}) {
         ...src,
         scale,
         dedup_slices,
+        hd_subpixel_2x,
         include_godot_adapter,
         ...(scale2x_sizes ? { scale2x_sizes } : {})
       });
+      const isHd2x = Boolean(res.metadata?.hd_subpixel_2x ?? hd_subpixel_2x);
       const parts = Array.isArray(res.metadata?.parts) ? res.metadata.parts : [];
       const variants = Array.isArray(res.size_variants) ? res.size_variants : [];
       const varTags = variants.map((v) => esc(v.tag || `${v.scale}x`)).join(", ");
@@ -431,6 +504,7 @@ export function initUniversalExportTab(container, ctx = {}) {
         <div class="v153-res-row">
           ${badgeHtml(Boolean(res.ok), "PATH A READY", "ERR")}
           <strong>${esc(res.asset_id || "")}</strong>
+          ${isHd2x ? `<span class="v153-badge v153-badge-pass">HD 2×</span>` : ""}
           ${dedupBadgeHtml}
           <span class="v153-mono">parts=${esc(res.parts_count ?? parts.length)}${varTags ? ` · scale2x=[${varTags}]` : ""} · out=${esc(res.out_dir || "")}</span>
           ${paZipUrl ? `<a class="btn btn-xs btn-teal" href="${esc(paZipUrl)}" download>Download ZIP</a>` : ""}
@@ -508,6 +582,7 @@ export function initUniversalExportTab(container, ctx = {}) {
   const btnHtml = container.querySelector("#v153-btn-exp-html");
   const htmlDl = container.querySelector("#v153-html-dl");
   const htmlModeSel = container.querySelector("#v153-html-mode");
+  const htmlPresenterSel = container.querySelector("#v153-html-presenter");
   const htmlStepsWrap = container.querySelector("#v153-html-steps-wrap");
   const htmlStepsSel = container.querySelector("#v153-html-steps");
   const htmlCtrls = container.querySelector("#v153-html-controls");
@@ -515,6 +590,7 @@ export function initUniversalExportTab(container, ctx = {}) {
   const clipSelect = container.querySelector("#v153-vv-clip");
   const seekSlider = container.querySelector("#v153-vv-seek");
   const seekVal = container.querySelector("#v153-vv-seek-val");
+  const vvPresenterSel = container.querySelector("#v153-vv-presenter");
   const moodBtns = container.querySelectorAll("#v153-vv-moods [data-vv-mood]");
   const cursorLightChk = container.querySelector("#v153-vv-cursor-light");
   const metricsBar = container.querySelector("#v153-vv-metrics");
@@ -552,19 +628,29 @@ export function initUniversalExportTab(container, ctx = {}) {
     } catch (_) {}
   }
 
-  window.addEventListener("message", (ev) => {
+  if (container.__expMsgHandler) {
+    window.removeEventListener("message", container.__expMsgHandler);
+  }
+  const onViewerMsg = (ev) => {
     if (!activeIframe || ev.source !== activeIframe.contentWindow) return;
     const msg = ev.data;
     if (msg && msg.type === "voxel-viewer:state" && msg.metrics) {
       applyMetrics(msg.metrics);
     }
-  });
+  };
+  container.__expMsgHandler = onViewerMsg;
+  window.addEventListener("message", onViewerMsg);
 
   clipSelect.addEventListener("change", () => sendViewerCommand("setClip", clipSelect.value));
   seekSlider.addEventListener("input", () => {
     const t = Number(seekSlider.value) || 0;
     seekVal.textContent = `${t.toFixed(2)}s`;
     sendViewerCommand("seek", t);
+  });
+  vvPresenterSel?.addEventListener("change", () => {
+    const value = vvPresenterSel.value || "nearest";
+    sendViewerCommand("setPresenterMode", value);
+    ctx.setLivePresenterMode?.(value);
   });
   moodBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -583,6 +669,7 @@ export function initUniversalExportTab(container, ctx = {}) {
     if (!src.vsvox_path) return notify("Enter a .vsvox asset path.", "warn");
     const title = container.querySelector("#v153-html-title").value.trim();
     const mode = htmlModeSel.value || "webgl2";
+    const presenter = htmlPresenterSel?.value || "nearest";
     const steps = Number(htmlStepsSel.value) || 48;
 
     btnHtml.disabled = true;
@@ -590,9 +677,11 @@ export function initUniversalExportTab(container, ctx = {}) {
       const res = await exportSingleHtml({
         ...src,
         mode,
+        presenter,
         ...(mode === "canvas2d" ? { steps } : {}),
         ...(title ? { title } : {})
       });
+      if (vvPresenterSel) vvPresenterSel.value = presenter;
       const htmlDlUrl = safeAssetUrl(res.download_url);
       if (htmlDlUrl) {
         htmlDl.href = htmlDlUrl;

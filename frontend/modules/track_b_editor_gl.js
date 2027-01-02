@@ -32,6 +32,17 @@ export const MAX_CRATER_RIM_VOX = 64.0;
 export const MAX_RING_WIDTH_VOX = 32.0;
 export const MAX_POINT_LIGHT_RADIUS_VOX = 512.0;
 export const MAX_POINT_LIGHT_INTENSITY = 4.0;
+export const MAX_SEARCHLIGHTS = 4;
+export const SEARCHLIGHT_MODES = Object.freeze(["STATIC", "SWEEP", "CIRCLE", "FOLLOW"]);
+export const MAX_SEARCHLIGHT_RANGE_VOX = 512.0;
+export const MAX_SEARCHLIGHT_INTENSITY = 4.0;
+export const MAX_SEARCHLIGHT_ORBIT_VOX = 512.0;
+export const MAX_TACTICAL_WAVES = 4;
+export const TACTICAL_WAVE_SONIC = 1;
+export const TACTICAL_WAVE_LASER = 2;
+export const DEFAULT_VPL_LIGHT_STEPS = 0;
+export const MAX_VPL_LIGHT_STEPS = 32;
+export const VPL_LIGHT_STEP_OPTIONS = Object.freeze([0, 4, 8, 16]);
 export const MAX_UNDO_STEPS = 20;
 export const BASE64_CHUNK_BYTES = 16384;
 
@@ -561,6 +572,128 @@ export function validatePointLights(raw) {
     out.push(c.value);
   }
   return { ok: true, value: out };
+}
+
+const SEARCHLIGHT_KEYS = new Set([
+  "id",
+  "origin_vox",
+  "target_xy",
+  "cone_rad",
+  "range_vox",
+  "color",
+  "intensity",
+  "behavior_mode",
+  "sweep_amp_rad",
+  "sweep_speed",
+  "orbit_radius_vox",
+  "phase"
+]);
+
+export function validateSearchlightEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "searchlight entry must be an object" };
+  }
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    if (!SEARCHLIGHT_KEYS.has(keys[i])) {
+      return { ok: false, error: `unknown key: ${keys[i]}` };
+    }
+  }
+  if (typeof raw.id !== "string" || !SAFE_UNIT_NAME_RE.test(raw.id)) {
+    return { ok: false, error: "id must match ^[A-Za-z0-9_-]{1,64}$" };
+  }
+  const orig = raw.origin_vox;
+  if (!Array.isArray(orig) || orig.length !== 3 || !orig.every(isFiniteNum)) {
+    return { ok: false, error: "origin_vox must be a 3-element finite numeric array" };
+  }
+  if (Math.abs(orig[0]) > MAX_WORLD_COORD || Math.abs(orig[1]) > MAX_WORLD_COORD) {
+    return { ok: false, error: "origin_vox xy out of bounds [-8192..8192]" };
+  }
+  if (Math.abs(orig[2]) > MAX_Z_COORD) {
+    return { ok: false, error: "origin_vox z out of bounds [-512..512]" };
+  }
+  const tgt = raw.target_xy;
+  if (!Array.isArray(tgt) || tgt.length !== 2 || !tgt.every(isFiniteNum)) {
+    return { ok: false, error: "target_xy must be a 2-element finite numeric array" };
+  }
+  if (Math.abs(tgt[0]) > MAX_WORLD_COORD || Math.abs(tgt[1]) > MAX_WORLD_COORD) {
+    return { ok: false, error: "target_xy out of bounds [-8192..8192]" };
+  }
+  const coneRad = raw.cone_rad === undefined ? 0.35 : raw.cone_rad;
+  if (!isFiniteNum(coneRad) || coneRad < 0.02 || coneRad > 1.35) {
+    return { ok: false, error: "cone_rad out of range [0.02..1.35]" };
+  }
+  const rangeVox = raw.range_vox === undefined ? 160.0 : raw.range_vox;
+  if (!isFiniteNum(rangeVox) || rangeVox <= 0 || rangeVox > MAX_SEARCHLIGHT_RANGE_VOX) {
+    return { ok: false, error: "range_vox out of range (0..512]" };
+  }
+  const col = raw.color === undefined ? [1.0, 0.96, 0.78] : raw.color;
+  if (!Array.isArray(col) || col.length !== 3 || !col.every((c) => isFiniteNum(c) && c >= 0 && c <= 1)) {
+    return { ok: false, error: "color must be [r,g,b] in [0..1]" };
+  }
+  const inten = raw.intensity === undefined ? 1.25 : raw.intensity;
+  if (!isFiniteNum(inten) || inten < 0 || inten > MAX_SEARCHLIGHT_INTENSITY) {
+    return { ok: false, error: "intensity out of range [0..4]" };
+  }
+  const bmode = raw.behavior_mode === undefined ? 0 : raw.behavior_mode;
+  if (typeof bmode !== "number" || !Number.isInteger(bmode) || bmode < 0 || bmode > 3) {
+    return { ok: false, error: "behavior_mode must be an integer in [0..3]" };
+  }
+  const sweepAmp = raw.sweep_amp_rad === undefined ? 0.45 : raw.sweep_amp_rad;
+  if (!isFiniteNum(sweepAmp) || sweepAmp < 0 || sweepAmp > Math.PI) {
+    return { ok: false, error: "sweep_amp_rad out of range [0..PI]" };
+  }
+  const sweepSpd = raw.sweep_speed === undefined ? 1.1 : raw.sweep_speed;
+  if (!isFiniteNum(sweepSpd) || sweepSpd < -16.0 || sweepSpd > 16.0) {
+    return { ok: false, error: "sweep_speed out of range [-16..16]" };
+  }
+  const orbitR = raw.orbit_radius_vox === undefined ? 0.0 : raw.orbit_radius_vox;
+  if (!isFiniteNum(orbitR) || orbitR < 0 || orbitR > MAX_SEARCHLIGHT_ORBIT_VOX) {
+    return { ok: false, error: "orbit_radius_vox out of range [0..512]" };
+  }
+  const phase = raw.phase === undefined ? 0.0 : raw.phase;
+  if (!isFiniteNum(phase) || phase < -64.0 || phase > 64.0) {
+    return { ok: false, error: "phase out of range [-64..64]" };
+  }
+  return {
+    ok: true,
+    value: {
+      id: raw.id,
+      origin_vox: [orig[0], orig[1], orig[2]],
+      target_xy: [tgt[0], tgt[1]],
+      cone_rad: coneRad,
+      range_vox: rangeVox,
+      color: [col[0], col[1], col[2]],
+      intensity: inten,
+      behavior_mode: bmode,
+      sweep_amp_rad: sweepAmp,
+      sweep_speed: sweepSpd,
+      orbit_radius_vox: orbitR,
+      phase
+    }
+  };
+}
+
+export function validateSearchlights(raw) {
+  if (raw === undefined) return { ok: true, value: [] };
+  if (!Array.isArray(raw) || raw.length > MAX_SEARCHLIGHTS) {
+    return { ok: false, error: `searchlights must be an array of <= ${MAX_SEARCHLIGHTS} objects` };
+  }
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const c = validateSearchlightEntry(raw[i]);
+    if (!c.ok) return { ok: false, error: `searchlights[${i}]: ${c.error}` };
+    out.push(c.value);
+  }
+  return { ok: true, value: out };
+}
+
+export function validateVplLightSteps(raw) {
+  if (raw === undefined) return { ok: true, value: DEFAULT_VPL_LIGHT_STEPS };
+  if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0 || raw > MAX_VPL_LIGHT_STEPS) {
+    return { ok: false, error: `lighting.vpl_light_steps must be an integer in [0..${MAX_VPL_LIGHT_STEPS}]` };
+  }
+  return { ok: true, value: raw };
 }
 
 export function validateTacticalRingEntry(raw) {
@@ -1541,9 +1674,16 @@ export class TrackBEditorState {
     this.selectedPropHeight = 27.0;
     this.selectedPropIndex = -1;
     this.selectedLightIndex = -1;
+    this.selectedSearchlightIndex = -1;
 
     this.props = [];
     this.pointLights = [];
+    this.searchlights = [];
+    this._searchlightBaseTargets = [];
+    this._searchlightLiveTargets = [];
+    this.vplLightSteps = DEFAULT_VPL_LIGHT_STEPS;
+    this._tacticalWaves = [];
+    this._tacticalWaveSeq = 0;
     this._vfxLights = [];
     this.rings = [];
     this.craterLog = [];
@@ -1672,6 +1812,11 @@ export class TrackBEditorState {
 
     this.props = [];
     this.pointLights = [];
+    this.searchlights = [];
+    this._searchlightBaseTargets = [];
+    this._searchlightLiveTargets = [];
+    this.vplLightSteps = DEFAULT_VPL_LIGHT_STEPS;
+    this._tacticalWaves = [];
     this._vfxLights = [];
     this.rings = [];
     this.fowEnabled = false;
@@ -1679,6 +1824,7 @@ export class TrackBEditorState {
     this.sculptDirty = false;
     this.selectedPropIndex = -1;
     this.selectedLightIndex = -1;
+    this.selectedSearchlightIndex = -1;
     this.undoStack = [];
     this.redoStack = [];
     this.clearWaterWakes(false);
@@ -1764,6 +1910,9 @@ export class TrackBEditorState {
     this.sculptDirty = false;
     this.undoStack = [];
     this.redoStack = [];
+    this.clearSearchlights();
+    this.clearTacticalWaves();
+    this.vplLightSteps = DEFAULT_VPL_LIGHT_STEPS;
     this.clearAirField();
   }
 
@@ -1776,6 +1925,9 @@ export class TrackBEditorState {
       tread: new Uint8Array(this.tread),
       props: cloneJsonList(this.props),
       pointLights: cloneJsonList(this.pointLights),
+      searchlights: cloneJsonList(this.searchlights),
+      searchlightBaseTargets: this._searchlightBaseTargets.map((t) => [t[0], t[1]]),
+      searchlightLiveTargets: this._searchlightLiveTargets.map((t) => [t[0], t[1]]),
       rings: cloneJsonList(this.rings),
       craterLog: cloneJsonList(this.craterLog),
       sculptDirty: this.sculptDirty
@@ -1790,6 +1942,12 @@ export class TrackBEditorState {
     this.tread = new Uint8Array(snap.tread);
     this.props = cloneJsonList(snap.props);
     this.pointLights = cloneJsonList(snap.pointLights);
+    this.searchlights = cloneJsonList(snap.searchlights || []);
+    this._searchlightBaseTargets = (snap.searchlightBaseTargets || []).map((t) => [t[0], t[1]]);
+    this._searchlightLiveTargets = (snap.searchlightLiveTargets || []).map((t) => [t[0], t[1]]);
+    if (this.selectedSearchlightIndex >= this.searchlights.length) {
+      this.selectedSearchlightIndex = this.searchlights.length - 1;
+    }
     this.rings = cloneJsonList(snap.rings);
     this.craterLog = cloneJsonList(snap.craterLog);
     this.sculptDirty = Boolean(snap.sculptDirty);
@@ -1871,6 +2029,241 @@ export class TrackBEditorState {
 
   setFowEnabled(enabled) {
     this.fowEnabled = Boolean(enabled);
+  }
+
+  // ---- v1.7.0 C2: Unified Searchlights, Tactical Waves & VPL ----
+
+  _nextSearchlightId() {
+    const used = new Set(this.searchlights.map((s) => s.id));
+    for (let i = 0; i < 64; i++) {
+      const cand = `sl_${i}`;
+      if (!used.has(cand)) return cand;
+    }
+    return `sl_${Date.now()}`;
+  }
+
+  getLiveSearchlightTarget(idx) {
+    if (idx < 0 || idx >= this.searchlights.length) return [0, 0];
+    const live = this._searchlightLiveTargets[idx];
+    if (Array.isArray(live) && live.length === 2) return [live[0], live[1]];
+    const tgt = this.searchlights[idx].target_xy;
+    return [tgt[0], tgt[1]];
+  }
+
+  setSearchlights(list) {
+    const chk = validateSearchlights(list);
+    if (!chk.ok) return chk;
+    this.searchlights = chk.value;
+    this._searchlightBaseTargets = chk.value.map((s) => [s.target_xy[0], s.target_xy[1]]);
+    this._searchlightLiveTargets = chk.value.map((s) => [s.target_xy[0], s.target_xy[1]]);
+    if (this.searchlights.length === 0) {
+      this.selectedSearchlightIndex = -1;
+    } else if (this.selectedSearchlightIndex < 0 || this.selectedSearchlightIndex >= this.searchlights.length) {
+      this.selectedSearchlightIndex = 0;
+    }
+    return { ok: true, value: cloneJsonList(this.searchlights) };
+  }
+
+  addSearchlight(spec = {}) {
+    if (this.searchlights.length >= MAX_SEARCHLIGHTS) {
+      return { ok: false, error: `Maximum ${MAX_SEARCHLIGHTS} searchlights reached.` };
+    }
+    const baseOrig = Array.isArray(spec.origin_vox) && spec.origin_vox.length === 3
+      ? spec.origin_vox
+      : [Number(this.centerX.toFixed(2)), Number(this.centerY.toFixed(2)), Number(((this.loaded ? this.sampleHeight(this.centerX, this.centerY) : 0.0) + 24.0).toFixed(2))];
+    const baseTgt = Array.isArray(spec.target_xy) && spec.target_xy.length === 2
+      ? spec.target_xy
+      : [Number((baseOrig[0] + 64.0).toFixed(2)), Number(baseOrig[1].toFixed(2))];
+    const candidate = {
+      id: typeof spec.id === "string" && spec.id ? spec.id : this._nextSearchlightId(),
+      origin_vox: [baseOrig[0], baseOrig[1], baseOrig[2]],
+      target_xy: [baseTgt[0], baseTgt[1]],
+      cone_rad: spec.cone_rad ?? 0.35,
+      range_vox: spec.range_vox ?? 160.0,
+      color: Array.isArray(spec.color) ? spec.color.slice() : [1.0, 0.96, 0.78],
+      intensity: spec.intensity ?? 1.25,
+      behavior_mode: spec.behavior_mode ?? 0,
+      sweep_amp_rad: spec.sweep_amp_rad ?? 0.45,
+      sweep_speed: spec.sweep_speed ?? 1.1,
+      orbit_radius_vox: spec.orbit_radius_vox ?? 0.0,
+      phase: spec.phase ?? 0.0
+    };
+    const chk = validateSearchlightEntry(candidate);
+    if (!chk.ok) return chk;
+    this.searchlights.push(chk.value);
+    this._searchlightBaseTargets.push([chk.value.target_xy[0], chk.value.target_xy[1]]);
+    this._searchlightLiveTargets.push([chk.value.target_xy[0], chk.value.target_xy[1]]);
+    this.selectedSearchlightIndex = this.searchlights.length - 1;
+    return { ok: true, index: this.selectedSearchlightIndex, entry: JSON.parse(JSON.stringify(chk.value)) };
+  }
+
+  updateSearchlight(idx, patch = {}) {
+    if (idx < 0 || idx >= this.searchlights.length) {
+      return { ok: false, error: "searchlight index out of bounds" };
+    }
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return { ok: false, error: "searchlight patch must be an object" };
+    }
+    const merged = { ...this.searchlights[idx], ...patch };
+    const chk = validateSearchlightEntry(merged);
+    if (!chk.ok) return chk;
+    this.searchlights[idx] = chk.value;
+    if (patch.target_xy !== undefined || chk.value.behavior_mode === 0 || chk.value.behavior_mode === 3) {
+      this._searchlightBaseTargets[idx] = [chk.value.target_xy[0], chk.value.target_xy[1]];
+      this._searchlightLiveTargets[idx] = [chk.value.target_xy[0], chk.value.target_xy[1]];
+    }
+    return { ok: true, entry: JSON.parse(JSON.stringify(chk.value)) };
+  }
+
+  removeSearchlight(idx) {
+    if (idx < 0 || idx >= this.searchlights.length) return false;
+    this.searchlights.splice(idx, 1);
+    this._searchlightBaseTargets.splice(idx, 1);
+    this._searchlightLiveTargets.splice(idx, 1);
+    if (this.searchlights.length === 0) {
+      this.selectedSearchlightIndex = -1;
+    } else if (this.selectedSearchlightIndex >= this.searchlights.length) {
+      this.selectedSearchlightIndex = this.searchlights.length - 1;
+    } else if (this.selectedSearchlightIndex > idx) {
+      this.selectedSearchlightIndex -= 1;
+    }
+    return true;
+  }
+
+  clearSearchlights() {
+    this.searchlights = [];
+    this._searchlightBaseTargets = [];
+    this._searchlightLiveTargets = [];
+    this.selectedSearchlightIndex = -1;
+  }
+
+  stepSearchlights(dt) {
+    if (this.searchlights.length === 0 || !isFiniteNum(dt) || dt <= 0.0) return false;
+    const safeDt = clamp(dt, 0.0, 0.25);
+    const TAU = Math.PI * 2.0;
+    let moved = false;
+    for (let i = 0; i < this.searchlights.length; i++) {
+      const entry = this.searchlights[i];
+      const bmode = entry.behavior_mode;
+      if (bmode !== 1 && bmode !== 2) continue;
+      let ph = entry.phase + entry.sweep_speed * safeDt;
+      if (Math.abs(ph) > TAU * 4.0) ph %= TAU;
+      entry.phase = ph;
+      const ox = entry.origin_vox[0];
+      const oy = entry.origin_vox[1];
+      const baseT = this._searchlightBaseTargets[i] || entry.target_xy;
+      if (bmode === 1) {
+        const dx = baseT[0] - ox;
+        const dy = baseT[1] - oy;
+        const rlen = Math.hypot(dx, dy);
+        if (rlen > 1e-4) {
+          const ang = Math.atan2(dy, dx) + Math.sin(ph) * entry.sweep_amp_rad;
+          this._searchlightLiveTargets[i] = [ox + Math.cos(ang) * rlen, oy + Math.sin(ang) * rlen];
+          moved = true;
+        }
+      } else if (bmode === 2) {
+        const orbitR = entry.orbit_radius_vox > 0.001
+          ? entry.orbit_radius_vox
+          : Math.max(16.0, Math.hypot(baseT[0] - ox, baseT[1] - oy) * 0.45);
+        this._searchlightLiveTargets[i] = [baseT[0] + Math.cos(ph) * orbitR, baseT[1] + Math.sin(ph) * orbitR];
+        moved = true;
+      }
+    }
+    return moved;
+  }
+
+  setVplLightSteps(steps) {
+    if (!isFiniteNum(steps)) return this.vplLightSteps;
+    this.vplLightSteps = clampInt(Math.round(steps), 0, MAX_VPL_LIGHT_STEPS);
+    return this.vplLightSteps;
+  }
+
+  triggerSonicWave(originXY, dirXY, opts = {}) {
+    if (!Array.isArray(originXY) || originXY.length < 2 || !Array.isArray(dirXY) || dirXY.length < 2) return "";
+    const ox = originXY[0], oy = originXY[1], dx = dirXY[0], dy = dirXY[1];
+    const speed = opts.speed_vox_s ?? 140.0;
+    const maxRange = opts.max_range_vox ?? 180.0;
+    const halfWidth = opts.half_width_vox ?? 14.0;
+    const refractAmp = opts.refract_amp_vox ?? 5.0;
+    const col = Array.isArray(opts.color) && opts.color.length >= 3
+      ? [clamp(opts.color[0], 0, 1), clamp(opts.color[1], 0, 1), clamp(opts.color[2], 0, 1), clamp(opts.color[3] ?? 1.0, 0, 1)]
+      : [0.55, 0.92, 1.0, 1.0];
+    if (![ox, oy, dx, dy, speed, maxRange, halfWidth, refractAmp].every(isFiniteNum)) return "";
+    const dlen = Math.hypot(dx, dy);
+    if (speed <= 0.0 || maxRange <= 0.0 || dlen <= 1e-4) return "";
+    if (this._tacticalWaves.length >= MAX_TACTICAL_WAVES) this._tacticalWaves.shift();
+    this._tacticalWaveSeq += 1;
+    const wid = `wave_sonic_${this._tacticalWaveSeq}`;
+    this._tacticalWaves.push({
+      id: wid,
+      kind: TACTICAL_WAVE_SONIC,
+      origin_xy: [ox, oy],
+      dir_xy: [dx / dlen, dy / dlen],
+      dist_vox: 0.0,
+      speed_vox_s: speed,
+      max_range_vox: maxRange,
+      half_width_vox: Math.max(2.0, halfWidth),
+      refract_amp_vox: Math.max(0.0, refractAmp),
+      color: col
+    });
+    return wid;
+  }
+
+  triggerLaserBeam(originXY, endXY, opts = {}) {
+    if (!Array.isArray(originXY) || originXY.length < 2 || !Array.isArray(endXY) || endXY.length < 2) return "";
+    const p0x = originXY[0], p0y = originXY[1], p1x = endXY[0], p1y = endXY[1];
+    const duration = opts.duration_s ?? 0.35;
+    const coreW = opts.core_w ?? 1.8;
+    const haloW = opts.halo_w ?? 5.5;
+    const col = Array.isArray(opts.color) && opts.color.length >= 3
+      ? [clamp(opts.color[0], 0, 1), clamp(opts.color[1], 0, 1), clamp(opts.color[2], 0, 1), clamp(opts.color[3] ?? 1.0, 0, 1)]
+      : [1.0, 0.22, 0.18, 1.0];
+    if (![p0x, p0y, p1x, p1y, duration, coreW, haloW].every(isFiniteNum)) return "";
+    if (duration <= 0.0 || coreW <= 0.0) return "";
+    if (this._tacticalWaves.length >= MAX_TACTICAL_WAVES) this._tacticalWaves.shift();
+    this._tacticalWaveSeq += 1;
+    const wid = `wave_laser_${this._tacticalWaveSeq}`;
+    const effCore = Math.max(0.25, coreW);
+    this._tacticalWaves.push({
+      id: wid,
+      kind: TACTICAL_WAVE_LASER,
+      p0_xy: [p0x, p0y],
+      p1_xy: [p1x, p1y],
+      age_s: 0.0,
+      duration_s: duration,
+      core_w: effCore,
+      halo_w: Math.max(effCore + 0.5, haloW),
+      color: col
+    });
+    return wid;
+  }
+
+  stepTacticalWaves(dt) {
+    if (this._tacticalWaves.length === 0 || !isFiniteNum(dt) || dt <= 0.0) return false;
+    const safeDt = clamp(dt, 0.0, 0.25);
+    const kept = [];
+    for (let i = 0; i < this._tacticalWaves.length; i++) {
+      const w = this._tacticalWaves[i];
+      if (w.kind === TACTICAL_WAVE_SONIC) {
+        const nd = w.dist_vox + w.speed_vox_s * safeDt;
+        if (nd < w.max_range_vox) {
+          w.dist_vox = nd;
+          kept.push(w);
+        }
+      } else {
+        const na = w.age_s + safeDt;
+        if (na < w.duration_s) {
+          w.age_s = na;
+          kept.push(w);
+        }
+      }
+    }
+    this._tacticalWaves = kept;
+    return true;
+  }
+
+  clearTacticalWaves() {
+    this._tacticalWaves = [];
   }
 
   clearFow(val = 0) {
@@ -2563,6 +2956,12 @@ export class TrackBEditorState {
     if (this.pointLights.length > 0) {
       out.point_lights = cloneJsonList(this.pointLights);
     }
+    if (this.searchlights.length > 0) {
+      out.searchlights = cloneJsonList(this.searchlights);
+    }
+    if (this.vplLightSteps !== 0) {
+      out.lighting = { vpl_light_steps: this.vplLightSteps };
+    }
     if (this.fowEnabled || this.rings.length > 0) {
       out.tactical = {
         fow_enabled: Boolean(this.fowEnabled),
@@ -2647,6 +3046,19 @@ export class TrackBEditorState {
     }
     const plCheck = validatePointLights(raw.point_lights);
     if (!plCheck.ok) return { ok: false, error: plCheck.error };
+    const slCheck = validateSearchlights(raw.searchlights);
+    if (!slCheck.ok) return { ok: false, error: slCheck.error };
+    let nextVplSteps = DEFAULT_VPL_LIGHT_STEPS;
+    if (raw.lighting !== undefined && raw.lighting !== null) {
+      if (typeof raw.lighting !== "object" || Array.isArray(raw.lighting)) {
+        return { ok: false, error: "lighting must be an object" };
+      }
+      if (Object.prototype.hasOwnProperty.call(raw.lighting, "vpl_light_steps")) {
+        const vplChk = validateVplLightSteps(raw.lighting.vpl_light_steps);
+        if (!vplChk.ok) return { ok: false, error: vplChk.error };
+        nextVplSteps = vplChk.value;
+      }
+    }
     const tacCheck = validateTactical(raw.tactical);
     if (!tacCheck.ok) return { ok: false, error: tacCheck.error };
 
@@ -2684,6 +3096,13 @@ export class TrackBEditorState {
     }
     if (nextUnits !== null) this.props = nextUnits;
     this.pointLights = plCheck.value;
+    if (slCheck.value.length > 0) {
+      this.setSearchlights(slCheck.value);
+    } else {
+      this.clearSearchlights();
+    }
+    this.vplLightSteps = nextVplSteps;
+    this.clearTacticalWaves();
     this.fowEnabled = Boolean(tacCheck.value?.fow_enabled);
     this.rings = tacCheck.value?.rings || [];
     if (nextCraters !== null && this.loaded) {
@@ -2701,7 +3120,13 @@ export class TrackBEditorState {
     } else {
       this.resetFoliageDefaults();
     }
-    return { ok: true, water: this.getWaterStateDict(), foliage: this.getFoliageStateDict() };
+    return {
+      ok: true,
+      water: this.getWaterStateDict(),
+      foliage: this.getFoliageStateDict(),
+      searchlights: cloneJsonList(this.searchlights),
+      vpl_light_steps: this.vplLightSteps
+    };
   }
 
   getVramStats() {
@@ -2840,6 +3265,18 @@ uniform int u_point_light_count;
 uniform vec4 u_point_light_pos_rad[16];
 uniform vec4 u_point_light_col_int[16];
 
+// v1.7.0 C2: Unified Searchlights, Chroma-Preserving VPL & FoW-Safe Tactical Waves
+uniform int u_searchlight_count;
+uniform vec4 u_searchlight_origin_cone[4];
+uniform vec4 u_searchlight_target_range[4];
+uniform vec4 u_searchlight_col_int[4];
+uniform int vpl_light_steps;
+
+uniform int u_tactical_wave_count;
+uniform vec4 u_tactical_wave_p0_p1[4];
+uniform vec4 u_tactical_wave_params[4];
+uniform vec4 u_tactical_wave_col_int[4];
+
 uniform int u_ring_count;
 uniform vec4 u_ring_pos_rad_w[16];
 uniform vec4 u_ring_col_style[16];
@@ -2937,6 +3374,52 @@ vec3 eval_unified_point_lights(vec3 world_pos, vec3 n_world, int bands, float di
       att_norm = floor(clamp(att_norm, 0.0, 1.0) * float(bands) + dither) / float(bands);
     }
     acc += ci.rgb * (att_norm * ci.a);
+  }
+  return acc;
+}
+
+// v1.7.0 C2: Unified Searchlights (single quantization site: NO vpl_steps param)
+vec3 eval_searchlights(vec3 world_pos, vec3 n_world) {
+  int cnt = clamp(u_searchlight_count, 0, 4);
+  if (cnt <= 0) return vec3(0.0);
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    if (i >= cnt) break;
+    vec4 oc = u_searchlight_origin_cone[i];
+    vec4 tr = u_searchlight_target_range[i];
+    vec4 ci = u_searchlight_col_int[i];
+    if (ci.a <= 0.001) continue;
+    vec2 orig_xy = oc.xy;
+    float cone_rad = clamp(oc.w, 0.02, 1.35);
+    float range_vox = max(1.0, tr.z);
+    vec2 to_tgt = tr.xy - orig_xy;
+    float t_len = length(to_tgt);
+    if (t_len <= 1e-4) continue;
+    vec2 dir_2d = to_tgt / t_len;
+    vec2 rel_xy = world_pos.xy - orig_xy;
+    float dist_xy = length(rel_xy);
+    if (dist_xy > range_vox) continue;
+    float cone_w = 1.0;
+    if (dist_xy > 1e-4) {
+      float ang_cos = dot(rel_xy / dist_xy, dir_2d);
+      float cos_outer = cos(cone_rad);
+      float cos_inner = cos(cone_rad * 0.72);
+      cone_w = smoothstep(cos_outer, cos_inner, ang_cos);
+    }
+    float r_t = 1.0 - (dist_xy / range_vox);
+    float beam_att = cone_w * r_t * (0.45 + 0.55 * r_t);
+    float pool_d_along = min(t_len, range_vox);
+    vec2 pool_center = orig_xy + dir_2d * pool_d_along;
+    float pool_r = max(4.0, pool_d_along * tan(cone_rad));
+    float pool_dist = length(world_pos.xy - pool_center);
+    float pool_w = smoothstep(pool_r, pool_r * 0.25, pool_dist);
+    float beam_or_pool = max(beam_att, pool_w * 0.85);
+    if (beam_or_pool <= 0.0001) continue;
+    vec3 to_l = oc.xyz - world_pos;
+    float l3_len = length(to_l);
+    vec3 l_dir = (l3_len > 1e-4) ? (to_l / l3_len) : vec3(0.0, 0.0, 1.0);
+    float ndl = max(0.18, dot(n_world, l_dir));
+    acc += ci.rgb * (beam_or_pool * ndl * ci.a);
   }
   return acc;
 }
@@ -3446,7 +3929,90 @@ void main() {
     }
   }
   bool is_cliff_face = (!is_water) && (slope_mag >= 0.45);
+
+  // v1.7.0 C2: Hoist FoW evaluation BEFORE WAVE_SONIC and lighting (zero SHROUD/EXPLORED leaks!)
+  bool fow_is_vis = true;
+  bool fow_is_exp = true;
+  if (fow_enabled) {
+    vec2 fv = sample_fow_presplit(hit_w);
+    float d_fow = bayer4x4(art_ipx);
+    fow_is_vis = fv.y >= d_fow;
+    fow_is_exp = fv.x >= d_fow;
+  }
+
   vec2 wp_s = floor(snap_xy(hit_w) / max(0.5, voxel_snap_xy));
+
+  // v1.7.0 C2: WAVE_SONIC (kind == 1) ramp-safe ground refraction (strictly gated on fow_is_vis)
+  vec2 shade_w = hit_w;
+  vec3 sonic_shimmer_col = vec3(0.0);
+  float sonic_shimmer_amt = 0.0;
+  if (u_tactical_wave_count > 0 && fow_is_vis) {
+    vec2 sonic_disp = vec2(0.0);
+    int wcnt_t = clamp(u_tactical_wave_count, 0, 4);
+    for (int wi = 0; wi < 4; wi++) {
+      if (wi >= wcnt_t) break;
+      vec4 wpar = u_tactical_wave_params[wi];
+      int wkind = int(floor(wpar.x + 0.5));
+      if (wkind != 1) continue;
+      vec4 wp01 = u_tactical_wave_p0_p1[wi];
+      vec4 wci = u_tactical_wave_col_int[wi];
+      if (wci.a <= 0.001) continue;
+      vec2 orig_xy = wp01.xy;
+      vec2 raw_dir = wp01.zw;
+      float d_len = length(raw_dir);
+      if (d_len <= 1e-4) continue;
+      vec2 dir_xy = raw_dir / d_len;
+      vec2 perp_xy = vec2(-dir_xy.y, dir_xy.x);
+      float front_d = wpar.y;
+      float band_hw = max(2.0, wpar.z);
+      float amp = wpar.w;
+      if (amp <= 0.001) continue;
+      vec2 rel = hit_w - orig_xy;
+      float along = dot(rel, dir_xy);
+      float across = dot(rel, perp_xy);
+      float band_u = (along - front_d) / band_hw;
+      if (abs(band_u) > 1.0) continue;
+      float lat_lim = max(band_hw * 2.0, front_d * 0.45 + band_hw);
+      if (abs(across) > lat_lim) continue;
+      float h_orig = sample_height_wet_raw(orig_xy).x;
+      if (h_orig <= -1e4) continue;
+      float hm1 = sample_height_wet_raw(mix(orig_xy, hit_w, 0.33)).x;
+      float hm2 = sample_height_wet_raw(mix(orig_xy, hit_w, 0.67)).x;
+      float b1 = (hm1 > -1e4) ? max(0.0, hm1 - mix(h_orig, hit_z, 0.33)) : 0.0;
+      float b2 = (hm2 > -1e4) ? max(0.0, hm2 - mix(h_orig, hit_z, 0.67)) : 0.0;
+      float ramp_pass = smoothstep(10.0, 2.5, max(b1, b2));
+      float cliff_pass = (1.0 - wall_n_blend) * ramp_pass;
+      if (cliff_pass <= 0.001) continue;
+      float band_env = smoothstep(1.0, 0.0, abs(band_u));
+      float lat_env = smoothstep(lat_lim, lat_lim * 0.45, abs(across));
+      float env = band_env * lat_env * cliff_pass;
+      float osc = sin(band_u * 6.2831853);
+      sonic_disp += dir_xy * (osc * amp * env);
+      float shim = smoothstep(0.35, 0.98, abs(osc)) * env * wci.a;
+      if (shim > sonic_shimmer_amt) {
+        sonic_shimmer_amt = shim;
+        sonic_shimmer_col = wci.rgb;
+      }
+    }
+    if (length(sonic_disp) > 1e-4) {
+      vec2 refr_w = snap_xy(hit_w + sonic_disp);
+      bool refr_ok = uv_in_bounds(world_to_uv(refr_w));
+      if (refr_ok && fow_enabled) {
+        if (sample_fow_presplit(refr_w).y < 0.5) refr_ok = false;
+      }
+      if (refr_ok) {
+        vec2 hw_r = sample_height_wet_raw(refr_w);
+        if (hw_r.x <= -1e4) {
+          refr_ok = false;
+        } else {
+          bool r_is_water = (hw_r.y >= 0.5 && hw_r.x < water_level_z);
+          if (r_is_water != is_water || abs(hw_r.x - hit_z) > 4.0) refr_ok = false;
+        }
+      }
+      if (refr_ok) shade_w = refr_w;
+    }
+  }
+  vec2 shade_wp_s = floor(snap_xy(shade_w) / max(0.5, voxel_snap_xy));
 
   vec3 albedo = biome_c0;
   if (is_water) {
@@ -3458,15 +4024,15 @@ void main() {
       float depth_t = clamp(water_depth / 14.0, 0.0, 1.0);
       albedo = mix(water_shallow_rgb, water_deep_rgb, depth_t);
       float t_w = animate_water ? time_sec : 0.0;
-      float flow = sin(wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(wp_s.x * 0.07 - t_w * 0.6) * 0.9;
-      float w1 = sin(wp_s.y * 0.42 + flow - t_w * 1.8);
-      float w2 = sin(wp_s.y * 0.22 - wp_s.x * 0.06 + t_w * 1.2);
+      float flow = sin(shade_wp_s.x * 0.14 + t_w * 1.1) * 1.7 + sin(shade_wp_s.x * 0.07 - t_w * 0.6) * 0.9;
+      float w1 = sin(shade_wp_s.y * 0.42 + flow - t_w * 1.8);
+      float w2 = sin(shade_wp_s.y * 0.22 - shade_wp_s.x * 0.06 + t_w * 1.2);
       float ripple = w1 * 0.65 + w2 * 0.35;
-      float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(wp_s.x * 0.25), floor(wp_s.y * 0.5))));
+      float glint = step(0.84, ripple) * step(0.52, hash21(vec2(floor(shade_wp_s.x * 0.25), floor(shade_wp_s.y * 0.5))));
       if (glint > 0.5) albedo = mix(albedo, foam_rgb, 0.28);
       else if (ripple > 0.58) albedo = mix(albedo, water_shallow_rgb * 1.16, 0.32);
       else if (ripple < -0.58) albedo *= 0.92;
-      float foam_edge = 1.9 + 0.5 * sin(wp_s.y * 0.45 + wp_s.x * 0.25 + t_w * 2.2);
+      float foam_edge = 1.9 + 0.5 * sin(shade_wp_s.y * 0.45 + shade_wp_s.x * 0.25 + t_w * 2.2);
       if (water_depth < foam_edge) {
         float f_amt = smoothstep(foam_edge, 0.2, water_depth);
         albedo = mix(albedo, foam_rgb, 0.72 * f_amt);
@@ -3479,17 +4045,17 @@ void main() {
 
       // L6 pre-eval (bit 5): curved sailed-path wake feeds flux into L3 wavelets & foam into albedo
       vec2 wake_res = ((water_layers_mask & 32) != 0 && u_wake_slot_count > 0)
-        ? eval_water_wakes(hit_w, wp_s, t_w)
+        ? eval_water_wakes(shade_w, shade_wp_s, t_w)
         : vec2(0.0);
 
       // L1 (bit 0): Subsurface Bed Refraction
       if ((water_layers_mask & 1) != 0 && bed_refraction_strength > 0.001) {
         float shore_fade = smoothstep(0.0, 2.5, water_depth);
         vec2 refr_off = vec2(
-          sin(wp_s.y * 0.24 + t_w * 1.9),
-          cos(wp_s.x * 0.21 - t_w * 1.5)
+          sin(shade_wp_s.y * 0.24 + t_w * 1.9),
+          cos(shade_wp_s.x * 0.21 - t_w * 1.5)
         ) * (bed_refraction_strength * 2.4 * shore_fade);
-        vec2 bed_w = hit_w + refr_off;
+        vec2 bed_w = shade_w + refr_off;
         vec2 hw_bed = sample_height_wet_raw(bed_w);
         if (hw_bed.x > -1e4 && hw_bed.y >= 0.5 && hw_bed.x < water_level_z) {
           vec4 sp_bed = sample_splat_at(bed_w);
@@ -3509,7 +4075,7 @@ void main() {
       // L2 (bit 1): Warped Voronoi Caustics (shallow water only)
       if ((water_layers_mask & 2) != 0 && water_depth < 12.0 && caustics_strength > 0.001) {
         float ca_mask = smoothstep(12.0, 1.0, water_depth) * smoothstep(0.0, 0.8, water_depth);
-        float ca_val = warped_voronoi_caustics(wp_s, t_w);
+        float ca_val = warped_voronoi_caustics(shade_wp_s, t_w);
         vec3 ca_col = clamp(mix(water_shallow_rgb * 1.45, foam_rgb, 0.45), 0.0, 1.0);
         albedo = mix(albedo, ca_col, clamp(ca_val * ca_mask * caustics_strength, 0.0, 0.85));
       }
@@ -3520,17 +4086,17 @@ void main() {
       float wavelet_h = 0.5;
       vec2 wavelet_grad = vec2(0.0);
       if (has_wavelets) {
-        float w_a = sin(wp_s.x * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50;
-        float w_b = sin(-wp_s.x * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32;
-        float w_c = cos(wp_s.x * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+        float w_a = sin(shade_wp_s.x * 0.28 + shade_wp_s.y * 0.14 - t_w * 1.75) * 0.50;
+        float w_b = sin(-shade_wp_s.x * 0.19 + shade_wp_s.y * 0.36 + t_w * 1.35) * 0.32;
+        float w_c = cos(shade_wp_s.x * 0.43 - shade_wp_s.y * 0.29 - t_w * 2.40) * 0.18;
         wavelet_h = crush(clamp(0.5 + 0.5 * (w_a + w_b + w_c), 0.0, 1.0), ql);
 
-        float w_ax = sin((wp_s.x + 1.0) * 0.28 + wp_s.y * 0.14 - t_w * 1.75) * 0.50
-          + sin(-(wp_s.x + 1.0) * 0.19 + wp_s.y * 0.36 + t_w * 1.35) * 0.32
-          + cos((wp_s.x + 1.0) * 0.43 - wp_s.y * 0.29 - t_w * 2.40) * 0.18;
-        float w_ay = sin(wp_s.x * 0.28 + (wp_s.y + 1.0) * 0.14 - t_w * 1.75) * 0.50
-          + sin(-wp_s.x * 0.19 + (wp_s.y + 1.0) * 0.36 + t_w * 1.35) * 0.32
-          + cos(wp_s.x * 0.43 - (wp_s.y + 1.0) * 0.29 - t_w * 2.40) * 0.18;
+        float w_ax = sin((shade_wp_s.x + 1.0) * 0.28 + shade_wp_s.y * 0.14 - t_w * 1.75) * 0.50
+          + sin(-(shade_wp_s.x + 1.0) * 0.19 + shade_wp_s.y * 0.36 + t_w * 1.35) * 0.32
+          + cos((shade_wp_s.x + 1.0) * 0.43 - shade_wp_s.y * 0.29 - t_w * 2.40) * 0.18;
+        float w_ay = sin(shade_wp_s.x * 0.28 + (shade_wp_s.y + 1.0) * 0.14 - t_w * 1.75) * 0.50
+          + sin(-shade_wp_s.x * 0.19 + (shade_wp_s.y + 1.0) * 0.36 + t_w * 1.35) * 0.32
+          + cos(shade_wp_s.x * 0.43 - (shade_wp_s.y + 1.0) * 0.29 - t_w * 2.40) * 0.18;
         float wx_q = crush(clamp(0.5 + 0.5 * w_ax, 0.0, 1.0), ql);
         float wy_q = crush(clamp(0.5 + 0.5 * w_ay, 0.0, 1.0), ql);
         wavelet_grad = vec2(wavelet_h - wx_q, wavelet_h - wy_q);
@@ -3543,8 +4109,8 @@ void main() {
 
       // L4 (bit 3): Concentric Shore Lapping Rings
       if ((water_layers_mask & 8) != 0 && shore_foam_rings > 0.01) {
-        float wobble = sin(wp_s.y * 0.33 + wp_s.x * 0.27 + t_w * 2.1) * 0.38
-          + cos(wp_s.x * 0.19 - wp_s.y * 0.23 - t_w * 1.4) * 0.24;
+        float wobble = sin(shade_wp_s.y * 0.33 + shade_wp_s.x * 0.27 + t_w * 2.1) * 0.38
+          + cos(shade_wp_s.x * 0.19 - shade_wp_s.y * 0.23 - t_w * 1.4) * 0.24;
         float shore_d = max(0.0, water_depth + wobble);
         float ring_span = max(2.2, shore_foam_rings * 1.85);
         float rim = smoothstep(1.45, 0.25, water_depth + wobble * 0.5);
@@ -3566,10 +4132,10 @@ void main() {
         float wg_len = length(wavelet_grad);
         float sun_align = (wg_len > 1e-4)
           ? clamp(0.5 + 0.5 * dot(wavelet_grad / wg_len, s_dir), 0.0, 1.0)
-          : (0.55 + 0.45 * sin(dot(wp_s, s_dir) * 0.22 - t_w * 2.2));
-        float crest_src = has_wavelets ? wavelet_h : (0.5 + 0.5 * eval_water_wave_z(hit_w, t_w, 1.0));
-        float sparkle_cell = hash21(floor(wp_s * 0.5) + vec2(floor(t_w * 2.5), floor(t_w * 1.7)));
-        float pulse = 0.5 + 0.5 * sin(t_w * 3.8 + wp_s.x * 0.37 - wp_s.y * 0.29);
+          : (0.55 + 0.45 * sin(dot(shade_wp_s, s_dir) * 0.22 - t_w * 2.2));
+        float crest_src = has_wavelets ? wavelet_h : (0.5 + 0.5 * eval_water_wave_z(shade_w, t_w, 1.0));
+        float sparkle_cell = hash21(floor(shade_wp_s * 0.5) + vec2(floor(t_w * 2.5), floor(t_w * 1.7)));
+        float pulse = 0.5 + 0.5 * sin(t_w * 3.8 + shade_wp_s.x * 0.37 - shade_wp_s.y * 0.29);
         float crest_gate = smoothstep(0.60, 0.86, crest_src);
         float glint_mask = step(0.82, sparkle_cell) * step(0.45, pulse) * crest_gate * smoothstep(0.35, 0.90, sun_align);
         albedo = mix(albedo, mix(foam_rgb, vec3(1.0, 0.98, 0.92), 0.65), glint_mask * (0.45 + 0.50 * pulse));
@@ -3590,14 +4156,14 @@ void main() {
       }
     }
   } else {
-    vec4 sp = sample_splat_at(hit_w);
+    vec4 sp = sample_splat_at(shade_w);
     float wsum = sp.r + sp.g + sp.b + sp.a;
     vec3 ground_col = biome_c0;
     if (wsum > 0.001) {
       ground_col = (biome_c0 * sp.r + biome_c1 * sp.g + biome_c2 * sp.b + biome_c3 * sp.a) / wsum;
     }
-    float grain = (hash21(wp_s) - 0.5) * 0.032;
-    float macro = (sin(wp_s.x * 0.09) * cos(wp_s.y * 0.09)) * 0.025;
+    float grain = (hash21(shade_wp_s) - 0.5) * 0.032;
+    float macro = (sin(shade_wp_s.x * 0.09) * cos(shade_wp_s.y * 0.09)) * 0.025;
     ground_col = clamp(ground_col + grain + macro, 0.0, 1.0);
     if (is_cliff_face) {
       float band_h = max(1.8, voxel_step_z * 2.4);
@@ -3614,19 +4180,19 @@ void main() {
     } else {
       albedo = ground_col;
       if (sp.b > 0.35) {
-        float pebble = (hash21(wp_s + vec2(9.1, 3.7)) - 0.5) * 0.05;
+        float pebble = (hash21(shade_wp_s + vec2(9.1, 3.7)) - 0.5) * 0.05;
         albedo = clamp(mix(albedo, biome_c2, 0.65) + pebble, 0.0, 1.0);
       }
     }
     float tread_val = 0.0;
     if (tread_enabled && !is_cliff_face && sp.b <= 0.35) {
-      tread_val = sample_tread_at(hit_w);
+      tread_val = sample_tread_at(shade_w);
       if (tread_val > 0.01) {
         vec3 tread_col = mix(albedo * 0.48, strata_dark_rgb * 0.72, 0.35);
         albedo = mix(albedo, tread_col, clamp(tread_val * 0.72, 0.0, 0.72));
       }
     }
-    float scorch = sample_scorch_at(hit_w);
+    float scorch = sample_scorch_at(shade_w);
     if (scorch > 0.01) {
       albedo = mix(albedo, vec3(0.09, 0.08, 0.07), clamp(scorch * 0.85, 0.0, 0.88));
     }
@@ -3736,12 +4302,36 @@ void main() {
     }
   }
 
+  bool use_vpl = (vpl_light_steps >= 2);
+  int eff_bands = use_vpl ? 0 : shading_bands;
+
   float ndotl_lit = ndotl * (1.0 - shadow_occ * clamp(shadow_strength, 0.0, 1.0));
-  if (shading_bands > 1) {
-    ndotl_lit = quantize_light_scalar(ndotl_lit, shading_bands, bayer4x4(art_ipx));
+  if (eff_bands > 1) {
+    ndotl_lit = quantize_light_scalar(ndotl_lit, eff_bands, bayer4x4(art_ipx));
   }
   float wall_amb = mix(1.0, 0.86, wall_n_blend);
-  vec3 rgb = albedo * ((0.62 + 0.52 * ndotl_lit) * wall_amb);
+  float sun_mul = (0.62 + 0.52 * ndotl_lit) * wall_amb;
+  vec3 rgb = albedo * sun_mul;
+
+  // v1.7.0 C2: Chroma-preserving classic VPL stepped lighting (bypasses Bayer dither when >= 2)
+  if (use_vpl) {
+    vec3 pt_light = vec3(0.0);
+    vec3 sl_light = vec3(0.0);
+    if (fow_is_vis) {
+      if (u_point_light_count > 0) {
+        pt_light = eval_unified_point_lights(vec3(hit_w, hit_z), n_w, 0, 0.0);
+      }
+      if (u_searchlight_count > 0) {
+        sl_light = eval_searchlights(vec3(hit_w, hit_z), n_w);
+      }
+    }
+    vec3 lit = vec3(sun_mul) + (pt_light + sl_light);
+    float lum = dot(lit, vec3(0.299, 0.587, 0.114));
+    float half_s = float(vpl_light_steps) * 0.5;
+    float q = floor(clamp(lum, 0.0, 2.0) * half_s + 0.5) / half_s;
+    lit *= (q / max(1e-4, lum));
+    rgb = albedo * lit;
+  }
 
   if (hue_shift_strength > 0.001) {
     float eff_str = clamp(hue_shift_strength, 0.0, 1.0);
@@ -3757,18 +4347,15 @@ void main() {
     rgb = oklab_to_srgb(ok);
   }
 
-  bool fow_is_vis = true;
-  bool fow_is_exp = true;
-  if (fow_enabled) {
-    vec2 fv = sample_fow_presplit(hit_w);
-    float d_fow = bayer4x4(art_ipx);
-    fow_is_vis = fv.y >= d_fow;
-    fow_is_exp = fv.x >= d_fow;
-  }
-
-  if (u_point_light_count > 0 && fow_is_vis) {
-    float pt_dither = (shading_bands > 1) ? bayer4x4(art_ipx) : 0.0;
-    rgb += albedo * eval_unified_point_lights(vec3(hit_w, hit_z), n_w, shading_bands, pt_dither);
+  // v1.6.0 U1 / v1.7.0 C2: Unified Dynamic Point Lights & Searchlights (default vpl_light_steps < 2 path verbatim)
+  if (!use_vpl && fow_is_vis) {
+    if (u_point_light_count > 0) {
+      float pt_dither = (shading_bands > 1) ? bayer4x4(art_ipx) : 0.0;
+      rgb += albedo * eval_unified_point_lights(vec3(hit_w, hit_z), n_w, shading_bands, pt_dither);
+    }
+    if (u_searchlight_count > 0) {
+      rgb += albedo * eval_searchlights(vec3(hit_w, hit_z), n_w);
+    }
   }
 
   if (fow_enabled) {
@@ -3796,6 +4383,43 @@ void main() {
           draw_px = fract((ang / 6.2831853 + 0.5) * segs) < 0.55;
         }
         if (draw_px) rgb = mix(rgb, rci.rgb, clamp(r_alpha, 0.0, 1.0));
+      }
+    }
+  }
+
+  // v1.7.0 C2: Sonic wave rim shimmer & WAVE_LASER (kind == 2), strictly gated on fow_is_vis
+  if (fow_is_vis) {
+    if (sonic_shimmer_amt > 0.001) {
+      rgb = mix(rgb, mix(rgb, sonic_shimmer_col, 0.65) + sonic_shimmer_col * 0.25, clamp(sonic_shimmer_amt * 0.55, 0.0, 0.85));
+    }
+    if (u_tactical_wave_count > 0) {
+      vec2 q_w = snap_xy(hit_w);
+      int wcnt_l = clamp(u_tactical_wave_count, 0, 4);
+      for (int wi = 0; wi < 4; wi++) {
+        if (wi >= wcnt_l) break;
+        vec4 wpar = u_tactical_wave_params[wi];
+        int wkind = int(floor(wpar.x + 0.5));
+        if (wkind != 2) continue;
+        vec4 wp01 = u_tactical_wave_p0_p1[wi];
+        vec4 wci = u_tactical_wave_col_int[wi];
+        float fade = clamp(wpar.w, 0.0, 1.0);
+        if (fade <= 0.001 || wci.a <= 0.001) continue;
+        vec2 p0 = wp01.xy;
+        vec2 p1 = wp01.zw;
+        vec2 seg = p1 - p0;
+        float seg_l2 = dot(seg, seg);
+        float u = (seg_l2 > 1e-4) ? clamp(dot(q_w - p0, seg) / seg_l2, 0.0, 1.0) : 0.0;
+        float d = length(q_w - (p0 + seg * u));
+        float core_w = max(0.25, wpar.y);
+        float halo_w = max(core_w + 0.5, wpar.z);
+        if (d <= core_w) {
+          vec3 core_col = mix(wci.rgb, vec3(1.0, 0.98, 0.96), 0.78);
+          rgb = mix(rgb, core_col, clamp(fade * wci.a, 0.0, 1.0));
+        } else if (d <= halo_w) {
+          float ht = 1.0 - (d - core_w) / max(1e-4, halo_w - core_w);
+          float h_step = floor(clamp(ht, 0.0, 1.0) * 3.0 + 0.5) / 3.0;
+          rgb = mix(rgb, wci.rgb, clamp(h_step * 0.65 * fade * wci.a, 0.0, 0.85));
+        }
       }
     }
   }
@@ -3878,6 +4502,12 @@ export class TrackBEditorGL {
     this.uniforms = {};
     this._plPosRad = new Float32Array(MAX_POINT_LIGHTS * 4);
     this._plColInt = new Float32Array(MAX_POINT_LIGHTS * 4);
+    this._slOriginCone = new Float32Array(MAX_SEARCHLIGHTS * 4);
+    this._slTargetRange = new Float32Array(MAX_SEARCHLIGHTS * 4);
+    this._slColInt = new Float32Array(MAX_SEARCHLIGHTS * 4);
+    this._twP0P1 = new Float32Array(MAX_TACTICAL_WAVES * 4);
+    this._twParams = new Float32Array(MAX_TACTICAL_WAVES * 4);
+    this._twColInt = new Float32Array(MAX_TACTICAL_WAVES * 4);
     this._rgPosRadW = new Float32Array(MAX_TACTICAL_RINGS * 4);
     this._rgColStyle = new Float32Array(MAX_TACTICAL_RINGS * 4);
     this._wakeTex = null;
@@ -3987,6 +4617,9 @@ export class TrackBEditorGL {
       "u_rotor_count", "u_rotor_pos_alt_str", "u_rotor_rad_ge_ph",
       "u_blast_count", "u_blast_pos_age_pow", "u_blast_spd_wid_dec",
       "u_point_light_count", "u_point_light_pos_rad", "u_point_light_col_int",
+      "u_searchlight_count", "u_searchlight_origin_cone", "u_searchlight_target_range", "u_searchlight_col_int",
+      "vpl_light_steps",
+      "u_tactical_wave_count", "u_tactical_wave_p0_p1", "u_tactical_wave_params", "u_tactical_wave_col_int",
       "u_ring_count", "u_ring_pos_rad_w", "u_ring_col_style",
       "biome_c0", "biome_c1", "biome_c2", "biome_c3",
       "water_shallow_rgb", "water_deep_rgb", "foam_rgb", "strata_dark_rgb"
@@ -4453,7 +5086,9 @@ export class TrackBEditorGL {
     const hasAirForce = this.state._rotorSources.size > 0 || this.state._blastRings.length > 0 || (this.state._vfxLights && this.state._vfxLights.length > 0);
     const animateAir = this.state.rotorDemoEnabled || (this.state.grassEnhanced && (windLen > 1e-4 || hasAirForce)) || this.state._blastRings.length > 0 || (this.state._vfxLights && this.state._vfxLights.length > 0);
     const hasWakes = this.state.demoWakeEnabled || this.state.getActiveWakeCount() > 0;
-    const animate = this.state.loaded && (this.state.animateWater || hasWakes || animateAir);
+    const hasDynamicSearchlights = this.state.searchlights.some((s) => s.behavior_mode === 1 || s.behavior_mode === 2);
+    const hasTacticalWaves = this.state._tacticalWaves.length > 0;
+    const animate = this.state.loaded && (this.state.animateWater || hasWakes || animateAir || hasDynamicSearchlights || hasTacticalWaves);
     if (animate) {
       this._timeSec += dt;
       if (this.state.demoWakeEnabled && dt > 0) {
@@ -4467,6 +5102,12 @@ export class TrackBEditorGL {
       }
       if (animateAir && dt > 0) {
         this.state.stepAirField(dt);
+      }
+      if (hasDynamicSearchlights && dt > 0) {
+        this.state.stepSearchlights(dt);
+      }
+      if (hasTacticalWaves && dt > 0) {
+        this.state.stepTacticalWaves(dt);
       }
       this._needsRender = true;
     }
@@ -4610,6 +5251,76 @@ export class TrackBEditorGL {
     gl.uniform4fv(u.u_point_light_pos_rad, this._plPosRad);
     gl.uniform4fv(u.u_point_light_col_int, this._plColInt);
 
+    // v1.7.0 C2: Unified searchlights, VPL light steps & tactical waves (0 B VRAM)
+    const slCount = Math.min(st.searchlights.length, MAX_SEARCHLIGHTS);
+    this._slOriginCone.fill(0);
+    this._slTargetRange.fill(0);
+    this._slColInt.fill(0);
+    for (let i = 0; i < slCount; i++) {
+      const s = st.searchlights[i];
+      const live = st.getLiveSearchlightTarget(i);
+      this._slOriginCone[i * 4 + 0] = s.origin_vox[0];
+      this._slOriginCone[i * 4 + 1] = s.origin_vox[1];
+      this._slOriginCone[i * 4 + 2] = s.origin_vox[2];
+      this._slOriginCone[i * 4 + 3] = s.cone_rad;
+      this._slTargetRange[i * 4 + 0] = live[0];
+      this._slTargetRange[i * 4 + 1] = live[1];
+      this._slTargetRange[i * 4 + 2] = s.range_vox;
+      this._slTargetRange[i * 4 + 3] = s.behavior_mode;
+      this._slColInt[i * 4 + 0] = s.color[0];
+      this._slColInt[i * 4 + 1] = s.color[1];
+      this._slColInt[i * 4 + 2] = s.color[2];
+      this._slColInt[i * 4 + 3] = s.intensity;
+    }
+    gl.uniform1i(u.u_searchlight_count, slCount);
+    gl.uniform4fv(u.u_searchlight_origin_cone, this._slOriginCone);
+    gl.uniform4fv(u.u_searchlight_target_range, this._slTargetRange);
+    gl.uniform4fv(u.u_searchlight_col_int, this._slColInt);
+    gl.uniform1i(u.vpl_light_steps, clampInt(st.vplLightSteps, 0, MAX_VPL_LIGHT_STEPS));
+
+    const twCount = Math.min(st._tacticalWaves.length, MAX_TACTICAL_WAVES);
+    this._twP0P1.fill(0);
+    this._twParams.fill(0);
+    this._twColInt.fill(0);
+    for (let i = 0; i < twCount; i++) {
+      const w = st._tacticalWaves[i];
+      if (w.kind === TACTICAL_WAVE_SONIC) {
+        const maxR = Math.max(1.0, w.max_range_vox);
+        const fade = clamp((maxR - w.dist_vox) / Math.max(1.0, maxR * 0.25), 0.0, 1.0);
+        this._twP0P1[i * 4 + 0] = w.origin_xy[0];
+        this._twP0P1[i * 4 + 1] = w.origin_xy[1];
+        this._twP0P1[i * 4 + 2] = w.dir_xy[0];
+        this._twP0P1[i * 4 + 3] = w.dir_xy[1];
+        this._twParams[i * 4 + 0] = TACTICAL_WAVE_SONIC;
+        this._twParams[i * 4 + 1] = w.dist_vox;
+        this._twParams[i * 4 + 2] = w.half_width_vox;
+        this._twParams[i * 4 + 3] = w.refract_amp_vox * fade;
+        this._twColInt[i * 4 + 0] = w.color[0];
+        this._twColInt[i * 4 + 1] = w.color[1];
+        this._twColInt[i * 4 + 2] = w.color[2];
+        this._twColInt[i * 4 + 3] = clamp(w.color[3] ?? 1.0, 0.0, 1.0) * fade;
+      } else {
+        const dur = Math.max(0.01, w.duration_s);
+        const fade = clamp(1.0 - w.age_s / dur, 0.0, 1.0);
+        this._twP0P1[i * 4 + 0] = w.p0_xy[0];
+        this._twP0P1[i * 4 + 1] = w.p0_xy[1];
+        this._twP0P1[i * 4 + 2] = w.p1_xy[0];
+        this._twP0P1[i * 4 + 3] = w.p1_xy[1];
+        this._twParams[i * 4 + 0] = TACTICAL_WAVE_LASER;
+        this._twParams[i * 4 + 1] = w.core_w;
+        this._twParams[i * 4 + 2] = w.halo_w;
+        this._twParams[i * 4 + 3] = fade;
+        this._twColInt[i * 4 + 0] = w.color[0];
+        this._twColInt[i * 4 + 1] = w.color[1];
+        this._twColInt[i * 4 + 2] = w.color[2];
+        this._twColInt[i * 4 + 3] = clamp(w.color[3] ?? 1.0, 0.0, 1.0);
+      }
+    }
+    gl.uniform1i(u.u_tactical_wave_count, twCount);
+    gl.uniform4fv(u.u_tactical_wave_p0_p1, this._twP0P1);
+    gl.uniform4fv(u.u_tactical_wave_params, this._twParams);
+    gl.uniform4fv(u.u_tactical_wave_col_int, this._twColInt);
+
     const rgCount = Math.min(st.rings.length, MAX_TACTICAL_RINGS);
     this._rgPosRadW.fill(0);
     this._rgColStyle.fill(0);
@@ -4719,6 +5430,89 @@ export class TrackBEditorGL {
       ctx.fillStyle = "#fff8e1";
       ctx.fillText(`L${i + 1}`, s.x, s.y - 7);
     }
+
+    // Searchlight 2D overlay gizmos (origin pin, target crosshair, cone wedge outline)
+    if (st.tool === "orbit" || st.tool === "searchlight") {
+      for (let i = 0; i < st.searchlights.length; i++) {
+        const sl = st.searchlights[i];
+        const [ox, oy, oz] = sl.origin_vox;
+        const [tx, ty] = st.getLiveSearchlightTarget(i);
+        const ogz = st.isFlooded(ox, oy) ? st.waterLevelZ : st.sampleHeight(ox, oy);
+        const tgz = st.isFlooded(tx, ty) ? st.waterLevelZ : st.sampleHeight(tx, ty);
+        const sOrig = this._worldToScreen(ox, oy, oz);
+        const sOrigG = this._worldToScreen(ox, oy, ogz);
+        const sTgt = this._worldToScreen(tx, ty, tgz);
+        const sel = i === st.selectedSearchlightIndex;
+        const strokeCol = sel ? "#ffe082" : "rgba(255,240,178,0.82)";
+        const fillCol = sel ? "rgba(255,224,130,0.13)" : "rgba(255,240,178,0.07)";
+
+        const dx = tx - ox;
+        const dy = ty - oy;
+        const dlen = Math.hypot(dx, dy);
+        if (dlen > 1e-4) {
+          const baseAng = Math.atan2(dy, dx);
+          const coneRad = clamp(sl.cone_rad, 0.02, 1.35);
+          const rangeVox = Math.max(8.0, sl.range_vox);
+          const segs = 12;
+          ctx.beginPath();
+          ctx.moveTo(sOrigG.x, sOrigG.y);
+          for (let k = 0; k <= segs; k++) {
+            const ang = baseAng - coneRad + (2.0 * coneRad * k) / segs;
+            const wx = ox + Math.cos(ang) * rangeVox;
+            const wy = oy + Math.sin(ang) * rangeVox;
+            const wz = st.isFlooded(wx, wy) ? st.waterLevelZ : st.sampleHeight(wx, wy);
+            const sp = this._worldToScreen(wx, wy, wz);
+            ctx.lineTo(sp.x, sp.y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = fillCol;
+          ctx.fill();
+          ctx.strokeStyle = strokeCol;
+          ctx.lineWidth = sel ? 1.8 : 1.1;
+          ctx.setLineDash(sel ? [] : [5, 3]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Origin vertical stalk & pin
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = sel ? 2 : 1.2;
+        ctx.beginPath();
+        ctx.moveTo(sOrigG.x, sOrigG.y);
+        ctx.lineTo(sOrig.x, sOrig.y);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(sOrig.x, sOrig.y, sel ? 6.5 : 5, 0, Math.PI * 2);
+        ctx.fillStyle = `rgb(${Math.round(sl.color[0] * 255)},${Math.round(sl.color[1] * 255)},${Math.round(sl.color[2] * 255)})`;
+        ctx.fill();
+        ctx.strokeStyle = sel ? "#ffffff" : "#263238";
+        ctx.stroke();
+
+        // Target crosshair handle
+        ctx.strokeStyle = sel ? "#38c9f0" : strokeCol;
+        ctx.lineWidth = sel ? 2 : 1.3;
+        ctx.beginPath();
+        ctx.arc(sTgt.x, sTgt.y, sel ? 6 : 4.5, 0, Math.PI * 2);
+        ctx.moveTo(sTgt.x - 8, sTgt.y);
+        ctx.lineTo(sTgt.x + 8, sTgt.y);
+        ctx.moveTo(sTgt.x, sTgt.y - 8);
+        ctx.lineTo(sTgt.x, sTgt.y + 8);
+        ctx.stroke();
+
+        // Axis guide line
+        ctx.strokeStyle = sel ? "rgba(56,201,240,0.55)" : "rgba(255,240,178,0.35)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sOrig.x, sOrig.y);
+        ctx.lineTo(sTgt.x, sTgt.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = sel ? "#ffe082" : "#fff8e1";
+        ctx.fillText(`SL${i + 1}`, sOrig.x, sOrig.y - 8);
+      }
+    }
     ctx.restore();
   }
 
@@ -4757,6 +5551,33 @@ export class TrackBEditorGL {
       if (d2 <= bestD2) {
         bestD2 = d2;
         best = i;
+      }
+    }
+    return best;
+  }
+
+  _findSearchlightHandle(canvasX, canvasY, maxScreenPx = 14) {
+    const sx = this._width * 0.5 + canvasX;
+    const sy = this._height * 0.5 + canvasY;
+    const st = this.state;
+    let best = null;
+    let bestD2 = maxScreenPx * maxScreenPx;
+    for (let i = 0; i < st.searchlights.length; i++) {
+      const sl = st.searchlights[i];
+      const [tx, ty] = st.getLiveSearchlightTarget(i);
+      const tgz = st.isFlooded(tx, ty) ? st.waterLevelZ : st.sampleHeight(tx, ty);
+      const stPt = this._worldToScreen(tx, ty, tgz);
+      const td2 = (stPt.x - sx) * (stPt.x - sx) + (stPt.y - sy) * (stPt.y - sy);
+      if (td2 <= bestD2) {
+        bestD2 = td2;
+        best = { index: i, part: "target" };
+      }
+      const [ox, oy, oz] = sl.origin_vox;
+      const soPt = this._worldToScreen(ox, oy, oz);
+      const od2 = (soPt.x - sx) * (soPt.x - sx) + (soPt.y - sy) * (soPt.y - sy);
+      if (od2 <= bestD2) {
+        bestD2 = od2;
+        best = { index: i, part: "origin" };
       }
     }
     return best;
@@ -4819,6 +5640,21 @@ export class TrackBEditorGL {
     }
 
     if (isOrbitBtn || (this.state.tool === "orbit" && ev.button === 0)) {
+      if (ev.button === 0 && !isOrbitBtn && this.state.searchlights.length > 0) {
+        const slHit = this._findSearchlightHandle(cx, cy, 12);
+        if (slHit) {
+          this.state.pushUndo();
+          this.state.selectedSearchlightIndex = slHit.index;
+          this._drag = {
+            mode: slHit.part === "origin" ? "drag_sl_origin" : "drag_sl_target",
+            pointerId: ev.pointerId,
+            index: slHit.index
+          };
+          this.requestRender();
+          this.callbacks.onStateChange?.("searchlights_changed", this.state.searchlights);
+          return;
+        }
+      }
       this._drag = {
         mode: "orbit",
         pointerId: ev.pointerId,
@@ -4902,6 +5738,46 @@ export class TrackBEditorGL {
       return;
     }
 
+    if (tool === "searchlight") {
+      const slHit = this._findSearchlightHandle(cx, cy, 14);
+      if (slHit && ev.altKey) {
+        this.state.pushUndo();
+        this.state.removeSearchlight(slHit.index);
+        this.requestRender();
+        this.callbacks.onStateChange?.("searchlights_changed", this.state.searchlights);
+        return;
+      }
+      if (slHit) {
+        this.state.pushUndo();
+        this.state.selectedSearchlightIndex = slHit.index;
+        this._drag = {
+          mode: slHit.part === "origin" ? "drag_sl_origin" : "drag_sl_target",
+          pointerId: ev.pointerId,
+          index: slHit.index
+        };
+        this.requestRender();
+        this.callbacks.onStateChange?.("searchlights_changed", this.state.searchlights);
+        return;
+      }
+      if (this.state.searchlights.length >= MAX_SEARCHLIGHTS) {
+        this.callbacks.onError?.(`Maximum ${MAX_SEARCHLIGHTS} searchlights reached.`);
+        return;
+      }
+      this.state.pushUndo();
+      const hz = this.state.sampleHeight(pick.x, pick.y);
+      const added = this.state.addSearchlight({
+        origin_vox: [Number(pick.x.toFixed(2)), Number(pick.y.toFixed(2)), Number((hz + 24.0).toFixed(2))],
+        target_xy: [Number((pick.x + 64.0).toFixed(2)), Number(pick.y.toFixed(2))]
+      });
+      if (!added.ok) {
+        this.callbacks.onError?.(added.error);
+        return;
+      }
+      this.requestRender();
+      this.callbacks.onStateChange?.("searchlights_changed", this.state.searchlights);
+      return;
+    }
+
     if (["raise", "lower", "smooth", "flatten", "road", "crater"].includes(tool)) {
       this.state.pushUndo();
       const flattenTarget = tool === "flatten" ? this.state.sampleHeight(pick.x, pick.y) : undefined;
@@ -4961,6 +5837,27 @@ export class TrackBEditorGL {
         const hz = this.state.sampleHeight(pick.x, pick.y);
         l.pos_vs = [Number(pick.x.toFixed(2)), Number(pick.y.toFixed(2)), Number((hz + 14.0).toFixed(2))];
         this.callbacks.onStateChange?.("lights_changed", this.state.pointLights);
+        this.requestRender();
+      }
+    } else if (this._drag.mode === "drag_sl_origin") {
+      const idx = this._drag.index;
+      if (idx >= 0 && idx < this.state.searchlights.length) {
+        const hz = this.state.sampleHeight(pick.x, pick.y);
+        const curOz = this.state.searchlights[idx].origin_vox[2];
+        const nextOz = clamp(isFiniteNum(curOz) ? Math.max(hz + 12.0, Math.min(hz + 48.0, curOz)) : hz + 24.0, -MAX_Z_COORD, MAX_Z_COORD);
+        this.state.updateSearchlight(idx, {
+          origin_vox: [Number(pick.x.toFixed(2)), Number(pick.y.toFixed(2)), Number(nextOz.toFixed(2))]
+        });
+        this.callbacks.onStateChange?.("searchlights_changed", this.state.searchlights);
+        this.requestRender();
+      }
+    } else if (this._drag.mode === "drag_sl_target") {
+      const idx = this._drag.index;
+      if (idx >= 0 && idx < this.state.searchlights.length) {
+        this.state.updateSearchlight(idx, {
+          target_xy: [Number(pick.x.toFixed(2)), Number(pick.y.toFixed(2))]
+        });
+        this.callbacks.onStateChange?.("searchlights_changed", this.state.searchlights);
         this.requestRender();
       }
     }
@@ -5093,6 +5990,7 @@ export class TrackBEditorGL {
     this.state.unregisterRotorDownwashSource(DEMO_ROTOR_SOURCE_ID);
     this.state.rotorDemoEnabled = false;
     this.state.clearAirField();
+    this.state.clearTacticalWaves();
     this.textures = {};
     this.gl = null;
     this.program = null;
