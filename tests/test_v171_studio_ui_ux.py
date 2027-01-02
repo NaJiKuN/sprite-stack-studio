@@ -148,7 +148,7 @@ class TestV171FrozenAndCounts(unittest.TestCase):
         v169_bytes = _git_diff_bytes("v1.6.9", verify_g29_g35)
         self.assertEqual(v169_bytes, 0, f"Frozen v1.6.9 verify_g29..g35 files modified ({v169_bytes} B)")
 
-    def test_exact_ecosystem_counts_and_v286_cache(self) -> None:
+    def test_exact_ecosystem_counts_and_v287_cache(self) -> None:
         # 22 JS files
         js_files = (
             list(FRONTEND_DIR.glob("*.js"))
@@ -177,9 +177,9 @@ class TestV171FrozenAndCounts(unittest.TestCase):
         # >= 21 doc_router topics
         self.assertGreaterEqual(len(doc_router.DOC_ROUTE_TOPICS), 21)
 
-        # 32 SHELL_URLS + voxelstack-shell-v286 + zero stale v285
+        # 32 SHELL_URLS + voxelstack-shell-v287 + zero stale v285
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v287";', sw_text)
         shell_m = re.search(r"const SHELL_URLS\s*=\s*\[(.*?)\];", sw_text, flags=re.DOTALL)
         self.assertIsNotNone(shell_m)
         assert shell_m is not None

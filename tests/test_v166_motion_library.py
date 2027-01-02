@@ -416,8 +416,8 @@ class TestV166EcosystemAndContracts(unittest.TestCase):
     def test_v282_cache_version_and_no_stale_v281(self) -> None:
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
         index_text = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
-        self.assertIn("?v=286", index_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v287";', sw_text)
+        self.assertIn("?v=287", index_text)
         self.assertNotIn("?v=281", index_text)
         for fp in sorted(FRONTEND_DIR.rglob("*")):
             if fp.is_file() and fp.suffix in {".js", ".html", ".css", ".webmanifest"}:

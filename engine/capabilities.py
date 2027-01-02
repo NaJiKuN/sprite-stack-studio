@@ -59,6 +59,34 @@ SURFACE_PATTERNS: tuple[str, ...] = (
     "panel_seams",
     "rivet_trim",
     "bayer_weathering",
+    "wood_planks",
+    "stone_masonry",
+    "roof_tiles",
+    "leaf_clusters",
+    "cloth_folds",
+    "metal_glints",
+)
+
+INTEROP_EXPORT_FORMATS: tuple[str, ...] = (
+    "path_a",
+    "spritesheet",
+    "aseprite",
+    "single_html",
+    "tileset",
+    "map_2d",
+    "terrain_2d",
+    "vox",
+    "glb",
+    "package",
+    "apng",
+)
+
+MICRO_DIRECTIVE_TOPICS: tuple[str, ...] = (
+    "volume",
+    "walk",
+    "tiles",
+    "effects",
+    "identity",
 )
 
 PRESENTER_MODES: tuple[dict[str, Any], ...] = (
@@ -589,6 +617,9 @@ def introspect_catalogs() -> dict[str, Any]:
             "sdf_ops": sorted(csg_voxel._SDF_OP_TYPES),
             "blend_modes": sorted(csg_voxel.VALID_BLEND_MODES),
             "kitbash_macros": sorted(csg_voxel.KITBASH_MACRO_TYPES),
+            "arch_macros": sorted(csg_voxel.ARCH_MACRO_TYPES),
+            "interop_formats": list(INTEROP_EXPORT_FORMATS),
+            "micro_directives": list(MICRO_DIRECTIVE_TOPICS),
             "spec_kits_templates": sorted(spec_kits.BUILTIN_TEMPLATES.keys()),
             "ply_ops": sorted(ply_dsl.get_ply_schema_json()["ops"].keys()),
         },
@@ -690,6 +721,7 @@ def get_schema_spec(schema_id: str) -> dict[str, Any]:
             "sdf_ops": sorted(csg_voxel._SDF_OP_TYPES),
             "blend_modes": sorted(csg_voxel.VALID_BLEND_MODES),
             "kitbash_macros": sorted(csg_voxel.KITBASH_MACRO_TYPES),
+            "arch_macros": sorted(csg_voxel.ARCH_MACRO_TYPES),
             "body_plans": sorted(csg_voxel.BODY_PLANS.keys()),
             "surface_patterns": list(SURFACE_PATTERNS),
             "limits": {

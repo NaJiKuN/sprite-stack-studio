@@ -8,7 +8,7 @@
  * 5. 2D Voxel Tileset (Wang-16 / Blob-47 multi-map atlas + Godot 4.4 TileSet ZIP)
  */
 
-import { t, applyI18nToContainer } from "../i18n.js?v=286";
+import { t, applyI18nToContainer } from "../i18n.js?v=287";
 import {
   exportSpritesheet,
   exportPathA,
@@ -17,7 +17,7 @@ import {
   exportTileset,
   toPngDataUrl,
   safeAssetUrl
-} from "./api_client.js?v=286";
+} from "./api_client.js?v=287";
 
 function esc(val) {
   return String(val ?? "")

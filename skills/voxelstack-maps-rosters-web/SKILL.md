@@ -4,7 +4,7 @@ description: >-
   Deterministic RTS map generation (vsmap/1 Q22.10, generate-map, validate-map),
   faction roster budgets (vsroster/1, build-roster), FastAPI /api/v2/ routers and
   security limits, live WebGL2 Track B terrain editor (track_b_editor_gl.js),
-  Web Studio UI (sw.js v286, Tactical Lab, Forensics Diff, PixelPresenter2D),
+  Web Studio UI (sw.js v287, Tactical Lab, Forensics Diff, PixelPresenter2D),
   bidirectional .aseprite bridge (export-aseprite, import-slices), and single-file
   HTML viewer (export-single-html, window.VoxelViewer) in VoxelStack Studio.
   Do NOT use for generic FastAPI, WebGL2, or web-app projects outside VoxelStack Studio.
@@ -39,11 +39,11 @@ Key `server_routers/security.py` invariants:
 - **16 MiB streaming cap (`HTTP 413`)** on JSON/form and `GET /api/v2/maps/load`; **64 MiB** multipart upload cap (`max_fields = 64`, `max_files = 16`, `close_uploads()` cleanup).
 - **Strict path traversal & numeric validation:** rejects NUL/`..`/backslashes (`HTTP 400`), workspace escapes (`HTTP 403`), and `NaN`/`Infinity`/booleans (`HTTP 400`).
 
-## 3. Web Studio (`sw.js v286`) & Live WebGL2 Track B Editor
+## 3. Web Studio (`sw.js v287`) & Live WebGL2 Track B Editor
 
 - **Web Studio Shell (`frontend/`, exact `22` JS files, `0` external frameworks):**
   - Topbar workspace switcher (`Craft`, `World & Track B`, `Export & QA`) with **Unified Telemetry Bar** (DC / VRAM / FPS / active shader mode), **`Ctrl+K` Command Palette** (`cmdk`), light/dark `data-theme` switching, `PixelPresenter2D` selector, `ViewMode` diagnostic switcher, and client-side **`vssyncforensics/1` Lockstep Diff Viewer** (`diffLockstepTraces`).
-  - `frontend/sw.js` caches **`32` `SHELL_URLS`** under **`voxelstack-shell-v286`** (`?v=286`, network-first, never caches `/api/`).
+  - `frontend/sw.js` caches **`32` `SHELL_URLS`** under **`voxelstack-shell-v287`** (`?v=287`, network-first, never caches `/api/`).
 - **`frontend/modules/track_b_editor_gl.js`** (Node-importable) mirrors `VoxelTerrainCanvas2D.gd` with **7 GLSL ES 3.00 textures** (`heights_wet_tex`, `splat_tex`, `scorch_tex`, `fow_tex`, `tread_tex`, `pyr_l1_tex`, `pyr_l2_tex`), **`MAX_UNDO_STEPS = 20`**, RFC-1950 concurrent-drain zlib + chunked Base64, Water Lab, Foliage/Air Lab, and **Tactical Lab** (`u_searchlights[4]` drag targets, `vpl_light_steps`, `WAVE_SONIC`/`WAVE_LASER`, `playVfxTree`).
 
 ## 4. Bidirectional `.aseprite` Bridge & Single-File HTML Viewer
@@ -65,5 +65,5 @@ Key `server_routers/security.py` invariants:
 ## References & Self-Check
 
 - [REST API v2 & Security Reference](./references/rest_api_v2.md) — complete 20-endpoint table and `security.py` invariants.
-- [Maps, Rosters, WebGL2 & Exporters Reference](./references/maps_rosters_webgl2.md) — `vsmap/1`, `vsroster/1`, `track_b_editor_gl.js` (`v286`), Tactical Lab, Forensics Diff, `.aseprite`, `D24 Depth-Bucket`, and `PixelPresenter2D`.
-- **Self-Check:** `validate-map` `"ok": true` · `Shadow SB <= 13/16` · `frontend/sw.js` at **`voxelstack-shell-v286`** (`32` `SHELL_URLS`) · `node --check` clean on `22/22` JS files · `GET /api/v2/doc-route/{topic}` returns `HTTP 200` for all `21` topics.
+- [Maps, Rosters, WebGL2 & Exporters Reference](./references/maps_rosters_webgl2.md) — `vsmap/1`, `vsroster/1`, `track_b_editor_gl.js` (`v287`), Tactical Lab, Forensics Diff, `.aseprite`, `D24 Depth-Bucket`, and `PixelPresenter2D`.
+- **Self-Check:** `validate-map` `"ok": true` · `Shadow SB <= 13/16` · `frontend/sw.js` at **`voxelstack-shell-v287`** (`32` `SHELL_URLS`) · `node --check` clean on `22/22` JS files · `GET /api/v2/doc-route/{topic}` returns `HTTP 200` for all `21` topics.

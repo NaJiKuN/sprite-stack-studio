@@ -159,4 +159,11 @@ Exact `@material` decoding uses only `MATERIAL_PREVIEW_COLORS` RGB matches or ra
   - Locks 8 chirality-clean `mesh_voxelizer._AXIS_PRESETS` (`z_up_pos_y/rot180/pos_x/neg_x` with `det = +1`; `gltf_y_up_pos_z/rot180/pos_x/neg_x` with `det = -1` so `det(P_sw @ M) = +1`; `parse_axis_convention` uses `r = np.cross(u_vec, f_vec)` and rejects collinear axes).
 - **Attribution:** Morphology templates, clearance audits, and axis-only orientation sheets are clean-room designs inspired by `OpenDCAI/GameFactory-3A` (Apache-2.0 — zero copied code or extra deps).
 
+## 9. `v1.7.2` Architectural Macros, `paint_stamp`, Surface Patterns & Gap Welding
+
+- **`paint_stamp` (14th `VALID_OP_TYPES` op):** Post-geometry surface-only stamp (`face: front|back|left|right|top`, optional `target_part`, `origin`, `size`/`pattern`, `color`, `emissive`, `material_id`) painting only the nearest visible occupied voxel — never plugs open windows or `hoop` gaps.
+- **`ARCH_MACRO_TYPES` (`engine/kitbash.py`, 5 macros alongside 6 `KITBASH_MACRO_TYPES`):** `beam` (face-to-face 6-conn 3D Bresenham), `hoop` (exterior handle with negative-space clearance), `frame` (hollow window/door frame), `gable` (stepped pitched roof), `arch` (pier + vaulted tunnel).
+- **`surface_patterns` (`9` Oklab-bounded patterns):** `panel_seams`, `rivet_trim`, `bayer_weathering`, `wood_planks`, `stone_masonry`, `roof_tiles`, `leaf_clusters`, `cloth_folds`, `metal_glints`.
+- **Topological Gap Welder & Zero-LLM Synthesis:** `--weld-gaps {0,1,2}` (`weld_voxel_gaps` with `detached_origins`), `refine-ref --from-png --thickness-profile rounded|bevel --back-fill mirrored|plain --breathing-idle-4f`, `import-3d --animation-clip <name> --fps <n>` (skinned glTF 2.0 LBS 4/8 + morph + slerp), and `export-path-a --format vox|glb|package` + `--apng` / `--exterior-outline-only`.
+
 See [SKILL.md](../SKILL.md) and [author_check_gates.md](./author_check_gates.md) for the closed-loop verification workflow.

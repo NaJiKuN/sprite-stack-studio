@@ -102,6 +102,54 @@ class ToolDomainError(Exception):
         self.fix_resource = fix_resource
 
 
+_VALID_DIRECTIVES = frozenset({"volume", "walk", "tiles", "effects", "identity"})
+
+TASK_MICRO_DIRECTIVES: dict[str, str] = {
+    "volume": (
+        "VOLUME DIRECTIVE: Verify 7-view sightlines (open hoops/frames/arches), paint surface details via "
+        "`paint_stamp` (never clogs empty air), bridge 1-2 vox gaps via `weld_gaps` before dropping islands, "
+        "and confirm watertight `.glb` (`six_volumes == 6 * occupied_voxels`)."
+    ),
+    "walk": (
+        "WALK DIRECTIVE: Keep shoulder/hip joints attached to torso, enforce >=1 grounded stance foot per frame, "
+        "verify arm-leg counter-swing and half-cycle leg swap, check ablation (`occ_xor > 0`, never recolor-only), "
+        "and lock asymmetric held items to their declared handedness side."
+    ),
+    "tiles": (
+        "TILES DIRECTIVE: Prefer `--autotile-16-verified` for 2-material transitions (monotone 5-pt curve + "
+        "0-seam edge-pair proof + explicit `mask5`/`mask10` diagonal policy) and preserve replicated cardinal "
+        "AO borders on `wang16`/`blob47` voxel tilesets."
+    ),
+    "effects": (
+        "EFFECTS DIRECTIVE: Structure 3-act `vsvfx/1` timing (anticipation -> impact -> dissipate), lock ramps to "
+        "`VFX_RAMPS`, keep behind-ink glow unobstructed, verify `64 px` visual QA (`clip_ok` & clean tail), "
+        "and export lossless 8-bit straight-alpha `APNG` alongside spritesheets."
+    ),
+    "identity": (
+        "IDENTITY DIRECTIVE: Preserve head/torso/leg height bands and palette histogram overlap across front, "
+        "side, back, and iso views; enable `--exterior-outline-only` to protect 1-px openings; thicken thin "
+        "`4x4` thumbnail cues; and enforce `allowed_region_mask` during auto-repair."
+    ),
+}
+
+
+def _resolve_micro_directive(explicit: str | None = None, *, role: str = "any", fmt: str = "") -> dict[str, str] | None:
+    key = str(explicit or "").strip().lower()
+    if key in TASK_MICRO_DIRECTIVES:
+        return {"topic": key, "text": TASK_MICRO_DIRECTIVES[key]}
+    r = str(role or "").strip().lower()
+    f = str(fmt or "").strip().lower()
+    if f in ("tileset", "map_2d", "terrain_2d"):
+        return {"topic": "tiles", "text": TASK_MICRO_DIRECTIVES["tiles"]}
+    if f in ("glb", "vox", "package"):
+        return {"topic": "volume", "text": TASK_MICRO_DIRECTIVES["volume"]}
+    if r == "infantry":
+        return {"topic": "walk", "text": TASK_MICRO_DIRECTIVES["walk"]}
+    if r in ("building", "vehicle"):
+        return {"topic": "volume", "text": TASK_MICRO_DIRECTIVES["volume"]}
+    return None
+
+
 def _read_server_version() -> str:
     ver_file = REPO_ROOT / "VERSION"
     try:
@@ -854,7 +902,8 @@ def _render_prompt_messages(name: str, args: dict[str, Any]) -> dict[str, Any]:
             f"2. BASELINE: Call `craft_audit_vfx(preset='{preset}', ramp='{ramp}', frames=8)` and visually inspect the contact strip.\n"
             f"3. AUTHOR: Extend or compose a 3-act `vsvfx/1` tree (anticipation -> impact/sustain -> dissipate with `bayer4`/`shrink` fade, `palette_lock: true`, `outline_px <= 2`, peak specks <= 192).\n"
             f"4. REPAIR & COMPARE: Run `craft_auto_repair` on any framing/fade failure and rank variants via `craft_tournament`.\n"
-            f"5. EXPORT & PROVE: Export spritesheet via `craft_export_bundle(format='spritesheet', fps=12, cell_px=64)` and verify in-situ via `scene_headless_capture(vfx_preset=..., mode='headless')`."
+            f"5. EXPORT & PROVE: Export spritesheet via `craft_export_bundle(format='spritesheet', fps=12, cell_px=64)` and verify in-situ via `scene_headless_capture(vfx_preset=..., mode='headless')`.\n"
+            f"{TASK_MICRO_DIRECTIVES['effects']}"
         )
     elif name == "compose_2d_tactical_battlefield":
         biome = str(args["biome"]).strip()
@@ -1591,6 +1640,9 @@ class McpServer:
         }
         if mqa_summary is not None:
             payload["motion_qa"] = mqa_summary
+        mdir = _resolve_micro_directive(args.get("directive"), role=role)
+        if mdir is not None:
+            payload["micro_directive"] = mdir
         if bool(args.get("sightlines")) or bool(args.get("compact_telemetry")) or bool(args.get("identity_check")):
             from engine import spritesheet_exporter as engine_sheet
             from engine import volumetric_qa as engine_vqa
@@ -1720,6 +1772,7 @@ class McpServer:
             apng_path = work_dir / f"{aid}_vfx.apng"
             apng_res = engine_vfx.render_vfx_apng(compiled, apng_path)
             payload["apng_path"] = str(apng_res.get("apng_path") or apng_path)
+        payload["micro_directive"] = {"topic": "effects", "text": TASK_MICRO_DIRECTIVES["effects"]}
 
         return self._make_tool_result(
             payload,
@@ -1963,13 +2016,13 @@ class McpServer:
 
                 vs_path = _ensure_vsvox()
                 meta = export_vsvox_to_vox(vs_path, out_dir / f"{aid}.vox", asset_id=aid)
-                payload = {"ok": True, **meta}
+                payload = {"ok": True, "micro_directive": _resolve_micro_directive(fmt="vox"), **meta}
             elif fmt == "glb":
                 from engine.interop_exporter import export_vsvox_to_glb
 
                 vs_path = _ensure_vsvox()
                 meta = export_vsvox_to_glb(vs_path, out_dir / f"{aid}.glb", asset_id=aid)
-                payload = {"ok": True, **meta}
+                payload = {"ok": True, "micro_directive": _resolve_micro_directive(fmt="glb"), **meta}
             elif fmt == "package":
                 from engine.interop_exporter import export_voxel_package
 
@@ -1982,7 +2035,7 @@ class McpServer:
                     source_spec_path=src_spec,
                     dirs=int(args.get("dirs", 8)),
                 )
-                payload = {"ok": True, **meta}
+                payload = {"ok": True, "micro_directive": _resolve_micro_directive(fmt="package"), **meta}
             elif fmt == "apng":
                 assert src is not None
                 if src.suffix.lower() == ".json":

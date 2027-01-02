@@ -43,7 +43,7 @@ Covers:
    - `0 res://` in `SpriteStackVfx2D.gd` & `SpriteStackMotion2D.gd` (and `voxel_path_b/*.gd`).
    - `0` internal global `SpriteStackVfx2D` self-refs.
    - `0` SDK `class_name` annotations in `adapters/godot/template_2d/*.gd` (including `SpriteStackVfx2D`).
-   - `v286` SW cache (`0` stale `282` in `frontend/`).
+   - `v287` SW cache (`0` stale `282` in `frontend/`).
    - Apache-2.0 clean-room inspiration credit in `engine/vfx_tree.py`, `SpriteStackVfx2D.gd`,
      and `runtime/sprite_stack_runtime.js`.
    - Gate `G33` registered in `verify_vertical_slice.gd` (`verify_g33_v167.gd` exists).
@@ -1037,7 +1037,7 @@ class TestMeshChiralityAndOrientationReviewV167(unittest.TestCase):
 
 
 class TestSdkPackagingAndEcosystemV167(unittest.TestCase):
-    """SDK/bundle script copying, protected counts, cache v286, Apache-2.0 credit, G33 & VERSION."""
+    """SDK/bundle script copying, protected counts, cache v287, Apache-2.0 credit, G33 & VERSION."""
 
     def test_vfx_and_motion_gd_copied_everywhere_never_voxel_path_b(self) -> None:
         self.assertIn("SpriteStackMotion2D.gd", _CANVAS2D_BUNDLE_SCRIPTS)
@@ -1123,14 +1123,14 @@ class TestSdkPackagingAndEcosystemV167(unittest.TestCase):
         self.assertEqual(len(js_files), 22, f"Expected 22 JS files, got {len(js_files)}")
         self.assertEqual([p.name for p in js_files if "three" in p.name.lower()], [])
 
-        # 32 SHELL_URLS + v286 cache + 0 stale 282 in frontend/
+        # 32 SHELL_URLS + v287 cache + 0 stale 282 in frontend/
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
         shell_match = re.search(r"const SHELL_URLS\s*=\s*\[(.*?)\];", sw_text, flags=re.DOTALL)
         self.assertIsNotNone(shell_match)
         shell_urls = re.findall(r'"([^"]+)"', shell_match.group(1))
         self.assertEqual(len(shell_urls), 32, f"Expected 32 SHELL_URLS, got {len(shell_urls)}")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
-        self.assertIn("?v=286", (FRONTEND_DIR / "index.html").read_text(encoding="utf-8"))
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v287";', sw_text)
+        self.assertIn("?v=287", (FRONTEND_DIR / "index.html").read_text(encoding="utf-8"))
         for fp in sorted(FRONTEND_DIR.rglob("*")):
             if fp.is_file() and fp.suffix in {".js", ".html", ".css", ".webmanifest"}:
                 txt = fp.read_text(encoding="utf-8")

@@ -1044,7 +1044,13 @@ export const I18N = {
     tact_sl_range: "المدى (vox)",
     tact_sl_remove: "إزالة",
     tact_sl_slot: "الفتحة",
-    tact_tool_searchlight: "كشاف"
+    tact_tool_searchlight: "كشاف",
+    reg_prev_title: "معاينة إعادة تلوين المنطقة (غير إتلافية)",
+    reg_prev_hint: "اسحب بالماوس أو استخدم الأسهم (Shift+أسهم لتغيير الحجم، [ / ] للشريحة)",
+    reg_prev_color: "لون الصبغة",
+    reg_prev_opacity: "الشفافية",
+    reg_prev_slice: "الشريحة / الإطار",
+    reg_prev_reset: "إعادة تعيين"
   },
   en: {
     app_title: "VoxelStack Studio",
@@ -2086,7 +2092,13 @@ export const I18N = {
     tact_sl_range: "Range (vox)",
     tact_sl_remove: "Remove",
     tact_sl_slot: "Slot",
-    tact_tool_searchlight: "Searchlight"
+    tact_tool_searchlight: "Searchlight",
+    reg_prev_title: "Region Recolor Preview (Non-Destructive)",
+    reg_prev_hint: "Drag mouse or Arrow keys (Shift+Arrow resize, [ / ] slice step)",
+    reg_prev_color: "Tint Color",
+    reg_prev_opacity: "Opacity",
+    reg_prev_slice: "Slice / Frame",
+    reg_prev_reset: "Reset"
   }
 };
 

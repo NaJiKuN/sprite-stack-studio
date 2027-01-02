@@ -758,13 +758,13 @@ console.log("TRACK_B_EDITOR_PROBE_OK");
     async def test_02_sw_v282_http_200_zero_v278_and_app_js_wiring(self) -> None:
         self.assertTrue(SW_JS.is_file())
         sw_text = SW_JS.read_text(encoding="utf-8")
-        self.assertIn('const CACHE_NAME = "voxelstack-shell-v286";', sw_text)
+        self.assertIn('const CACHE_NAME = "voxelstack-shell-v287";', sw_text)
 
         m = SHELL_URLS_RE.search(sw_text)
         self.assertIsNotNone(m, "Could not parse SHELL_URLS from frontend/sw.js")
         shell_urls = json.loads(m.group(1))
         self.assertEqual(len(shell_urls), 32, f"Expected 32 SHELL_URLS, got {len(shell_urls)}")
-        self.assertIn("/modules/track_b_editor_gl.js?v=286", shell_urls)
+        self.assertIn("/modules/track_b_editor_gl.js?v=287", shell_urls)
 
         for url in shell_urls:
             with self.subTest(url=url):
@@ -884,10 +884,10 @@ class TestV160Pillar6Regressions(unittest.TestCase):
 
         src = roster_js.read_text(encoding="utf-8")
         imp_m = re.search(
-            r'import\s*\{([\s\S]*?)\}\s*from\s*"\./track_b_editor_gl\.js\?v=286";',
+            r'import\s*\{([\s\S]*?)\}\s*from\s*"\./track_b_editor_gl\.js\?v=287";',
             src,
         )
-        self.assertIsNotNone(imp_m, "Missing import from ./track_b_editor_gl.js?v=286")
+        self.assertIsNotNone(imp_m, "Missing import from ./track_b_editor_gl.js?v=287")
         imp_block = imp_m.group(1)
         self.assertIn("validateUnitEntry", imp_block)
         self.assertIn("validateCraterEntry", imp_block)

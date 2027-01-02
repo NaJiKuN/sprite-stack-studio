@@ -1,7 +1,7 @@
 /**
  * Automated Node.js Verification Suite for v1.6.8 PixelFX Craft Engine (`vsvfx/1`),
  * 25 VFX_RAMPS, 121/121 Integer Half-Up fitRamp, 24 Presets (6+18), Bayer 4x4,
- * Behind-Ink Additive Glow, Anti-Blink Loops, Act Choreography & Track B v286 Parity.
+ * Behind-Ink Additive Glow, Anti-Blink Loops, Act Choreography & Track B v287 Parity.
  *
  * Run:
  *   node --check tests/test_v168_pixelfx_runtime.mjs && node --test tests/test_v168_pixelfx_runtime.mjs
@@ -30,7 +30,7 @@ import {
   transformLocalXY,
   vfxCycle,
   vfxLoopNoise,
-} from "../runtime/sprite_stack_runtime.js?v=286";
+} from "../runtime/sprite_stack_runtime.js?v=287";
 
 import {
   TrackBEditorState,
