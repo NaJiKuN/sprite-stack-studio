@@ -24,10 +24,12 @@ const PACKAGE_VERSION = PKG_JSON.version;
 
 const EXPECTED_SKILLS = Object.freeze([
   "voxelstack-2d-engine",
+  "voxelstack-ai-craft-mcp",
   "voxelstack-godot-path-b",
   "voxelstack-maps-rosters-web",
   "voxelstack-sprite-stacking",
   "voxelstack-studio",
+  "voxelstack-vfx-motion-tactical",
 ]);
 
 const EXPECTED_AGENT_PATHS = Object.freeze({
@@ -112,7 +114,7 @@ function assertNoManifestInsideRepoSkills() {
 // 1. list --json & --version
 // ---------------------------------------------------------------------------
 
-test("list --json returns all 5 valid skills and matching packageVersion", () => {
+test("list --json returns all 7 valid skills and matching packageVersion", () => {
   const res = runCliProc(["list", "--json"]);
   assert.equal(res.status, 0, res.stderr);
   const data = parseJsonStdout(res, "list --json");
@@ -621,7 +623,8 @@ test("Guard 4: repo root .agents/skills.json blocks self-install without --force
   const docData = parseJsonStdout(doc, "doctor repo root");
   assert.equal(docData.ok, true);
   assert.equal(docData.packageSkills.ok, true);
-  assert.equal(docData.packageSkills.count, 5);
+  assert.equal(docData.packageSkills.count, EXPECTED_SKILLS.length);
+  assert.equal(docData.environment.mcpReady, true);
   assert.equal(docData.targets[0].autoDiscovered, true);
   assert.equal(docData.targets[0].ok, true);
 });
@@ -748,7 +751,10 @@ test("npm pack --dry-run --json contains exact expected inventory and zero leake
   const repoSkillFiles = collectFilesRecursive(path.join(REPO_ROOT, "skills")).map(
     (rel) => `skills/${rel}`
   );
-  assert.equal(repoSkillFiles.length, 16, `Expected 16 files under skills/, got ${repoSkillFiles.length}`);
+  assert.ok(
+    repoSkillFiles.length >= 25,
+    `Expected >= 25 files under skills/, got ${repoSkillFiles.length}`
+  );
 
   const expectedFiles = [
     "LICENSE",
@@ -774,4 +780,104 @@ test("npm pack --dry-run --json contains exact expected inventory and zero leake
       assert.equal(p.startsWith(prefix), false, `Packed archive leaked forbidden path: ${p}`);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9. v1.8.0 mcp-config & capabilities CLI commands + security guards
+// ---------------------------------------------------------------------------
+
+test("mcp-config generates validated client config, writes/merges cleanly, and rejects traversal/_npx", () => {
+  withTempDir("vs-mcp-cfg-", (tmp) => {
+    const gameDir = path.join(tmp, "my_game");
+    fs.mkdirSync(gameDir, { recursive: true });
+
+    // Preview JSON for antigravity
+    const prev = runCliProc([
+      "mcp-config",
+      "--client",
+      "antigravity",
+      "--repo",
+      REPO_ROOT,
+      "--allow-dir",
+      gameDir,
+      "--cwd",
+      gameDir,
+      "--json",
+    ]);
+    assert.equal(prev.status, 0, prev.stderr);
+    const prevData = parseJsonStdout(prev, "mcp-config preview");
+    assert.equal(prevData.ok, true);
+    assert.equal(prevData.wrote, false);
+    assert.equal(prevData.client, "antigravity");
+    const srv = prevData.config.mcpServers["voxelstack-studio"];
+    assert.equal(srv.command, "python3");
+    assert.ok(srv.args[0].endsWith("scripts/voxelstack_mcp.py"));
+    assert.ok(srv.args.includes("--allow-dir"));
+    assert.equal(safeLstat(prevData.targetConfigPath), null);
+
+    // Pre-populate .mcp.json with another server and verify --write merges non-destructively
+    const claudeCfg = path.join(gameDir, ".mcp.json");
+    fs.writeFileSync(
+      claudeCfg,
+      JSON.stringify({ mcpServers: { "other-tool": { command: "node", args: ["other.js"] } } }, null, 2),
+      "utf8"
+    );
+    const wroteRes = runCliProc([
+      "mcp-config",
+      "--client",
+      "claude",
+      "--repo",
+      REPO_ROOT,
+      "--allow-dir",
+      gameDir,
+      "--cwd",
+      gameDir,
+      "--write",
+      "--json",
+    ]);
+    assert.equal(wroteRes.status, 0, wroteRes.stderr);
+    const wroteData = parseJsonStdout(wroteRes, "mcp-config write");
+    assert.equal(wroteData.wrote, true);
+    const merged = JSON.parse(fs.readFileSync(claudeCfg, "utf8"));
+    assert.ok(merged.mcpServers["other-tool"], "Must preserve existing MCP server entries");
+    assert.ok(merged.mcpServers["voxelstack-studio"], "Must write voxelstack-studio MCP entry");
+
+    // Security rejections: traversal, _npx cache, non-studio repo, invalid client
+    const badCases = [
+      ["mcp-config", "--repo", "../../etc", "--cwd", gameDir, "--json"],
+      ["mcp-config", "--repo", path.join(tmp, "_npx", "abc", "studio"), "--cwd", gameDir, "--json"],
+      ["mcp-config", "--repo", gameDir, "--cwd", gameDir, "--json"],
+      ["mcp-config", "--client", "unknown-client", "--repo", REPO_ROOT, "--json"],
+      ["mcp-config", "--repo", REPO_ROOT, "--allow-dir", "../escape", "--cwd", gameDir, "--json"],
+    ];
+    for (const bad of badCases) {
+      const r = runCliProc(bad);
+      assert.notEqual(r.status, 0, `Expected mcp-config failure for ${JSON.stringify(bad)}`);
+    }
+  });
+});
+
+test("capabilities returns live Studio index in repo and standalone manifest outside repo", () => {
+  const live = runCliProc(["capabilities", "--domain", "all", "--detail", "index", "--json"]);
+  assert.equal(live.status, 0, live.stderr);
+  const liveData = parseJsonStdout(live, "capabilities live");
+  assert.equal(liveData.ok, true);
+  assert.equal(liveData.mode, "studio_live");
+  assert.equal(liveData.capabilities.counts.skills, EXPECTED_SKILLS.length);
+  assert.equal(liveData.capabilities.counts.mcp_tools, 12);
+
+  // Standalone fallback when packageRoot is isolated without scripts/voxelstack_mcp.py
+  withTempDir("vs-caps-standalone-", (tmp) => {
+    const fakePkg = path.join(tmp, "pkg");
+    fs.mkdirSync(fakePkg, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, "package.json"), path.join(fakePkg, "package.json"));
+    fs.symlinkSync(path.join(REPO_ROOT, "skills"), path.join(fakePkg, "skills"), "dir");
+    const env = { ...process.env, VOXELSTACK_SKILLS_PACKAGE_ROOT: fakePkg };
+    const st = runCliProc(["capabilities", "--cwd", tmp, "--json"], { cwd: tmp, env });
+    assert.equal(st.status, 0, st.stderr);
+    const stData = parseJsonStdout(st, "capabilities standalone");
+    assert.equal(stData.ok, true);
+    assert.equal(stData.mode, "packaged_standalone");
+    assert.equal(stData.skillsCount, EXPECTED_SKILLS.length);
+  });
 });

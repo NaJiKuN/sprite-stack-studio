@@ -43,15 +43,19 @@ EXPECTED_SKILLS: tuple[str, ...] = (
     "voxelstack-studio",
     "voxelstack-sprite-stacking",
     "voxelstack-2d-engine",
+    "voxelstack-vfx-motion-tactical",
     "voxelstack-godot-path-b",
     "voxelstack-maps-rosters-web",
+    "voxelstack-ai-craft-mcp",
 )
 SKILL_ANCHOR_TOKENS: dict[str, tuple[str, ...]] = {
     "voxelstack-studio": ("VoxelStack Studio", ".vsvox", "cli.py"),
     "voxelstack-sprite-stacking": ("VoxelStack Studio", ".vsvox", "vscsg/2", "vsply/1"),
     "voxelstack-2d-engine": ("VoxelStack Studio", "SpriteStack2D", "VoxelTerrainCanvas2D", "vst2d/1"),
+    "voxelstack-vfx-motion-tactical": ("VoxelStack Studio", "vsvfx/1", "SpriteStackVfx2D", "SpriteStackMotion2D"),
     "voxelstack-godot-path-b": ("VoxelStack Studio", "VoxelViewportRig", "VoxelWorldBatch3D", "factions_v1.json"),
     "voxelstack-maps-rosters-web": ("VoxelStack Studio", "vsmap/1", "vsroster/1", "/api/v2/"),
+    "voxelstack-ai-craft-mcp": ("VoxelStack Studio", "voxelstack_mcp.py", "studio_introspect", "MCP"),
 }
 EXPECTED_DOC_ROUTE_TOPICS: tuple[str, ...] = (
     "ply",
@@ -60,6 +64,14 @@ EXPECTED_DOC_ROUTE_TOPICS: tuple[str, ...] = (
     "map",
     "roster",
     "vfx",
+    "pixelfx",
+    "motion",
+    "tactical2d",
+    "presenter",
+    "forensics",
+    "aesthetic",
+    "mcp",
+    "capabilities",
     "spritesheet",
     "tileset",
     "terrain2d",
@@ -399,11 +411,18 @@ class TestYamlFrontmatterParser(unittest.TestCase):
 class TestSkillsStandardAndIsolation(unittest.TestCase):
     """Section 1: Agent Skills frontmatter, line budgets, and self-contained links."""
 
-    def test_exact_five_skills_and_sixteen_markdown_files(self) -> None:
+    def test_exact_seven_skills_and_markdown_budgets(self) -> None:
         found_dirs = sorted(p.name for p in SKILLS_DIR.iterdir() if p.is_dir())
         self.assertEqual(found_dirs, sorted(EXPECTED_SKILLS))
         md_files = _all_skill_md_files()
-        self.assertEqual(len(md_files), 16, f"Expected 16 skill markdown files, got {len(md_files)}")
+        self.assertGreaterEqual(len(md_files), 25, f"Expected >= 25 skill markdown files, got {len(md_files)}")
+        for ref_md in md_files:
+            if ref_md.name != "SKILL.md":
+                self.assertLessEqual(
+                    len(ref_md.read_text(encoding="utf-8").splitlines()),
+                    220,
+                    f"{ref_md} exceeds 220-line reference card budget",
+                )
 
     def test_skill_md_frontmatter_and_line_budgets(self) -> None:
         for skill_name in EXPECTED_SKILLS:
@@ -548,7 +567,7 @@ class TestCliAndDocRouteAntiDrift(unittest.TestCase):
 
     def test_doc_route_topics_and_skill_references(self) -> None:
         topics = list_doc_route_topics()
-        self.assertEqual(len(topics), 13)
+        self.assertEqual(len(topics), 21)
         self.assertEqual(set(topics), set(EXPECTED_DOC_ROUTE_TOPICS))
         self.assertIn("skills", topics)
 

@@ -332,11 +332,12 @@ VoxelStack Studio ships **`7`** self-contained, progressive-disclosure Agent Ski
 
 ## Verification & Engineering Benchmarks
 
-| Metric / Gate | Enforced Bar | Measured (`v1.7.0`) |
+| Metric / Gate | Enforced Bar | Measured (`v1.8.0`) |
 | :--- | :---: | :---: |
-| Python Unit, API, Pipeline & Anti-Drift Suites | `0` failures · `0 ResourceWarning` | **`365 / 365` PASS** |
-| Node.js Math, WebGL2 Deform, Water, Foliage, Motion, VFX & Skills CLI (`node --test`) | `0` failures · `0` external deps | **`76 / 76` PASS** (`14` CLI + `13` Math + `7` `v1.6.2` + `7` `v1.6.4` + `7` `v1.6.5` + `9` `v1.6.6` + `7` `v1.6.7` + `7` `v1.6.8` + `5` `v1.7.0`) |
+| Python Unit, API, Pipeline, Anti-Drift & Singularity Suites | `0` failures · `0 ResourceWarning` | **`381 / 381` PASS** |
+| Node.js Math, WebGL2, Water, Foliage, Motion, VFX, UI & Skills/MCP CLI (`node --test`) | `0` failures · `0` external deps | **`82 / 82` PASS** |
 | Frontend & Runtime JS Syntax + `sw.js` Cache | `22/22` `node --check` · `32` `SHELL_URLS` | **`22 / 22` PASS** (`voxelstack-shell-v286`) |
+| MCP `2024-11-05` Capability Surface (`scripts/voxelstack_mcp.py`) | `12` tools `<= 14 KiB` · `13+4` Resources · `7` Prompts | **`12` tools (`12,311 B`)** · **`13+4` Resources** · **`7` Prompts** |
 | Godot 4.4.1 Modular Gates (`G1–G36`, Headless + Live Vulkan) | `10/10` RD GLSL 450 · `0` leaked RIDs | **PASS** (`orphans_delta = 0`) |
 | Path B 3D RTS Draw Calls & Shadow Atlas Budget | `CombatDC <= 18` · `9/9 <= 4` · `ShdSB <= 13/16` | **`CombatDC = 6–14`** · **`9/9 = 3`** · **`ShdSB = 4/16`** |
 | Unified 2D Terrain (`Track B`, `129×129`, Height Pyramid) | `1 DC` · `<= 262,144 B` (`256 KB`) VRAM | **`1 DC`** · **`249,418 B`** · **`0`** parity diff px |
@@ -346,10 +347,10 @@ VoxelStack Studio ships **`7`** self-contained, progressive-disclosure Agent Ski
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Full Python test & Anti-Drift suite (365 tests, 0 ResourceWarning)
-python3 -W default -m unittest discover -s tests -p "test_*.py"
+# 1. Full Python test, Anti-Drift & AI Singularity suite (381 tests, 0 ResourceWarning)
+python3 -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 
-# 2. Node.js WebGL2 deform, Water, Foliage, Motion, VFX, Skills CLI & math tests (76 tests) + JS syntax (22 scripts) + npm pack
+# 2. Node.js WebGL2, Water, Foliage, Motion, VFX, UI, Skills & MCP CLI tests (82 tests) + JS syntax (22 scripts) + npm pack
 node --test tests/*.mjs
 for f in runtime/*.js frontend/*.js frontend/modules/*.js bin/*.mjs; do node --check "$f" || exit 1; done
 npm pack --dry-run --json
@@ -388,7 +389,7 @@ sprite_stack_studio/
 │   └── vertical_slice/                             # Reference physical showcase, 38 .vsvox assets & Gates G1–G36
 ├── scripts/                            # Asset builders, SSIM golden runner, Vulkan profiler, headless_scene_critic.py, lockstep_forensics.py, mutation_gate_audit.py & voxelstack_mcp.py (Studio Repo Only)
 ├── docs/                               # Deep engine reference, AI builder contract, dev plan & showcase media
-└── tests/                              # 365 Python tests, 76 Node.js tests & SSIM golden baselines
+└── tests/                              # 381 Python tests, 82 Node.js tests & SSIM golden baselines
 ```
 
 ---

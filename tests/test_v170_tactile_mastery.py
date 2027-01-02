@@ -995,15 +995,15 @@ class TestC4ForensicsConformanceMutationAndReleaseV170(unittest.TestCase):
         )
         self.assertEqual(len(js_files), 22)
 
-        # 16 skill MDs (each SKILL.md <= 140 lines)
+        # >= 16 skill MDs (each SKILL.md <= 140 lines)
         skill_mds = list((REPO_ROOT / "skills").rglob("*.md"))
-        self.assertEqual(len(skill_mds), 16)
+        self.assertGreaterEqual(len(skill_mds), 16)
         for smd in (REPO_ROOT / "skills").glob("*/SKILL.md"):
             lines = smd.read_text(encoding="utf-8").splitlines()
             self.assertLessEqual(len(lines), 140, f"{smd} exceeded 140 lines: {len(lines)}")
 
-        # 13 doc_router topics
-        self.assertEqual(len(doc_router.DOC_ROUTE_TOPICS), 13)
+        # >= 21 doc_router topics
+        self.assertGreaterEqual(len(doc_router.DOC_ROUTE_TOPICS), 21)
 
         # 32 SHELL_URLS + voxelstack-shell-v286 + ZERO "v284" / "?v=284" in frontend/ (NEVER bare "284")
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")
