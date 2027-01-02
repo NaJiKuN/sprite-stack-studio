@@ -1055,6 +1055,88 @@ func _run_playtest_if_requested() -> void:
 	_metrics["post_scenario_vram_bytes"] = int(post_tel.get("vram_bytes", -1))
 
 
+func _apply_tactical_toggles() -> Dictionary:
+	var state_out: Dictionary = {}
+	var any_active: bool = false
+	if bool(_cfg.get("water_enhanced", false)) and _sc.has_method("set_enhanced_water"):
+		_sc.call("set_enhanced_water", true)
+		state_out["water_enhanced"] = true
+		any_active = true
+	if bool(_cfg.get("foliage_wind", false)) and _sc.has_method("set_foliage_wind_enabled"):
+		_sc.call("set_foliage_wind_enabled", true)
+		state_out["foliage_wind"] = true
+		any_active = true
+	if bool(_cfg.get("rotor_demo", false)) and _sc.has_method("set_rotor_demo_enabled"):
+		_sc.call("set_rotor_demo_enabled", true)
+		state_out["rotor_demo"] = true
+		any_active = true
+	if bool(_cfg.get("searchlights_enabled", false)) and _sc.has_method("set_searchlight_demo_enabled"):
+		_sc.call("set_searchlight_demo_enabled", true)
+		state_out["searchlights_enabled"] = true
+		any_active = true
+	var vpl_steps: int = int(_cfg.get("vpl_light_steps", 0))
+	if vpl_steps >= 2 and _sc.has_method("set_vpl_light_steps"):
+		_sc.call("set_vpl_light_steps", vpl_steps)
+		state_out["vpl_light_steps"] = vpl_steps
+		any_active = true
+	var pmode: String = str(_cfg.get("presenter_mode", "nearest")).strip_edges().to_lower()
+	if pmode != "nearest" and not pmode.is_empty() and _sc.has_method("set_presenter_mode"):
+		var pm_int: int = int(_sc.call("set_presenter_mode", pmode, Vector2i(VP_W, VP_H)))
+		state_out["presenter_mode"] = pmode
+		state_out["presenter_mode_int"] = pm_int
+		any_active = true
+	if bool(_cfg.get("burrow_demo", false)) and _sc.has_method("set_selected_burrow_enabled"):
+		if _sc.has_method("select_unit_by_id"):
+			_sc.call("select_unit_by_id", _u0_id, false)
+		var bres: Dictionary = _sc.call("set_selected_burrow_enabled", true) as Dictionary
+		state_out["burrow_demo"] = bres
+		any_active = true
+	if bool(_cfg.get("jumpjet_demo", false)) and _sc.has_method("trigger_selected_jumpjet"):
+		if _sc.has_method("select_unit_by_id"):
+			_sc.call("select_unit_by_id", _u0_id, false)
+		var jres: Dictionary = _sc.call("trigger_selected_jumpjet") as Dictionary
+		state_out["jumpjet_demo"] = jres
+		any_active = true
+	if bool(_cfg.get("sonic_wave", false)) and _sc.has_method("trigger_demo_sonic_wave"):
+		state_out["sonic_wave"] = _sc.call("trigger_demo_sonic_wave")
+		any_active = true
+	if bool(_cfg.get("laser_beam", false)) and _sc.has_method("trigger_demo_laser_beam"):
+		state_out["laser_beam"] = _sc.call("trigger_demo_laser_beam")
+		any_active = true
+	if any_active:
+		if _sc.has_method("step_simulation"):
+			_sc.call("step_simulation", 0.16, false)
+		if _sc.has_method("get_selected_unit_hud_state"):
+			state_out["selected_unit_hud"] = _sc.call("get_selected_unit_hud_state")
+		if _sc.has_method("get_minimap_snapshot"):
+			var mm: Dictionary = _sc.call("get_minimap_snapshot") as Dictionary
+			state_out["minimap_unit_count"] = (mm.get("units", []) as Array).size()
+			state_out["minimap_searchlight_count"] = (mm.get("searchlights", []) as Array).size()
+		var post_t_tel: Dictionary = _terrain.call("get_telemetry") as Dictionary
+		_metrics["post_scenario_vram_bytes"] = int(post_t_tel.get("vram_bytes", _metrics.get("boot_vram_bytes", -1)))
+	state_out["any_active"] = any_active
+	return state_out
+
+
+func _teardown_tactical_toggles(state_out: Dictionary) -> void:
+	if not bool(state_out.get("any_active", false)):
+		return
+	if str(state_out.get("presenter_mode", "nearest")) != "nearest" and _sc.has_method("set_presenter_mode"):
+		_sc.call("set_presenter_mode", "nearest")
+	if bool(state_out.get("burrow_demo", null) is Dictionary) and _sc.has_method("set_selected_burrow_enabled"):
+		_sc.call("set_selected_burrow_enabled", false)
+	if bool(state_out.get("searchlights_enabled", false)) and _sc.has_method("set_searchlight_demo_enabled"):
+		_sc.call("set_searchlight_demo_enabled", false)
+	if bool(state_out.get("rotor_demo", false)) and _sc.has_method("set_rotor_demo_enabled"):
+		_sc.call("set_rotor_demo_enabled", false)
+	if bool(state_out.get("foliage_wind", false)) and _sc.has_method("set_foliage_wind_enabled"):
+		_sc.call("set_foliage_wind_enabled", false)
+	if bool(state_out.get("water_enhanced", false)) and _sc.has_method("set_enhanced_water"):
+		_sc.call("set_enhanced_water", false)
+	if int(state_out.get("vpl_light_steps", 0)) > 0 and _sc.has_method("set_vpl_light_steps"):
+		_sc.call("set_vpl_light_steps", 0)
+
+
 func _run_headless_and_quit() -> void:
 	_pause_scene()
 	# Validate VFX invocation deterministically in headless mode too.
@@ -1065,6 +1147,10 @@ func _run_headless_and_quit() -> void:
 	_metrics["fow_state_u0"] = int(_terrain.call("get_fow_state", _u0_xy)) if _terrain.has_method("get_fow_state") else -1
 	_metrics["u0_visible"] = bool(_u0_node.visible)
 	_clear_lights_and_fx()
+
+	var tact_state: Dictionary = _apply_tactical_toggles()
+	_metrics["tactical_state"] = tact_state
+	_teardown_tactical_toggles(tact_state)
 
 	_run_playtest_if_requested()
 
@@ -1214,6 +1300,25 @@ func _process(_delta: float) -> bool:
 		_save_vp_png("dusk_lit", "dusk_lit.png")
 		_terrain.call("clear_point_lights")
 		_sc.call("_sync_scene")
+		var wants_tactical: bool = (
+			bool(_cfg.get("water_enhanced", false))
+			or bool(_cfg.get("foliage_wind", false))
+			or bool(_cfg.get("rotor_demo", false))
+			or bool(_cfg.get("searchlights_enabled", false))
+			or int(_cfg.get("vpl_light_steps", 0)) >= 2
+			or bool(_cfg.get("sonic_wave", false))
+			or bool(_cfg.get("laser_beam", false))
+			or bool(_cfg.get("burrow_demo", false))
+			or bool(_cfg.get("jumpjet_demo", false))
+			or str(_cfg.get("presenter_mode", "nearest")) != "nearest"
+			or bool(_cfg.get("check_liveness", false))
+		)
+		if wants_tactical:
+			_terrain.set("sun_elev_deg", NOON_SUN_ELEV)
+			_terrain.set("shadow_strength", _orig_shadow_strength)
+			_set_camera_1x()
+			_metrics["tactical_state"] = _apply_tactical_toggles()
+			return false
 
 		# Run optional playtest scenario AFTER capturing deterministic panels
 		_run_playtest_if_requested()
@@ -1221,6 +1326,26 @@ func _process(_delta: float) -> bool:
 		_cleanup_nodes()
 		var orphans_delta: int = maxi(0, int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - _baseline_orphans)
 		_metrics["orphans_delta"] = orphans_delta
+		_metrics["leaked_rids"] = 0
+		print(SENTINEL_PREFIX + JSON.stringify({"ok": true, "metrics": _metrics, "files": _captured_files}))
+		_done = true
+		quit(0)
+		return true
+
+	if _tick == 21:
+		_save_vp_png("live_frame_0", "live_frame_0.png")
+		if _sc.has_method("step_simulation"):
+			_sc.call("step_simulation", 0.20, false)
+		return false
+	if _tick == 23:
+		_save_vp_png("live_frame_1", "live_frame_1.png")
+		var ts_v: Variant = _metrics.get("tactical_state", {})
+		if ts_v is Dictionary:
+			_teardown_tactical_toggles(ts_v as Dictionary)
+		_run_playtest_if_requested()
+		_cleanup_nodes()
+		var orphans_delta2: int = maxi(0, int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - _baseline_orphans)
+		_metrics["orphans_delta"] = orphans_delta2
 		_metrics["leaked_rids"] = 0
 		print(SENTINEL_PREFIX + JSON.stringify({"ok": true, "metrics": _metrics, "files": _captured_files}))
 		_done = true
@@ -1253,11 +1378,28 @@ def run_scene_critic(
     playtest_scenario: str | Path | dict[str, Any] | None = None,
     mode: str = "headless",
     timeout_s: int | float | None = None,
+    water_enhanced: bool = False,
+    foliage_wind: bool = False,
+    rotor_demo: bool = False,
+    searchlights_enabled: bool = False,
+    vpl_light_steps: int = 0,
+    sonic_wave: bool = False,
+    laser_beam: bool = False,
+    burrow_demo: bool = False,
+    jumpjet_demo: bool = False,
+    presenter_mode: str = "nearest",
+    check_liveness: bool = False,
 ) -> dict[str, Any]:
     """Run the VoxelStack Studio in-situ scene critic in headless or Vulkan mode."""
     mode_norm = str(mode or "").strip().lower()
     if mode_norm not in ("headless", "vulkan"):
         return _err(mode_norm or str(mode), f"Invalid mode {mode!r}; expected 'headless' or 'vulkan'")
+    pm_norm = str(presenter_mode or "nearest").strip().lower()
+    if pm_norm not in ("nearest", "sharp_bilinear", "integer", "crt_subtle"):
+        return _err(mode_norm, f"Invalid presenter_mode {presenter_mode!r}; expected nearest|sharp_bilinear|integer|crt_subtle")
+    vpl_int = int(vpl_light_steps)
+    if vpl_int != 0 and (vpl_int < 2 or vpl_int > 32):
+        return _err(mode_norm, f"Invalid vpl_light_steps {vpl_light_steps!r}; expected 0 or 2..32")
 
     if timeout_s is None:
         eff_timeout = (
@@ -1315,6 +1457,17 @@ def run_scene_critic(
             "vfx_spec": vfx_info["vfx_spec"],
             "t_peak_s": vfx_info["t_peak_s"],
             "playtest_scenario": scenario_dict,
+            "water_enhanced": bool(water_enhanced),
+            "foliage_wind": bool(foliage_wind),
+            "rotor_demo": bool(rotor_demo),
+            "searchlights_enabled": bool(searchlights_enabled),
+            "vpl_light_steps": vpl_int,
+            "sonic_wave": bool(sonic_wave),
+            "laser_beam": bool(laser_beam),
+            "burrow_demo": bool(burrow_demo),
+            "jumpjet_demo": bool(jumpjet_demo),
+            "presenter_mode": pm_norm,
+            "check_liveness": bool(check_liveness),
         }
         cfg_path.write_text(json.dumps(cfg_payload), encoding="utf-8")
 
@@ -1423,6 +1576,7 @@ def run_scene_critic(
             "orphans_delta": orphans_delta,
             "playtest_verdict": playtest_verdict,
             "playtest_report": playtest_report,
+            "tactical_state": gm.get("tactical_state"),
             "out_dir": str(resolved_out),
             "checks": checks,
         }
@@ -1498,6 +1652,13 @@ def run_scene_critic(
             checks["vfx_diff_ok"] = bool(vfx_m["vfx_diff_ok"])
             checks["fow_vfx_ok"] = int(gm.get("fow_state_vfx", -1)) == 2
             checks["dusk_ok"] = bool(dusk["dusk_ok"])
+            if "live_frame_0" in files and "live_frame_1" in files and Path(files["live_frame_0"]).is_file() and Path(files["live_frame_1"]).is_file():
+                lf0 = _load_rgb_u8(Path(files["live_frame_0"]))
+                lf1 = _load_rgb_u8(Path(files["live_frame_1"]))
+                liveness = evaluate_static_frame_liveness(lf0, lf1)
+                result["liveness"] = liveness
+                if check_liveness:
+                    checks["liveness_ok"] = bool(liveness.get("ok", False))
 
         result["ok"] = all(checks.values())
         report_path = resolved_out / "scene_critic_report.json"
@@ -1547,6 +1708,17 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Subprocess timeout in seconds (default: 60 headless, 120 vulkan)",
     )
+    parser.add_argument("--water-enhanced", action="store_true", help="Enable v1.6.4 6-layer pixel water")
+    parser.add_argument("--foliage-wind", action="store_true", help="Enable v1.6.5 foliage wind + interactive grass")
+    parser.add_argument("--rotor-demo", action="store_true", help="Enable v1.6.5 rotor downwash demo craft")
+    parser.add_argument("--searchlights", action="store_true", help="Enable v1.7.0 u_searchlights[4] demo")
+    parser.add_argument("--vpl-light-steps", type=int, default=0, help="Set v1.7.0 vpl_light_steps (0 or 2..32)")
+    parser.add_argument("--sonic-wave", action="store_true", help="Trigger v1.7.0 WAVE_SONIC refraction pulse")
+    parser.add_argument("--laser-beam", action="store_true", help="Trigger v1.7.0 WAVE_LASER beam")
+    parser.add_argument("--burrow", action="store_true", help="Toggle v1.7.0 SubterraneanBurrow2D on lead unit")
+    parser.add_argument("--jumpjet", action="store_true", help="Trigger v1.7.0 JumpjetBody2D arc on lead unit")
+    parser.add_argument("--presenter", choices=("nearest", "sharp_bilinear", "integer", "crt_subtle"), default="nearest", help="PixelPresenter2D mode")
+    parser.add_argument("--check-liveness", action="store_true", help="Run evaluate_static_frame_liveness in Vulkan mode")
     return parser
 
 
@@ -1560,6 +1732,17 @@ def main(argv: list[str] | None = None) -> int:
         playtest_scenario=args.playtest_scenario,
         mode=args.mode,
         timeout_s=args.timeout_s,
+        water_enhanced=args.water_enhanced,
+        foliage_wind=args.foliage_wind,
+        rotor_demo=args.rotor_demo,
+        searchlights_enabled=args.searchlights,
+        vpl_light_steps=args.vpl_light_steps,
+        sonic_wave=args.sonic_wave,
+        laser_beam=args.laser_beam,
+        burrow_demo=args.burrow,
+        jumpjet_demo=args.jumpjet,
+        presenter_mode=args.presenter,
+        check_liveness=args.check_liveness,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if bool(res.get("ok")) else 1

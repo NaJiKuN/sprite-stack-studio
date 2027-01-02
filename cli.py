@@ -2982,6 +2982,18 @@ def _build_sim_probe_parser() -> argparse.ArgumentParser:
         help="Path or executable name for Godot 4 binary (default: godot)",
     )
     p.add_argument(
+        "--forensics-out",
+        type=str,
+        default=None,
+        help="Optional path to write a vssyncforensics/1 JSON lockstep trace",
+    )
+    p.add_argument(
+        "--forensics-window",
+        type=int,
+        default=128,
+        help="Ring-buffer capacity for --forensics-out traces (4..2048, default: 128)",
+    )
+    p.add_argument(
         "--json",
         action="store_true",
         help="Print structured JSON payload only",
@@ -3023,6 +3035,10 @@ def _run_sim_probe(argv: list[str]) -> int:
         "--seed",
         str(int(args.seed)),
     ]
+    if args.forensics_out:
+        forensics_dst = Path(args.forensics_out).expanduser().resolve()
+        forensics_dst.parent.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--forensics-out", str(forensics_dst), "--forensics-window", str(int(args.forensics_window))])
     env = dict(os.environ)
     env["GODOT_SILENCE_ROOT_WARNING"] = "1"
     try:
