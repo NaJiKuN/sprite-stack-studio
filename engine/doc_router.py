@@ -230,7 +230,7 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
             "install_2d_template": "python3 cli.py install-sdk --out <dir>/addons/voxel_path_b --with-2d-template [--clean]",
             "web_editor": {
                 "module": "frontend/modules/track_b_editor_gl.js",
-                "service_worker_cache": "voxelstack-shell-v284",
+                "service_worker_cache": "voxelstack-shell-v285",
                 "textures": 7,
                 "undo_steps": 20,
             },
@@ -252,9 +252,12 @@ def get_doc_route_schema(topic: str) -> dict[str, Any]:
                 "shader": "voxel_terrain_canvas2d.gdshader",
                 "template_2d": "adapters/godot/template_2d/Game2DStarterScene.tscn",
                 "state_schema": "vst2d/1",
-                "optional_state_fields": ["point_lights", "tactical"],
+                "optional_state_fields": ["point_lights", "tactical", "searchlights", "lighting.vpl_light_steps"],
                 "unified_features": {
                     "point_lights": "u_point_lights[16] (+0 DC)",
+                    "searchlights": "u_searchlights[4] (SWEEP/CIRCLE/FOLLOW/STATIC, +0 DC, query_searchlight_reveal)",
+                    "tactical_waves": "u_tactical_waves[4] (FoW-safe sonic refraction & laser beams, +0 DC, 0 B VRAM)",
+                    "vpl_light_steps": "chroma-preserving stepped lighting (0 disabled, 2..32)",
                     "per_pixel_occlusion": "heights_wet_tex + X-Ray tag_byte=4",
                     "terrain_conforming_shadows": "top-down march + 5..48 sun taps + 360° MultiMesh swarms",
                     "tactical_layer": "fow_tex (R8) + 2-bit 256^2 tread_tex (R8) + u_tactical_rings[16]",
@@ -456,7 +459,7 @@ def resolve_doc_route(topic: str, root_dir: Path) -> dict[str, Any]:
             "- Hybrid tactical layer (`+0 DC`): `fow_tex` (`129×129 FORMAT_R8`, pre-split `explored/visible` 4-tap filter preventing false `EXPLORED` halos), 2-bit packed `256²` `tread_tex` (`64×256 FORMAT_R8`, monotonic `maxi`, `stamp_tread_segment()`), and terrain-wrapping vector rings `u_tactical_rings[16]` (`set_tactical_rings()`).",
             "- 2-level conservative height pyramid (`P1`, `use_height_pyramid = true`): `pyr_l1_tex` (`8×8` blocks) + `pyr_l2_tex` (`32×32` blocks, `FORMAT_RF`, `+1,088 B` -> `249,418 B <= 256 KB`) with `FixAABB + Analytical 2D Grid DDA` (`MAX_MARCH_STEPS = 512`), signed-zero/negative-dir guards, partial BFS rebuilds on `carve_crater()`, and bit-exact parity vs linear marching.",
             "- Playable `2D-Native` starter template: `adapters/godot/template_2d/Game2DStarterScene.tscn` with 3 pre-baked Path A assets (`grizzly_v2`, `trooper`, `pine_tree`), installable via `python3 cli.py install-sdk --out <dir>/addons/voxel_path_b --with-2d-template [--clean]`.",
-            "- Live WebGL2 Track B scene editor (`frontend/modules/track_b_editor_gl.js`, `sw.js` `voxelstack-shell-v284`): 7-texture GLSL ES 3.00 mirror of `U3+P1`, sculpt brushes (`Raise/Lower/Smooth/Flatten/Road/Crater + BFS`), `20`-step `Undo/Redo`, RFC-1950 chunked zlib, `GET /api/v2/maps/load?map_path=...`, and `GET /api/v2/maps/props`.",
+            "- Live WebGL2 Track B scene editor (`frontend/modules/track_b_editor_gl.js`, `sw.js` `voxelstack-shell-v285`): 7-texture GLSL ES 3.00 mirror of `U3+P1`, sculpt brushes (`Raise/Lower/Smooth/Flatten/Road/Crater + BFS`), `20`-step `Undo/Redo`, RFC-1950 chunked zlib, `GET /api/v2/maps/load?map_path=...`, and `GET /api/v2/maps/props`.",
             "- Headless/Vulkan scene critic (`scripts/headless_scene_critic.py`, Gate `G35`, Studio Repo Only): captures deterministic `640×360` `2×2` proof boards (`1292×764 px`), checks `scene_contrast_de >= 0.12`, 3-part dusk PointLight gain `>= 0.04`, `vfx_diff_px > 40`, and `vram_bytes == 249,418`.",
             "- Save/Load State Schema (`vst2d/1`): `export_scene_state_dict(units_meta)`, `import_scene_state_dict(state, reload_map_if_needed, base_dir)`, `save_state_json(path, units_meta)`, `load_state_json(path)` — stores `map_path`, `biome`, `camera` (`center_vs`, `yaw_deg`, `pitch_deg ∈ [15..80]`, `pixel_scale ∈ [1.0..8.0]`), `voxel`, `lighting`, `occlusion`, deterministic `craters[]` (`<= 64`), `units[]` (`<= 128`), plus optional `point_lights[]` (`<= 16`, omitted when empty) and `tactical` (`fow_enabled`, `rings[] <= 16`, omitted when default empty).",
         ])

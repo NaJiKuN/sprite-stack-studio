@@ -83,6 +83,11 @@ var _terrain_binding: Dictionary = {}
 var _point_light_count: int = 0
 var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
 var _point_light_col_int: PackedVector4Array = PackedVector4Array()
+var _searchlight_count: int = 0
+var _searchlight_origin_cone: PackedVector4Array = PackedVector4Array()
+var _searchlight_target_range: PackedVector4Array = PackedVector4Array()
+var _searchlight_col_int: PackedVector4Array = PackedVector4Array()
+var _vpl_light_steps: int = 0
 
 
 func _init() -> void:
@@ -90,6 +95,12 @@ func _init() -> void:
 	_point_light_pos_rad.fill(Vector4.ZERO)
 	_point_light_col_int.resize(16)
 	_point_light_col_int.fill(Vector4.ZERO)
+	_searchlight_origin_cone.resize(4)
+	_searchlight_origin_cone.fill(Vector4.ZERO)
+	_searchlight_target_range.resize(4)
+	_searchlight_target_range.fill(Vector4.ZERO)
+	_searchlight_col_int.resize(4)
+	_searchlight_col_int.fill(Vector4.ZERO)
 
 
 static func _safe_finite_float(val: Variant, fallback: float) -> float:
@@ -184,6 +195,11 @@ func _push_terrain_binding_to_material(fm: ShaderMaterial, binding: Dictionary, 
 	fm.set_shader_parameter("u_blast_count", clampi(int(_safe_finite_float(binding.get("blast_count", 0), 0.0)), 0, 8))
 	fm.set_shader_parameter("u_blast_pos_age_pow", _safe_vec4_array(binding.get("blast_pos_age_pow", null), 8))
 	fm.set_shader_parameter("u_blast_spd_wid_dec", _safe_vec4_array(binding.get("blast_spd_wid_dec", null), 8))
+	fm.set_shader_parameter("u_searchlight_count", clampi(int(_safe_finite_float(binding.get("searchlight_count", _searchlight_count), float(_searchlight_count))), 0, 4))
+	fm.set_shader_parameter("u_searchlight_origin_cone", _safe_vec4_array(binding.get("searchlight_origin_cone", _searchlight_origin_cone), 4))
+	fm.set_shader_parameter("u_searchlight_target_range", _safe_vec4_array(binding.get("searchlight_target_range", _searchlight_target_range), 4))
+	fm.set_shader_parameter("u_searchlight_col_int", _safe_vec4_array(binding.get("searchlight_col_int", _searchlight_col_int), 4))
+	fm.set_shader_parameter("vpl_light_steps", clampi(int(_safe_finite_float(binding.get("vpl_light_steps", _vpl_light_steps), float(_vpl_light_steps))), 0, 32))
 
 
 func _resolve_swarm_uws(batch: Dictionary) -> float:
@@ -195,6 +211,17 @@ func _resolve_swarm_uws(batch: Dictionary) -> float:
 
 func set_terrain_binding(binding: Dictionary) -> void:
 	_terrain_binding = binding.duplicate(false)
+	if _terrain_binding.has("searchlight_count") or _terrain_binding.has("searchlight_origin_cone") or _terrain_binding.has("searchlight_target_range") or _terrain_binding.has("searchlight_col_int"):
+		var sl_cnt: int = int(_safe_finite_float(_terrain_binding.get("searchlight_count", _searchlight_count), float(_searchlight_count)))
+		var sl_oc: PackedVector4Array = _safe_vec4_array(_terrain_binding.get("searchlight_origin_cone", _searchlight_origin_cone), 4)
+		var sl_tr: PackedVector4Array = _safe_vec4_array(_terrain_binding.get("searchlight_target_range", _searchlight_target_range), 4)
+		var sl_ci: PackedVector4Array = _safe_vec4_array(_terrain_binding.get("searchlight_col_int", _searchlight_col_int), 4)
+		_searchlight_count = clampi(sl_cnt, 0, 4)
+		_searchlight_origin_cone = sl_oc
+		_searchlight_target_range = sl_tr
+		_searchlight_col_int = sl_ci
+	if _terrain_binding.has("vpl_light_steps"):
+		_vpl_light_steps = clampi(int(_safe_finite_float(_terrain_binding.get("vpl_light_steps", _vpl_light_steps), float(_vpl_light_steps))), 0, 32)
 	var t_enabled: bool = bool(_terrain_binding.get("enabled", false))
 	var z_min: float = _safe_finite_float(_terrain_binding.get("z_min_vox", -32.0), -32.0)
 	var z_max: float = _safe_finite_float(_terrain_binding.get("z_max_vox", 64.0), 64.0)
@@ -413,6 +440,56 @@ func set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: 
 			main_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
 
 
+func set_searchlights(
+	count: int,
+	origin_cone: PackedVector4Array,
+	target_range: PackedVector4Array,
+	col_int: PackedVector4Array
+) -> void:
+	_searchlight_count = clampi(mini(count, mini(origin_cone.size(), mini(target_range.size(), col_int.size()))), 0, 4)
+	if _searchlight_origin_cone.size() != 4:
+		_searchlight_origin_cone.resize(4)
+	if _searchlight_target_range.size() != 4:
+		_searchlight_target_range.resize(4)
+	if _searchlight_col_int.size() != 4:
+		_searchlight_col_int.resize(4)
+	for i in range(4):
+		if i < _searchlight_count:
+			var oc: Vector4 = origin_cone[i]
+			var tr: Vector4 = target_range[i]
+			var ci: Vector4 = col_int[i]
+			_searchlight_origin_cone[i] = oc if (is_finite(oc.x) and is_finite(oc.y) and is_finite(oc.z) and is_finite(oc.w)) else Vector4.ZERO
+			_searchlight_target_range[i] = tr if (is_finite(tr.x) and is_finite(tr.y) and is_finite(tr.z) and is_finite(tr.w)) else Vector4.ZERO
+			_searchlight_col_int[i] = ci if (is_finite(ci.x) and is_finite(ci.y) and is_finite(ci.z) and is_finite(ci.w)) else Vector4.ZERO
+		else:
+			_searchlight_origin_cone[i] = Vector4.ZERO
+			_searchlight_target_range[i] = Vector4.ZERO
+			_searchlight_col_int[i] = Vector4.ZERO
+	for child in get_children(false):
+		if child is _SpriteStack2D:
+			child.call("set_searchlights", _searchlight_count, _searchlight_origin_cone, _searchlight_target_range, _searchlight_col_int)
+	for sk in _swarm_batches.keys():
+		var batch: Dictionary = _swarm_batches[sk]
+		var main_mat: ShaderMaterial = batch.get("main_material", null)
+		if main_mat != null:
+			main_mat.set_shader_parameter("u_searchlight_count", _searchlight_count)
+			main_mat.set_shader_parameter("u_searchlight_origin_cone", _searchlight_origin_cone)
+			main_mat.set_shader_parameter("u_searchlight_target_range", _searchlight_target_range)
+			main_mat.set_shader_parameter("u_searchlight_col_int", _searchlight_col_int)
+
+
+func set_vpl_light_steps(steps: int) -> void:
+	_vpl_light_steps = clampi(steps, 0, 32)
+	for child in get_children(false):
+		if child is _SpriteStack2D:
+			child.call("set_vpl_light_steps", _vpl_light_steps)
+	for sk in _swarm_batches.keys():
+		var batch: Dictionary = _swarm_batches[sk]
+		var main_mat: ShaderMaterial = batch.get("main_material", null)
+		if main_mat != null:
+			main_mat.set_shader_parameter("vpl_light_steps", _vpl_light_steps)
+
+
 func _enter_tree() -> void:
 	_ensure_batch_scaffolding()
 	if not child_entered_tree.is_connected(_on_child_entered_tree):
@@ -625,6 +702,8 @@ func _sync_child_batch_binding(node: Node) -> void:
 	node.call("set_unified_point_lights", _point_light_count, _point_light_pos_rad, _point_light_col_int)
 	if not _terrain_binding.is_empty():
 		node.call("set_terrain_binding", _terrain_binding)
+	node.call("set_searchlights", _searchlight_count, _searchlight_origin_cone, _searchlight_target_range, _searchlight_col_int)
+	node.call("set_vpl_light_steps", _vpl_light_steps)
 	if _batch_vp_root == null or _batch_shadow_group == null:
 		return
 	var unit := node as Node2D
@@ -972,6 +1051,11 @@ func register_swarm_asset(swarm_key: String, manifest_path: String, config: Dict
 		_push_terrain_binding_to_material(shadow_mat, _terrain_binding, uws)
 		if bool(_terrain_binding.get("enabled", false)):
 			_rebuild_swarm_shadow_mesh(batch_dict, sun_el_d, float(batch_dict["z_min_vox"]), float(batch_dict["z_max_vox"]), uws)
+	main_mat.set_shader_parameter("u_searchlight_count", _searchlight_count)
+	main_mat.set_shader_parameter("u_searchlight_origin_cone", _searchlight_origin_cone)
+	main_mat.set_shader_parameter("u_searchlight_target_range", _searchlight_target_range)
+	main_mat.set_shader_parameter("u_searchlight_col_int", _searchlight_col_int)
+	main_mat.set_shader_parameter("vpl_light_steps", _vpl_light_steps)
 	return OK
 
 

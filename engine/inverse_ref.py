@@ -17,6 +17,7 @@ Implements:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import math
 import time
@@ -451,7 +452,9 @@ def normalize_reference_image(
 # ---------------------------------------------------------------------------
 
 
-_RAY_ORIG_CACHE: dict[tuple, np.ndarray] = {}
+_RAY_ORIG_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
+_RAY_ORIG_CACHE_MAX_ENTRIES = 256
+_RAY_ORIG_CACHE_MAX_BYTES = 64 * 1024 * 1024
 
 
 def _get_cached_ray_orig_w(
@@ -466,6 +469,7 @@ def _get_cached_ray_orig_w(
     key = (H, W, round(yaw_deg, 4), round(elev_deg, 4), round(cam_center_vs[0], 3), round(cam_center_vs[1], 3), round(cam_center_vs[2], 3), round(cx_px, 3), round(cy_px, 3))
     cached = _RAY_ORIG_CACHE.get(key)
     if cached is not None:
+        _RAY_ORIG_CACHE.move_to_end(key)
         return cached
     cb = camera_basis_vs(yaw_deg, elev_deg)
     cam_c = np.asarray(cam_center_vs, dtype=np.float64)
@@ -478,9 +482,15 @@ def _get_cached_ray_orig_w(
         + sy_up[:, None] * cb["up"][None, :]
         + cb["to_cam"][None, :] * 256.0
     )
-    if len(_RAY_ORIG_CACHE) >= 24:
-        _RAY_ORIG_CACHE.clear()
-    _RAY_ORIG_CACHE[key] = ray_orig_w
+    if ray_orig_w.nbytes <= _RAY_ORIG_CACHE_MAX_BYTES:
+        _RAY_ORIG_CACHE[key] = ray_orig_w
+        _RAY_ORIG_CACHE.move_to_end(key)
+        total_bytes = sum(int(arr.nbytes) for arr in _RAY_ORIG_CACHE.values())
+        while len(_RAY_ORIG_CACHE) > _RAY_ORIG_CACHE_MAX_ENTRIES or (
+            total_bytes > _RAY_ORIG_CACHE_MAX_BYTES and len(_RAY_ORIG_CACHE) > 0
+        ):
+            _, evicted = _RAY_ORIG_CACHE.popitem(last=False)
+            total_bytes -= int(evicted.nbytes)
     return ray_orig_w
 
 

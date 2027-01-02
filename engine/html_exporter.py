@@ -170,6 +170,20 @@ def _normalize_view_mode(mode: str | None) -> str:
     return "final"
 
 
+_PRESENTER_MODES: tuple[str, ...] = ("nearest", "sharp_bilinear", "integer", "crt_subtle")
+
+
+def _normalize_presenter_mode(mode: str | int | None) -> str:
+    if isinstance(mode, int) and not isinstance(mode, bool):
+        if 0 <= mode < len(_PRESENTER_MODES):
+            return _PRESENTER_MODES[mode]
+        raise ValueError(f"Unsupported presenter mode '{mode}'. Expected one of {list(_PRESENTER_MODES)}.")
+    s = str("nearest" if mode is None else mode).strip().lower().replace("-", "_")
+    if s in _PRESENTER_MODES:
+        return s
+    raise ValueError(f"Unsupported presenter mode '{mode}'. Expected one of {list(_PRESENTER_MODES)}.")
+
+
 def _encode_vsvox_canvas2d_payload(dec: dict[str, Any]) -> dict[str, Any]:
     """Composite a decoded `.vsvox` into compact palette-indexed Span-RLE frames for zero-WebGL Canvas2D."""
     raw_parts = list(dec.get("parts") or [])
@@ -349,10 +363,12 @@ def _export_vsvox_single_html_canvas2d(
     viewer_title: str,
     turntable_steps: int = 48,
     view_mode: str = "final",
+    presenter: str = "nearest",
 ) -> dict[str, Any]:
     """Generate an ultra-light, zero-GPU standalone `file://` HTML viewer using Canvas2D Span-RLE turntable caching."""
     steps = max(8, min(144, int(turntable_steps)))
     init_view_mode = "sprite_stack" if _normalize_view_mode(view_mode) == "sprite_stack" else "final"
+    init_presenter = _normalize_presenter_mode(presenter)
     payload = _encode_vsvox_canvas2d_payload(dec)
     safe_title = _html.escape(viewer_title, quote=True)
 
@@ -361,6 +377,42 @@ const __VS_ASSET_ID = {json.dumps(asset_id)};
 const __VS_DATA = {json.dumps(payload, separators=(",", ":"))};
 const __VS_TURNTABLE_STEPS = {steps};
 const __VS_INITIAL_VIEW_MODE = {json.dumps(init_view_mode)};
+const __VS_INITIAL_PRESENTER = {json.dumps(init_presenter)};
+
+const __PRES_NAMES = ["nearest", "sharp_bilinear", "integer", "crt_subtle"];
+function _presModeInt(m) {{
+  if (typeof m === "number" && Number.isFinite(m)) {{
+    const n = Math.floor(m + 0.5);
+    return n >= 0 && n <= 3 ? n : 0;
+  }}
+  const s = String(m == null ? "nearest" : m).trim().toLowerCase().replace(/-/g, "_");
+  const idx = __PRES_NAMES.indexOf(s);
+  return idx >= 0 ? idx : 0;
+}}
+function computePresentRect(sw, sh, dw, dh, mode) {{
+  const dW = Math.max(1, Number(dw) || 1), dH = Math.max(1, Number(dh) || 1);
+  const sW = Math.max(1, Number(sw) || 1), sH = Math.max(1, Number(sh) || 1);
+  const m = _presModeInt(mode);
+  if (m === 0 || Number(sw) <= 0 || Number(sh) <= 0 || Number(dw) <= 0 || Number(dh) <= 0) {{
+    return {{ x: 0, y: 0, w: dW, h: dH }};
+  }}
+  const fit = Math.min(dW / sW, dH / sH);
+  const sc = (m === 2 && Math.floor(fit) >= 1) ? Math.floor(fit) : fit;
+  const rw = Math.max(1, Math.floor(sW * sc + 0.5));
+  const rh = Math.max(1, Math.floor(sH * sc + 0.5));
+  return {{ x: Math.floor((dW - rw) * 0.5), y: Math.floor((dH - rh) * 0.5), w: rw, h: rh }};
+}}
+function screenToGamePx(sx, sy, sw, sh, dw, dh, mode) {{
+  const dW = Math.max(1, Number(dw) || 1), dH = Math.max(1, Number(dh) || 1);
+  const sW = Math.max(1, Number(sw) || 1), sH = Math.max(1, Number(sh) || 1);
+  const m = _presModeInt(mode);
+  const rect = computePresentRect(sW, sH, dW, dH, m);
+  if (m === 0) {{
+    return {{ gameX: sx * (sW / dW), gameY: sy * (sH / dH), inBounds: sx >= 0 && sx <= dW && sy >= 0 && sy <= dH, rect }};
+  }}
+  const ux = (sx - rect.x) / Math.max(1, rect.w), uy = (sy - rect.y) / Math.max(1, rect.h);
+  return {{ gameX: ux * sW, gameY: uy * sH, inBounds: ux >= 0 && ux <= 1 && uy >= 0 && uy <= 1, rect }};
+}}
 
 const MOODS = {{
   studio: {{ bg: "#151820", tint: [1.02, 1.01, 0.99], amb: [0.24, 0.25, 0.29], rim: [0.98, 0.96, 0.92], shadowAlpha: 0.34 }},
@@ -568,6 +620,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
   const ctx = canvas.getContext("2d");
   const clipSel = document.getElementById("vx-clip");
   const moodSel = document.getElementById("vx-mood");
+  const presenterSel = document.getElementById("vx-presenter");
   const lightBtn = document.getElementById("vx-light");
   const metaEl = document.getElementById("vx-meta");
 
@@ -595,6 +648,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     paused: false,
     mood: "noon",
     viewMode: __VS_INITIAL_VIEW_MODE,
+    presenterMode: _presModeInt(__VS_INITIAL_PRESENTER),
     camYawRad: 0.785398,
     elevRad: (__VS_DATA.defaultElevDeg * Math.PI) / 180,
     pixelScale: 4,
@@ -622,6 +676,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     clipSel.appendChild(opt);
   }}
   clipSel.value = state.activeClip;
+  if (presenterSel) presenterSel.value = __PRES_NAMES[state.presenterMode];
 
   function activeFrameIndex() {{
     const c = clipList.find((x) => x.id === state.activeClip) || clipList[0];
@@ -717,6 +772,18 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
       renderOnce();
       return state.viewMode;
     }},
+    setPresenterMode(mode) {{
+      state.presenterMode = _presModeInt(mode);
+      if (presenterSel) presenterSel.value = __PRES_NAMES[state.presenterMode];
+      renderOnce();
+      return __PRES_NAMES[state.presenterMode];
+    }},
+    screenToGamePx(sx, sy) {{
+      const pm = state.presenterMode;
+      const aw = pm === 2 ? Math.max(1, Math.floor(canvas.width / state.pixelScale)) : Math.max(32, Math.ceil(canvas.width / state.pixelScale));
+      const ah = pm === 2 ? Math.max(1, Math.floor(canvas.height / state.pixelScale)) : Math.max(32, Math.ceil(canvas.height / state.pixelScale));
+      return screenToGamePx(sx, sy, aw, ah, canvas.width, canvas.height, pm);
+    }},
     setCursorLight(enabled, x, y, color, intensity) {{
       state.cursorLight = Boolean(enabled);
       if (Number.isFinite(x) && Number.isFinite(y)) {{
@@ -744,6 +811,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
       window.removeEventListener("message", onMessage);
       clipSel.removeEventListener("change", onClipChange);
       moodSel.removeEventListener("change", onMoodChange);
+      if (presenterSel) presenterSel.removeEventListener("change", onPresenterChange);
       lightBtn.removeEventListener("click", onLightClick);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
@@ -761,6 +829,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
         clipTime: Number(state.clipTime.toFixed(4)),
         mood: state.mood,
         viewMode: state.viewMode,
+        presenterMode: __PRES_NAMES[state.presenterMode],
         partCount: state.partCount,
         fps: Math.round(state.fps),
         cursorLight: state.cursorLight,
@@ -780,6 +849,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
     else if (msg.action === "seek") window.VoxelViewer.seek(msg.value);
     else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
     else if (msg.action === "setViewMode") window.VoxelViewer.setViewMode(msg.value);
+    else if (msg.action === "setPresenterMode") window.VoxelViewer.setPresenterMode(msg.value);
     else if (msg.action === "setCursorLight") window.VoxelViewer.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
@@ -787,6 +857,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
   }};
   const onClipChange = (e) => window.VoxelViewer.setClip(e.target.value);
   const onMoodChange = (e) => window.VoxelViewer.setMood(e.target.value);
+  const onPresenterChange = (e) => window.VoxelViewer.setPresenterMode(e.target.value);
   const onLightClick = () => {{
     state.cursorLight = !state.cursorLight;
     lightBtn.classList.toggle("on", state.cursorLight);
@@ -820,6 +891,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
   window.addEventListener("message", onMessage);
   clipSel.addEventListener("change", onClipChange);
   moodSel.addEventListener("change", onMoodChange);
+  if (presenterSel) presenterSel.addEventListener("change", onPresenterChange);
   lightBtn.addEventListener("click", onLightClick);
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointermove", onPointerMove);
@@ -903,6 +975,7 @@ function createTurntableCache(frames, data, steps, maxEntries) {{
         "file": str(out_p),
         "bytes": out_p.stat().st_size,
         "mode": "canvas2d",
+        "presenter": init_presenter,
         "turntable_steps": steps,
         "asset_id": asset_id,
         "parts": payload["partCount"],
@@ -919,12 +992,14 @@ def export_vsvox_single_html(
     turntable_steps: int = 48,
     view_mode: str = "final",
     depth_buckets: bool = True,
+    presenter: str = "nearest",
 ) -> dict[str, Any]:
     """Bundle a `.vsvox` asset into one standalone `file://` HTML viewer (`webgl2` or zero-GPU `canvas2d`)."""
     mode_l = str(mode or "webgl2").strip().lower()
     if mode_l not in ("webgl2", "canvas2d"):
         raise ValueError(f"Unsupported HTML export mode '{mode}'. Expected 'webgl2' or 'canvas2d'.")
     norm_view_mode = _normalize_view_mode(view_mode)
+    norm_presenter = _normalize_presenter_mode(presenter)
     vp = Path(vsvox_path).expanduser().resolve()
     if not vp.is_file():
         raise FileNotFoundError(f".vsvox file not found: {vp}")
@@ -944,6 +1019,7 @@ def export_vsvox_single_html(
             viewer_title=viewer_title,
             turntable_steps=turntable_steps,
             view_mode=norm_view_mode,
+            presenter=norm_presenter,
         )
 
     # 1. Extract the 10 required symbols from sprite_stack_runtime.js & strip `export ` on every chunk
@@ -979,7 +1055,9 @@ const __VS_SHADERS = {json.dumps(shader_map)};
 const __VS_DEFAULT_ELEV_DEG = {default_elev_deg:.4f};
 const __VS_CURSOR_LIGHT_Z = {light_z:.3f};
 const __VS_INITIAL_VIEW_MODE = {json.dumps(norm_view_mode)};
+const __VS_INITIAL_PRESENTER = {json.dumps(norm_presenter)};
 const __VS_DEPTH_BUCKETS = {json.dumps(bool(depth_buckets))};
+const __PRES_NAMES = ["nearest", "sharp_bilinear", "integer", "crt_subtle"];
 
 const MOODS = {{
   studio: {{ sunAzDeg: 315, sunElevDeg: 52, sunColor: [1.0, 0.98, 0.94], ambientColor: [0.36, 0.38, 0.43], shadowStrength: 0.55, hueShiftStrength: 0.18, bloomStrength: 0.35, groundTheme: 0 }},
@@ -1001,6 +1079,7 @@ function _decodeB64ToBytes(b64) {{
   const clipSel = document.getElementById("vx-clip");
   const moodSel = document.getElementById("vx-mood");
   const viewSel = document.getElementById("vx-view");
+  const presenterSel = document.getElementById("vx-presenter");
   const playBtn = document.getElementById("vx-play");
   const frameScrub = document.getElementById("vx-frame");
   const frameValEl = document.getElementById("vx-frame-v");
@@ -1022,6 +1101,7 @@ function _decodeB64ToBytes(b64) {{
     dustPhase: 0,
     mood: "noon",
     viewMode: __VS_INITIAL_VIEW_MODE,
+    presenterMode: resolvePresenterModeInt(__VS_INITIAL_PRESENTER),
     stackGap: 0.38,
     wipeOffset: 0.0,
     depthBuckets: __VS_DEPTH_BUCKETS,
@@ -1099,6 +1179,7 @@ function _decodeB64ToBytes(b64) {{
   }}
   clipSel.value = state.activeClip;
   if (viewSel) viewSel.value = state.viewMode;
+  if (presenterSel) presenterSel.value = __PRES_NAMES[state.presenterMode];
   frameScrub.min = "0";
   frameScrub.max = String(Math.max(0, state.maxFrameCount - 1));
   frameScrub.value = "0";
@@ -1252,6 +1333,7 @@ function _decodeB64ToBytes(b64) {{
         stackGap: state.stackGap,
         wipeOffset: state.wipeOffset,
         depthBuckets: state.depthBuckets,
+        presenterMode: state.presenterMode,
       }},
       dtSec: stepDt,
     }});
@@ -1328,6 +1410,22 @@ function _decodeB64ToBytes(b64) {{
       renderOnce(0.016);
       return state.viewMode;
     }},
+    setPresenterMode(mode) {{
+      state.presenterMode = resolvePresenterModeInt(mode);
+      if (presenterSel) presenterSel.value = __PRES_NAMES[state.presenterMode];
+      renderOnce(0.016);
+      return __PRES_NAMES[state.presenterMode];
+    }},
+    screenToGamePx(sx, sy) {{
+      const pm = state.presenterMode;
+      const artW = pm === 2
+        ? Math.max(1, Math.floor(canvas.width / state.pixelScale))
+        : Math.max(32, Math.ceil(canvas.width / state.pixelScale));
+      const artH = pm === 2
+        ? Math.max(1, Math.floor(canvas.height / state.pixelScale))
+        : Math.max(32, Math.ceil(canvas.height / state.pixelScale));
+      return screenToGamePx(sx, sy, artW, artH, canvas.width, canvas.height, pm);
+    }},
     setCursorLight(enabled, x, y, color, intensity) {{
       state.cursorLight = Boolean(enabled);
       if (Number.isFinite(x) && Number.isFinite(y)) {{
@@ -1356,6 +1454,7 @@ function _decodeB64ToBytes(b64) {{
       clipSel.removeEventListener("change", onClipChange);
       moodSel.removeEventListener("change", onMoodChange);
       if (viewSel) viewSel.removeEventListener("change", onViewChange);
+      if (presenterSel) presenterSel.removeEventListener("change", onPresenterChange);
       playBtn.removeEventListener("click", onPlayClick);
       frameScrub.removeEventListener("input", onFrameInput);
       fireBtn.removeEventListener("click", onFireClick);
@@ -1380,6 +1479,7 @@ function _decodeB64ToBytes(b64) {{
         paused: state.paused,
         mood: state.mood,
         viewMode: state.viewMode,
+        presenterMode: __PRES_NAMES[state.presenterMode],
         partCount: state.partCount,
         fps: Math.round(state.fps),
         cursorLight: state.cursorLight,
@@ -1399,6 +1499,7 @@ function _decodeB64ToBytes(b64) {{
     else if (msg.action === "setDustPreview") window.VoxelViewer.setDustPreview(msg.value);
     else if (msg.action === "setMood") window.VoxelViewer.setMood(msg.value);
     else if (msg.action === "setViewMode") window.VoxelViewer.setViewMode(msg.value, msg.opts);
+    else if (msg.action === "setPresenterMode") window.VoxelViewer.setPresenterMode(msg.value);
     else if (msg.action === "setCursorLight") window.VoxelViewer.setCursorLight(msg.value, msg.x, msg.y, msg.color, msg.intensity);
     if (ev.source && typeof ev.source.postMessage === "function") {{
       ev.source.postMessage({{ type: "voxel-viewer:state", requestId: msg.requestId || null, metrics: window.VoxelViewer.getMetrics() }}, "*");
@@ -1407,6 +1508,7 @@ function _decodeB64ToBytes(b64) {{
   const onClipChange = (e) => window.VoxelViewer.setClip(e.target.value);
   const onMoodChange = (e) => window.VoxelViewer.setMood(e.target.value);
   const onViewChange = (e) => window.VoxelViewer.setViewMode(e.target.value);
+  const onPresenterChange = (e) => window.VoxelViewer.setPresenterMode(e.target.value);
   const onPlayClick = () => window.VoxelViewer.setPlaying(state.paused);
   const onFrameInput = (e) => {{
     const fv = Math.max(0, Math.min(state.maxFrameCount - 1, Math.round(Number(e.target.value) || 0)));
@@ -1434,11 +1536,22 @@ function _decodeB64ToBytes(b64) {{
   }};
   const onPointerMove = (e) => {{
     const rect = canvas.getBoundingClientRect();
-    const artW = Math.max(32, Math.ceil(canvas.width / state.pixelScale));
-    const artH = Math.max(32, Math.ceil(canvas.height / state.pixelScale));
-    state.pointerActive = true;
-    state.sx = ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * artW;
-    state.syUp = (0.5 - (e.clientY - rect.top) / Math.max(1, rect.height)) * artH;
+    const scaleX = canvas.width / Math.max(1, rect.width);
+    const scaleY = canvas.height / Math.max(1, rect.height);
+    const dispX = (e.clientX - rect.left) * scaleX;
+    const dispY = (e.clientY - rect.top) * scaleY;
+    const artW = state.presenterMode === 2
+      ? Math.max(1, Math.floor(canvas.width / state.pixelScale))
+      : Math.max(32, Math.ceil(canvas.width / state.pixelScale));
+    const artH = state.presenterMode === 2
+      ? Math.max(1, Math.floor(canvas.height / state.pixelScale))
+      : Math.max(32, Math.ceil(canvas.height / state.pixelScale));
+    const mapped = screenToGamePx(dispX, dispY, artW, artH, canvas.width, canvas.height, state.presenterMode);
+    if (mapped.inBounds) {{
+      state.pointerActive = true;
+      state.sx = mapped.gameX - artW * 0.5;
+      state.syUp = artH * 0.5 - mapped.gameY;
+    }}
     if (state.dragging) {{
       state.camYawRad += (e.clientX - state.lastX) * 0.012;
       state.elevRad = Math.max(0.30, Math.min(1.42, state.elevRad + (e.clientY - state.lastY) * 0.008));
@@ -1491,6 +1604,7 @@ function _decodeB64ToBytes(b64) {{
   clipSel.addEventListener("change", onClipChange);
   moodSel.addEventListener("change", onMoodChange);
   if (viewSel) viewSel.addEventListener("change", onViewChange);
+  if (presenterSel) presenterSel.addEventListener("change", onPresenterChange);
   playBtn.addEventListener("click", onPlayClick);
   frameScrub.addEventListener("input", onFrameInput);
   fireBtn.addEventListener("click", onFireClick);
@@ -1580,6 +1694,12 @@ function _decodeB64ToBytes(b64) {{
         <option value="volume_ao"{" selected" if norm_view_mode == "volume_ao" else ""}>Volume AO</option>
         <option value="wipe"{" selected" if norm_view_mode == "wipe" else ""}>Diagonal Wipe</option>
       </select></label>
+      <label>Present <select id="vx-presenter">
+        <option value="nearest"{" selected" if norm_presenter == "nearest" else ""}>Nearest</option>
+        <option value="sharp_bilinear"{" selected" if norm_presenter == "sharp_bilinear" else ""}>Sharp Bilinear</option>
+        <option value="integer"{" selected" if norm_presenter == "integer" else ""}>Integer</option>
+        <option value="crt_subtle"{" selected" if norm_presenter == "crt_subtle" else ""}>CRT Subtle</option>
+      </select></label>
       <label>Mood <select id="vx-mood">
         <option value="studio">Studio</option>
         <option value="noon" selected>Noon</option>
@@ -1605,6 +1725,7 @@ function _decodeB64ToBytes(b64) {{
         "file": str(out_p),
         "bytes": out_p.stat().st_size,
         "mode": "webgl2",
+        "presenter": norm_presenter,
         "asset_id": asset_id,
         "parts": len(dec.get("parts") or []),
         "clips": [str(c.get("id", "default")) for c in (dec.get("clips") or [])],

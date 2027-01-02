@@ -2,11 +2,15 @@
 Projected Ground Shadows, Godot 4.4 SpriteFrames/CanvasTexture `.tres`, Loop-Seam Auditing,
 and Articulated Path-A Bundle Export.
 
+Clean-Room MIT Attribution: 4-pass orthographic DDA sub-pixel 2x interleaving inspired by
+`sp00nznet/tiberiansun-recomp` (MIT, `hdvox`); pure NumPy clean-room implementation.
+
 Dependencies: NumPy, Pillow, and Python stdlib only.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -18,7 +22,12 @@ from PIL import Image
 
 from .csg_voxel import CompiledCsgPart
 from .distance_field import extract_skin_mask
-from .exporter import export_asset_bundle, scale2x_guided_volume
+from .exporter import (
+    SUBPIXEL_4PASS_DDA_OFFSETS,
+    export_asset_bundle,
+    scale2x_guided_volume,
+    subpixel_hd_2x_volume,
+)
 from .inverse_ref import (
     _shade_rgb,
     camera_basis_vs,
@@ -27,6 +36,7 @@ from .inverse_ref import (
 )
 from .maps import encode_normal_map
 from .materials import decode_octahedral_u8
+from .palette import snap_rgb_pts_oklab
 from .types import BakedPart, ViewBundle, motion_spec_from_dict
 from .vsvox import decode_vsvox
 
@@ -217,6 +227,7 @@ def audit_clip_loop_seam(
     *,
     max_seam_ratio: float = 2.5,
     min_boundary_iou: float = 0.45,
+    pixel_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Audit visual continuity between last frame and first frame of a looping animation clip."""
     frames = [np.asarray(f, dtype=np.uint8) for f in frames_rgba]
@@ -253,7 +264,7 @@ def audit_clip_loop_seam(
     union = int(np.logical_or(masks[-1], masks[0]).sum())
     boundary_iou = float(inter / union) if union > 0 else 1.0
 
-    seam_ratio = com_delta_px / max(step_com_mean_px, 0.5)
+    seam_ratio = com_delta_px / max(step_com_mean_px, 0.5 * max(0.01, float(pixel_scale)))
     seam_ok = bool((boundary_iou >= float(min_boundary_iou)) and (seam_ratio <= float(max_seam_ratio)))
     return {
         "frame_count": n,
@@ -437,6 +448,160 @@ def _build_godot4_frames_tres(
     return "\n".join(lines)
 
 
+def _close_interior_pinholes_n4(
+    mask: np.ndarray,
+    *layers: np.ndarray | None,
+) -> tuple[np.ndarray, list[np.ndarray | None]]:
+    """Close strictly `n4 == 4` interior pinholes in `mask`, backfilling companion layers identically."""
+    out_mask = mask.copy()
+    out_layers: list[np.ndarray | None] = [None if ly is None else ly.copy() for ly in layers]
+    if mask.shape[0] < 3 or mask.shape[1] < 3:
+        return out_mask, out_layers
+    p = np.pad(mask, 1, mode="constant", constant_values=False)
+    holes = (~mask) & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+    if not holes.any():
+        return out_mask, out_layers
+    hy, hx = np.nonzero(holes)
+    out_mask[hy, hx] = True
+    src_y = hy - 1
+    src_x = hx.copy()
+    rgba_layer = out_layers[0] if (out_layers and out_layers[0] is not None and out_layers[0].ndim == 3) else None
+    if rgba_layer is not None:
+        n_up = rgba_layer[hy - 1, hx]
+        n_dn = rgba_layer[hy + 1, hx]
+        n_lf = rgba_layer[hy, hx - 1]
+        n_rt = rgba_layer[hy, hx + 1]
+        eq_dl = np.all(n_dn == n_lf, axis=-1)
+        eq_dr = np.all(n_dn == n_rt, axis=-1)
+        eq_lr = np.all(n_lf == n_rt, axis=-1)
+        up_match = np.all(n_up == n_dn, axis=-1) | np.all(n_up == n_lf, axis=-1) | np.all(n_up == n_rt, axis=-1)
+        use_dn = (eq_dl | eq_dr) & (~up_match)
+        use_lf = eq_lr & (~use_dn) & (~up_match)
+        src_y = np.where(use_dn, hy + 1, src_y)
+        src_x = np.where(use_dn, hx, src_x)
+        src_y = np.where(use_lf, hy, src_y)
+        src_x = np.where(use_lf, hx - 1, src_x)
+    for ly in out_layers:
+        if ly is None:
+            continue
+        if ly.ndim == 3:
+            ly[hy, hx] = ly[src_y, src_x]
+        else:
+            ly[hy, hx] = (
+                ly[hy - 1, hx] + ly[hy + 1, hx] + ly[hy, hx - 1] + ly[hy, hx + 1]
+            ) * np.float32(0.25)
+    return out_mask, out_layers
+
+
+def _pose_memo_digest(
+    parts_f: list[CompiledCsgPart],
+    norms_f: list[np.ndarray],
+    *,
+    cell_w: int,
+    cell_h: int,
+    cx_px: float,
+    cy_px: float,
+    yaw_deg: float,
+    elev_deg: float,
+    can_dz: float,
+    sun_unit: np.ndarray,
+    shadow_mode: str,
+    shadow_alpha: int,
+    outline_mode: int,
+    outline_color: tuple[int, int, int, int],
+    maps_set: set[str],
+    canonical_size: tuple[int, ...],
+) -> bytes:
+    """Content-hash pose key WITHOUT frame index `fi`, enabling cross-frame memoization hits."""
+    h = hashlib.blake2b(digest_size=24)
+    for cp, nrm in zip(parts_f, norms_f):
+        h.update(repr((cp.occ.shape, tuple(round(float(x), 4) for x in cp.world_pos_vs), round(float(cp.world_yaw_deg), 4))).encode("utf-8"))
+        h.update(cp.occ.tobytes())
+        h.update(cp.rgb.tobytes())
+        h.update(nrm.tobytes())
+        h.update(cp.emissive_mask.tobytes())
+    params = (
+        int(cell_w),
+        int(cell_h),
+        round(float(cx_px), 4),
+        round(float(cy_px), 4),
+        round(float(yaw_deg), 4),
+        round(float(elev_deg), 4),
+        round(float(can_dz), 5),
+        tuple(round(float(x), 5) for x in sun_unit),
+        shadow_mode,
+        int(shadow_alpha),
+        int(outline_mode),
+        tuple(int(x) for x in outline_color),
+        tuple(sorted(maps_set)),
+        tuple(int(x) for x in canonical_size),
+    )
+    h.update(repr(params).encode("utf-8"))
+    return h.digest()
+
+
+def _shade_dda_pass(
+    dda: dict[str, np.ndarray],
+    parts_f: list[CompiledCsgPart],
+    norms_f: list[np.ndarray],
+    *,
+    right_v: np.ndarray,
+    up_v: np.ndarray,
+    to_cam_v: np.ndarray,
+    sun_unit: np.ndarray,
+    want_normal: bool,
+    want_emissive: bool,
+    pal_u8: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Shade a single orthographic DDA pass using decoded ST-AN normals (with optional palette lock)."""
+    fg_mask = dda["alpha"]
+    hit_part = dda["hit_part"]
+    hit_vox = dda["hit_vox"]
+    h, w = fg_mask.shape
+
+    cell_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    cell_norm = np.zeros((h, w, 4), dtype=np.uint8) if want_normal else None
+    cell_em = np.zeros((h, w, 4), dtype=np.uint8) if want_emissive else None
+
+    if fg_mask.any():
+        for pi, cp in enumerate(parts_f):
+            pmask = fg_mask & (hit_part == pi)
+            if not pmask.any():
+                continue
+            hv = hit_vox[pmask]
+            cz, cy, cx = hv[:, 0], hv[:, 1], hv[:, 2]
+            base_pts = cp.rgb[cz, cy, cx]
+            em_pts = cp.emissive_mask[cz, cy, cx]
+            tm_pts = cp.team_mask[cz, cy, cx]
+            stan_nw = norms_f[pi][cz, cy, cx]
+
+            lit_pts = _shade_rgb(base_pts, stan_nw, em_pts, sun_unit)
+            if pal_u8 is not None and pal_u8.shape[0] >= 2:
+                lit_pts = snap_rgb_pts_oklab(lit_pts, pal_u8, em_pts=em_pts, tm_pts=tm_pts)
+            cell_rgba[pmask, :3] = lit_pts
+            cell_rgba[pmask, 3] = 255
+
+            if cell_norm is not None:
+                nx2 = np.sum(stan_nw * right_v[None, :], axis=-1)
+                ny2 = np.sum(stan_nw * up_v[None, :], axis=-1)
+                nz2 = np.maximum(0.0, np.sum(stan_nw * to_cam_v[None, :], axis=-1))
+                n_enc = np.clip(np.round((np.stack((nx2, ny2, nz2), axis=-1) * 0.5 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+                cell_norm[pmask, :3] = n_enc
+                cell_norm[pmask, 3] = 255
+
+            if cell_em is not None:
+                em_active = em_pts > 0.02
+                if em_active.any():
+                    py_m, px_m = np.nonzero(pmask)
+                    py_e, px_e = py_m[em_active], px_m[em_active]
+                    ea = em_pts[em_active]
+                    bp = base_pts[em_active].astype(np.float32)
+                    cell_em[py_e, px_e, :3] = np.clip(np.round(bp * ea[:, None]), 0.0, 255.0).astype(np.uint8)
+                    cell_em[py_e, px_e, 3] = np.clip(np.round(ea * 255.0), 0.0, 255.0).astype(np.uint8)
+
+    return fg_mask, cell_rgba, cell_norm, cell_em
+
+
 def export_vsvox_spritesheet(
     vsvox_path: str | os.PathLike[str],
     out_dir: str | os.PathLike[str],
@@ -454,6 +619,7 @@ def export_vsvox_spritesheet(
     asset_id: str | None = None,
     emit_aseprite_json: bool = True,
     motion_meta: dict[str, Any] | None = None,
+    hd_subpixel_2x: bool = False,
 ) -> dict[str, Any]:
     """Export a `.vsvox` asset to a multi-direction, multi-clip 2D spritesheet + Godot 4 `.tres` + loop-seam audit."""
     if not isinstance(dirs, int) or isinstance(dirs, bool) or not (1 <= dirs <= 128):
@@ -476,6 +642,12 @@ def export_vsvox_spritesheet(
     want_emissive = "emissive" in maps_set
     want_depth = "depth" in maps_set
     pad = max(0, int(cell_padding))
+    use_hd_2x = bool(hd_subpixel_2x)
+
+    pal_raw = dec.get("palette_rgb") or []
+    pal_u8: np.ndarray | None = None
+    if use_hd_2x and dec.get("has_palette_lock") and len(pal_raw) >= 2:
+        pal_u8 = np.asarray(pal_raw, dtype=np.uint8).reshape(-1, 3)
 
     sun_v = np.asarray(sun_dir_w, dtype=np.float32)
     sn_len = float(np.linalg.norm(sun_v))
@@ -514,12 +686,17 @@ def export_vsvox_spritesheet(
         pad_px=4,
     )
 
+    out_cell_w = cell_w * 2 if use_hd_2x else cell_w
+    out_cell_h = cell_h * 2 if use_hd_2x else cell_h
+    out_cx = cx_px * 2.0 if use_hd_2x else cx_px
+    out_cy = cy_px * 2.0 if use_hd_2x else cy_px
+
     n_cols = len(needed_frames)
     n_rows = n_dirs
-    stride_x = cell_w + pad
-    stride_y = cell_h + pad
-    sheet_w = n_cols * cell_w + max(0, n_cols - 1) * pad
-    sheet_h = n_rows * cell_h + max(0, n_rows - 1) * pad
+    stride_x = out_cell_w + pad
+    stride_y = out_cell_h + pad
+    sheet_w = n_cols * out_cell_w + max(0, n_cols - 1) * pad
+    sheet_h = n_rows * out_cell_h + max(0, n_rows - 1) * pad
 
     diffuse_sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.uint8)
     normal_sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.uint8) if want_normal else None
@@ -536,7 +713,22 @@ def export_vsvox_spritesheet(
     sx_grid = px_g - cx_px
     sy_up_grid = cy_px - py_g
 
+    if use_hd_2x:
+        py_g2, px_g2 = np.meshgrid(
+            np.arange(out_cell_h, dtype=np.float64) + 0.5,
+            np.arange(out_cell_w, dtype=np.float64) + 0.5,
+            indexing="ij",
+        )
+        sx_grid_2x = (px_g2 - 2.0 * cx_px) * 0.5
+        sy_up_grid_2x = (2.0 * cy_px - py_g2) * 0.5
+    else:
+        sx_grid_2x = None
+        sy_up_grid_2x = None
+
     rendered_cells: dict[tuple[int, int], np.ndarray] = {}
+    pose_memo: dict[bytes, tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray | None]] = {}
+    memo_hits = 0
+    memo_misses = 0
 
     for d_idx in range(n_dirs):
         yaw_deg = (360.0 * float(d_idx)) / float(n_dirs)
@@ -545,112 +737,223 @@ def export_vsvox_spritesheet(
         up_v = cb["up"]
         to_cam_v = cb["to_cam"]
 
-        # Precompute ground plane z=0 world intersections for projected shadow mode
-        if shadow_mode == "projected":
+        # Precompute ground plane z=0 world intersections for projected shadow mode (1x path)
+        if shadow_mode == "projected" and not use_hd_2x:
             t_ground = (sx_grid * right_v[2] + sy_up_grid * up_v[2]) / max(1e-6, float(to_cam_v[2]))
             ground_wx = sx_grid * right_v[0] + sy_up_grid * up_v[0] - t_ground * to_cam_v[0]
             ground_wy = sx_grid * right_v[1] + sy_up_grid * up_v[1] - t_ground * to_cam_v[1]
 
         for fi in needed_frames:
             parts_f, norms_f = frame_bundles[fi]
-            # Single DDA pass with shaded=False -> shade ONCE using decoded ST-AN normals!
-            dda = render_parts_orthographic_dda(
-                parts_f,
-                canvas_hw=(cell_h, cell_w),
-                yaw_deg=yaw_deg,
-                elev_deg=eff_elev,
-                canonical_dz=can_dz,
-                cam_center_vs=(0.0, 0.0, 0.0),
-                screen_center_xy=(cx_px, cy_px),
-                sun_dir_w=sun_unit,
-                shaded=False,
-            )
 
-            fg_mask = dda["alpha"]
-            hit_part = dda["hit_part"]
-            hit_vox = dda["hit_vox"]
+            if use_hd_2x:
+                memo_key = _pose_memo_digest(
+                    parts_f,
+                    norms_f,
+                    cell_w=cell_w,
+                    cell_h=cell_h,
+                    cx_px=cx_px,
+                    cy_px=cy_px,
+                    yaw_deg=yaw_deg,
+                    elev_deg=eff_elev,
+                    can_dz=can_dz,
+                    sun_unit=sun_unit,
+                    shadow_mode=shadow_mode,
+                    shadow_alpha=shadow_alpha,
+                    outline_mode=outline_mode,
+                    outline_color=outline_color,
+                    maps_set=maps_set,
+                    canonical_size=tuple(dec["canonical_size"]),
+                )
+                cached_cell = pose_memo.get(memo_key)
+                if cached_cell is not None:
+                    memo_hits += 1
+                    cell_rgba, cell_norm, cell_em, fg2_c, d_vals_c = cached_cell
+                    cell_rgba = cell_rgba.copy()
+                    cell_norm = None if cell_norm is None else cell_norm.copy()
+                    cell_em = None if cell_em is None else cell_em.copy()
+                    if want_depth and fg2_c.any() and d_vals_c is not None:
+                        d_global_min = min(d_global_min, float(d_vals_c.min()))
+                        d_global_max = max(d_global_max, float(d_vals_c.max()))
+                        depth_cells[(d_idx, fi)] = (fg2_c.copy(), d_vals_c.copy())
+                else:
+                    memo_misses += 1
+                    fg2 = np.zeros((out_cell_h, out_cell_w), dtype=bool)
+                    sh2 = np.zeros((out_cell_h, out_cell_w), dtype=bool)
+                    cell_rgba = np.zeros((out_cell_h, out_cell_w, 4), dtype=np.uint8)
+                    cell_norm = np.zeros((out_cell_h, out_cell_w, 4), dtype=np.uint8) if want_normal else None
+                    cell_em = np.zeros((out_cell_h, out_cell_w, 4), dtype=np.uint8) if want_emissive else None
+                    depth_2x = np.full((out_cell_h, out_cell_w), -1e9, dtype=np.float32) if want_depth else None
 
-            cell_rgba = np.zeros((cell_h, cell_w, 4), dtype=np.uint8)
-            cell_norm = np.zeros((cell_h, cell_w, 4), dtype=np.uint8) if want_normal else None
-            cell_em = np.zeros((cell_h, cell_w, 4), dtype=np.uint8) if want_emissive else None
+                    for pass_i, (ox, oy) in enumerate(SUBPIXEL_4PASS_DDA_OFFSETS):
+                        dy = pass_i >> 1
+                        dx = pass_i & 1
+                        p_cx = cx_px + float(ox)
+                        p_cy = cy_px + float(oy)
+                        dda_p = render_parts_orthographic_dda(
+                            parts_f,
+                            canvas_hw=(cell_h, cell_w),
+                            yaw_deg=yaw_deg,
+                            elev_deg=eff_elev,
+                            canonical_dz=can_dz,
+                            cam_center_vs=(0.0, 0.0, 0.0),
+                            screen_center_xy=(p_cx, p_cy),
+                            sun_dir_w=sun_unit,
+                            shaded=False,
+                        )
+                        fg_p, rgba_p, norm_p, em_p = _shade_dda_pass(
+                            dda_p,
+                            parts_f,
+                            norms_f,
+                            right_v=right_v,
+                            up_v=up_v,
+                            to_cam_v=to_cam_v,
+                            sun_unit=sun_unit,
+                            want_normal=want_normal,
+                            want_emissive=want_emissive,
+                            pal_u8=pal_u8,
+                        )
+                        fg2[dy::2, dx::2] = fg_p
+                        cell_rgba[dy::2, dx::2] = rgba_p
+                        if cell_norm is not None and norm_p is not None:
+                            cell_norm[dy::2, dx::2] = norm_p
+                        if cell_em is not None and em_p is not None:
+                            cell_em[dy::2, dx::2] = em_p
+                        if depth_2x is not None:
+                            depth_2x[dy::2, dx::2] = dda_p["depth_dcam"]
 
-            if fg_mask.any():
-                if want_depth:
+                        if shadow_mode == "projected":
+                            bg_p = ~fg_p
+                            if bg_p.any():
+                                sx_p = px_g - p_cx
+                                sy_up_p = p_cy - py_g
+                                t_g = (sx_p * right_v[2] + sy_up_p * up_v[2]) / max(1e-6, float(to_cam_v[2]))
+                                g_wx = sx_p * right_v[0] + sy_up_p * up_v[0] - t_g * to_cam_v[0]
+                                g_wy = sx_p * right_v[1] + sy_up_p * up_v[1] - t_g * to_cam_v[1]
+                                g_pts = np.stack(
+                                    (g_wx[bg_p], g_wy[bg_p], np.zeros(int(bg_p.sum()), dtype=np.float64)),
+                                    axis=-1,
+                                )
+                                any_sh, _ = compute_cast_shadow_mask_dda(
+                                    parts_f,
+                                    g_pts,
+                                    np.full(g_pts.shape[0], -1, dtype=np.int32),
+                                    sun_unit,
+                                    canonical_dz=can_dz,
+                                    origin_bias=0.0,
+                                )
+                                if any_sh.any():
+                                    sh_sub = np.zeros((cell_h, cell_w), dtype=bool)
+                                    sy_i, sx_i = np.nonzero(bg_p)
+                                    sh_sub[sy_i[any_sh], sx_i[any_sh]] = True
+                                    sh2[dy::2, dx::2] = sh_sub
+
+                    if shadow_mode == "oval" and sx_grid_2x is not None and sy_up_grid_2x is not None:
+                        cw_s, cd_s, _ = dec["canonical_size"]
+                        rx_e = max(3.0, float(cw_s) * 0.45)
+                        ry_e = max(2.0, float(cd_s) * 0.45 * math.sin(math.radians(eff_elev)))
+                        sh2 = (((sx_grid_2x / rx_e) ** 2 + (sy_up_grid_2x / ry_e) ** 2) <= 1.0) & (~fg2)
+
+                    # Close strictly n4 == 4 interior pinholes separately on fg2 and sh2
+                    fg2, closed_layers = _close_interior_pinholes_n4(fg2, cell_rgba, cell_norm, cell_em, depth_2x)
+                    cell_rgba = closed_layers[0] if closed_layers[0] is not None else cell_rgba
+                    cell_norm = closed_layers[1]
+                    cell_em = closed_layers[2]
+                    depth_2x = closed_layers[3]
+
+                    sh2 &= ~fg2
+                    sh2, _ = _close_interior_pinholes_n4(sh2)
+
+                    out_border = _apply_outline_2d(fg2, outline_mode)
+                    sh_draw = sh2 & (~fg2) & (~out_border)
+                    if sh_draw.any():
+                        cell_rgba[sh_draw] = (0, 0, 0, int(max(1, min(255, shadow_alpha))))
+                    if out_border.any():
+                        cell_rgba[out_border] = outline_color
+
+                    d_vals_c: np.ndarray | None = None
+                    if want_depth and depth_2x is not None and fg2.any():
+                        d_vals_c = depth_2x[fg2].copy()
+                        d_global_min = min(d_global_min, float(d_vals_c.min()))
+                        d_global_max = max(d_global_max, float(d_vals_c.max()))
+                        depth_cells[(d_idx, fi)] = (fg2.copy(), d_vals_c.copy())
+
+                    pose_memo[memo_key] = (
+                        cell_rgba.copy(),
+                        None if cell_norm is None else cell_norm.copy(),
+                        None if cell_em is None else cell_em.copy(),
+                        fg2.copy(),
+                        d_vals_c,
+                    )
+            else:
+                # Single DDA pass with shaded=False -> shade ONCE using decoded ST-AN normals!
+                dda = render_parts_orthographic_dda(
+                    parts_f,
+                    canvas_hw=(cell_h, cell_w),
+                    yaw_deg=yaw_deg,
+                    elev_deg=eff_elev,
+                    canonical_dz=can_dz,
+                    cam_center_vs=(0.0, 0.0, 0.0),
+                    screen_center_xy=(cx_px, cy_px),
+                    sun_dir_w=sun_unit,
+                    shaded=False,
+                )
+
+                fg_mask, cell_rgba, cell_norm, cell_em = _shade_dda_pass(
+                    dda,
+                    parts_f,
+                    norms_f,
+                    right_v=right_v,
+                    up_v=up_v,
+                    to_cam_v=to_cam_v,
+                    sun_unit=sun_unit,
+                    want_normal=want_normal,
+                    want_emissive=want_emissive,
+                )
+
+                if fg_mask.any() and want_depth:
                     d_vals = dda["depth_dcam"][fg_mask]
                     d_global_min = min(d_global_min, float(d_vals.min()))
                     d_global_max = max(d_global_max, float(d_vals.max()))
                     depth_cells[(d_idx, fi)] = (fg_mask.copy(), d_vals.copy())
 
-                for pi, cp in enumerate(parts_f):
-                    pmask = fg_mask & (hit_part == pi)
-                    if not pmask.any():
-                        continue
-                    hv = hit_vox[pmask]
-                    cz, cy, cx = hv[:, 0], hv[:, 1], hv[:, 2]
-                    base_pts = cp.rgb[cz, cy, cx]
-                    em_pts = cp.emissive_mask[cz, cy, cx]
-                    stan_nw = norms_f[pi][cz, cy, cx]
+                # Ground shadow pass behind body (origin_bias=0.0 on ground plane z=0)
+                out_border = _apply_outline_2d(fg_mask, outline_mode)
+                bg_mask = (~fg_mask) & (~out_border)
+                if shadow_mode == "projected" and bg_mask.any():
+                    g_pts = np.stack((ground_wx[bg_mask], ground_wy[bg_mask], np.zeros(int(bg_mask.sum()), dtype=np.float64)), axis=-1)
+                    any_sh, _ = compute_cast_shadow_mask_dda(
+                        parts_f,
+                        g_pts,
+                        np.full(g_pts.shape[0], -1, dtype=np.int32),
+                        sun_unit,
+                        canonical_dz=can_dz,
+                        origin_bias=0.0,
+                    )
+                    if any_sh.any():
+                        sh_y, sh_x = np.nonzero(bg_mask)
+                        cell_rgba[sh_y[any_sh], sh_x[any_sh]] = (0, 0, 0, int(max(1, min(255, shadow_alpha))))
+                elif shadow_mode == "oval" and bg_mask.any():
+                    cw_s, cd_s, _ = dec["canonical_size"]
+                    rx_e = max(3.0, float(cw_s) * 0.45)
+                    ry_e = max(2.0, float(cd_s) * 0.45 * math.sin(math.radians(eff_elev)))
+                    ell = ((sx_grid / rx_e) ** 2 + (sy_up_grid / ry_e) ** 2) <= 1.0
+                    ov_m = bg_mask & ell
+                    if ov_m.any():
+                        cell_rgba[ov_m] = (0, 0, 0, int(max(1, min(255, shadow_alpha))))
 
-                    lit_pts = _shade_rgb(base_pts, stan_nw, em_pts, sun_unit)
-                    cell_rgba[pmask, :3] = lit_pts
-                    cell_rgba[pmask, 3] = 255
-
-                    if cell_norm is not None:
-                        # 2D Normal Map using +cb["up"] matching Godot 4.4.1 canvas.glsl!
-                        nx2 = np.sum(stan_nw * right_v[None, :], axis=-1)
-                        ny2 = np.sum(stan_nw * up_v[None, :], axis=-1)
-                        nz2 = np.maximum(0.0, np.sum(stan_nw * to_cam_v[None, :], axis=-1))
-                        n_enc = np.clip(np.round((np.stack((nx2, ny2, nz2), axis=-1) * 0.5 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
-                        cell_norm[pmask, :3] = n_enc
-                        cell_norm[pmask, 3] = 255
-
-                    if cell_em is not None:
-                        em_active = em_pts > 0.02
-                        if em_active.any():
-                            py_m, px_m = np.nonzero(pmask)
-                            py_e, px_e = py_m[em_active], px_m[em_active]
-                            ea = em_pts[em_active]
-                            bp = base_pts[em_active].astype(np.float32)
-                            cell_em[py_e, px_e, :3] = np.clip(np.round(bp * ea[:, None]), 0.0, 255.0).astype(np.uint8)
-                            cell_em[py_e, px_e, 3] = np.clip(np.round(ea * 255.0), 0.0, 255.0).astype(np.uint8)
-
-            # Ground shadow pass behind body (origin_bias=0.0 on ground plane z=0)
-            out_border = _apply_outline_2d(fg_mask, outline_mode)
-            bg_mask = (~fg_mask) & (~out_border)
-            if shadow_mode == "projected" and bg_mask.any():
-                g_pts = np.stack((ground_wx[bg_mask], ground_wy[bg_mask], np.zeros(int(bg_mask.sum()), dtype=np.float64)), axis=-1)
-                any_sh, _ = compute_cast_shadow_mask_dda(
-                    parts_f,
-                    g_pts,
-                    np.full(g_pts.shape[0], -1, dtype=np.int32),
-                    sun_unit,
-                    canonical_dz=can_dz,
-                    origin_bias=0.0,
-                )
-                if any_sh.any():
-                    sh_y, sh_x = np.nonzero(bg_mask)
-                    cell_rgba[sh_y[any_sh], sh_x[any_sh]] = (0, 0, 0, int(max(1, min(255, shadow_alpha))))
-            elif shadow_mode == "oval" and bg_mask.any():
-                cw_s, cd_s, _ = dec["canonical_size"]
-                rx_e = max(3.0, float(cw_s) * 0.45)
-                ry_e = max(2.0, float(cd_s) * 0.45 * math.sin(math.radians(eff_elev)))
-                ell = ((sx_grid / rx_e) ** 2 + (sy_up_grid / ry_e) ** 2) <= 1.0
-                ov_m = bg_mask & ell
-                if ov_m.any():
-                    cell_rgba[ov_m] = (0, 0, 0, int(max(1, min(255, shadow_alpha))))
-
-            if out_border.any():
-                cell_rgba[out_border] = outline_color
+                if out_border.any():
+                    cell_rgba[out_border] = outline_color
 
             col_i = frame_col_map[fi]
             x0 = col_i * stride_x
             y0 = d_idx * stride_y
-            diffuse_sheet[y0 : y0 + cell_h, x0 : x0 + cell_w] = cell_rgba
+            diffuse_sheet[y0 : y0 + out_cell_h, x0 : x0 + out_cell_w] = cell_rgba
             rendered_cells[(d_idx, fi)] = cell_rgba
             if normal_sheet is not None and cell_norm is not None:
-                normal_sheet[y0 : y0 + cell_h, x0 : x0 + cell_w] = cell_norm
+                normal_sheet[y0 : y0 + out_cell_h, x0 : x0 + out_cell_w] = cell_norm
             if emissive_sheet is not None and cell_em is not None:
-                emissive_sheet[y0 : y0 + cell_h, x0 : x0 + cell_w] = cell_em
+                emissive_sheet[y0 : y0 + out_cell_h, x0 : x0 + out_cell_w] = cell_em
 
     sheet_filename = f"{aid}_sheet.png"
     Image.fromarray(diffuse_sheet, mode="RGBA").save(out_path / sheet_filename, format="PNG", optimize=True)
@@ -673,13 +976,13 @@ def export_vsvox_spritesheet(
                 col_i = frame_col_map[fi]
                 x0 = col_i * stride_x
                 y0 = d_idx * stride_y
-                cell_d = np.zeros((cell_h, cell_w, 4), dtype=np.uint8)
+                cell_d = np.zeros((out_cell_h, out_cell_w, 4), dtype=np.uint8)
                 d_u8 = np.clip(np.round(((d_vals - d_global_min) / d_span) * 255.0), 0.0, 255.0).astype(np.uint8)
                 cell_d[fg_m, 0] = d_u8
                 cell_d[fg_m, 1] = d_u8
                 cell_d[fg_m, 2] = d_u8
                 cell_d[fg_m, 3] = 255
-                depth_sheet[y0 : y0 + cell_h, x0 : x0 + cell_w] = cell_d
+                depth_sheet[y0 : y0 + out_cell_h, x0 : x0 + out_cell_w] = cell_d
         dp_filename = f"{aid}_depth.png"
         Image.fromarray(depth_sheet, mode="RGBA").save(out_path / dp_filename, format="PNG", optimize=True)
         maps_meta["depth"] = dp_filename
@@ -791,8 +1094,8 @@ def export_vsvox_spritesheet(
                     "frame_idx": int(fi),
                     "x": fx,
                     "y": fy,
-                    "w": int(cell_w),
-                    "h": int(cell_h),
+                    "w": int(out_cell_w),
+                    "h": int(out_cell_h),
                 }
                 if clip_durs_ms is not None:
                     fr_entry["duration_ms"] = round(dur_ms, 3)
@@ -804,11 +1107,11 @@ def export_vsvox_spritesheet(
                 ase_frames.append(
                     {
                         "filename": f"{aid}_{cid}_d{d_idx:02d}_f{k:02d}.png",
-                        "frame": {"x": fx, "y": fy, "w": int(cell_w), "h": int(cell_h)},
+                        "frame": {"x": fx, "y": fy, "w": int(out_cell_w), "h": int(out_cell_h)},
                         "rotated": False,
                         "trimmed": False,
-                        "spriteSourceSize": {"x": 0, "y": 0, "w": int(cell_w), "h": int(cell_h)},
-                        "sourceSize": {"w": int(cell_w), "h": int(cell_h)},
+                        "spriteSourceSize": {"x": 0, "y": 0, "w": int(out_cell_w), "h": int(out_cell_h)},
+                        "sourceSize": {"w": int(out_cell_w), "h": int(out_cell_h)},
                         "duration": max(1, int(round(dur_ms))),
                     }
                 )
@@ -849,7 +1152,10 @@ def export_vsvox_spritesheet(
 
         if c_loop and c_cnt >= 2:
             per_dir_audits = [
-                audit_clip_loop_seam([rendered_cells[(d_idx, fi)] for fi in clip_frames_idx])
+                audit_clip_loop_seam(
+                    [rendered_cells[(d_idx, fi)] for fi in clip_frames_idx],
+                    pixel_scale=2.0 if use_hd_2x else 1.0,
+                )
                 for d_idx in range(n_dirs)
             ]
             loop_seam_audit[cid] = {
@@ -881,10 +1187,10 @@ def export_vsvox_spritesheet(
         "elev_deg": round(eff_elev, 4),
         "shadow": shadow_mode,
         "outline": outline_mode,
-        "cell_size": [cell_w, cell_h],
+        "cell_size": [out_cell_w, out_cell_h],
         "cell_padding": pad,
         "stride": [stride_x, stride_y],
-        "anchor_px": [int(cx_px), int(cy_px)],
+        "anchor_px": [int(out_cx), int(out_cy)],
         "sheet_size": [sheet_w, sheet_h],
         "cols": n_cols,
         "rows": n_rows,
@@ -894,6 +1200,12 @@ def export_vsvox_spritesheet(
         "loop_seam_audit": loop_seam_audit,
         "ground_speed": ground_speed_map,
     }
+    if use_hd_2x:
+        sheet_meta["hd_subpixel_2x"] = True
+        sheet_meta["subpixel_memo_stats"] = {
+            "hits": int(memo_hits),
+            "misses": int(memo_misses),
+        }
     if ase_events:
         sheet_meta["events"] = ase_events
 
@@ -907,7 +1219,7 @@ def export_vsvox_spritesheet(
                 "image": sheet_filename,
                 "format": "RGBA8888",
                 "size": {"w": int(sheet_w), "h": int(sheet_h)},
-                "scale": "1",
+                "scale": "2" if use_hd_2x else "1",
                 "frameTags": ase_frame_tags,
                 "events": ase_events,
                 "ground_speed": ground_speed_map,
@@ -937,6 +1249,7 @@ def export_vsvox_to_path_a(
     include_runtime: bool = False,
     dedup_slices: bool = True,
     scale2x_sizes: list[float] | None = None,
+    hd_subpixel_2x: bool = False,
 ) -> dict[str, Any]:
     """Export an articulated `.vsvox` asset to unflattened Path A slice atlases + `metadata.json`.
 
@@ -1195,11 +1508,15 @@ def export_vsvox_to_path_a(
         if 0 <= int(sd.get("socket_idx", -1)) < len(sock_ids)
     ]
 
-    # Optional crisp Scale2x (EPX) multi-size sibling bundles
-    if scale2x_sizes:
+    # Optional crisp Scale2x (EPX) / Sub-Pixel 4-Pass 2x HD multi-size sibling bundles
+    eff_scale2x_sizes: list[float] = [float(s) for s in (scale2x_sizes or [])]
+    if hd_subpixel_2x and not any(abs(s - 2.0) < 1e-4 for s in eff_scale2x_sizes):
+        eff_scale2x_sizes.append(2.0)
+
+    if eff_scale2x_sizes:
         size_variants: list[dict[str, Any]] = []
         seen_tags: set[str] = set()
-        for raw_sv in scale2x_sizes:
+        for raw_sv in eff_scale2x_sizes:
             sv = float(raw_sv)
             if sv <= 0.05:
                 continue
@@ -1207,19 +1524,33 @@ def export_vsvox_to_path_a(
             if tag in seen_tags:
                 continue
             seen_tags.add(tag)
+            is_hd_variant = bool(hd_subpixel_2x and abs(sv - 2.0) < 1e-4)
             var_rel = f"sizes/{aid}@{tag}"
             var_dir = out_path / "sizes" / f"{aid}@{tag}"
             var_dir.mkdir(parents=True, exist_ok=True)
 
             scaled_parts: list[BakedPart] = []
+            hd_hits = 0
+            hd_misses = 0
             for bp in baked_parts:
                 old_d, old_w = int(bp.color.shape[1]), int(bp.color.shape[2])
-                sc_col, sc_extras = scale2x_guided_volume(
-                    bp.color,
-                    [bp.normal, bp.emissive, bp.team_mask],
-                    scale=sv,
-                )
-                sc_norm, sc_em, sc_tm = sc_extras[0], sc_extras[1], sc_extras[2]
+                if is_hd_variant:
+                    sc_col, sc_norm, sc_extras, hd_stats = subpixel_hd_2x_volume(
+                        bp.color,
+                        bp.normal,
+                        [bp.emissive, bp.team_mask],
+                        slices_per_frame=bp.slices_per_frame,
+                    )
+                    sc_em, sc_tm = sc_extras[0], sc_extras[1]
+                    hd_hits += int(hd_stats.get("cache_hits", 0))
+                    hd_misses += int(hd_stats.get("cache_misses", 0))
+                else:
+                    sc_col, sc_extras = scale2x_guided_volume(
+                        bp.color,
+                        [bp.normal, bp.emissive, bp.team_mask],
+                        scale=sv,
+                    )
+                    sc_norm, sc_em, sc_tm = sc_extras[0], sc_extras[1], sc_extras[2]
                 new_d, new_w = int(sc_col.shape[1]), int(sc_col.shape[2])
                 sx = float(new_w) / float(max(1, old_w))
                 sy = float(new_d) / float(max(1, old_d))
@@ -1300,6 +1631,15 @@ def export_vsvox_to_path_a(
             )
             sc_meta["canonical_dz"] = round(can_dz, 6)
             sc_meta["scale2x_factor"] = round(sv, 4)
+            if is_hd_variant:
+                sc_meta["hd_subpixel_2x"] = True
+                sc_meta["bake_mode"] = "subpixel_4pass_2x"
+                sc_meta["subpixel_memo_stats"] = {
+                    "cache_hits": int(hd_hits),
+                    "cache_misses": int(hd_misses),
+                    "palette_locked": True,
+                    "bake_mode": "subpixel_4pass_2x",
+                }
             for pm in sc_meta.get("parts") or []:
                 pid = str(pm.get("id", ""))
                 if pid in attach_z_phys_by_id:

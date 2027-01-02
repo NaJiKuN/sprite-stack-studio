@@ -1,7 +1,12 @@
-"""GPU-safe Sprite-Stack Atlas Packer, VRAM Estimator, and Asset Bundle Exporter."""
+"""GPU-safe Sprite-Stack Atlas Packer, VRAM Estimator, and Asset Bundle Exporter.
+
+Clean-Room MIT Attribution: 4-pass sub-pixel 2x baking concept inspired by
+`sp00nznet/tiberiansun-recomp` (MIT, `hdvox`); pure NumPy clean-room implementation.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -132,6 +137,367 @@ def scale2x_volume_rgba(vol_rgba: np.ndarray, scale: float = 2.0) -> np.ndarray:
     """Convenience wrapper applying pure-NumPy `Scale2x` to a single `(N, H, W, 4)` RGBA volume."""
     out_c, _ = scale2x_guided_volume(vol_rgba, None, scale=scale)
     return out_c
+
+
+# Symmetric quarter-pixel 4-pass sub-pixel offset tables (exact 0.5 px inter-pass spacing, 0.000 anchor drift).
+SUBPIXEL_4PASS_DDA_OFFSETS: tuple[tuple[float, float], ...] = (
+    (0.25, 0.25),
+    (-0.25, 0.25),
+    (0.25, -0.25),
+    (-0.25, -0.25),
+)
+SUBPIXEL_4PASS_SLICE_OFFSETS: tuple[tuple[float, float], ...] = (
+    (-0.25, -0.25),
+    (0.25, -0.25),
+    (-0.25, 0.25),
+    (0.25, 0.25),
+)
+
+
+def _decode_slice_normal_xy(norm_rgba: np.ndarray) -> np.ndarray:
+    """Decode OpenGL-encoded `(H, W, 4)` uint8 slice normals to float32 XY in `[-1, 1]`."""
+    n = np.asarray(norm_rgba[..., :2], dtype=np.float32) * np.float32(2.0 / 255.0) - np.float32(1.0)
+    occ = norm_rgba[..., 3] >= 128
+    return np.where(occ[..., None], n, np.float32(0.0))
+
+
+def _close_2x_pinholes_locked(
+    c2: np.ndarray,
+    n2: np.ndarray,
+    comps2: list[np.ndarray],
+) -> None:
+    """Close strictly `n4 == 4` interior pinholes on a 2x slice in-place, tuple-locked across all maps."""
+    h2, w2 = c2.shape[:2]
+    if h2 < 3 or w2 < 3:
+        return
+    occ = c2[..., 3] >= 128
+    p = np.pad(occ, 1, mode="constant", constant_values=False)
+    holes = (~occ) & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+    if not holes.any():
+        return
+    hy, hx = np.nonzero(holes)
+    n_up = c2[hy - 1, hx]
+    n_dn = c2[hy + 1, hx]
+    n_lf = c2[hy, hx - 1]
+    n_rt = c2[hy, hx + 1]
+    # Deterministic, 180°-symmetric cardinal source index (0=up, 1=dn, 2=lf, 3=rt)
+    eq_dl = np.all(n_dn == n_lf, axis=-1)
+    eq_dr = np.all(n_dn == n_rt, axis=-1)
+    eq_lr = np.all(n_lf == n_rt, axis=-1)
+    eq_ud = np.all(n_up == n_dn, axis=-1)
+    eq_ul = np.all(n_up == n_lf, axis=-1)
+    eq_ur = np.all(n_up == n_rt, axis=-1)
+    up_match = eq_ud | eq_ul | eq_ur
+    src_y = hy - 1
+    src_x = hx.copy()
+    use_dn = (eq_dl | eq_dr) & (~up_match)
+    use_lf = eq_lr & (~use_dn) & (~up_match)
+    src_y = np.where(use_dn, hy + 1, src_y)
+    src_x = np.where(use_dn, hx, src_x)
+    src_y = np.where(use_lf, hy, src_y)
+    src_x = np.where(use_lf, hx - 1, src_x)
+    c2[hy, hx] = c2[src_y, src_x]
+    n2[hy, hx] = n2[src_y, src_x]
+    for ev in comps2:
+        ev[hy, hx] = ev[src_y, src_x]
+
+
+def _subpixel_hd_2x_slice_route(
+    c_prev: np.ndarray,
+    c_cur: np.ndarray,
+    c_next: np.ndarray,
+    n_cur: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute symmetric 3D-normal + `z±1`-guided EPX+ source-routing indices `(r0, r1, r2, r3)`.
+
+    Source codes: `0 = P (center)`, `1 = A (up)`, `2 = B (right)`, `3 = C (left)`, `4 = D (down)`.
+    Strictly preserves all occupied source pixels (0% wall erosion) and stays 180°-equivariant.
+    """
+    h, w = c_cur.shape[:2]
+    p_c = np.pad(c_cur, ((1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0)
+    P = c_cur
+    A = p_c[:-2, 1:-1, :]
+    B = p_c[1:-1, 2:, :]
+    C = p_c[1:-1, :-2, :]
+    D = p_c[2:, 1:-1, :]
+
+    # Initialize from exact symmetric Scale2x (EPX) routing masks
+    m0, m1, m2, m3 = _scale2x_masks_batch(c_cur[None, ...])
+    r = [
+        np.where(m0[0], np.uint8(1), np.uint8(0)),
+        np.where(m1[0], np.uint8(2), np.uint8(0)),
+        np.where(m2[0], np.uint8(3), np.uint8(0)),
+        np.where(m3[0], np.uint8(4), np.uint8(0)),
+    ]
+
+    p_occ = P[..., 3] >= 128
+    a_occ = A[..., 3] >= 128
+    b_occ = B[..., 3] >= 128
+    c_occ = C[..., 3] >= 128
+    d_occ = D[..., 3] >= 128
+
+    z_supp = (c_prev[..., 3] >= 128) | (c_next[..., 3] >= 128)
+
+    n_xy = _decode_slice_normal_xy(n_cur)
+    p_n = np.pad(n_xy, ((1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0.0)
+    cand_c = (P, A, B, C, D)
+    cand_occ = (p_occ, a_occ, b_occ, c_occ, d_occ)
+    cand_n = (n_xy, p_n[:-2, 1:-1, :], p_n[1:-1, 2:, :], p_n[1:-1, :-2, :], p_n[2:, 1:-1, :])
+
+    # (sub_idx, v_code, h_code, v_opp_code, h_opp_code) matching SUBPIXEL_4PASS_SLICE_OFFSETS
+    quads = (
+        (0, 1, 3, 4, 2),  # TL (-0.25, -0.25): V=A, H=C
+        (1, 1, 2, 4, 3),  # TR (+0.25, -0.25): V=A, H=B
+        (2, 4, 3, 1, 2),  # BL (-0.25, +0.25): V=D, H=C
+        (3, 4, 2, 1, 3),  # BR (+0.25, +0.25): V=D, H=B
+    )
+
+    for s_idx, v_code, h_code, vo_code, ho_code in quads:
+        ox, oy = SUBPIXEL_4PASS_SLICE_OFFSETS[s_idx]
+        V = cand_c[v_code]
+        H = cand_c[h_code]
+        VO = cand_c[vo_code]
+        HO = cand_c[ho_code]
+        vh_occ = cand_occ[v_code] & cand_occ[h_code]
+        vh_eq = np.all(V == H, axis=-1)
+        not_flat = (~np.all(VO == V, axis=-1)) | (~np.all(HO == H, axis=-1))
+        n_vh = (cand_n[v_code] + cand_n[h_code]) * np.float32(0.5)
+        dot_vh = n_vh[..., 0] * np.float32(ox) + n_vh[..., 1] * np.float32(oy)
+
+        # Refine empty-corner concave 2:1 / 4:1 slopes & multi-color slope junctions without eroding walls
+        unassigned = r[s_idx] == 0
+        fill_empty = unassigned & (~p_occ) & vh_occ & vh_eq & (z_supp | (dot_vh > np.float32(0.02)))
+        refine_solid = (
+            unassigned
+            & p_occ
+            & vh_occ
+            & vh_eq
+            & (~np.all(P == V, axis=-1))
+            & not_flat
+            & (dot_vh > np.float32(0.08))
+            & z_supp
+        )
+        take = fill_empty | refine_solid
+        if take.any():
+            r[s_idx] = np.where(take, np.uint8(v_code), r[s_idx])
+
+    # Strictly n4 == 4 interior pinhole closing on input 1x slice
+    pinhole = (~p_occ) & a_occ & b_occ & c_occ & d_occ
+    if pinhole.any():
+        for s_idx, v_code, h_code, vo_code, ho_code in quads:
+            ox, oy = SUBPIXEL_4PASS_SLICE_OFFSETS[s_idx]
+            V = cand_c[v_code]
+            H = cand_c[h_code]
+            VO = cand_c[vo_code]
+            HO = cand_c[ho_code]
+            dot_v = cand_n[v_code][..., 0] * np.float32(ox) + cand_n[v_code][..., 1] * np.float32(oy)
+            dot_h = cand_n[h_code][..., 0] * np.float32(ox) + cand_n[h_code][..., 1] * np.float32(oy)
+            pick_h = (~np.all(V == H, axis=-1)) & (
+                (np.all(H == HO, axis=-1) & (~np.all(V == VO, axis=-1)))
+                | ((~np.all(V == VO, axis=-1)) & (dot_h > dot_v))
+            )
+            p_src = np.where(pick_h, np.uint8(h_code), np.uint8(v_code))
+            r[s_idx] = np.where(pinhole, p_src, r[s_idx])
+
+    # Enforce strict zero-erosion invariant: occupied P must never route to an empty neighbor
+    for s_idx in range(4):
+        rs = r[s_idx]
+        for code in (1, 2, 3, 4):
+            bad = p_occ & (rs == code) & (~cand_occ[code])
+            if bad.any():
+                rs = np.where(bad, np.uint8(0), rs)
+        r[s_idx] = rs
+
+    return r[0], r[1], r[2], r[3]
+
+
+def _apply_route_2x_slice(
+    sl_rgba: np.ndarray,
+    route: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> np.ndarray:
+    """Apply `(r0, r1, r2, r3)` routing indices (`0..4`) to a single `(H, W, 4)` uint8 slice."""
+    h, w, ch = sl_rgba.shape
+    pad = np.pad(sl_rgba, ((1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0)
+    stack = np.stack(
+        (sl_rgba, pad[:-2, 1:-1, :], pad[1:-1, 2:, :], pad[1:-1, :-2, :], pad[2:, 1:-1, :]),
+        axis=0,
+    )
+    yi = np.arange(h, dtype=np.intp)[:, None]
+    xi = np.arange(w, dtype=np.intp)[None, :]
+    out = np.empty((h * 2, w * 2, ch), dtype=np.uint8)
+    out[0::2, 0::2, :] = stack[route[0], yi, xi]
+    out[0::2, 1::2, :] = stack[route[1], yi, xi]
+    out[1::2, 0::2, :] = stack[route[2], yi, xi]
+    out[1::2, 1::2, :] = stack[route[3], yi, xi]
+    return out
+
+
+def subpixel_hd_2x_volume(
+    color_vol: np.ndarray,
+    normal_vol: np.ndarray,
+    companion_vols: list[np.ndarray] | None = None,
+    *,
+    slices_per_frame: int | None = None,
+    cache: dict[bytes, tuple[np.ndarray, np.ndarray, list[np.ndarray]]] | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], dict[str, Any]]:
+    """Upscale `(N, H, W, 4)` color + normal + companion volumes 2x via symmetric 3D-normal + `z±1`-guided EPX+.
+
+    - Exact shared source-voxel routing across color, normal, and companion volumes (100% palette- & tuple-locked).
+    - Clamps `(z-1, z+1)` stencil strictly inside each `[f * spf, (f + 1) * spf)` animation frame block.
+    - Content-hash memoization (`blake2b`) over per-slice `(z-1, z, z+1)` color/normal bytes + companion bytes.
+    """
+    c_arr = np.asarray(color_vol, dtype=np.uint8)
+    n_arr = np.asarray(normal_vol, dtype=np.uint8)
+    if c_arr.ndim != 4 or c_arr.shape[3] != 4:
+        raise ValueError(f"Expected (N, H, W, 4) color_vol, got {c_arr.shape}")
+    if n_arr.shape != c_arr.shape:
+        raise ValueError(f"normal_vol shape {n_arr.shape} must match color_vol shape {c_arr.shape}")
+
+    comps = [np.asarray(v, dtype=np.uint8) for v in (companion_vols or [])]
+    for ci, cv in enumerate(comps):
+        if cv.shape != c_arr.shape:
+            raise ValueError(f"companion_vols[{ci}] shape {cv.shape} must match color_vol shape {c_arr.shape}")
+
+    num_z, h, w, _ = c_arr.shape
+    spf = int(slices_per_frame) if (slices_per_frame is not None and int(slices_per_frame) > 0) else max(1, num_z)
+
+    out_c = np.empty((num_z, h * 2, w * 2, 4), dtype=np.uint8)
+    out_n = np.empty((num_z, h * 2, w * 2, 4), dtype=np.uint8)
+    out_comps = [np.empty((num_z, h * 2, w * 2, 4), dtype=np.uint8) for _ in comps]
+    zeros_sl = np.zeros((h, w, 4), dtype=np.uint8)
+
+    memo: dict[bytes, tuple[np.ndarray, np.ndarray, list[np.ndarray]]] = cache if cache is not None else {}
+    hits = 0
+    misses = 0
+
+    for z in range(num_z):
+        f_start = (z // spf) * spf
+        f_end = min(num_z, f_start + spf)
+        c_prev = c_arr[z - 1] if z > f_start else zeros_sl
+        c_cur = c_arr[z]
+        c_next = c_arr[z + 1] if (z + 1) < f_end else zeros_sl
+        n_prev = n_arr[z - 1] if z > f_start else zeros_sl
+        n_cur = n_arr[z]
+        n_next = n_arr[z + 1] if (z + 1) < f_end else zeros_sl
+        cc_cur = [cv[z] for cv in comps]
+
+        hasher = hashlib.blake2b(digest_size=16)
+        hasher.update(c_prev.tobytes())
+        hasher.update(c_cur.tobytes())
+        hasher.update(c_next.tobytes())
+        hasher.update(n_prev.tobytes())
+        hasher.update(n_cur.tobytes())
+        hasher.update(n_next.tobytes())
+        for cc in cc_cur:
+            hasher.update(cc.tobytes())
+        key = hasher.digest()
+
+        cached = memo.get(key)
+        if cached is not None:
+            hits += 1
+            c2, n2, cs2 = cached
+        else:
+            misses += 1
+            route = _subpixel_hd_2x_slice_route(c_prev, c_cur, c_next, n_cur)
+            c2 = _apply_route_2x_slice(c_cur, route)
+            n2 = _apply_route_2x_slice(n_cur, route)
+            cs2 = [_apply_route_2x_slice(cc, route) for cc in cc_cur]
+            _close_2x_pinholes_locked(c2, n2, cs2)
+            memo[key] = (c2, n2, cs2)
+
+        out_c[z] = c2
+        out_n[z] = n2
+        for ci, c_sl in enumerate(cs2):
+            out_comps[ci][z] = c_sl
+
+    stats: dict[str, Any] = {
+        "cache_hits": int(hits),
+        "cache_misses": int(misses),
+        "palette_locked": True,
+        "bake_mode": "subpixel_4pass_2x",
+    }
+    return out_c, out_n, out_comps, stats
+
+
+def measure_hd_edge_quality(
+    img_2x_rgba: np.ndarray,
+    ref_palette_rgb: Any = None,
+    *,
+    ignore_rgb: tuple[tuple[int, int, int], ...] = ((11, 14, 20),),
+) -> dict[str, Any]:
+    """Measure edge continuity, subpixel shimmer, strictly `n4 == 4` pinholes, and off-palette pixels.
+
+    Evaluates palette compliance strictly on opaque foreground body pixels (`alpha == 255`, excluding `ignore_rgb`).
+    """
+    arr = np.asarray(img_2x_rgba, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 4:
+        raise ValueError(f"Expected (H, W, 4) RGBA image, got {arr.shape}")
+
+    opaque = arr[..., 3] == 255
+    ignored = np.zeros(arr.shape[:2], dtype=bool)
+    for ir, ig, ib in (ignore_rgb or ()):
+        ignored |= (arr[..., 0] == ir) & (arr[..., 1] == ig) & (arr[..., 2] == ib)
+    body = opaque & (~ignored)
+
+    # Strictly n4 == 4 interior pinholes inside opaque pixels
+    p_op = np.pad(opaque, 1, mode="constant", constant_values=False)
+    n4_op = (
+        p_op[:-2, 1:-1].astype(np.uint8)
+        + p_op[2:, 1:-1].astype(np.uint8)
+        + p_op[1:-1, :-2].astype(np.uint8)
+        + p_op[1:-1, 2:].astype(np.uint8)
+    )
+    pinhole_count = int(((~opaque) & (n4_op == 4)).sum())
+
+    # Edge continuity & shimmer on opaque silhouette boundary
+    perim = opaque & (n4_op < 4)
+    n_perim = int(perim.sum())
+    if n_perim > 0:
+        p_per = np.pad(perim, 1, mode="constant", constant_values=False)
+        n8_per = (
+            p_per[:-2, :-2].astype(np.uint8)
+            + p_per[:-2, 1:-1].astype(np.uint8)
+            + p_per[:-2, 2:].astype(np.uint8)
+            + p_per[1:-1, :-2].astype(np.uint8)
+            + p_per[1:-1, 2:].astype(np.uint8)
+            + p_per[2:, :-2].astype(np.uint8)
+            + p_per[2:, 1:-1].astype(np.uint8)
+            + p_per[2:, 2:].astype(np.uint8)
+        )
+        edge_continuity = float((perim & (n8_per >= 2)).sum()) / float(n_perim)
+        subpixel_shimmer = float((perim & (n4_op <= 1)).sum()) / float(n_perim)
+    else:
+        edge_continuity = 1.0
+        subpixel_shimmer = 0.0
+
+    off_palette_pixels = 0
+    if ref_palette_rgb is not None and body.any():
+        pal_keys: set[int] = set()
+        for entry in ref_palette_rgb:
+            if isinstance(entry, str):
+                h_str = entry.strip().lstrip("#")
+                if len(h_str) == 3:
+                    h_str = "".join(ch * 2 for ch in h_str)
+                if len(h_str) == 6:
+                    pal_keys.add(int(h_str, 16))
+            else:
+                r, g, b = int(entry[0]), int(entry[1]), int(entry[2])
+                pal_keys.add((r << 16) | (g << 8) | b)
+        rgb_body = arr[body, :3].astype(np.uint32)
+        packed = (rgb_body[:, 0] << 16) | (rgb_body[:, 1] << 8) | rgb_body[:, 2]
+        pal_arr = np.fromiter(pal_keys, dtype=np.uint32, count=len(pal_keys))
+        if pal_arr.size > 0:
+            off_palette_pixels = int((~np.isin(packed, pal_arr)).sum())
+        else:
+            off_palette_pixels = int(packed.size)
+
+    return {
+        "edge_continuity": round(edge_continuity, 6),
+        "subpixel_shimmer": round(subpixel_shimmer, 6),
+        "pinhole_count": pinhole_count,
+        "off_palette_pixels": off_palette_pixels,
+        "foreground_pixels": int(body.sum()),
+    }
 
 
 def _part_frame_layout(part: BakedPart) -> tuple[int, int]:
@@ -752,6 +1118,7 @@ def export_asset_bundle(
             "sprite_stack.gdshader",
             "sprite_stack_fast.gdshader",
             "voxel_terrain_canvas2d.gdshader",
+            "pixel_presenter_2d.gdshader",
             "README_GODOT4.md",
         )
         if godot_src_dir.is_dir() and (godot_src_dir / "SpriteStack2D.gd").is_file():

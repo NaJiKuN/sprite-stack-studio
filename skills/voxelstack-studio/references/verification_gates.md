@@ -26,12 +26,12 @@ Pass expectations:
 - `validate-map`: exit `0`, JSON `"ok": true`.
 - `sim-probe`: exit `0`, JSON `"ok": true`, deterministic `lockstep_hash` across repeated runs with identical seed/ticks.
 
-## 2. Godot Vertical Slice Gates (`G1-G35`)
+## 2. Godot Vertical Slice Gates (`G1-G36`)
 
 Orchestrator: `adapters/godot/vertical_slice/tests/verify_vertical_slice.gd`
 
 ```bash
-# Headless (fast CPU/logic/contract check, all gates G1-G35)
+# Headless (fast CPU/logic/contract check, all gates G1-G36)
 env GODOT_SILENCE_ROOT_WARNING=1 godot --headless --quit --path adapters/godot --script res://vertical_slice/tests/verify_vertical_slice.gd
 
 # Headless targeted gate filter (comma-separated tags supported)
@@ -65,6 +65,7 @@ Registered `--gate=` tags in `verify_vertical_slice.gd`:
 | `verify_g33_v167.gd` | `G33`, `G33-V167`, `G33-VFX` (`G33-CPU-V167`: `SpriteStackVfx2D` 6 presets/`16-bit _mul32` golden vectors/`144`-stop Oklab lock/`degraded`/5-stage envelope/NaN safety, `hit_flash` + `hitstop` + `step_fx_and_hit_state()` + `_compute_pose_sig()` `0.004 -> 0.0`, `decal_scorch` dry vs flooded negative control, integer `pixel_scale` `Game2DCameraRig` kick, `template_2d` `vsplaytest/1` JSON-primitive/`missing_path`/4-verdict precedence `fail > needs_review > pass` + `[K] VFX`; `G33-VK-V167`: `_fx_under_rid` `draw_index=100` vs `_fx_rid` + FoW suppression, dual-shader `fast`/`legacy` 2-frame `hit_flash` with `0 px` shadow/other-unit bleed & post-decay clear, `artillery_explosion` scorch/light/blast/`vram=249418`/`dc=1`/`Leaked RIDs=0`/`orphans_delta=0`, Frame-1 `Camera2D.offset` zero clear-color edge clip) |
 | `verify_g34_v168.gd` | `G34`, `G34-V168`, `G34-PIXELFX` (`G34-CPU-V168`: `25` `VFX_RAMPS` + integer half-up `fit_ramp()`/`extends` true-hue override, `6` core + `18` extended = `24` zero-collapse palette-locked presets, `BAYER4` + `6` ease curves + canonical `flip -> rotate -> yaw`/signed `arc`, anti-blink `loop: true` + pure-float64 `loop_noise` + `stop()` fade-out while animating, `act` superseding `game_feel`/hard-reject with `loop: true`/stable-sort/FoW guard, `stop_vfx_tree()` & `apply_test_state()` `"stop_vfx"`; `G34-VK-V168`: dual lazy behind-ink glow RIDs `_fx_glow_rid` `draw_index=-10` & `_fx_under_glow_rid` `draw_index=90` with instance `_fx_glow_mat`, zero `#0b0f14` ink washout/ground-glow bleed, pre-dither exterior `Bayer 4×4` + `MAX_BAYER_RECTS_PER_UNIT = 2048`, zero-lag `act_hit` hitstop freeze, `NEAREST` `CanvasTexture` `SpriteFrames`, `vram=249418`/`dc=1`/`Leaked RIDs=0`/`orphans_delta=0`) |
 | `verify_g35_v169.gd` | `G35`, `G35-V169`, `G35-SCENE-CRITIC` (`640×360` `2×2` proof board, `scene_contrast_de>=0.12`, dusk `>=0.04`, `vfx_diff_px>40`, `vsplaytest/1`, `vram=249418`, `dc=1`, `Leaked RIDs=0`, `orphans_delta=0`) |
+| `verify_g36_v170.gd` | `G36`, `G36-V170`, `G36-TACTILE` (`pixel_presenter_2d.gdshader` 4 modes + `< 1e-4 px` inverse across 5 viewports, `u_searchlights[4]` + `query_searchlight_reveal()`, FoW-safe `WAVE_SONIC`/`WAVE_LASER`, chroma-preserving `vpl_light_steps`, `clip_z_offset` + `SubterraneanBurrow2D`/`JumpjetBody2D`/`LocomotionOverrideStack2D`, `RtsSyncForensics.gd` hex-safe 7-part partition & `conformance_v170.json` liveness, `vram=249418`, `dc=1`, `Leaked RIDs=0`, `orphans_delta=0`) |
 
 Pass expectations: `0` failures, `Leaked RIDs: 0`, `orphans_delta=0`, `CombatDC <= 18`, `9/9 DC <= 4`, `lockstep_hash = 3592460399058673855` (for RTS baseline), and `vram=249418 <= 262144` / `dc=1` on `G29` `129x129` terrain.
 
@@ -118,7 +119,7 @@ for f in frontend/*.js frontend/modules/*.js runtime/*.js; do node --check "$f" 
 
 ## 6. `v1.6.2` Negative-Control Gates (`G1–G5`), Blender Bridge & Claude Code Marketplace
 
-Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G35` tags above):
+Dedicated `v1.6.2` regression suites (keep distinct from Godot vertical-slice `G1–G36` tags above):
 
 ```bash
 python3 -W error::ResourceWarning -m unittest tests/test_v162_gates_and_diff.py tests/test_v162_blender_bridge.py tests/test_v161_skills_and_npm.py -v
@@ -142,3 +143,8 @@ Claude Code Marketplace install & manifest check:
 ```
 
 Verify `.claude-plugin/plugin.json` declares `"skills": "./skills/"`, `.claude-plugin/marketplace.json` points `"source": "./"` without duplicating `"skills"`, and both match `VERSION`. `npm pack --dry-run --json` remains exactly `21` files (no `.claude-plugin/` leak).
+
+## 7. `v1.7.0` Conformance Manifest & Mutation-Proven Gate Audit
+
+- **Manifest:** `adapters/godot/vertical_slice/conformance_v170.json` (`"schema": "vsconformance/1"`, `"version": "1.7.0"`, `"license": "MIT"`) defines shared thresholds for `static_frame_liveness` (`min_changed_pixel_ratio: 0.002`, `min_luma_delta_u8: 4`), `subpixel_2x` (`max_off_palette_pixels: 0`, `max_pinholes: 0`, `min_iou_vs_gt_2x: 0.995`, `max_turret_orbit_px: 0.01`), `presenter` (`max_coord_inverse_err_px: 1e-4`), and `mutation_kill_rate_min: 1.0` (`required_mutations: 10`).
+- **Audit CLI (Studio Repo Only):** `python3 scripts/mutation_gate_audit.py --json` runs unmutated positive controls and `M01..M10` mutations inside a temporary directory (`0 B` repo writes) across Python, Node ESM, and headless Godot.

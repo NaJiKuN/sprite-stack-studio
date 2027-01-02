@@ -98,6 +98,13 @@ Pure-`int64` navigation, LOS, shadowcasting FOW, blast diffraction (`Q10-CBO`), 
 - **Journal API:** `make_command(tick, faction, cmd_type, args)`, `record(cmd)`, `get_commands_for_tick(tick)`, `encode_journal(final_tick, final_hash)`, `decode_journal(bytes)`, `save_journal_file(path, ...)`, `load_journal_file(path)`.
 - **Snapshot API:** `encode_snapshot(sim, terrain_opt)`, `validate_snapshot_bytes(bytes)`, `decode_snapshot(sim, bytes, terrain_opt)`, `save_snapshot_file(path, sim, terrain_opt)`, `load_snapshot_file(path, sim, terrain_opt)`.
 
+## External Lockstep Forensics (`v1.7.0`, Studio Repo Only)
+
+Non-invasive diagnostic helpers keeping `0 B` diff on `rts_template/*` and preserving `3592460399058673855`:
+
+- **`adapters/godot/vertical_slice/RtsSyncForensics.gd`:** exact 7-part partition of `compute_sim_lockstep_hash()` (`units`, `projectiles`, `build_queues`, `resources`, `craters`, `flow_meta`, `rng`) with lossless 16-char lowercase hex encoding for 62/64-bit hashes/masks, decimal-string encoding for signed `*_i64` fields, chronological ring unwrap (`SyncHistoryRing`, default `capacity = 256`, `capture_details = false`), and fail-closed `no_overlapping_ticks` / `truncated_before_divergence` diagnostics.
+- **`scripts/lockstep_forensics.py`:** stdlib-only CLI and library mirroring `RtsSyncForensics.diff_traces()` over exported JSON traces (exit `0` identical / exit `2` diverged with structured JSON autopsy).
+
 ## `RtsSkirmishAI.gd` & `RtsMatchLobby.gd`
 
 - **`RtsSkirmishAI.gd`:** Deterministic pure-integer autopilot (`EVAL_INTERVAL_TICKS = 30`, `Q10 = 1024`). `enum Phase`: `PHASE_ECONOMY = 0`, `PHASE_BUILD_ARMY = 1`, `PHASE_ATTACK_WAVE = 2`, `PHASE_DEFEND_BASE = 3`. Methods: `reset(faction_id)`, `export_state()`, `import_state(st)`, `evaluate_tick(sim)`.

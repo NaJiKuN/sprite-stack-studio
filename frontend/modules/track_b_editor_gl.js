@@ -12,7 +12,7 @@
  *   - Dynamic canvasToWorldPos (clamp(ceil(z_span / eff_step_z), 8, 511))
  */
 
-import { compileVfxTree } from "../../runtime/sprite_stack_runtime.js?v=284";
+import { compileVfxTree } from "../../runtime/sprite_stack_runtime.js?v=285";
 
 export const Q10_SCALE = 1024;
 export const NO_WATER_Z = -900.0;

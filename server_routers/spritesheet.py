@@ -36,6 +36,7 @@ router = APIRouter(prefix="/api/v2", tags=["export-v2"])
 
 _VSVOX_DECODE_EXCS = (ValueError, EOFError, KeyError, struct.error, zlib.error)
 _ALLOWED_SHADOW_MODES = frozenset({"projected", "oval", "none"})
+_ALLOWED_PRESENTER_MODES = frozenset({"nearest", "sharp_bilinear", "integer", "crt_subtle"})
 _ALLOWED_TILESET_MODES = frozenset(engine_tileset.SUPPORTED_MODES)
 _ALLOWED_TILESET_MAPS = frozenset({"normal", "depth", "ao"})
 _SAFE_TILESET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -163,6 +164,12 @@ async def api_v2_export_spritesheet(request: Request) -> dict[str, Any]:
             )
         outline = parse_int_field(fields.get("outline"), "outline", 1, min_val=0, max_val=2)
         godot_res_dir = str(fields.get("godot_res_dir", ""))
+        hd_subpixel_2x = parse_bool_field(fields.get("hd_subpixel_2x"), default=False)
+        if hd_subpixel_2x and src.suffix.lower() == ".json":
+            raise HTTPException(
+                status_code=400,
+                detail="Field 'hd_subpixel_2x' is only supported for .vsvox inputs, not vsvfx/1 JSON specs",
+            )
 
         raw_maps = fields.get("maps", "")
         if isinstance(raw_maps, list):
@@ -181,6 +188,7 @@ async def api_v2_export_spritesheet(request: Request) -> dict[str, Any]:
                 maps=maps_list,
                 godot_res_dir=godot_res_dir,
                 asset_id=aid,
+                hd_subpixel_2x=hd_subpixel_2x,
             )
         except _VSVOX_DECODE_EXCS as exc:
             raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
@@ -214,6 +222,7 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
         assert scale is not None
         include_godot = parse_bool_field(fields.get("include_godot_adapter"), default=False)
         dedup_slices = parse_bool_field(fields.get("dedup_slices"), default=True)
+        hd_subpixel_2x = parse_bool_field(fields.get("hd_subpixel_2x"), default=False)
 
         raw_s2x = fields.get("scale2x_sizes")
         scale2x_list: list[float] | None = None
@@ -247,6 +256,7 @@ async def api_v2_export_path_a(request: Request) -> dict[str, Any]:
                 include_runtime=False,
                 dedup_slices=dedup_slices,
                 scale2x_sizes=scale2x_list,
+                hd_subpixel_2x=hd_subpixel_2x,
             )
         except _VSVOX_DECODE_EXCS as exc:
             raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc
@@ -341,6 +351,18 @@ async def api_v2_export_single_html(request: Request) -> dict[str, Any]:
         mode = str(fields.get("mode", "webgl2") or "webgl2").strip().lower()
         if mode not in ("webgl2", "canvas2d"):
             raise HTTPException(status_code=400, detail=f"Invalid mode '{mode}'. Expected 'webgl2' or 'canvas2d'.")
+        raw_presenter = fields.get("presenter")
+        if raw_presenter is None:
+            presenter = "nearest"
+        elif not isinstance(raw_presenter, str):
+            raise HTTPException(status_code=400, detail="Field 'presenter' must be a string")
+        else:
+            presenter = raw_presenter.strip().lower()
+            if presenter not in _ALLOWED_PRESENTER_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid presenter '{presenter}'. Expected one of: {sorted(_ALLOWED_PRESENTER_MODES)}",
+                )
         raw_steps = fields.get("steps")
         if raw_steps is None or (isinstance(raw_steps, str) and not raw_steps.strip()):
             raw_steps = fields.get("turntable_steps")
@@ -355,6 +377,7 @@ async def api_v2_export_single_html(request: Request) -> dict[str, Any]:
                 title=(str(title) if title else None),
                 mode=mode,
                 turntable_steps=turntable_steps,
+                presenter=presenter,
             )
         except _VSVOX_DECODE_EXCS as exc:
             raise HTTPException(status_code=400, detail=f"Invalid or corrupt .vsvox asset: {exc}") from exc

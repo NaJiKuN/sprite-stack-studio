@@ -29,7 +29,8 @@ Exported by `VoxelTerrainCanvas2D.export_scene_state_dict()` and `cli.py export-
     "shadow_strength": 0.56,
     "shading_bands": 5,
     "hue_shift_strength": 0.34,
-    "animate_water": true
+    "animate_water": true,
+    "vpl_light_steps": 0
   },
   "occlusion": {
     "enabled": true,
@@ -43,6 +44,22 @@ Exported by `VoxelTerrainCanvas2D.export_scene_state_dict()` and `cli.py export-
   ],
   "point_lights": [
     { "pos_vs": [12.0, -8.0, 8.0], "radius_vox": 48.0, "color": [1.0, 0.6, 0.2], "intensity": 1.8 }
+  ],
+  "searchlights": [
+    {
+      "id": "tower_0",
+      "origin_vox": [0.0, 0.0, 18.0],
+      "target_xy": [48.0, 12.0],
+      "cone_rad": 0.35,
+      "range_vox": 160.0,
+      "color": [1.0, 0.96, 0.78],
+      "intensity": 1.25,
+      "behavior_mode": 1,
+      "sweep_amp_rad": 0.45,
+      "sweep_speed": 1.1,
+      "orbit_radius_vox": 0.0,
+      "phase": 0.0
+    }
   ],
   "tactical": {
     "fow_enabled": true,
@@ -60,6 +77,8 @@ Exported by `VoxelTerrainCanvas2D.export_scene_state_dict()` and `cli.py export-
 - `craters` (max `64`): `xy` finite `[x, y]` in `[-8192..8192]`, `radius_vox` in `(0..512]`, `depth_vox` in `[0..256]`, `rim_vox` in `[0..64]`.
 - `units` (max `128`): `name` matches `^[A-Za-z0-9_-]{1,64}$`, `world_xy` finite `[x, y]` in `[-8192..8192]`, `unit_height_vox` finite number.
 - `point_lights` *(optional — **omitted** by `export_scene_state_dict()` when empty)*: max `16`, `pos_vs` `[x, y, z]` (`xy` in `[-8192..8192]`, `z` in `[-512..512]`), `radius_vox` in `(0..512]`, `color` RGB in `[0..1]`, `intensity` in `[0..4]`.
+- `lighting.vpl_light_steps` *(optional — **omitted** when `0`)*: `int` in `[0..32]` (`0` = disabled, `>= 2` enables chroma-preserving stepped lighting and bypasses `shading_bands` Bayer dither).
+- `searchlights` *(optional — **omitted** when empty)*: max `4`, validated identically by Godot `VoxelTerrainCanvas2D.gd`, Python `engine/tileset_exporter.py` (`validate_vst2d_searchlights()`), and `POST /api/v2/maps/export-canvas2d`. Keys: `id` (`^[A-Za-z0-9_-]{1,64}$`), `origin_vox` (`[x,y,z]`), `target_xy` (`[x,y]`), `cone_rad` (`[0.02..1.35]`), `range_vox` (`(0..512]`), `color` (`RGB` in `[0..1]`), `intensity` (`[0..4]`), `behavior_mode` (`0=static`, `1=sweep`, `2=circle`, `3=follow`), `sweep_amp_rad` (`[0..pi]`), `sweep_speed` (`[-16..16]`), `orbit_radius_vox`, `phase`.
 - `tactical` *(optional — **omitted** by `export_scene_state_dict()` when `fow_enabled == false` and `rings` is empty)*: `fow_enabled` (`bool`), `rings` (max `16`, `pos_xy` in `[-8192..8192]`, `radius_vox` in `(0..512]`, `width_vox` in `(0..32]`, `color` RGB or RGBA in `[0..1]`, `dashed` `bool`).
 - `map_path`: rejects null bytes, backslashes, and `..` traversal.
 

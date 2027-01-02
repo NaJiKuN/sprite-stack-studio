@@ -28,12 +28,12 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 
 | Subcommand | Positional | Verified Flags | Purpose |
 | :--- | :--- | :--- | :--- |
-| `export-spritesheet` | `vsvox_or_vfx` | `--out` / `-o` (req), `--dirs`, `--shadow` (`projected\|oval\|none`), `--outline` (`0\|1\|2`), `--maps`, `--godot-res-dir`, `--asset-id`, `--fps`, `--cell-size`, `--frames`, `--aseprite-json` / `--no-aseprite-json` | Export multi-direction `.vsvox` spritesheet + Godot 4 `SpriteFrames` `.tres` + Aseprite JSON, **or** transparent straight-alpha RGBA `vsvfx/1` VFX spritesheet (`64 px` default) + `_sheet.json` + `_aseprite.json` |
-| `export-path-a` | `vsvox_file` | `--out` / `-o` (req), `--scale`, `--scale2x-sizes`, `--asset-id`, `--no-dedup` | Export articulated `.vsvox` to unflattened Path A slice atlases + `metadata.json` |
+| `export-spritesheet` | `vsvox_or_vfx` | `--out` / `-o` (req), `--dirs`, `--shadow` (`projected\|oval\|none`), `--outline` (`0\|1\|2`), `--maps`, `--godot-res-dir`, `--asset-id`, `--fps`, `--cell-size`, `--frames`, `--aseprite-json` / `--no-aseprite-json`, `--hd-subpixel-2x` | Export multi-direction `.vsvox` spritesheet (+ optional symmetric 4-pass `2x` HD bake) + Godot 4 `SpriteFrames` `.tres` + Aseprite JSON, **or** transparent straight-alpha RGBA `vsvfx/1` VFX spritesheet (`64 px` default) + `_sheet.json` + `_aseprite.json` |
+| `export-path-a` | `vsvox_file` | `--out` / `-o` (req), `--scale`, `--scale2x-sizes`, `--asset-id`, `--no-dedup`, `--hd-subpixel-2x` | Export articulated `.vsvox` to unflattened Path A slice atlases + `metadata.json` (+ optional symmetric 4-pass `@2x` HD variant) |
 | `export-tileset` | *(none)* | `--biome` (req), `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--angles` (`1\|4`), `--maps`, `--seed`, `--godot-res-dir`, `--name` | Export voxel-baked 2D biome tileset + Godot 4.4 `TileSet` `.tres` + companion maps |
 | `export-map-2d` | `map_file` | `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--seed`, `--godot-res-dir` | Convert `vsmap/1` JSON into Godot 4.4 stacked `TileMapLayer` `.tscn` + tileset |
 | `export-terrain-2d` | `map_file` | `--out` / `-o` (req), `--yaw-deg`, `--pitch-deg`, `--pixel-scale`, `--state-json`, `--godot-res-dir`, `--scripts-res-dir`, `--no-bundle-scripts` | Export `vsmap/1` JSON into portable Godot 4.4 `VoxelTerrainCanvas2D` (Track B) bundle |
-| `export-single-html` | `vsvox_file` | `--out` / `-o` (req), `--title`, `--mode` (`webgl2\|canvas2d`), `--steps`, `--view-mode` (`final\|sprite_stack\|normals\|volume_ao\|wipe`) | Export `.vsvox` to zero-CORS self-contained HTML viewer (`window.VoxelViewer`) |
+| `export-single-html` | `vsvox_file` | `--out` / `-o` (req), `--title`, `--mode` (`webgl2\|canvas2d`), `--steps`, `--view-mode` (`final\|sprite_stack\|normals\|volume_ao\|wipe`), `--presenter` (`nearest\|sharp_bilinear\|integer\|crt_subtle`) | Export `.vsvox` to zero-CORS self-contained HTML viewer (`window.VoxelViewer`) with 4-mode `PixelPresenter2D` |
 
 ## 4. Maps, Rosters, Simulation, SDK & Docs
 
@@ -52,6 +52,8 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 | :--- | :--- | :--- |
 | `scripts/headless_scene_critic.py` | `--map`, `--vfx`, `--playtest-scenario`, `--mode` (`headless\|vulkan`), `--out` (req), `--timeout` | Godot 4.4.1 in-situ `640×360` `2×2` proof board (`1292×764 px`), `scene_contrast_de`, dusk PointLight check & `vsplaytest/1` report (Studio Repo Only) |
 | `scripts/voxelstack_mcp.py` | `--allow-dir` (repeatable) | Pure-stdlib OS-isolated `stdio JSON-RPC 2.0` MCP server exposing `8` tools; respects `VOXELSTACK_MCP_ALLOWED_DIRS` path jail (Studio Repo Only) |
+| `scripts/lockstep_forensics.py` | *(JSON trace diff CLI)* | Stdlib-only hex/decimal-string `int64` lockstep trace diff autopsy mirroring `RtsSyncForensics.diff_traces()`; fail-closed on non-overlapping ticks and ring truncation (Studio Repo Only) |
+| `scripts/mutation_gate_audit.py` | `--json` | Real cross-runtime mutation-proven gate audit (`M01..M10` against `conformance_v170.json` inside a temporary directory, zero repo writes; Studio Repo Only) |
 
 ## 5. Legacy Root Bake Mode (Not a Subcommand)
 

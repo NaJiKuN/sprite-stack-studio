@@ -14,6 +14,7 @@
  * - Offline Snapshot Exporter (`captureOfflineImpostorSnapshot`) using the exact GPU MRT baker shader.
  *
  * Pure math & state-machine exports run in Node.js without DOM for automated Gates V3/V4/V6/V7 tests.
+ * Clean-Room MIT presenter viewport & mouse inverse pattern inspired by sp00nznet/tiberiansun-recomp (MIT).
  */
 
 import {
@@ -84,6 +85,68 @@ export function resolveViewModeInt(mode) {
   if (s === "volume_ao" || s === "ao") return 3;
   if (s === "wipe" || s === "diagonal_wipe") return 4;
   return 0;
+}
+
+/**
+ * Resolve presenter mode string or integer to shader uniform int `0..3`.
+ * `0=nearest, 1=sharp_bilinear, 2=integer, 3=crt_subtle`
+ */
+export function resolvePresenterModeInt(mode) {
+  if (typeof mode === "number" && Number.isFinite(mode)) {
+    const n = Math.floor(mode + 0.5);
+    return n >= 0 && n <= 3 ? n : 0;
+  }
+  const s = String(mode ?? "nearest").trim().toLowerCase().replace(/-/g, "_");
+  if (s === "sharp_bilinear") return 1;
+  if (s === "integer") return 2;
+  if (s === "crt_subtle") return 3;
+  return 0;
+}
+
+/**
+ * Compute exact presentation rectangle using floor(x + 0.5) (matches GLSL/GDScript/Python).
+ */
+export function computePresentRect(srcW, srcH, dispW, dispH, mode = 0) {
+  const dw = Math.max(1, Number(dispW) || 1);
+  const dh = Math.max(1, Number(dispH) || 1);
+  const sw = Math.max(1, Number(srcW) || 1);
+  const sh = Math.max(1, Number(srcH) || 1);
+  const m = resolvePresenterModeInt(mode);
+  if (m === 0 || Number(srcW) <= 0 || Number(srcH) <= 0 || Number(dispW) <= 0 || Number(dispH) <= 0) {
+    return { x: 0, y: 0, w: dw, h: dh };
+  }
+  const fitS = Math.min(dw / sw, dh / sh);
+  let s = fitS;
+  if (m === 2) {
+    const sInt = Math.floor(fitS);
+    s = sInt >= 1 ? sInt : fitS;
+  }
+  const rectW = Math.max(1, Math.floor(sw * s + 0.5));
+  const rectH = Math.max(1, Math.floor(sh * s + 0.5));
+  const rectX = Math.floor((dw - rectW) * 0.5);
+  const rectY = Math.floor((dh - rectH) * 0.5);
+  return { x: rectX, y: rectY, w: rectW, h: rectH };
+}
+
+/**
+ * Exact linear inverse of computePresentRect.
+ * Returns `{ gameX, gameY, inBounds, rect }`.
+ */
+export function screenToGamePx(sx, sy, srcW, srcH, dispW, dispH, mode = 0) {
+  const dw = Math.max(1, Number(dispW) || 1);
+  const dh = Math.max(1, Number(dispH) || 1);
+  const sw = Math.max(1, Number(srcW) || 1);
+  const sh = Math.max(1, Number(srcH) || 1);
+  const m = resolvePresenterModeInt(mode);
+  const rect = computePresentRect(sw, sh, dw, dh, m);
+  if (m === 0) {
+    const inBounds = sx >= 0 && sx <= dw && sy >= 0 && sy <= dh;
+    return { gameX: sx * (sw / dw), gameY: sy * (sh / dh), inBounds, rect };
+  }
+  const ux = (sx - rect.x) / Math.max(1, rect.w);
+  const uy = (sy - rect.y) / Math.max(1, rect.h);
+  const inBounds = ux >= 0 && ux <= 1 && uy >= 0 && uy <= 1;
+  return { gameX: ux * sw, gameY: uy * sh, inBounds, rect };
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,8 +1589,20 @@ export class VoxelGLRenderer {
     const dispW = this.canvas.width;
     const dispH = this.canvas.height;
     const pixelScale = Math.max(1, Math.min(6, Math.round(Number(cam.pixelScale ?? 2))));
-    const artW = Math.max(32, Math.ceil(dispW / pixelScale));
-    const artH = Math.max(32, Math.ceil(dispH / pixelScale));
+    const presenterMode = resolvePresenterModeInt(opts.presenterMode ?? 0);
+    const crtStrength = Number.isFinite(Number(opts.crtStrength)) ? Math.max(0, Math.min(0.5, Number(opts.crtStrength))) : 0.22;
+    let artW;
+    let artH;
+    if (Array.isArray(opts.artSize) && opts.artSize.length >= 2 && Number(opts.artSize[0]) > 0 && Number(opts.artSize[1]) > 0) {
+      artW = Math.max(1, Math.floor(Number(opts.artSize[0])));
+      artH = Math.max(1, Math.floor(Number(opts.artSize[1])));
+    } else if (presenterMode === 2) {
+      artW = Math.max(1, Math.floor(dispW / pixelScale));
+      artH = Math.max(1, Math.floor(dispH / pixelScale));
+    } else {
+      artW = Math.max(32, Math.ceil(dispW / pixelScale));
+      artH = Math.max(32, Math.ceil(dispH / pixelScale));
+    }
     this._ensureArtBuffers(artW, artH);
 
     const camYawRad = Number(cam.yawRad ?? 0);
@@ -2167,6 +2242,9 @@ export class VoxelGLRenderer {
       gl.uniform1i(gl.getUniformLocation(cp, "uViewMode"), viewModeInt);
       gl.uniform1f(gl.getUniformLocation(cp, "uWipeOffset"), wipeOffset);
       gl.uniform2f(gl.getUniformLocation(cp, "uArtSize"), artW, artH);
+      gl.uniform1i(gl.getUniformLocation(cp, "uPresenterMode"), presenterMode);
+      gl.uniform2f(gl.getUniformLocation(cp, "uDisplaySize"), dispW, dispH);
+      gl.uniform1f(gl.getUniformLocation(cp, "uCrtStrength"), crtStrength);
       gl.bindVertexArray(this._vaos.empty);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.bindVertexArray(null);

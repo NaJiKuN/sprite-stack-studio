@@ -191,6 +191,20 @@ enum RenderMode {
 		shading_bands = clampi(value, 0, 8)
 		_update_part_shader_uniforms()
 
+## Chroma-preserving classic VPL stepped diffuse lighting (0 = disabled, 2..32 steps).
+## Scoped to RenderMode.SINGLE_QUAD_FAST (`sprite_stack_fast.gdshader`).
+@export_range(0, 32, 1) var vpl_light_steps: int = 0:
+	set(value):
+		var nv: int = clampi(value, 0, 32)
+		if vpl_light_steps == nv:
+			return
+		vpl_light_steps = nv
+		for p in _parts:
+			var fast_mat: ShaderMaterial = p.get("fast_material", null)
+			if fast_mat != null:
+				fast_mat.set_shader_parameter("vpl_light_steps", vpl_light_steps)
+		_mark_dirty()
+
 @export_range(0.0, 1.0, 0.01) var hue_shift_strength: float = 0.0:
 	set(value):
 		if not is_finite(value):
@@ -232,6 +246,17 @@ enum RenderMode {
 		if not is_finite(value):
 			value = 1.0
 		z_clip = clampf(value, 0.0, 1.0)
+		_mark_dirty()
+
+## Ground-plane z = 0 clipping offset in voxel units (slices below clip_z_offset are clipped
+## and surviving slices shift flush down to the ground plane). Assets with min_z < 0 clip below 0.
+@export_range(0.0, 128.0, 0.25) var clip_z_offset: float = 0.0:
+	set(value):
+		var nv: float = clampf(value if is_finite(value) else 0.0, 0.0, 128.0)
+		if absf(clip_z_offset - nv) <= 1e-5:
+			return
+		clip_z_offset = nv
+		_update_part_shader_uniforms()
 		_mark_dirty()
 
 @export var slice_shear_xy: Vector2 = Vector2.ZERO:
@@ -1241,6 +1266,10 @@ var _terrain_conforming_shadows: bool = true
 var _point_light_count: int = 0
 var _point_light_pos_rad: PackedVector4Array = PackedVector4Array()
 var _point_light_col_int: PackedVector4Array = PackedVector4Array()
+var _searchlight_count: int = 0
+var _searchlight_origin_cone: PackedVector4Array = PackedVector4Array()
+var _searchlight_target_range: PackedVector4Array = PackedVector4Array()
+var _searchlight_col_int: PackedVector4Array = PackedVector4Array()
 
 # Dirty-pose CPU sleep signature
 var _pose_sig_i64: int = 0
@@ -1261,6 +1290,12 @@ func _init() -> void:
 	_point_light_pos_rad.fill(Vector4.ZERO)
 	_point_light_col_int.resize(16)
 	_point_light_col_int.fill(Vector4.ZERO)
+	_searchlight_origin_cone.resize(4)
+	_searchlight_origin_cone.fill(Vector4.ZERO)
+	_searchlight_target_range.resize(4)
+	_searchlight_target_range.fill(Vector4.ZERO)
+	_searchlight_col_int.resize(4)
+	_searchlight_col_int.fill(Vector4.ZERO)
 
 
 func _ready() -> void:
@@ -1486,6 +1521,17 @@ func set_terrain_binding(binding: Dictionary) -> void:
 			var wsc: Color = ws_v as Color
 			if is_finite(wsc.r) and is_finite(wsc.g) and is_finite(wsc.b):
 				_water_shallow_rgb = Vector3(wsc.r, wsc.g, wsc.b)
+	if binding.has("searchlight_count") or binding.has("searchlight_origin_cone") or binding.has("searchlight_target_range") or binding.has("searchlight_col_int"):
+		var sl_cnt: int = int(_safe_finite_float(binding.get("searchlight_count", _searchlight_count), float(_searchlight_count)))
+		var sl_oc_v: Variant = binding.get("searchlight_origin_cone", _searchlight_origin_cone)
+		var sl_tr_v: Variant = binding.get("searchlight_target_range", _searchlight_target_range)
+		var sl_ci_v: Variant = binding.get("searchlight_col_int", _searchlight_col_int)
+		var sl_oc: PackedVector4Array = (sl_oc_v as PackedVector4Array) if (sl_oc_v is PackedVector4Array) else _searchlight_origin_cone
+		var sl_tr: PackedVector4Array = (sl_tr_v as PackedVector4Array) if (sl_tr_v is PackedVector4Array) else _searchlight_target_range
+		var sl_ci: PackedVector4Array = (sl_ci_v as PackedVector4Array) if (sl_ci_v is PackedVector4Array) else _searchlight_col_int
+		set_searchlights(sl_cnt, sl_oc, sl_tr, sl_ci)
+	if binding.has("vpl_light_steps"):
+		set_vpl_light_steps(int(_safe_finite_float(binding.get("vpl_light_steps", vpl_light_steps), float(vpl_light_steps))))
 
 	var new_enabled: bool = bool(binding.get("enabled", false))
 	_terrain_binding_enabled = new_enabled
@@ -1581,6 +1627,49 @@ func set_unified_point_lights(count: int, pos_rad: PackedVector4Array, col_int: 
 			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
 			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
 			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+
+
+func _push_searchlights_to_material(fm: ShaderMaterial) -> void:
+	if fm == null:
+		return
+	fm.set_shader_parameter("u_searchlight_count", _searchlight_count)
+	fm.set_shader_parameter("u_searchlight_origin_cone", _searchlight_origin_cone)
+	fm.set_shader_parameter("u_searchlight_target_range", _searchlight_target_range)
+	fm.set_shader_parameter("u_searchlight_col_int", _searchlight_col_int)
+
+
+func set_searchlights(
+	count: int,
+	origin_cone: PackedVector4Array,
+	target_range: PackedVector4Array,
+	col_int: PackedVector4Array
+) -> void:
+	_searchlight_count = clampi(mini(count, mini(origin_cone.size(), mini(target_range.size(), col_int.size()))), 0, 4)
+	if _searchlight_origin_cone.size() != 4:
+		_searchlight_origin_cone.resize(4)
+	if _searchlight_target_range.size() != 4:
+		_searchlight_target_range.resize(4)
+	if _searchlight_col_int.size() != 4:
+		_searchlight_col_int.resize(4)
+	for i in range(4):
+		if i < _searchlight_count:
+			var oc: Vector4 = origin_cone[i]
+			var tr: Vector4 = target_range[i]
+			var ci: Vector4 = col_int[i]
+			_searchlight_origin_cone[i] = oc if (is_finite(oc.x) and is_finite(oc.y) and is_finite(oc.z) and is_finite(oc.w)) else Vector4.ZERO
+			_searchlight_target_range[i] = tr if (is_finite(tr.x) and is_finite(tr.y) and is_finite(tr.z) and is_finite(tr.w)) else Vector4.ZERO
+			_searchlight_col_int[i] = ci if (is_finite(ci.x) and is_finite(ci.y) and is_finite(ci.z) and is_finite(ci.w)) else Vector4.ZERO
+		else:
+			_searchlight_origin_cone[i] = Vector4.ZERO
+			_searchlight_target_range[i] = Vector4.ZERO
+			_searchlight_col_int[i] = Vector4.ZERO
+	for p in _parts:
+		_push_searchlights_to_material(p.get("fast_material", null))
+	_mark_dirty()
+
+
+func set_vpl_light_steps(steps: int) -> void:
+	vpl_light_steps = clampi(steps, 0, 32)
 
 
 func get_root_part_id() -> String:
@@ -2273,7 +2362,8 @@ static func compute_quad_bounds_for_part(
 	sh_pad_y_down: float = 0.0,
 	deform_squash_z_val: float = 1.0,
 	z_water_offset_px: float = 0.0,
-	ripple_pad_px: float = 0.0
+	ripple_pad_px: float = 0.0,
+	clip_z_offset_val: float = 0.0
 ) -> Dictionary:
 	var dsz_up: float = maxf(1.0, deform_squash_z_val)
 	var corner_r: float = Vector2(maxf(piv.x, float(sw) - piv.x), maxf(piv.y, float(sh) - piv.y)).length() * sr_eff
@@ -2294,8 +2384,13 @@ static func compute_quad_bounds_for_part(
 	var r_pad_x: float = ceilf(absf(ripple_pad_px) * 1.5)
 	var r_pad_y: float = ceilf(absf(ripple_pad_px))
 	var dsz_lo: float = clampf(deform_squash_z_val, 0.05, 1.0)
-	var z_lo_term: float = float(z0_e) * native_eff_step * (dsz_lo if z0_e >= 0 else dsz_up)
-	var z_hi_term: float = float(maxi(0, z1_e - 1)) * native_eff_step * dsz_up
+	var eff_clip_z: float = clip_z_offset_val if clip_z_offset_val > 0.0001 else 0.0
+	var z_phys_step_val: float = maxf(1e-4, world_dz_per_slice * restack_mul)
+	var clip_shift_px: float = eff_clip_z * (native_eff_step / z_phys_step_val)
+	var z_lo_raw: float = float(z0_e) * native_eff_step * (dsz_lo if z0_e >= 0 else dsz_up)
+	var z_lo_term: float = maxf(0.0, z_lo_raw - clip_shift_px) if eff_clip_z > 0.0 else z_lo_raw
+	var z_hi_raw: float = float(maxi(0, z1_e - 1)) * native_eff_step * dsz_up
+	var z_hi_term: float = maxf(0.0, z_hi_raw - clip_shift_px) if eff_clip_z > 0.0 else z_hi_raw
 	var stack_h_px: float = float(maxi(0, z1_e - z0_e)) * native_eff_step * dsz_up
 	var z_refl_shift: float = -2.0 * z_water_offset_px
 	var r_y_lo: float = -part_r * squash_y + z_lo_term + z_refl_shift - kin_pad_y - r_pad_y - margin
@@ -4294,7 +4389,9 @@ func _sync_socket_decals(resolved_by_id: Dictionary) -> void:
 				ctrl.position = p_snapped
 			else:
 				ctrl.global_position = p_snapped
-		if bool(entry.get("hide_when_occluded", true)):
+		if bool(proj.get("clipped", false)):
+			ci.visible = false
+		elif bool(entry.get("hide_when_occluded", true)):
 			ci.visible = not bool(proj["occluded"])
 		else:
 			ci.visible = true
@@ -4390,6 +4487,7 @@ func _ensure_fast_reflection_material(p: Dictionary) -> ShaderMaterial:
 	frm.set_shader_parameter("water_time_sec", _water_time_sec)
 	frm.set_shader_parameter("water_hull_occlude_strength", water_hull_occlude_strength)
 	frm.set_shader_parameter("water_reflection_tint", _water_shallow_rgb)
+	frm.set_shader_parameter("clip_z_offset", clip_z_offset)
 	_push_terrain_uniforms_to_material(frm, true)
 	p["fast_reflection_material"] = frm
 	return frm
@@ -4499,6 +4597,7 @@ func _update_part_shader_uniforms() -> void:
 			fm.set_shader_parameter("part_deform_scale", float(pd_u["scale"]))
 			fm.set_shader_parameter("part_deform_base_offset_xy", pd_u["base_offset_xy"] as Vector2)
 			fm.set_shader_parameter("altitude_vox", eff_alt_u)
+			fm.set_shader_parameter("clip_z_offset", clip_z_offset)
 			_push_terrain_uniforms_to_material(fm, true)
 		var enc_xray: bool = _external_outline_parent_rid.is_valid() or outline_mode > 0
 		if fast_mat != null:
@@ -4510,6 +4609,8 @@ func _update_part_shader_uniforms() -> void:
 			fast_mat.set_shader_parameter("u_point_light_count", _point_light_count)
 			fast_mat.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
 			fast_mat.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+			_push_searchlights_to_material(fast_mat)
+			fast_mat.set_shader_parameter("vpl_light_steps", vpl_light_steps)
 			fast_mat.set_shader_parameter("ghost_opacity", ghost_opacity)
 			fast_mat.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 			fast_mat.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
@@ -5189,9 +5290,10 @@ func _compute_pose_sig() -> int:
 		_external_eff_scale, _external_outline_parent_rid.get_id(),
 		_external_shadow_parent_rid.get_id(), _external_reflection_parent_rid.get_id(),
 		_batch_encode_id_alpha, _batch_unit_id_5b,
-		altitude_vox, _pose_alt_vox, pixel_snap_motion, pixel_snap_step,
+		altitude_vox, _pose_alt_vox, clip_z_offset, pixel_snap_motion, pixel_snap_step,
 		_pose_xy_scale, _collapse_active, _collapse_elapsed,
 		(_hit_flash_amount > 0.0001), ceili(_hit_flash_amount * 1000.0), _hit_flash_rgb,
+		vpl_light_steps, _searchlight_count, _searchlight_origin_cone, _searchlight_target_range, _searchlight_col_int,
 	]
 	h = hash([h, state, _recoil_by_part, _part_visibility, _part_angles, _part_deform_scales, _part_follow_through_yaws, _part_actuator_states])
 	return h
@@ -5318,15 +5420,16 @@ func _render_stack() -> void:
 
 	# 1. Ground Shadow Pass (Projected via CanvasGroup or Shared Batch ShadowGroup, Oval, or Off)
 	var used_shadows: int = 0
+	var restack_mul: float = restack_spacing * slice_spread * sq_s
+	var z_phys_step: float = world_dz_per_slice * restack_mul
+	var dsz_up: float = maxf(1.0, deform_squash_z)
+	var clip_hides_all: bool = (clip_z_offset > 0.0001 and clip_z_offset >= float(draw_max_z) * z_phys_step * dsz_up)
 	var per_pixel_sh_clip: bool = use_fast_quad and shadow_mode == 0 and _terrain_binding_enabled and _terrain_conforming_shadows
-	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001 and (per_pixel_sh_clip or terrain_occlude_z_vox <= 0.5))
+	_has_active_shadow = (shadow_mode != 2 and shadow_color.a > 0.001 and not clip_hides_all and (per_pixel_sh_clip or terrain_occlude_z_vox <= 0.5))
 	var throw_v: Dictionary = compute_shadow_throw_vector()
 	var k_x: float = float(throw_v["kX"])
 	var k_y: float = float(throw_v["kY"])
 	var sh_rgb_v := Vector3(shadow_color.r, shadow_color.g, shadow_color.b)
-	var restack_mul: float = restack_spacing * slice_spread * sq_s
-	var z_phys_step: float = world_dz_per_slice * restack_mul
-	var dsz_up: float = maxf(1.0, deform_squash_z)
 	var kin_pad_x: float = absf(slice_shear_xy.x) + wave_amp + (_ripple_amp if _ripple_active else 0.0) + absf(deform_shear_xy.x) + absf(deform_wave_amp_xy.x)
 	var kin_pad_y: float = absf(slice_shear_xy.y) + wave_amp * 0.4 + (_ripple_amp if _ripple_active else 0.0) + absf(deform_shear_xy.y) + absf(deform_wave_amp_xy.y)
 
@@ -5425,7 +5528,10 @@ func _render_stack() -> void:
 					sh_pad_x,
 					sh_pad_y_up,
 					sh_pad_y_down,
-					deform_squash_z
+					deform_squash_z,
+					0.0,
+					0.0,
+					clip_z_offset
 				)
 				var sh_rect: Rect2 = bounds["shadow_rect"]
 				_sync_fast_part_uniforms(
@@ -5446,8 +5552,12 @@ func _render_stack() -> void:
 				RenderingServer.canvas_item_set_visible(_oval_shadow_rid, false)
 			_shadow_material.set_shader_parameter("shadow_rgb", sh_rgb_v)
 
+			var eff_clip_z_sh: float = clip_z_offset if clip_z_offset > 0.0001 else 0.0
 			for z in range(min_z, draw_max_z):
-				var z_phys_base: float = float(z) * z_phys_step
+				var z0_phys_sh: float = float(z) * z_phys_step
+				if eff_clip_z_sh > 0.0 and z0_phys_sh < eff_clip_z_sh:
+					continue
+				var z_phys_base: float = z0_phys_sh - eff_clip_z_sh
 				var b_extra_z: float = 0.0
 				var b_rot: float = 0.0
 				if _build_active:
@@ -5590,7 +5700,10 @@ func _render_stack() -> void:
 				0.0,
 				0.0,
 				0.0,
-				deform_squash_z
+				deform_squash_z,
+				0.0,
+				0.0,
+				clip_z_offset
 			)
 			var main_rect: Rect2 = bounds["main_rect"]
 			_sync_fast_part_uniforms(
@@ -5605,11 +5718,16 @@ func _render_stack() -> void:
 			RenderingServer.canvas_item_set_transform(rid, Transform2D(0.0, Vector2(draw_scale, draw_scale), 0.0, Vector2.ZERO))
 			RenderingServer.canvas_item_add_texture_rect(rid, main_rect, (p["color_tex"] as Texture2D).get_rid())
 	else:
+		var eff_clip_z_m: float = clip_z_offset if clip_z_offset > 0.0001 else 0.0
+		var clip_shift_px_m: float = eff_clip_z_m * (native_eff_step / maxf(1e-4, z_phys_step))
 		var occ_slice_alpha: float = clampf(terrain_occlusion_alpha, 0.0, 1.0)
 		for z in range(min_z, draw_max_z):
-			var z_y_base: float = float(z) * native_eff_step
 			var z0_phys: float = float(z) * z_phys_step
-			var slice_occluded: bool = (terrain_occlude_z_vox > 0.001 and z0_phys < terrain_occlude_z_vox)
+			if eff_clip_z_m > 0.0 and z0_phys < eff_clip_z_m:
+				continue
+			var z_y_base: float = float(z) * native_eff_step - clip_shift_px_m
+			var z_phys_eff: float = z0_phys - eff_clip_z_m
+			var slice_occluded: bool = (terrain_occlude_z_vox > 0.001 and z_phys_eff < terrain_occlude_z_vox)
 			if slice_occluded and terrain_occlusion_alpha <= 0.01:
 				continue
 			var b_extra_y: float = 0.0
@@ -5641,7 +5759,7 @@ func _render_stack() -> void:
 				var sc_drot: float = b_rot_m
 				var z_y: float = z_y_base + b_extra_y
 				if _scatter_active:
-					var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z0_phys)
+					var sc_v: Vector4 = _compute_scatter_slice(z, entry_idx, z_phys_eff)
 					sc_dx = sc_v.x
 					sc_dy = sc_v.y
 					z_y = sc_v.z * cos_p
@@ -5685,7 +5803,7 @@ func _render_stack() -> void:
 
 	# 1b. Lazy Water Reflection Pass (inverted mirror_z strictly behind shadow & unit)
 	var used_reflections: int = 0
-	_has_active_reflection = (water_reflection_enabled and use_fast_quad and water_reflection_alpha > 0.001)
+	_has_active_reflection = (water_reflection_enabled and use_fast_quad and water_reflection_alpha > 0.001 and not clip_hides_all)
 	if _has_active_reflection:
 		_ensure_reflection_pipeline()
 		var batched_refl: bool = _external_reflection_parent_rid.is_valid()
@@ -5740,7 +5858,8 @@ func _render_stack() -> void:
 					0.0,
 					deform_squash_z,
 					z_water_off_px_r,
-					refl_ripple_pad
+					refl_ripple_pad,
+					clip_z_offset
 				)
 				var refl_rect: Rect2 = bounds_r["reflection_rect"]
 				_sync_fast_part_uniforms(
@@ -5821,6 +5940,7 @@ func _sync_fast_part_uniforms(
 	fm.set_shader_parameter("part_deform_scale", float(pd_s["scale"]))
 	fm.set_shader_parameter("part_deform_base_offset_xy", pd_s["base_offset_xy"] as Vector2)
 	fm.set_shader_parameter("altitude_vox", eff_alt_s)
+	fm.set_shader_parameter("clip_z_offset", clip_z_offset)
 	fm.set_shader_parameter("shadow_k", Vector2(k_x, k_y))
 	fm.set_shader_parameter("shadow_rgb", sh_rgb_v)
 	fm.set_shader_parameter("unit_world_pos", _unit_world_pos)
@@ -5847,6 +5967,8 @@ func _sync_fast_part_uniforms(
 		fm.set_shader_parameter("u_point_light_count", _point_light_count)
 		fm.set_shader_parameter("u_point_light_pos_rad", _point_light_pos_rad)
 		fm.set_shader_parameter("u_point_light_col_int", _point_light_col_int)
+		_push_searchlights_to_material(fm)
+		fm.set_shader_parameter("vpl_light_steps", vpl_light_steps)
 		fm.set_shader_parameter("ghost_opacity", ghost_opacity)
 		fm.set_shader_parameter("terrain_occlude_z_vox", terrain_occlude_z_vox)
 		fm.set_shader_parameter("terrain_occlusion_alpha", terrain_occlusion_alpha)
@@ -6153,10 +6275,15 @@ func _project_socket_dict(socket_world: Dictionary, resolved_by_id: Dictionary) 
 	rx += def_off.x
 	ry += def_off.y
 
+	var z_phys_step_s: float = maxf(1e-4, world_dz_per_slice * restack_spacing * slice_spread * sq_s)
+	var eff_clip_z_s: float = clip_z_offset if clip_z_offset > 0.0001 else 0.0
+	var clip_shift_px_s: float = eff_clip_z_s * (native_eff_step / z_phys_step_s)
+	var z_slice_phys: float = z_out * z_phys_step_s
+	var clipped_by_z: bool = (eff_clip_z_s > 0.0 and z_slice_phys < eff_clip_z_s)
 	var lift_px: float = get_standalone_altitude_lift_px()
 	var local_pos := Vector2(
 		rx * pixel_scale,
-		(ry * sin_p - z_out * native_eff_step) * pixel_scale - lift_px
+		(ry * sin_p - (z_out * native_eff_step - clip_shift_px_s)) * pixel_scale - lift_px
 	)
 	var screen_pos: Vector2 = to_global(local_pos) if is_inside_tree() else (position + local_pos)
 
@@ -6187,6 +6314,7 @@ func _project_socket_dict(socket_world: Dictionary, resolved_by_id: Dictionary) 
 		"screen_angle": screen_angle,
 		"depth": depth,
 		"occluded": occluded,
+		"clipped": clipped_by_z,
 		"world_pos": Vector3(wx, wy, zs),
 		"aim_yaw_rad": float(socket_world["aim_yaw_rad"]),
 	}
@@ -6307,6 +6435,11 @@ func trigger_fire(part_id: String = "", fire_group: String = "") -> Array[Dictio
 
 func _effective_stack_h() -> float:
 	return maxf(4.0, float(_max_z) * _resolve_world_dz_per_slice() * restack_spacing * slice_spread)
+
+
+## Public helper returning effective stack height in voxel units (for SubterraneanBurrow2D calibration).
+func get_effective_stack_height_vox() -> float:
+	return _effective_stack_h()
 
 
 func _part_piston_stroke_pad(part_id: String, by_id: Dictionary) -> int:

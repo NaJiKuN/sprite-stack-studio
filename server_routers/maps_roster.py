@@ -559,6 +559,26 @@ def _validate_vst2d_optional_sections(obj: dict[str, Any]) -> None:
     try:
         if "point_lights" in obj and obj["point_lights"] is not None:
             engine_tileset.validate_vst2d_point_lights(obj["point_lights"])
+        if "searchlights" in obj:
+            if obj["searchlights"] is None:
+                obj.pop("searchlights", None)
+            else:
+                validated_sl = engine_tileset.validate_vst2d_searchlights(obj["searchlights"])
+                if validated_sl:
+                    obj["searchlights"] = validated_sl
+                else:
+                    obj.pop("searchlights", None)
+        if "lighting" in obj and isinstance(obj["lighting"], dict) and "vpl_light_steps" in obj["lighting"]:
+            vpl_steps = engine_tileset._req_int_range(
+                obj["lighting"]["vpl_light_steps"],
+                "lighting.vpl_light_steps",
+                min_val=0,
+                max_val=engine_tileset.VST2D_MAX_VPL_LIGHT_STEPS,
+            )
+            if vpl_steps == 0:
+                obj["lighting"].pop("vpl_light_steps", None)
+            else:
+                obj["lighting"]["vpl_light_steps"] = vpl_steps
         if "tactical" in obj and obj["tactical"] is not None:
             engine_tileset.validate_vst2d_tactical(obj["tactical"])
         if "water" in obj:

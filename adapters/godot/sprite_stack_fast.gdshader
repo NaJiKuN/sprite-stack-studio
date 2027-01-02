@@ -96,6 +96,13 @@ uniform int u_point_light_count = 0; // 0..16
 uniform vec4 u_point_light_pos_rad[16]; // xyz = world_pos_vox, w = radius_vox
 uniform vec4 u_point_light_col_int[16]; // rgb = sRGB color, a = intensity
 
+// v1.7.0 C2: Unified Searchlights & Chroma-Preserving VPL Stepped Lighting
+uniform int u_searchlight_count = 0; // 0..4
+uniform vec4 u_searchlight_origin_cone[4];   // xyz = world_origin_vox, w = cone_half_rad
+uniform vec4 u_searchlight_target_range[4];  // xy = live_target_xy, z = range_vox, w = mode_flags
+uniform vec4 u_searchlight_col_int[4];       // rgb = sRGB color, a = intensity
+uniform int vpl_light_steps = 0;             // 0 = disabled default, 2..32
+
 // v1.6.0 U2: Per-pixel terrain binding, cliff occlusion/X-Ray, and conforming terrain shadows
 uniform bool terrain_binding_enabled = false;
 uniform sampler2D terrain_heights_wet_tex : filter_nearest, repeat_disable;
@@ -129,6 +136,7 @@ uniform float deform_wave_anchor_z = 0.0;
 uniform float part_deform_scale = 1.0;
 uniform vec2 part_deform_base_offset_xy = vec2(0.0);
 uniform float altitude_vox = 0.0;
+uniform float clip_z_offset = 0.0;
 
 // v1.6.2 M1: Opt-in 2D surface aesthetics (default false -> 0 px diff)
 uniform bool curved_soft_ink = false;
@@ -261,6 +269,62 @@ vec3 eval_unified_point_lights(vec3 world_pos, vec3 n_world, int bands, float di
 			att_norm = floor(clamp(att_norm, 0.0, 1.0) * float(bands) + dither) / float(bands);
 		}
 		acc += ci.rgb * (att_norm * ci.a);
+	}
+	return acc;
+}
+
+vec3 eval_searchlights(vec3 world_pos, vec3 n_world) {
+	int cnt = clamp(u_searchlight_count, 0, 4);
+	if (cnt <= 0) {
+		return vec3(0.0);
+	}
+	vec3 acc = vec3(0.0);
+	for (int i = 0; i < 4; i++) {
+		if (i >= cnt) {
+			break;
+		}
+		vec4 oc = u_searchlight_origin_cone[i];
+		vec4 tr = u_searchlight_target_range[i];
+		vec4 ci = u_searchlight_col_int[i];
+		if (ci.a <= 0.001) {
+			continue;
+		}
+		float range_vox = max(1.0, tr.z);
+		vec2 to_target = tr.xy - oc.xy;
+		float t_len = length(to_target);
+		if (t_len <= 1e-4) {
+			continue;
+		}
+		vec2 dir_2d = to_target / t_len;
+		vec2 d_xy = world_pos.xy - oc.xy;
+		float dist_xy = length(d_xy);
+		if (dist_xy > range_vox) {
+			continue;
+		}
+		float cone_rad = clamp(oc.w, 0.02, 1.35);
+		float cos_outer = cos(cone_rad);
+		float cos_inner = cos(cone_rad * 0.72);
+		float cone_w = 1.0;
+		if (dist_xy > 1e-4) {
+			vec2 p_dir = d_xy / dist_xy;
+			float dp = dot(p_dir, dir_2d);
+			cone_w = smoothstep(cos_outer, max(cos_outer + 1e-4, cos_inner), dp);
+		}
+		if (cone_w <= 0.001) {
+			continue;
+		}
+		float dist_att = 1.0 - (dist_xy / range_vox);
+		float beam_w = cone_w * (0.28 + 0.72 * dist_att * dist_att);
+		float pool_dist = min(t_len, range_vox);
+		vec2 pool_center = oc.xy + dir_2d * pool_dist;
+		float pool_r = max(4.0, pool_dist * tan(cone_rad));
+		float pool_d = length(world_pos.xy - pool_center) / pool_r;
+		float pool_w = exp(-(pool_d * pool_d) * 1.65) * 0.65;
+		vec3 to_l = oc.xyz - world_pos;
+		float l_len = length(to_l);
+		vec3 l_dir = (l_len > 1e-4) ? (to_l / l_len) : vec3(0.0, 0.0, 1.0);
+		float ndl = max(0.18, dot(n_world, l_dir));
+		acc += ci.rgb * (ci.a * (beam_w + pool_w) * ndl);
 	}
 	return acc;
 }
@@ -542,6 +606,8 @@ void fragment() {
 	float eff_wl = terrain_binding_enabled ? terrain_water_level_z : water_level_z_local;
 	float z_to_y_px = native_eff_step / max(1e-4, z_phys_step * safe_uws);
 	float z_water_offset_px = (eff_wl - eff_unit_world.z) * z_to_y_px;
+	float eff_clip_z = (clip_z_offset > 0.0001) ? clip_z_offset : 0.0;
+	float clip_shift_px = eff_clip_z * (native_eff_step / max(1e-4, z_phys_step));
 	vec2 surf_world_xy = eff_unit_world.xy;
 
 	// Per -1 Z step delta in slice-local pixel space for safe tight-box ray-AABB skipping
@@ -619,7 +685,12 @@ void fragment() {
 		int guard = 0;
 		while (z_out <= loop_hi && guard < 512) {
 			guard += 1;
-			float z_vox_abs = eff_unit_world.z + float(z_out) * z_phys_step * safe_uws;
+			float z_phys_r = float(z_out) * z_phys_step;
+			if (eff_clip_z > 0.0 && z_phys_r < eff_clip_z) {
+				z_out += has_deform ? 1 : step_stride;
+				continue;
+			}
+			float z_vox_abs = eff_unit_world.z + (z_phys_r - eff_clip_z) * safe_uws;
 			if (z_vox_abs < eff_wl - 0.05) {
 				z_out += has_deform ? 1 : step_stride;
 				continue;
@@ -649,7 +720,7 @@ void fragment() {
 
 			vec2 kin = static_ray ? vec2(0.0) : compute_kinetic_off(z_src);
 			vec2 rel;
-			float z_y = float(z_out) * native_eff_step;
+			float z_y = float(z_out) * native_eff_step - clip_shift_px;
 			if (has_deform) {
 				float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 				vec2 unit_xy = vec2(refl_px.x - kin.x, (refl_px.y - kin.y + 2.0 * z_water_offset_px - z_y) / safe_squash);
@@ -693,8 +764,11 @@ void fragment() {
 			float z_min_eff = min(terrain_z_min_vox, terrain_z_max_vox);
 			float u_min = (eff_unit_world.z - z_max_eff - 0.5) / safe_uws;
 			float u_max = (eff_unit_world.z - z_min_eff + 0.5) / safe_uws;
-			float s_min = float(z_lo) * z_phys_step;
-			float s_max = float(z_hi) * z_phys_step;
+			float s_max = float(z_hi) * z_phys_step - eff_clip_z;
+			if (eff_clip_z > 0.0 && s_max < 0.0) {
+				discard;
+			}
+			float s_min = (eff_clip_z > 0.0) ? max(0.0, float(z_lo) * z_phys_step - eff_clip_z) : float(z_lo) * z_phys_step;
 			vec2 p_scr = v_local_px - vec2(part_rx_ry.x, part_rx_ry.y * safe_squash);
 
 			float len_d = length(v_drop);
@@ -831,6 +905,9 @@ void fragment() {
 		int guard = 0;
 		while (z_out >= loop_lo && guard < 512) {
 			guard += 1;
+			if (eff_clip_z > 0.0 && float(z_out) * z_phys_step < eff_clip_z) {
+				break;
+			}
 			int z_src = z_out;
 			float z_src_f = float(z_out);
 			if (has_deform) {
@@ -856,7 +933,7 @@ void fragment() {
 				continue;
 			}
 
-			float z_phys = float(z_out) * z_phys_step;
+			float z_phys = float(z_out) * z_phys_step - eff_clip_z;
 			float dz_above_g = (eff_unit_world.z + z_phys * safe_uws) - h_g;
 			if (dz_above_g < -0.5) {
 				break;
@@ -925,6 +1002,9 @@ void fragment() {
 		int guard = 0;
 		while (z_out >= loop_lo && guard < 512) {
 			guard += 1;
+			if (eff_clip_z > 0.0 && float(z_out) * z_phys_step < eff_clip_z) {
+				break;
+			}
 			int z_src = z_out;
 			float z_src_f = float(z_out);
 			if (has_deform) {
@@ -955,7 +1035,7 @@ void fragment() {
 			vec2 rel;
 			if (shadow_only_pass) {
 				float alt_sh = (!terrain_binding_enabled && !use_conforming_shadow && altitude_vox > 0.001) ? altitude_vox : 0.0;
-				float z_phys = float(z_out) * z_phys_step + alt_sh;
+				float z_phys = float(z_out) * z_phys_step - eff_clip_z + alt_sh;
 				if (has_deform) {
 					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 					float sh_zx = z_phys * shadow_k.x;
@@ -977,7 +1057,7 @@ void fragment() {
 					rel = vec2(v_local_px.x - draw_x, (v_local_px.y - draw_y) / safe_squash);
 				}
 			} else {
-				float z_y = float(z_out) * native_eff_step;
+				float z_y = float(z_out) * native_eff_step - clip_shift_px;
 				if (has_deform) {
 					float u_def = clamp((z_src_f - float(min_z)) / max(1.0, float(dyn_max_z - min_z)), 0.0, 1.0);
 					vec2 unit_xy = vec2(v_local_px.x - kin.x, (v_local_px.y - kin.y + z_y) / safe_squash);
@@ -1021,12 +1101,12 @@ void fragment() {
 		}
 	}
 
-	float hit_world_z = float(hit_z_out) * z_phys_step;
+	float hit_world_z = float(hit_z_out) * z_phys_step - eff_clip_z;
 	vec2 hit_world_xy = eff_unit_world.xy;
 	float hit_world_z_abs = eff_unit_world.z + hit_world_z * safe_uws;
-	if (!shadow_only_pass && (terrain_binding_enabled || u_point_light_count > 0)) {
+	if (!shadow_only_pass && (terrain_binding_enabled || u_point_light_count > 0 || u_searchlight_count > 0)) {
 		float rx_hit = v_local_px.x * safe_uws;
-		float ry_hit = (v_local_px.y + float(hit_z_out) * native_eff_step) * safe_uws / safe_squash;
+		float ry_hit = (v_local_px.y + float(hit_z_out) * native_eff_step - clip_shift_px) * safe_uws / safe_squash;
 		hit_world_xy = eff_unit_world.xy + vec2(rx_hit * cy_t + ry_hit * sy_t, -rx_hit * sy_t + ry_hit * cy_t);
 	}
 
@@ -1104,7 +1184,7 @@ void fragment() {
 
 		// v1.5.5: Pusher BODY dithered cutout window (reads unit standing behind tall stacks)
 		if (pusher_cutout_enabled) {
-			float slice_lift = float(hit_local_z + eff_z_offset) * native_eff_step;
+			float slice_lift = float(hit_local_z + eff_z_offset) * native_eff_step - clip_shift_px;
 			float up_from_feet = pusher_local_xy.y - v_local_px.y;
 			if (slice_lift > up_from_feet + 3.0) {
 				vec2 body_center = pusher_local_xy - vec2(0.0, pusher_body_up);
@@ -1247,7 +1327,11 @@ void fragment() {
 		);
 
 		bool has_sun = (use_normal_sun && norm_s.a > 0.01);
+		int vpl_s = clamp(vpl_light_steps, 0, 32);
+		bool use_vpl = (vpl_s >= 2);
+		int eff_bands = use_vpl ? 0 : shading_bands;
 		float ndotl_eff = 0.5;
+		float sun_mul_vpl = 1.0;
 
 		// 2. Dynamic Normal-Map Sun Shading + 1-Tap/2-Tap Self-Shadow BEFORE shading_bands & Oklab ΔL=0
 		if (has_sun) {
@@ -1297,10 +1381,10 @@ void fragment() {
 				}
 			}
 
-			if (hue_shift_strength > 0.001 || shading_bands > 1) {
-				if (shading_bands > 1) {
+			if (hue_shift_strength > 0.001 || eff_bands > 1) {
+				if (eff_bands > 1) {
 					float dither_px = bayer4x4(hit_local_px);
-					ndotl = quantize_light_scalar(ndotl, shading_bands, dither_px);
+					ndotl = quantize_light_scalar(ndotl, eff_bands, dither_px);
 				}
 			}
 			ndotl_eff = ndotl;
@@ -1309,14 +1393,37 @@ void fragment() {
 			if (soft_w > 0.0) {
 				sun_mul = mix(sun_mul, 0.76 + 0.46 * ndotl + rim, soft_w * 0.50);
 			}
-			float final_mul = form_preserving_emissive
-				? mix(sun_mul, 0.72 + 0.36 * ndotl + 0.14 * rim, em_alpha)
-				: (sun_mul * (1.0 - em_alpha) + em_alpha);
-			rgb *= final_mul;
+			sun_mul_vpl = sun_mul;
+			if (!use_vpl) {
+				float final_mul = form_preserving_emissive
+					? mix(sun_mul, 0.72 + 0.36 * ndotl + 0.14 * rim, em_alpha)
+					: (sun_mul * (1.0 - em_alpha) + em_alpha);
+				rgb *= final_mul;
+			}
+		}
+
+		// v1.7.0 C2: Chroma-preserving VPL stepped diffuse lighting (pre-Oklab, pre-emissive, pre-Palette-Lock)
+		if (use_vpl) {
+			vec3 pt_vpl = vec3(0.0);
+			vec3 sl_vpl = vec3(0.0);
+			if (!(terrain_binding_enabled && terrain_fow_enabled && !fow_is_vis)) {
+				if (u_point_light_count > 0) {
+					pt_vpl = eval_unified_point_lights(vec3(hit_world_xy, hit_world_z_abs), n_world, 0, 0.0);
+				}
+				if (u_searchlight_count > 0) {
+					sl_vpl = eval_searchlights(vec3(hit_world_xy, hit_world_z_abs), n_world);
+				}
+			}
+			vec3 lit = vec3(sun_mul_vpl) + (pt_vpl + sl_vpl);
+			float lum = dot(lit, vec3(0.299, 0.587, 0.114));
+			float half_s = float(vpl_s) * 0.5;
+			float q = floor(clamp(lum, 0.0, 2.0) * half_s + 0.5) / half_s;
+			lit *= (q / max(1e-4, lum));
+			rgb = base_albedo * mix(lit, vec3(1.0), em_alpha);
 		}
 
 		// 2b. Opt-in Linear Oklab ΔL=0 Hue-Shift
-		if (hue_shift_strength > 0.001 || shading_bands > 1) {
+		if (hue_shift_strength > 0.001 || eff_bands > 1) {
 			float eff_str = clamp(hue_shift_strength, 0.0, 1.0) * (1.0 - em_alpha);
 			if (eff_str > 0.001 && has_sun) {
 				vec3 ok = rgb_to_oklab(clamp(rgb, 0.0, 1.0));
@@ -1366,12 +1473,19 @@ void fragment() {
 			rgb = best_rgb;
 		}
 
-		// 5. v1.6.0 U1: Unified Dynamic Point Lights (after Oklab ΔL=0 & Oklab Palette Lock, before clamp/X-Ray)
-		//    v1.6.0 U3: Zero dynamic point lights in EXPLORED static props (!fow_is_vis)
-		if (u_point_light_count > 0 && !(terrain_binding_enabled && terrain_fow_enabled && !fow_is_vis)) {
-			float pt_dither = (shading_bands > 1) ? bayer4x4(hit_local_px) : 0.0;
-			vec3 pt_light = eval_unified_point_lights(vec3(hit_world_xy, hit_world_z_abs), n_world, shading_bands, pt_dither);
-			rgb += base_albedo * pt_light * (1.0 - em_alpha);
+		// 5. v1.6.0 U1: Unified Dynamic Point Lights + v1.7.0 C2 Searchlights (after Oklab ΔL=0 & Oklab Palette Lock, before clamp/X-Ray)
+		//    v1.6.0 U3: Zero dynamic lights in EXPLORED static props (!fow_is_vis)
+		//    Skipped when vpl_light_steps >= 2 (already folded pre-Oklab/emissive/Palette-Lock)
+		if (!use_vpl && (u_point_light_count > 0 || u_searchlight_count > 0) && !(terrain_binding_enabled && terrain_fow_enabled && !fow_is_vis)) {
+			vec3 dyn_light = vec3(0.0);
+			if (u_point_light_count > 0) {
+				float pt_dither = (shading_bands > 1) ? bayer4x4(hit_local_px) : 0.0;
+				dyn_light += eval_unified_point_lights(vec3(hit_world_xy, hit_world_z_abs), n_world, shading_bands, pt_dither);
+			}
+			if (u_searchlight_count > 0) {
+				dyn_light += eval_searchlights(vec3(hit_world_xy, hit_world_z_abs), n_world);
+			}
+			rgb += base_albedo * dyn_light * (1.0 - em_alpha);
 			rgb = clamp(rgb, 0.0, 1.0);
 		}
 

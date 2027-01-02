@@ -456,6 +456,52 @@ def _rgb_luma(rgb_u8: np.ndarray) -> np.ndarray:
     return 0.2126 * f[..., 0] + 0.7152 * f[..., 1] + 0.0722 * f[..., 2]
 
 
+def evaluate_static_frame_liveness(
+    frame_a_rgb: np.ndarray,
+    frame_b_rgb: np.ndarray,
+    *,
+    min_changed_pixel_ratio: float = 0.002,
+    min_luma_delta_u8: float = 4.0,
+) -> dict[str, Any]:
+    """Fail-closed static-frame liveness validator using `[0..255]` 8-bit luma delta."""
+    a = np.asarray(frame_a_rgb)
+    b = np.asarray(frame_b_rgb)
+    if a.ndim != 3 or b.ndim != 3 or a.shape[:2] != b.shape[:2] or a.shape[2] < 3 or b.shape[2] < 3:
+        return {
+            "ok": False,
+            "changed_pixel_ratio": 0.0,
+            "changed_pixels": 0,
+            "total_pixels": 0,
+            "max_luma_delta_u8": 0.0,
+            "diagnostic_code": "ERR_STATIC_FRAME_LIVENESS",
+        }
+    total_pixels = int(a.shape[0] * a.shape[1])
+    if total_pixels == 0:
+        return {
+            "ok": False,
+            "changed_pixel_ratio": 0.0,
+            "changed_pixels": 0,
+            "total_pixels": 0,
+            "max_luma_delta_u8": 0.0,
+            "diagnostic_code": "ERR_STATIC_FRAME_LIVENESS",
+        }
+    luma_a = _rgb_luma(a[..., :3].astype(np.uint8))
+    luma_b = _rgb_luma(b[..., :3].astype(np.uint8))
+    delta_u8 = np.abs(luma_a - luma_b) * 255.0
+    changed_pixels = int((delta_u8 >= float(min_luma_delta_u8)).sum())
+    changed_ratio = float(changed_pixels) / float(total_pixels)
+    max_delta_u8 = float(delta_u8.max())
+    ok = changed_ratio >= float(min_changed_pixel_ratio)
+    return {
+        "ok": ok,
+        "changed_pixel_ratio": round(changed_ratio, 6),
+        "changed_pixels": changed_pixels,
+        "total_pixels": total_pixels,
+        "max_luma_delta_u8": round(max_delta_u8, 4),
+        "diagnostic_code": "" if ok else "ERR_STATIC_FRAME_LIVENESS",
+    }
+
+
 def _diff_mask(a_u8: np.ndarray, b_u8: np.ndarray, thresh: float = UNIT_DIFF_THRESH) -> np.ndarray:
     diff = np.max(
         np.abs(a_u8.astype(np.float32) - b_u8.astype(np.float32)) / 255.0,

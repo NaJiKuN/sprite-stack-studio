@@ -27,6 +27,71 @@ var _kick_duration: float = 0.16
 var _kick_remaining: float = 0.0
 var _kick_offset_px: Vector2 = Vector2.ZERO
 
+# Optional presenter transform context (set by Game2DController when non-nearest mode is active).
+var presenter_mode: int = 0
+var presenter_src_size: Vector2 = Vector2.ZERO
+var presenter_viewport: SubViewport = null
+var presenter_mirror_cam: Camera2D = null
+
+
+## Compute exact letterboxed/integer presentation rectangle using floor(x + 0.5) (matches GLSL/JS/Python).
+static func compute_present_rect(src_size: Vector2, disp_size: Vector2, mode: int) -> Rect2:
+	var dw: float = maxf(1.0, disp_size.x)
+	var dh: float = maxf(1.0, disp_size.y)
+	if mode == 0 or src_size.x <= 0.0 or src_size.y <= 0.0 or disp_size.x <= 0.0 or disp_size.y <= 0.0:
+		return Rect2(Vector2.ZERO, Vector2(dw, dh))
+	var fit_s: float = minf(dw / src_size.x, dh / src_size.y)
+	var s: float = fit_s
+	if mode == 2:
+		var s_int: float = floor(fit_s)
+		s = s_int if s_int >= 1.0 else fit_s
+	var rect_w: float = maxf(1.0, floor(src_size.x * s + 0.5))
+	var rect_h: float = maxf(1.0, floor(src_size.y * s + 0.5))
+	var rect_x: float = floor((dw - rect_w) * 0.5)
+	var rect_y: float = floor((dh - rect_h) * 0.5)
+	return Rect2(rect_x, rect_y, rect_w, rect_h)
+
+
+## Exact linear inverse of compute_present_rect; returns {"game_px", "in_bounds", "present_rect"}.
+static func screen_to_game_px(screen_xy: Vector2, src_size: Vector2, disp_size: Vector2, mode: int) -> Dictionary:
+	var pr: Rect2 = compute_present_rect(src_size, disp_size, mode)
+	var sx: float = maxf(1.0, src_size.x)
+	var sy: float = maxf(1.0, src_size.y)
+	var dw: float = maxf(1.0, disp_size.x)
+	var dh: float = maxf(1.0, disp_size.y)
+	if mode == 0:
+		var gx0: float = screen_xy.x * (sx / dw)
+		var gy0: float = screen_xy.y * (sy / dh)
+		var in_b0: bool = (screen_xy.x >= 0.0 and screen_xy.x <= dw and screen_xy.y >= 0.0 and screen_xy.y <= dh)
+		return {"game_px": Vector2(gx0, gy0), "in_bounds": in_b0, "present_rect": pr}
+	var ux: float = (screen_xy.x - pr.position.x) / maxf(1.0, pr.size.x)
+	var uy: float = (screen_xy.y - pr.position.y) / maxf(1.0, pr.size.y)
+	var in_b: bool = (ux >= 0.0 and ux <= 1.0 and uy >= 0.0 and uy <= 1.0)
+	return {"game_px": Vector2(ux * sx, uy * sy), "in_bounds": in_b, "present_rect": pr}
+
+
+## Exact forward projection matching compute_present_rect (floor(x + 0.5) parity).
+static func game_to_screen_px(game_px: Vector2, src_size: Vector2, disp_size: Vector2, mode: int) -> Vector2:
+	var pr: Rect2 = compute_present_rect(src_size, disp_size, mode)
+	var sx: float = maxf(1.0, src_size.x)
+	var sy: float = maxf(1.0, src_size.y)
+	if mode == 0:
+		return Vector2(
+			game_px.x * (maxf(1.0, disp_size.x) / sx),
+			game_px.y * (maxf(1.0, disp_size.y) / sy)
+		)
+	return Vector2(
+		pr.position.x + (game_px.x / sx) * pr.size.x,
+		pr.position.y + (game_px.y / sy) * pr.size.y
+	)
+
+
+func set_presenter_context(mode: int, src_size: Vector2, vp: SubViewport, mirror_cam: Camera2D) -> void:
+	presenter_mode = mode
+	presenter_src_size = src_size
+	presenter_viewport = vp
+	presenter_mirror_cam = mirror_cam
+
 
 func _ready() -> void:
 	position = Vector2.ZERO
@@ -181,7 +246,19 @@ func pick_world_pos(screen_pos: Vector2) -> Vector3:
 	if terrain == null or not is_instance_valid(terrain):
 		return Vector3.ZERO
 	var canvas_pos: Vector2 = screen_pos
-	if is_inside_tree():
+	if presenter_mode != 0 and presenter_viewport != null and is_instance_valid(presenter_viewport) and presenter_src_size.x > 0.0 and presenter_src_size.y > 0.0:
+		var disp_sz: Vector2 = Vector2(get_viewport().get_visible_rect().size) if (is_inside_tree() and get_viewport() != null) else presenter_src_size
+		var mapped: Dictionary = screen_to_game_px(screen_pos, presenter_src_size, disp_sz, presenter_mode)
+		if not bool(mapped.get("in_bounds", false)):
+			return Vector3.ZERO
+		var game_px: Vector2 = mapped["game_px"] as Vector2
+		if presenter_mirror_cam != null and is_instance_valid(presenter_mirror_cam) and presenter_mirror_cam.is_inside_tree():
+			var inv_vp: Transform2D = presenter_mirror_cam.get_canvas_transform().affine_inverse()
+			var world_vp: Vector2 = inv_vp * game_px
+			canvas_pos = terrain.get_global_transform().affine_inverse() * world_vp
+		else:
+			canvas_pos = terrain.get_global_transform().affine_inverse() * game_px
+	elif is_inside_tree():
 		var inv_canvas: Transform2D = get_canvas_transform().affine_inverse()
 		var world_2d: Vector2 = inv_canvas * screen_pos
 		canvas_pos = terrain.get_global_transform().affine_inverse() * world_2d

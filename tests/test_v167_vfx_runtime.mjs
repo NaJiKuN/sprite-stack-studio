@@ -401,11 +401,11 @@ test("track_b_editor_gl.js: playVfxTree keeps 249418 B VRAM, +0 uniforms, <=16 l
   assert.equal(st.playVfxTree("artillery_explosion", [NaN, 0]).ok, false);
   assert.equal(st.playVfxTree("no_such_preset", [0, 0]).ok, false);
 
-  // Confirm +0 new VFX uniforms & relative ?v=284 import
+  // Confirm +0 new VFX uniforms & relative ?v=285 import
   const glSrc = fs.readFileSync(
     path.join(REPO_ROOT, "frontend", "modules", "track_b_editor_gl.js"),
     "utf8"
   );
-  assert.match(glSrc, /from "\.\.\/\.\.\/runtime\/sprite_stack_runtime\.js\?v=284"/);
+  assert.match(glSrc, /from "\.\.\/\.\.\/runtime\/sprite_stack_runtime\.js\?v=285"/);
   assert.equal(/u_vfx_|u_hit_flash/.test(glSrc), false, "No new VFX uniforms allowed in track_b_editor_gl.js");
 });
