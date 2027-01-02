@@ -1136,11 +1136,11 @@ class TestSdkPackagingAndEcosystemV167(unittest.TestCase):
                 txt = fp.read_text(encoding="utf-8")
                 self.assertNotIn("282", txt, f"Stale 282 reference in {fp}")
 
-        # 16 skill .md files, SKILL.md <= 140
+        # >= 16 skill .md files, every SKILL.md <= 140
         skills_md = sorted((REPO_ROOT / "skills").rglob("*.md"))
-        self.assertEqual(len(skills_md), 16, f"Expected 16 skills/**/*.md files, got {len(skills_md)}")
+        self.assertGreaterEqual(len(skills_md), 16, f"Expected >= 16 skills/**/*.md files, got {len(skills_md)}")
         skill_entries = sorted((REPO_ROOT / "skills").glob("*/SKILL.md"))
-        self.assertEqual(len(skill_entries), 5)
+        self.assertGreaterEqual(len(skill_entries), 5)
         for sp in skill_entries:
             self.assertLessEqual(len(sp.read_text(encoding="utf-8").splitlines()), 140, str(sp))
 

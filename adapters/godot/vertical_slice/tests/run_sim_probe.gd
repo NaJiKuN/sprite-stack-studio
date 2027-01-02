@@ -14,6 +14,7 @@ extends SceneTree
 const _Terrain := preload("res://voxel_path_b/HeightMapTerrain.gd")
 const _Sim := preload("res://rts_template/RtsUnitSim.gd")
 const _SkirmishAI := preload("res://rts_template/RtsSkirmishAI.gd")
+const _Forensics := preload("res://vertical_slice/RtsSyncForensics.gd")
 
 const DEFAULT_FACTIONS := "vanguard,synapse"
 const DEFAULT_TICKS := 600
@@ -48,6 +49,8 @@ static func _parse_user_args(raw_args: PackedStringArray) -> Dictionary:
 		"ticks": DEFAULT_TICKS,
 		"map": DEFAULT_MAP,
 		"seed": DEFAULT_SEED,
+		"forensics_out": "",
+		"forensics_window": 128,
 		"error": "",
 	}
 	var i: int = 0
@@ -104,6 +107,29 @@ static func _parse_user_args(raw_args: PackedStringArray) -> Dictionary:
 					opts["error"] = "Invalid integer for --seed: %s" % val
 					return opts
 				opts["seed"] = val.to_int()
+			"--forensics-out":
+				if not has_eq:
+					i += 1
+					if i >= raw_args.size():
+						opts["error"] = "Missing value for --forensics-out"
+						return opts
+					val = raw_args[i]
+				opts["forensics_out"] = val
+			"--forensics-window":
+				if not has_eq:
+					i += 1
+					if i >= raw_args.size():
+						opts["error"] = "Missing value for --forensics-window"
+						return opts
+					val = raw_args[i]
+				if not val.is_valid_int():
+					opts["error"] = "Invalid integer for --forensics-window: %s" % val
+					return opts
+				var w_val: int = val.to_int()
+				if w_val < 4 or w_val > 2048:
+					opts["error"] = "--forensics-window must be in [4, 2048] (got %d)" % w_val
+					return opts
+				opts["forensics_window"] = w_val
 			_:
 				opts["error"] = "Unknown argument: %s" % arg
 				return opts
@@ -208,6 +234,8 @@ func _initialize() -> void:
 	var map_path: String = str(opts["map"])
 	var max_ticks: int = int(opts["ticks"])
 	var seed_val: int = int(opts["seed"])
+	var forensics_out: String = str(opts.get("forensics_out", "")).strip_edges()
+	var forensics_window: int = int(opts.get("forensics_window", 128))
 
 	var terr := _Terrain.new()
 	var lr: Dictionary = terr.load_map(map_path)
@@ -250,10 +278,16 @@ func _initialize() -> void:
 			ai_inst.replay_mode = false
 			ai_inst.import_state(ai_state)
 
+	var foren_ring: RefCounted = null
+	if not forensics_out.is_empty():
+		foren_ring = _Forensics.SyncHistoryRing.new(forensics_window, true, forensics_window)
+
 	var alive_per_f: Array[int] = []
 	alive_per_f.resize(sim.num_factions)
 	for _tick_i in range(max_ticks):
 		sim.step_fixed_tick()
+		if foren_ring != null:
+			foren_ring.call("record_tick", sim, true)
 		alive_per_f.fill(0)
 		for u in sim.units:
 			if bool(u["alive"]):
@@ -283,6 +317,11 @@ func _initialize() -> void:
 	var lockstep_int: int = sim.compute_sim_lockstep_hash()
 	var lockstep_hex: String = String.num_uint64(lockstep_int, 16).lpad(16, "0")
 	var final_ticks: int = int(sim.sim_tick)
+	var forensics_saved: bool = false
+	if foren_ring != null:
+		forensics_saved = bool(foren_ring.call("save_trace_json", forensics_out))
+		foren_ring.call("clear")
+		foren_ring = null
 	var elapsed_ms: int = int(Time.get_ticks_msec() - t0_ms)
 
 	# Release all simulation & terrain references cleanly so 0 orphan nodes remain.
@@ -310,5 +349,11 @@ func _initialize() -> void:
 		"per_faction": per_faction,
 		"elapsed_ms": elapsed_ms,
 	}
+	if not forensics_out.is_empty():
+		payload["forensics_trace_path"] = forensics_out
+		payload["forensics_saved"] = forensics_saved
+		if not forensics_saved:
+			payload["ok"] = false
+			payload["error"] = "Failed to save forensics trace to: %s" % forensics_out
 	_emit_json(payload)
-	quit(0)
+	quit(0 if bool(payload["ok"]) else 1)

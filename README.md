@@ -6,7 +6,7 @@
 
 *Author once in 4-View, `.aseprite`, `.vox`, `.glb`, `vscsg/2`, or `vsply/1` — ship crisp pixel-locked `2D` worlds (`1 DC`, `<= 256 KB` VRAM) or full `6-DOF` Godot 4 RD Compute `3D` RTS battlefields (`CombatDC <= 18`, pure-`int64` Lockstep) with built-in AI Agent Skills.*
 
-[![Version](https://img.shields.io/badge/version-v1.7.0-2ea44f?style=flat-square)](VERSION)
+[![Version](https://img.shields.io/badge/version-v1.7.1-2ea44f?style=flat-square)](VERSION)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-ff6b35?style=flat-square)](https://najikun.github.io/sprite-stack-studio/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Godot 4.3+ / 4.4+](https://img.shields.io/badge/Godot-4.3%2B%20%2F%204.4%2B-478cbf?style=flat-square)](adapters/godot/README_GODOT4.md)
@@ -46,7 +46,7 @@ Building crisp, pixel-aligned 2.5D/3D voxel games and RTS battlefields usually f
 - **Dual-Mode Rendering from One Source:** Export the same voxel asset to **Path A** (ultra-light 2D sprite-stacking & unified 2D canvas terrain) or **Path B** (compact binary `.vsvox` volumes rendered by 10 GLSL 450 RD Compute shaders with LRU impostors and 6-DOF ray-marching).
 - **Zero Engine Lock-In & Drop-In SDK:** Ship directly into any Godot 4.3+/4.4+ project via `cli.py install-sdk`, run in any browser with the zero-framework WebGL2 / Canvas2D runtimes, or share zero-CORS standalone `.html` turntables.
 - **Deterministic & Hardware-Budgeted:** Hard-capped draw calls (`1 DC` 2D terrain, `<= 18` 3D combat DCs, `<= 4` strategic zoom DCs), pure-`int64` `Q10` lockstep simulation across `20/60/144 Hz`, and `G1–G36` Godot Vulkan gates with cross-runtime mutation-audited conformance (`conformance_v170.json`, `scripts/mutation_gate_audit.py`).
-- **AI-Native by Design:** Ships with a `143`-line frozen SDK contract (`LLM_CONTRACT.md`), closed-loop visual QA (`author-check`, `look-round`, `--biome`), headless closed-loop craft (`engine/aesthetic_qa.py`, `engine/agent_loop.py`), a zero-dependency pure-stdlib MCP server (`scripts/voxelstack_mcp.py`, `8` tools, Dual-Context `Studio Repo Only`, `--allow-dir`), machine-routable docs (`doc-route`), and `5` progressive-disclosure Agent Skills installable via `npx`.
+- **AI-Native by Design (`v1.7.1` AI Singularity):** Ships with a live zero-drift capability registry (`engine/capabilities.py`), a `143`-line frozen SDK contract (`LLM_CONTRACT.md`), closed-loop visual QA (`author-check`, `look-round`, `--biome`, `aesthetic_qa`, `agent_loop`), a zero-dependency pure-stdlib MCP `2024-11-05` server (`scripts/voxelstack_mcp.py`: **`12`** orthogonal tools `<= 14 KiB`, **`13`** static Resources + **`4`** URI Templates, **`7`** Mastery Prompts), **`21`** dynamic `doc-route` topics, and **`7`** progressive-disclosure Agent Skills installable via `npx` (including `npx voxelstack-skills mcp-config`).
 
 ---
 
@@ -142,9 +142,9 @@ python3 cli.py install-sdk --out /path/to/your_game/addons/voxel_path_b --with-t
 
 > Pass `--clean` on upgrades to refresh SDK and template assets deterministically.
 
-### 3. AI Agent Skills Suite (`npx` & Claude Code Marketplace — `0` Deps)
+### 3. AI Agent Skills Suite & MCP Setup (`npx` & Claude Code Marketplace — `0` Deps)
 
-Equip Antigravity, Claude Code, Cursor, Codex, Windsurf, Copilot, Cline, or OpenCode with VoxelStack Studio's `5` specialized skills:
+Equip Antigravity, Claude Code, Cursor, Codex, Windsurf, Copilot, Cline, or OpenCode with VoxelStack Studio's `7` orthogonal skills and pure-stdlib MCP server:
 
 ```bash
 # Claude Code Plugin Marketplace (.claude-plugin/marketplace.json)
@@ -154,11 +154,12 @@ Equip Antigravity, Claude Code, Cursor, Codex, Windsurf, Copilot, Cline, or Open
 # Agent Skills Open Standard (works immediately from GitHub)
 npx skills add NaJiKuN/sprite-stack-studio
 
-# Built-in zero-dependency installer (Node.js >= 18) — GitHub or npm
+# Built-in zero-dependency installer & MCP config generator (Node.js >= 18)
 npx github:NaJiKuN/sprite-stack-studio list
 npx github:NaJiKuN/sprite-stack-studio install --agent antigravity --scope project
+npx github:NaJiKuN/sprite-stack-studio mcp-config --client antigravity --repo /path/to/sprite-stack-studio --write
+npx github:NaJiKuN/sprite-stack-studio capabilities --json
 npx github:NaJiKuN/sprite-stack-studio doctor
-npx voxelstack-skills install --agent claude --scope project
 ```
 
 > **Inside this repository:** `.agents/skills.json` already enables automatic Antigravity skill discovery directly from `skills/` with zero file duplication.
@@ -213,7 +214,7 @@ npx voxelstack-skills install --agent claude --scope project
 
 ### 5. Web Studio, `REST API v2` & Standalone Viewers
 - **Modular FastAPI `/api/v2/*`:** `20` documented endpoints across `csg_ref.py`, `maps_roster.py`, and `spritesheet.py`, guarded by `16 MiB` streaming body limits (`413`) and strict path-traversal rejection.
-- **Live WebGL2 Track B Scene Editor (`track_b_editor_gl.js`, `sw.js v285`):** 7-texture GLSL ES 3.00 mirror of `VoxelTerrainCanvas2D` with `Raise/Lower/Smooth/Flatten/Road/Crater` sculpt brushes, `20`-step `Undo/Redo`, RFC-1950 zlib map loading, prop placement, Water Lab parity (`Enhanced Water`, `Pixel Stepping 0–16`, `Trail Budget 20–128`, `Demo Turning Wake`, `Wipe A/B`, lazy `8,192 B` wake LUT), Foliage & Air Lab (`Interactive Grass`, `Wind Dir`/`Wind`, `Test Rotor Hover`, live crater shockwaves, zero-uniform `flutterAmp = 0.0` `registerBrushPartingSource`, `0 B` extra VRAM), `v1.6.6` `sprite_stack_runtime.js` JS motion parity & Canvas2D FX helpers (`drawRotorBlurDisc2D`/`drawSignalArc2D`), `v1.6.7`/`v1.6.8` `vsvfx/1` + PixelFX craft runtime (`playVfxTree` with finite TTL & `act_summary`, `VFX_RAMPS` `25`, `fitRamp`, `ALL_VFX_PRESETS` `24`, `bayer4Keep`, `evalVfxEase`, `vfxCycle`, `vfxLoopNoise`, behind-ink `"lighter"` glow in `drawVfxTree2D`), and one-click `.zip` export.
+- **Live WebGL2 Track B Scene Editor & Studio UI (`track_b_editor_gl.js`, `sw.js v286`):** Topbar workspace switcher (`Craft`, `World & Track B`, `Export & QA`), Unified Telemetry Bar, `Ctrl+K` Command Palette, light/dark `data-theme`, client-side `vssyncforensics/1` Lockstep Diff Viewer, 7-texture GLSL ES 3.00 mirror of `VoxelTerrainCanvas2D` with sculpt brushes, `20`-step `Undo/Redo`, Water Lab, Foliage & Air Lab, Tactical Lab (`u_searchlights[4]`, `vpl_light_steps`, `WAVE_SONIC`/`WAVE_LASER`), `vsvfx/1` PixelFX runtime, and one-click `.zip` export.
 - **Zero-CORS Standalone HTML Viewers & WebGL2 `v1.6.2` Modes (`voxel_gl_runtime.js` / `export-single-html --view-mode`):** Ship self-contained offline viewers in **WebGL2** (`--mode webgl2`, 5-Mood FX Lab) or **Zero-WebGL Span-RLE Canvas2D** (`--mode canvas2d`, `< 45 KB`), featuring draw-order-invariant **`D24 Depth-Bucket`** (`G4` compositing), **`SPRITE STACK` 6-DOF slice-card mode**, live diagonal **`WIPE`** (`FINAL | SPRITE STACK | NORMALS | VOLUME AO`), and **`window.VoxelViewer.setViewMode(...)`**. Try the live build at [najikun.github.io/sprite-stack-studio](https://najikun.github.io/sprite-stack-studio/).
 
 ---
@@ -309,31 +310,34 @@ rig.render_frame([tank], {"sun_az_deg": 135.0, "sun_el_deg": 42.0}, delta)
 
 ---
 
-## AI Agent Skills Suite
+## AI Agent Skills Suite & MCP Trinity
 
-VoxelStack Studio ships `5` self-contained, progressive-disclosure Agent Skills (`<= 140` lines per `SKILL.md`, `11` on-demand `references/*.md`, strict intra-skill links, and dual **Studio Repo** vs **Exported Godot Project** context separation):
+VoxelStack Studio ships **`7`** self-contained, progressive-disclosure Agent Skills (`<= 140` lines per `SKILL.md`, **`18`** focused 4-Layer Mastery `references/*.md` cards `<= 220` lines each, strict intra-skill links, and dual **Studio Repo** vs **Exported Godot Project** context separation):
 
-| Skill | Focus & Trigger Scope | `SKILL.md` | References |
-| :--- | :--- | :---: | :--- |
-| [`voxelstack-studio`](skills/voxelstack-studio/SKILL.md) | Onboarding, 2D vs Path B 3D architecture router, `22` CLI subcommands, `13` `doc-route` topics | `102` lines | `cli_command_map.md`, `verification_gates.md` |
-| [`voxelstack-sprite-stacking`](skills/voxelstack-sprite-stacking/SKILL.md) | `vscsg/2`, `vsply/1`, `author-check`, `export-path-a`, `import-slices`, `.aseprite`, craft invariants | `93` lines | `vscsg2_reference.md`, `vsply1_reference.md`, `author_check_gates.md` |
-| [`voxelstack-2d-engine`](skills/voxelstack-2d-engine/SKILL.md) | `SpriteStack2D`, `SpriteStackBatch2D`, `SpriteStackAngleCache2D`, `VoxelTerrainCanvas2D`, `vst2d/1`, `template_2d/` | `73` lines | `unified_2d_api.md`, `vst2d_and_export.md` |
-| [`voxelstack-godot-path-b`](skills/voxelstack-godot-path-b/SKILL.md) | `VoxelViewportRig`, `VoxelWorldBatch3D`, `HeightMapTerrain`, `VoxelVfxDirector`, `rts_template/`, `VSRS v2` / `.vsrj` | `75` lines | `path_b_runtime_and_vfx.md`, `rts_lockstep_and_factions.md` |
-| [`voxelstack-maps-rosters-web`](skills/voxelstack-maps-rosters-web/SKILL.md) | `vsmap/1`, `vsroster/1`, `/api/v2/*` routers & security limits, `track_b_editor_gl.js`, `window.VoxelViewer` | `78` lines | `rest_api_v2.md`, `maps_rosters_webgl2.md` |
+| Skill | Focus & Trigger Scope | References |
+| :--- | :--- | :--- |
+| [`voxelstack-studio`](skills/voxelstack-studio/SKILL.md) | Onboarding, 7-skill track router, `22` CLI subcommands, `21` `doc-route` topics, `G1–G36` gates | `cli_command_map.md`, `verification_gates.md` |
+| [`voxelstack-sprite-stacking`](skills/voxelstack-sprite-stacking/SKILL.md) | `vscsg/2` (`13` ops), `vsply/1` (`7` ops), `author-check`, `aesthetic_qa`, `2x HD`, `PixelPresenter2D`, `.aseprite` | `vscsg2_reference.md`, `vsply1_reference.md`, `author_check_gates.md` |
+| [`voxelstack-2d-engine`](skills/voxelstack-2d-engine/SKILL.md) | `VoxelTerrainCanvas2D`, `SpriteStack2D`, `SpriteStackBatch2D`, `SpriteStackAngleCache2D`, `PixelPresenter2D`, `vst2d/1`, `template_2d/` | `terrain_canvas2d_api.md`, `sprite_stack_and_batch_api.md`, `presenter_and_template2d.md`, `vst2d_and_export.md` |
+| [`voxelstack-vfx-motion-tactical`](skills/voxelstack-vfx-motion-tactical/SKILL.md) | `vsvfx/1` (`24` presets, `25` ramps), `SpriteStackMotion2D` (`18` classes), Water/Foliage/Searchlights/VPL/Waves & `6` Composability Recipes | `pixelfx_vsvfx1_mastery.md`, `motion_primitives_mastery.md`, `tactical_env_composability.md` |
+| [`voxelstack-godot-path-b`](skills/voxelstack-godot-path-b/SKILL.md) | `VoxelViewportRig`, `VoxelWorldBatch3D`, `HeightMapTerrain`, `VoxelVfxDirector`, `rts_template/`, `.vsrj`/`VSRS v2`, `RtsSyncForensics` | `path_b_runtime_and_vfx.md`, `rts_lockstep_and_factions.md` |
+| [`voxelstack-maps-rosters-web`](skills/voxelstack-maps-rosters-web/SKILL.md) | `vsmap/1`, `vsroster/1`, `/api/v2/*` (`20` routes), `track_b_editor_gl.js` (`v286`), Tactical Lab, Forensics Diff & `window.VoxelViewer` | `rest_api_v2.md`, `maps_rosters_webgl2.md` |
+| [`voxelstack-ai-craft-mcp`](skills/voxelstack-ai-craft-mcp/SKILL.md) | Pure-stdlib MCP `2024-11-05` (`12` tools, `13+4` Resources, `7` Prompts), `studio_introspect`, `22` repair codes & Anti-Goodhart loop | `mcp_trinity_reference.md`, `diagnostic_repair_cookbook.md` |
 
 - **Supported Agents (`8` + `all`):** `antigravity` *(default)*, `claude`, `cursor`, `codex`, `windsurf`, `copilot`, `cline`, `opencode` — across `--scope project` and `--scope global`, `--mode copy` and `--mode symlink`.
-- **Installer Safety Guards (`bin/voxelstack-skills.mjs` & `.claude-plugin/`):** Blocks `--mode symlink` from ephemeral `_npx` caches; detects broken symlinks via `lstatSync`; merges deterministic `.voxelstack-skills-manifest.json` without touching third-party skills; guards against `.agents/skills.json` collisions; ships zero-duplication Claude Code Marketplace manifests (`.claude-plugin/plugin.json` + `marketplace.json`).
-- **CLI & REST Discovery:** `python3 cli.py doc-route skills --schema-json` · `GET /api/v2/doc-route/skills`.
+- **Installer & MCP Guards (`bin/voxelstack-skills.mjs` & `.claude-plugin/`):** `list`, `install`, `uninstall`, `doctor`, `mcp-config`, `capabilities` with zero external deps; blocks `--mode symlink` and `--repo` from ephemeral `_npx` caches; detects broken symlinks via `lstatSync`; merges `.voxelstack-skills-manifest.json` & MCP configs safely; ships zero-duplication Claude Code Marketplace manifests.
+- **CLI & REST Discovery:** `python3 cli.py doc-route skills --schema-json` · `python3 cli.py doc-route capabilities --schema-json` · `GET /api/v2/doc-route/{topic}` (`21` topics).
 
 ---
 
 ## Verification & Engineering Benchmarks
 
-| Metric / Gate | Enforced Bar | Measured (`v1.7.0`) |
+| Metric / Gate | Enforced Bar | Measured (`v1.7.1`) |
 | :--- | :---: | :---: |
-| Python Unit, API, Pipeline & Anti-Drift Suites | `0` failures · `0 ResourceWarning` | **`365 / 365` PASS** |
-| Node.js Math, WebGL2 Deform, Water, Foliage, Motion, VFX & Skills CLI (`node --test`) | `0` failures · `0` external deps | **`76 / 76` PASS** (`14` CLI + `13` Math + `7` `v1.6.2` + `7` `v1.6.4` + `7` `v1.6.5` + `9` `v1.6.6` + `7` `v1.6.7` + `7` `v1.6.8` + `5` `v1.7.0`) |
-| Frontend & Runtime JS Syntax + `sw.js` Cache | `22/22` `node --check` · `32` `SHELL_URLS` | **`22 / 22` PASS** (`voxelstack-shell-v285`) |
+| Python Unit, API, Pipeline, Anti-Drift & Singularity Suites | `0` failures · `0 ResourceWarning` | **`381 / 381` PASS** |
+| Node.js Math, WebGL2, Water, Foliage, Motion, VFX, UI & Skills/MCP CLI (`node --test`) | `0` failures · `0` external deps | **`82 / 82` PASS** |
+| Frontend & Runtime JS Syntax + `sw.js` Cache | `22/22` `node --check` · `32` `SHELL_URLS` | **`22 / 22` PASS** (`voxelstack-shell-v286`) |
+| MCP `2024-11-05` Capability Surface (`scripts/voxelstack_mcp.py`) | `12` tools `<= 14 KiB` · `13+4` Resources · `7` Prompts | **`12` tools (`12,311 B`)** · **`13+4` Resources** · **`7` Prompts** |
 | Godot 4.4.1 Modular Gates (`G1–G36`, Headless + Live Vulkan) | `10/10` RD GLSL 450 · `0` leaked RIDs | **PASS** (`orphans_delta = 0`) |
 | Path B 3D RTS Draw Calls & Shadow Atlas Budget | `CombatDC <= 18` · `9/9 <= 4` · `ShdSB <= 13/16` | **`CombatDC = 6–14`** · **`9/9 = 3`** · **`ShdSB = 4/16`** |
 | Unified 2D Terrain (`Track B`, `129×129`, Height Pyramid) | `1 DC` · `<= 262,144 B` (`256 KB`) VRAM | **`1 DC`** · **`249,418 B`** · **`0`** parity diff px |
@@ -343,10 +347,10 @@ VoxelStack Studio ships `5` self-contained, progressive-disclosure Agent Skills 
 Run the full cross-language verification matrix from the repository root:
 
 ```bash
-# 1. Full Python test & Anti-Drift suite (365 tests, 0 ResourceWarning)
-python3 -W default -m unittest discover -s tests -p "test_*.py"
+# 1. Full Python test, Anti-Drift & AI Singularity suite (381 tests, 0 ResourceWarning)
+python3 -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"
 
-# 2. Node.js WebGL2 deform, Water, Foliage, Motion, VFX, Skills CLI & math tests (76 tests) + JS syntax (22 scripts) + npm pack
+# 2. Node.js WebGL2, Water, Foliage, Motion, VFX, UI, Skills & MCP CLI tests (82 tests) + JS syntax (22 scripts) + npm pack
 node --test tests/*.mjs
 for f in runtime/*.js frontend/*.js frontend/modules/*.js bin/*.mjs; do node --check "$f" || exit 1; done
 npm pack --dry-run --json
@@ -367,15 +371,15 @@ python3 cli.py sim-probe --factions vanguard,synapse,nomad --ticks 120 --json
 
 ```text
 sprite_stack_studio/
-├── VERSION, LICENSE, package.json      # v1.7.0 single source of truth, MIT License, zero-dep npm package
+├── VERSION, LICENSE, package.json      # v1.7.1 single source of truth, MIT License, zero-dep npm package
 ├── .agents/skills.json                 # Antigravity zero-duplication skill discovery -> skills/
 ├── .claude-plugin/                     # Claude Code plugin & marketplace manifests (voxelstack-skills)
-├── bin/voxelstack-skills.mjs           # Zero-dependency npx skills installer (8 agents + 5 safety guards)
+├── bin/voxelstack-skills.mjs           # Zero-dependency npx skills & MCP config CLI (8 agents + safety guards)
 ├── cli.py                              # Headless CLI (22 subcommands: build, import, export, QA, sim-probe, doc-route)
 ├── server.py & server_routers/         # FastAPI Web Studio backend & modular /api/v2/* routers (16 MiB caps)
-├── engine/                             # Pure-Python compilers (.vsvox, vscsg/2, rig/IK, spec_kits, motion_qa, vsply/1, .aseprite, vsmap/1, vsroster/1, ST-AN, Track A/B, HTML)
-├── frontend/ & runtime/                # Zero-framework WebGL2 Studio (sw.js v285), Track B editor & standalone runtimes
-├── skills/                             # 5 progressive-disclosure AI Agent Skills (<= 140 lines each) + 11 references/*.md
+├── engine/                             # Pure-Python compilers (capabilities, doc_router, .vsvox, vscsg/2, rig/IK, spec_kits, motion_qa, vsply/1, .aseprite, vsmap/1, vsroster/1, ST-AN, Track A/B, HTML)
+├── frontend/ & runtime/                # Zero-framework WebGL2 Studio (sw.js v286), Track B editor & standalone runtimes
+├── skills/                             # 7 progressive-disclosure AI Agent Skills (<= 140 lines each) + 18 references/*.md
 ├── adapters/blender/                   # Blender .vsvox / Path A export bridge (mesh_voxelizer + smallest-island coloring)
 ├── adapters/godot/                     # Godot 4.3+/4.4+ runtimes & projects:
 │   ├── SpriteStack*.gd & VoxelTerrainCanvas2D.gd   # Unified 2D Engine (Path A+ / Track B)
@@ -385,7 +389,7 @@ sprite_stack_studio/
 │   └── vertical_slice/                             # Reference physical showcase, 38 .vsvox assets & Gates G1–G36
 ├── scripts/                            # Asset builders, SSIM golden runner, Vulkan profiler, headless_scene_critic.py, lockstep_forensics.py, mutation_gate_audit.py & voxelstack_mcp.py (Studio Repo Only)
 ├── docs/                               # Deep engine reference, AI builder contract, dev plan & showcase media
-└── tests/                              # 365 Python tests, 76 Node.js tests & SSIM golden baselines
+└── tests/                              # 381 Python tests, 82 Node.js tests & SSIM golden baselines
 ```
 
 ---

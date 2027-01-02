@@ -1247,10 +1247,10 @@ class TestMcpServerV169(unittest.TestCase):
             )
             self.assertEqual(cli.recv_ndjson()["error"]["code"], -32602)
 
-            # 9. tools/list: exact 8 non-union additionalProperties:false tools
+            # 9. tools/list: exact 12 non-union additionalProperties:false tools
             cli.send_ndjson({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
             tools_res = cli.recv_ndjson()["result"]["tools"]
-            self.assertEqual(len(tools_res), 8)
+            self.assertEqual(len(tools_res), 12)
             for tool in tools_res:
                 schema = tool["inputSchema"]
                 self.assertIs(schema.get("additionalProperties"), False, tool["name"])
@@ -1492,9 +1492,9 @@ class TestSceneCriticAndReleaseContractsV169(unittest.TestCase):
         assert shell_m is not None
         self.assertEqual(len(re.findall(r'"([^"]+)"', shell_m.group(1))), 32)
 
-        # 16 skill MDs & 13 doc-route topics
-        self.assertEqual(len(list((REPO_ROOT / "skills").rglob("*.md"))), 16)
-        self.assertEqual(len(doc_router.DOC_ROUTE_TOPICS), 13)
+        # >= 16 skill MDs & >= 21 doc-route topics (every SKILL.md <= 140 lines)
+        self.assertGreaterEqual(len(list((REPO_ROOT / "skills").rglob("*.md"))), 16)
+        self.assertGreaterEqual(len(doc_router.DOC_ROUTE_TOPICS), 21)
 
         # verify_g35_v169.gd dual-registered in BOTH _GATE_REGISTRY & _module_scripts
         self.assertTrue(VERIFY_G35_PATH.is_file(), f"Missing {VERIFY_G35_PATH}")

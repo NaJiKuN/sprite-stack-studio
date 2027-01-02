@@ -1,6 +1,6 @@
 # `vst2d/1` Schema, Exporters & Clean-Room Godot 4.4 Snippet
 
-See [SKILL.md](../SKILL.md) for the Dual-Context table and 4 footgun guards, and [unified_2d_api.md](./unified_2d_api.md) for full GDScript signatures.
+See [SKILL.md](../SKILL.md) for the Dual-Context table and 4 footgun guards, and the 3 focused API cards ([terrain_canvas2d_api.md](./terrain_canvas2d_api.md), [sprite_stack_and_batch_api.md](./sprite_stack_and_batch_api.md), [presenter_and_template2d.md](./presenter_and_template2d.md)) for full GDScript signatures.
 
 ---
 
@@ -80,6 +80,8 @@ Exported by `VoxelTerrainCanvas2D.export_scene_state_dict()` and `cli.py export-
 - `lighting.vpl_light_steps` *(optional — **omitted** when `0`)*: `int` in `[0..32]` (`0` = disabled, `>= 2` enables chroma-preserving stepped lighting and bypasses `shading_bands` Bayer dither).
 - `searchlights` *(optional — **omitted** when empty)*: max `4`, validated identically by Godot `VoxelTerrainCanvas2D.gd`, Python `engine/tileset_exporter.py` (`validate_vst2d_searchlights()`), and `POST /api/v2/maps/export-canvas2d`. Keys: `id` (`^[A-Za-z0-9_-]{1,64}$`), `origin_vox` (`[x,y,z]`), `target_xy` (`[x,y]`), `cone_rad` (`[0.02..1.35]`), `range_vox` (`(0..512]`), `color` (`RGB` in `[0..1]`), `intensity` (`[0..4]`), `behavior_mode` (`0=static`, `1=sweep`, `2=circle`, `3=follow`), `sweep_amp_rad` (`[0..pi]`), `sweep_speed` (`[-16..16]`), `orbit_radius_vox`, `phase`.
 - `tactical` *(optional — **omitted** by `export_scene_state_dict()` when `fow_enabled == false` and `rings` is empty)*: `fow_enabled` (`bool`), `rings` (max `16`, `pos_xy` in `[-8192..8192]`, `radius_vox` in `(0..512]`, `width_vox` in `(0..32]`, `color` RGB or RGBA in `[0..1]`, `dashed` `bool`).
+- `water` *(optional — **omitted** when defaults)*: 9 validated keys (`enhanced`, `layers_mask`, `quantize_levels`, `caustics_strength`, `ripple_strength`, `shore_foam_rings`, `bed_refraction_strength`, `wave_amp`, `trail_budget`).
+- `foliage` *(optional — **omitted** when defaults)*: 7 validated keys (`grass_enhanced`, `grass_density`, `grass_blade_height_px`, `grass_bend_gain`, `wind_vec_xy`, `wind_gust_strength`, `wind_gust_freq`).
 - `map_path`: rejects null bytes, backslashes, and `..` traversal.
 
 ---
@@ -118,11 +120,12 @@ Exports a `.vsmap.json` map into a portable Godot 4.4 `VoxelTerrainCanvas2D` bun
 python3 cli.py export-terrain-2d map.vsmap.json --out exports/terrain_2d [--yaw-deg 0] [--pitch-deg 42.8] [--pixel-scale 2] [--state-json preset.vst2d.json] [--godot-res-dir res://terrain_2d] [--scripts-res-dir res://] [--no-bundle-scripts]
 ```
 
-### Companion Asset Exporters (Path A & Spritesheets)
+### Companion Asset Exporters (Path A, `2x HD` Spritesheets & `PixelPresenter2D`)
 
 ```bash
-python3 cli.py export-path-a grizzly_v2.vsvox --out exports/unit_path_a [--scale 1.0] [--scale2x-sizes 1.5,2] [--asset-id unit_id] [--no-dedup]
-python3 cli.py export-spritesheet grizzly_v2.vsvox --out exports/unit_sheet [--dirs 16] [--shadow projected|oval|none] [--outline 0|1|2] [--maps normal,emissive,depth] [--godot-res-dir res://sheets] [--asset-id unit_id]
+python3 cli.py export-path-a grizzly_v2.vsvox --out exports/unit_path_a [--scale 1.0] [--scale2x-sizes 1.5,2] [--hd-subpixel-2x] [--asset-id unit_id] [--no-dedup]
+python3 cli.py export-spritesheet grizzly_v2.vsvox --out exports/unit_sheet [--dirs 16] [--shadow projected|oval|none] [--outline 0|1|2] [--maps normal,emissive,depth] [--hd-subpixel-2x] [--godot-res-dir res://sheets] [--asset-id unit_id]
+python3 cli.py export-single-html grizzly_v2.vsvox --out exports/unit_viewer.html [--mode webgl2|canvas2d] [--view-mode final|sprite_stack|normals|volume_ao|wipe] [--presenter nearest|sharp_bilinear|integer|crt_subtle]
 ```
 
 ---

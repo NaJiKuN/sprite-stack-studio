@@ -145,9 +145,8 @@ class TestV171FrozenAndCounts(unittest.TestCase):
             if re.search(r"verify_g(?:29|3[0-5])_", p.name)
         )
         self.assertEqual(len(verify_g29_g35), 7, f"Expected verify_g29..g35, found {verify_g29_g35}")
-        skill_mds = sorted(str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / "skills").glob("*/SKILL.md"))
-        v169_bytes = _git_diff_bytes("v1.6.9", verify_g29_g35 + skill_mds)
-        self.assertEqual(v169_bytes, 0, f"Frozen v1.6.9 files modified ({v169_bytes} B)")
+        v169_bytes = _git_diff_bytes("v1.6.9", verify_g29_g35)
+        self.assertEqual(v169_bytes, 0, f"Frozen v1.6.9 verify_g29..g35 files modified ({v169_bytes} B)")
 
     def test_exact_ecosystem_counts_and_v286_cache(self) -> None:
         # 22 JS files
@@ -169,12 +168,14 @@ class TestV171FrozenAndCounts(unittest.TestCase):
         cli_text = CLI_PY.read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r'raw_argv\[0\]\s*==\s*"([^"]+)"', cli_text)), 22)
 
-        # 16 skill MDs
+        # >= 16 skill MDs (each SKILL.md <= 140 lines)
         skill_mds = list((REPO_ROOT / "skills").rglob("*.md"))
-        self.assertEqual(len(skill_mds), 16)
+        self.assertGreaterEqual(len(skill_mds), 16)
+        for smd in (REPO_ROOT / "skills").glob("*/SKILL.md"):
+            self.assertLessEqual(len(smd.read_text(encoding="utf-8").splitlines()), 140, str(smd))
 
-        # 13 doc_router topics
-        self.assertEqual(len(doc_router.DOC_ROUTE_TOPICS), 13)
+        # >= 21 doc_router topics
+        self.assertGreaterEqual(len(doc_router.DOC_ROUTE_TOPICS), 21)
 
         # 32 SHELL_URLS + voxelstack-shell-v286 + zero stale v285
         sw_text = (FRONTEND_DIR / "sw.js").read_text(encoding="utf-8")

@@ -98,12 +98,13 @@ Pure-`int64` navigation, LOS, shadowcasting FOW, blast diffraction (`Q10-CBO`), 
 - **Journal API:** `make_command(tick, faction, cmd_type, args)`, `record(cmd)`, `get_commands_for_tick(tick)`, `encode_journal(final_tick, final_hash)`, `decode_journal(bytes)`, `save_journal_file(path, ...)`, `load_journal_file(path)`.
 - **Snapshot API:** `encode_snapshot(sim, terrain_opt)`, `validate_snapshot_bytes(bytes)`, `decode_snapshot(sim, bytes, terrain_opt)`, `save_snapshot_file(path, sim, terrain_opt)`, `load_snapshot_file(path, sim, terrain_opt)`.
 
-## External Lockstep Forensics (`v1.7.0`, Studio Repo Only)
+## External Lockstep Forensics (`vssyncforensics/1`, Studio Repo Only)
 
 Non-invasive diagnostic helpers keeping `0 B` diff on `rts_template/*` and preserving `3592460399058673855`:
 
 - **`adapters/godot/vertical_slice/RtsSyncForensics.gd`:** exact 7-part partition of `compute_sim_lockstep_hash()` (`units`, `projectiles`, `build_queues`, `resources`, `craters`, `flow_meta`, `rng`) with lossless 16-char lowercase hex encoding for 62/64-bit hashes/masks, decimal-string encoding for signed `*_i64` fields, chronological ring unwrap (`SyncHistoryRing`, default `capacity = 256`, `capture_details = false`), and fail-closed `no_overlapping_ticks` / `truncated_before_divergence` diagnostics.
-- **`scripts/lockstep_forensics.py`:** stdlib-only CLI and library mirroring `RtsSyncForensics.diff_traces()` over exported JSON traces (exit `0` identical / exit `2` diverged with structured JSON autopsy).
+- **`sim-probe` trace export (`run_sim_probe.gd` + `cli.py`):** pass `--forensics-out <trace.json>` and optional `--forensics-window <4..2048>` (default `128`) to emit a `vssyncforensics/1` JSON trace directly from headless `sim-probe` without touching frozen `rts_template/`.
+- **`scripts/lockstep_forensics.py` & MCP `sim_diff_forensics`:** stdlib-only CLI, library, and Web Studio client-side diff viewer mirroring `RtsSyncForensics.diff_traces()` over exported JSON traces (exit `0` identical / exit `2` diverged with exact tick, subsystem, and entity autopsy).
 
 ## `RtsSkirmishAI.gd` & `RtsMatchLobby.gd`
 
@@ -122,6 +123,10 @@ Every flag below matches `cli.py` verbatim:
 # Headless deterministic skirmish balance probe (wraps run_sim_probe.gd)
 python3 cli.py sim-probe --factions vanguard,synapse --ticks 600 \
   --map res://rts_template/maps/skirmish_valley.vsmap.json --seed 1337 --godot godot --json
+
+# Export a vssyncforensics/1 trace directly from sim-probe (window 4..2048)
+python3 cli.py sim-probe --factions vanguard,synapse --ticks 120 --seed 1337 \
+  --forensics-out ./trace_a.json --forensics-window 128 --json
 
 # 3-FFA probe
 python3 cli.py sim-probe --factions vanguard,synapse,nomad --ticks 900 --json

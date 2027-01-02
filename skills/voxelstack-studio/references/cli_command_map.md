@@ -2,7 +2,7 @@
 
 Return to [SKILL.md](../SKILL.md). See also [verification_gates.md](./verification_gates.md).
 
-Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not invent flags or subcommands.
+Every subcommand and `--flag` below matches `cli.py` AST verbatim. Do not invent flags or subcommands.
 
 ## 1. Asset Authoring, Auditing & Refinement
 
@@ -10,8 +10,8 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 | :--- | :--- | :--- | :--- |
 | `build-csg` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--ref`, `--fit`, `--project-colors`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset`, `--kit-dir`, `--drop-floating` | Compile hierarchical `vscsg/1-2` JSON (+ optional `--ref` fit/de-light) to `.vsvox` + `.vsvox.json` |
 | `build-ply` | `spec_json` | `--out` / `-o` (req), `--asset-id`, `--preset`, `--drop-floating`, `--json` | Compile declarative `vsply/1` slice spec JSON to `.vsvox` + `.vsvox.json` |
-| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--biome` (`temperate\|desert\|arctic\|urban_ruins\|archipelago`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--vfx-frames`, `--gif` | Closed LLM check: build `.vsvox` + `look-round` + `validate-asset` (+ optional `G5` `--ref`, optional advisory `--biome` `aesthetic_qa`), **or** validate/render `vsvfx/1` JSON (`<= 40`-line JSON, advisory `64 px` `visual_qa`, multi-frame strip, pure-Pillow `FASTOCTREE` GIF, `errors[:4]`/`schema_notes[:4]`) |
-| `look-round` | `source` | `--out` / `-o` (req), `--biome` (`temperate\|desert\|arctic\|urban_ruins\|archipelago`), `--yaw`, `--elev`, `--asset-id`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--orientation-review`, `--category` | Render 6-pass Look-Round strip (1x + 4x NEAREST), 5-metric audit JSON (+ optional `G5` `multi_cue_diff`, optional `--biome` `aesthetic_audit`, or 5-view axis-only orientation review sheet) |
+| `author-check` | `source` | `--out` / `-o`, `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--biome` (`temperate\|desert\|arctic\|urban_ruins\|archipelago`), `--yaw`, `--elev`, `--preset`, `--asset-id`, `--drop-floating`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--vfx-frames`, `--gif` | Closed LLM check: build `.vsvox` + `look-round` + `validate-asset` (+ optional `G5` `--ref`, advisory `--biome` `aesthetic_qa`), **or** validate/render `vsvfx/1` JSON (`<= 40`-line JSON, `64 px` `visual_qa`, strip, pure-Pillow `FASTOCTREE` GIF) |
+| `look-round` | `source` | `--out` / `-o` (req), `--biome` (`temperate\|desert\|arctic\|urban_ruins\|archipelago`), `--yaw`, `--elev`, `--asset-id`, `--ref`, `--color-bands`, `--arcs`, `--focus`, `--changes`, `--orientation-review`, `--category` | Render 6-pass Look-Round strip (1x + 4x NEAREST), 5-metric audit JSON (+ optional `G5` `multi_cue_diff`, `--biome` `aesthetic_audit`, or 5-view axis-only orientation review sheet) |
 | `refine-ref` | `model_input` | `--ref` (req), `--out` / `-o` (req), `--asset-id`, `--split`, `--mirror-x`, `--max-carve`, `--strip-outline` (`auto\|0\|1`), `--projection` (`ortho\|perspective`), `--yaw`, `--elev`, `--fix-pose`, `--sun-az`, `--sun-el`, `--art-scale`, `--target-size`, `--preset` | Refine `.glb`/`.obj`/`.vox`/`.vsvox` against a reference image (pose, carve, de-light, split) |
 | `validate-asset` | `vsvox_file` | `--role` (`infantry\|vehicle\|aircraft\|building\|any`), `--json` | Validate GPU budgets, 32px slab fit, 26-conn floating voxels, sockets & role invariants |
 
@@ -19,16 +19,16 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 
 | Subcommand | Positional | Verified Flags | Purpose |
 | :--- | :--- | :--- | :--- |
-| `import-3d` | `bundle_dir` | `--out` / `-o`, `--preset` / `-p`, `--asset-id`, `--slices`, `--scale`, `--layout` (`auto_grid\|grid\|horizontal\|vertical`), `--padding`, `--normal-convention` (`opengl\|directx`), `--rounding`, `--symmetry` / `--no-symmetry`, `--faction-team` (`atc\|vid\|hfs`), `--maps`, `--zip`, `--no-runtime`, `--format` (`dual\|stack\|vsvox`), `--precompute-df` (`auto\|on\|off`), `--axis-convention`, `--orientation-sheet`, `--category` | Bake Sculta 3D GLB bundle (`model.glb` + locked views) with chirality-safe axis override & 5-view orientation sheet |
+| `import-3d` | `bundle_dir` | `--out` / `-o`, `--preset` / `-p`, `--asset-id`, `--slices`, `--scale`, `--layout` (`auto_grid\|grid\|horizontal\|vertical`), `--padding`, `--normal-convention` (`opengl\|directx`), `--rounding`, `--symmetry` / `--no-symmetry`, `--faction-team` (`atc\|vid\|hfs`), `--maps`, `--zip`, `--no-runtime`, `--format` (`dual\|stack\|vsvox`), `--precompute-df` (`auto\|on\|off`), `--axis-convention`, `--orientation-sheet`, `--category` | Bake 3D GLB bundle (`model.glb` + locked views) with chirality-safe axis override & 5-view orientation sheet |
 | `import-vox` | `vox_input` | `--out` / `-o` (req), `--asset-id`, `--preset`, `--format` (`vsvox\|dual\|stack`), `--precompute-df` (`on\|auto\|off`), `--sockets-json`, `--mirror-x`, `--no-runtime`, `--include-adapters` | Convert MagicaVoxel `.vox` file/dir into `.vsvox` + `.vsvox.json` |
 | `import-slices` | `input` | `--out` (req), `--asset-id`, `--part-id`, `--slice-size`, `--frames`, `--z-order` (`bottom-to-top\|top-to-bottom`), `--clips-json`, `--sockets-json`, `--ao-strength`, `--normal-sigma`, `--canonical-dz`, `--elev`, `--precompute-df` (`on\|off\|auto`), `--watch`, `--watch-once` | Compile `.aseprite`/`.ase`, Path A `metadata.json`, raw PNG strip, or named clips dir into `.vsvox` |
-| `export-aseprite` | `vsvox_file` | `-o` / `--out` (req) | Losslessly export `.vsvox` into multi-part/animated `.aseprite` with `@meta` |
+| `export-aseprite` | `vsvox_file` | `-o` / `--out` (req) | Losslessly export `.vsvox` into multi-part/animated `.aseprite` with hidden `@meta` |
 
 ## 3. 2D, Path A, Terrain & Standalone Web Export
 
 | Subcommand | Positional | Verified Flags | Purpose |
 | :--- | :--- | :--- | :--- |
-| `export-spritesheet` | `vsvox_or_vfx` | `--out` / `-o` (req), `--dirs`, `--shadow` (`projected\|oval\|none`), `--outline` (`0\|1\|2`), `--maps`, `--godot-res-dir`, `--asset-id`, `--fps`, `--cell-size`, `--frames`, `--aseprite-json` / `--no-aseprite-json`, `--hd-subpixel-2x` | Export multi-direction `.vsvox` spritesheet (+ optional symmetric 4-pass `2x` HD bake) + Godot 4 `SpriteFrames` `.tres` + Aseprite JSON, **or** transparent straight-alpha RGBA `vsvfx/1` VFX spritesheet (`64 px` default) + `_sheet.json` + `_aseprite.json` |
+| `export-spritesheet` | `vsvox_or_vfx` | `--out` / `-o` (req), `--dirs`, `--shadow` (`projected\|oval\|none`), `--outline` (`0\|1\|2`), `--maps`, `--godot-res-dir`, `--asset-id`, `--fps`, `--cell-size`, `--frames`, `--aseprite-json` / `--no-aseprite-json`, `--hd-subpixel-2x` | Export multi-direction `.vsvox` spritesheet (+ optional symmetric 4-pass `2x` HD bake) + Godot 4 `SpriteFrames` `.tres` + Aseprite JSON, **or** transparent straight-alpha RGBA `vsvfx/1` spritesheet (`64 px`) |
 | `export-path-a` | `vsvox_file` | `--out` / `-o` (req), `--scale`, `--scale2x-sizes`, `--asset-id`, `--no-dedup`, `--hd-subpixel-2x` | Export articulated `.vsvox` to unflattened Path A slice atlases + `metadata.json` (+ optional symmetric 4-pass `@2x` HD variant) |
 | `export-tileset` | *(none)* | `--biome` (req), `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--angles` (`1\|4`), `--maps`, `--seed`, `--godot-res-dir`, `--name` | Export voxel-baked 2D biome tileset + Godot 4.4 `TileSet` `.tres` + companion maps |
 | `export-map-2d` | `map_file` | `--out` / `-o` (req), `--mode` (`wang16\|blob47`), `--tile-vox`, `--floors`, `--elev-deg`, `--seed`, `--godot-res-dir` | Convert `vsmap/1` JSON into Godot 4.4 stacked `TileMapLayer` `.tscn` + tileset |
@@ -42,18 +42,19 @@ Every subcommand and `--flag` below is extracted verbatim from `cli.py`. Do not 
 | `generate-map` | *(none)* | `--biome`, `--players`, `--seed`, `--name`, `--grid`, `--cell-size`, `--splat-size`, `--out` / `-o` (req), `--json` | Generate deterministic Q22.10 multi-biome RTS map (`vsmap/1`) |
 | `validate-map` | `map_file` | `--json` | Validate `vsmap/1` RFC-1950 bounds, 2-layer Q10-FIM reachability & symmetry |
 | `build-roster` | `manifest` | `--out` / `-o`, `--force`, `--json` | Build, validate & dual-atlas LRU audit a multi-faction `vsroster/1` roster |
-| `sim-probe` | *(none)* | `--factions`, `--ticks`, `--map`, `--seed`, `--godot`, `--json` | Run deterministic headless Godot skirmish balance probe and emit JSON |
+| `sim-probe` | *(none)* | `--factions`, `--ticks`, `--map`, `--seed`, `--godot`, `--forensics-out`, `--forensics-window`, `--json` | Run deterministic headless Godot skirmish probe (+ optional `vssyncforensics/1` ring trace export) |
 | `install-sdk` | *(none)* | `--out` / `-o` (req), `--clean`, `--with-template`, `--with-2d-template` | Install Path B SDK + sibling `sprite_stack_2d/` (+ optional RTS/2D starter templates) |
-| `doc-route` | `topic` (opt) | `--list`, `--schema-json` | Read-only targeted documentation & JSON schema router (13 topics) |
+| `doc-route` | `topic` (opt) | `--list`, `--schema-json` | Dynamic read-only documentation & JSON schema router (**`21`** topics backed by `engine/capabilities.py`) |
 
-### Companion Scripts (Studio Repo Only — Not Subcommands)
+### Companion Scripts (Studio Repo Only — Not CLI Subcommands)
 
-| Script | Verified Flags | Purpose |
+| Script | Key Flags / Contract | Purpose |
 | :--- | :--- | :--- |
-| `scripts/headless_scene_critic.py` | `--map`, `--vfx`, `--playtest-scenario`, `--mode` (`headless\|vulkan`), `--out` (req), `--timeout` | Godot 4.4.1 in-situ `640×360` `2×2` proof board (`1292×764 px`), `scene_contrast_de`, dusk PointLight check & `vsplaytest/1` report (Studio Repo Only) |
-| `scripts/voxelstack_mcp.py` | `--allow-dir` (repeatable) | Pure-stdlib OS-isolated `stdio JSON-RPC 2.0` MCP server exposing `8` tools; respects `VOXELSTACK_MCP_ALLOWED_DIRS` path jail (Studio Repo Only) |
-| `scripts/lockstep_forensics.py` | *(JSON trace diff CLI)* | Stdlib-only hex/decimal-string `int64` lockstep trace diff autopsy mirroring `RtsSyncForensics.diff_traces()`; fail-closed on non-overlapping ticks and ring truncation (Studio Repo Only) |
-| `scripts/mutation_gate_audit.py` | `--json` | Real cross-runtime mutation-proven gate audit (`M01..M10` against `conformance_v170.json` inside a temporary directory, zero repo writes; Studio Repo Only) |
+| `scripts/voxelstack_mcp.py` | `--allow-dir <dir>` (repeatable) | Pure-stdlib OS-isolated `stdio JSON-RPC 2.0` (`2024-11-05`) MCP server: **`12`** tools (`<= 14 KiB`), **`13`** static Resources + **`4`** URI Templates, **`7`** Mastery Prompts |
+| `scripts/headless_scene_critic.py` | `--map`, `--vfx`, `--playtest-scenario`, `--mode` (`headless\|vulkan`), `--out` (req), `--timeout`, `--water-enhanced`, `--foliage-wind`, `--rotor-demo`, `--searchlights`, `--vpl-light-steps`, `--sonic-wave`, `--laser-beam`, `--burrow-demo`, `--jumpjet-demo`, `--presenter`, `--check-liveness` | Godot 4.4.1 in-situ `640×360` `2×2` proof board (`1292×764 px`), `scene_contrast_de`, dusk PointLight check, tactical toggles, static-frame liveness & `vsplaytest/1` report |
+| `scripts/lockstep_forensics.py` | `<trace_a.json> <trace_b.json> [--json]` | Stdlib-only lossless hex/decimal-string `int64` trace diff autopsy (`vssyncforensics/1`); exit `0` identical / `2` diverged |
+| `scripts/mutation_gate_audit.py` | `--json` | Cross-runtime mutation-proven gate audit (`M01..M10` vs `conformance_v170.json`, zero repo writes) |
+| `bin/voxelstack-skills.mjs` | `list`, `install`, `uninstall`, `doctor`, `mcp-config`, `capabilities` | Zero-dep Node `>= 18` CLI for installing the `7` Agent Skills and generating MCP configs |
 
 ## 5. Legacy Root Bake Mode (Not a Subcommand)
 

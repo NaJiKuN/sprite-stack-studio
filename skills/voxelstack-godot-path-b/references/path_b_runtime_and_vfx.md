@@ -162,10 +162,10 @@ var res: Dictionary = rig.carve_entity_sphere(entity, world_pos_vs, radius_vox, 
 - **10 RD GLSL 450 compute shaders** in `voxel_path_b/rd/`: `voxel_bake_impostor.glsl`, `voxel_bake_shadow.glsl`, `voxel_bloom_down.glsl`, `voxel_brick_carve.glsl`, `voxel_env_surf.glsl`, `voxel_env_wave.glsl`, `voxel_outline_comp.glsl`, `voxel_particles_sim.glsl`, `voxel_postfx_comp.glsl`, `voxel_shadow_compose.glsl`.
 - Verified push-constant layouts: impostor `80 B`, shadow `64 B`, outline `112 B`, postfx `32 B`.
 
-## Verification Commands (`G1–G29`)
+## Verification Commands (`G1–G36`)
 
 Gate registry in `adapters/godot/vertical_slice/tests/verify_vertical_slice.gd`:
-- `CORE` (`G1–G8`), `ENV` (`G9–G14`), `RTS` (`G15–G18`), `V15` (`G19–G20`), `G21`, `G22`, `G23` (`G23-FACTIONS`, `G23-PATH-A`), `G24` (`G24-PATH-A-PLUS`), `G25` (`G25-V156`), `G26` (`G26-V157`, `G26-ATMOSPHERE`), `G27` (`G27-V158`, `G27-TERRAIN2D`), `G28` (`G28-V159`), `G29` (`G29-V160`, `G29-UNIFIED-2D`).
+- `CORE` (`G1–G8`), `ENV` (`G9–G14`), `RTS` (`G15–G18`), `V15` (`G19–G20`), `G21`, `G22`, `G23` (`G23-FACTIONS`, `G23-PATH-A`), `G24` (`G24-PATH-A-PLUS`), `G25` (`G25-V156`), `G26` (`G26-V157`, `G26-ATMOSPHERE`), `G27` (`G27-V158`, `G27-TERRAIN2D`), `G28` (`G28-V159`), `G29` (`G29-V160`, `G29-UNIFIED-2D`), `G30` (`G30-WATER`), `G31` (`G31-FOLIAGE`), `G32` (`G32-MOTION`), `G33` (`G33-VFX`), `G34` (`G34-PIXELFX`), `G35` (`G35-SCENE-CRITIC`), `G36` (`G36-TACTILE`).
 
 ```bash
 # Fast headless logic/contract pass (Studio Repo)

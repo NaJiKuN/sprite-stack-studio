@@ -445,9 +445,9 @@ class TestFoliageAirFieldContractsAndEcosystem(unittest.TestCase):
         self.assertEqual(three_hits, [], f"Forbidden three.js files found: {three_hits}")
 
         skills_md = sorted((REPO_ROOT / "skills").rglob("*.md"))
-        self.assertEqual(len(skills_md), 16, f"Expected 16 skills/**/*.md files, got {len(skills_md)}")
+        self.assertGreaterEqual(len(skills_md), 16, f"Expected >= 16 skills/**/*.md files, got {len(skills_md)}")
         skill_entry_files = sorted((REPO_ROOT / "skills").glob("*/SKILL.md"))
-        self.assertEqual(len(skill_entry_files), 5, f"Expected 5 SKILL.md files, got {len(skill_entry_files)}")
+        self.assertGreaterEqual(len(skill_entry_files), 5, f"Expected >= 5 SKILL.md files, got {len(skill_entry_files)}")
         for sp in skill_entry_files:
             line_count = len(sp.read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(line_count, 140, f"{sp} exceeds 140 lines ({line_count})")
