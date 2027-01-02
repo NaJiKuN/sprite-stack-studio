@@ -98,5 +98,5 @@ python3 cli.py doc-route <topic> [--schema-json]
 ## 6. Reference Manuals
 
 - Complete 22-subcommand CLI & companion script map: [cli_command_map.md](./references/cli_command_map.md)
-- Verification gates (`G1-G36`, `mutation_gate_audit.py`, `test_v180_ai_singularity.py`, SSIM golden, clean-room `install-sdk`): [verification_gates.md](./references/verification_gates.md)
+- Verification gates (`G1-G36`, `mutation_gate_audit.py`, `test_v171_ai_singularity.py`, SSIM golden, clean-room `install-sdk`): [verification_gates.md](./references/verification_gates.md)
 - Client setup (`npx` & Claude Code Marketplace): `npx voxelstack-skills install --agent antigravity` · `npx voxelstack-skills mcp-config --client antigravity --repo <studio_dir>` · `/plugin marketplace add NaJiKuN/sprite-stack-studio`.

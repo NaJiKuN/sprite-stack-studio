@@ -1,4 +1,4 @@
-"""v1.8.0 AI Singularity & 100% Machine-Readable Capability Surface Gate.
+"""v1.7.1 AI Singularity & 100% Machine-Readable Capability Surface Gate.
 
 Verifies three independent pillars with zero mocking of live source reflection:
 1. TestZeroOmissionReflection:
@@ -15,7 +15,7 @@ Verifies three independent pillars with zero mocking of live source reflection:
    Enforces exact 12 MCP tools <= 14,336 B, additionalProperties: false, zero unions,
    13 static Resources + 4 URI Templates + 7 Prompts, SKILL.md <= 140 L, references <= 220 L,
    zero stale tokens, zero frozen-core diffs (v1.5.9 + verify_g29..g36), protected counts,
-   version parity (1.8.0), path jail on world_pipeline(install_sdk) & sim_run_probe(forensics_out),
+   version parity (1.7.1), path jail on world_pipeline(install_sdk) & sim_run_probe(forensics_out),
    Resource/Prompt error handling, and affordance/self-recovery envelopes.
 3. TestColdStartMcpMasteryE2E:
    Launches a real scripts/voxelstack_mcp.py subprocess with --allow-dir jail and executes
@@ -410,7 +410,7 @@ class TestCognitiveDisciplineAndSecurity(unittest.TestCase):
         self.assertEqual(_git_diff_bytes("v1.7.0", verify_g29_g36), 0, "Frozen verify_g29..g36 modified!")
 
         ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(ver, "1.8.0")
+        self.assertEqual(ver, "1.7.1")
         pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         mkt = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))

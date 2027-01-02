@@ -110,7 +110,7 @@ def _read_server_version() -> str:
             return text
     except OSError:
         pass
-    return "1.8.0"
+    return "1.7.1"
 
 
 def _sanitize_id(raw: str) -> str:

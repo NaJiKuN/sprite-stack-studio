@@ -783,7 +783,7 @@ test("npm pack --dry-run --json contains exact expected inventory and zero leake
 });
 
 // ---------------------------------------------------------------------------
-// 9. v1.8.0 mcp-config & capabilities CLI commands + security guards
+// 9. v1.7.1 mcp-config & capabilities CLI commands + security guards
 // ---------------------------------------------------------------------------
 
 test("mcp-config generates validated client config, writes/merges cleanly, and rejects traversal/_npx", () => {

@@ -6,7 +6,7 @@
 
 *Author once in 4-View, `.aseprite`, `.vox`, `.glb`, `vscsg/2`, or `vsply/1` — ship crisp pixel-locked `2D` worlds (`1 DC`, `<= 256 KB` VRAM) or full `6-DOF` Godot 4 RD Compute `3D` RTS battlefields (`CombatDC <= 18`, pure-`int64` Lockstep) with built-in AI Agent Skills.*
 
-[![Version](https://img.shields.io/badge/version-v1.8.0-2ea44f?style=flat-square)](VERSION)
+[![Version](https://img.shields.io/badge/version-v1.7.1-2ea44f?style=flat-square)](VERSION)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-ff6b35?style=flat-square)](https://najikun.github.io/sprite-stack-studio/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Godot 4.3+ / 4.4+](https://img.shields.io/badge/Godot-4.3%2B%20%2F%204.4%2B-478cbf?style=flat-square)](adapters/godot/README_GODOT4.md)
@@ -46,7 +46,7 @@ Building crisp, pixel-aligned 2.5D/3D voxel games and RTS battlefields usually f
 - **Dual-Mode Rendering from One Source:** Export the same voxel asset to **Path A** (ultra-light 2D sprite-stacking & unified 2D canvas terrain) or **Path B** (compact binary `.vsvox` volumes rendered by 10 GLSL 450 RD Compute shaders with LRU impostors and 6-DOF ray-marching).
 - **Zero Engine Lock-In & Drop-In SDK:** Ship directly into any Godot 4.3+/4.4+ project via `cli.py install-sdk`, run in any browser with the zero-framework WebGL2 / Canvas2D runtimes, or share zero-CORS standalone `.html` turntables.
 - **Deterministic & Hardware-Budgeted:** Hard-capped draw calls (`1 DC` 2D terrain, `<= 18` 3D combat DCs, `<= 4` strategic zoom DCs), pure-`int64` `Q10` lockstep simulation across `20/60/144 Hz`, and `G1–G36` Godot Vulkan gates with cross-runtime mutation-audited conformance (`conformance_v170.json`, `scripts/mutation_gate_audit.py`).
-- **AI-Native by Design (`v1.8.0` AI Singularity):** Ships with a live zero-drift capability registry (`engine/capabilities.py`), a `143`-line frozen SDK contract (`LLM_CONTRACT.md`), closed-loop visual QA (`author-check`, `look-round`, `--biome`, `aesthetic_qa`, `agent_loop`), a zero-dependency pure-stdlib MCP `2024-11-05` server (`scripts/voxelstack_mcp.py`: **`12`** orthogonal tools `<= 14 KiB`, **`13`** static Resources + **`4`** URI Templates, **`7`** Mastery Prompts), **`21`** dynamic `doc-route` topics, and **`7`** progressive-disclosure Agent Skills installable via `npx` (including `npx voxelstack-skills mcp-config`).
+- **AI-Native by Design (`v1.7.1` AI Singularity):** Ships with a live zero-drift capability registry (`engine/capabilities.py`), a `143`-line frozen SDK contract (`LLM_CONTRACT.md`), closed-loop visual QA (`author-check`, `look-round`, `--biome`, `aesthetic_qa`, `agent_loop`), a zero-dependency pure-stdlib MCP `2024-11-05` server (`scripts/voxelstack_mcp.py`: **`12`** orthogonal tools `<= 14 KiB`, **`13`** static Resources + **`4`** URI Templates, **`7`** Mastery Prompts), **`21`** dynamic `doc-route` topics, and **`7`** progressive-disclosure Agent Skills installable via `npx` (including `npx voxelstack-skills mcp-config`).
 
 ---
 
@@ -332,7 +332,7 @@ VoxelStack Studio ships **`7`** self-contained, progressive-disclosure Agent Ski
 
 ## Verification & Engineering Benchmarks
 
-| Metric / Gate | Enforced Bar | Measured (`v1.8.0`) |
+| Metric / Gate | Enforced Bar | Measured (`v1.7.1`) |
 | :--- | :---: | :---: |
 | Python Unit, API, Pipeline, Anti-Drift & Singularity Suites | `0` failures · `0 ResourceWarning` | **`381 / 381` PASS** |
 | Node.js Math, WebGL2, Water, Foliage, Motion, VFX, UI & Skills/MCP CLI (`node --test`) | `0` failures · `0` external deps | **`82 / 82` PASS** |
@@ -371,7 +371,7 @@ python3 cli.py sim-probe --factions vanguard,synapse,nomad --ticks 120 --json
 
 ```text
 sprite_stack_studio/
-├── VERSION, LICENSE, package.json      # v1.8.0 single source of truth, MIT License, zero-dep npm package
+├── VERSION, LICENSE, package.json      # v1.7.1 single source of truth, MIT License, zero-dep npm package
 ├── .agents/skills.json                 # Antigravity zero-duplication skill discovery -> skills/
 ├── .claude-plugin/                     # Claude Code plugin & marketplace manifests (voxelstack-skills)
 ├── bin/voxelstack-skills.mjs           # Zero-dependency npx skills & MCP config CLI (8 agents + safety guards)

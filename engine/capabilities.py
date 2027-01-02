@@ -470,7 +470,7 @@ def introspect_gates() -> dict[str, Any]:
         "gate_numbers": sorted(all_g_nums),
         "registry_entries": entries,
         "mutation_audit": "scripts/mutation_gate_audit.py (10/10 cross-runtime kill rate)",
-        "singularity_gate": "tests/test_v180_ai_singularity.py",
+        "singularity_gate": "tests/test_v171_ai_singularity.py",
     }
 
 
