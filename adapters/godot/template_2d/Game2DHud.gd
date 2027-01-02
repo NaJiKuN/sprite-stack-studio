@@ -501,7 +501,9 @@ func _build_ui() -> void:
 	_hint_label = Label.new()
 	_hint_label.text = "WASD pan · Q/E or MMB orbit · Z/X pitch · Wheel zoom · LMB select · RMB move · Shift+RMB/F fire · K vfx · G wind · H rotor · B beacon"
 	_hint_label.add_theme_font_size_override("font_size", 10)
-	_hint_label.add_theme_color_override("font_color", Color(0.58, 0.69, 0.80, 0.88))
+	_hint_label.add_theme_color_override("font_color", Color(0.78, 0.87, 0.96, 0.96))
+	_hint_label.add_theme_color_override("font_outline_color", Color(0.03, 0.05, 0.08, 0.94))
+	_hint_label.add_theme_constant_override("outline_size", 3)
 	_hint_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	top_vbox.add_child(_hint_label)
 

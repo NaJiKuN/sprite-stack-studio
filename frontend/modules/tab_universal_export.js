@@ -197,7 +197,7 @@ export function initUniversalExportTab(container, ctx = {}) {
               <option value="canvas2d">Canvas2D (Zero-WebGL Span-RLE)</option>
             </select>
           </label>
-          <label class="v153-field v153-field-sm">
+          <label class="v153-field v153-field-md">
             <span data-i18n="exp_presenter_mode">Presenter</span>
             <select id="v153-html-presenter" class="cad-select">
               <option value="nearest" selected>nearest</option>

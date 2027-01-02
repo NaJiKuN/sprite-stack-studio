@@ -866,7 +866,7 @@ export function initMapRosterTab(container, ctx = {}) {
           </div>
         </div>
 
-        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;">
+        <div class="v153-row" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;">
           <label class="v153-field" style="min-width:150px;">
             <span>Prop Asset</span>
             <select id="v153-trackb-prop-select" class="cad-select">
@@ -895,7 +895,7 @@ export function initMapRosterTab(container, ctx = {}) {
           <button id="v153-trackb-export-sculpted" class="btn btn-primary btn-sm" type="button">Export Sculpted Track B Godot Bundle</button>
         </div>
 
-        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
+        <div class="v153-row" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
           <label class="v153-check v153-check-align">
             <input id="v153-trackb-water-enh" class="cad-check" type="checkbox" />
             <span>Enhanced Water</span>
@@ -918,7 +918,7 @@ export function initMapRosterTab(container, ctx = {}) {
           </label>
         </div>
 
-        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
+        <div class="v153-row" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
           <label class="v153-check v153-check-align">
             <input id="v153-trackb-grass-enh" class="cad-check" type="checkbox" />
             <span>Interactive Grass</span>
@@ -937,7 +937,7 @@ export function initMapRosterTab(container, ctx = {}) {
           </label>
         </div>
 
-        <div class="v153-row" id="v153-trackb-tactical-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
+        <div class="v153-row" id="v153-trackb-tactical-row" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;border-top:1px solid var(--border-subtle);padding-top:6px;">
           <span class="v153-mini-lbl" style="align-self:center;margin:0;" data-i18n="tact_title">Tactical Lab (v1.7.0)</span>
           <button id="v153-tb-sl-add" class="btn btn-sm" type="button" data-i18n="tact_sl_add">+ Searchlight</button>
           <label class="v153-field" style="width:92px;">
@@ -1018,7 +1018,7 @@ export function initMapRosterTab(container, ctx = {}) {
           Lockstep Forensics &middot; Client-Side Trace Diff Viewer (vssyncforensics/1)
         </div>
 
-        <div class="v153-row" style="flex-wrap:wrap;align-items:flex-end;gap:8px;">
+        <div class="v153-row" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;">
           <label class="v153-field v153-field-grow">
             <span data-i18n="for_baseline">Trace A (.json)</span>
             <input id="v153-for-file-a" class="cad-input" type="file" accept=".json,application/json" />
