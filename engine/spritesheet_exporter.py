@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -602,6 +603,67 @@ def _shade_dda_pass(
     return fg_mask, cell_rgba, cell_norm, cell_em
 
 
+def export_spritesheet_apng(
+    frames_rgba: list[np.ndarray],
+    out_path: str | os.PathLike[str],
+    *,
+    fps: float = 12.0,
+    durations_ms: list[int] | None = None,
+) -> dict[str, Any]:
+    """Save a sequence of `(H, W, 4)` RGBA frames as a lossless 8-bit straight-alpha APNG (pure Pillow)."""
+    if not frames_rgba:
+        raise ValueError("export_spritesheet_apng requires at least 1 RGBA frame.")
+    out = Path(out_path).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fps_f = max(1.0, min(60.0, float(fps)))
+    default_dur = max(16, int(round(1000.0 / fps_f)))
+    durs: list[int] | int
+    if durations_ms is not None and len(durations_ms) == len(frames_rgba):
+        durs = [max(16, int(round(float(d)))) for d in durations_ms]
+    else:
+        durs = default_dur
+
+    pil_frames: list[Image.Image] = []
+    try:
+        for arr in frames_rgba:
+            a = np.asarray(arr, dtype=np.uint8)
+            if a.ndim != 3 or a.shape[2] != 4:
+                raise ValueError(f"Expected (H, W, 4) RGBA frame, got {a.shape}")
+            pil_frames.append(Image.fromarray(a, mode="RGBA"))
+        fd, tmp_name = tempfile.mkstemp(prefix=".sheet_apng_", suffix=".png", dir=str(out.parent))
+        os.close(fd)
+        try:
+            if len(pil_frames) == 1:
+                pil_frames[0].save(tmp_name, format="PNG")
+            else:
+                pil_frames[0].save(
+                    tmp_name,
+                    format="PNG",
+                    save_all=True,
+                    append_images=pil_frames[1:],
+                    duration=durs,
+                    loop=0,
+                    disposal=2,
+                    blend=0,
+                )
+            os.replace(tmp_name, out)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        w, h = pil_frames[0].size
+        n_saved = len(pil_frames)
+    finally:
+        for fr in pil_frames:
+            fr.close()
+
+    return {
+        "apng_path": str(out),
+        "saved_frames": n_saved,
+        "size_wh": [int(w), int(h)],
+    }
+
+
 def export_vsvox_spritesheet(
     vsvox_path: str | os.PathLike[str],
     out_dir: str | os.PathLike[str],
@@ -620,6 +682,7 @@ def export_vsvox_spritesheet(
     emit_aseprite_json: bool = True,
     motion_meta: dict[str, Any] | None = None,
     hd_subpixel_2x: bool = False,
+    emit_apng: bool = False,
 ) -> dict[str, Any]:
     """Export a `.vsvox` asset to a multi-direction, multi-clip 2D spritesheet + Godot 4 `.tres` + loop-seam audit."""
     if not isinstance(dirs, int) or isinstance(dirs, bool) or not (1 <= dirs <= 128):
@@ -1230,6 +1293,35 @@ def export_vsvox_spritesheet(
             encoding="utf-8",
         )
         sheet_meta["aseprite_json"] = ase_filename
+
+    if emit_apng:
+        apng_frames: list[np.ndarray] = []
+        apng_durs: list[int] | None = None
+        if len(needed_frames) >= 2:
+            first_rec = clip_records[0]
+            c_start, c_cnt, c_fps, base_ms, durs_ms = (
+                first_rec[2],
+                first_rec[3],
+                first_rec[4],
+                first_rec[6],
+                first_rec[7],
+            )
+            for k in range(c_cnt):
+                fi = (c_start + k) % max_fc if max_fc > 1 else 0
+                apng_frames.append(rendered_cells[(0, fi)])
+            if durs_ms is not None:
+                apng_durs = [max(16, int(round(d))) for d in durs_ms]
+            apng_fps = float(c_fps)
+        else:
+            for d_idx in range(n_dirs):
+                apng_frames.append(rendered_cells[(d_idx, needed_frames[0])])
+            apng_fps = 8.0
+        apng_filename = f"{aid}_anim.apng"
+        apng_info = export_spritesheet_apng(
+            apng_frames, out_path / apng_filename, fps=apng_fps, durations_ms=apng_durs
+        )
+        sheet_meta["apng_file"] = apng_filename
+        sheet_meta["apng_frames"] = int(apng_info["saved_frames"])
 
     json_filename = f"{aid}_sheet.json"
     (out_path / json_filename).write_text(

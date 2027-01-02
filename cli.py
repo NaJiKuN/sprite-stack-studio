@@ -1908,6 +1908,11 @@ def _build_export_spritesheet_parser() -> argparse.ArgumentParser:
         default=True,
         help="Emit standard Aseprite JSON with frame durations, tags, events, and ground_speed (default: enabled)",
     )
+    p.add_argument(
+        "--apng",
+        action="store_true",
+        help="Also emit a lossless 8-bit RGBA animated PNG (.apng) alongside the spritesheet",
+    )
     return p
 
 
@@ -1946,6 +1951,7 @@ def _run_export_spritesheet(argv: list[str]) -> int:
                 cell_px=int(args.cell_size),
                 num_frames=int(args.frames),
                 emit_aseprite_json=bool(args.aseprite_json),
+                emit_apng=bool(args.apng),
             )
             ms = (time.perf_counter() - t0) * 1000.0
             n_fr = len(meta["animations"]["default"]["frames"])
@@ -1965,6 +1971,7 @@ def _run_export_spritesheet(argv: list[str]) -> int:
             asset_id=args.asset_id,
             emit_aseprite_json=bool(args.aseprite_json),
             hd_subpixel_2x=bool(args.hd_subpixel_2x),
+            emit_apng=bool(args.apng),
         )
     except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
         print(f"[error] export-spritesheet failed for '{vp.name}': {exc}", file=sys.stderr)
@@ -1993,6 +2000,13 @@ def _build_export_path_a_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--asset-id", type=str, default=None, help="Override asset ID")
     p.add_argument("--no-dedup", action="store_true", help="Disable 4-map composite slice deduplication (z_remap_lut)")
+    p.add_argument(
+        "--format",
+        choices=["path_a", "vox", "glb", "package"],
+        default="path_a",
+        help="Export target format: path_a (default), vox (MagicaVoxel v150), glb (watertight greedy glTF 2.0), or package (verified voxel-package/1 ZIP)",
+    )
+    p.add_argument("--source-spec", type=str, default=None, help="Optional source vscsg/vsply spec JSON to bundle into --format package")
     return p
 
 
@@ -2005,11 +2019,45 @@ def _run_export_path_a(argv: list[str]) -> int:
     if not vp.is_file():
         print(f"[error] .vsvox file not found: {vp}", file=sys.stderr)
         return 1
+    fmt = str(args.format or "path_a").strip().lower()
     scale2x_list: list[float] | None = None
     try:
+        t0 = time.perf_counter()
+        if fmt in ("vox", "glb", "package"):
+            from engine import interop_exporter as engine_interop
+
+            out_dir = Path(args.out).expanduser().resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            aid = _sanitize_id(args.asset_id or vp.stem)
+            if fmt == "vox":
+                meta = engine_interop.export_vsvox_to_vox(vp, out_dir / f"{aid}.vox", asset_id=aid)
+                ms = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[export-path-a:vox] {vp.name} -> {meta['vox_path']} "
+                    f"({meta['voxel_count']} voxels, {meta['palette_colors']} colors, {ms:.1f} ms)"
+                )
+            elif fmt == "glb":
+                meta = engine_interop.export_vsvox_to_glb(vp, out_dir / f"{aid}.glb", asset_id=aid)
+                ms = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[export-path-a:glb] {vp.name} -> {meta['glb_path']} "
+                    f"({meta['tri_count']} tris, watertight six_vol={meta['watertight_proof']['six_volumes']}, {ms:.1f} ms)"
+                )
+            else:
+                meta = engine_interop.export_voxel_package(
+                    vp,
+                    out_dir / f"{aid}_package.zip",
+                    asset_id=aid,
+                    source_spec_path=args.source_spec,
+                )
+                ms = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[export-path-a:package] {vp.name} -> {meta['zip_path']} "
+                    f"({meta['verified_files']} verified files, {ms:.1f} ms)"
+                )
+            return 0
         if args.scale2x_sizes:
             scale2x_list = [float(tok.strip()) for tok in str(args.scale2x_sizes).split(",") if tok.strip()]
-        t0 = time.perf_counter()
         meta = engine_sheet.export_vsvox_to_path_a(
             vp,
             args.out,
@@ -2019,7 +2067,7 @@ def _run_export_path_a(argv: list[str]) -> int:
             scale2x_sizes=scale2x_list,
             hd_subpixel_2x=bool(args.hd_subpixel_2x),
         )
-    except (json.JSONDecodeError, ValueError, OSError, EOFError) as exc:
+    except (json.JSONDecodeError, ValueError, OSError, EOFError, RuntimeError) as exc:
         print(f"[error] export-path-a failed for '{vp.name}': {exc}", file=sys.stderr)
         return 1
     ms = (time.perf_counter() - t0) * 1000.0
@@ -2394,6 +2442,7 @@ def _run_author_check(argv: list[str]) -> int:
     )
     parser.add_argument("--vfx-frames", type=int, default=4, help="Number of frames in vsvfx/1 contact strip (4..16, default: 4)")
     parser.add_argument("--gif", action="store_true", help="Also render animated pure-Pillow GIF preview for vsvfx/1 specs")
+    parser.add_argument("--apng", action="store_true", help="Also render lossless 8-bit RGBA APNG preview for vsvfx/1 specs")
     parser.add_argument(
         "--biome",
         choices=["temperate", "desert", "arctic", "urban_ruins", "archipelago"],
@@ -2493,6 +2542,10 @@ def _run_author_check(argv: list[str]) -> int:
                         gif_path = out_dir / f"{aid}_vfx.gif"
                         gif_res = engine_vfx.render_vfx_gif(compiled_vfx, gif_path)
                         vfx_out["gif"] = str(gif_res.get("gif_path") or gif_path)
+                    if bool(args.apng):
+                        apng_path = out_dir / f"{aid}_vfx.apng"
+                        apng_res = engine_vfx.render_vfx_apng(compiled_vfx, apng_path)
+                        vfx_out["apng"] = str(apng_res.get("apng_path") or apng_path)
                     vfx_out["vram_bytes"] = int(budget.get("vram_bytes", 0))
                     vfx_out["extra_dc"] = int(budget.get("extra_dc", 0))
                 _emit_author_check_json(vfx_out)

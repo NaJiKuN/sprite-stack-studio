@@ -52,7 +52,7 @@ MAX_TOOLS_LIST_BYTES = 14336
 _VALID_BIOMES = frozenset({"temperate", "desert", "arctic", "urban_ruins", "archipelago"})
 _VALID_ROLES = frozenset({"infantry", "vehicle", "aircraft", "building", "any"})
 _VALID_EXPORT_FORMATS = frozenset(
-    {"path_a", "spritesheet", "aseprite", "single_html", "tileset", "map_2d", "terrain_2d"}
+    {"path_a", "spritesheet", "aseprite", "single_html", "tileset", "map_2d", "terrain_2d", "vox", "glb", "package", "apng"}
 )
 _VALID_BUILD_MODES = frozenset(
     {"csg_plan", "csg_raw", "ply", "import_3d", "import_vox", "import_slices", "refine_ref"}
@@ -539,6 +539,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "ramp": {"type": "string", "description": "Ramp from 25 VFX_RAMPS"},
                     "frames": {"type": "integer", "description": "Strip frames 4..16 (default 8)"},
                     "emit_gif": {"type": "boolean", "description": "Emit preview GIF"},
+                    "emit_apng": {"type": "boolean", "description": "Emit lossless RGBA APNG"},
                     "include_image": {"type": "boolean", "description": "Include strip PNG (default true)"},
                 },
                 "additionalProperties": False,
@@ -579,11 +580,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "craft_export_bundle",
-            "description": "Export path_a, spritesheet, aseprite, single_html, tileset, map_2d, or terrain_2d.",
+            "description": "Export path_a, spritesheet, aseprite, single_html, tileset, map_2d, terrain_2d, vox, glb, package, or apng.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": {"type": "string", "description": "path_a|spritesheet|aseprite|single_html|tileset|map_2d|terrain_2d"},
+                    "format": {"type": "string", "description": "path_a|spritesheet|aseprite|single_html|tileset|map_2d|terrain_2d|vox|glb|package|apng"},
                     "out_dir": {"type": "string", "description": "Jailed output dir"},
                     "source_path": {"type": "string", "description": "Jailed input path (optional for tileset)"},
                     "asset_id": {"type": "string", "description": "Asset id"},
@@ -610,6 +611,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "pixel_scale": {"type": "number", "description": "Terrain 2D scale 1..8"},
                     "state_json_path": {"type": "string", "description": "Jailed vst2d/1 JSON"},
                     "godot_res_dir": {"type": "string", "description": "Godot res:// dir"},
+                    "apng": {"type": "boolean", "description": "Also emit lossless APNG"},
                     "include_image": {"type": "boolean", "description": "Include preview PNG"},
                 },
                 "required": ["format", "out_dir"],
@@ -1641,6 +1643,10 @@ class McpServer:
             gif_path = work_dir / f"{aid}_vfx.gif"
             gif_res = engine_vfx.render_vfx_gif(compiled, gif_path)
             payload["gif_path"] = str(gif_res.get("gif_path") or gif_path)
+        if bool(args.get("emit_apng", False)):
+            apng_path = work_dir / f"{aid}_vfx.apng"
+            apng_res = engine_vfx.render_vfx_apng(compiled, apng_path)
+            payload["apng_path"] = str(apng_res.get("apng_path") or apng_path)
 
         return self._make_tool_result(
             payload,
@@ -1800,7 +1806,12 @@ class McpServer:
                         fps = int(args.get("fps", 12))
                         cell_px = int(args.get("cell_px", 64))
                         meta = engine_vfx.export_vfx_spritesheet(
-                            compiled, out_dir, asset_id=aid, fps=fps, cell_px=cell_px
+                            compiled,
+                            out_dir,
+                            asset_id=aid,
+                            fps=fps,
+                            cell_px=cell_px,
+                            emit_apng=bool(args.get("apng", False)),
                         )
                         diff_name = (meta.get("maps") or {}).get("diffuse")
                         if isinstance(diff_name, str):
@@ -1835,6 +1846,7 @@ class McpServer:
                     godot_res_dir=str(args.get("godot_res_dir") or ""),
                     asset_id=aid,
                     hd_subpixel_2x=hd_2x,
+                    emit_apng=bool(args.get("apng", False)),
                 )
                 diff_name = (meta.get("maps") or {}).get("diffuse")
                 if isinstance(diff_name, str):
@@ -1849,6 +1861,66 @@ class McpServer:
                     "aseprite_json": str(out_dir / meta["aseprite_json"]) if meta.get("aseprite_json") else None,
                     "loop_seam_audit": meta.get("loop_seam_audit", {}),
                     "preview_png": str(preview_png) if preview_png else None,
+                }
+            elif fmt == "vox":
+                from engine.interop_exporter import export_vsvox_to_vox
+
+                vs_path = _ensure_vsvox()
+                meta = export_vsvox_to_vox(vs_path, out_dir / f"{aid}.vox", asset_id=aid)
+                payload = {"ok": True, **meta}
+            elif fmt == "glb":
+                from engine.interop_exporter import export_vsvox_to_glb
+
+                vs_path = _ensure_vsvox()
+                meta = export_vsvox_to_glb(vs_path, out_dir / f"{aid}.glb", asset_id=aid)
+                payload = {"ok": True, **meta}
+            elif fmt == "package":
+                from engine.interop_exporter import export_voxel_package
+
+                vs_path = _ensure_vsvox()
+                src_spec = src if (src is not None and src.suffix.lower() == ".json") else None
+                meta = export_voxel_package(
+                    vs_path,
+                    out_dir / f"{aid}_package.zip",
+                    asset_id=aid,
+                    source_spec_path=src_spec,
+                    dirs=int(args.get("dirs", 8)),
+                )
+                payload = {"ok": True, **meta}
+            elif fmt == "apng":
+                assert src is not None
+                if src.suffix.lower() == ".json":
+                    spec = _parse_inline_spec(src.read_text(encoding="utf-8"), label=src.name)
+                    if str(spec.get("schema") or "") == "vsvfx/1":
+                        from engine import vfx_tree as engine_vfx
+
+                        compiled, rep = engine_vfx.compile_vfx_tree(spec)
+                        if not rep.get("ok") or compiled is None:
+                            raise ToolDomainError(f"vsvfx/1 compile failed: {(rep.get('errors') or [])[:4]}")
+                        apng_res = engine_vfx.render_vfx_apng(
+                            compiled, out_dir / f"{aid}_anim.apng", fps=int(args.get("fps", 12)), cell_px=int(args.get("cell_px", 64))
+                        )
+                        payload = {"ok": True, "format": "apng", "asset_id": aid, **apng_res}
+                        return self._make_tool_result(payload, png_path=None, include_image=False)
+                from engine.spritesheet_exporter import export_vsvox_spritesheet
+
+                vs_path = _ensure_vsvox()
+                meta = export_vsvox_spritesheet(
+                    vs_path,
+                    out_dir,
+                    dirs=int(args.get("dirs", 8)),
+                    shadow=_check_enum(args.get("shadow", "projected"), _VALID_SHADOW_MODES, "shadow"),
+                    outline=int(args.get("outline", 1)),
+                    asset_id=aid,
+                    emit_aseprite_json=False,
+                    emit_apng=True,
+                )
+                payload = {
+                    "ok": True,
+                    "format": "apng",
+                    "asset_id": aid,
+                    "apng_path": str(out_dir / str(meta.get("apng_file") or f"{aid}_anim.apng")),
+                    "sheet_json": str(out_dir / f"{aid}_sheet.json"),
                 }
             elif fmt == "aseprite":
                 from engine.aseprite_importer import export_vsvox_to_aseprite
